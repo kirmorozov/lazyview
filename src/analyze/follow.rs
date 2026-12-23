@@ -1,0 +1,430 @@
+//! The statements that follow from a view's SELECT: what a build, a refresh and the lookups of a
+//! changed row send to the source. Each is a function from the view's tree to another tree: take
+//! the query, replace a table by its changed rows, change the output to the units, add the key
+//! condition. They are printed once, with the plan ([`Statements`]).
+
+use sqlparser::ast::{
+    DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
+    SelectItem, TableFactor, TableWithJoins,
+};
+
+use super::*;
+use crate::analyzer::{binary, call, cast, exists, number, table_factor};
+use crate::dialect::text::{
+    keys_place, rows as changed_rows, select, template, Statement, Template,
+};
+
+/// The finished statements of a plan that do not depend on the types of its columns (those are
+/// [`crate::mv::Layout`]'s).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Statements {
+    /// The units of the current rows that hold some keys.
+    pub(crate) keys: Template,
+    /// The units a change of some tables touches.
+    pub(crate) lookup: Lookup,
+}
+
+impl Statements {
+    pub(crate) fn of(v: &ViewPlan) -> Statements {
+        // A synthetic UNION has no single flat SELECT for the ordinary lookup templates. Its
+        // branch plans carry their own statements; the synthetic plan only probes the whole UNION.
+        if v.branches.is_some() || !v.is_incremental() {
+            return Statements::default();
+        }
+        Statements {
+            keys: keys(v).template(&[]),
+            lookup: Lookup::of(v),
+        }
+    }
+}
+
+/// `(w) AND (f)`, or the one there is.
+fn both(w: Option<&Expr>, f: Option<Expr>) -> Option<Expr> {
+    let paren = |e: Expr| Expr::Nested(Box::new(e));
+    match (w.cloned(), f) {
+        (Some(w), Some(f)) => Some(binary(paren(w), BinaryOperator::And, paren(f))),
+        (w, f) => w.or(f),
+    }
+}
+
+fn unaliased(es: &[Expr]) -> Vec<SelectItem> {
+    es.iter().cloned().map(SelectItem::UnnamedExpr).collect()
+}
+
+/// The GROUP BY of a plan's SELECT.
+pub(crate) fn group_by(s: &Select) -> &[Expr] {
+    match &s.group_by {
+        GroupByExpr::Expressions(es, _) => es,
+        GroupByExpr::All(_) => &[],
+    }
+}
+
+/// The select items of the view as its statements send them: as written where the server names
+/// the column after the text.
+pub(crate) fn items(v: &ViewPlan) -> impl Iterator<Item = SelectItem> + '_ {
+    let written = v.written.iter().map(Option::as_ref);
+    v.select()
+        .projection
+        .iter()
+        .zip(written.chain(std::iter::repeat(None)))
+        .map(|(item, w)| match w {
+            Some(w) => SelectItem::UnnamedExpr(Expr::Identifier(Ident::new(w))),
+            None => item.clone(),
+        })
+}
+
+/// The value of column `at` of the rows ([`rows`]), if it is a select item or one of the `hidden`
+/// units.
+pub(crate) fn column<'a>(v: &'a ViewPlan, hidden: &[usize], at: usize) -> Option<&'a Expr> {
+    let items = &v.select().projection;
+    match items.get(at) {
+        Some(SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) => Some(e),
+        Some(_) => None,
+        None => v.units.get(*hidden.get(at - items.len())?),
+    }
+}
+
+/// The epoch of a TIMESTAMP: the one form that tells the two instants of a fall-back hour apart.
+pub(crate) fn epoch(e: &Expr) -> Expr {
+    call("UNIX_TIMESTAMP", [e.clone()])
+}
+
+/// A JSON value as the text a plain read of it gives (`SELECT DISTINCT` cannot group JSON).
+pub(crate) fn json_text(e: &Expr) -> Expr {
+    cast(e.clone(), DataType::Char(None))
+}
+
+/// The rows of the view, whole or (`keyed`) of some units: the epochs of the columns `epochs`,
+/// the select items, the `hidden` units, the lineage keys and the presence columns.
+pub(crate) fn rows(v: &ViewPlan, hidden: &[usize], epochs: &[usize], keyed: bool) -> Statement {
+    let named = |expr: Expr, name: &str| SelectItem::ExprWithAlias {
+        expr,
+        alias: qident(name),
+    };
+    let mut s = v.select().clone();
+    let items = std::mem::take(&mut s.projection);
+    s.projection = epochs
+        .iter()
+        .filter_map(|&at| column(v, hidden, at))
+        .enumerate()
+        .map(|(k, e)| named(epoch(e), &format!("_lv_ts{k}")))
+        .collect();
+    let written = vec![None; s.projection.len()];
+    s.projection.extend(items);
+    let units = hidden.iter().map(|&u| (&v.units[u], format!("_lv_u{u}")));
+    let keys = v
+        .lineage
+        .iter()
+        .flat_map(|k| k.keys.iter().zip(k.cols.clone()));
+    let presence = v.presence.iter().map(|p| (&p.expr, p.name.clone()));
+    s.projection.extend(
+        units
+            .chain(keys)
+            .chain(presence)
+            .map(|(e, name)| named(e.clone(), &name)),
+    );
+    s.selection = both(s.selection.as_ref(), keyed.then(keys_place));
+    let mut query = Query::clone(&v.query);
+    query.body = Box::new(SetExpr::Select(Box::new(s)));
+    Statement {
+        query,
+        written: written.into_iter().chain(v.written.clone()).collect(),
+    }
+}
+
+/// `SELECT DISTINCT <units> FROM from WHERE selection`.
+fn units_of(v: &ViewPlan, from: Vec<TableWithJoins>, selection: Option<Expr>) -> Statement {
+    let mut s = select(unaliased(&v.units), from, selection);
+    s.distinct = Some(Distinct::Distinct);
+    Statement::new(s)
+}
+
+/// The units of the current rows that hold some keys.
+pub(crate) fn keys(v: &ViewPlan) -> Statement {
+    let s = v.select();
+    let w = both(s.selection.as_ref(), Some(keys_place()));
+    units_of(v, s.from.clone(), w)
+}
+
+/// The units of the view, or (`keyed`) those of a chunk that still have rows, as `units` reads
+/// them and in that order. A grouped view keeps its own select items behind them: its GROUP BY
+/// and HAVING may name them, and its GROUP BY makes the units distinct.
+pub(crate) fn units(v: &ViewPlan, units: &[Expr], keyed: bool) -> Statement {
+    let own = v.select();
+    let mut s = select(
+        unaliased(units),
+        own.from.clone(),
+        both(own.selection.as_ref(), keyed.then(keys_place)),
+    );
+    let mut written = vec![None; units.len()];
+    if group_by(own).is_empty() {
+        s.distinct = Some(Distinct::Distinct);
+    } else {
+        s.projection.extend(own.projection.clone());
+        written.extend(v.written.clone());
+    }
+    s.group_by = own.group_by.clone();
+    s.having = own.having.clone();
+    let mut st = Statement::new(s);
+    st.written = written;
+    let by = units.iter().map(|e| OrderByExpr {
+        expr: e.clone(),
+        options: OrderByOptions::default(),
+        with_fill: None,
+    });
+    st.query.order_by = Some(OrderBy {
+        kind: OrderByKind::Expressions(by.collect()),
+        interpolate: None,
+    });
+    st
+}
+
+/// The changed rows of alias `a`: its image columns.
+fn changed(v: &ViewPlan, a: usize) -> TableFactor {
+    let a_ = &v.aliases[a];
+    let cols = a_.image_cols.iter();
+    let cols = cols.map(|&c| qident(&a_.table.columns[c].name)).collect();
+    changed_rows(a, cols, qident(&a_.name))
+}
+
+/// How each alias's image columns are bound. Without the column's collation when the definition has
+/// a COLLATE of its own: two explicit ones are an error ("Illegal mix of collations", 1267). Then
+/// the view's decides, and the charset's default, its coarsest, can name a unit too many but never
+/// miss one.
+fn params(v: &ViewPlan) -> Vec<Vec<String>> {
+    let bound = |c: &crate::catalog::Column| match v.has_explicit_collate {
+        true => c.param_without_collate().to_string(),
+        false => c.param.clone(),
+    };
+    let of = |a: &AliasPlan| {
+        let cols = a.image_cols.iter();
+        cols.map(|&c| bound(&a.table.columns[c])).collect()
+    };
+    v.aliases.iter().map(of).collect()
+}
+
+/// The table of alias `a` of a semi-join.
+fn own_table(v: &ViewPlan, a: usize) -> TableFactor {
+    let a = &v.aliases[a];
+    let name = ObjectName(vec![
+        ObjectNamePart::Identifier(qident(&a.table.schema)),
+        ObjectNamePart::Identifier(qident(&a.table.name)),
+    ]);
+    table_factor(name, Some(&a.name))
+}
+
+/// `join` to the changed rows `rows` in place of its table. Only rows that match one of them are
+/// affected, so a LEFT JOIN becomes an inner one (the refresh of the units recomputes any NULL
+/// extension).
+fn joined(join: &Join, rows: TableFactor) -> Join {
+    Join {
+        relation: rows,
+        global: join.global,
+        join_operator: match &join.join_operator {
+            JoinOperator::Left(c) | JoinOperator::LeftOuter(c) => JoinOperator::Join(c.clone()),
+            op => op.clone(),
+        },
+    }
+}
+
+/// `EXISTS (SELECT 1 FROM <tables> WHERE <on>)` of a semi-join.
+fn semi(on: Option<&Expr>, tables: Vec<TableFactor>) -> Expr {
+    let from = tables.into_iter().map(|relation| TableWithJoins {
+        relation,
+        joins: vec![],
+    });
+    let one = vec![SelectItem::UnnamedExpr(number(1))];
+    exists(select(one, from.collect(), on.cloned()))
+}
+
+/// The units a change touches: the tables of the aliases `set` replaced by their changed rows, in
+/// the FROM clause and in the semi-joins. What a flush sends is [`Lookup`], cut from this.
+#[cfg(test)]
+pub(crate) fn lookup(v: &ViewPlan, set: &[usize]) -> Statement {
+    let own = v.select();
+    let mut from = own.from.clone();
+    for &a in set.iter().filter(|&&a| v.aliases[a].semi.is_none()) {
+        match v.aliases[a].pos {
+            (t, None) => from[t].relation = changed(v, a),
+            (t, Some(j)) => from[t].joins[j] = joined(&from[t].joins[j], changed(v, a)),
+        }
+    }
+    let exists = v
+        .semis
+        .iter()
+        .filter(|s| s.aliases.clone().any(|a| set.contains(&a)))
+        .map(|s| {
+            let table = |a| match set.contains(&a) {
+                true => changed(v, a),
+                false => own_table(v, a),
+            };
+            semi(s.on.as_ref(), s.aliases.clone().map(table).collect())
+        })
+        .reduce(|a, b| binary(a, BinaryOperator::And, b));
+    let weak = set.iter().any(|&a| v.aliases[a].lookup_where);
+    let w = if weak {
+        v.lookup_where.as_deref()
+    } else {
+        own.selection.as_ref()
+    };
+    units_of(v, from, both(w, exists))
+}
+
+/// [`Lookup::fill`] the long way: the tree of the one set, printed.
+#[cfg(test)]
+pub(crate) fn lookup_text(v: &ViewPlan, set: &[(usize, usize)]) -> String {
+    let aliases: Vec<usize> = set.iter().map(|(a, _)| *a).collect();
+    let rows = |at| set.iter().find(|(a, _)| *a == at).map_or(1, |(_, n)| *n);
+    lookup(v, &aliases).template(&params(v)).fill("", rows)
+}
+
+/// A table of a lookup, as itself and as its changed rows.
+#[derive(Debug, Clone, PartialEq)]
+struct Part {
+    alias: usize,
+    /// Its lookups use [`ViewPlan::lookup_where`].
+    weak: bool,
+    table: String,
+    rows: Template,
+}
+
+/// The lookup of every set of changed tables ([`lookup`]) in one template, as long as the
+/// statement: what a table and a semi-join look like depends on no other one.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Lookup {
+    head: String,
+    from: Vec<Part>,
+    own_where: Option<String>,
+    weak_where: Option<String>,
+    /// Per semi-join its tables, and the subquery they go into.
+    semis: Vec<(Vec<Part>, Template)>,
+}
+
+impl Lookup {
+    fn of(v: &ViewPlan) -> Lookup {
+        let params = params(v);
+        let part = |alias: usize, before: &str, table: String, rows: Template| Part {
+            alias,
+            weak: v.aliases[alias].lookup_where,
+            table: format!("{before}{table}"),
+            rows: rows.after(before),
+        };
+        let own = v.select();
+        let mut from = Vec::new();
+        let at = |pos| {
+            v.aliases
+                .iter()
+                .position(|a| a.pos == pos && a.semi.is_none())
+        };
+        for (t, twj) in own.from.iter().enumerate() {
+            let a = at((t, None)).expect("every table of the FROM clause is an alias");
+            from.push(part(
+                a,
+                if t == 0 { "" } else { ", " },
+                twj.relation.to_string(),
+                template(&changed(v, a), &params),
+            ));
+            for (j, join) in twj.joins.iter().enumerate() {
+                let a = at((t, Some(j))).expect("every table of the FROM clause is an alias");
+                from.push(part(
+                    a,
+                    " ",
+                    join.to_string(),
+                    template(&joined(join, changed(v, a)), &params),
+                ));
+            }
+        }
+        let semis = v.semis.iter().map(|s| {
+            let parts = s.aliases.clone().map(|a| {
+                let before = if a == s.aliases.start { "" } else { ", " };
+                let rows = template(&changed(v, a), &params);
+                part(a, before, own_table(v, a).to_string(), rows)
+            });
+            let place = Ident::new(keys_place().to_string());
+            let tables = table_factor(ObjectName(vec![ObjectNamePart::Identifier(place)]), None);
+            let around = template(&semi(s.on.as_ref(), vec![tables]), &[]);
+            (parts.collect(), around)
+        });
+        Lookup {
+            head: format!("{} FROM ", units_of(v, vec![], None).query),
+            from,
+            own_where: own.selection.as_ref().map(Expr::to_string),
+            weak_where: v.lookup_where.as_deref().map(Expr::to_string),
+            semis: semis.collect(),
+        }
+    }
+
+    /// The statement for `set`, (alias, number of changed rows) each, and the order in which
+    /// those rows stand in it: the order of their parameters. A one-row key set occurs twice in
+    /// `order`, matching the two identical derived rows emitted by `Template::write`.
+    ///
+    /// Cost (guard R3): per chunk/statement, O(P*Q + S) template work, where P is the plan's
+    /// table/join/semi-join count, Q is this statement's changed-alias set (Q <= P), and S is the
+    /// fixed printed plan statement. The walks are bounded by those plan-time sizes; emitted rows
+    /// are bounded by the caller's query_chunk/MAX_FILTER_PARAMS chunk bound. It allocates the SQL
+    /// string and parameter-order vector (O(P + Q) entries plus emitted row text), and issues no
+    /// query itself; its caller executes one source query per returned statement.
+    pub(crate) fn fill(&self, set: &[(usize, usize)]) -> (String, Vec<usize>) {
+        let (mut sql, mut order) = (self.head.clone(), Vec::with_capacity(set.len()));
+        let given = |p: &Part| set.iter().position(|(a, _)| *a == p.alias);
+        let mut weak = false;
+        let mut put = |sql: &mut String, p: &Part| match given(p) {
+            Some(k) => {
+                let rows = set[k].1;
+                p.rows.write(sql, "", |_| rows);
+                weak |= p.weak;
+                order.push(k);
+                if rows == 1 {
+                    // rows() emits two identical rows for one changed row. Keep the parameter
+                    // order aligned with those two rows; lookup keys are a set, so repeating the
+                    // key does not change the lookup's result.
+                    order.push(k);
+                }
+            }
+            None => sql.push_str(&p.table),
+        };
+        self.from.iter().for_each(|p| put(&mut sql, p));
+        let mut exists = String::new();
+        for (parts, around) in &self.semis {
+            if parts.iter().any(|p| given(p).is_some()) {
+                let mut tables = String::new();
+                parts.iter().for_each(|p| put(&mut tables, p));
+                exists.push_str(if exists.is_empty() { "" } else { " AND " });
+                around.write(&mut exists, &tables, |_| 1);
+            }
+        }
+        let w = if weak {
+            &self.weak_where
+        } else {
+            &self.own_where
+        };
+        match (w, exists.is_empty()) {
+            (Some(w), true) => sql.extend([" WHERE ", w]),
+            (Some(w), false) => sql.extend([" WHERE (", w, ") AND (", &exists, ")"]),
+            (None, true) => {}
+            (None, false) => sql.extend([" WHERE ", &exists]),
+        }
+        (sql, order)
+    }
+}
+
+#[cfg(test)]
+impl ViewPlan {
+    /// The lookup of the aliases of `rows`, each with a text in place of its derived table, and
+    /// the order of those in it.
+    pub(crate) fn lookup_sql_multi(&self, rows: &[(usize, String)]) -> (String, Vec<usize>) {
+        let set: Vec<(usize, usize)> = rows.iter().map(|(a, _)| (*a, 1)).collect();
+        let (mut sql, order) = self.sql.lookup.fill(&set);
+        for (a, text) in rows {
+            let table = template(&changed(self, *a), &params(self)).fill("", |_| 1);
+            let name = table.rsplit_once(" AS ").unwrap().1;
+            assert!(sql.contains(&table), "{table} in {sql}");
+            sql = sql.replacen(&table, &format!("{text} AS {name}"), 1);
+        }
+        (sql, order)
+    }
+
+    pub(crate) fn lookup_sql(&self, alias: usize, rows: &str) -> String {
+        self.lookup_sql_multi(&[(alias, rows.into())]).0
+    }
+}

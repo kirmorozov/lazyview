@@ -1,5 +1,5 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
-use crate::accumulate::{self, ViewDirty};
+use crate::accumulate::{self, KeySet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::cascade;
@@ -290,12 +290,16 @@ impl Engine {
         // Building again: views waiting for this one no longer show its error.
         let unblocked =
             self.slots[idx].error.take().is_some() | self.slots[idx].blocked.take().is_some();
-        let mut dirty = ViewDirty::for_plan(&plan);
-        if plan.branches.is_none() && plan.cascades.iter().any(|c| c.map.is_some()) {
-            dirty.cache = cascade::Cache::seeding();
-        }
         self.slots[idx].next = Some(Next {
-            dirty,
+            dirty: ViewDirty {
+                images: vec![KeySet::default(); plan.aliases.len()],
+                cache: if plan.cascades.iter().any(|c| c.map.is_some()) {
+                    cascade::Cache::seeding()
+                } else {
+                    cascade::Cache::default()
+                },
+                ..Default::default()
+            },
             plan,
             name,
             targets,
@@ -1164,7 +1168,7 @@ impl Engine {
         let catch_up = !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty();
         if catch_up {
             let pending: Vec<String> = n.targets.clone();
-            if self.sup.is_some() && n.plan.branches.is_none() {
+            if self.sup.is_some() {
                 // N-03 (review work list #9): the apply goes to a task of its own, the way the
                 // build and the swap already did. It owns the buffer, the lookback and the
                 // layout, dials its own source and target sessions, and reports on the build
@@ -1738,7 +1742,10 @@ impl Engine {
             info!(view = %n.name, targets = %swapped.join(","), "live");
         }
         // Changes that arrived after the buffered ones were applied (swap retries).
-        let mut live_dirty = ViewDirty::for_plan(&n.plan);
+        let mut live_dirty = ViewDirty {
+            images: vec![KeySet::default(); n.plan.aliases.len()],
+            ..Default::default()
+        };
         live_dirty.cache = std::mem::take(&mut n.dirty.cache);
         // The byte-budget bookkeeping belongs to the cache, so it moves with it (R-01);
         // `merge` below deliberately does not fold these (the `cache` rule).
@@ -2768,17 +2775,13 @@ pub(super) async fn build_task(
             }
         }
         let mut seed_gap = Vec::new();
-        let cache = if plan.branches.is_some() {
-            cascade::Cache::default()
-        } else {
-            on_source(
-                &src_peer,
-                every,
-                m,
-                seed_cache(&mut src, &plan, &mut seed_gap),
-            )
-            .await?
-        };
+        let cache = on_source(
+            &src_peer,
+            every,
+            m,
+            seed_cache(&mut src, &plan, &mut seed_gap),
+        )
+        .await?;
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -2837,7 +2840,6 @@ pub(super) async fn build_task(
                 mv::fill(
                     &mut src,
                     &src_peer,
-                    &plan,
                     &layout,
                     &mut bt,
                     &name,

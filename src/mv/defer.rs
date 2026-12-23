@@ -219,6 +219,7 @@ mod tests {
             primary,
             lineage: Vec::new(),
             epoch: Vec::new(),
+            reads: Default::default(),
             identity: if keyless { Vec::new() } else { vec![0] },
             partial: Vec::new(),
             key_budget: MY_KEY_BYTES,

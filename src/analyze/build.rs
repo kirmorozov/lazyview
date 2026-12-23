@@ -1,5 +1,7 @@
 use super::*;
-use super::{columns::*, expr::*, parse::*, plan::*, routes::*, vocab::*};
+use super::{columns::*, expr::*, follow::Statements, parse::*, plan::*, routes::*, vocab::*};
+use crate::analyzer::and_all;
+use crate::dialect::text;
 
 /// The legacy analyzer planning path. It remains the fallback for definitions for which the
 /// engine cannot build branch plans, and for the analyzer's own differential tests.
@@ -73,6 +75,16 @@ pub fn plan_block(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
+    plan_block_or_full(def, default_schema, tables, None)
+}
+
+/// [`plan_block`], or the full plan of the statement for the reason `why_full`.
+pub(crate) fn plan_block_or_full(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    why_full: Option<&str>,
+) -> Result<ViewPlan> {
     let schema = def
         .schema
         .clone()
@@ -127,18 +139,17 @@ pub fn plan_block(
         tables: watched,
         table_columns: columns,
         aliases: Vec::new(),
-        projection: Vec::new(),
-        from_sql: String::new(),
-        from_items: Vec::new(),
-        where_sql: None,
-        group_sql: None,
-        having_sql: None,
+        query: Box::new(def.query.clone()),
+        written: Vec::new(),
+        full_select: Some(full_select.clone()),
+        units: Vec::new(),
         unit_exprs: Vec::new(),
         unit_in_projection: Vec::new(),
-        full_select: full_select.clone(),
-        order_limit_sql: None,
-        window_sql: None,
-        lookup_where_sql: None,
+        lookup_where: None,
+        semis: Vec::new(),
+        sql: Statements::default(),
+        branches: None,
+        branch: None,
         alias_filters: Vec::new(),
         partial: PartialUnits::default(),
         presence: Vec::new(),
@@ -148,8 +159,6 @@ pub fn plan_block(
         edges: Vec::new(),
         unit_refs: Vec::new(),
         has_explicit_collate,
-        branches: None,
-        branch: None,
     };
     let full = |reason: &str| {
         let columns = read_columns(&def.query, &all_tables, tables);
@@ -166,6 +175,10 @@ pub fn plan_block(
             bases,
             columns,
         ));
+    }
+
+    if let Some(why) = why_full {
+        return Ok(full(why));
     }
 
     let mut query = def.query.clone();
@@ -425,7 +438,7 @@ pub fn plan_block(
     // Top-N rows are chosen by the ORDER BY: its columns (also of joined aliases, also as
     // aggregate inputs) are read columns, whether or not they are projected (L1).
     let order_usage = order_by.clone();
-    let top_n = top_n_limit.map(|l| format!("{}{l}", order_by.as_ref().unwrap()));
+    let top_n = top_n_limit;
     let (reason, has_agg, windows) = scan_exprs(select, def.family);
     if let Some(r) = reason {
         return Ok(full(&r));
@@ -753,7 +766,7 @@ pub fn plan_block(
     // (a superset of the affected units) and the refresh evaluates it. Such a table is traced
     // by lookups for both images: rows it stops hiding were never materialized (no lineage).
     let mut weak: Vec<usize> = Vec::new();
-    let mut lookup_where: Option<Vec<String>> = None;
+    let mut lookup_where: Option<Expr> = None;
     if let Some(w) = &select.selection {
         let mut cs = Vec::new();
         conjuncts(w, &mut cs);
@@ -768,10 +781,10 @@ pub fn plan_block(
                         }
                     }
                 } else {
-                    kept.push(format!("({c})"));
+                    kept.push(Expr::Nested(Box::new(c.clone())));
                 }
             }
-            lookup_where = Some(kept);
+            lookup_where = and_all(kept);
         }
     }
     // JSON unit keys, asked of the family this block is planned for (PR S4e). The two refusals
@@ -842,12 +855,6 @@ pub fn plan_block(
         })
         .collect();
 
-    let from_sql = select
-        .from
-        .iter()
-        .map(|t| t.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
     let mut alias_plans = Vec::new();
     for (ai, (n, t)) in aliases.iter().enumerate() {
         let direct_unit = if unit_cols.is_empty() || unit_cols.iter().any(|u| u.is_none()) {
@@ -876,7 +883,6 @@ pub fn plan_block(
         let image_cols: Vec<usize> = (0..t.columns.len())
             .filter(|&c| membership[ai][c])
             .collect();
-        let subst_from = render_substituted_from(&select.from, alias_pos[ai], n)?;
         alias_plans.push(AliasPlan {
             name: n.clone(),
             table: t.clone(),
@@ -884,7 +890,6 @@ pub fn plan_block(
             membership: membership[ai].clone(),
             direct_unit,
             image_cols,
-            subst_from,
             pos: alias_pos[ai],
             semi: None,
             lookup_where: weak.contains(&ai),
@@ -925,19 +930,20 @@ pub fn plan_block(
             for &c in &key {
                 a.referenced[c] = true;
             }
+            let keys: Vec<Expr> = key
+                .iter()
+                .map(|&c| {
+                    Expr::CompoundIdentifier(vec![
+                        qident(&a.name),
+                        qident(&a.table.columns[c].name),
+                    ])
+                })
+                .collect();
             lineage.push(LineageKey {
                 alias: ai,
                 cols: (0..key.len()).map(|j| format!("_lv_a{ai}_pk{j}")).collect(),
-                exprs: key
-                    .iter()
-                    .map(|&c| {
-                        Expr::CompoundIdentifier(vec![
-                            qident(&a.name),
-                            qident(&a.table.columns[c].name),
-                        ])
-                        .to_string()
-                    })
-                    .collect(),
+                exprs: keys.iter().map(Expr::to_string).collect(),
+                keys,
             });
             a.image_cols = key;
         }
@@ -1125,7 +1131,6 @@ pub fn plan_block(
             direct_unit: None,
             image_cols: Vec::new(),
             // Not in FROM: never looked up (one unit, recomputed).
-            subst_from: (String::new(), String::new()),
             pos: (usize::MAX, None),
             semi: None,
             lookup_where: false,
@@ -1149,25 +1154,37 @@ pub fn plan_block(
             &alias_plans[0],
         );
     }
-    let window_sql = if select.named_window.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "WINDOW {}",
-            select
-                .named_window
-                .iter()
-                .map(|w| w.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-    };
     // The statement as the lookups see it: a VIRTUAL column's inlined form carries a `COLLATE` of
     // its own too, so this only adds to what the definition as written already had.
     let has_explicit_collate = has_explicit_collate
         || has_collate(&*select)
         || order_usage.as_ref().is_some_and(has_collate);
-    Ok(ViewPlan {
+    // Unaliased expressions as written: the server names the column after the text (or
+    // `Name_exp_<n>`, or a unique variant of a duplicate), as for the real view.
+    let written = select
+        .projection
+        .iter()
+        .zip(&item_sql)
+        .map(|(item, src)| match item {
+            SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => None,
+            SelectItem::UnnamedExpr(_) => src.map(str::to_string),
+            _ => None,
+        })
+        .collect();
+    let mut body = text::select(
+        select.projection.clone(),
+        select.from.clone(),
+        select.selection.clone(),
+    );
+    body.group_by = GroupByExpr::Expressions(group_exprs, vec![]);
+    body.having = select.having.clone();
+    body.named_window = select.named_window.clone();
+    let mut view = text::query(SetExpr::Select(Box::new(body)));
+    if top_n.is_some() {
+        view.order_by = order_by;
+        view.limit_clause = top_n;
+    }
+    let mut plan = ViewPlan {
         family: def.family,
         schema,
         name: def.name.clone(),
@@ -1175,44 +1192,14 @@ pub fn plan_block(
         mode,
         table_columns: vec![None; all_tables.len()],
         tables: all_tables.clone(),
-        projection: select
-            .projection
-            .iter()
-            .zip(&item_sql)
-            .map(|(p, src)| match (p, src) {
-                // Unaliased expressions as written: the server names the column after the text
-                // (or `Name_exp_<n>`, or a unique variant of a duplicate), as for the real view.
-                (SelectItem::UnnamedExpr(e), Some(src))
-                    if !matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) =>
-                {
-                    src.to_string()
-                }
-                _ => p.to_string(),
-            })
-            .collect(),
-        from_sql,
-        from_items: select.from.clone(),
-        where_sql: select.selection.as_ref().map(|e| e.to_string()),
-        group_sql: if group_exprs.is_empty() {
-            None
-        } else {
-            Some(
-                group_exprs
-                    .iter()
-                    .map(|e| e.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-        },
-        having_sql: select.having.as_ref().map(|e| e.to_string()),
+        query: Box::new(view),
+        written,
+        full_select: None,
+        units: unit_refs,
         unit_exprs,
         unit_in_projection,
-        full_select: query.to_string(),
-        order_limit_sql: top_n,
-        window_sql,
-        lookup_where_sql: lookup_where
-            .map(|w| w.join(" AND "))
-            .filter(|w| !w.is_empty()),
+        lookup_where: lookup_where.map(Box::new),
+        semis: Vec::new(),
         alias_filters,
         partial,
         presence,
@@ -1224,9 +1211,12 @@ pub fn plan_block(
         edges,
         unit_refs: unit_refs_cols,
         has_explicit_collate,
+        sql: Statements::default(),
         branches: None,
         branch: None,
-    })
+    };
+    plan.sql = Statements::of(&plan);
+    Ok(plan)
 }
 
 /// Marks each mapped cascade route whose children the refresh can NAME from the materialized
@@ -1456,63 +1446,4 @@ pub(crate) fn expand_star_over_using(
     }
     select.projection = projection;
     Ok(true)
-}
-
-fn render_substituted_from(
-    from: &[TableWithJoins],
-    pos: (usize, Option<usize>),
-    alias: &str,
-) -> Result<(String, String)> {
-    let mut from = from.to_vec();
-    substitute_factor(&mut from, pos, alias, SUBST_MARKER);
-    let s = from
-        .iter()
-        .map(|t| t.to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    // `substitute_factor` placed the marker just above: a missing one is a bug.
-    debug_assert!(s.contains(SUBST_MARKER), "substitution marker missing");
-    let (a, b) = s
-        .split_once(SUBST_MARKER)
-        .expect("internal: substitution marker missing");
-    Ok((a.to_string(), b.to_string()))
-}
-
-/// Replaces the table at `pos` by a placeholder table `marker` (keeping the alias). Only rows
-/// that actually match the substituted rows are affected by them, so a LEFT JOIN of that table
-/// becomes an inner join (the refresh of the units recomputes any NULL extension).
-pub(crate) fn substitute_factor(
-    from: &mut [TableWithJoins],
-    pos: (usize, Option<usize>),
-    alias: &str,
-    marker: &str,
-) {
-    let marker = TableFactor::Table {
-        name: ObjectName(vec![ObjectNamePart::Identifier(Ident::new(marker))]),
-        alias: Some(TableAlias {
-            explicit: true,
-            name: qident(alias),
-            columns: vec![],
-            at: None,
-        }),
-        args: None,
-        with_hints: vec![],
-        version: None,
-        with_ordinality: false,
-        partitions: vec![],
-        json_path: None,
-        sample: None,
-        index_directives: vec![],
-        inheritance: None,
-    };
-    match pos {
-        (t, None) => from[t].relation = marker,
-        (t, Some(j)) => {
-            let join = &mut from[t].joins[j];
-            join.relation = marker;
-            if let JoinOperator::Left(c) | JoinOperator::LeftOuter(c) = &join.join_operator {
-                join.join_operator = JoinOperator::Join(c.clone());
-            }
-        }
-    }
 }

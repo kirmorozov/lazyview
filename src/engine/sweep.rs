@@ -358,12 +358,12 @@ pub(crate) fn whole_read_reason(plan: &ViewPlan, layout: &Layout) -> Option<Whol
     if plan.unit_exprs.is_empty() {
         return Some(WholeReason::NoUnits);
     }
-    if plan.window_sql.is_some()
-        && (!matches!(plan.mode, Mode::Grouped) || plan.having_sql.is_some())
+    if plan.named_windows()
+        && (!matches!(plan.mode, Mode::Grouped) || plan.select().having.is_some())
     {
         return Some(WholeReason::Window);
     }
-    if plan.order_limit_sql.is_some() {
+    if plan.top_n() {
         return Some(WholeReason::OrderLimit);
     }
     if layout.unit_pos.len() != plan.unit_exprs.len() {
@@ -424,7 +424,7 @@ pub(crate) fn pool_permits(read_max: usize, mut target_maxes: impl Iterator<Item
 /// unsupervised arm's read, and the biggest op of the run on the supervised one, which for a run that
 /// read the view whole IS the whole view (`Outcome::max_chunk_rows`).
 pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize, said: &mut bool) {
-    if *said || !(matches!(plan.mode, Mode::Global) && plan.window_sql.is_some() && rows > chunk) {
+    if *said || !(matches!(plan.mode, Mode::Global) && plan.named_windows() && rows > chunk) {
         return;
     }
     *said = true;
