@@ -877,15 +877,13 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
             Err(why) => {
                 warn!(view = %plan.name, table = %t.name, reason = %why,
                     "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
-                dirty.derive[site].clear();
+                dirty.clear_derive(site);
                 dirty.rebuild = true;
                 continue;
             }
         };
         let per = (MAX_FILTER_PARAMS / d.cols.len().max(1)).clamp(1, r.query_chunk());
-        let mut rows: Vec<Key> = std::mem::take(&mut dirty.derive[site])
-            .into_iter()
-            .collect();
+        let mut rows: Vec<Key> = dirty.take_derive(site);
         while !rows.is_empty() {
             let from = rows.len() - rows.len().min(per);
             let chunk = &rows[from..];
@@ -893,7 +891,7 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
             let out = match r.source(sql, params).await {
                 Ok(out) => out,
                 Err(e) => {
-                    dirty.derive[site].extend(rows);
+                    dirty.extend_derive(site, rows);
                     return Err(e.context(format!(
                         "computing the generated values of `{}` for view `{}`",
                         t.name, plan.name
@@ -904,13 +902,10 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                 let key: Key = row.unwrap().into_iter().map(Datum::from_value).collect();
                 match sink {
                     accumulate::DeriveSink::Units => {
-                        dirty.units.insert(key);
+                        dirty.insert_unit(key);
                     }
                     accumulate::DeriveSink::Images(a) => {
-                        if dirty.images.len() <= a {
-                            dirty.images.resize(plan.aliases.len(), KeySet::default());
-                        }
-                        dirty.images[a].insert(key);
+                        dirty.insert_image(a, key);
                     }
                 }
             }

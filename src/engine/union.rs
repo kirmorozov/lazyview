@@ -49,12 +49,7 @@ impl Engine {
             if !has_work {
                 continue;
             }
-            dirty.invalidate_branch(b);
-            let mut bd = dirty
-                .branches
-                .get_mut(b)
-                .map(std::mem::take)
-                .unwrap_or_default();
+            let mut bd = dirty.take_branch(b);
             // An unknown branch trace is answered by a fresh read of that branch, never by
             // another branch's units and never by the synthetic plan's rebuild flag.
             if bd.rebuild {
@@ -237,6 +232,9 @@ impl Engine {
             // A failed target still owes a fresh copy of this branch, not another branch.
             dirty.all = true;
         }
+        // The assignments above are a bulk refresh boundary; rebalance once rather than walking
+        // the dirty collections on every subsequent flush check.
+        dirty.rebalance();
         Ok(out)
     }
 }

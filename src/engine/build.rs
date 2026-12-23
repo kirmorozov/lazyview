@@ -3400,7 +3400,7 @@ pub(super) mod tests {
 
         let mut l = live(&p, false, Some(pos("binlog.000002", 7)));
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         l.take_back(owed, Some(at.clone()));
         assert_eq!(
             l.since,
@@ -3408,7 +3408,7 @@ pub(super) mod tests {
             "the version's older position stands: it is owed something even earlier"
         );
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         let mut l = live(&p, false, Some(at.clone()));
         l.take_back(owed, Some(pos("binlog.000001", 5)));
         assert_eq!(
@@ -3514,10 +3514,10 @@ pub(super) mod tests {
         // 5:500. The reader fed that change to BOTH versions — `rebuild_routes` gives a table's rows to
         // the live version and to the one in flight — which is the premise the abandonment leans on.
         let mut l = live(&p, false, Some(owed.clone()));
-        l.dirty.units.insert_int(7);
+        l.dirty.insert_unit_int(7);
         let mut n = next(&p, pos("binlog.000006", 600), Some(owed.clone()));
         n.generation = 41;
-        n.dirty.units.insert_int(7);
+        n.dirty.insert_unit_int(7);
         let mut slots = [slot(Some(l), Some(n))];
 
         // The source DDL's re-plan, as `replan_slot(freeze)` + `start_next` leave the slot: the live

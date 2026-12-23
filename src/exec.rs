@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::access::{self, AccessPlan, Hop, Occurrence, Path, Route, Via};
-use crate::accumulate::{UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{UnitChunk, ViewDirty};
 use crate::analyze::{MapPlan, ViewPlan};
 use crate::binlog::Position;
 
@@ -1021,21 +1021,18 @@ impl Dedup {
         let mut hops = Vec::new();
         for (s, set) in chunk.ids {
             if s == SpaceId::FULL {
-                dirty.units.extend(set.into());
+                dirty.extend_units(set.into());
             } else {
                 let k = s.index() - 1;
-                dirty
-                    .partial
-                    .resize_with(plan.partial.sets.len(), UnitSet::default);
-                dirty.partial[k].extend(set.into());
+                dirty.extend_partial(k, set.into());
             }
         }
         for item in chunk.items {
             match item {
                 Item::Hop { hop, link } => hops.push((hop, link)),
                 Item::Presence { index, value, hold } => match hold {
-                    true => dirty.holds.push((index, value)),
-                    false => dirty.marks.push((index, value)),
+                    true => dirty.push_hold((index, value)),
+                    false => dirty.push_mark((index, value)),
                 },
                 Item::User(n) => match n {},
             }
@@ -1137,7 +1134,7 @@ impl Dedup {
             };
             if hop.positions.len() == plan.unit_exprs.len() {
                 for (_, key) in answers {
-                    added += u64::from(dirty.units.insert(key.parts()));
+                    added += u64::from(dirty.insert_unit(key.parts()));
                 }
             } else {
                 let k = plan
@@ -1146,11 +1143,8 @@ impl Dedup {
                     .iter()
                     .position(|s| *s == hop.positions)
                     .expect("a hop gives the unit positions of a partial set (6A)");
-                dirty
-                    .partial
-                    .resize_with(plan.partial.sets.len(), UnitSet::default);
                 for (_, key) in answers {
-                    added += u64::from(dirty.partial[k].insert(key.parts()));
+                    added += u64::from(dirty.insert_partial(k, key.parts()));
                 }
             }
         }

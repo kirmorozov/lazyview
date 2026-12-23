@@ -30,6 +30,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use crate::accumulate::KeySet;
 use crate::binlog::Position;
@@ -40,9 +41,11 @@ pub struct Lookback {
     /// A UNION ALL branch's independent lookback. Ordinary plans leave this empty; the synthetic
     /// plan keeps one entry per branch so aliases and remembered images are never mixed.
     branches: Vec<Lookback>,
-    /// Cached total, invalidated by every mutation of this lookback or one of its branches.
-    /// `usize::MAX` is the empty-cache sentinel; atomics keep engine futures `Send + Sync`.
-    key_count_cache: AtomicUsize,
+    /// Running total shared by this lookback and its branches. The root reads it in O(1); branch
+    /// mutations add or subtract at the mutation site rather than invalidating a recursive cache.
+    key_count: Arc<AtomicUsize>,
+    /// Whether this node is the root whose shared total is its own subtree total.
+    shared_root: bool,
 }
 
 impl Default for Lookback {
@@ -50,7 +53,8 @@ impl Default for Lookback {
         Self {
             held: Vec::new(),
             branches: Vec::new(),
-            key_count_cache: AtomicUsize::new(usize::MAX),
+            key_count: Arc::new(AtomicUsize::new(0)),
+            shared_root: true,
         }
     }
 }
@@ -125,6 +129,18 @@ impl Lookback {
         Combinations { all, with, fresh }
     }
 
+    fn ensure_branches(&mut self, count: usize) {
+        if self.branches.len() < count {
+            let first = self.branches.len();
+            self.branches.resize_with(count, Lookback::default);
+            let counter = self.key_count.clone();
+            for branch in &mut self.branches[first..] {
+                branch.key_count = counter.clone();
+                branch.shared_root = false;
+            }
+        }
+    }
+
     /// Remembers the new `images` of `aliases`, looked up against a state in which every visible
     /// change is before `until`; `from` is the replay position of the oldest change among them.
     pub fn remember(
@@ -134,14 +150,17 @@ impl Lookback {
         aliases: &[usize],
         images: &[KeySet],
     ) {
-        self.key_count_cache.store(usize::MAX, Ordering::Relaxed);
         // Same-plan alias validity is the caller's invariant: every alias indexes `images`.
         debug_assert!(aliases.iter().all(|&a| a < images.len()));
         let mut kept = vec![KeySet::default(); images.len()];
         for &a in aliases {
             kept[a] = images[a].clone();
         }
-        if kept.iter().any(|s| !s.is_empty()) {
+        let added = kept.iter().map(|s| s.len()).sum::<usize>();
+        if added != 0 {
+            self.key_count.fetch_add(added, Ordering::Relaxed);
+            #[cfg(test)]
+            work::visit(added);
             self.held.push(Held {
                 until,
                 from,
@@ -152,10 +171,7 @@ impl Lookback {
 
     /// The independent lookback of UNION ALL branch `branch`, creating it on first use.
     pub fn branch_mut(&mut self, branch: usize) -> &mut Lookback {
-        self.key_count_cache.store(usize::MAX, Ordering::Relaxed);
-        if self.branches.len() <= branch {
-            self.branches.resize_with(branch + 1, Lookback::default);
-        }
+        self.ensure_branches(branch + 1);
         &mut self.branches[branch]
     }
 
@@ -163,8 +179,17 @@ impl Lookback {
     /// change they could see has been combined with them. UNION branches prune independently;
     /// their vector positions stay stable because they are branch numbers, not a heap of entries.
     pub fn prune(&mut self, read: &Position) {
-        self.key_count_cache.store(usize::MAX, Ordering::Relaxed);
-        self.held.retain(|h| h.until > *read);
+        let counter = self.key_count.clone();
+        self.held.retain(|h| {
+            let keep = h.until > *read;
+            if !keep {
+                let removed = h.images.iter().map(HashSet::len).sum::<usize>();
+                counter.fetch_sub(removed, Ordering::Relaxed);
+                #[cfg(test)]
+                work::visit(removed);
+            }
+            keep
+        });
         for branch in &mut self.branches {
             branch.prune(read);
         }
@@ -180,41 +205,64 @@ impl Lookback {
             .min()
     }
 
-    pub fn key_count(&self) -> usize {
-        let cached = self.key_count_cache.load(Ordering::Relaxed);
-        if cached != usize::MAX {
-            return cached;
-        }
-        // One walk after a mutation, then O(1) for repeated floor/stat checks. The walk is
-        // bounded by remembered images plus analyzer branches, never by source rows.
-        let count = self
-            .held
+    fn recounted(&self) -> usize {
+        self.held
             .iter()
             .map(|h| h.images.iter().map(HashSet::len).sum::<usize>())
             .sum::<usize>()
-            + self.branches.iter().map(Lookback::key_count).sum::<usize>();
-        self.key_count_cache.store(count, Ordering::Relaxed);
+            + self.branches.iter().map(Lookback::recounted).sum::<usize>()
+    }
+
+    pub fn key_count(&self) -> usize {
+        if !self.shared_root {
+            return self.recounted();
+        }
+        let count = self.key_count.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(count, self.recounted());
         count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.branches.iter().all(Lookback::is_empty)
+        self.key_count() == 0
+    }
+
+    /// Moves entries without changing the running total. `extend` has already added the incoming
+    /// subtree's count once; this recursive merge only links newly created branch nodes.
+    fn merge_entries(&mut self, other: Lookback) {
+        self.held.extend(other.held);
+        if !other.branches.is_empty() {
+            self.ensure_branches(other.branches.len());
+            for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
+                mine.merge_entries(theirs);
+            }
+        }
     }
 
     /// Adds `other`'s entries (a new target joined the live version). Branch entries merge by
     /// branch number: appending a second vector would make branch numbers ambiguous.
     pub fn extend(&mut self, other: Lookback) {
-        self.key_count_cache.store(usize::MAX, Ordering::Relaxed);
-        let Lookback { held, branches, .. } = other;
-        self.held.extend(held);
-        if !branches.is_empty() {
-            if self.branches.len() < branches.len() {
-                self.branches.resize_with(branches.len(), Lookback::default);
-            }
-            for (mine, theirs) in self.branches.iter_mut().zip(branches) {
-                mine.extend(theirs);
-            }
-        }
+        let added = other.recounted();
+        self.key_count.fetch_add(added, Ordering::Relaxed);
+        self.merge_entries(other);
+    }
+}
+
+/// Test-only count of remembered or pruned image keys. Recounts in debug assertions do not use it.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn visit(n: usize) {
+        VISITED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    pub(crate) fn take() -> u64 {
+        VISITED.with(|v| v.replace(0))
     }
 }
 
@@ -313,20 +361,32 @@ mod tests {
 
     #[test]
     fn union_lookback_key_count_is_cached_at_two_sizes() {
-        for (branches, keys) in [(1usize, 1usize), (10, 10)] {
+        use std::hint::black_box;
+
+        for size in [1_000usize, 10_000] {
             let mut lb = Lookback::default();
-            for b in 0..branches {
-                for k in 0..keys {
-                    lb.branch_mut(b).remember(
-                        pos(1_000 + b as u64),
-                        pos(100 + k as u64),
-                        &[0],
-                        &imgs(&[&[k as i64]]),
-                    );
-                }
+            work::take();
+            for k in 0..size {
+                lb.branch_mut(0).remember(
+                    pos(1_000 + k as u64),
+                    pos(100 + k as u64),
+                    &[0],
+                    &imgs(&[&[k as i64]]),
+                );
             }
-            assert_eq!(lb.key_count(), branches * keys);
-            assert_eq!(lb.key_count(), branches * keys);
+            assert_eq!(work::take(), size as u64, "remembered keys at {size}");
+            assert_eq!(lb.key_count(), size);
+            work::take();
+            for _ in 0..10 {
+                black_box(lb.key_count());
+            }
+            assert_eq!(work::take(), 0, "key checks walked images at {size}");
+
+            work::take();
+            lb.prune(&pos(u64::MAX));
+            assert_eq!(work::take(), size as u64, "pruned keys at {size}");
+            assert_eq!(lb.key_count(), 0);
+            assert!(lb.is_empty());
         }
     }
 }

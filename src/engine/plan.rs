@@ -835,13 +835,16 @@ pub(super) mod tests {
 
     #[test]
     fn union_pending_counts_are_independent_at_two_sizes() {
+        use crate::accumulate::dirty_work;
         use crate::catalog::test_catalog::wide_catalog;
         use crate::datum::Datum;
+        use std::hint::black_box;
 
-        for branches in [2usize, 10] {
+        const BRANCHES: usize = 2;
+        for size in [1_000usize, 10_000] {
             let sql = format!(
                 "CREATE VIEW v AS {}",
-                (0..branches)
+                (0..BRANCHES)
                     .map(|i| format!("SELECT id FROM orders WHERE id > {i}"))
                     .collect::<Vec<_>>()
                     .join(" UNION ALL ")
@@ -850,16 +853,29 @@ pub(super) mod tests {
             let plan = crate::analyze::plan(&def, "db", &wide_catalog()).unwrap();
             assert!(plan.branches.is_some(), "{sql}");
             let mut dirty = ViewDirty::for_plan(&plan);
-            for b in 0..branches {
-                dirty
-                    .branch_mut(b, 0)
-                    .mark(vec![Datum::Int(b as i64)].into());
+            dirty_work::take();
+            for b in 0..BRANCHES {
+                for k in 0..size / BRANCHES {
+                    dirty.branch_mut(b, 0).mark(vec![Datum::Int(k as i64)].into());
+                }
             }
-            assert_eq!(pending_ids(&dirty, &plan), branches as u64);
-            // A second check is served by the per-branch cache, not another recursive walk.
-            assert_eq!(pending_ids(&dirty, &plan), branches as u64);
-            dirty.branch_mut(0, 0).mark(vec![Datum::Int(999)].into());
-            assert_eq!(pending_ids(&dirty, &plan), branches as u64 + 1);
+            assert_eq!(
+                dirty_work::take(),
+                size as u64,
+                "one visited key per inserted pending id at {size}"
+            );
+            assert_eq!(pending_ids(&dirty, &plan), size as u64);
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(pending_ids(&dirty, &plan));
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "pending checks walked keys at {size}"
+            );
+            dirty.branch_mut(0, 0).mark(vec![Datum::Int(999_999)].into());
+            assert_eq!(pending_ids(&dirty, &plan), size as u64 + 1);
         }
 
         let def = crate::analyze::parse_definition(

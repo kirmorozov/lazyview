@@ -1,7 +1,8 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, KeySet, UnitSet, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, ViewDirty,
 };
+pub(super) use crate::accumulate::{INT_KEY_BYTES, KEY_BYTES};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::catalog::TableRef;
@@ -268,12 +269,6 @@ pub(super) const DRAIN_MAX_EVENTS: usize = 100_000;
 
 /// Queue slots kept once a drained queue is empty again (a larger queue is shrunk to this).
 pub(super) const DRAIN_KEEP_SLOTS: usize = 1024;
-
-/// Estimated memory of one buffered integer id, and of any other key, row image or mark (hash
-/// slot, boxed datums and a short value; wide images count low).
-pub(super) const INT_KEY_BYTES: usize = 16;
-
-pub(super) const KEY_BYTES: usize = 96;
 
 impl SourceClock {
     /// The source's clock, right now: the local clock shifted by the measured offset (so a
@@ -3078,6 +3073,11 @@ impl Engine {
     }
 
     /// Routes that need no row image: any row marks the version stale.
+    ///
+    /// Cost (guard R3): one scan of `route` per non-row event, bounded by the plan-time route list;
+    /// each `Any` route does one version lookup and, for a UNION, at most one branch-buffer grow per
+    /// analyzer branch. No row collection is walked or allocated here; `first_dirty` reads the clock
+    /// only while it is unset.
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
         for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
             if let Some((plan, d, s)) = self.version_of(*r) {
@@ -3101,6 +3101,11 @@ impl Engine {
 
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
     /// where a replay re-reads the row (the start of its transaction).
+    ///
+    /// Cost (guard R3): the true bound is O(route) allocation and one route scan per rows event to
+    /// classify the blind routes, followed by O(rows × route) feed work. The route list is fixed at
+    /// plan time; no source-row-sized vector is built. Dirty-set growth is limited to the branches
+    /// actually fed, and each feed's key insertion is counted at its mutation site.
     pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         route: &[RouteT],
@@ -3493,14 +3498,8 @@ impl Engine {
             let bucket = if a.direct_unit.is_some() {
                 Bucket::Units
             } else if let Some((set, _)) = plan.partial_of(ai) {
-                if dirty.partial.len() <= set {
-                    dirty.partial.resize_with(set + 1, UnitSet::default);
-                }
                 Bucket::Partial(set)
             } else {
-                if dirty.images.len() <= ai {
-                    dirty.images.resize(plan.aliases.len(), KeySet::default());
-                }
                 Bucket::Images
             };
             for (row, side, want) in [(before, bits(0), has_b), (after, bits(1), has_a)] {
@@ -3520,11 +3519,11 @@ impl Engine {
                 match bucket {
                     Bucket::Units => dirty.mark(key),
                     Bucket::Partial(set) => {
-                        let fresh = dirty.partial[set].insert(key);
+                        let fresh = dirty.insert_partial(set, key);
                         dirty.tally.id(fresh);
                     }
                     Bucket::Images => {
-                        let fresh = dirty.images[ai].insert(key);
+                        let fresh = dirty.insert_image(ai, key);
                         dirty.tally.image(fresh);
                     }
                 }

@@ -1,7 +1,7 @@
 //! Buffered, de-duplicated change sets per view (hot path: hash/bitmap inserts only).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::sync::OnceLock;
 
@@ -437,7 +437,7 @@ fn or_join(parts: Vec<String>) -> String {
 /// totals, so an insert or removal in a branch updates the root aggregate without walking either
 /// the branch or the root. The link is weak: the parent owns the branch, never the other way round.
 #[derive(Debug, Default)]
-struct DirtyTotals {
+pub(crate) struct DirtyTotals {
     keys: AtomicUsize,
     bytes: AtomicUsize,
     pending: AtomicUsize,
@@ -490,6 +490,25 @@ impl DirtyTotals {
         if let Some(parent) = self.parent() {
             parent.adjust(keys, bytes, pending);
         }
+    }
+}
+
+/// Test-only count of entries visited by the counted dirty-buffer mutation helpers. The full
+/// recounts used by debug assertions deliberately do not call this counter.
+#[cfg(test)]
+pub(crate) mod dirty_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn visit(n: usize) {
+        VISITED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    pub(crate) fn take() -> u64 {
+        VISITED.with(|v| v.replace(0))
     }
 }
 
@@ -575,7 +594,7 @@ pub struct ViewDirty {
     /// Running totals for this subtree. Kept private: collection fields are mutated through the
     /// counted helpers below (or rebalanced after a bulk refresh), and debug builds check the
     /// totals against a full recount.
-    totals: Arc<DirtyTotals>,
+    pub(crate) totals: Arc<DirtyTotals>,
 }
 
 impl ViewDirty {
@@ -628,7 +647,7 @@ impl ViewDirty {
     /// The root aggregate loses exactly this subtree; the detached buffer keeps its own totals.
     pub(crate) fn take_branch(&mut self, branch: usize) -> ViewDirty {
         self.ensure_branches(branch + 1);
-        let mut out = std::mem::take(&mut self.branches[branch]);
+        let out = std::mem::take(&mut self.branches[branch]);
         let (keys, bytes, pending) = out.totals.values();
         self.totals.adjust(
             -(keys as isize),
@@ -776,13 +795,13 @@ impl ViewDirty {
     fn account_insert(&self, bytes: usize, pending: bool) {
         self.account(1, bytes as isize, isize::from(pending));
         #[cfg(test)]
-        work::visit(1);
+        dirty_work::visit(1);
     }
 
     fn account_remove(&self, bytes: usize, pending: bool) {
         self.account(-1, -(bytes as isize), -isize::from(pending));
         #[cfg(test)]
-        work::visit(1);
+        dirty_work::visit(1);
     }
 
     /// Counted mutation helpers keep the running totals exact at the point an entry comes or goes.
@@ -810,6 +829,50 @@ impl ViewDirty {
         new
     }
 
+    pub fn insert_partial(&mut self, set: usize, key: Key) -> bool {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let (new, bytes) = self.partial[set].insert_counted(key);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_partial_int(&mut self, set: usize, i: i64) -> bool {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let (new, bytes) = self.partial[set].insert_int_counted(i);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_partial_datum(&mut self, set: usize, d: Datum) -> bool {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let (new, bytes) = self.partial[set].insert_datum_counted(d);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn extend_partial(&mut self, set: usize, other: UnitSet) {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let visited = other.len();
+        let (keys, bytes) = self.partial[set].extend_counted(other);
+        self.account(keys as isize, bytes as isize, keys as isize);
+        #[cfg(test)]
+        dirty_work::visit(visited);
+    }
+
     pub fn remove_unit(&mut self, key: &Key) -> bool {
         let (removed, bytes) = self.units.remove_counted(key);
         if removed {
@@ -831,7 +894,7 @@ impl ViewDirty {
         let (keys, bytes) = self.units.extend_counted(other);
         self.account(keys as isize, bytes as isize, keys as isize);
         #[cfg(test)]
-        work::visit(visited);
+        dirty_work::visit(visited);
     }
 
     pub fn insert_image(&mut self, alias: usize, key: Key) -> bool {
@@ -865,8 +928,22 @@ impl ViewDirty {
         if n != 0 {
             self.account(-(n as isize), -((n * KEY_BYTES) as isize), 0);
             #[cfg(test)]
-            work::visit(n);
+            dirty_work::visit(n);
         }
+    }
+
+    pub fn take_derive(&mut self, site: usize) -> Vec<Key> {
+        let Some(set) = self.derive.get_mut(site) else {
+            return Vec::new();
+        };
+        let rows: Vec<Key> = std::mem::take(set).into_iter().collect();
+        let n = rows.len();
+        if n != 0 {
+            self.account(-(n as isize), -((n * KEY_BYTES) as isize), 0);
+            #[cfg(test)]
+            dirty_work::visit(n);
+        }
+        rows
     }
 
     pub fn extend_derive(&mut self, site: usize, rows: Vec<Key>) {
@@ -882,7 +959,7 @@ impl ViewDirty {
         if added != 0 {
             self.account(added as isize, (added * KEY_BYTES) as isize, 0);
             #[cfg(test)]
-            work::visit(added);
+            dirty_work::visit(added);
         }
     }
 
@@ -893,7 +970,7 @@ impl ViewDirty {
         if added != 0 {
             self.account(added as isize, (added * KEY_BYTES) as isize, 0);
             #[cfg(test)]
-            work::visit(added);
+            dirty_work::visit(added);
         }
     }
 
@@ -904,7 +981,7 @@ impl ViewDirty {
         if added != 0 {
             self.account(added as isize, (added * KEY_BYTES) as isize, 0);
             #[cfg(test)]
-            work::visit(added);
+            dirty_work::visit(added);
         }
     }
 
@@ -1008,6 +1085,33 @@ impl ViewDirty {
         if self.tally.cascade_short_images == 0 {
             self.tally.cascade_short_images = 1;
         }
+    }
+
+    /// Takes the whole buffer and leaves an empty one with the old rebuild flag. This is the
+    /// accounting counterpart of replacing a `ViewDirty` with `Default`: the old subtree is
+    /// detached, and a branch's parent aggregate is adjusted without a later recursive walk.
+    pub(crate) fn take_and_clear(&mut self) -> ViewDirty {
+        let rebuild = self.rebuild;
+        let rest = self.take();
+        self.images = Vec::new();
+        self.all = false;
+        self.rebuild = rebuild;
+        self.tally = Default::default();
+        self.cache = Default::default();
+        self.cache_bytes = Default::default();
+        self.cascade_budget_gap = Vec::new();
+        self.cascade_budget_events = 0;
+        self.gap_mark_all = 0;
+        rest
+    }
+
+    /// Clears a completed whole-refresh buffer while preserving its alias count and the requested
+    /// rebuild flag.
+    pub(crate) fn reset_after_whole_refresh(&mut self, rebuild: bool) {
+        let n = self.images.len();
+        let _old = self.take_and_clear();
+        self.images = vec![KeySet::default(); n];
+        self.rebuild = rebuild;
     }
 
     pub fn take(&mut self) -> ViewDirty {
@@ -1724,11 +1828,8 @@ fn buffer_derived(
     };
     let new = after.map(row);
     let old = before.map(row).filter(|o| keep_old(o, new.as_ref()));
-    if dirty.derive.len() <= site {
-        dirty.derive.resize(site + 1, KeySet::default());
-    }
     for k in [old, new].into_iter().flatten() {
-        let fresh = dirty.derive[site].insert(k);
+        let fresh = dirty.insert_derive(site, k);
         dirty.tally.image(fresh);
     }
     Fed::Recorded
@@ -1809,7 +1910,7 @@ pub(crate) fn feed_with_image(
             let new = after.map(datum);
             let old = before.map(datum).filter(|o| new.as_ref() != Some(o));
             for x in [old, new].into_iter().flatten() {
-                let fresh = dirty.units.insert_datum(x);
+                let fresh = dirty.insert_unit_datum(x);
                 dirty.tally.id(fresh);
             }
             return Fed::Recorded;
@@ -1835,16 +1936,13 @@ pub(crate) fn feed_with_image(
             "a partial unit column of `{}` has no slot: partial units never use a generated column",
             a.table.name
         );
-        if dirty.partial.len() <= set {
-            dirty.partial.resize_with(set + 1, UnitSet::default);
-        }
         if let [c] = cols[..] {
             // One-column partial unit: as above, but into the partial set.
             let datum = |row: RowImage<'_>| datum_at(row, image, c, &a.table.columns[c]);
             let new = after.map(datum);
             let old = before.map(datum).filter(|o| new.as_ref() != Some(o));
             for x in [old, new].into_iter().flatten() {
-                let fresh = dirty.partial[set].insert_datum(x);
+                let fresh = dirty.insert_partial_datum(set, x);
                 dirty.tally.id(fresh);
             }
             return Fed::Recorded;
@@ -1855,7 +1953,7 @@ pub(crate) fn feed_with_image(
             .map(|row| project(row, image, a, cols))
             .filter(|o| new.as_ref() != Some(o));
         for key in [old, new].into_iter().flatten() {
-            let fresh = dirty.partial[set].insert(key);
+            let fresh = dirty.insert_partial(set, key);
             dirty.tally.id(fresh);
         }
         return Fed::Recorded;
@@ -1889,21 +1987,18 @@ pub(crate) fn feed_with_image(
             |o, n| membership_changed || n != Some(o),
         );
     }
-    if dirty.images.len() <= alias {
-        dirty.images.resize(plan.aliases.len(), KeySet::default());
-    }
     let new = after.map(|af| project(af, image, a, &a.image_cols));
     if let Some(b) = before {
         // Also when only the image changed: a lineage image is the primary key, and the
         // materialized rows still carry the old one.
         let old = project(b, image, a, &a.image_cols);
         if membership_changed || new.as_ref() != Some(&old) {
-            let fresh = dirty.images[alias].insert(old);
+            let fresh = dirty.insert_image(alias, old);
             dirty.tally.image(fresh);
         }
     }
     if let Some(new) = new {
-        let fresh = dirty.images[alias].insert(new);
+        let fresh = dirty.insert_image(alias, new);
         dirty.tally.image(fresh);
     }
     Fed::Recorded
@@ -2103,25 +2198,16 @@ fn feed_derived_cascade(
                 .map(|(x, k)| (*k, x.clone()))
         };
         if let Some(m) = key(b) {
-            push_once(&mut dirty.marks, m);
+            dirty.push_mark(m);
             fed = Fed::Recorded;
         }
         if let Some(h) = new_key.and_then(key) {
-            push_once(&mut dirty.holds, h);
+            dirty.push_hold(h);
             fed = Fed::Recorded;
         }
     }
     if c.partial_from_parent.is_empty() {
         return fed;
-    }
-    let max = c
-        .partial_from_parent
-        .iter()
-        .map(|(s, _)| s + 1)
-        .max()
-        .unwrap_or(0);
-    if dirty.partial.len() < max {
-        dirty.partial.resize_with(max, UnitSet::default);
     }
     for (set, pcols) in &c.partial_from_parent {
         let key = |r: RowImage<'_>| -> Key { pcols.iter().map(|&p| datum(r, p)).collect() };
@@ -2133,7 +2219,7 @@ fn feed_derived_cascade(
             None => None,
         };
         for k in std::iter::once(key(b)).chain(new) {
-            let fresh = dirty.partial[*set].insert(k);
+            let fresh = dirty.insert_partial(*set, k);
             dirty.tally.id(fresh);
         }
     }
@@ -3875,8 +3961,7 @@ mod tests {
         // Buffered partial keys merge per set.
         let mut a = ViewDirty::for_aliases(1);
         let mut b = ViewDirty::for_aliases(1);
-        b.partial = vec![UnitSet::default(), UnitSet::default()];
-        b.partial[1].insert_int(3);
+        b.insert_partial_int(1, 3);
         assert!(a.is_empty() && !b.is_empty());
         a.merge(b);
         assert_eq!((a.partial.len(), a.key_count()), (2, 1));
@@ -5988,18 +6073,62 @@ mod tests {
     #[test]
     fn key_count_adds_every_buffered_kind() {
         let mut d = ViewDirty::for_aliases(2);
-        d.units.insert_int(1);
-        d.units.insert_int(2);
-        d.images[0].insert(vec![Datum::UInt(9)].into());
-        d.images[1].extend([vec![Datum::UInt(8)].into(), vec![Datum::UInt(7)].into()]);
+        d.insert_unit_int(1);
+        d.insert_unit_int(2);
+        d.insert_image(0, vec![Datum::UInt(9)].into());
+        d.insert_image(1, vec![Datum::UInt(8)].into());
+        d.insert_image(1, vec![Datum::UInt(7)].into());
         let mut p = UnitSet::default();
         p.insert_int(10);
-        d.partial.push(p);
-        d.marks.push((0, Datum::Int(5)));
-        d.marks.push((1, Datum::Int(6)));
-        d.holds.push((0, Datum::Int(7)));
+        d.extend_partial(0, p);
+        d.push_mark((0, Datum::Int(5)));
+        d.push_mark((1, Datum::Int(6)));
+        d.push_hold((0, Datum::Int(7)));
         assert_eq!(d.key_count(), 2 + 3 + 1 + 2 + 1);
         assert_eq!(ViewDirty::for_aliases(1).key_count(), 0);
+    }
+
+    /// Running key, byte and pending totals do not walk the dirty collections on a check. The
+    /// counted mutation work is one entry per inserted or removed key at both sizes; aggregate
+    /// reads add zero visited entries, including through a UNION branch's parent link.
+    #[test]
+    fn dirty_totals_have_constant_counted_work_at_two_sizes() {
+        use std::hint::black_box;
+
+        for size in [1_000usize, 10_000] {
+            let mut dirty = ViewDirty::for_aliases(0);
+            dirty_work::take();
+            for i in 0..size {
+                dirty.branch_mut(0, 0).insert_unit_int(i as i64);
+            }
+            assert_eq!(dirty_work::take(), size as u64, "inserts at {size}");
+            assert_eq!(dirty.key_count(), size);
+            assert_eq!(dirty.buffer_bytes(), size * INT_KEY_BYTES);
+            assert_eq!(dirty.pending_count(), size);
+
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(dirty.key_count());
+                black_box(dirty.buffer_bytes());
+                black_box(dirty.pending_count());
+                black_box(dirty.is_empty());
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "aggregate checks walked entries at {size}"
+            );
+
+            dirty_work::take();
+            for i in 0..size {
+                dirty.branch_mut(0, 0).remove_unit_int(i as i64);
+            }
+            assert_eq!(dirty_work::take(), size as u64, "removals at {size}");
+            assert_eq!(dirty.key_count(), 0);
+            assert_eq!(dirty.buffer_bytes(), 0);
+            assert_eq!(dirty.pending_count(), 0);
+            assert!(dirty.is_empty());
+        }
     }
 
     /// A failed refresh's buffer goes back: nothing lost or dropped, images grown to the
@@ -6010,12 +6139,12 @@ mod tests {
         let mut b = ViewDirty::for_aliases(4);
         let k11: Key = vec![Datum::UInt(11)].into();
         let k99: Key = vec![Datum::UInt(99)].into();
-        a.units.insert_int(1);
-        a.images[0].insert(k11.clone());
-        b.images[3].insert(k99.clone());
+        a.insert_unit_int(1);
+        a.insert_image(0, k11.clone());
+        b.insert_image(3, k99.clone());
         b.all = true;
         b.rebuild = true;
-        b.marks.push((0, Datum::Int(5)));
+        b.push_mark((0, Datum::Int(5)));
         a.merge(b);
         assert_eq!(a.images.len(), 4);
         assert!(a.images[0].contains(&k11));
@@ -6027,8 +6156,8 @@ mod tests {
         let mut c = ViewDirty::for_aliases(4);
         let mut d = ViewDirty::for_aliases(2);
         let k88: Key = vec![Datum::UInt(88)].into();
-        c.images[3].insert(k88.clone());
-        d.marks.push((0, Datum::Int(5)));
+        c.insert_image(3, k88.clone());
+        d.push_mark((0, Datum::Int(5)));
         c.merge(d);
         assert_eq!(c.images.len(), 4);
         assert!(c.images[3].contains(&k88));
@@ -6055,8 +6184,8 @@ mod tests {
     fn take_resets_the_buffer_and_back() {
         let mut d = ViewDirty::for_aliases(2);
         let k3: Key = vec![Datum::UInt(3)].into();
-        d.units.insert_int(1);
-        d.images[1].insert(k3.clone());
+        d.insert_unit_int(1);
+        d.insert_image(1, k3.clone());
         d.all = true;
         let taken = d.take();
         assert_eq!(taken.units.len(), 1);

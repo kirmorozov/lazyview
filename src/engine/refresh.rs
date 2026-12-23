@@ -1,5 +1,5 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
-use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
@@ -786,6 +786,11 @@ impl Engine {
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.
+    ///
+    /// Cost (guard R3): one pass over the refresh's target/failure lists and, for a UNION round,
+    /// one merge of its branch buffers. Both are bounded by the plan-time target and analyzer-branch
+    /// lists, never by source rows or pending keys; dirty key/byte/pending totals are O(1) cached
+    /// reads. Error reporting and statistics do not add a per-event collection walk.
     pub(super) async fn live_end(&mut self, i: usize, st: LiveRefresh, r: Result<Refreshed>) {
         let LiveRefresh {
             plan,
@@ -1234,13 +1239,7 @@ impl Engine {
                     // unit path once the sweep ends, so a completion never drops it as "subsumed"
                     // (the chunks read the source at *their* time, not at this round's).
                     if let Some(l) = self.slots[i].live.as_mut() {
-                        let rest = std::mem::replace(
-                            dirty,
-                            ViewDirty {
-                                rebuild: dirty.rebuild,
-                                ..Default::default()
-                            },
-                        );
+                        let rest = dirty.take_and_clear();
                         l.dirty.merge(rest);
                     }
                     return Ok(Refreshed {
@@ -1299,13 +1298,8 @@ impl Engine {
                         Err(e) => failed.push((t.clone(), e)),
                     }
                 }
-                let n = dirty.images.len();
                 let rebuild = dirty.rebuild;
-                *dirty = ViewDirty {
-                    images: vec![KeySet::default(); n],
-                    rebuild,
-                    ..Default::default()
-                };
+                dirty.reset_after_whole_refresh(rebuild);
                 // The whole read that the sweep could not serve: one answered whole-view ask.
                 self.slots[i].stats.whole_read();
                 return Ok(Refreshed {
@@ -1879,12 +1873,7 @@ pub(super) fn finish_refresh(
         // The whole-view read and apply of the run covered every buffered unit, so the
         // buffer clears with it (a failed target is retried as a whole refresh by
         // `retry_lag`); a pending rebuild survives, as on the unit path.
-        let n = dirty.images.len();
-        *dirty = ViewDirty {
-            images: vec![KeySet::default(); n],
-            rebuild: p.rebuild,
-            ..Default::default()
-        };
+        dirty.reset_after_whole_refresh(p.rebuild);
         return Ok(Refreshed {
             units: UnitSet::default(),
             partial: Vec::new(),
@@ -1909,19 +1898,14 @@ pub(super) fn finish_refresh(
 /// Empties `dirty` once its refresh is through (a pending rebuild stays) and returns the keys the
 /// refresh looked up in the materialized rows: they move, nothing is copied.
 fn take_looked_up(dirty: &mut ViewDirty, rebuild: bool) -> ViewDirty {
-    let n = dirty.images.len();
-    let done = std::mem::replace(
-        dirty,
-        ViewDirty {
-            images: vec![KeySet::default(); n],
-            rebuild,
-            ..Default::default()
-        },
-    );
-    ViewDirty {
+    let done = dirty.take();
+    dirty.rebuild = rebuild;
+    let mut looked_up = ViewDirty {
         images: done.images,
         marks: done.marks,
         name_pending: done.name_pending,
         ..Default::default()
-    }
+    };
+    looked_up.rebalance();
+    looked_up
 }

@@ -288,6 +288,9 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// UNION branch key debt for this target. Ordinary plans leave it empty; a branch-scoped
+    /// retry never turns it into an unscoped whole-view `all` debt.
+    branch_dirty: BTreeMap<usize, ViewDirty>,
 }
 
 /// What a round of the engine owed to a target it did not write to, handed over by

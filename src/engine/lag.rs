@@ -154,13 +154,15 @@ impl Lag {
     /// where none can (guard R1).
     fn hand_back(&mut self, mode: &Mode) -> ViewDirty {
         let by_row_or_build = matches!(mode, Mode::Global | Mode::Full(_));
-        ViewDirty {
+        let mut out = ViewDirty {
             units: std::mem::take(&mut self.posted),
             partial: std::mem::take(&mut self.posted_partial),
             all: self.posted_all && by_row_or_build,
             rebuild: self.posted_all && !by_row_or_build,
             ..Default::default()
-        }
+        };
+        out.rebalance();
+        out
     }
 
     /// Whether what is owed after a retry that wrote `units` and `partial` is for another retry.
@@ -671,6 +673,7 @@ pub(super) fn kept_after_no_target_round(taken: ViewDirty, full_mode: bool) -> V
         kept.partial = Vec::new();
         kept.all = false;
     }
+    kept.rebalance();
     kept
 }
 
@@ -1663,13 +1666,14 @@ impl Engine {
             let Some(g) = kept.as_ref().or_else(|| l.lag.get(&t)) else {
                 continue;
             };
-            let dirty = ViewDirty {
+            let mut dirty = ViewDirty {
                 units: g.units.clone(),
                 partial: g.partial.clone(),
                 images: vec![KeySet::default(); plan.aliases.len()],
                 all: g.all,
                 ..Default::default()
             };
+            dirty.rebalance();
             out.push(LagRetry {
                 i,
                 // Assigned by whoever starts the retry (`lag_service`): a claim's id is what its
@@ -3200,7 +3204,7 @@ pub(super) mod tests {
         let owed = || {
             let mut d = ViewDirty::for_aliases(1);
             d.rebuild = true;
-            d.units.insert_int(21);
+            d.insert_unit_int(21);
             d
         };
 
@@ -3229,7 +3233,7 @@ pub(super) mod tests {
         // so nothing here can reach the in-memory whole-view arm of a refresh.
         for full_mode in [false, true] {
             let mut units_only = ViewDirty::for_aliases(1);
-            units_only.units.insert_int(21);
+            units_only.insert_unit_int(21);
             let kept = kept_after_no_target_round(units_only, full_mode);
             assert!(
                 kept.is_empty() && !kept.all && !kept.rebuild,
@@ -3244,14 +3248,13 @@ pub(super) mod tests {
     pub(crate) fn a_round_without_a_target_keeps_every_key_it_cannot_hand_over() {
         let key = || -> Key { vec![Datum::Int(7)].into() };
         let mut taken = ViewDirty::for_aliases(1);
-        taken.units.insert_int(21);
-        taken.partial = vec![UnitSet::default()];
-        taken.partial[0].insert_int(3);
+        taken.insert_unit_int(21);
+        taken.insert_partial_int(0, 3);
         taken.all = true;
-        taken.images[0].insert(key());
-        taken.derive = vec![KeySet::from_iter([key()])];
-        taken.marks.push((0, Datum::Int(7)));
-        taken.holds.push((0, Datum::Int(8)));
+        taken.insert_image(0, key());
+        taken.insert_derive(0, key());
+        taken.push_mark((0, Datum::Int(7)));
+        taken.push_hold((0, Datum::Int(8)));
         taken.name_cascade(0, key());
         let kept = kept_after_no_target_round(taken, false);
         assert_eq!(
@@ -3284,7 +3287,7 @@ pub(super) mod tests {
             // charge the flush made before the round decided what to keep.
             let mut owed = ViewDirty::for_aliases(1);
             owed.rebuild = true;
-            owed.units.insert_int(21);
+            owed.insert_unit_int(21);
             owed.short_image();
             owed.cache.gap = true;
             let kept = kept_after_no_target_round(owed, full_mode);
@@ -3298,7 +3301,7 @@ pub(super) mod tests {
             );
 
             let mut units_only = ViewDirty::for_aliases(1);
-            units_only.units.insert_int(21);
+            units_only.insert_unit_int(21);
             units_only.short_image();
             units_only.cache.distrust = true;
             let mut kept = kept_after_no_target_round(units_only, full_mode);
