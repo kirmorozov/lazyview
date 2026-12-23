@@ -940,9 +940,20 @@ async fn drop_db(server: &Server, name: &str) -> Result<()> {
 // Scenario runner
 // ---------------------------------------------------------------------------------------------
 
+// A scenario future can be polled by any Tokio worker. Keep the libtest name with that future,
+// rather than trying to recover it from the worker's own thread name. `Ctx` carries the same name
+// for synchronous `Ctx::skip` calls; this scope also covers direct `skip_scenario` calls in the
+// scenario body.
+tokio::task_local! {
+    static SCENARIO_TEST_NAME: String;
+}
+
 /// Per-run context: one primary server (the binlog source), optionally peers (targets).
 pub struct Ctx {
+    /// The scenario tag, kept for database names and logs.
     pub test: String,
+    /// The full libtest path, captured on the test thread before Tokio starts its workers.
+    pub real_test: String,
     /// `servers[0]` is the source; the rest are peers (used as MV targets).
     pub servers: Vec<Server>,
     pub seed: u64,
@@ -999,7 +1010,11 @@ impl Ctx {
     /// Reports that this scenario (or a part of it) does not run on this flavor: the line goes to
     /// the real stderr, past the test harness's capture, so it shows for passing tests too.
     pub fn skip(&self, why: &str) {
-        skip_scenario(&self.test, &format!("on {}: {why}", self.label()));
+        skip_scenario_named(
+            &self.test,
+            &self.real_test,
+            &format!("on {}: {why}", self.label()),
+        );
     }
 
     /// Seed for a sub-step, derived from the run seed.
@@ -1136,12 +1151,35 @@ pub const SERVICE_KEYS: [&str; 3] = [
     "LAZYVIEW_SUPERVISOR",
 ];
 
+/// Engine settings shared by every scenario of one test binary. Each integration-test crate has
+/// its own copy of `common`, so this is process-wide for that binary and does not leak into other
+/// test binaries. The first caller fixes the setting; later callers must pass the same value.
+static ENGINE_DEFAULTS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+
+/// Installs the binary-wide engine settings before its first scenario starts an engine.
+pub fn set_engine_defaults(defaults: &[(&str, &str)]) {
+    let defaults: Vec<(String, String)> = defaults
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let current = ENGINE_DEFAULTS.get_or_init(|| defaults.clone());
+    assert_eq!(
+        current, &defaults,
+        "a test binary must use one shared engine-default setting"
+    );
+}
+
 /// The settings every engine the harness starts gets before its overrides, for the source `dsn`.
 /// Both kinds of engine take them from here: the one inside the test process
 /// ([`Ctx::start_engine`]) and the binary as a process of its own
 /// ([`engineproc::EngineProc::start_with`]), which add what is theirs alone.
 pub fn engine_env(dsn: &str, defaults: Defaults) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(shared) = ENGINE_DEFAULTS.get() {
+        for (k, v) in shared {
+            env.insert(k.clone(), v.clone());
+        }
+    }
     let engine_dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
         Ok(u) if !u.is_empty() => dsn_with_user(dsn, &u),
         _ => dsn.to_string(),
@@ -1242,35 +1280,101 @@ fn strict_spec() -> Option<String> {
         .filter(|v| !v.is_empty() && v != "0")
 }
 
-/// Whether strict mode `spec` covers `test`: `1` covers every test, otherwise `spec` is a comma
-/// list of test-name prefixes (`targets_`, `targets_fan_out,targets_one_target`).
-pub fn strict_applies(spec: &str, test: &str) -> bool {
+/// The libtest name of the running test, `tag` when there is none. libtest runs every test on a
+/// thread named with the test's full path (`libtest_thread_name_probe` in tests/harness_selftest.rs
+/// pins that, with and without `--test-threads=1`), so a harness entry or a direct skip on the
+/// test thread reads it there. A scenario body runs on a Tokio worker instead: the name captured
+/// at its entry travels with it as a task-local and wins. A thread that is no test's own (`main`,
+/// `tokio-runtime-worker`, an unnamed one) falls back to the tag, as before.
+fn real_test_name(tag: &str) -> String {
+    SCENARIO_TEST_NAME
+        .try_with(String::clone)
+        .ok()
+        .or_else(|| {
+            std::thread::current()
+                .name()
+                .filter(|n| is_test_path(n))
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| tag.to_string())
+}
+
+/// Whether a thread name has the shape of a libtest name: `::`-separated identifiers, and not the
+/// process's `main` thread.
+pub fn is_test_path(name: &str) -> bool {
+    name != "main"
+        && name.split("::").all(|seg| {
+            seg.chars()
+                .next()
+                .is_some_and(|c| c == '_' || c.is_alphabetic())
+                && seg.chars().all(|c| c == '_' || c.is_alphanumeric())
+        })
+}
+
+/// The name shown in a skip line and its strict refusal. The real libtest path is first; the
+/// scenario tag remains visible when it is a different, shorter label.
+fn display_test_name(tag: &str, real: &str) -> String {
+    if tag == real {
+        real.to_string()
+    } else {
+        format!("{real} [{tag}]")
+    }
+}
+
+/// Whether strict mode `spec` covers either the scenario tag or the real libtest name. Entries
+/// retain their prefix meaning; the real name is considered both as a full path and as its last
+/// `::` segment, so a workflow can name either form.
+pub fn strict_applies_to(spec: &str, tag: &str, real: &str) -> bool {
+    let last = real.rsplit("::").next().unwrap_or(real);
     spec.split(',')
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .any(|p| p == "1" || test.starts_with(p))
+        .any(|p| p == "1" || tag.starts_with(p) || real.starts_with(p) || last.starts_with(p))
+}
+
+/// Whether strict mode `spec` covers `test`: `1` covers every test, otherwise `spec` is a comma
+/// list of test-name prefixes (`targets_`, `targets_fan_out,targets_one_target`).
+pub fn strict_applies(spec: &str, test: &str) -> bool {
+    strict_applies_to(spec, test, test)
+}
+
+/// The failure message for a skip of `tag`/`real` under strict mode `spec` (`None` when the skip
+/// is allowed: no strict mode, or strict mode does not cover either name).
+pub fn skip_failure_for(spec: Option<&str>, tag: &str, real: &str, why: &str) -> Option<String> {
+    let spec = spec?;
+    strict_applies_to(spec, tag, real).then(|| {
+        let shown = display_test_name(tag, real);
+        format!(
+            "{shown}: SKIP refused by LAZYVIEW_TEST_STRICT={spec} (the test must run here): {why}"
+        )
+    })
 }
 
 /// The failure message for a skip of `test` under strict mode `spec` (`None` when the skip is
 /// allowed: no strict mode, or strict mode does not cover `test`).
 pub fn skip_failure(spec: Option<&str>, test: &str, why: &str) -> Option<String> {
-    let spec = spec?;
-    strict_applies(spec, test).then(|| {
-        format!(
-            "{test}: SKIP refused by LAZYVIEW_TEST_STRICT={spec} (the test must run here): {why}"
-        )
-    })
+    skip_failure_for(spec, test, test, why)
+}
+
+/// The visible line for a skip, including the tag in brackets when it differs from the real name.
+pub fn skip_line(tag: &str, real: &str, why: &str) -> String {
+    format!("SKIP {}: {why}", display_test_name(tag, real))
 }
 
 /// The one path every skipped scenario takes: prints a visible `SKIP` line on the real stderr
 /// (past the test harness's capture, so it shows for passing tests too), or panics with the
-/// reason when `LAZYVIEW_TEST_STRICT` covers the test, so the skip is a failure.
+/// reason when `LAZYVIEW_TEST_STRICT` covers either the tag or the real libtest name.
 pub fn skip_scenario(test: &str, why: &str) {
-    if let Some(msg) = skip_failure(strict_spec().as_deref(), test, why) {
+    skip_scenario_named(test, &real_test_name(test), why);
+}
+
+/// `skip_scenario` with the real name captured at the harness entry point.
+fn skip_scenario_named(test: &str, real: &str, why: &str) {
+    if let Some(msg) = skip_failure_for(strict_spec().as_deref(), test, real, why) {
         panic!("{msg}");
     }
     use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "SKIP {test}: {why}");
+    let _ = writeln!(std::io::stderr(), "{}", skip_line(test, real, why));
 }
 
 /// Runs `f` against every flavor in `LAZYVIEW_TEST_DSNS` (in parallel) and panics with a summary
@@ -1280,15 +1384,17 @@ where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    let real_test = real_test_name(test);
     let Some(servers) = servers() else {
-        skip_scenario(
+        skip_scenario_named(
             test,
+            &real_test,
             "LAZYVIEW_TEST_DSNS is not set (e.g. export LAZYVIEW_TEST_DSNS=$(scripts/test-servers.sh dsns))",
         );
         return;
     };
     let groups: Vec<Vec<Server>> = servers.into_iter().map(|s| vec![s]).collect();
-    run_groups(test, groups, false, f);
+    run_groups(test, real_test, groups, false, f);
 }
 
 /// [`scenario`], with the flavors run ONE AFTER ANOTHER in this process instead of side by side.
@@ -1310,15 +1416,17 @@ where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    let real_test = real_test_name(test);
     let Some(servers) = servers() else {
-        skip_scenario(
+        skip_scenario_named(
             test,
+            &real_test,
             "LAZYVIEW_TEST_DSNS is not set (e.g. export LAZYVIEW_TEST_DSNS=$(scripts/test-servers.sh dsns))",
         );
         return;
     };
     let groups: Vec<Vec<Server>> = servers.into_iter().map(|s| vec![s]).collect();
-    run_groups(test, groups, true, f);
+    run_groups(test, real_test, groups, true, f);
 }
 
 /// Runs `f` once per source flavor with `n_peers` other entries as peers (rotating through the
@@ -1335,8 +1443,9 @@ where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    let real_test = real_test_name(test);
     let Some(servers) = servers() else {
-        skip_multi(test, n_peers + 1, 0);
+        skip_multi_named(test, &real_test, n_peers + 1, 0);
         return;
     };
     let n = servers.len();
@@ -1349,7 +1458,7 @@ where
                 .collect()
         })
         .collect();
-    run_groups(test, groups, false, f);
+    run_groups(test, real_test, groups, false, f);
 }
 
 /// Multi-server scenarios skipped so far in this test binary, with what they needed (see
@@ -1385,19 +1494,25 @@ pub fn multi_skip_allowed() -> bool {
 /// is counted in [`MULTI_SKIPPED`], which is printed once more at exit; the scenario fails
 /// instead when skipping is not allowed.
 pub fn skip_multi(test: &str, need: usize, have: usize) {
+    skip_multi_named(test, &real_test_name(test), need, have);
+}
+
+/// `skip_multi` with the real name captured at the harness entry point.
+fn skip_multi_named(test: &str, real: &str, need: usize, have: usize) {
     let msg = format!(
         "needs {need} servers in LAZYVIEW_TEST_DSNS, have {have} \
          (e.g. export LAZYVIEW_TEST_DSNS=$(scripts/test-servers.sh dsns))"
     );
+    let shown = display_test_name(test, real);
     if !multi_skip_allowed() {
-        panic!("{test}: {msg}; multi-server scenarios must run here (CI=true or LAZYVIEW_TEST_REQUIRE_MULTI=1)");
+        panic!("{shown}: {msg}; multi-server scenarios must run here (CI=true or LAZYVIEW_TEST_REQUIRE_MULTI=1)");
     }
-    if let Some(f) = skip_failure(strict_spec().as_deref(), test, &msg) {
+    if let Some(f) = skip_failure_for(strict_spec().as_deref(), test, real, &msg) {
         panic!("{f}");
     }
     let n = {
         let mut skipped = MULTI_SKIPPED.lock().unwrap_or_else(|e| e.into_inner());
-        skipped.push(format!("{test} (needs {need}, have {have})"));
+        skipped.push(format!("{shown} (needs {need}, have {have})"));
         if skipped.len() == 1 {
             extern "C" {
                 fn atexit(f: extern "C" fn()) -> std::os::raw::c_int;
@@ -1410,14 +1525,20 @@ pub fn skip_multi(test: &str, need: usize, have: usize) {
     use std::io::Write as _;
     let _ = writeln!(
         std::io::stderr(),
-        "SKIP {test}: {msg} [multi-server scenario {n} skipped in this binary; LAZYVIEW_TEST_REQUIRE_MULTI=1 fails instead]"
+        "{} [multi-server scenario {n} skipped in this binary; LAZYVIEW_TEST_REQUIRE_MULTI=1 fails instead]",
+        skip_line(test, real, &msg)
     );
 }
 
 /// Runs every group of `groups` as its own scenario context: side by side, or with `one_at_a_time`
 /// each group only after the previous one ended (see [`scenario_one_at_a_time`]).
-fn run_groups<F, Fut>(test: &str, groups: Vec<Vec<Server>>, one_at_a_time: bool, f: F)
-where
+fn run_groups<F, Fut>(
+    test: &str,
+    real_test: String,
+    groups: Vec<Vec<Server>>,
+    one_at_a_time: bool,
+    f: F,
+) where
     F: Fn(Arc<Ctx>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
@@ -1435,10 +1556,12 @@ where
         for servers in groups {
             let new_ctx = {
                 let test_name = test_name.clone();
+                let real_test = real_test.clone();
                 move |servers: Vec<Server>, names: Option<SharedNames>| {
                     Arc::new(Ctx {
                         seed: derive_seed(seed, &test_name),
                         test: test_name.clone(),
+                        real_test: real_test.clone(),
                         servers,
                         started: Instant::now(),
                         dbs: Mutex::new(Vec::new()),
@@ -1512,7 +1635,17 @@ where
     F: Fn(Arc<Ctx>) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
-    let res = match tokio::time::timeout(run_timeout(), f(ctx.clone())).await {
+    // The future may move between Tokio workers; the task-local name travels with each poll. Put
+    // future construction inside the scope too, so even a non-async closure cannot skip on the
+    // worker's name before its future is returned.
+    let real_test = ctx.real_test.clone();
+    let scenario_ctx = ctx.clone();
+    let res = match tokio::time::timeout(
+        run_timeout(),
+        SCENARIO_TEST_NAME.scope(real_test, async move { f(scenario_ctx).await }),
+    )
+    .await
+    {
         Ok(r) => r,
         Err(_) => Err(anyhow!("scenario timed out after {:?}", run_timeout())),
     };

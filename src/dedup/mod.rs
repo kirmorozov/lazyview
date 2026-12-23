@@ -1063,10 +1063,40 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
             not_before: _,
         } = r;
         if retry_all {
-            if let Some(f) = copy.facts.clone() {
+            // `tg.running.take()` owns the copy the core can put back. The job's original chunk is
+            // a separate value and is not also returned by `complete`, so moving these fields
+            // returns the whole held round without cloning it. `JobResult::failed` is the
+            // whole-chunk retry here: `retry_all` says to put the chunk back, and `not_before` only
+            // paces that retry; neither records a target failure.
+            let Running {
+                ids: running_ids,
+                items: running_items,
+                facts: running_facts,
+                ..
+            } = copy;
+            if let Some(f) = running_facts {
                 tg.buffer.retry_facts(f);
             }
-        } else if let Some(fs) = copy.facts.as_ref() {
+            // Every item is retried, so forget every taken hop directly. In particular, do not
+            // scan `running_items` with `contains`: that was O(items^2) for a failed chunk.
+            for i in &running_items {
+                if let Item::Hop { hop, link } = i {
+                    self.hops.forget(*hop, link);
+                }
+            }
+            let n_ids = running_ids.iter().map(|(_, s)| s.len() as u64).sum::<u64>();
+            let n_items = running_items.len() as u64;
+            tg.buffer.done(running_ids, running_items);
+            if !tg.buffer.in_flight() && tg.buffer.pending_len() > 0 {
+                // Retried work starts a new generation at once, as on the partial-retry path.
+                tg.buffer.begin();
+            }
+            tg.stats.ids_retried += n_ids;
+            tg.stats.items_retried += n_items;
+            tg.stats.ids_resolved += resolved;
+            return Completed::Done;
+        }
+        if let Some(fs) = copy.facts.as_ref() {
             let back: Vec<(SpaceId, Key, Fact)> = fs
                 .iter()
                 .filter(|(s, k, _)| retry.iter().any(|(s2, set)| s2 == s && set.contains(k)))
@@ -1074,11 +1104,7 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                 .collect();
             tg.buffer.retry_facts(back);
         }
-        let (ids, items) = if retry_all {
-            (copy.ids.clone(), copy.items.clone())
-        } else {
-            (retry, items_retry)
-        };
+        let (ids, items) = (retry, items_retry);
         for i in &copy.items {
             if let Item::Hop { hop, link } = i {
                 if items.contains(i) {
@@ -1207,6 +1233,7 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::collections::HashMap;
 
     use crate::catalog::{FkAction, ForeignKey, TableInfo};
@@ -1227,6 +1254,49 @@ mod tests {
             schedule: Schedule::immediate(100, 100),
             needs: TargetNeeds::default(),
         }
+    }
+
+    thread_local! {
+        static ITEM_CLONES: Cell<usize> = const { Cell::new(0) };
+        static ITEM_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// An item that makes an accidental clone or `Vec::contains` walk visible to a test.
+    #[derive(Debug)]
+    struct CountedItem(usize);
+
+    impl Clone for CountedItem {
+        fn clone(&self) -> Self {
+            ITEM_CLONES.with(|n| n.set(n.get() + 1));
+            Self(self.0)
+        }
+    }
+
+    impl PartialEq for CountedItem {
+        fn eq(&self, other: &Self) -> bool {
+            ITEM_COMPARISONS.with(|n| n.set(n.get() + 1));
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for CountedItem {}
+
+    impl std::hash::Hash for CountedItem {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            std::hash::Hash::hash(&self.0, state);
+        }
+    }
+
+    fn reset_counted_item_work() {
+        ITEM_CLONES.with(|n| n.set(0));
+        ITEM_COMPARISONS.with(|n| n.set(0));
+    }
+
+    fn counted_item_work() -> (usize, usize) {
+        (
+            ITEM_CLONES.with(|n| n.get()),
+            ITEM_COMPARISONS.with(|n| n.get()),
+        )
     }
 
     #[test]
@@ -1955,6 +2025,103 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(core.complete(jobs[0].id, JobResult::ok()), Completed::Done);
         assert_eq!(core.pinned(t), None, "nothing pins once all is done");
+    }
+
+    /// A whole-chunk retry moves the running item vector. Counted on the completion call itself at
+    /// 1k and 10k items: zero clones (the old `copy.items.clone()` made n), and equality checks
+    /// bounded by n. The only comparisons left are the pending item set's hash probes on a tag
+    /// collision as each moved item goes back in (expected O(1) per item, seed-dependent, so a bound
+    /// and not an exact count); a `Vec::contains` walk over the chunk would make about n²/2.
+    #[test]
+    fn retry_all_moves_items_without_clone_or_nested_scan() {
+        for n in [1_000usize, 10_000] {
+            let mut core = Core::<u64, CountedItem, NoJob>::new(0, CoreConfig::direct(8 << 20));
+            let mut s = spec(vec![testkit::plan(VIEW_SIMPLE)]);
+            s.schedule = Schedule::immediate(n, n);
+            let t = core.add_target(s).unwrap();
+            for i in 0..n {
+                core.stage_key(t, SpaceId::FULL, Key::Int(i as u64), Op::Update);
+                core.stage_item(t, CountedItem(i));
+            }
+            let now = Instant::now();
+            core.commit(1, true, now);
+            let jobs = core.due(now);
+            assert_eq!(jobs.len(), 1, "one chunk at {n} items");
+            let job = jobs.into_iter().next().unwrap();
+            let (ids, items) = match &job.kind {
+                JobKind::Flush(c) => (
+                    c.ids.iter().map(|(_, s)| s.len()).sum::<usize>(),
+                    c.items.len(),
+                ),
+                JobKind::Executor(_) => panic!("a flush job"),
+            };
+            assert_eq!((ids, items), (n, n), "the whole chunk was taken");
+            reset_counted_item_work();
+            assert_eq!(
+                core.complete(job.id, JobResult::failed(None)),
+                Completed::Done
+            );
+            let (clones, comparisons) = counted_item_work();
+            assert_eq!(clones, 0, "retry_all cloned items at {n} items");
+            assert!(
+                comparisons <= n,
+                "retry_all compared items {comparisons} times at {n} items"
+            );
+            assert_eq!(core.pending(t), 2 * n, "ids and items are owed again");
+            let stats = core.take_stats(t);
+            assert_eq!(
+                (stats.ids_retried, stats.items_retried),
+                (n as u64, n as u64),
+                "the retry counters describe the moved chunk"
+            );
+        }
+    }
+
+    /// The whole-chunk retry's hop pass, at 1k and 10k hop items: one visit per moved item forgets
+    /// each taken link (no `contains` against a cloned retry list), so nothing stays in flight and
+    /// every item is owed again.
+    #[test]
+    fn retry_all_forgets_every_taken_hop_at_two_sizes() {
+        for n in [1_000usize, 10_000] {
+            let mut core = core();
+            let mut s = spec(vec![testkit::plan(VIEW_HOP)]);
+            s.schedule = Schedule::immediate(n, n);
+            let t = core.add_target(s).unwrap();
+            let h = (0..16u32)
+                .map(HopId)
+                .find(|h| core.hops.plan(*h).is_some())
+                .expect("the join has one hop");
+            let ls = core.source(&links_ref(), None).unwrap();
+            for v in 0..n as i64 {
+                core.row(
+                    &ls,
+                    None,
+                    Some(RowImage::Binlog(&testkit::row(&[Some(v), Some(v)]))),
+                );
+            }
+            let now = Instant::now();
+            core.commit(1, true, now);
+            let jobs = core.due(now);
+            assert_eq!(jobs.len(), 1, "one chunk at {n} hop items");
+            assert_eq!(flush_items(&jobs[0]).len(), n, "one item per link value");
+            assert_eq!(core.hops.in_flight(h), n, "every link is taken");
+            let owed = core.pending(t);
+            assert_eq!(
+                core.complete(jobs[0].id, JobResult::failed(None)),
+                Completed::Done
+            );
+            assert_eq!(
+                core.hops.in_flight(h),
+                0,
+                "every taken link is forgotten at {n}"
+            );
+            assert_eq!(
+                core.pending(t),
+                owed,
+                "the whole chunk is owed again at {n}"
+            );
+            assert_eq!(core.take_stats(t).items_retried, n as u64);
+        }
     }
 
     #[test]

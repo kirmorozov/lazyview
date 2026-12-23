@@ -239,6 +239,7 @@ impl Engine {
                 &st.name,
                 &mut st.recent,
                 st.since.as_ref(),
+                true,
             )
             .await;
         if let Some(s) = otel_refresh.as_mut() {
@@ -780,6 +781,17 @@ impl Engine {
             l.recent = recent;
         }
         match r {
+            Err(e) if is_leader_hold(&e) => {
+                // This instance's own gate refused the attempt. The refresh did not reach
+                // `note_refresh`, so no lag entry (and no whole-view debt) is created: put the
+                // complete batch back and let the next confirmed flush write it.
+                let s = &mut self.slots[i];
+                if let Some(l) = s.live.as_mut() {
+                    l.dirty.merge(dirty);
+                }
+                s.retry_at = Some(Instant::now() + connect_retry_delay(1));
+                debug!(view = %name, "write held by the leadership lock: {e:#}; the batch stays buffered");
+            }
             Err(e) => {
                 if binlog::is_transient(&e) {
                     self.heal_src().await;
@@ -1023,6 +1035,10 @@ impl Engine {
     /// from then on and reported. `dirty` is cleared (except a pending rebuild) unless reading
     /// the sources failed. `i` is the view's slot: a whole-view refresh of a unit-based view is a
     /// sweep that lives across rounds, and its cursors are held on the slot.
+    /// `hold_is_error` is true for a live flush: this instance's own leadership refusal aborts the
+    /// attempt before `dirty` is cleared, so `live_end` can put the whole batch back and retry it
+    /// after the lock is confirmed. Lag retries and build-internal refreshes keep their existing
+    /// per-target failure accounting.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn refresh(
         &mut self,
@@ -1034,7 +1050,11 @@ impl Engine {
         table: &str,
         recent: &mut Lookback,
         since: Option<&Position>,
+        hold_is_error: bool,
     ) -> Result<Refreshed> {
+        // A swept round can clear `all` before its unit writes. Remember the ask so an early
+        // leadership hold puts it back with the rest of the batch.
+        let was_all = dirty.all;
         // The feed (accumulate) decided a gap window's vanished children could not be named and
         // reported the whole-view fallback on the buffer. It is not consumed here: the two
         // consumers that fold the view's facts — [`Self::live_end`] (which also charges the
@@ -1051,8 +1071,9 @@ impl Engine {
             self.note_sweep(i, &out);
             // The whole-view ask of this round answered (a unit-based view refreshed whole, or a
             // global aggregate's read): counted once per answered ask, beside the sweep's own
-            // record. A run that failed is not an answer — the retry counts it when it lands.
-            if out.is_ok() && !p.idle && (p.whole || p.global) {
+            // record. A run that failed is not an answer — the retry counts it when it lands — and
+            // neither is a live run this instance's own leadership gate held (it is retried whole).
+            if answered(&out, hold_is_error) && !p.idle && (p.whole || p.global) {
                 self.slots[i].stats.whole_read();
                 // The supervised whole read, priced by the run's own biggest op: a run that read
                 // the view whole held all of it in one statement, and a swept run's biggest op is a
@@ -1071,7 +1092,7 @@ impl Engine {
                     }
                 }
             }
-            return finish_refresh(dirty, p, out);
+            return finish_refresh(dirty, p, out, hold_is_error);
         }
         let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
         let mut work = crate::stats::Work::default();
@@ -1115,7 +1136,13 @@ impl Engine {
             for t in targets {
                 match self.apply_target(t, table, layout, None, &new).await {
                     Ok(a) => work.rows.applied(&a),
-                    Err(e) => failed.push((t.clone(), e)),
+                    Err(e) => {
+                        if hold_is_error && is_leader_hold(&e) {
+                            dirty.all |= was_all;
+                            return Err(e);
+                        }
+                        failed.push((t.clone(), e));
+                    }
                 }
             }
             dirty.all = false;
@@ -1258,7 +1285,13 @@ impl Engine {
                 for t in targets {
                     match self.apply_target(t, table, layout, None, &new).await {
                         Ok(a) => work.rows.applied(&a),
-                        Err(e) => failed.push((t.clone(), e)),
+                        Err(e) => {
+                            if hold_is_error && is_leader_hold(&e) {
+                                dirty.all |= was_all;
+                                return Err(e);
+                            }
+                            failed.push((t.clone(), e));
+                        }
                     }
                 }
                 let n = dirty.images.len();
@@ -1364,7 +1397,13 @@ impl Engine {
                     .await
                 {
                     Ok(a) => work.rows.applied(&a),
-                    Err(e) => failed.push((t.clone(), e)),
+                    Err(e) => {
+                        if hold_is_error && is_leader_hold(&e) {
+                            dirty.all |= was_all;
+                            return Err(e);
+                        }
+                        failed.push((t.clone(), e));
+                    }
                 }
             }
         }
@@ -1607,8 +1646,11 @@ impl Engine {
                     // flush actually takes, so without it the number that says "this view had to be
                     // read whole" lived only in the single-view path of [`Self::refresh`] and the
                     // unsupervised sweep, and stayed 0 where an operator reads it. A run that
-                    // failed is not an answer: the retry counts it when it lands.
-                    if out.is_ok() && p.as_ref().is_ok_and(|p| !p.idle && (p.whole || p.global)) {
+                    // failed is not an answer: the retry counts it when it lands. Nor is a run the
+                    // leadership gate held: `finish_refresh` hands it back whole for the retry.
+                    if answered(out, true)
+                        && p.as_ref().is_ok_and(|p| !p.idle && (p.whole || p.global))
+                    {
                         self.slots[i].stats.whole_read();
                         // The same pricing as the single-view path of [`Self::refresh`], on the
                         // dispatch a supervised flush really takes: the run that read the view whole
@@ -1631,7 +1673,7 @@ impl Engine {
                     }
                 }
                 let r = match (p, out) {
-                    (Ok(p), Some(out)) => finish_refresh(&mut st.dirty, p, out),
+                    (Ok(p), Some(out)) => finish_refresh(&mut st.dirty, p, out, true),
                     (Err(e), _) => Err(e),
                     (Ok(_), None) => unreachable!("every prepared refresh ran"),
                 };
@@ -1768,6 +1810,14 @@ impl Engine {
     }
 }
 
+/// Whether a supervised run answered its round: it ran, and (for a live flush, `hold_is_error`) no
+/// write of it was held by this instance's own leadership gate, which [`finish_refresh`] turns into
+/// a retry of the whole round. One pass over the run's failed targets, per round.
+fn answered(out: &Result<supervisor::Outcome>, hold_is_error: bool) -> bool {
+    out.as_ref()
+        .is_ok_and(|o| !(hold_is_error && o.failed.iter().any(|(_, e)| is_leader_hold(e))))
+}
+
 /// Runs the chunk ops of a prepared refresh on the supervisor's pools.
 pub(super) async fn run_pending(
     sup: &Supervisor,
@@ -1785,12 +1835,27 @@ pub(super) fn finish_refresh(
     dirty: &mut ViewDirty,
     p: PendingRefresh,
     out: Result<supervisor::Outcome>,
+    hold_is_error: bool,
 ) -> Result<Refreshed> {
     if p.idle {
         return Ok(Refreshed::default());
     }
     let mut failed = p.failed;
-    let out = out?;
+    let mut out = out?;
+    // A live flush must not clear its buffer when its own leadership gate refused a write. Keep
+    // the other target failures in their usual order for the non-live callers. The hold check is
+    // per view round, not per event: it walks only the two target-scoped failed lists, stopping at
+    // the first typed hold, and each error-chain downcast is bounded by that error's context chain.
+    // `remove` shifts at most one such list. The normal `extend` moves `out.failed` into the existing
+    // vector (with at most one vector growth), clones no item and issues no query.
+    if hold_is_error {
+        if let Some(at) = failed.iter().position(|(_, e)| is_leader_hold(e)) {
+            return Err(failed.remove(at).1);
+        }
+        if let Some(at) = out.failed.iter().position(|(_, e)| is_leader_hold(e)) {
+            return Err(out.failed.remove(at).1);
+        }
+    }
     failed.extend(out.failed);
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
