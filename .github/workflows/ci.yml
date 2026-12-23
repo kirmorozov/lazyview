@@ -1549,6 +1549,13 @@ jobs:
         # deltas, and that the below-bar ::warning:: guards the COMBINED figure alone (the owner's 90 % bar of
         # 2026-11-05 was measured on that shape). Fixtures only: no cargo, no llvm, no servers.
         run: scripts/coverage.sh --self-test
+      - name: coverage artifact download self-test
+        # scripts/ci-cov-artifact.sh downloads the cov-bins artifact every coverage.yml job needs, with a
+        # bounded retry loop (run 50786589354: both 5-minute actions/download-artifact steps timed out on
+        # the 1.34 GiB artifact). Its contract is the one nothing else tests: exactly three attempts, a
+        # growing pause between them, success on any attempt, and a loud ::error:: after the third failure.
+        # Fixtures only: no network, no GitHub.
+        run: scripts/ci-cov-artifact.sh --self-test
       - name: throughput-check.sh self-test
         # scripts/throughput-check.sh publishes the nightly throughput table (nightly.yml's `throughput`
         # job) that docs/performance.md cites, and its own contract is the one nothing else tests: the
@@ -2706,17 +2713,16 @@ jobs:
         #   m1_kill_with_a_mysql_and_a_postgresql_.. -> the postgres-target job, step "recovery
         #                                              kill on a PostgreSQL target" (pg17 next to
         #                                              mysql84, REQUIRE_PG=1)
-        # harness_selftest's selftest_multi_skip_probe is a child-only fixture (tests/harness-children.txt,
-        # #422): scripts/ci-run-binaries.sh passes it a `--skip selftest_multi_skip_probe` in EVERY tier,
-        # so the script below never names it -- its filter list comes from scripts/ci-cells.sh --skips,
-        # which leaves the child legs out by design. Its parent selftest_multi_skip_or_fail starts it
-        # with --ignored under a controlled environment and asserts on its output (bailing if it ever
-        # runs against servers), so it must stay #[ignore]d and outside this shard's subject.
-        # Filtering it out is a subject filter, not an allowlist: libtest counts a test as ignored only
+        # harness_selftest's child-only fixtures (tests/harness-children.txt, #422): scripts/ci-run-binaries.sh
+        # passes each one a `--skip` in EVERY tier, so the script below never names them -- its filter
+        # list comes from scripts/ci-cells.sh --skips, which leaves the child legs out by design. Their
+        # parents start them with --ignored under controlled environments and assert on their output,
+        # so they must stay #[ignore]d and outside this shard's subject.
+        # Filtering them out is a subject filter, not an allowlist: libtest counts a test as ignored only
         # when the run's filters select it, so the summary the job's skip guard reads says 0 ignored.
-        # It names that ONE test by full name on purpose: the other 22 selftest_* tests of
-        # harness_selftest (the harness's own schema/oracle/engineproc/percentile tests) run for real
-        # in this cell, and a broader `--skip selftest_` would quietly drop them with the probe.
+        # They are named by full name on purpose: the other selftest_* tests of harness_selftest (the
+        # harness's own schema/oracle/engineproc/percentile tests) run for real in this cell, and a
+        # broader `--skip selftest_` would quietly drop them with the probes.
         # (This paragraph sat above that command until #482: the script is one GitHub expression and
         # the A1+A3+C1 list below it needed room for the pgsrc_transport entry, so the prose about
         # this step's filters now sits where the m3/m1 prose already lives -- outside the script.)
@@ -3910,7 +3916,7 @@ jobs:
           grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in " "$log" \
             || { echo "::error::exclusive (postgres target): this step must run exactly these ${#tests[@]} case(s) to green, none failing, ignored or filtered out — what the run said: [$(grep -E '^test result' "$log" | tail -1 | cut -c1-140)] (see $log)"; exit 1; }
           for t in "${tests[@]}"; do
-            grep -q "SKIP $t:\|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
+            grep -qE "SKIP ${t}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$t\\]:|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
               && { echo "::error::$t skipped instead of restarting the server: LAZYVIEW_TEST_PG_EXCLUSIVE / LAZYVIEW_TEST_STRICT must fail, not skip (see $log)"; exit 1; }
             grep -qE "^test ${t}( |\$)" "$log" \
               || { echo "::error::$t did not run (no 'test $t ...' line in the log, see $log)"; exit 1; }
@@ -4095,7 +4101,7 @@ jobs:
           t=xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep
           # Required by name, the gate of the TLS leg above: strict must have turned a missing server or a
           # missing opt-in into a failure, so a printed SKIP here means the leg did not run for real.
-          grep -qF "SKIP $t:" "$log" \
+          grep -qE "SKIP ${t}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$t\\]:" "$log" \
             && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=xa_ must fail, not skip (see $log)"; exit 1; }
           grep -q "^test $t \.\.\. ok\$" "$log" \
             || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
@@ -4375,13 +4381,13 @@ jobs:
           # Required by name, the gate of the XA, indexes and throughput steps above. ALL names: a
           # step that ran one of them proves one. The two greps ask
           # BOTH files so no stream can hide a line: the libtest prefix is stdout's, and a SKIP of a
-          # case is the harness's — tests/common/mod.rs skip_scenario writes "SKIP <label>: ..." to the
-          # process stderr, keyed by the scenario LABEL (the name LAZYVIEW_TEST_STRICT matches,
-          # tests/common/mod.rs strict_spec), which is why the two lists below are the labels for one
-          # gate and the libtest names for the other. REQUIRE_PG plus STRICT must have turned a lost
-          # server or a lost opt-in into a failure, so a SKIP at all means a leg did not run for real.
+          # case is the harness's — tests/common/mod.rs skip_scenario writes the real libtest name,
+          # with the scenario tag in brackets when it differs, to the process stderr. The gates below
+          # accept the real path/last segment or that bracketed tag; STRICT matches either name too.
+          # REQUIRE_PG plus STRICT must have turned a lost server or a lost opt-in into a failure, so
+          # a SKIP at all means a leg did not run for real.
           for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
-            grep -qF "SKIP $s:" "$log" "$sup" \
+            grep -qE "SKIP ([^ ]*::)?${s}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$s\\]:" "$log" "$sup" \
               && { echo "::error::the $s case reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=sup_ must fail, not skip (see $log, $sup)"; exit 1; }
           done
           # the same eight names as the --exact list above, one per line here too: this loop is what turns

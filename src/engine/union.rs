@@ -28,6 +28,7 @@ impl Engine {
         table: &str,
         recent: &mut Lookback,
         since: Option<&Position>,
+        hold_is_error: bool,
     ) -> Result<Refreshed> {
         let branches = plan.branches.clone().expect("UNION plan without branches");
         // These two flags are not whole-UNION rebuild requests. Normalize them into branch-local
@@ -81,6 +82,7 @@ impl Engine {
                     table,
                     branch_recent,
                     since,
+                    hold_is_error,
                 ))
                 .await
             };

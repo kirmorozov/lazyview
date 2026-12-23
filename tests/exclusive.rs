@@ -8,6 +8,8 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -65,6 +67,66 @@ async fn restart(db: &Db, container: &str) -> Result<()> {
     }
 }
 
+const RESTART_WRITES: usize = 200;
+
+/// Starts the writer used by both restart legs. The counter is the witness of the restart window:
+/// it counts committed inserts, rather than guessing from a sleep whether the writer got going.
+/// The first row is a rendezvous: a fast writer cannot finish all 200 rows before the polling task
+/// gets its first look. It resumes when the restart is invoked, so writes still race the shutdown.
+fn restart_writer(
+    db: &Db,
+    first: usize,
+) -> (
+    tokio::task::JoinHandle<()>,
+    Arc<AtomicUsize>,
+    Arc<tokio::sync::Notify>,
+) {
+    let written = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&written);
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let resume_writer = Arc::clone(&resume);
+    let db = db.clone();
+    let handle = tokio::spawn(async move {
+        let mut c = match db.conn().await {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let mut rendezvous = true;
+        for id in first..first + RESTART_WRITES {
+            let sql = format!("INSERT INTO entities VALUES ({id}, {}, 'new')", id % 7);
+            if c.query_drop(sql).await.is_err() {
+                return;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            if rendezvous {
+                rendezvous = false;
+                resume_writer.notified().await;
+            }
+        }
+    });
+    (handle, written, resume)
+}
+
+/// Waits for committed writer progress, then returns the number written at the restart boundary.
+/// A writer that never connects or never commits cannot make this leg pass by sleeping.
+async fn wait_restart_window(written: &Arc<AtomicUsize>) -> Result<usize> {
+    wait_until(
+        "the restart writer to commit its first row",
+        Duration::from_secs(30),
+        || {
+            let written = Arc::clone(written);
+            async move { Ok(written.load(Ordering::SeqCst) >= 1) }
+        },
+    )
+    .await?;
+    let at_restart = written.load(Ordering::SeqCst);
+    ensure!(
+        at_restart < RESTART_WRITES,
+        "the writer finished all {RESTART_WRITES} rows before the restart; no mid-write window was observed"
+    );
+    Ok(at_restart)
+}
+
 const DDL: &[&str] = &[
     "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL, status VARCHAR(10) NOT NULL)",
     "INSERT INTO entities VALUES (10, 1, 'new'), (11, 1, 'paid'), (12, 2, 'new'), (13, 3, 'paid')",
@@ -100,23 +162,13 @@ fn exclusive_server_restarts_are_not_fatal() {
         let mut next = 100;
         for round in 1..=5 {
             // Writes right before and during the shutdown keep flushes and position saves going.
-            let writer = {
-                let db = db.clone();
-                let first = next;
-                tokio::spawn(async move {
-                    let mut c = match db.conn().await {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-                    for id in first..first + 200 {
-                        let sql = format!("INSERT INTO entities VALUES ({id}, {}, 'new')", id % 7);
-                        if c.query_drop(sql).await.is_err() {
-                            return;
-                        }
-                    }
-                })
-            };
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let (writer, written, resume) = restart_writer(&db, next);
+            let at_restart = wait_restart_window(&written).await?;
+            ctx.log(format!(
+                "restart {round}: {at_restart}/{RESTART_WRITES} rows committed before restart; \
+                 rows remain to write"
+            ));
+            resume.notify_one();
             restart(&db, &container).await?;
             let _ = writer.await;
             next += 200;
@@ -274,23 +326,13 @@ fn exclusive_tgt_pg_target_server_restart_is_not_fatal() {
             // Writes right before and during the shutdown keep flushes and position saves
             // going; the target's owed queue grows over the restart exactly as it does in the
             // field when an operator bounces a replica the views live on.
-            let writer = {
-                let db = db.clone();
-                let first = next;
-                tokio::spawn(async move {
-                    let mut c = match db.conn().await {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-                    for id in first..first + 200 {
-                        let sql = format!("INSERT INTO entities VALUES ({id}, {}, 'new')", id % 7);
-                        if c.query_drop(sql).await.is_err() {
-                            return;
-                        }
-                    }
-                })
-            };
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let (writer, written, resume) = restart_writer(&db, next);
+            let at_restart = wait_restart_window(&written).await?;
+            ctx.log(format!(
+                "pg target restart {round}: {at_restart}/{RESTART_WRITES} source rows committed \
+                 before restart; rows remain to write"
+            ));
+            resume.notify_one();
             restart_pg(&pgdb, &container).await?;
             let _ = writer.await;
             next += 200;

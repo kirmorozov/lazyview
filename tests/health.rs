@@ -869,27 +869,60 @@ fn lag_idle_source_stays_zero() {
 
 /// Appends rows `first..=first+count-1` to `entity`, 1000 per statement (the same shape
 /// [`lag_seed`] writes, so the replayed backlog exercises the same decode and refresh path).
-async fn lag_rows(db: &Db, first: i64, count: i64) -> Result<()> {
+/// When `event_age` is set, the writing session's binlog timestamps are aged by that many seconds;
+/// the returned value is the event timestamp read back through `NOW()` on that same session.
+async fn lag_rows_at_event_time(
+    db: &Db,
+    first: i64,
+    count: i64,
+    event_age: Option<i64>,
+) -> Result<Option<i64>> {
     let mut c = db.conn().await?;
-    let last = first + count - 1;
-    let mut id = first;
-    while id <= last {
-        let end = (id + 999).min(last);
-        let vals: Vec<String> = (id..=end)
-            .map(|i| format!("({i}, {}, {i})", i % 5))
-            .collect();
+    let event_ts = if let Some(age) = event_age {
         exec(
             &mut c,
-            &format!(
-                "INSERT INTO entity (id, grp, val) VALUES {}",
-                vals.join(",")
-            ),
+            &format!("SET SESSION timestamp = UNIX_TIMESTAMP() - {age}"),
         )
         .await?;
-        id = end + 1;
+        // NOW() honors the session timestamp even on servers where the no-argument
+        // UNIX_TIMESTAMP() does not; this is the timestamp the server puts on the row events.
+        Some(scalar_i64(&mut c, "SELECT UNIX_TIMESTAMP(NOW())").await?)
+    } else {
+        None
+    };
+    let write: Result<()> = async {
+        let last = first + count - 1;
+        let mut id = first;
+        while id <= last {
+            let end = (id + 999).min(last);
+            let vals: Vec<String> = (id..=end)
+                .map(|i| format!("({i}, {}, {i})", i % 5))
+                .collect();
+            exec(
+                &mut c,
+                &format!(
+                    "INSERT INTO entity (id, grp, val) VALUES {}",
+                    vals.join(",")
+                ),
+            )
+            .await?;
+            id = end + 1;
+        }
+        Ok(())
     }
+    .await;
+    if event_age.is_some() {
+        exec(&mut c, "SET SESSION timestamp = DEFAULT").await?;
+    }
+    write?;
     c.disconnect().await.ok();
-    Ok(())
+    Ok(event_ts)
+}
+
+async fn lag_rows(db: &Db, first: i64, count: i64) -> Result<()> {
+    lag_rows_at_event_time(db, first, count, None)
+        .await
+        .map(|_| ())
 }
 
 /// The source's own clock: the gap lengths are measured on the same clock the gauge subtracts
@@ -1145,21 +1178,22 @@ async fn lag_gap_restart(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
     let key = format!("{}.vs_lag", db.name);
     lag_wait_zero(&addr1, &key, Duration::from_secs(90)).await?;
     eng.stop().await?;
-    // The gap: a backlog written while the engine is down, then time for it to age so "about
-    // the gap's length" is a number no single-flush catch-up can fake. Measured on the
-    // source's own clock.
-    let down_t0 = lag_source_now(&db).await?;
-    lag_rows(&db, 201, 600_000).await?;
-    tokio::time::sleep(Duration::from_secs(45)).await;
-    let down_t1 = lag_source_now(&db).await?;
-    let gap = (down_t1 - down_t0) as u64;
+    // The gap: age the backlog's binlog event times instead of sleeping for them. The source
+    // clock at the restart minus the event timestamp is the lag the restarted engine must report;
+    // it is not a wall-clock sleep measurement. The writing session is restored to DEFAULT before
+    // it disconnects, so later writes keep their normal timestamps.
+    let event_ts = lag_rows_at_event_time(&db, 201, 600_000, Some(60))
+        .await?
+        .context("the aged backlog returned no event timestamp")?;
+    let restart_t = lag_source_now(&db).await?;
+    let gap = restart_t.saturating_sub(event_ts) as u64;
     ensure!(
-        gap >= 45,
-        "the gap only lasted {gap} s (measured on the source clock)"
+        event_ts > 0 && gap >= 45,
+        "the event-time gap is only {gap} s (event {event_ts}, restart source time {restart_t})"
     );
     ctx.log(format!(
-        "lag_gap_restart{}: {gap} s of writes in the gap with the engine down; restarting \
-         over it (LAZYVIEW_TEST_LAG_HOLD_BYTES=256)",
+        "lag_gap_restart{}: backlog event timestamp {event_ts}, restart source time {restart_t}, \
+         event-time gap {gap} s; restarting over it (LAZYVIEW_TEST_LAG_HOLD_BYTES=256)",
         if on_pg { " on the pg target" } else { "" }
     ));
     let mut ov2: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();

@@ -3,6 +3,7 @@ use crate::accumulate::{UnitSet, ViewDirty};
 use crate::binlog::{self, Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
+use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::idle_save_interval;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::slots::waits_for_refresh_slot;
@@ -1171,6 +1172,7 @@ impl Engine {
                 &name,
                 &mut Lookback::default(),
                 None,
+                true,
             )
             .await;
         match r {
@@ -1192,6 +1194,16 @@ impl Engine {
                         resolved,
                         ..crate::dedup::JobResult::ok()
                     },
+                );
+            }
+            Err(e) if is_leader_hold(&e) => {
+                // The dedup job keeps the chunk owed for its next attempt. A leadership hold is
+                // this instance's own refusal, not a target failure or a refresh error.
+                let delay = self.dedup.backoff(def_id, true);
+                debug!(view = %name, "write held by the leadership lock: {e:#}; the dedup batch stays owed");
+                self.dedup.core.complete(
+                    job.id,
+                    crate::dedup::JobResult::failed(Some(Instant::now() + delay)),
                 );
             }
             Err(e) => {
