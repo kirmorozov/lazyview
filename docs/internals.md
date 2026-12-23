@@ -21,8 +21,8 @@
   answering the plan's own text: that text is the other family's quoting, and a read that quietly
   shipped it would die on the server with a syntax error far from the plan that caused it
   (`tests/pgsrc_source_select.rs` runs both texts and proves both answers). The engine's own call
-  site, `crate::mv`'s `Layout::source_sql`, still names the MySQL answer; the family branch
-  belongs to the pgsrc build read (issue #57).
+  site, `crate::mv`'s `Layout::source_sql`, returns the layout's finished statement; the family
+  branch is `Layout::source_sql_family`, used by the pgsrc build read.
 * **One binlog read, fanned out.** Each binlog row is decoded once and routed to every view that
   reads the table. Updates that touch no column a view uses are dropped. A row maps to its units
   straight from the row image when the unit is reachable through equalities
