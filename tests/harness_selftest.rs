@@ -29,6 +29,18 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod libtest_thread_name_probe {
+    #[test]
+    fn full_path_is_the_thread_name() {
+        let actual = std::thread::current().name().map(str::to_owned);
+        assert_eq!(
+            actual.as_deref(),
+            Some("libtest_thread_name_probe::full_path_is_the_thread_name"),
+            "libtest must name each test thread with its full path"
+        );
+    }
+}
+
 #[test]
 fn selftest_schema_and_position() {
     scenario("selftest_pos", |ctx| async move {
@@ -263,17 +275,21 @@ fn selftest_diff_and_dsn() {
 /// and to see past the harness's output capture).
 #[test]
 fn selftest_multi_skip_or_fail() {
-    let run = |ci: Option<&str>, require: Option<&str>| {
+    let run_with = |ci: Option<&str>, require: Option<&str>, strict: Option<&str>| {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "--ignored", "selftest_multi_skip_probe"])
             .env_remove("LAZYVIEW_TEST_DSNS")
             .env_remove("CI")
-            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI");
+            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI")
+            .env_remove("LAZYVIEW_TEST_STRICT");
         if let Some(v) = ci {
             cmd.env("CI", v);
         }
         if let Some(v) = require {
             cmd.env("LAZYVIEW_TEST_REQUIRE_MULTI", v);
+        }
+        if let Some(v) = strict {
+            cmd.env("LAZYVIEW_TEST_STRICT", v);
         }
         let out = cmd.output().expect("run the probe");
         let text = format!(
@@ -283,7 +299,8 @@ fn selftest_multi_skip_or_fail() {
         );
         (out.status.success(), text)
     };
-    let skip_line = "SKIP selftest_multi: needs 3 servers in LAZYVIEW_TEST_DSNS, have 0";
+    let run = |ci: Option<&str>, require: Option<&str>| run_with(ci, require, None);
+    let skip_line = "SKIP selftest_multi_skip_probe [selftest_multi]: needs 3 servers in LAZYVIEW_TEST_DSNS, have 0";
     // Outside CI: skipped, and the SKIP line shows without --nocapture.
     let (ok, text) = run(None, None);
     assert!(ok, "skip outside CI should pass:\n{text}");
@@ -294,7 +311,7 @@ fn selftest_multi_skip_or_fail() {
     );
     // ...and once more after the harness's summary, which counts it as passed.
     let summary = "SKIPPED 1 multi-server scenario(s), counted as passed above: \
-                   selftest_multi (needs 3, have 0)";
+                   selftest_multi_skip_probe [selftest_multi] (needs 3, have 0)";
     assert!(
         text.find("test result: ok")
             .zip(text.find(summary))
@@ -315,12 +332,12 @@ fn selftest_multi_skip_or_fail() {
         let (ok, text) = run(ci, require);
         assert!(!ok, "CI={ci:?} REQUIRE={require:?} should fail:\n{text}");
         assert!(
-            text.contains("selftest_multi: needs 3 servers")
+            text.contains("selftest_multi_skip_probe [selftest_multi]: needs 3 servers")
                 && text.contains("multi-server scenarios must run here"),
             "CI={ci:?} REQUIRE={require:?}: wrong failure:\n{text}"
         );
         assert!(
-            !text.contains("SKIP selftest_multi") && !text.contains("SKIPPED"),
+            !text.contains("SKIP selftest_multi_skip_probe") && !text.contains("SKIPPED"),
             "failed AND skipped:\n{text}"
         );
     }
@@ -329,6 +346,32 @@ fn selftest_multi_skip_or_fail() {
     assert!(
         ok && text.contains(skip_line),
         "REQUIRE=0 should skip in CI:\n{text}"
+    );
+
+    // The real libtest name and its prefix refuse even though the scenario tag differs. The tag
+    // entry remains a valid strict rule too; the pure rules test above separates tag-only matches.
+    for strict in [
+        "selftest_multi_skip_probe",
+        "selftest_multi_skip",
+        "selftest_multi",
+    ] {
+        let (ok, text) = run_with(None, None, Some(strict));
+        assert!(!ok, "STRICT={strict} should refuse the skip:\n{text}");
+        assert!(
+            text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
+                && text.contains("selftest_multi_skip_probe [selftest_multi]"),
+            "STRICT={strict}: wrong refusal:\n{text}"
+        );
+        assert!(
+            !text.contains("SKIP selftest_multi_skip_probe ["),
+            "STRICT={strict} printed instead of refusing:\n{text}"
+        );
+    }
+    // A STRICT value that covers neither name leaves the visible skip in place.
+    let (ok, text) = run_with(None, None, Some("unrelated_"));
+    assert!(
+        ok && text.contains(skip_line),
+        "a nonmatching STRICT must still print:\n{text}"
     );
 }
 
@@ -342,6 +385,62 @@ fn selftest_multi_skip_or_fail() {
 fn selftest_multi_skip_probe() {
     scenario_multi("selftest_multi", 2, |_ctx| async move {
         bail!("the probe must not run against servers")
+    });
+}
+
+/// A scenario body runs on a Tokio worker, not on libtest's test thread. This parent runs an
+/// ignored child with a dummy DSN: the child skips before opening a connection, so the test proves
+/// the name captured at entry without needing a database. Both a direct skip and `Ctx::skip` must
+/// print the real libtest name, with the scenario tag in brackets.
+#[test]
+fn selftest_scenario_skip_names() {
+    let run = |strict: Option<&str>| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "--ignored", "selftest_scenario_skip_probe"])
+            .env("LAZYVIEW_TEST_DSNS", "mysql84=mysql://lv:lv@127.0.0.1:1/lvtest")
+            .env_remove("CI")
+            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI")
+            .env_remove("LAZYVIEW_TEST_STRICT");
+        if let Some(v) = strict {
+            cmd.env("LAZYVIEW_TEST_STRICT", v);
+        }
+        let out = cmd.output().expect("run the scenario skip probe");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    let (ok, text) = run(None);
+    assert!(ok, "the two visible skips should pass:\n{text}");
+    for line in [
+        "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: direct body",
+        "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: on mysql84: ctx body",
+    ] {
+        assert!(text.contains(line), "missing {line:?}:\n{text}");
+    }
+    let (ok, text) = run(Some("selftest_scenario_skip_probe"));
+    assert!(!ok, "the exact real name must refuse the body skip:\n{text}");
+    assert!(
+        text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
+            && text.contains("selftest_scenario_skip_probe [selftest_scenario_tag]"),
+        "wrong refusal:\n{text}"
+    );
+    assert!(
+        !text.contains("SKIP selftest_scenario_skip_probe ["),
+        "the refused skip was printed instead:\n{text}"
+    );
+}
+
+/// Child of `selftest_scenario_skip_names`; see `tests/harness-children.txt`.
+#[test]
+#[ignore]
+fn selftest_scenario_skip_probe() {
+    scenario("selftest_scenario_tag", |ctx| async move {
+        skip_scenario("selftest_scenario_tag", "direct body");
+        ctx.skip("ctx body");
+        Ok(())
     });
 }
 
@@ -1176,6 +1275,33 @@ fn selftest_strict_skip_rules() {
     // Strict off, or not covering the test: the skip stays a visible skip.
     assert!(skip_failure(None, "targets_pg_first_build", "no PostgreSQL DSN").is_none());
     assert!(skip_failure(Some("targets_"), "tg_fanout", "no DSN").is_none());
+
+    // A scenario tag is not necessarily the libtest name. Strict must judge either name, including
+    // the last segment of a module-qualified path, while the printed line keeps the tag as context.
+    const TAG: &str = "reg_xa_def";
+    const REAL: &str = "availability::reg_xa_view_defined_while_prepared";
+    assert!(strict_applies_to(REAL, TAG, REAL));
+    assert!(strict_applies_to(
+        "reg_xa_view_defined_while_prepared",
+        TAG,
+        REAL
+    ));
+    assert!(strict_applies_to("reg_xa_view_", TAG, REAL));
+    assert!(strict_applies_to(TAG, TAG, REAL));
+    assert!(!strict_applies_to("reg_other", TAG, REAL));
+    assert!(skip_failure_for(None, TAG, REAL, "no DSN").is_none());
+    let msg = skip_failure_for(Some(REAL), TAG, REAL, "no DSN")
+        .expect("the exact real name must refuse a skip with a different tag");
+    assert!(msg.contains(REAL) && msg.contains(TAG), "{msg}");
+    assert!(msg.contains("no DSN"), "{msg}");
+    assert_eq!(
+        skip_line(TAG, REAL, "no DSN"),
+        "SKIP availability::reg_xa_view_defined_while_prepared [reg_xa_def]: no DSN"
+    );
+    assert_eq!(
+        skip_line(REAL, REAL, "no DSN"),
+        "SKIP availability::reg_xa_view_defined_while_prepared: no DSN"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

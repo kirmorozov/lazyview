@@ -3910,7 +3910,7 @@ jobs:
           grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in " "$log" \
             || { echo "::error::exclusive (postgres target): this step must run exactly these ${#tests[@]} case(s) to green, none failing, ignored or filtered out — what the run said: [$(grep -E '^test result' "$log" | tail -1 | cut -c1-140)] (see $log)"; exit 1; }
           for t in "${tests[@]}"; do
-            grep -q "SKIP $t:\|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
+            grep -qE "SKIP ${t}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$t\\]:|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
               && { echo "::error::$t skipped instead of restarting the server: LAZYVIEW_TEST_PG_EXCLUSIVE / LAZYVIEW_TEST_STRICT must fail, not skip (see $log)"; exit 1; }
             grep -qE "^test ${t}( |\$)" "$log" \
               || { echo "::error::$t did not run (no 'test $t ...' line in the log, see $log)"; exit 1; }
@@ -4095,7 +4095,7 @@ jobs:
           t=xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep
           # Required by name, the gate of the TLS leg above: strict must have turned a missing server or a
           # missing opt-in into a failure, so a printed SKIP here means the leg did not run for real.
-          grep -qF "SKIP $t:" "$log" \
+          grep -qE "SKIP ${t}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$t\\]:" "$log" \
             && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=xa_ must fail, not skip (see $log)"; exit 1; }
           grep -q "^test $t \.\.\. ok\$" "$log" \
             || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
@@ -4377,7 +4377,7 @@ jobs:
           # gate and the libtest names for the other. REQUIRE_PG plus STRICT must have turned a lost
           # server or a lost opt-in into a failure, so a SKIP at all means a leg did not run for real.
           for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
-            grep -qF "SKIP $s:" "$log" "$sup" \
+            grep -qE "SKIP ([^ ]*::)?${s}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$s\\]:" "$log" "$sup" \
               && { echo "::error::the $s case reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=sup_ must fail, not skip (see $log, $sup)"; exit 1; }
           done
           # the same eight names as the --exact list above, one per line here too: this loop is what turns

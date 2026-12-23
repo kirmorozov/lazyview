@@ -1063,63 +1063,67 @@ where
     F: Fn(Arc<Source>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
+    let real_test = super::captured_test_name(test);
     let test_name = test.to_string();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .expect("test runtime");
-    rt.block_on(async move {
-        let Some(sources) = servers_or_skip(&test_name).await else {
-            return;
-        };
-        let f = Arc::new(f);
-        let mut handles = Vec::new();
-        for src in sources {
-            let f = f.clone();
-            let test_name = test_name.clone();
-            let src = Arc::new(src);
-            handles.push((
-                src.clone(),
-                tokio::spawn(async move {
-                    let r = tokio::time::timeout(run_timeout(), f(src.clone())).await;
-                    match r {
-                        Ok(Ok(())) => Ok(()),
-                        Ok(Err(e)) => Err(format!("[{}] FAILED: {e:#}", src.flavor)),
-                        Err(_) => Err(format!(
-                            "[{}] timed out after {:?}",
-                            src.flavor,
-                            run_timeout()
-                        )),
-                    }
-                    .map_err(|msg| format!("{msg} (test {test_name})"))
-                }),
-            ));
-        }
-        let mut failures = Vec::new();
-        for (src, h) in handles {
-            match h.await {
-                Ok(Ok(())) => {}
-                Ok(Err(msg)) => failures.push(msg),
-                Err(e) => failures.push(format!(
-                    "[{}] scenario task panicked: {}",
-                    src.flavor,
-                    if e.is_cancelled() {
-                        e.to_string()
-                    } else {
-                        panic_msg(e.into_panic())
-                    }
-                )),
+    rt.block_on(
+        super::SCENARIO_TEST_NAME.scope(real_test.clone(), async move {
+            let Some(sources) = servers_or_skip(&test_name).await else {
+                return;
+            };
+            let f = Arc::new(f);
+            let mut handles = Vec::new();
+            for src in sources {
+                let f = f.clone();
+                let test_name = test_name.clone();
+                let real_test = real_test.clone();
+                let src = Arc::new(src);
+                handles.push((
+                    src.clone(),
+                    tokio::spawn(super::SCENARIO_TEST_NAME.scope(real_test, async move {
+                        let r = tokio::time::timeout(run_timeout(), f(src.clone())).await;
+                        match r {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(e)) => Err(format!("[{}] FAILED: {e:#}", src.flavor)),
+                            Err(_) => Err(format!(
+                                "[{}] timed out after {:?}",
+                                src.flavor,
+                                run_timeout()
+                            )),
+                        }
+                        .map_err(|msg| format!("{msg} (test {test_name})"))
+                    })),
+                ));
             }
-        }
-        if !failures.is_empty() {
-            panic!(
-                "{test_name} failed on {} PostgreSQL source run(s):\n\n{}",
-                failures.len(),
-                failures.join("\n\n")
-            );
-        }
-    });
+            let mut failures = Vec::new();
+            for (src, h) in handles {
+                match h.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(msg)) => failures.push(msg),
+                    Err(e) => failures.push(format!(
+                        "[{}] scenario task panicked: {}",
+                        src.flavor,
+                        if e.is_cancelled() {
+                            e.to_string()
+                        } else {
+                            panic_msg(e.into_panic())
+                        }
+                    )),
+                }
+            }
+            if !failures.is_empty() {
+                panic!(
+                    "{test_name} failed on {} PostgreSQL source run(s):\n\n{}",
+                    failures.len(),
+                    failures.join("\n\n")
+                );
+            }
+        }),
+    );
     rt.shutdown_timeout(Duration::from_secs(5));
 }
 

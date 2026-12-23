@@ -715,6 +715,31 @@ run_check() {
       done
       return 1
     }
+    # A STRICT entry is a prefix of either a real full path or its last segment. The bare-name set
+    # covers the latter and scenario tags; this resolves the former, including a module prefix such
+    # as `pinned::` or `pinned::reg_`, through the same module chain used by --exact gates.
+    strict_path_prefix() {
+      local p=$1 scope=$2 root roots first
+      roots=$(crate_roots "$scope")
+      [ -n "$roots" ] || roots=$(crate_roots "")
+      first=${p%%::*}
+      [ -n "$first" ] || return 1
+      for root in $roots; do
+        declares_mod "$root" "$first" || continue
+        if [[ $p == *::* ]]; then
+          # A trailing :: names a module; without it, the last segment may instead be a function
+          # prefix. Try both shapes: `a::b` can prefix tests in module a::b or a function a::b... .
+          resolve_chain "$root" "${p%::}" module && return 0
+          [[ $p == *:: ]] || resolve_chain "$root" "$p" prefix && return 0
+        else
+          # With no ::, a module name is a real-path prefix too; function and tag prefixes were
+          # already checked by has_prefix on the bare-name set.
+          resolve_chain "$root" "$p" module && return 0
+        fi
+      done
+      return 1
+    }
+
     # The same question of a path a SCRIPT pins: no step scope to read, so every crate root in the
     # tree gets the chain walk, and <mode> is name / prefix / module as the using line uses it.
     path_resolves() {
