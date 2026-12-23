@@ -12,7 +12,7 @@ use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::{self, SweepRound};
 use crate::engine::*;
 use crate::engine::{
-    BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, Refreshed, RoundDebt,
+    BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, ReadDiffers, Refreshed, RoundDebt,
 };
 use crate::lookback::Lookback;
 use crate::meta;
@@ -221,6 +221,13 @@ impl Engine {
             // (`replan_slot`): what is missing is the operator's to give.
             self.slots[i].key_refused = Some(self.slots[i].hash.clone());
             self.mark_slot_error(i, format!("{e:#}")).await;
+            return;
+        }
+        // A definition the server reads differently (the build's read check) does not heal on a
+        // backoff: its one ERROR, and nothing plans it again until the definition changes or a
+        // DDL on a table it reads re-plans it (the rule of the plan's own refusals, `plan_failed`).
+        if e.downcast_ref::<ReadDiffers>().is_some() {
+            self.slot_error(i, &e).await;
             return;
         }
         if self.retry_is_enough(i, &e) {

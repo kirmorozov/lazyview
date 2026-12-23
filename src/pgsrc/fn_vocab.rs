@@ -1,5 +1,7 @@
-//! The live proof of the PostgreSQL function vocabulary (PR S4c). `src/dialect/postgres.rs` owns
-//! the lists — which built-ins are nondeterministic, which are NULL-strict, which return text, which
+//! The live proof of the PostgreSQL function vocabulary (PR S4c, and the G8 allow-list).
+//! `src/dialect/postgres.rs` owns the lists — which built-ins are deterministic (the R2
+//! allow-list, every overload `provolatile = 'i'`), which are nondeterministic, which are
+//! NULL-strict, which return text, which
 //! return `jsonb`, and the arrow rule (`->` is `jsonb`, `->>` is text) — and every entry is a claim
 //! about what a real PostgreSQL server does. `dialect/postgres.rs` names std, `sqlparser` and
 //! `anyhow` only, so it may not
@@ -17,7 +19,9 @@
 //! plan. Gated on the servers the CI `integration-pgsrc` job starts (pg17/pg18/pg19); `LAZYVIEW_TEST_REQUIRE_PG=1`
 //! turns a missing server into a failure (`crate::livetest`).
 
-use crate::dialect::postgres::{JSON_PRODUCING, NONDETERMINISTIC, NULL_STRICT, STR_FUNCTIONS};
+use crate::dialect::postgres::{
+    DETERMINISTIC, JSON_PRODUCING, NONDETERMINISTIC, NULL_STRICT, STR_FUNCTIONS,
+};
 use crate::livetest::{servers, Db};
 
 /// The `IN (…)` list of the lower-cased names, each a `pg_catalog` identifier of `[a-z_]` only.
@@ -163,6 +167,115 @@ async fn null_strict_names_are_strict_on_the_server() {
             "{}: concat/concat_ws not both found to check non-strictness",
             server.flavor
         );
+    }
+}
+
+/// Every `pg_catalog` built-in among `DETERMINISTIC` is `provolatile = 'i'` on EVERY overload —
+/// the G8 allow-list claim (advisor R2: "the server's own labels for its own built-ins"). The
+/// analyzer decides scalar calls by NAME (argument types reach the classifier only with
+/// S5d-2/PR2), so one stable or volatile overload under the same name would make the allow-list
+/// entry a false claim about a real call: this leg reads every `pg_proc` row of every listed
+/// name (per overload) and requires the immutable letter, per name AND per overload. A listed
+/// name the floor server does not have is reported too (on the grid's minimum flavor every listed
+/// name must exist: a name the server lacks is indistinguishable from a typo, and the allow-list
+/// cannot vouch for a function the server does not have — a genuinely newer name joins the leg's
+/// `NEWER` list instead of hiding in a silent skip).
+#[tokio::test]
+async fn deterministic_names_are_immutable_on_the_server() {
+    // Names of PostgreSQL versions newer than the grid's floor (pg17), with the version that
+    // introduced them: the existence check skips these, no other missing name is forgiven.
+    // Alongside them the SQL-core conditionals: the parser hands them to the scan as calls, but
+    // `pg_catalog` has no function of these names by design (they are language syntax, pure
+    // functions of their arguments on every server by the definition of the language).
+    const NEWER: &[&str] = &[];
+    const PARSER_SYNTAX: &[&str] = &["COALESCE", "NULLIF"];
+    let Some(servers) = servers("pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server")
+    else {
+        return;
+    };
+    for server in &servers {
+        let db = Db::new(server, "fnv_det").await.unwrap();
+        let sql = format!(
+            "SELECT p.proname::text, p.provolatile::text \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'pg_catalog' AND p.proname IN ({})",
+            quoted(DETERMINISTIC)
+        );
+        let rows = db.rows(&sql).await.unwrap();
+        db.cleanup().await;
+        let mut found = std::collections::HashSet::new();
+        let mut wrong: Vec<String> = Vec::new();
+        for r in &rows {
+            let name = r[0].as_deref().unwrap_or_default().to_string();
+            let vol = r[1].as_deref().unwrap_or_default().to_string();
+            found.insert(name.clone());
+            if vol != "i" {
+                wrong.push(format!("{name}={vol}"));
+            }
+        }
+        // One report, every offender: the suite boots a server per run, so the leg names the
+        // whole false claim at once rather than one name per iteration.
+        assert!(
+            wrong.is_empty(),
+            "{}: listed deterministic but not immutable on the server (a name-level allow-list \
+             promises EVERY overload is 'i'): {wrong:?}",
+            server.flavor
+        );
+        // No phantom names: every listed name must be a pg_catalog function on every server
+        // (except the explicitly newer ones). This is what `factorial` and `json_strip_nulls`
+        // were before the check existed — names the server simply does not have.
+        let missing: Vec<&str> = DETERMINISTIC
+            .iter()
+            .filter(|n| {
+                !NEWER.contains(n)
+                    && !PARSER_SYNTAX.contains(n)
+                    && !found.iter().any(|f| f.eq_ignore_ascii_case(n))
+            })
+            .copied()
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "{}: listed deterministic but no pg_catalog function of this name exists (a typo, or \
+             a newer version that belongs in NEWER): {missing:?}",
+            server.flavor
+        );
+        // The proof must not be vacuous: the core of the table is on every server.
+        for core in ["lower", "upper", "md5", "abs", "round"] {
+            assert!(
+                found.iter().any(|f| f == core),
+                "{}: {core} is not a pg_catalog built-in the leg could check",
+                server.flavor
+            );
+        }
+        // The G8 gap-closers are refused on the server too, or the deny-list half of the check
+        // would be checking nothing: each is volatile (P6) and present on this flavor
+        // (`timeofday` and `random` are on every supported version).
+        let db = Db::new(server, "fnv_nondet2").await.unwrap();
+        let sql = "SELECT p.proname::text, p.provolatile::text \
+                   FROM pg_catalog.pg_proc p \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                   WHERE n.nspname = 'pg_catalog' AND p.proname IN ('timeofday','random')";
+        let rows = db.rows(sql).await.unwrap();
+        db.cleanup().await;
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        for r in &rows {
+            let name = r[0].as_deref().unwrap_or_default().to_string();
+            let vol = r[1].as_deref().unwrap_or_default().to_string();
+            assert_ne!(
+                vol, "i",
+                "{}: {name} is refused as nondeterministic but is immutable on the server",
+                server.flavor
+            );
+            seen.insert(name);
+        }
+        for core in ["timeofday", "random"] {
+            assert!(
+                seen.iter().any(|f| f == core),
+                "{}: {core} (a G8 gap-closer) is not a pg_catalog built-in the leg could check",
+                server.flavor
+            );
+        }
     }
 }
 

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use sqlparser::ast::{Query, Select};
 use sqlparser::dialect::MySqlDialect;
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
@@ -58,6 +59,33 @@ pub(crate) fn parse_query(sql: &str) -> Option<(Query, Vec<TokenWithSpan>)> {
         p.next_token();
     }
     (p.peek_token().token == Token::EOF).then_some((*q, tokens))
+}
+
+/// Parses a view's text as the server stored it (`VIEW_DEFINITION`), for
+/// [`crate::analyzer::validate`] alone — never a definition. MariaDB prints NOT as `!`
+/// (`!(x in (…))`, `!exists(…)`) and the modulo operator as `MOD`, two forms the MySQL profile
+/// does not parse; their tokens are read as `NOT` and `%`. Operator precedence is then not the
+/// server's, which changes neither of what validate reads: the tables and the output columns.
+pub(crate) fn parse_server_text(sql: &str) -> Option<Query> {
+    let tokens: Vec<TokenWithSpan> = tokenize(sql)?
+        .into_iter()
+        .map(|mut t| {
+            t.token = match t.token {
+                Token::ExclamationMark => Token::make_keyword("NOT"),
+                Token::Word(w) if w.quote_style.is_none() && w.keyword == Keyword::MOD => {
+                    Token::Mod
+                }
+                other => other,
+            };
+            t
+        })
+        .collect();
+    let mut p = Parser::new(&MySqlDialect {}).with_tokens_with_locations(tokens);
+    let q = p.parse_query().ok()?;
+    while p.peek_token().token == Token::SemiColon {
+        p.next_token();
+    }
+    (p.peek_token().token == Token::EOF).then_some(*q)
 }
 
 /// Source text lookups for one parsed SELECT text.

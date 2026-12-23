@@ -1600,6 +1600,24 @@ pub(crate) fn marker_name(id: usize) -> String {
     format!("{SEMI_MARKER}{id}__")
 }
 
+/// Whether `name` (as `crate::analyzer::ast::function_name` renders it: upper case) is one of the
+/// planner's own semi-join predicate markers ([`marker_name`]) — the planner's vocabulary, not the
+/// server's, so G8's deterministic allow-list must not refuse it as an unknown function. The shape
+/// is exact (marker prefix, a decimal id, the `__` suffix): a user who writes such a call is
+/// refused as a reserved function name where the definition is gated (`crate::engine`'s
+/// stored-function check, beside the read that names it), so a name of this shape
+/// reaching a scan is the planner's own.
+pub(crate) fn is_semi_marker(name: &str) -> bool {
+    let (pre, suf) = (SEMI_MARKER.as_bytes(), b"__");
+    let b = name.as_bytes();
+    b.len() > pre.len() + suf.len()
+        && b[..pre.len()].eq_ignore_ascii_case(pre)
+        && b[b.len() - suf.len()..] == *suf
+        && b[pre.len()..b.len() - suf.len()]
+            .iter()
+            .all(u8::is_ascii_digit)
+}
+
 /// The arguments of the marker of semi-join `id` in `e`, if present.
 pub(crate) fn marker_args(e: &Expr, id: usize) -> Option<Vec<Expr>> {
     let name = marker_name(id);

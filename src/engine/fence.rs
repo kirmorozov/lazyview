@@ -962,10 +962,12 @@ impl Engine {
         }
     }
 
-    /// Logs a commit-fence WARN once per engine (one engine per process).
+    /// Logs a commit-fence ERROR once per engine (one engine per process). An operator deviation
+    /// (the fence table missing and the account unable to create it) is one ERROR line naming the
+    /// GRANT or the setup run that fixes it; lazyview carries on with the weaker fallback.
     pub(super) fn warn_fence(&mut self, what: impl std::fmt::Display) {
         if !std::mem::replace(&mut self.fence_warned, true) {
-            warn!("{what}");
+            error!("{what}");
         }
     }
 

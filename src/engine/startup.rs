@@ -1826,6 +1826,7 @@ impl Engine {
             rebuild_ack: None,
             plan_timed_out: None,
             key_refused: None,
+            read_check: None,
             stats: Default::default(),
             applied_ts: 0,
         });
