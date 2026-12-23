@@ -120,15 +120,16 @@ async fn analyzer_plan(db: &Db, mariadb: bool, definition: &str) -> Result<ViewP
 
 /// The flat SELECT of an incremental plan (no hidden columns).
 fn flat_sql(p: &ViewPlan) -> String {
-    let mut sql = format!("SELECT {} FROM {}", p.projection.join(", "), p.from_sql);
-    if let Some(w) = &p.where_sql {
-        sql.push_str(&format!(" WHERE {w}"));
-    }
-    if let Some(g) = &p.group_sql {
-        sql.push_str(&format!(" GROUP BY {g}"));
-    }
-    if let Some(h) = &p.having_sql {
-        sql.push_str(&format!(" HAVING {h}"));
+    let c = p.clauses();
+    let mut sql = format!("SELECT {} FROM {}", c.projection.join(", "), c.from_sql);
+    for (word, clause) in [
+        ("WHERE", c.where_sql),
+        ("GROUP BY", c.group_sql),
+        ("HAVING", c.having_sql),
+    ] {
+        if let Some(text) = clause {
+            sql.push_str(&format!(" {word} {text}"));
+        }
     }
     sql
 }

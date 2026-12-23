@@ -1627,18 +1627,7 @@ pub(crate) fn marker_args(e: &Expr, id: usize) -> Option<Vec<Expr>> {
 }
 
 pub(crate) fn query_of(select: Select) -> Query {
-    Query {
-        with: None,
-        body: Box::new(SetExpr::Select(Box::new(select))),
-        order_by: None,
-        limit_clause: None,
-        fetch: None,
-        locks: vec![],
-        for_clause: None,
-        settings: None,
-        format_clause: None,
-        pipe_operators: vec![],
-    }
+    crate::dialect::text::query(SetExpr::Select(Box::new(select)))
 }
 
 /// Whether column `c` of `item` (in FROM `from`) is never NULL: NOT NULL in its table, which is

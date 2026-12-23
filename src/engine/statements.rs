@@ -20,7 +20,9 @@ use sqlparser::ast::{
 use super::read::LookupRun;
 use crate::access::{AccessPlan, Path};
 use crate::accumulate::{derive_site, Derivation, KeySet, UnitChunk};
-use crate::analyze::{definition_hash, ident_name, parse_definition, parse_sql, Mode, ViewPlan};
+use crate::analyze::{
+    definition_hash, follow, ident_name, parse_definition, parse_sql, Mode, ViewPlan,
+};
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo, TableRef};
 use crate::datum::{Datum, Key};
 use crate::exec::Dedup;
@@ -117,7 +119,7 @@ fn planned(view: &str, tables: &Tables) -> anyhow::Result<ViewPlan> {
 fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     if matches!(p.mode, Mode::Full(_)) {
-        out.push(("full", p.full_select.clone()));
+        out.extend(p.full_select.clone().map(|s| ("full", s)));
         return out;
     }
     let bound = |(sql, params): (String, Vec<Value>)| format!("{sql} {params:?}");
@@ -125,20 +127,19 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
     // every column at once.
     for ty in ["int", "timestamp", "json"] {
         let l = layout(p, ty);
-        out.push(("build", l.source_sql(p, None)));
+        out.push(("build", l.source_sql(None)));
         for c in chunks(p.unit_exprs.len()) {
             let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
-            out.push(("refresh", bound((l.source_sql(p, Some(&f)), ps))));
+            out.push(("refresh", bound((l.source_sql(Some(&f)), ps))));
             if mv::streamable(p, &l).is_ok() {
-                let (sql, ps, _) = mv::chunk_units_sql(p, &l, &c);
-                out.push(("chunk-units", bound((sql, ps))));
+                out.push(("chunk-units", bound(mv::chunk_units_sql(p, &l, &c))));
             }
         }
         for set in &p.partial.sets {
             for c in chunks(set.len()) {
                 let c = UnitChunk::Partial(set.clone(), Box::new(c));
                 let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
-                out.push(("partial", bound((l.source_sql(p, Some(&f)), ps))));
+                out.push(("partial", bound((l.source_sql(Some(&f)), ps))));
             }
         }
         if let Ok((sql, _)) = mv::units_sql(p, &l) {
@@ -226,11 +227,20 @@ fn lookups(p: &ViewPlan, out: &mut Vec<(&'static str, String)>) {
         let of = |images: &'_ [KeySet]| -> Vec<(String, Vec<Value>)> {
             let set = plain.iter().enumerate().filter(|(b, _)| m >> b & 1 == 1);
             let parts: Vec<_> = set.map(|(_, &a)| (a, &images[a])).collect();
-            LookupRun::new(p, &parts, usize::MAX)
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
+            LookupRun::new(p, &parts, usize::MAX).unwrap().collect()
         };
+        for rows in [1, 3] {
+            let set: Vec<(usize, usize)> = (plain.iter().enumerate())
+                .filter(|(b, _)| m >> b & 1 == 1)
+                .map(|(_, &a)| (a, rows))
+                .collect();
+            let (sql, _) = p.sql.lookup.fill(&set);
+            assert_eq!(
+                sql,
+                follow::lookup_text(p, &set),
+                "the template and the tree"
+            );
+        }
         let kind = if n == 1 { "lookup" } else { "combination" };
         out.extend(of(&one).iter().map(|s| (kind, format!("{s:?}"))));
         // (The keys of a set come in no order: the text alone.)
@@ -266,7 +276,7 @@ fn chunks(n: usize) -> Vec<UnitChunk> {
 /// The layout of `p` on a server that answers `ty` for every column.
 fn layout(p: &ViewPlan, ty: &str) -> Layout {
     let hidden = p.unit_in_projection.iter().filter(|u| u.is_none()).count();
-    let names = (0..p.projection.len() + hidden)
+    let names = (0..p.select().projection.len() + hidden)
         .map(|i| format!("c{i}"))
         .chain(p.lineage.iter().flat_map(|k| k.cols.clone()))
         .chain(p.presence.iter().map(|x| x.name.clone()));

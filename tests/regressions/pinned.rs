@@ -2525,7 +2525,11 @@ fn reg_cascade_refusal_seed_replay() {
         let ids =
             crate::common::soakwork::setup_soak(&db, SEED, crate::common::workload::Sizes::tiny())
                 .await?;
-        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
+        // This replays a soak seed, so its initial engine must use the same service defaults as
+        // `ChaosRun::start_engine` uses for the restart. `start_with_views` uses the suite's test
+        // defaults instead; mixing the two changes the instance id and turns the resume into a
+        // seed read, which produces the whole-view refresh this replay is meant to exclude.
+        let (mut eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &[]).await?;
         let n_writers = crate::common::soakwork::soak_writers();
         let per_writer =
             ((crate::common::soakwork::soak_rate() as usize) / n_writers).max(1) as u32;
@@ -2570,6 +2574,7 @@ fn reg_cascade_refusal_seed_replay() {
                     writers: &mut writers,
                     ov: &[],
                     logs: &mut logs,
+                    lives: &mut Vec::new(),
                     approved: &mut approved,
                     attribution: &mut attribution,
                     seed: SEED,
@@ -2766,7 +2771,9 @@ fn reg_cascade_window_seed_replay() {
         let ids =
             crate::common::soakwork::setup_soak(&db, SEED, crate::common::workload::Sizes::tiny())
                 .await?;
-        let (eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
+        // Keep the initial engine on the soak's service defaults, matching the restart in
+        // `ChaosRun::start_engine`; see the companion refusal replay above.
+        let (eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &[]).await?;
         // The smoke's writers: same count, same TPS split, same derived seeds.
         let n = crate::common::soakwork::soak_writers();
         let per = ((crate::common::soakwork::soak_rate() as usize) / n).max(1) as u32;
@@ -2795,6 +2802,7 @@ fn reg_cascade_window_seed_replay() {
             writers: &mut writers,
             ov: &[],
             logs: &mut logs,
+            lives: &mut Vec::new(),
             approved: &mut approved,
             attribution: &mut attribution,
             seed: SEED,

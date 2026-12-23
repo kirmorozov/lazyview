@@ -530,7 +530,23 @@ Gauges:
 | `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kinds are `cascade` — the child rows the in-memory cascade caches keep, summed over every live version of every view, and that sum IS the budget, because the pot is one for the process — and `xa`: the rows the unresolved XA transactions keep, together with the share each whole-view read holds while it reads, one pot for both. The `whole_*` kinds hold no bytes: their rows are the register of why a whole refresh is not a chunked sweep (below). Sizes and rules: [performance](performance.md#memory-what-is-bounded-and-by-what) |
 | `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); the split rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
 | `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |
+| `lazyview_read_refused{endpoint}` | current streak of server-answered position refusals for one configured read endpoint (`endpoint="host:port"`); each such refusal increments it, a successful position ask resets it to `0`, and the series remains at `0` after recovery |
 | `lazyview_build_info{version}` | always 1 |
+
+When a read endpoint cannot reach the stream position within
+[`LAZYVIEW_READ_MAX_LAG_MS`](configuration.md#connection), lazyview keeps serving its current state and
+retries the read instead of stopping or rebuilding it. The first refused position ask in a streak logs
+one WARN, later position refusals log DEBUG, and the first successful position ask after a streak logs
+one INFO with the streak's `refused` count and `elapsed_ms` duration, and resets the gauge to `0`.
+Connection failures remain with the connection retry policy and do not move the gauge
+([`src/engine/read.rs`](../src/engine/read.rs#L77-L145),
+[`src/engine/read.rs`](../src/engine/read.rs#L227-L331), [`src/metrics.rs`](../src/metrics.rs#L784-L827)).
+
+If `lazyview_read_refused{endpoint="host:port"}` rises while the materialization is not catching up,
+check the reader's applier/replication status (the refusal names the endpoint-specific check, such as
+`SHOW REPLICA STATUS`), or unset `LAZYVIEW_READ_DSN` to return reads to the source
+([`src/engine/read.rs`](../src/engine/read.rs#L91-L107),
+[`src/health/prometheus.rs`](../src/health/prometheus.rs#L251-L269)).
 
 The counter that goes with those two series is `lazyview_budget_decisions_total{kind}`: times that
 kind's byte budget made a decision — a keep it refused (the rows were never kept, the route latched
