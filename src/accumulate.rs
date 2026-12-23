@@ -1169,11 +1169,13 @@ const DERIVE_ALIAS: &str = "_lv_d";
 
 /// The statement that computes the values of some columns of a table (the targets) from rows
 /// of their base values ([`derive_cols`]): `SELECT <targets> FROM (SELECT ? AS b1, ... UNION ALL
-/// SELECT ?, ...) AS _lv_d`, one output row per input row. A generated target is its expression
-/// over the bound base values, converted to the column's type by the inliner's exactness rule
+/// SELECT ?, ...) AS _lv_d`. A generated target is its expression over the bound base values,
+/// converted to the column's type by the inliner's exactness rule
 /// ([`crate::analyze::virtual_expansion`]: the conversion the server applies when it stores the
 /// value); every other target is its bound value. No table is read: one round trip per chunk of
-/// rows, on the source, which evaluates the expression as it did when it stored the column.
+/// rows, on the source, which evaluates the expression as it did when it stored the column. R2
+/// repeats a one-row parameter table; `derive_pending` consumes the answers as sets, so that
+/// duplicate row does not change the result.
 #[derive(Debug)]
 pub(crate) struct Derivation {
     /// `SELECT <targets> FROM (SELECT `
@@ -1248,14 +1250,20 @@ impl Derivation {
         })
     }
 
-    /// The statement for `n` (>= 1) rows.
+    /// The statement for `n` (>= 1) rows. A one-row chunk is emitted twice (R2). The outer
+    /// SELECT does not deduplicate, but its production consumer inserts each returned key into
+    /// a set, so the duplicate is harmless; this statement has no COUNT/SUM that could count it.
+    ///
+    /// Cost: once per derive chunk, not per row event. This allocates the SQL string and appends
+    /// one row per requested row (at least two); it issues no query.
     pub(crate) fn sql(&self, n: usize) -> String {
+        let rows = n.max(2);
         let mut s = String::with_capacity(
-            self.head.len() + self.first.len() + n * (self.rest.len() + 18) + 16,
+            self.head.len() + self.first.len() + rows * (self.rest.len() + 18) + 16,
         );
         s.push_str(&self.head);
         s.push_str(&self.first);
-        for _ in 1..n {
+        for _ in 1..rows {
             s.push_str(" UNION ALL SELECT ");
             s.push_str(&self.rest);
         }
@@ -1265,13 +1273,30 @@ impl Derivation {
     }
 
     /// The parameters of `rows` (each the values at [`Self::cols`]), as each column's
-    /// placeholder takes them ([`crate::catalog::Column::bind`]).
+    /// placeholder takes them ([`crate::catalog::Column::bind`]). A one-row chunk is bound twice,
+    /// matching [`Self::sql`].
+    ///
+    /// Cost: once per derive chunk, not per row event. This builds the parameter Vec and binds
+    /// each key/column once, except that a one-key chunk is bound twice; value conversion keeps
+    /// its existing allocation cost, and no query is issued here.
     pub(crate) fn params<'k>(
         &self,
         t: &crate::catalog::TableInfo,
         rows: impl Iterator<Item = &'k Key>,
     ) -> Vec<mysql_async::Value> {
-        rows.flat_map(|k| k.iter().zip(&self.cols).map(|(d, &c)| t.columns[c].bind(d)))
+        let mut rows = rows.peekable();
+        let Some(first) = rows.next() else {
+            return Vec::new();
+        };
+        if rows.peek().is_none() {
+            return std::iter::once(first)
+                .chain(std::iter::once(first))
+                .flat_map(|k| k.iter().zip(&self.cols).map(|(d, &c)| t.columns[c].bind(d)))
+                .collect();
+        }
+        std::iter::once(first)
+            .chain(rows)
+            .flat_map(|k| k.iter().zip(&self.cols).map(|(d, &c)| t.columns[c].bind(d)))
             .collect()
     }
 }
@@ -7370,13 +7395,43 @@ mod tests {
             dv.params(t, rows.iter()),
             vec![Value::Int(3), Value::Int(15)]
         );
-        // A composite target binds its base columns in catalog order, once each.
+        // A composite target binds its base columns in catalog order within each row. R2 repeats
+        // the one-key row too; derive_pending's set consumers make that duplicate harmless.
         let both = Derivation::of(t, &[6, 2], p.family).unwrap();
         assert_eq!(both.cols, vec![0, 2]);
         assert!(both.sql(1).ends_with(&format!(
-            " FROM (SELECT {ph} AS `a`, {ph} AS `k1`) AS `_lv_d`"
+            " FROM (SELECT {ph} AS `a`, {ph} AS `k1` UNION ALL SELECT {ph}, {ph}) AS `_lv_d`"
         )));
+        let row: Key = vec![Datum::Int(3), Datum::Int(7)].into();
+        assert_eq!(
+            both.params(t, std::iter::once(&row)),
+            vec![Value::Int(3), Value::Int(7), Value::Int(3), Value::Int(7)]
+        );
         assert_eq!(derive_site(&p, 0).map(|s| s.2), Some(DeriveSink::Units));
+    }
+
+    /// R2: a one-key chunk must not leave a one-row derived table of parameters. The row and its
+    /// bound values are repeated together.
+    #[test]
+    fn derivation_repeats_a_single_parameter_row() {
+        use mysql_async::Value;
+
+        let p = shifted_plan("CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM t GROUP BY s");
+        let t = &p.aliases[0].table;
+        let dv = Derivation::of(t, &[6], p.family).unwrap();
+        let ph = &t.columns[0].param;
+        let sql = dv.sql(1);
+        assert!(
+            sql.ends_with(&format!(
+                " FROM (SELECT {ph} AS `a` UNION ALL SELECT {ph}) AS `_lv_d`"
+            )),
+            "{sql}"
+        );
+        let row: Key = vec![Datum::Int(3)].into();
+        assert_eq!(
+            dv.params(t, std::iter::once(&row)),
+            vec![Value::Int(3), Value::Int(3)]
+        );
     }
 
     /// C-01 (#7), option 2 for a lookup alias: a STORED membership column (`ON t.s = u.id`) no
@@ -7419,12 +7474,13 @@ mod tests {
         );
         let dv = Derivation::of(&a.table, &a.image_cols, p.family).unwrap();
         let sql = dv.sql(1);
+        // R2: the one-key form repeats its parameter row as well as its values.
         assert!(
             sql.starts_with("SELECT `_lv_d`.`a`, (CAST(")
                 && sql.contains("`_lv_d`.`a` + 2")
                 && sql.ends_with(&format!(
-                    "(SELECT {} AS `a`) AS `_lv_d`",
-                    a.table.columns[0].param
+                    "(SELECT {} AS `a` UNION ALL SELECT {}) AS `_lv_d`",
+                    a.table.columns[0].param, a.table.columns[0].param
                 )),
             "the image over (a, s): {sql}"
         );
