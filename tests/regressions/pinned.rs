@@ -2044,19 +2044,6 @@ async fn seed_reads(conn: &mut mysql_async::Conn, db: &Db) -> Result<usize> {
 /// because the last engine to start sets the pot for every engine of the process.
 const SEED_POS_POT: &[(&str, &str)] = &[("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "1073741824")];
 
-/// The cascade budget is one process-wide static, not one setting per engine. These two tests
-/// must not run beside each other: starting the replay engine with the suite default would log
-/// the same warning that the seed-window engine's explicit pot is meant to avoid. A std mutex is
-/// held across `scenario` (which is synchronous), so the whole flavor group is serialized too;
-/// this is the test-side lock, not a change to the product's process-wide budget.
-static CASCADE_POT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn cascade_pot_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    CASCADE_POT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
 /// Restart gap, where the window ENDS (issue #167; owner 2026-11-26: no source transaction for
 /// the seed): the startup seed of the cascade cache is plain reads and the position that closes
 /// the gap window is read right after it, so the window is the wide shape: a parent key update
@@ -2073,7 +2060,6 @@ fn cascade_pot_test_lock() -> std::sync::MutexGuard<'static, ()> {
 /// source that logs the rows its FK cascade moves, the child rows do; `ids_marked` covers both.
 #[test]
 fn reg_cascade_window_ends_at_seed() {
-    let _cascade_pot = cascade_pot_test_lock();
     scenario("reg_casc_seed_pos", |ctx| async move {
         let mut ddl: Vec<String> = vec![
             "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
@@ -2515,7 +2501,6 @@ async fn replay_check(
 ///   caught-up test to pass, so an unquiesced anchor fails the run instead of anchoring it.
 #[test]
 fn reg_cascade_refusal_seed_replay() {
-    let _cascade_pot = cascade_pot_test_lock();
     scenario("reg_casc_seed167", |ctx| async move {
         const SEED: u64 = 0x37d9e7d0bd6339ee;
         let events = crate::common::soakchaos::plan(SEED, 5, 10, false);
