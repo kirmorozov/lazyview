@@ -19,7 +19,7 @@ use crate::engine::read::wait_for_read_position;
 use crate::engine::*;
 use crate::engine::{
     BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier,
-    Slot, Version,
+    ReadCheck, ReadDiffers, Slot, Version,
 };
 use crate::lookback::Lookback;
 use crate::meta::{self, SOURCE_TARGET};
@@ -132,6 +132,7 @@ impl Engine {
             && self.slots[idx].live.as_ref().is_some_and(|l| {
                 Arc::ptr_eq(&l.plan, &plan) && l.name == name && l.targets == targets
             });
+        let read_check = self.slots[idx].read_check_for(!partial && !routine);
         // Side tables (`<name>__lv_new` / `__lv_old`) are only ever ours if a state row of this
         // definition exists for that name and target; the table itself if we created it.
         let state = if routine {
@@ -251,6 +252,7 @@ impl Engine {
             rb,
             self.leader_state.clone(),
             self.cfg.source_family,
+            read_check,
         ));
         if routine {
             debug!(view = %name, "rebuilding");
@@ -697,6 +699,10 @@ impl Engine {
                 }
                 n.done = Some(done.result);
                 n.lost = None;
+                // A check this build ran is owed by no later build (`Slot::read_check_for`).
+                if built && slots[i].read_check.as_ref().is_some_and(|rc| rc.ran()) {
+                    slots[i].read_check = None;
+                }
                 debug!(
                     view = %view,
                     generation,
@@ -2630,6 +2636,35 @@ fn refuse_postgres_at_build(source_family: crate::dialect::Family) -> Result<()>
     Ok(())
 }
 
+/// The server's reading of a definition (`reading`, [`mv::server_reading`]) against the
+/// analyzer's ([`crate::analyzer::validate`]): the same base tables and as many output columns.
+/// A misread would build a silently wrong view, so a difference refuses the definition
+/// ([`ReadDiffers`]: one ERROR naming it, nothing built). Not compared: a text the server shows
+/// that the parser cannot read (its printing differs per flavor and version), and a statement
+/// the server answered with an error (a WARN says why, and the view is built).
+pub(super) fn check_reading(
+    rc: &ReadCheck,
+    schema: &str,
+    reading: std::result::Result<String, String>,
+) -> Result<()> {
+    let view = &rc.def.name;
+    let text = match reading {
+        Ok(text) => text,
+        Err(why) => {
+            warn!(%view, "the definition read check did not run: {why}");
+            return Ok(());
+        }
+    };
+    match crate::analyzer::validate(&rc.def, &text, schema, &rc.tables) {
+        Ok(true) => debug!(%view, "the definition read check found the same reading"),
+        Ok(false) => {
+            debug!(%view, server = %text, "the definition read check did not compare: the server's text is not one the parser reads")
+        }
+        Err(e) => return Err(ReadDiffers(format!("{e:#}")).into()),
+    }
+    Ok(())
+}
+
 pub(super) async fn build_task(
     src_opts: Opts,
     src_schema: String,
@@ -2651,6 +2686,7 @@ pub(super) async fn build_task(
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
     source_family: crate::dialect::Family,
+    read_check: Option<Arc<ReadCheck>>,
 ) {
     let result = async {
         // A PostgreSQL source does not reach the MySQL read (see [`refuse_postgres_at_build`]:
@@ -2700,6 +2736,21 @@ pub(super) async fn build_task(
             Some((c, peer)) => on_source(peer, every, m, mv::probe(c, &src_schema, &plan)).await?,
             None => on_source(&src_peer, every, m, mv::probe(&mut src, &src_schema, &plan)).await?,
         };
+        // The definition read check, on the probe's session and before anything is written: a
+        // definition the server reads differently is refused here, with nothing built for it.
+        if let Some(rc) = &read_check {
+            let reading = match &mut ctrl {
+                Some((c, peer)) => {
+                    on_source(peer, every, m, mv::server_reading(c, &src_schema, &rc.def)).await?
+                }
+                None => {
+                    let read = mv::server_reading(&mut src, &src_schema, &rc.def);
+                    on_source(&src_peer, every, m, read).await?
+                }
+            };
+            rc.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+            check_reading(rc, &src_schema, reading)?;
+        }
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
         layout.key_budget = target::min_key_budget(targets.iter().map(|s| s.kind));
@@ -3042,7 +3093,11 @@ pub(super) async fn build_task(
     }
     .await;
     match &result {
-        Err(e) if crate::engine::read::is_read_position_refused(e) => {
+        // A refused definition: the loop's one ERROR names it (`Engine::next_failed`).
+        Err(e)
+            if crate::engine::read::is_read_position_refused(e)
+                || e.downcast_ref::<ReadDiffers>().is_some() =>
+        {
             debug!(view = %name, "build failed: {e:#}")
         }
         Err(e) => warn!(view = %name, "build failed: {e:#}"),
