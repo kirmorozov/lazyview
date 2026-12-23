@@ -163,7 +163,7 @@ fn signature(v: &ViewPlan) -> String {
         v.unit_exprs.len(),
         v.unit_unique,
         v.lineage.len(),
-        v.projection.len(),
+        v.clauses().projection.len(),
         aliases.join(", ")
     )
 }
@@ -280,6 +280,40 @@ fn formulation_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
         cat.insert(k, Arc::new(t));
     }
     cat
+}
+
+#[test]
+fn planner_minted_if_stays_incremental_on_postgres() {
+    let sql = "CREATE VIEW v AS SELECT o.id, c.name, c.present \
+               FROM orders o LEFT JOIN (SELECT id, name, 1 AS present FROM customers) c \
+               ON c.id = o.customer_id";
+    let plan = plan_for(
+        &parse_definition(sql).unwrap(),
+        "db",
+        &wide_catalog(),
+        Family::Postgres,
+    )
+    .unwrap();
+    assert!(
+        !matches!(plan.mode, Mode::Full(_)),
+        "the planner-minted IF must not become a user-function refusal: {:?}",
+        plan.mode
+    );
+}
+
+#[test]
+fn user_written_if_is_unknown_on_postgres() {
+    let plan = plan_for(
+        &parse_definition("CREATE VIEW v AS SELECT IF(id, 1, 0) FROM orders").unwrap(),
+        "db",
+        &wide_catalog(),
+        Family::Postgres,
+    )
+    .unwrap();
+    match plan.mode {
+        Mode::Full(reason) => assert!(reason.starts_with("unknown function IF"), "{reason}"),
+        other => panic!("user-written IF must stay Full, got {other:?}"),
+    }
 }
 
 #[path = "tests_rename.rs"]

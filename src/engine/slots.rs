@@ -341,6 +341,7 @@ pub(super) mod tests {
             primary: false,
             lineage: Vec::new(),
             epoch: Vec::new(),
+            reads: Default::default(),
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: 3072,
@@ -445,6 +446,7 @@ pub(super) mod tests {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            read_check: None,
             stats: crate::stats::Flush::default(),
             applied_ts: 0,
             // #278: this view declares nothing, so the reconcile pass has nothing to converge
@@ -483,6 +485,30 @@ pub(super) mod tests {
             state: "HY000".into(),
         }))
         .context("saving the binlog position")
+    }
+
+    /// The definition read check is owed until a build has run it: the retry of a first build
+    /// that failed before the check carries it again; a routine rebuild or a catch-up never does.
+    #[test]
+    fn a_read_check_rides_new_versions_until_one_ran_it() {
+        let def = crate::analyze::parse_definition("CREATE VIEW v AS SELECT id FROM t").unwrap();
+        let mut s = slot(None, None);
+        s.read_check = Some(Arc::new(crate::engine::ReadCheck::new(def, HashMap::new())));
+        assert!(
+            s.read_check_for(false).is_none(),
+            "a routine rebuild or a catch-up"
+        );
+        let first = s.read_check_for(true).expect("the first build of the plan");
+        let retry = s
+            .read_check_for(true)
+            .expect("the retry of a build that did not run it");
+        assert!(Arc::ptr_eq(&first, &retry));
+        retry.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            s.read_check_for(true).is_none(),
+            "a check that ran is owed by no build"
+        );
+        assert!(s.read_check.is_none());
     }
 
     /// A clean server restart answers 1053 to statements in its shutdown window: reconnect, do

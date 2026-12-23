@@ -333,6 +333,206 @@ pub(crate) const NONDETERMINISTIC: &[&str] = &[
     "SOURCE_POS_WAIT",
     "WAIT_FOR_EXECUTED_GTID_SET",
     "MASTER_GTID_WAIT",
+    // Per-connection values (advisor G8(b) / PerConn): new on every connection, so a view keyed
+    // or ordered on one is not reproducible across the engine's connection pool.
+    "PS_CURRENT_THREAD_ID",
+    "PS_THREAD_ID",
+    // The choice function (advisor G6): the server picks which grouped row's value to answer, so
+    // the same rows may give different values on two evaluations (witness P6).
+    "ANY_VALUE",
+];
+
+/// Builtins lazyview KNOWS to be deterministic on this family: the documented built-ins whose
+/// value is a function of their arguments and of the session environment (the advisor's R2 Pure
+/// class, plus its Session/Env classes — deterministic given E, assumption A-ENV: the times-zone/
+/// collation/`lc_time_names`-reading functions are deterministic once the session is fixed, and
+/// the engine pins its session). G8 turned the function check into an ALLOW-list: `scan_exprs`
+/// and the top-N check refuse every scalar call whose name is not here (and not an aggregate or
+/// a window), so an unlisted name — a new server function, an extension, a loadable UDF — is
+/// treated as non-deterministic and the view kept in full, never deterministic-by-absence (owner:
+/// zero false-deterministic). The refusals run deny-first, so a name both lists refuses with the
+/// `NONDETERMINISTIC` wording (golden-stable); disjointness of the two lists is a test here.
+///
+/// The list is deliberately NOT exhaustive: an omission costs a view its incrementality (the safe
+/// direction) and reads as `Full("unknown function …")` in `tests/source_statements.sql`, where
+/// a dropped common function becomes a reviewable golden diff. Entries follow the family's own
+/// documentation; the advisor's §10.3 live leg (each name called twice over 10⁵ rows, on two
+/// connections) arrives with PR2.
+pub(crate) const DETERMINISTIC: &[&str] = &[
+    // arithmetic (pure)
+    "ABS",
+    "ACOS",
+    "ASIN",
+    "ATAN",
+    "ATAN2",
+    "CEIL",
+    "CEILING",
+    "COS",
+    "COT",
+    "DEGREES",
+    "DIV",
+    "EXP",
+    "FLOOR",
+    "LN",
+    "LOG",
+    "LOG10",
+    "LOG2",
+    "MOD",
+    "PI",
+    "POW",
+    "POWER",
+    "RADIANS",
+    "ROUND",
+    "SIGN",
+    "SIN",
+    "SQRT",
+    "TAN",
+    "TRUNCATE",
+    // base conversion, digests, bitwise
+    "ASCII",
+    "BIN",
+    "BIN_TO_UUID",
+    "BIT_COUNT",
+    "CHAR",
+    "CONV",
+    "CRC32",
+    "HEX",
+    "MD5",
+    "OCT",
+    "ORD",
+    "SHA",
+    "SHA1",
+    "SHA2",
+    "UNHEX",
+    "UUID_TO_BIN",
+    // strings (pure)
+    "CHAR_LENGTH",
+    "CHARACTER_LENGTH",
+    "CONCAT",
+    "CONCAT_WS",
+    "ELT",
+    "EXPORT_SET",
+    "FIELD",
+    "FIND_IN_SET",
+    "FORMAT",
+    "GREATEST",
+    "INSERT",
+    "INSTR",
+    "LEAST",
+    "LEFT",
+    "LENGTH",
+    "LOCATE",
+    "LOWER",
+    "LPAD",
+    "LTRIM",
+    "MAKE_SET",
+    "MID",
+    "OCTET_LENGTH",
+    "POSITION",
+    "QUOTE",
+    "REPEAT",
+    "REPLACE",
+    "REVERSE",
+    "RIGHT",
+    "RPAD",
+    "RTRIM",
+    "SOUNDEX",
+    "SPACE",
+    "STRCMP",
+    "SUBSTRING",
+    "SUBSTRING_INDEX",
+    "TRIM",
+    "UPPER",
+    // dates and times read no clock: their value is fixed by their arguments (the clock
+    // functions live in NONDETERMINISTIC).
+    "ADDDATE",
+    "ADDTIME",
+    "DATE",
+    "DATE_ADD",
+    "DATE_SUB",
+    "DATETIME",
+    "DAY",
+    "DAYOFMONTH",
+    "DAYOFWEEK",
+    "DAYOFYEAR",
+    "FROM_DAYS",
+    "HOUR",
+    "LAST_DAY",
+    "MAKEDATE",
+    "MAKETIME",
+    "MICROSECOND",
+    "MINUTE",
+    "MONTH",
+    "PERIOD_ADD",
+    "PERIOD_DIFF",
+    "QUARTER",
+    "SEC_TO_TIME",
+    "SECOND",
+    "STR_TO_DATE",
+    "SUBDATE",
+    "SUBTIME",
+    "TIME",
+    "TIMESTAMP",
+    "TIMESTAMPADD",
+    "TIMESTAMPDIFF",
+    "TIME_TO_SEC",
+    "TO_DAYS",
+    "TO_SECONDS",
+    "YEAR",
+    // Session(var) class (advisor §3.3): deterministic given the pinned/pinned-or-recorded
+    // session (A-ENV); main accepts them today and the classifier lists them as D.
+    "CONVERT_TZ",
+    "DATE_FORMAT",
+    "DAYNAME",
+    "FROM_UNIXTIME",
+    "ISO_WEEK",
+    "MONTHNAME",
+    "TIME_FORMAT",
+    "WEEK",
+    "WEEKDAY",
+    "WEEKOFYEAR",
+    "YEARWEEK",
+    // conditionals and casts the parser hands over as function calls on one path or another
+    // (`COALESCE` reaches the scan as a call; `IF`/`IFNULL` always do on this family) — every
+    // entry a documented deterministic built-in, should the parser hand one over or hand over
+    // another on a future upgrade.
+    "COALESCE",
+    "CONVERT",
+    "IF",
+    "IFNULL",
+    "NULLIF",
+    // JSON, pure functions of their arguments (the family's own comparison rules are the
+    // analyzer's question, not this list's).
+    "JSON_ARRAY",
+    "JSON_CONTAINS",
+    "JSON_CONTAINS_PATH",
+    "JSON_DEPTH",
+    "JSON_EXTRACT",
+    "JSON_INSERT",
+    "JSON_KEYS",
+    "JSON_LENGTH",
+    "JSON_MERGE",
+    "JSON_MERGE_PATCH",
+    "JSON_MERGE_PRESERVE",
+    "JSON_OBJECT",
+    "JSON_QUOTE",
+    "JSON_REMOVE",
+    "JSON_REPLACE",
+    "JSON_SET",
+    "JSON_TYPE",
+    "JSON_UNQUOTE",
+    "JSON_VALID",
+    "JSON_VALUE",
+    // Env class (advisor §3.3): the value is the connection's fixed environment, D under A-ENV.
+    // (USER and its SQL-standard kin stay refused: `NONDETERMINISTIC` is asked first and the
+    // golden corpus keeps their exact refusal wording.)
+    "CHARSET",
+    "COERCIBILITY",
+    "COLLATION",
+    "CURRENT_ROLE",
+    "DATABASE",
+    "SCHEMA",
+    "VERSION",
 ];
 
 /// Builtins that are NULL whenever one of their arguments is NULL (strict). Any function not
@@ -599,62 +799,14 @@ pub(crate) fn new_parser(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
     Parser::new(&PROFILE).with_tokens_with_locations(tokens)
 }
 
-/// The expression of a rendered select item: without its trailing `AS <alias>`, if any. The
-/// backtick/double-quote/bare-alias rule is the family's answer (moved verbatim from
-/// `crate::mv`); PostgreSQL's alias forms arrive with `pgsrc-parse-profile`.
-pub(crate) fn item_expr(item: &str) -> &str {
-    let Some((expr, alias)) = item.rsplit_once(" AS ") else {
-        return item;
-    };
-    let alias = alias.trim();
-    let quoted = |o: char, c: char| {
-        alias.len() >= 2
-            && alias.starts_with(o)
-            && alias.ends_with(c)
-            && !alias[1..alias.len() - 1]
-                .replace(&format!("{c}{c}"), "")
-                .contains(c)
-    };
-    let bare = !alias.is_empty()
-        && alias
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$');
-    if quoted('`', '`') || quoted('"', '"') || bare {
-        expr
-    } else {
-        item
-    }
-}
-
 // The source-read renderings: reading TIMESTAMP columns as epoch seconds is the MySQL family's
 // answer (`UNIX_TIMESTAMP()` yields the epoch in the session zone, which is what carries a DST
 // fold through the round trip). The caller (`crate::mv`'s `Layout`) hands these its rendered data
 // and keeps no rendering of its own; the PostgreSQL forms arrive beside these, not as a
 // server-name branch at the call site.
 
-/// The source `SELECT` for the plan's already-rendered `SELECT`: `UNIX_TIMESTAMP(<expr>)`
-/// as `_lv_ts{k}` of each epoch column in front of the select list. (Applied to the
-/// expressions themselves: over the column of a derived table MySQL converts through the
-/// session's local time and loses the DST fold.) Returns `sql` unchanged when there are no
-/// epoch columns or it does not start with `SELECT ` (checked by `probe`: the SELECT of an
-/// incremental plan starts like this).
-pub(crate) fn source_select(sql: &str, epoch: &[(usize, String)]) -> String {
-    if epoch.is_empty() {
-        return sql.to_string();
-    }
-    let Some(rest) = sql.strip_prefix("SELECT ") else {
-        return sql.to_string();
-    };
-    let extra: Vec<String> = epoch
-        .iter()
-        .enumerate()
-        .map(|(k, (_, e))| format!("UNIX_TIMESTAMP({e}) AS `_lv_ts{k}`"))
-        .collect();
-    format!("SELECT {}, {rest}", extra.join(", "))
-}
-
 /// Column list that reads a materialized table: every name backtick-quoted, except the
-/// column positions in `epoch` (the TIMESTAMP columns read through [`source_select`]), which
+/// column positions in `epoch` (the TIMESTAMP columns read through their epochs), which
 /// come back as `UNIX_TIMESTAMP(name)`.
 pub(crate) fn read_list(names: &[String], epoch: &[usize]) -> String {
     names
@@ -669,41 +821,6 @@ pub(crate) fn read_list(names: &[String], epoch: &[usize]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// The TIMESTAMP columns of a probed plan with the expressions that compute them: `ts` holds
-/// the positions of the TIMESTAMP columns in the materialized layout (the caller's own
-/// type test), `projection` and `unit_exprs` are the plan's rendered items split by
-/// `n_visible` and `hidden`. Empty unless the plan is incremental, its SELECT starts with
-/// `SELECT `, and every TIMESTAMP column has a known expression (all-or-nothing: a layout
-/// without epochs reads none through [`source_select`]).
-pub(crate) fn epoch_prefix(
-    incremental: bool,
-    select_sql: &str,
-    projection: &[String],
-    unit_exprs: &[String],
-    ts: &[usize],
-    n_visible: usize,
-    hidden: &[usize],
-) -> Vec<(usize, String)> {
-    if !incremental || !select_sql.starts_with("SELECT ") {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for &i in ts {
-        let expr = if i < n_visible {
-            projection.get(i).cloned()
-        } else {
-            hidden
-                .get(i - n_visible)
-                .and_then(|&u| unit_exprs.get(u).cloned())
-        };
-        match expr {
-            Some(e) => out.push((i, e)),
-            None => return Vec::new(),
-        }
-    }
-    out
 }
 
 /// A `UNIX_TIMESTAMP()` result (`<seconds>[.<fraction>]`) as the UTC datetime; 0 is the zero
@@ -772,20 +889,6 @@ mod tests {
     fn parameter_renderings() {
         assert_eq!(placeholder(), "?");
         assert_eq!(json_param(), "CAST(? AS JSON)");
-    }
-
-    /// The expression of a rendered select item: the trailing alias comes off only where it
-    /// really is one (moved verbatim with [`item_expr`] from `crate::mv`).
-    #[test]
-    fn select_item_expressions() {
-        assert_eq!(item_expr("MAX(ts) AS mx"), "MAX(ts)");
-        assert_eq!(item_expr("MAX(`e`.`ts`) AS `m x`"), "MAX(`e`.`ts`)");
-        assert_eq!(item_expr("x AS `a``b`"), "x");
-        assert_eq!(item_expr("x AS \"q\""), "x");
-        assert_eq!(item_expr("CAST(x AS SIGNED)"), "CAST(x AS SIGNED)");
-        assert_eq!(item_expr("'a AS b'"), "'a AS b'");
-        assert_eq!(item_expr("`ev`.`ts`"), "`ev`.`ts`");
-        assert_eq!(item_expr("x AS `a` + 1"), "x AS `a` + 1");
     }
 
     /// JSON texts compare as the server stores them: a DECIMAL's scale and the formatting are
@@ -909,5 +1012,80 @@ mod tests {
             ),
             "REAL_AS_FLOAT,ONLY_FULL_GROUP_BY,NO_ENGINE_SUBSTITUTION"
         );
+    }
+
+    /// G8: the deterministic table is an ALLOW-list (advisor R2/R8), so it must be a clean table:
+    /// every entry a documented built-in, no name in both lists (the deny-list is asked first, so
+    /// an overlap would silently refuse a "deterministic" entry), no aggregate (those are the
+    /// grouping planner's, filtered by `AGGREGATES` before this table is ever asked), and the
+    /// functions the golden corpus plans incrementally must all be present — losing one is a
+    /// golden diff, not a silent Full.
+    #[test]
+    fn deterministic_allow_list_is_clean() {
+        for name in DETERMINISTIC {
+            assert!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "{name}: a function name is upper-case ASCII letters, digits and underscores"
+            );
+            assert!(
+                !NONDETERMINISTIC.contains(name),
+                "{name}: listed deterministic AND non-deterministic (the deny-list wins, so the \
+                 allow-list entry is a lie or the refusal is)"
+            );
+            assert!(
+                !crate::analyzer::AGGREGATES.contains(name),
+                "{name}: an aggregate is the grouping planner's, not a deterministic scalar"
+            );
+        }
+        // The per-connection and choice functions the advisor's G8/G6 call out are refused.
+        for name in [
+            "PS_CURRENT_THREAD_ID",
+            "PS_THREAD_ID",
+            "ANY_VALUE",
+            "RAND",
+            "NOW",
+            "UUID",
+        ] {
+            assert!(NONDETERMINISTIC.contains(&name), "{name} must be refused");
+            assert!(!DETERMINISTIC.contains(&name), "{name} must not be allowed");
+        }
+        // Every function the golden corpus plans as Spj/Grouped/Global today (a miss here turns
+        // a green golden view into Full — the corpus test is the live half of this claim).
+        for name in [
+            "ABS",
+            "CHAR",
+            "CHARSET",
+            "COALESCE",
+            "COERCIBILITY",
+            "CONCAT",
+            "CONVERT",
+            "DATE",
+            "DATE_FORMAT",
+            "FIND_IN_SET",
+            "HEX",
+            "IF",
+            "IFNULL",
+            "JSON_EXTRACT",
+            "JSON_LENGTH",
+            "JSON_OBJECT",
+            "JSON_UNQUOTE",
+            "JSON_VALUE",
+            "LENGTH",
+            "LOWER",
+            "ROUND",
+            "UPPER",
+            "VERSION",
+            "YEAR",
+        ] {
+            assert!(
+                DETERMINISTIC.contains(&name),
+                "{name} keeps a golden view incremental"
+            );
+        }
+        // The advisor's R2 example (MySQL): UPPER/ROUND are the archetype of the Pure class.
+        assert!(DETERMINISTIC.contains(&"UPPER") && DETERMINISTIC.contains(&"ROUND"));
     }
 }

@@ -33,6 +33,7 @@ pub mod recovery;
 pub mod rename;
 pub mod soakchaos;
 pub mod soakcheck;
+pub mod soakengine;
 pub mod soakwork;
 pub mod toxi;
 pub mod typed;
@@ -1045,30 +1046,23 @@ impl Ctx {
 
     /// Starts an engine for `db` (the source schema) with test defaults plus `overrides`.
     pub fn start_engine(&self, db: &Db, overrides: &[(&str, &str)]) -> Result<Engine> {
+        self.start_engine_as(db, overrides, Defaults::Test)
+    }
+
+    /// [`Self::start_engine`] with what a deployment has instead of the suites' short timings
+    /// ([`Defaults::Service`]): what the soak runs.
+    pub fn start_engine_as_service(&self, db: &Db, overrides: &[(&str, &str)]) -> Result<Engine> {
+        self.start_engine_as(db, overrides, Defaults::Service)
+    }
+
+    fn start_engine_as(
+        &self,
+        db: &Db,
+        overrides: &[(&str, &str)],
+        defaults: Defaults,
+    ) -> Result<Engine> {
         let n = self.engine_seq.fetch_add(1, Ordering::SeqCst);
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-        let engine_dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
-            Ok(u) if !u.is_empty() => dsn_with_user(&db.dsn, &u),
-            _ => db.dsn.clone(),
-        };
-        env.insert("LAZYVIEW_DSN".into(), engine_dsn);
-        env.insert("LAZYVIEW_SERVER_ID".into(), unique_server_id().to_string());
-        env.insert("LAZYVIEW_INSTANCE_ID".into(), "test".into());
-        env.insert("LAZYVIEW_BATCH_WINDOW_MS".into(), "50".into());
-        env.insert("LAZYVIEW_HEARTBEAT_MS".into(), "1000".into());
-        // Many engines run in one process: no HTTP endpoint unless a test asks for one.
-        env.insert("LAZYVIEW_HEALTH_ADDR".into(), "off".into());
-        // Full-mode / unknown-unit rebuilds immediately (the default cadence would leave them
-        // stale at check time); efficiency_full_refresh_cadence tests the cadence itself.
-        env.insert(
-            "LAZYVIEW_FULL_REFRESH_MS".into(),
-            test_full_refresh_ms().to_string(),
-        );
-        // The supervisor mode of a CI leg (`LAZYVIEW_SUPERVISOR=off`) reaches every engine unless
-        // a test sets its own.
-        if let Ok(v) = std::env::var("LAZYVIEW_SUPERVISOR") {
-            env.insert("LAZYVIEW_SUPERVISOR".into(), v);
-        }
+        let mut env = in_process_env(&db.dsn, defaults);
         for (k, v) in overrides {
             env.insert(k.to_string(), v.to_string());
         }
@@ -1111,6 +1105,87 @@ impl Ctx {
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
+}
+
+/// Which defaults the harness gives an engine it starts, before the test's own overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Defaults {
+    /// The suites' short timings: a 50 ms batch window, a 1 s heartbeat, the instance id `test`, a
+    /// server id the harness draws, and (for an engine inside the test process) no endpoint and
+    /// `LAZYVIEW_FULL_REFRESH_MS` from [`test_full_refresh_ms`] (0: a full-mode view is rebuilt on
+    /// every flush, so a check right after a catch-up is exact).
+    Test,
+    /// What a deployment runs with: every setting at the engine's own default, except the ones the
+    /// harness cannot do without ([`SERVICE_KEYS`]). The soak's engines run this way, because a
+    /// release gate has to measure the engine users get: with the test cadence of 0 the soak's one
+    /// full-mode view was rebuilt on every flush, about 60 times what production does, and its
+    /// rebuild count read as a storm.
+    Service,
+}
+
+/// The only `LAZYVIEW_*` settings a [`Defaults::Service`] engine gets from the harness, and why it
+/// must give them: the source to replicate (as the leg's restricted engine user when
+/// `LAZYVIEW_TEST_ENGINE_USER` names one); the health endpoint the soak reads `/metrics` and `/stats`
+/// from, on port `0` because many engines share this host and the default `127.0.0.1:8080` would be
+/// taken by another one (issue #431); and the supervisor mode of a CI leg that sets
+/// `LAZYVIEW_SUPERVISOR` for every engine of its run (the release soak sets none).
+pub const SERVICE_KEYS: [&str; 3] = [
+    "LAZYVIEW_DSN",
+    // Always `engine::HEALTH_ADDR_ANY` ([`engine_env`]): the engine allocates the port (#431).
+    "LAZYVIEW_HEALTH_ADDR",
+    "LAZYVIEW_SUPERVISOR",
+];
+
+/// The settings every engine the harness starts gets before its overrides, for the source `dsn`.
+/// Both kinds of engine take them from here: the one inside the test process
+/// ([`Ctx::start_engine`]) and the binary as a process of its own
+/// ([`engineproc::EngineProc::start_with`]), which add what is theirs alone.
+pub fn engine_env(dsn: &str, defaults: Defaults) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let engine_dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
+        Ok(u) if !u.is_empty() => dsn_with_user(dsn, &u),
+        _ => dsn.to_string(),
+    };
+    env.insert("LAZYVIEW_DSN".into(), engine_dsn);
+    match defaults {
+        Defaults::Test => {
+            env.insert("LAZYVIEW_SERVER_ID".into(), unique_server_id().to_string());
+            env.insert("LAZYVIEW_INSTANCE_ID".into(), "test".into());
+            env.insert("LAZYVIEW_BATCH_WINDOW_MS".into(), "50".into());
+            env.insert("LAZYVIEW_HEARTBEAT_MS".into(), "1000".into());
+        }
+        // The engine draws its own server id (docs/configuration.md: random in [2^30, 2^31)),
+        // which is what keeps two engines on one server apart in a deployment too.
+        Defaults::Service => {
+            env.insert(
+                "LAZYVIEW_HEALTH_ADDR".into(),
+                engine::HEALTH_ADDR_ANY.into(),
+            );
+        }
+    }
+    // The supervisor mode of a CI leg (`LAZYVIEW_SUPERVISOR=off`) reaches every engine unless a
+    // test sets its own.
+    if let Ok(v) = std::env::var("LAZYVIEW_SUPERVISOR") {
+        env.insert("LAZYVIEW_SUPERVISOR".into(), v);
+    }
+    env
+}
+
+/// [`engine_env`] plus what an engine inside the test process adds with [`Defaults::Test`]: no
+/// endpoint (many engines run in one process: none unless a test asks for one), and the full-mode
+/// cadence of [`test_full_refresh_ms`] (rebuilt immediately, so a check right after a catch-up is
+/// exact; `efficiency_full_refresh_cadence` tests the cadence itself). [`Defaults::Service`] adds
+/// nothing.
+pub fn in_process_env(dsn: &str, defaults: Defaults) -> BTreeMap<String, String> {
+    let mut env = engine_env(dsn, defaults);
+    if defaults == Defaults::Test {
+        env.insert("LAZYVIEW_HEALTH_ADDR".into(), "off".into());
+        env.insert(
+            "LAZYVIEW_FULL_REFRESH_MS".into(),
+            test_full_refresh_ms().to_string(),
+        );
+    }
+    env
 }
 
 /// The setup run's table work: create/migrate lazyview's own tables in `db`, and `_lazyview` in
@@ -1793,18 +1868,45 @@ pub fn target_env(targets: &[(&str, &str)]) -> Vec<(String, String)> {
 /// their upstream views are ready — so that one engine ordering problem does not mask every
 /// other check (`lifecycle_chained_definitions_together` covers the all-at-once case).
 /// Returns the engine and name → `_lazyview.id`.
+///
+/// The engine gets the suites' defaults ([`Ctx::start_engine`], [`Defaults::Test`]), the same
+/// ones an engine a test starts later gets (`Ctx::start_engine`, `start_engine_with_health`):
+/// a restart is the same instance and resumes where this one stopped, because the saved
+/// position is kept per `LAZYVIEW_INSTANCE_ID`.
 pub async fn start_with_views(
     ctx: &Ctx,
     db: &Db,
     specs: &[ViewSpec],
     overrides: &[(&str, &str)],
 ) -> Result<(Engine, HashMap<String, u64>)> {
+    with_views(db, specs, async { ctx.start_engine(db, overrides) }).await
+}
+
+/// [`start_with_views`] for an engine of either kind, started by [`soakengine::SoakEngine::start`]
+/// with what a deployment has ([`Defaults::Service`]): what the soak measures. A suite's test
+/// uses [`start_with_views`].
+pub async fn start_engine_with_views<E: soakengine::SoakEngine>(
+    ctx: &Ctx,
+    db: &Db,
+    specs: &[ViewSpec],
+    overrides: &[(&str, &str)],
+) -> Result<(E, HashMap<String, u64>)> {
+    with_views(db, specs, E::start(ctx, db, overrides)).await
+}
+
+/// The body of both: `start` is awaited once the base definitions are in, and the chained ones
+/// follow when the base views are ready.
+async fn with_views<E: soakengine::SoakEngine>(
+    db: &Db,
+    specs: &[ViewSpec],
+    start: impl Future<Output = Result<E>>,
+) -> Result<(E, HashMap<String, u64>)> {
     let mut c = db.conn().await?;
     ensure_lazyview_table(&mut c).await?;
     let (chained, base): (Vec<ViewSpec>, Vec<ViewSpec>) =
         specs.iter().cloned().partition(|s| s.kind == Kind::Chained);
     let mut ids = add_views(&mut c, &base).await?;
-    let mut eng = ctx.start_engine(db, overrides)?;
+    let mut eng = start.await?;
     let base_names: Vec<&str> = base.iter().map(|s| s.name.as_str()).collect();
     wait_ready(&mut c, &mut eng, &base_names, t_ready()).await?;
     if !chained.is_empty() {
@@ -1895,6 +1997,7 @@ pub async fn fragment_gtid_stream(
     maria: bool,
     table: &str,
     at_least: usize,
+    arm: Option<&str>,
 ) -> Result<(usize, usize, usize)> {
     let started = std::time::Instant::now();
     let mut groups = 0usize;
@@ -1935,6 +2038,16 @@ pub async fn fragment_gtid_stream(
         groups += 1;
         if !groups.is_multiple_of(200) {
             continue;
+        }
+        // #901: transactions no view reads only reach the idle backstop; one transaction on a
+        // read table arms the save, so the grown set is saved now and measured.
+        if let Some(stmt) = arm {
+            if !maria {
+                // The GTID_NEXT injection is still set; reset it so the arm statement runs with
+                // the server's own GTID. The next loop iteration sets the injection again.
+                exec(c, "SET @@SESSION.GTID_NEXT = 'AUTOMATIC'").await?;
+            }
+            exec(c, stmt).await?;
         }
         // What the row holds is the thing under test; the server's own text is read alongside it
         // so a run that fails says what both sides measured.

@@ -4,7 +4,9 @@ use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{ImageMap, Position};
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::*;
-use crate::engine::{BuildKind, CaseClash, PlanTimedOut, RouteKind, RouteT, Version, WaitingFor};
+use crate::engine::{
+    BuildKind, CaseClash, PlanTimedOut, ReadCheck, RouteKind, RouteT, Version, WaitingFor,
+};
 use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::source;
@@ -56,6 +58,21 @@ pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
     }
 }
 
+/// A function-catalog read that failed, logged exactly once per catalog per process: a warning
+/// per plan would bury the log. Correctness does not depend on the read: the analyzer's
+/// pre-normalization determinism classifier (`crate::analyze::determinism_reason`, advisor R8) treats any called
+/// name it does not know as non-deterministic, so an unreadable catalog costs only the sharper
+/// "stored function" refusal wording, never a false-deterministic plan.
+fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err: &anyhow::Error) {
+    if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        warn!(
+            "function catalog `{catalog}` is not readable by the source user ({err:#}): a call to \
+             a name that is not a built-in lazyview knows to be deterministic is planned as a \
+             full rebuild, not refused as a stored function"
+        );
+    }
+}
+
 impl Engine {
     // ---------------------------------------------------------------- definitions & planning
 
@@ -80,6 +97,22 @@ impl Engine {
         own_def: Option<u64>,
         pinned: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> Result<ViewPlan> {
+        let (plan, _) = self
+            .plan_and_read(definition, targets, own_def, pinned)
+            .await?;
+        Ok(plan)
+    }
+
+    /// [`Self::parse_and_plan`], with the analyzer's reading the plan was made from: what the
+    /// first build of the plan compares with the server's ([`ReadCheck`], the planning of a slot
+    /// and its re-plans).
+    pub(super) async fn plan_and_read(
+        &mut self,
+        definition: &str,
+        targets: &[String],
+        own_def: Option<u64>,
+        pinned: &HashMap<TableRef, Arc<TableInfo>>,
+    ) -> Result<(ViewPlan, ReadCheck)> {
         let parsed = analyze::parse_definition(definition)?;
         if let Some(sch) = &parsed.schema {
             if *sch != self.schema {
@@ -171,21 +204,72 @@ impl Engine {
                 infos.insert(t, info);
             }
         }
-        // Stored / loadable functions read tables lazyview cannot see.
+        // Stored functions read tables lazyview cannot see.
+        // Cost (guard R3): per replan, never per row or event. A flush drains zero or more ready
+        // replans (at most one per queued definition in its ready snapshot), each caused by a DDL or
+        // catalog change (or a retry). For a definition with A AST nodes and C distinct calls,
+        // `function_calls` makes one O(A) walk and allocates its distinct-call collection in O(C).
+        // On the MySQL family with C > 0, one information_schema.ROUTINES query reads the catalog's
+        // R routine rows; the query owns its row Vec/Strings, and the foldhash set reuses those
+        // Strings after ASCII-folding while growing its buckets in O(R). Each call then costs one
+        // expected-O(1) lookup and, when the catalog is readable, at most two lowercase key Strings.
+        // PostgreSQL and C = 0 make no routines query. The planner's AST classification is bounded
+        // separately in `expr.rs`.
         let calls = analyze::function_calls(&parsed.query);
         if !calls.is_empty() {
-            let routines = self.src.routines().await?;
-            let udfs = self.src.udfs().await?;
+            // G8: a failed catalog read is NOT an empty catalog. An unreadable catalog is kept
+            // distinct from an empty one: names cannot be identified through it, and a call whose
+            // name is not a built-in lazyview knows to be deterministic is planned as a full
+            // rebuild by the pre-normalization determinism classifier — the safe side, never
+            // accepted. The read only sharpens the refusal text ("stored function"), so a denial
+            // is logged once per process (`catalog_denied_once`), not swallowed.
+            static ROUTINES_DENIED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            // information_schema.ROUTINES is the MySQL-family catalog. PostgreSQL sources use
+            // the per-dialect allow-list and must not be sent the MySQL catalog query. Fold the
+            // catalog keys once per replan; looking up each call then does not rescan the rows.
+            let routines: Option<HashSet<(String, String), foldhash::fast::RandomState>> = if self
+                .src
+                .is_postgres()
+            {
+                None
+            } else {
+                match self.src.routines().await {
+                    Ok(r) => Some(
+                        r.into_iter()
+                            .map(|(mut schema, mut name)| {
+                                schema.make_ascii_lowercase();
+                                name.make_ascii_lowercase();
+                                (schema, name)
+                            })
+                            .collect(),
+                    ),
+                    Err(e) => {
+                        catalog_denied_once(&ROUTINES_DENIED, "information_schema.ROUTINES", &e);
+                        None
+                    }
+                }
+            };
             for (sch, f) in &calls {
-                let sch = sch.clone().unwrap_or_else(|| self.schema.clone());
-                let stored = routines
-                    .iter()
-                    .any(|(rs, rn)| rs.eq_ignore_ascii_case(&sch) && rn.eq_ignore_ascii_case(f));
-                let udf = udfs.iter().any(|u| u.eq_ignore_ascii_case(f));
-                if stored || udf {
+                // A call named like the analyzer's own semi-join marker (`__lv_semi_{id}__`) must
+                // be the user's — the planner mints those only after this gate — and the scan
+                // exempts that shape (it is the planner's vocabulary), so refuse it as a reserved
+                // name here: the allow-list must never leave a function of this shape accepted
+                // (G8, zero false-deterministic).
+                if crate::analyzer::is_semi_marker(f) {
                     bail!(
-                        "view calls {} function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct",
-                        if udf { "loadable" } else { "stored" }
+                        "view calls function `{f}`: that name is reserved for lazyview's \
+                         internal semi-join rewrite"
+                    );
+                }
+                let sch = sch.as_deref().unwrap_or(self.schema.as_str());
+                let stored = routines.as_ref().is_some_and(|r| {
+                    let key = (sch.to_ascii_lowercase(), f.to_ascii_lowercase());
+                    r.contains(&key)
+                });
+                if stored {
+                    bail!(
+                        "view calls stored function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct"
                     );
                 }
             }
@@ -250,6 +334,7 @@ impl Engine {
                 infos.insert(t, info);
             }
         }
+        let tables = infos.clone();
         let plan = self.plan_bounded(definition, &parsed, infos).await?;
         // Why each cascade the view rebuilds on cannot be traced (the analyzer's reason).
         let mut reasons: Vec<String> = plan
@@ -279,7 +364,7 @@ impl Engine {
         if !reasons.is_empty() && plan.is_incremental() {
             warn!(view = %plan.name, reasons = %reasons.join("; "), "reads a child of a cascading foreign key whose units cannot be derived from the parent; parent deletes/updates trigger an online rebuild");
         }
-        Ok(plan)
+        Ok((plan, ReadCheck::new(parsed, tables)))
     }
 
     /// Plans off the loop's thread, within `LAZYVIEW_PLAN_TIMEOUT_MS`: a definition that plans
@@ -450,7 +535,7 @@ impl Engine {
     ) -> Result<Option<Arc<ViewPlan>>> {
         let id = d.id;
         let plan = match self
-            .parse_and_plan(
+            .plan_and_read(
                 &d.effective_definition(),
                 &d.targets,
                 Some(id),
@@ -458,7 +543,10 @@ impl Engine {
             )
             .await
         {
-            Ok(p) => Arc::new(p),
+            Ok((p, read)) => {
+                self.slots[idx].read_check = Some(Arc::new(read));
+                Arc::new(p)
+            }
             Err(e) => {
                 self.plan_failed(idx, &e).await;
                 return Ok(None);
@@ -636,11 +724,12 @@ impl Engine {
         self.slots[i].replan_after = false;
         self.rebuild_routes();
         match self
-            .parse_and_plan(&def, &targets, Some(id), &HashMap::new())
+            .plan_and_read(&def, &targets, Some(id), &HashMap::new())
             .await
         {
-            Ok(plan) => {
+            Ok((plan, read)) => {
                 let plan = Arc::new(plan);
+                self.slots[i].read_check = Some(Arc::new(read));
                 self.slots[i].last_plan = Some(plan.clone());
                 self.slots[i].last_plan_head = self.catalog_head().await?;
                 self.slots[i].waiting = None;

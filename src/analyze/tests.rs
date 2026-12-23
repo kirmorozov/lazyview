@@ -9,6 +9,16 @@ fn full_reason(sql: &str) -> String {
     }
 }
 
+/// Plan through the query analyzer as one server family and return its Full reason.
+fn full_reason_for(sql: &str, family: Family) -> String {
+    let mut d = parse_definition(sql).unwrap();
+    d.family = family;
+    match crate::analyzer::plan(&d, "db", &catalog()).unwrap().mode {
+        Mode::Full(r) => r,
+        m => panic!("{sql}: expected Full on {family:?}, got {m:?}"),
+    }
+}
+
 fn p(sql: &str) -> ViewPlan {
     let d = parse_definition(sql).unwrap();
     plan_block(&d, "db", &catalog()).unwrap()
@@ -717,7 +727,7 @@ fn cascades_derived_from_partial_ids_and_filters() {
     assert_eq!(
         v.presence
             .iter()
-            .map(|p| p.expr.clone())
+            .map(|p| p.expr.to_string())
             .collect::<Vec<_>>(),
         [
             "COUNT(CASE WHEN `a`.`aid` = 7 THEN 1 END)",
@@ -804,7 +814,7 @@ fn cascades_derived_from_partial_ids_and_filters() {
     assert!(k.derived && k.pinned.len() == 1, "{k:?}");
     // Select/join: the FK value itself, selected by value.
     assert_eq!(v.presence.len(), 1);
-    assert_eq!(v.presence[0].expr, "`a`.`aid`");
+    assert_eq!(v.presence[0].expr.to_string(), "`a`.`aid`");
     assert_eq!(v.presence[0].marks(&Datum::Int(7)), "`_lv_c0` = 7");
     assert!(route(&v, "obj").untraced.is_some() && !route(&v, "obj").derived);
 }
@@ -1417,11 +1427,13 @@ fn spj_lineage_keys() {
             LineageKey {
                 alias: 1,
                 cols: vec!["_lv_a1_pk0".into()],
+                keys: v.lineage[0].keys.clone(),
                 exprs: vec!["`c`.`id`".into()],
             },
             LineageKey {
                 alias: 2,
                 cols: vec!["_lv_a2_pk0".into()],
+                keys: v.lineage[1].keys.clone(),
                 exprs: vec!["`r`.`id`".into()],
             },
         ]
@@ -1909,13 +1921,16 @@ fn star_over_using_joins_expands_like_the_server() {
     ] {
         let p = plan(sql);
         assert_eq!(p.mode, Mode::Spj, "{sql}: {}", p.mode);
-        assert_eq!(p.projection, cols, "{sql}");
+        assert_eq!(p.clauses().projection, cols, "{sql}");
     }
     // The block planner alone (the path without rewrites) expands the same way.
     let d = parse_definition("CREATE VIEW v AS SELECT * FROM t_a JOIN t_b USING (k)").unwrap();
     let p = plan_block(&d, "db", &cat).unwrap();
     assert_eq!(p.mode, Mode::Spj);
-    assert_eq!(p.projection, vec!["`t_a`.`k`", "`t_a`.`x`", "`t_b`.`y`"]);
+    assert_eq!(
+        p.clauses().projection,
+        vec!["`t_a`.`k`", "`t_a`.`x`", "`t_b`.`y`"]
+    );
     // Not covered (a derived table in the chain): Full, naming the fix.
     let p = plan("CREATE VIEW v AS SELECT * FROM t_a JOIN (SELECT k, y FROM t_b) d USING (k)");
     assert_eq!(p.mode, Mode::Full(STAR_USING.into()));
@@ -1979,7 +1994,7 @@ fn named_windows_are_kept_in_the_select() {
     );
     assert_eq!(v.mode, Mode::Grouped);
     assert_eq!(
-        v.window_sql.as_deref(),
+        v.clauses().window_sql.as_deref(),
         Some("WINDOW w AS (PARTITION BY customer_id ORDER BY id)")
     );
     let sql = v.select_sql(&[0], None);
@@ -2001,6 +2016,7 @@ fn named_windows_are_kept_in_the_select() {
         .select_sql(&[], None)
         .ends_with(" WINDOW w AS (ORDER BY id)"));
     assert!(p("CREATE VIEW v AS SELECT id, status FROM orders")
+        .clauses()
         .window_sql
         .is_none());
 }
@@ -2121,14 +2137,14 @@ fn unique_keys_and_generated_columns() {
     // column too.
     let v = plan("CREATE VIEW v AS SELECT g, s FROM skus WHERE g > 1", &cat);
     assert_eq!(
-        v.projection,
+        v.clauses().projection,
         vec![
             "(CAST(LEAST(GREATEST(CAST((`skus`.`a` + `skus`.`b`) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED)) AS `g`",
             "s"
         ]
     );
     assert_eq!(
-        v.where_sql.as_deref(),
+        v.clauses().where_sql.as_deref(),
         Some("(CAST(LEAST(GREATEST(CAST((`skus`.`a` + `skus`.`b`) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED)) > 1")
     );
     let a = &v.aliases[0];
@@ -2162,17 +2178,15 @@ fn multi_alias_lookup_sql() {
     );
     let (c, r) = (1, 2);
     assert!(v.aliases[c].direct_unit.is_none() && v.aliases[r].direct_unit.is_none());
-    let (sql, order) = v
-        .lookup_sql_multi(&[(r, "(R)".into()), (c, "(C)".into())])
-        .unwrap();
+    let (sql, order) = v.lookup_sql_multi(&[(r, "(R)".into()), (c, "(C)".into())]);
     assert_eq!(
         sql,
         "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id \
          JOIN (R) AS `r` ON r.id = c.region_id"
     );
-    assert_eq!(order, vec![1, 0]);
+    assert_eq!(order, vec![1, 1, 0, 0]);
     // One alias: the same statement as the single-table lookup.
-    let (one, _) = v.lookup_sql_multi(&[(r, "(R)".into())]).unwrap();
+    let (one, _) = v.lookup_sql_multi(&[(r, "(R)".into())]);
     assert_eq!(one, v.lookup_sql(r, "(R)"));
 }
 
@@ -2208,7 +2222,6 @@ fn join_direct_units_via_equalities() {
     );
     assert_eq!(by("c").direct_unit, None, "customers need a lookup");
     assert_eq!(by("r").direct_unit, None);
-    assert_eq!(by("c").subst_from.0, "orders o JOIN ");
     let look = v.lookup_sql(1, "(SELECT ? AS `id`)");
     assert!(
         look.starts_with(
@@ -2543,7 +2556,7 @@ fn global_and_full() {
 #[test]
 fn wildcards_and_columns() {
     let v = p("CREATE VIEW v (a, b, c) AS SELECT r.*, 1 FROM regions r");
-    assert_eq!(v.projection, vec!["`r`.`id`", "`r`.`name`", "1"]);
+    assert_eq!(v.clauses().projection, vec!["`r`.`id`", "`r`.`name`", "1"]);
     assert_eq!(
         v.output_names,
         Some(vec!["a".to_string(), "b".into(), "c".into()])
@@ -2583,7 +2596,7 @@ fn column_list_keeps_select_aliases_for_having() {
     // HAVING n refers to the SELECT alias `n`, not to the view column name.
     let v = p("CREATE VIEW v (cust, cnt) AS SELECT customer_id, COUNT(*) n FROM orders GROUP BY customer_id HAVING n > 1");
     assert_eq!(v.mode, Mode::Grouped);
-    assert_eq!(v.projection[1], "COUNT(*) AS n");
+    assert_eq!(v.clauses().projection[1], "COUNT(*) AS n");
     assert!(v.select_sql(&[], None).ends_with("HAVING n > 1"));
     assert_eq!(v.output_names.as_ref().unwrap()[1], "cnt");
 }
@@ -2707,7 +2720,6 @@ fn left_join_null_side() {
     assert_eq!(v.mode, Mode::Spj);
     // The substituted LEFT-joined table is joined INNER in its own lookup.
     let c = v.aliases.iter().position(|a| a.name == "c").unwrap();
-    assert_eq!(v.aliases[c].subst_from.0, "orders o JOIN ");
     let look = v.lookup_sql(c, "(SELECT 1 AS `id`)");
     assert!(!look.contains("LEFT JOIN (SELECT"), "{look}");
     // HAVING is evaluated on refresh, not in lookups: fine on the NULL side.
@@ -2905,7 +2917,7 @@ fn literal_escapes_and_quoted_identifiers_survive() {
     let v = p(
         r"CREATE VIEW v AS SELECT id, status FROM orders WHERE status = 'a\'b' OR status LIKE 'x\_y' OR note = '\\n'",
     );
-    let w = v.where_sql.as_deref().unwrap();
+    let w = v.clauses().where_sql.unwrap();
     for lit in [r"'a\'b'", r"'x\_y'", r"'\\n'"] {
         assert!(w.contains(lit), "{lit} in {w}");
     }
@@ -3017,12 +3029,15 @@ fn schema_qualified_columns_use_the_alias() {
     assert_eq!(v.mode, Mode::Spj);
     assert_eq!(v.unit_exprs, vec!["`orders`.`id`"]);
     assert_eq!(
-        v.where_sql.as_deref(),
+        v.clauses().where_sql.as_deref(),
         Some("`customers`.name <> 'x' AND `orders`.total > 0")
     );
-    assert_eq!(v.projection[..2], ["`orders`.id", "`customers`.name"]);
+    assert_eq!(
+        v.clauses().projection[..2],
+        ["`orders`.id", "`customers`.name"]
+    );
     // Valid as written in the full SELECT (it is not substituted).
-    assert_eq!(v.projection[2], "db.orders.total + 1");
+    assert_eq!(v.clauses().projection[2], "db.orders.total + 1");
     let look = v.lookup_sql(1, "(SELECT ? AS `id`, ? AS `name`)");
     assert_eq!(
         look,
@@ -3033,20 +3048,23 @@ fn schema_qualified_columns_use_the_alias() {
     assert!(!look.contains("db.orders."), "{look}");
     let v = p("CREATE VIEW v AS SELECT db.orders.customer_id c, COUNT(*) FROM orders GROUP BY db.orders.customer_id");
     assert_eq!(v.unit_exprs, vec!["`orders`.customer_id"]);
-    assert_eq!(v.group_sql.as_deref(), Some("`orders`.customer_id"));
+    assert_eq!(
+        v.clauses().group_sql.as_deref(),
+        Some("`orders`.customer_id")
+    );
 }
 
 #[test]
 fn column_list_for_full_rebuilds() {
     let v = p("CREATE VIEW v (st) AS SELECT DISTINCT status FROM orders");
     assert_eq!(
-        v.full_select,
+        v.full_select.as_deref().unwrap(),
         "WITH `_lv_cols` (`st`) AS (SELECT DISTINCT status FROM orders) SELECT * FROM `_lv_cols`"
     );
     // Set operations take names from the first SELECT; ORDER BY keeps its own aliases.
     let v = p("CREATE VIEW v (x, y) AS SELECT id, status AS s FROM orders UNION ALL SELECT id, name FROM customers ORDER BY s LIMIT 2");
     assert_eq!(
-        v.full_select,
+        v.full_select.as_deref().unwrap(),
         "WITH `_lv_cols` (`x`, `y`) AS (SELECT id, status AS s FROM orders UNION ALL \
          SELECT id, name FROM customers ORDER BY s LIMIT 2) SELECT * FROM `_lv_cols`"
     );
@@ -3060,7 +3078,7 @@ fn column_list_for_full_rebuilds() {
     ] {
         let v = pl(ok).unwrap();
         assert!(matches!(v.mode, Mode::Full(_)), "{ok}");
-        assert!(v.full_select.starts_with("WITH `_lv_cols` ("), "{ok}");
+        assert!(v.full_select.as_deref().unwrap().starts_with("WITH `_lv_cols` ("), "{ok}");
     }
     for bad in [
         "CREATE VIEW v (a) AS SELECT DISTINCT id, status FROM orders",
@@ -3187,7 +3205,7 @@ fn unaliased_expressions_keep_their_source_text() {
                CONCAT(status, '-', note, '-', status, '-', note, '-', status, '-', note, '-', status) FROM orders o");
     assert_eq!(v.mode, Mode::Spj);
     assert_eq!(
-        v.projection,
+        v.clauses().projection,
         vec![
             "id",
             "CONCAT(status,'-',note)",
@@ -3208,18 +3226,18 @@ fn unaliased_expressions_keep_their_source_text() {
     let v = p("CREATE VIEW v AS SELECT SQL_NO_CACHE customer_id, COUNT( * ), count(*), SUM(total*2) FROM orders GROUP BY customer_id");
     assert_eq!(v.mode, Mode::Grouped);
     assert_eq!(
-        v.projection,
+        v.clauses().projection,
         vec!["customer_id", "COUNT( * )", "count(*)", "SUM(total*2)"]
     );
     assert_eq!(v.unit_in_projection, vec![Some(0)]);
     let v = p("CREATE VIEW v AS SELECT r.*, LENGTH( name ) FROM regions r");
     assert_eq!(
-        v.projection,
+        v.clauses().projection,
         vec!["`r`.`id`", "`r`.`name`", "LENGTH( name )"]
     );
     let v = p("CREATE VIEW v AS SELECT DISTINCT  COUNT( * ) , 'a' 'b' FROM orders");
     assert_eq!(
-        v.full_select,
+        v.full_select.as_deref().unwrap(),
         "SELECT DISTINCT  COUNT( * ) , 'a' 'b' FROM orders"
     );
 }
@@ -3322,4 +3340,220 @@ fn rows_identified_by_the_unit_a_from_table_carries() {
         assert_eq!(v.mode, Mode::Spj, "{sql}");
         assert!(!v.rows_identified(), "{sql}");
     }
+}
+
+// --------------------------------------------------------------------------- G8 (advisor R2/R8):
+// the function check is an ALLOW-list. Unknown = non-deterministic (owner: zero
+// false-deterministic). The PostgreSQL family's legs run the expression scan directly: a `postgres://`
+// source is refused at connect until S5d-2, so no live plan asks the PostgreSQL tables yet —
+// this is the exact question that wiring will ask.
+
+/// The PostgreSQL family's function check through `scan_exprs_with_options`: `(refusal reason, aggregates)`.
+fn scan_pg(sql: &str) -> (Option<String>, bool) {
+    let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+    let select = match *d.query.body {
+        SetExpr::Select(s) => *s,
+        _ => panic!("{sql}: expected a plain SELECT"),
+    };
+    let (reason, has_agg, _windows) =
+        super::expr::scan_exprs_with_options(&select, Family::Postgres, true);
+    (reason, has_agg)
+}
+
+/// G8(a): the PostgreSQL functions the advisor's probe P6 found volatile or per-connection on
+/// the server, and main's deny-list lacked, now refuse the view as non-deterministic. Before
+/// this change every one of these scanned with NO reason at all (red fail-before on main).
+#[test]
+fn g8_pg_volatile_functions_become_full() {
+    for (sql, name) in [
+        ("SELECT timeofday() FROM t", "TIMEOFDAY"),
+        ("SELECT random_normal(0, 1) FROM t", "RANDOM_NORMAL"),
+        ("SELECT uuidv4() FROM t", "UUIDV4"),
+        ("SELECT uuidv7() FROM t", "UUIDV7"),
+        ("SELECT pg_backend_pid() FROM t", "PG_BACKEND_PID"),
+        ("SELECT inet_client_addr() FROM t", "INET_CLIENT_ADDR"),
+        ("SELECT inet_client_port() FROM t", "INET_CLIENT_PORT"),
+        ("SELECT pg_current_xact_id() FROM t", "PG_CURRENT_XACT_ID"),
+        ("SELECT setval('s', 5) FROM t", "SETVAL"),
+        // The two-argument date form is volatile as a name-level sibling of `random()` (P6):
+        // it refuses through the name `RANDOM`, which was already on the deny-list — the
+        // regression half of this leg (green before too, and it must stay green).
+        (
+            "SELECT random(CAST('2020-01-01' AS DATE), CAST('2020-01-02' AS DATE)) FROM t",
+            "RANDOM",
+        ),
+        // The old per-transaction and per-call entries, re-asserted.
+        ("SELECT clock_timestamp() FROM t", "CLOCK_TIMESTAMP"),
+        ("SELECT now() FROM t", "NOW"),
+    ] {
+        let (reason, _) = scan_pg(sql);
+        assert_eq!(
+            reason.as_deref(),
+            Some(format!("non-deterministic function {name}").as_str()),
+            "{sql}"
+        );
+    }
+    // A catalog read (P6: `current_setting` is stable, the advisor's Catalog class is
+    // conservative ND) is unknown to the allow-list: refused as unknown, naming it.
+    let (reason, _) = scan_pg("SELECT current_setting('search_path') FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function CURRENT_SETTING")),
+        "{reason:?}"
+    );
+}
+
+/// G8: a name NEITHER table knows — the advisor's R8 corpus shape — is refused as unknown,
+/// naming the function, on both families; the deny-list keeps its exact wording (asked first,
+/// golden-stable). Fail-before: on main each "unknown" case below scanned as deterministic.
+#[test]
+fn g8_unknown_function_names_refuse() {
+    // MySQL family, end to end (the analyzer's own decision, not just the scan).
+    assert!(
+        full_reason("CREATE VIEW v AS SELECT made_up_fn(id) FROM orders")
+            .starts_with("unknown function MADE_UP_FN"),
+    );
+    // The shared corpus's own view (golden `-- = Spj` until now: accepted deterministic):
+    // the first unknown name in projection order is named.
+    assert!(
+        full_reason(
+            "CREATE VIEW v AS SELECT id, my_fn(total), app.calc(id) FROM orders WHERE UPPER(status) = 'X'"
+        )
+        .starts_with("unknown function MY_FN"),
+    );
+    // PostgreSQL family through the scan.
+    let (reason, _) = scan_pg("SELECT made_up_fn(x) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function MADE_UP_FN")),
+        "{reason:?}"
+    );
+    // The per-connection MySQL values (advisor G8(b)) and the choice function (G6) refuse with
+    // the deny-list wording.
+    assert_eq!(
+        full_reason("CREATE VIEW v AS SELECT ps_current_thread_id() FROM orders"),
+        "non-deterministic function PS_CURRENT_THREAD_ID"
+    );
+    assert_eq!(
+        full_reason("CREATE VIEW v AS SELECT id, ANY_VALUE(total) FROM orders GROUP BY id"),
+        "non-deterministic function ANY_VALUE"
+    );
+    // The deny-list is asked first: the golden refusal wordings are untouched.
+    assert_eq!(
+        full_reason("CREATE VIEW v AS SELECT id, NOW() FROM orders"),
+        "non-deterministic function NOW"
+    );
+    assert_eq!(
+        full_reason("CREATE VIEW v AS SELECT id FROM orders ORDER BY RAND() LIMIT 2"),
+        "non-deterministic function RAND in the ORDER BY of a top-N view"
+    );
+    // The top-N ORDER BY check (the other half of G8): an unknown name there refuses, naming it…
+    assert!(
+        full_reason("CREATE VIEW v AS SELECT id FROM orders ORDER BY made_up_fn(id) LIMIT 3")
+            .starts_with("unknown function MADE_UP_FN in the ORDER BY of a top-N view"),
+    );
+    // …while aggregates (the grouping planner's own, e.g. a top-5-by-SUM view) and window
+    // calls ride their existing paths and stay incremental.
+    let top_by_sum = p(
+        "CREATE VIEW v AS SELECT status FROM orders GROUP BY status ORDER BY SUM(total) DESC LIMIT 2",
+    );
+    assert!(
+        !matches!(top_by_sum.mode, Mode::Full(_)),
+        "an aggregate in the ORDER BY of a top-N view rides the grouping planner, not the \
+         function check: {:?}",
+        top_by_sum.mode
+    );
+    let windowed = p(
+        "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY status ORDER BY id) AS rn FROM orders",
+    );
+    assert!(
+        !matches!(windowed.mode, Mode::Full(_)),
+        "{:?}",
+        windowed.mode
+    );
+}
+
+/// G8 also judges calls in nested query shapes on both families. The aliases are renamed so the
+/// coverage cannot pass by looking only at the outer projection or by accepting a plain SELECT.
+#[test]
+fn g8_unknown_functions_in_ctes_and_derived_tables_refuse_on_both_families() {
+    for family in [Family::Mysql, Family::Postgres] {
+        for sql in [
+            "CREATE VIEW v AS WITH c AS (SELECT made_up_fn(id) AS renamed FROM orders) SELECT x.renamed FROM c AS x",
+            "CREATE VIEW v AS SELECT d.renamed FROM (SELECT made_up_fn(id) AS renamed FROM orders) AS d",
+        ] {
+            let reason = full_reason_for(sql, family);
+            assert!(
+                reason.starts_with("unknown function MADE_UP_FN"),
+                "{family:?}: {sql}: {reason}"
+            );
+        }
+    }
+}
+
+/// G8 must not over-refuse: the common deterministic built-ins stay incremental on both
+/// families (advisor R2 — the pure examples, and every function the golden corpus plans today).
+#[test]
+fn g8_common_deterministic_functions_stay_incremental() {
+    for sql in [
+        // The advisor's R2 example for the MySQL family.
+        "SELECT id, UPPER(status), ROUND(total, 2) FROM orders",
+        "SELECT id, CONCAT(status, '-', note), COALESCE(total, 0) FROM orders",
+        "SELECT id, DATE(note), YEAR(note), LENGTH(note), FIND_IN_SET('a', status) FROM orders",
+        "SELECT id, IFNULL(total, 0), HEX(total), ABS(total) FROM orders",
+        "SELECT id, JSON_UNQUOTE(JSON_EXTRACT(note, '$.a')) FROM orders",
+    ] {
+        let v = p(&format!("CREATE VIEW v AS {sql}"));
+        assert!(!matches!(v.mode, Mode::Full(_)), "{sql}: {:?}", v.mode);
+    }
+    // This family's: the immutable built-ins the live leg proves `provolatile = 'i'`.
+    for sql in [
+        "SELECT lower(name), upper(name), md5(name), abs(id), round(id) FROM t",
+        "SELECT replace(name, 'a', 'b'), substr(name, 1, 3), ltrim(name) FROM t",
+        // The jsonb READERS the live leg proves immutable; the builders (`to_jsonb`,
+        // `jsonb_build_object`) answer STABLE on the server and are refused as unknown.
+        "SELECT jsonb_extract_path(id, 'a'), jsonb_extract_path_text(id, 'a') FROM t",
+        "SELECT array_length(string_to_array(name, ','), 1) FROM t",
+        "SELECT g, string_agg(name, ',') FROM t GROUP BY g",
+        "SELECT g, array_agg(id) FROM t GROUP BY g",
+    ] {
+        let (reason, _) = scan_pg(sql);
+        assert_eq!(reason, None, "{sql}");
+    }
+    // The name-level rule's conservative edge (sound until the classifier resolves overloads):
+    // `date_trunc` and `to_char` have stable overloads on the server (P6) and are NOT allowed
+    // by name yet — refused as unknown, not accepted. (`JSON_STRIP_NULLS` is the jsonb one:
+    // PostgreSQL has no `json_strip_nulls`, and the leg proves `jsonb_strip_nulls` immutable.)
+    let (reason, _) = scan_pg("SELECT date_trunc('day', ts) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function DATE_TRUNC")),
+        "{reason:?}"
+    );
+    let (reason, _) = scan_pg("SELECT to_char(ts, 'YYYY') FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function TO_CHAR")),
+        "{reason:?}"
+    );
+    // The jsonb builders are STABLE on the server (the live leg measured `provolatile = 's'` on
+    // every one of them): refused as unknown by name, not accepted, until overload resolution.
+    let (reason, _) = scan_pg("SELECT to_jsonb(id) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function TO_JSONB")),
+        "{reason:?}"
+    );
+    let (reason, _) = scan_pg("SELECT jsonb_build_object('i', id) FROM t");
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function JSONB_BUILD_OBJECT")),
+        "{reason:?}"
+    );
 }

@@ -230,7 +230,6 @@ fn partial_plan() -> ViewPlan {
             membership: vec![true; n],
             direct_unit: None,
             image_cols: vec![],
-            subst_from: (String::new(), String::new()),
             pos: (i, None),
             semi: None,
             lookup_where: false,
@@ -249,22 +248,23 @@ fn partial_plan() -> ViewPlan {
         tables: vec![],
         table_columns: vec![],
         aliases: vec![alias(0, "i", i), alias(1, "l", l), alias(2, "o", o)],
-        projection: vec![],
-        from_sql: String::new(),
-        from_items: vec![],
-        where_sql: None,
-        group_sql: None,
-        having_sql: None,
         unit_exprs: vec!["`i`.`id`".into(), "`o`.`id`".into()],
         unit_in_projection: vec![Some(0), Some(1)],
-        full_select: String::new(),
+        full_select: None,
+        query: Box::new(
+            crate::analyze::parse_definition("CREATE VIEW v AS SELECT 1")
+                .unwrap()
+                .query,
+        ),
+        written: vec![],
+        units: vec![],
+        semis: vec![],
+        sql: Default::default(),
         unit_unique: false,
         lineage: vec![],
         cascades: vec![],
         output_names: None,
-        order_limit_sql: None,
-        window_sql: None,
-        lookup_where_sql: None,
+        lookup_where: None,
         alias_filters: vec![vec![], vec![], vec![]],
         partial: crate::analyze::PartialUnits {
             sets: vec![vec![0]],
@@ -418,7 +418,6 @@ fn three_alias_plan(
             membership: vec![true; n],
             direct_unit: None,
             image_cols: vec![],
-            subst_from: (String::new(), String::new()),
             pos: (i, None),
             semi: None,
             lookup_where: false,
@@ -433,22 +432,23 @@ fn three_alias_plan(
         tables: vec![],
         table_columns: vec![],
         aliases: vec![alias(0, "i", i), alias(1, "l", l), alias(2, "o", o)],
-        projection: vec![],
-        from_sql: String::new(),
-        from_items: vec![],
-        where_sql: None,
-        group_sql: None,
-        having_sql: None,
         unit_exprs: vec!["`i`.`id`".to_string(); unit_refs.len()],
         unit_in_projection: (0..unit_refs.len()).map(Some).collect(),
-        full_select: String::new(),
+        full_select: None,
+        query: Box::new(
+            crate::analyze::parse_definition("CREATE VIEW v AS SELECT 1")
+                .unwrap()
+                .query,
+        ),
+        written: vec![],
+        units: vec![],
+        semis: vec![],
+        sql: Default::default(),
         unit_unique: false,
         lineage: vec![],
         cascades: vec![],
         output_names: None,
-        order_limit_sql: None,
-        window_sql: None,
-        lookup_where_sql: None,
+        lookup_where: None,
         alias_filters: vec![vec![], vec![], vec![]],
         partial: crate::analyze::PartialUnits::default(),
         presence: vec![],
@@ -908,7 +908,7 @@ fn keys_marker_is_removed() {
         &linked_catalog(),
     )
     .unwrap();
-    assert_eq!(with.plan.where_sql, None);
+    assert_eq!(with.plan.clauses().where_sql, None);
     let body = |a: &AccessPlan| {
         a.to_string()
             .lines()

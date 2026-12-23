@@ -560,23 +560,35 @@ impl Engine {
             lock_name: session.leadership.lock_name.clone(),
             epoch: session.leadership.epoch,
         };
-        info!(
-            "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
-            leader.lock_name,
-            cfg.lock_heartbeat.as_secs_f64(),
-            cfg.lock_lease.as_secs_f64()
-        );
+        if session.named_lock() {
+            info!(
+                "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
+                leader.lock_name,
+                cfg.lock_heartbeat.as_secs_f64(),
+                cfg.lock_lease.as_secs_f64()
+            );
+        } else {
+            info!(
+                "leadership held by the lease on `_lazyview_status` at epoch {} on a session of its own (no named lock): beat {} s, lease {} s",
+                leader.epoch,
+                cfg.lock_heartbeat.as_secs_f64(),
+                cfg.lock_lease.as_secs_f64()
+            );
+        }
         // The beat task, on the runtime and not on the binlog loop, so a loop occupied past the
         // lease cannot starve the beats (condition 2). The engine owns the only stop sender: when
         // it goes, the task stops and closes the session, which releases the named lock at once.
         let (lock_stop, lock_stop_rx) = watch::channel(false);
+        // A clean stop waits for the beat task to end (`LockTask::stop_and_wait`): one beat it may
+        // be in, then the lease release, each bounded by the beat timeout (one heartbeat).
+        let lock_wait = 2 * cfg.lock_heartbeat;
         // The writes this instance can have in flight, for the lock task to end the moment the lease
         // stops being provable (ruling 1). `LAZYVIEW_SUPERVISOR=off` issues none.
         let fence = Arc::new(match &sup {
             Some(s) => Writes::Supervised(s.clone()),
             None => Writes::None,
         });
-        tokio::spawn(run_lock_beat(
+        let lock_done = tokio::spawn(run_lock_beat(
             LockSessionBeat {
                 session,
                 instance_id: cfg.instance_id.clone(),
@@ -835,6 +847,7 @@ impl Engine {
             set_waits_abandoned: 0,
             in_txn: false,
             txn_foreign: false,
+            txn_view_seen: false,
             persist_needed: false,
             first_dirty: None,
             core_shape_routes: false,
@@ -873,6 +886,8 @@ impl Engine {
             leader_hold: None,
             lock_task: LockTask {
                 stop: Some(lock_stop),
+                done: Some(lock_done),
+                wait: lock_wait,
             },
             ready_logged: false,
             lag_budget_warned: false,
@@ -1800,6 +1815,7 @@ impl Engine {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            read_check: None,
             stats: Default::default(),
             applied_ts: 0,
         });

@@ -3,6 +3,8 @@ use crate::accumulate::{UnitSet, ViewDirty};
 use crate::binlog::{self, Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
+use crate::engine::fence::is_leader_hold;
+use crate::engine::lag::idle_save_interval;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::slots::waits_for_refresh_slot;
 use crate::engine::state::OTEL_CORE;
@@ -672,6 +674,14 @@ impl Engine {
         let batch = self.first_dirty.map(|t| t + self.cfg.batch_window);
         let persist = (self.persist_needed || self.set_pending)
             .then(|| self.last_persist + self.cfg.position_persist_interval);
+        // #853: the row is behind the stream. A position that moved only over transactions
+        // touching no table any view reads never armed `persist_needed` (that is the fix), so
+        // without this wake the row would wait for the next change a view cares about to be
+        // saved again: the backstop save asks on the longer idle cadence. Cost (guard R3): one
+        // in-place position compare and one `Instant` add per deadline call — `is_at` compares
+        // without copying the file name.
+        let idle_save = (!self.boundary.is_at(&self.persisted_at))
+            .then(|| self.last_persist + idle_save_interval(self.cfg.position_persist_interval));
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
@@ -686,7 +696,10 @@ impl Engine {
             .into_iter()
             .flatten()
             .max();
-        let next = [urgent, batch, persist].into_iter().flatten().min();
+        let next = [urgent, batch, persist, idle_save]
+            .into_iter()
+            .flatten()
+            .min();
         match (next, hold) {
             (Some(d), Some(hold)) => Some(d.max(hold)),
             (None, hold) => hold,
@@ -1165,6 +1178,7 @@ impl Engine {
                 &name,
                 &mut Lookback::default(),
                 None,
+                true,
             )
             .await;
         match r {
@@ -1186,6 +1200,16 @@ impl Engine {
                         resolved,
                         ..crate::dedup::JobResult::ok()
                     },
+                );
+            }
+            Err(e) if is_leader_hold(&e) => {
+                // The dedup job keeps the chunk owed for its next attempt. A leadership hold is
+                // this instance's own refusal, not a target failure or a refresh error.
+                let delay = self.dedup.backoff(def_id, true);
+                debug!(view = %name, "write held by the leadership lock: {e:#}; the dedup batch stays owed");
+                self.dedup.core.complete(
+                    job.id,
+                    crate::dedup::JobResult::failed(Some(Instant::now() + delay)),
                 );
             }
             Err(e) => {

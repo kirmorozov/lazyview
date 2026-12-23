@@ -229,19 +229,7 @@ impl SourceConnection {
         self.mysql("stored routine list", async move |c| {
             let rows: Vec<(String, String)> = c
                 .query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'")
-                .await
-                .unwrap_or_default();
-            Ok(rows)
-        })
-        .await
-    }
-
-    pub(super) async fn udfs(&mut self) -> Result<Vec<String>> {
-        self.mysql("loadable function list", async move |c| {
-            let rows: Vec<String> = c
-                .query("SELECT CAST(name AS CHAR) FROM mysql.func")
-                .await
-                .unwrap_or_default();
+                .await?;
             Ok(rows)
         })
         .await
@@ -401,7 +389,6 @@ impl RoleConn<SourceConnection> {
         ) -> Result<Option<Arc<TableInfo>>>
     );
     role_operation!(routines() -> Result<Vec<(String, String)>>);
-    role_operation!(udfs() -> Result<Vec<String>>);
     role_operation!(
         read_source(
             plan: &ViewPlan,

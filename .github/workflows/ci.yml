@@ -1062,21 +1062,33 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" pxc-tests.log || { echo "::error::$t did not run and pass on pxc84-1"; exit 1; }
           done
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # `lose node 1 and resume the engine on node 2 (pxc84)` step. No engine can start against
-      # this family at all: PXC 8.4's default pxc_strict_mode=ENFORCING rejects the leadership
-      # lock's GET_LOCK (src/coord.rs) with ERROR 1105 (measured 2026-12-05T00:25Z, engine log
-      # tmp/out/test-logs/lvt_fail_pxc_mafohd/engineproc-pxc84-1.log) -- issue #569. The fix is
-      # twofold: the family needs --pxc-strict-mode=PERMISSIVE (a ready draft for lv-devops at
-      # tmp/out/lv-worker-gtid-f/docs-draft-compose-pxc-strict.md) and the product ruling on the
-      # lock backend for stock PXC follows in #569. This step returns together with that compose
-      # line; the scenario in tests/failover_source.rs stays and skips without the role's DSN.
-      # Restored below gated off with `if: false` (#569): the leg is blocked by that
-      # issue, not passing -- but the filter must stay visible in this job, because the
-      # manifest audit of 'build test binaries' reads the filters a job holds to decide
-      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
-      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
-      # those units selects them"). Uncommenting is one line when the issue lands.
+      # #569: PXC's default pxc_strict_mode=ENFORCING refuses GET_LOCK (ERROR 1105), and
+      # leadership is then a lease on the instance's _lazyview_status row (src/coord.rs). Two
+      # instances with one LAZYVIEW_INSTANCE_ID on pxc84-1: one leads, the other stands by
+      # without moving the epoch; a killed leader's lease runs out and a stopped one's is given
+      # back, and the standby takes over each time.
+      - name: one lease, two instances (pxc84)
+        timeout-minutes: 10
+        env:
+          LAZYVIEW_TEST_DSNS: pxc84=mysql://lv:lv@127.0.0.1:33611/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_pxc_lease_standby"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_pxc_lease_standby 2>&1 | tee lease-pxc-tests.log
+          grep -q "^test failover_pxc_lease_standby \.\.\." lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
+          grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
+      # The family runs PXC's default pxc_strict_mode=ENFORCING on purpose; do not relax it to
+      # PERMISSIVE. ENFORCING refuses the leadership lock's GET_LOCK with ERROR 1105, and since
+      # #569 the engine skips the named lock and holds leadership by the fencing epoch alone
+      # (src/coord.rs). This step still cannot pass, for a second reason: ENFORCING also sets
+      # sql_require_primary_key=ON, so the keyless view v_join cannot get a table (ERROR 3750,
+      # measured 2026-12-21, tmp/out/lv-worker-ha-pxc-lock/run1/live/pxc84-tests.log) -- issue
+      # #945. The step is gated off with `if: false` until that issue lands, not removed:
+      # the manifest audit of 'build test binaries' reads the filters a job holds to decide
+      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step hid
+      # the pairing (run 47493182175). Turning it back on is one line.
       - name: lose node 1 and resume the engine on node 2 (pxc84)
         if: false
         timeout-minutes: 15
@@ -1838,7 +1850,7 @@ jobs:
     # next PR compares against, so the push generates its plans and writes them to the plans
     # cache. Caching (owner 2026-12-20: "ci can keep caching"): the base's generated plans live
     # in actions/cache under `golden-plans-<base sha>-<hash of the generator>`
-    # (scripts/golden-plans.sh key), so a pull request normally generates ONLY its own side — the
+    # (gp/tool/scripts/golden-plans.sh key), so a pull request normally generates ONLY its own side — the
     # head's binary is this run's `test-bins` artifact and the base's plans are a cache hit, no
     # compile in the job at all; a cache miss builds the base tree's lib test binary, the one
     # compile this job may ever do. The head-side generation prints its seconds per family (the
@@ -1850,6 +1862,10 @@ jobs:
     # this job downloads THIS run's `test-bins` artifact, so a run that builds must run it.
     if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.covered != 'true' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
     runs-on: ubuntu-24.04
+    # The script is loaded from gp/tool (the workflow commit), while its code-tree arguments stay
+    # rooted at the PR head checkout. This matters for PRs whose head predates #874.
+    env:
+      GOLDEN_PLANS_TREE: ${{ github.workspace }}
     # The hit path is minutes (one artifact download + four dump runs). The 40-min bound is the
     # miss path: one cargo test --lib build (rust-cache warm ~5-10 min, cold ~15-20). It is a
     # hang guard, not an expected time.
@@ -1867,6 +1883,16 @@ jobs:
           # main (git merge-base below); a push needs neither.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
+      - name: checkout the workflow's golden-plans tooling
+        # The code checkout above can be older than #874 and have none of these scripts. Load the
+        # tools from this workflow's own commit (the PR merge ref on pull_request), not from HEAD.
+        if: needs.scope.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: gp/tool
+          ref: ${{ github.sha }}
+          fetch-depth: 0
       - name: extract the corpus
         # The corpus is GENERATED OUTPUT, never committed (owner 2026-12-20). The extractor
         # scans the suites' own sources (VIEW_CORPUS plus every static case(...)/ViewSpec::new
@@ -1877,7 +1903,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p gp/corpus
-          scripts/golden-plans.sh extract . gp/corpus
+          gp/tool/scripts/golden-plans.sh extract . gp/corpus
       - name: the plans-cache key
         if: needs.scope.outputs.code == 'true'
         id: keys
@@ -1890,7 +1916,7 @@ jobs:
           else
             base=$(git merge-base origin/main HEAD)
           fi
-          key=$(scripts/golden-plans.sh key "$base")
+          key=$(gp/tool/scripts/golden-plans.sh key "$base")
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "base commit \`$base\`, plans-cache key \`$key\`" >> "$GITHUB_STEP_SUMMARY"
@@ -1931,9 +1957,9 @@ jobs:
             echo "::warning::the base's tree does not build the head's command: the planner internals moved, and with them what the command can compile against — no comparison is possible"
             echo "- the base tree does not build the command (planner internals drifted): no comparison possible; the \`plans-change\` label was taken as saying this is planned" >> "$GITHUB_STEP_SUMMARY"
           }
-          scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
+          gp/tool/scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
             || { [ "$PLANS_CHANGE" = 1 ] || exit 1; drift; exit 0; }
-          if ! exe=$(scripts/golden-plans.sh build gp/build-tree); then
+          if ! exe=$(gp/tool/scripts/golden-plans.sh build gp/build-tree); then
             # cargo's own error is already in the log (build writes it to build.err and the ::error::
             # line). Without the label this is red: a command that does not compile against the base
             # is exactly the drift an unlabelled PR must not carry.
@@ -1942,8 +1968,8 @@ jobs:
             exit 0
           fi
           chmod +x "$exe"
-          { scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
-            scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
+          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
+            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: get the test binaries (built once by build-tests)
         # The head side needs no compile: same artifact `unit tests` runs, same bounded-retry pair
@@ -1972,8 +1998,8 @@ jobs:
           exe=$(awk -F'\t' '$1 == "lib" { print $2 }' ci-bins/ci-manifest.tsv)
           { [ -n "$exe" ] && [ -x "$exe" ]; } \
             || { echo "::error::no lib test binary in ci-bins/ci-manifest.tsv (suite 'lib')" >&2; exit 1; }
-          { scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
-            scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
+          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
+            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: same plans at the base and at the head
         # The check. A push to main never lands here (job header: nothing to compare); a
@@ -1981,7 +2007,7 @@ jobs:
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push'
         env:
           PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
-        run: scripts/golden-plans.sh compare gp/base gp/head
+        run: gp/tool/scripts/golden-plans.sh compare gp/base gp/head
       - name: cache the generated base plans (miss)
         # Only re-runs of THIS PR read a pull-request-scoped entry — which is exactly the point:
         # a retry after an unrelated failure does not pay for the base build twice.

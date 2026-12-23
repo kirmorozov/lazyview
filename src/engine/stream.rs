@@ -299,20 +299,36 @@ impl SourceClock {
     /// Seconds `applied_ts` is behind the source, saturating:
     ///
     /// * `0` while the stream is at its head (a heartbeat proved it after the last change a view
-    ///   reads, see [`SourceClock::at_head`]), the reader is reading, and the view has applied
-    ///   every change read — an idle source, however long idle, is 0 seconds behind, which is
-    ///   what the old "position age" gauge could not say. Nothing in this branch is a clock
-    ///   reading, so nothing in it can round up (#522);
+    ///   reads, see [`SourceClock::at_head`]), the reader is reading, and the view is settled:
+    ///   it has applied every change read and has no work, build, error or wait of its own. An
+    ///   idle source, however long idle, is 0 seconds behind, which is what the old "position
+    ///   age" gauge could not say. Nothing in this branch is a clock reading, so nothing in it
+    ///   can round up (#522);
     /// * otherwise the age of the newest applied change on the source's clock, so a backlog
     ///   after an outage, a reader held by a build's budget, a reconnecting stream and a view
     ///   whose refresh keeps failing all show a number that grows with the time the source has
-    ///   been ahead.
-    pub(super) fn lag(&self, applied_ts: u64) -> u64 {
+    ///   been ahead. An unsettled view rounds that whole-second age up to at least 1: a pending
+    ///   change stamped in the last applied change's second must not read as zero merely because
+    ///   a heartbeat proved the source position (#561).
+    pub(super) fn lag(&self, applied_ts: u64, settled: bool) -> u64 {
         let applied = self.applied(applied_ts);
-        if self.at_head && self.reading && applied >= self.fed_ts {
+        if settled && self.at_head && self.reading && applied >= self.fed_ts {
+            return 0;
+        }
+        self.lag_at(applied_ts, self.now(), settled)
+    }
+
+    fn lag_at(&self, applied_ts: u64, now: u64, settled: bool) -> u64 {
+        let applied = self.applied(applied_ts);
+        if settled && self.at_head && self.reading && applied >= self.fed_ts {
             0
         } else {
-            self.now().saturating_sub(applied)
+            let lag = now.saturating_sub(applied);
+            if settled {
+                lag
+            } else {
+                lag.max(1)
+            }
         }
     }
 }
@@ -335,9 +351,9 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 3600, // the source's clock runs an hour ahead of the host's
         };
-        assert_eq!(caught.lag(2000), 0, "caught up, at head: 0");
+        assert_eq!(caught.lag(2000, true), 0, "caught up, at head: 0");
         assert_eq!(
-            caught.lag(0),
+            caught.lag(0, true),
             0,
             "nothing applied yet, measured against the gap head: 0"
         );
@@ -357,7 +373,7 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 0,
         };
-        let lag = c.lag(applied);
+        let lag = c.lag(applied, false);
         assert!(
             (29..=32).contains(&lag),
             "backlog lag {lag} is not ~30s of real age"
@@ -380,7 +396,7 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 0,
         };
-        let lag = c.lag(0);
+        let lag = c.lag(0, false);
         assert!(
             (38..=44).contains(&lag),
             "gap lag {lag} is not ~40s (the length of the gap)"
@@ -402,12 +418,12 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 0,
         };
-        assert_eq!(caught.lag(applied), 0, "caught up while reading: 0");
+        assert_eq!(caught.lag(applied, true), 0, "caught up while reading: 0");
         let held = SourceClock {
             reading: false,
             ..caught
         };
-        let lag = held.lag(applied);
+        let lag = held.lag(applied, true);
         assert!(
             (4..=8).contains(&lag),
             "held-reader lag {lag} is not ~5s and growing"
@@ -428,7 +444,7 @@ pub(super) mod clock_tests {
             reading: true,
             offset: 0,
         };
-        let lag = c.lag(0);
+        let lag = c.lag(0, false);
         assert!(
             (5..=10).contains(&lag),
             "lag {lag} is not ~7s of age since the heartbeat (and never the age of the epoch)"
@@ -436,6 +452,32 @@ pub(super) mod clock_tests {
         assert!(
             lag < 60,
             "lag {lag} reads the epoch, not the last heartbeat"
+        );
+    }
+
+    /// #561: a pending change stamped in the last applied change's second must not read as
+    /// caught up merely because the heartbeat proved the source position. The explicit clock
+    /// keeps the whole-second boundary deterministic; a settled view keeps the idle zero.
+    #[test]
+    pub(crate) fn pending_same_second_is_not_zero() {
+        let stamp = 2_000;
+        let c = SourceClock {
+            fed_ts: stamp,
+            gap_ts: stamp,
+            head_ts: stamp,
+            at_head: true,
+            reading: true,
+            offset: 0,
+        };
+        assert_eq!(
+            c.lag_at(stamp, stamp, false),
+            1,
+            "a pending change in the applied change's second rounds up, never down to zero"
+        );
+        assert_eq!(
+            c.lag_at(stamp, stamp, true),
+            0,
+            "a settled view at the head keeps the idle-source zero"
         );
     }
 }
@@ -1153,6 +1195,7 @@ impl Engine {
             self.table_ids.clear();
             self.xa_current = None;
             self.txn_foreign = false;
+            self.txn_view_seen = false;
             // Its GTID is read again with it, and no commit of this round proved it: kept, it
             // would join the consumed set at the next boundary of any kind, and that need not be
             // the transaction's own commit. #925: MariaDB's GTID dump sends an INCIDENT from
@@ -1219,8 +1262,9 @@ impl Engine {
             }
         }
         // The loop is over: stop beating and close the lock session, so the named lock goes here
-        // and now rather than making whoever starts the next instance wait for our lease.
-        self.lock_task.stop();
+        // and now rather than making whoever starts the next instance wait for our lease. A lease
+        // row is given back by the task as it ends, so the process waits for it (bounded).
+        self.lock_task.stop_and_wait().await;
         info!("stopped");
         match switched {
             Some(e) => Err(e),
@@ -1425,7 +1469,13 @@ impl Engine {
         item: PgItem,
     ) -> Result<()> {
         match item {
-            PgItem::Row { .. } => self.postgres_row_feed(reader, item).await,
+            PgItem::Row { .. } => {
+                // #853: every change a publication carries is a table the views of this stream
+                // were subscribed for, so a transaction with a row of it is one the position save
+                // is owed (see the arm of `PgItem::Commit` and `Engine::txn_view_seen`).
+                self.txn_view_seen = true;
+                self.postgres_row_feed(reader, item).await
+            }
             PgItem::Begin { xid, final_lsn } => {
                 // Opens the transaction exactly as `Item::Gtid` does, with the two differences this
                 // family's facts ask for: there is no server id to compare (so nothing to reset in
@@ -1434,6 +1484,7 @@ impl Engine {
                 // table) because another server wrote all of them.
                 self.in_txn = true;
                 self.txn_foreign = true;
+                self.txn_view_seen = false;
                 // One clock read per transaction, which every row of it stamps the head with. A
                 // pgoutput record carries no timestamp (`SourceClock::lag` says so), and `Begin`
                 // gives no time either, so the engine's clock is the only honest source of "when the
@@ -1459,7 +1510,11 @@ impl Engine {
                 // The transaction's stamp is spent: a row of the next one reads the clock afresh at
                 // its `Begin`, and a row that somehow arrives with no `Begin` asks per row (0).
                 self.pg_txn_ts = 0;
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
                 Ok(())
             }
@@ -2222,6 +2277,12 @@ impl Engine {
                 // table. This is the newest change handed to the views and (once) the oldest
                 // this connection has read; the non-zero branch of `lag` ages both against the
                 // source's clock, and only a heartbeat may call the stream at the head again.
+                // #853: this is the one place that knows a transaction carries a change a view
+                // reads (the two unrouted arms above returned every other table), so it is the
+                // one place that arms the position save's `txn_view_seen`. Cost: one bool store
+                // per rows event of a table a view reads — strictly fewer than the flag reads
+                // the old `txn_foreign`-only arm paid per commit.
+                self.txn_view_seen = true;
                 let ts = u64::from(event.header().timestamp());
                 if ts != 0 {
                     if self.clock.fed_ts == 0 {
@@ -2382,7 +2443,11 @@ impl Engine {
                     xa.prepared_at = Instant::now();
                     self.xa_pending.insert(key, xa);
                 }
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
             }
             Item::XaEnd { xid, commit, pos } => {
@@ -2481,14 +2546,25 @@ impl Engine {
                         self.consume_gtid(&g);
                     }
                 }
-                self.persist_needed |= std::mem::take(&mut self.txn_foreign);
+                // #853: the save is armed by a transaction that carries something a view can
+                // see, not by every transaction that is not our own bookkeeping: with several
+                // instances on one server the other's status-row save is foreign to us (its
+                // schema is not ours), and arming on it alone made each instance answer the
+                // other's save with a save of its own, one transaction per interval and
+                // instance, forever. A transaction that moved the position over nothing a view
+                // reads is saved by the idle cadence of `Engine::idle_save_interval` instead.
+                self.persist_needed |= {
+                    let foreign = std::mem::take(&mut self.txn_foreign);
+                    let seen = std::mem::take(&mut self.txn_view_seen);
+                    foreign && seen
+                };
                 self.after_boundary();
             }
             Item::Statement { schema, query, pos } => {
                 self.note_statement_dml(&schema, &query, &pos);
                 let before = self.end_txn(pos).to_position();
                 self.txn_foreign = false;
-                self.persist_needed = true;
+                self.txn_view_seen = false;
                 let effects = crate::ddl::statement_effects(&query, &schema);
                 let tables = effects.tables;
                 // Two of the six flags decide what a statement means here. A source that logs no
@@ -2527,6 +2603,15 @@ impl Engine {
                         self.on_view_table_lost(&effects.dropped, &before, "dropped");
                     }
                 }
+                // #853 round 3: a DDL statement ALWAYS arms the position save. DDL is a schema
+                // change — the engine must save its position past it for a correct resume, and
+                // the visibility fence tests use DDL (CREATE TABLE, ALTER TABLE) as markers that
+                // they wait to be saved past. DDL is rare (unlike row events), so an unconditional
+                // arm cannot storm: the #853 loop was row events of another instance's
+                // bookkeeping (status-row saves) re-arming each other forever, not DDL. The
+                // `txn_view_seen` flag is still set by `on_tables_changed` for the rows-feed
+                // arming; here the arm is the statement's own significance.
+                self.persist_needed = true;
                 self.after_boundary();
             }
             Item::Heartbeat => {
