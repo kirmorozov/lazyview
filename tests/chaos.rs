@@ -8931,7 +8931,10 @@ async fn view_read_tables(db: &Db) -> Result<Vec<String>> {
     .await
     .context("the definitions the holder runs")?;
     let mut queue: Vec<TableRef> = Vec::new();
-    for d in defs.into_iter().filter_map(|r| r.into_iter().next().flatten()) {
+    for d in defs
+        .into_iter()
+        .filter_map(|r| r.into_iter().next().flatten())
+    {
         if let Ok(p) = lazyview::analyze::parse_definition(&d) {
             queue.extend(lazyview::analyzer::referenced_tables(&p.query, &db.name));
         }
@@ -10570,12 +10573,18 @@ fn chaos_selftest_floor_tail_owes_every_change_a_view_reads() {
     // none of them arms a save (#969: `sets_items` on main run 51194797903).
     for (info, name) in [
         ("table_id: 1164 (lvt_s.sets_items)", "lvt_s.sets_items"),
-        ("table_id: 95 (lvt_s.w_items_direct)", "lvt_s.w_items_direct"),
+        (
+            "table_id: 95 (lvt_s.w_items_direct)",
+            "lvt_s.w_items_direct",
+        ),
         (
             "table_id: 96 (lvt_s._lazyview_status_x)",
             "lvt_s._lazyview_status_x",
         ),
-        ("table_id: 97 (other._lazyview_status)", "other._lazyview_status"),
+        (
+            "table_id: 97 (other._lazyview_status)",
+            "other._lazyview_status",
+        ),
         ("table_id: 99 (lvt_s2.items)", "lvt_s2.items"),
     ] {
         assert_eq!(tail("Table_map", info), TailEvent::Unread(name), "{info}");
