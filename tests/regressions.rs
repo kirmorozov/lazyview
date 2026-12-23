@@ -38,8 +38,7 @@ use mysql_async::Value;
 /// binary installs this same default before starting an engine; the override in
 /// `pinned::reg_cascade_window_ends_at_seed` is therefore the same value as every other engine,
 /// including a restart, rather than a second process-wide setting.
-pub const CASCADE_POT: &[(&str, &str)] =
-    &[("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "1073741824")];
+pub const CASCADE_POT: &[(&str, &str)] = &[("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "1073741824")];
 
 /// Runs a regression scenario with the binary-wide engine defaults installed.
 fn scenario<F, Fut>(test: &str, f: F)
