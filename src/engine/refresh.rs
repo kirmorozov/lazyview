@@ -1834,15 +1834,22 @@ pub(super) fn finish_refresh(
         return Ok(Refreshed::default());
     }
     let mut failed = p.failed;
-    let out = out?;
+    let mut out = out?;
     // A live flush must not clear its buffer when its own leadership gate refused a write. Keep
-    // the other target failures in their usual order for the non-live callers.
-    for (t, e) in std::mem::take(&mut failed).into_iter().chain(out.failed) {
-        if hold_is_error && is_leader_hold(&e) {
-            return Err(e);
+    // the other target failures in their usual order for the non-live callers. The hold check is
+    // per view round, not per event: it walks only the two target-scoped failed lists, stopping at
+    // the first typed hold, and each error-chain downcast is bounded by that error's context chain.
+    // `remove` shifts at most one such list. The normal `extend` moves `out.failed` into the existing
+    // vector (with at most one vector growth), clones no item and issues no query.
+    if hold_is_error {
+        if let Some(at) = failed.iter().position(|(_, e)| is_leader_hold(e)) {
+            return Err(failed.remove(at).1);
         }
-        failed.push((t, e));
+        if let Some(at) = out.failed.iter().position(|(_, e)| is_leader_hold(e)) {
+            return Err(out.failed.remove(at).1);
+        }
     }
+    failed.extend(out.failed);
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
     work.rows = out.rows;
