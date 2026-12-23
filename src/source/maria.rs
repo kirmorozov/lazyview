@@ -487,9 +487,10 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
 /// The shape [`parse_gtid_set`] and `SET @slave_connect_state` both read. std only.
 /// This counted render is used by the adopted-cursor refusal path. The counter is stack-only; the
 /// work is at most once per stream session: the event `Some(Err)` always ends the session
-/// (`src/engine/stream.rs:1002`); a refused connect waits `Policy::CONNECT.cap` before the next
-/// attempt (`src/engine/stream.rs:787`); so at most one handler run per `CONNECT.cap`. Never per
-/// event or row.
+/// (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before the next
+/// attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`. The session
+/// start renders once only when the set changed and clones once; the handler reuses that text.
+/// Never per event or row.
 pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (pair, ivals) in set {
@@ -507,6 +508,26 @@ pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::Render
     }
     work.bytes_rendered = out.len();
     out
+}
+
+/// The byte length of [`render_list_counted`] without building its string. `None` means the length
+/// is over `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected
+/// before a render or a cache clone.
+pub(super) fn render_list_len_bounded(set: &mysql::GtidSet, limit: usize) -> Option<usize> {
+    let mut len = 0;
+    let mut first = true;
+    for (pair, ivals) in set {
+        for &(lo, hi) in ivals {
+            let token_len = pair.len() + 1 + mysql::decimal_len(lo) + 1 + mysql::decimal_len(hi);
+            let with_separator = token_len.checked_add(if first { 0 } else { 1 })?;
+            len = len.checked_add(with_separator)?;
+            if len > limit {
+                return None;
+            }
+            first = false;
+        }
+    }
+    Some(len)
 }
 
 /// MariaDB's GTID dump: the `domain-server-seq` list of the start cursor's `[g=…]` text, in the
@@ -608,10 +629,11 @@ pub(crate) struct DumpStateWork {
 /// test. The counter is stack-only; production supplies a dummy through the public wrapper.
 /// Cost (guard R3): the engine callers refuse `saved.len() > MAX_CURSOR_BYTES` before this walk;
 /// it runs at most once per stream session: the event `Some(Err)` always ends the session
-/// (`src/engine/stream.rs:1002`); a refused connect waits `Policy::CONNECT.cap` before the next
-/// attempt (`src/engine/stream.rs:787`); so at most one handler run per `CONNECT.cap`. Thus
-/// `saved_pairs <= 16,252,927 / 5 = 3,250,585` (five-byte shortest token), and the node-state scan
-/// is the only other linear input.
+/// (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before the next
+/// attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`. The session
+/// start renders once only when the set changed and clones once; the handler reuses that text.
+/// Thus `saved_pairs <= 16,252,927 / 5 = 3,250,585` (five-byte shortest token), and the node-state
+/// scan is the only other linear input.
 pub(crate) fn dump_state_unnamed_counted(
     node_state: &str,
     saved: &str,
@@ -665,10 +687,11 @@ pub(crate) fn dump_state_unnamed_counted(
 /// asks the product, rather than reading `sql_repl.cc` and writing its own copy of the check.
 ///
 /// Cost when called by `Engine::set_refused` (guard R3): at most once per stream session: the event
-/// `Some(Err)` always ends the session (`src/engine/stream.rs:1002`); a refused connect waits
-/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:787`); so at most one
-/// handler run per `CONNECT.cap`. Both inputs are scanned once, O(T_saved + T_node), with no
-/// interval merging, vector, or sort. The saved cursor column is
+/// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
+/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
+/// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
+/// clones once; the handler reuses that text. Both inputs are scanned once, O(T_saved + T_node),
+/// with no interval merging, vector, or sort. The saved cursor column is
 /// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above `MAX_CURSOR_BYTES =
 /// 16,252,927` (`src/meta.rs:100-126,1914-1916`) — the stricter cursor sibling of #600's
 /// `state_text` guard (`src/meta.rs:205-220`). The shortest accepted positive MariaDB token is

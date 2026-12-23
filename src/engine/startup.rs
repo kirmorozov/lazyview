@@ -1291,9 +1291,10 @@ impl Engine {
     ///
     /// Cost (guard R3): once for the final adopted-dump refusal under the start's connect policy;
     /// the stream arm is at most once per stream session: the event `Some(Err)` always ends the
-    /// session (`src/engine/stream.rs:1002`); a refused connect waits `Policy::CONNECT.cap` before
-    /// the next attempt (`src/engine/stream.rs:787`); so at most one handler run per `CONNECT.cap`.
-    /// `set_refused` below scans the saved and node-state GTID
+    /// session (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before
+    /// the next attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`.
+    /// The stream session renders once only when the set changed and clones once; its refusal
+    /// handler reuses that text. `set_refused` below scans the saved and node-state GTID
     /// tokens once each, O(T_saved + T_node). The saved cursor column is `MEDIUMTEXT`
     /// (`src/meta.rs:275`), and `save_position` refuses above `MAX_CURSOR_BYTES = 16,252,927`
     /// (`src/meta.rs:100-126,1914-1916`). With the shortest accepted positive token `0-0-1`
@@ -1366,10 +1367,11 @@ impl Engine {
     /// Cost: at most one state read, after a refused dump, on the stop's path.
     ///
     /// Cost (guard R3): at most once per stream session: the event `Some(Err)` always ends the
-    /// session (`src/engine/stream.rs:1002`); a refused connect waits `Policy::CONNECT.cap` before
-    /// the next attempt (`src/engine/stream.rs:787`); so at most one handler run per `CONNECT.cap`.
-    /// The startup caller runs once for its final adopted-dump refusal under
-    /// `supervisor::retrying`, never per event or row. `dump_state_unnamed` scans the
+    /// session (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before
+    /// the next attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`.
+    /// The stream session renders once only when the set changed and clones once; its refusal
+    /// handler reuses that text. The startup caller runs once for its final adopted-dump refusal
+    /// under `supervisor::retrying`, never per event or row. `dump_state_unnamed` scans the
     /// saved and node-state tokens once each, O(T_saved + T_node). The saved cursor column is
     /// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above
     /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). The shortest accepted

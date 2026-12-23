@@ -616,11 +616,19 @@ impl Engine {
             // taken anyway, so naming it costs a `&'static str`.
             let mut held_back: Option<&'static str> = None;
             let mut held_back_pair: Option<String> = None;
+            // The schema bound is checked before rendering or cloning; the refusal handler reuses
+            // the text rendered here for this session.
             let mut gtid = if self.gtid_seed_hiw.is_some() {
                 held_back = Some("the seeding read's high-water mark is not consumed through yet");
                 None
             } else {
-                self.executed_gtid_text()
+                match self.executed_gtid_text_for_stream() {
+                    Ok(text) => text,
+                    Err(why) => {
+                        held_back = Some(why);
+                        None
+                    }
+                }
             };
             if gtid.is_none() && held_back.is_none() {
                 held_back = if self.gtid_seed_unproven {
@@ -648,14 +656,15 @@ impl Engine {
                     } else {
                         "the server's purged set could not be read"
                     };
-                    held_back = Some(why);
-                    gtid = None;
                     // Known, not guessed: the same end as a refused dump, reached without asking.
                     if read_ok && !self.foreign_start {
-                        if let Err(e) = self.leave_set_for_position(why).await {
+                        let set = gtid.as_deref().unwrap_or_default();
+                        if let Err(e) = self.leave_set_for_position(why, set).await {
                             debug!("the consumed set could not be read again yet: {e:#}");
                         }
                     }
+                    held_back = Some(why);
+                    gtid = None;
                 }
             } else if gtid.is_some() && self.xa_gap_no_gtid_dump {
                 held_back = Some("an XA commit arrived without its prepared transaction");
@@ -679,15 +688,6 @@ impl Engine {
             // this server lacks, or an offset that is no event boundary in its own: `ERROR 1236`).
             // The set is the only anchor such a cursor has; a refusal of it is the clean stop of
             // `on_missing_binlog`, naming the pair.
-            // An oversized in-memory set cannot be the set a schema-bounded cursor saved. Hold it
-            // back before `dump_anchor_gap`, so the saved-pair walk has the same byte bound as the
-            // refusal handler instead of growing with an unbounded in-memory set.
-            if gtid.as_deref().is_some_and(|set| {
-                self.flavor.dump_anchor_needs_state() && set.len() > meta::MAX_CURSOR_BYTES
-            }) {
-                held_back = Some("the saved GTID set exceeds the cursor schema bound");
-                gtid = None;
-            }
             if gtid.is_some() && !self.foreign_start && self.flavor.dump_anchor_needs_state() {
                 let unnamed = match self.stream_role().gtid_state().await {
                     Ok(st) => self.flavor.dump_anchor_gap(
@@ -779,7 +779,8 @@ impl Engine {
                         break 'reconnect;
                     }
                     if Self::binlog_unusable(&e) {
-                        self.on_missing_binlog(&e).await?;
+                        self.on_missing_binlog(&e, gtid.as_deref().unwrap_or_default())
+                            .await?;
                         pos = self.boundary.to_position();
                         // A refused connect is a new session, not a tight retry loop: use the same
                         // connect-cap wait as the other failed connects before the next attempt.
@@ -981,7 +982,8 @@ impl Engine {
                     }
                     Some(Err(e)) => {
                         if Self::binlog_unusable(&e) {
-                            self.on_missing_binlog(&e).await?;
+                            self.on_missing_binlog(&e, gtid.as_deref().unwrap_or_default())
+                                .await?;
                         } else if binlog::is_duplicate_server_id(&e) {
                             self.reroll_server_id();
                         } else if source::is_undecodable(&e) {
@@ -1323,8 +1325,8 @@ impl Engine {
     /// point of its own on the server that wrote it, so the stream goes on from there. The set does
     /// not: between what it names and the boundary it has a hole that nothing fills any more, every
     /// later dump anchored on it would be refused again, and so would a resume on another server.
-    async fn leave_set_for_position(&mut self, why: &str) -> Result<()> {
-        let set = self.executed_gtid_text().unwrap_or_default();
+    /// `set` is the text already rendered for this session; the cache is not asked again.
+    async fn leave_set_for_position(&mut self, why: &str, set: &str) -> Result<()> {
         self.reseed_executed().await?;
         self.boundary = Cursor::from_position(self.flavor, &self.boundary.to_position());
         warn!(
@@ -1343,11 +1345,12 @@ impl Engine {
     /// explains it and only a fail is honest.
     ///
     /// Cost (guard R3), adopted-cursor arm: at most once per stream session: the event arm's Some(Err)
-    /// always ends the session (stream.rs:1002); a refused connect waits Policy::CONNECT.cap before
-    /// the next attempt (stream.rs:787); so at most one handler run per CONNECT.cap.
-    /// On this path `executed_gtid_text` -> `set_text` -> `render_set` runs at that same frequency:
-    /// a dirty render walks the set once and the cache clone is O(its text), with tokens rendered and
-    /// bytes cloned counted at 1x/10x. `set_refused` then calls `dump_state_unnamed`, which scans
+    /// always ends the session (stream.rs:1004); a refused connect waits Policy::CONNECT.cap before
+    /// the next attempt (stream.rs:788); so at most one handler run per CONNECT.cap.
+    /// On this refusal path the session start renders once only when the set changed and clones
+    /// once; `session_set` reuses that text, so the handler adds zero renders and zero clones. An
+    /// allocation-free length check rejects an over-bound set before either. Tokens rendered and
+    /// bytes cloned are counted at 1x/10x. `set_refused` then calls `dump_state_unnamed`, which scans
     /// saved and node-state tokens once each, O(T_saved + T_node). The saved cursor column is
     /// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses a cursor above
     /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). The shortest accepted
@@ -1355,7 +1358,11 @@ impl Engine {
     /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`; commas and cursor overhead only reduce it.
     /// Oversized in-memory sets are refused before this scan (`src/engine/startup.rs:1383-1390`).
     /// There is no interval merging, vector, or sort, and no collection grows per event or row.
-    pub(super) async fn on_missing_binlog(&mut self, e: &anyhow::Error) -> Result<()> {
+    pub(super) async fn on_missing_binlog(
+        &mut self,
+        e: &anyhow::Error,
+        session_set: &str,
+    ) -> Result<()> {
         if !self.caps.cursor_purgeable {
             bail!(
                 "resume point {} is no longer served by a source that does not lose them: {e:#}",
@@ -1366,7 +1373,9 @@ impl Engine {
         // one try, on the server whose coordinates it is in. The next dump is not anchored on a set
         // (the seed's mark), so a position that is gone too comes back here and meets the policy.
         if self.stream_by_gtid && !self.foreign_start {
-            return self.leave_set_for_position(&format!("{e:#}")).await;
+            return self
+                .leave_set_for_position(&format!("{e:#}"), session_set)
+                .await;
         }
         // #568: an adopted cursor's dump was anchored on its set, the only anchor it has here (its
         // file and position name a place in another server's binlog), and this server refused it.
@@ -1374,8 +1383,7 @@ impl Engine {
         // marked unusable: the saved file was never this server's to lose, and the right server
         // back resumes — the start's own refusal (`Adopted::Refused`), met by the stream.
         let refused = if self.stream_by_gtid && self.foreign_start {
-            let set = self.executed_gtid_text().unwrap_or_default();
-            Some(self.set_refused(&set, e).await)
+            Some(self.set_refused(session_set, e).await)
         } else {
             None
         };

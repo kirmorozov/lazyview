@@ -404,10 +404,10 @@ pub(crate) struct RenderWork {
 
 /// The consumed set in the flavor's own set grammar — the `[g=…]` text a cursor carries.
 /// On the adopted-cursor refusal path this runs at most once per stream session: the event
-/// `Some(Err)` always ends the session (`src/engine/stream.rs:1002`); a refused connect waits
-/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:787`); so at most one
-/// handler run per `CONNECT.cap`. Never per event or row; the cache owns when a later call reuses
-/// the text.
+/// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
+/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
+/// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
+/// clones once; the handler reuses that text. Never per event or row.
 pub fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     let mut work = RenderWork::default();
     render_set_counted(flavor, set, &mut work)
@@ -427,6 +427,21 @@ pub(crate) fn render_set_counted(
         // the slot, never rendered from this shape. An empty text is what an empty set renders
         // to, and the engine's GTID path never asks this flavor (its caps say `gtid: false`).
         Flavor::Postgres => String::new(),
+    }
+}
+
+/// The byte length of [`render_set`] without building its string. `None` means the length is over
+/// `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected before a
+/// render or a cache clone. The token spellings are the ones in `render_set_counted`.
+pub(crate) fn render_set_len_bounded(
+    flavor: Flavor,
+    set: &mysql::GtidSet,
+    limit: usize,
+) -> Option<usize> {
+    match flavor {
+        Flavor::MySql | Flavor::Percona => mysql::render_set_len_bounded(set, limit),
+        Flavor::MariaDb => maria::render_list_len_bounded(set, limit),
+        Flavor::Postgres => Some(0),
     }
 }
 
@@ -2734,5 +2749,38 @@ mod tests {
         let mut set = mysql::GtidSet::new();
         assert!(merge_gtid(Flavor::MariaDb, &mut set, "0-1-57"));
         assert_eq!(render_set(Flavor::MariaDb, &set), "0-1-57-57");
+    }
+
+    #[test]
+    fn bounded_render_length_matches_and_rejects_before_allocating() {
+        use super::{parse_set, render_set, render_set_len_bounded};
+
+        let cases = [
+            (
+                Flavor::MySql,
+                parse_set(
+                    Flavor::MySql,
+                    "00000000-0000-0000-0000-000000000001:1-5:10,00000000-0000-0000-0000-000000000002:7",
+                ),
+            ),
+            (
+                Flavor::MariaDb,
+                parse_set(Flavor::MariaDb, "0-1-1-3,1-2-5-5"),
+            ),
+        ];
+        for (flavor, set) in cases {
+            let text = render_set(flavor, &set);
+            assert_eq!(
+                render_set_len_bounded(flavor, &set, usize::MAX),
+                Some(text.len()),
+                "{flavor:?}"
+            );
+            assert_eq!(
+                render_set_len_bounded(flavor, &set, text.len()),
+                Some(text.len())
+            );
+            assert_eq!(render_set_len_bounded(flavor, &set, text.len() - 1), None);
+            assert_eq!(render_set_len_bounded(flavor, &set, 0), None);
+        }
     }
 }

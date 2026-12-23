@@ -1559,10 +1559,11 @@ pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
 /// `@@GLOBAL.gtid_executed` prints): the [`Cursor`](crate::source::Cursor) `[g=…]` render, the
 /// inverse of [`parse_gtid_set`] up to interval spelling. std only (the copy-set rule).
 /// On the adopted-cursor refusal path this is at most once per stream session: the event
-/// `Some(Err)` always ends the session (`src/engine/stream.rs:1002`); a refused connect waits
-/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:787`); so at most one
-/// handler run per `CONNECT.cap`. Never per event or row; the counted inner render and cache clone
-/// have 1x/10x evidence.
+/// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
+/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
+/// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
+/// clones once; the handler reuses that text, adding zero renders/clones. The counted inner render
+/// and cache clone have 1x/10x evidence.
 pub(crate) fn render_set(set: &GtidSet) -> String {
     let mut work = super::RenderWork::default();
     render_set_counted(set, &mut work)
@@ -1589,6 +1590,36 @@ pub(super) fn render_set_counted(set: &GtidSet, work: &mut super::RenderWork) ->
     }
     work.bytes_rendered = out.len();
     out
+}
+
+pub(crate) fn decimal_len(mut n: u64) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+/// The byte length of [`render_set`] without building its string. `None` means the length is over
+/// `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected before a
+/// render or a cache clone.
+pub(super) fn render_set_len_bounded(set: &GtidSet, limit: usize) -> Option<usize> {
+    let mut len = 0;
+    let mut first = true;
+    for (sid, ivals) in set {
+        for &(lo, hi) in ivals {
+            let token_len =
+                sid.len() + 1 + decimal_len(lo) + if hi > lo { 1 + decimal_len(hi) } else { 0 };
+            let with_separator = token_len.checked_add(if first { 0 } else { 1 })?;
+            len = len.checked_add(with_separator)?;
+            if len > limit {
+                return None;
+            }
+            first = false;
+        }
+    }
+    Some(len)
 }
 
 /// `xxxxxxxx-xxxx-…` (32 hex digits, hyphens optional, either case) → the 16 wire bytes; `None`

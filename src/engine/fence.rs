@@ -977,6 +977,38 @@ impl Engine {
         }
     }
 
+    /// The stream's session text, with the cursor-schema bound checked before a dirty render or
+    /// a cache clone. `Err` names the hold-back reason. A clean cache only clones once; a dirty
+    /// cache renders once after this check, and the stream passes that text to the refusal handler.
+    /// Other paths keep the unbounded accessor because a save must report an over-bound set rather
+    /// than silently shed it.
+    pub(super) fn executed_gtid_text_for_stream(
+        &mut self,
+    ) -> std::result::Result<Option<String>, &'static str> {
+        if self.flavor.dump_anchor_needs_state()
+            && !self.gtid_seed_unproven
+            && !self.executed.is_empty()
+        {
+            let too_large = if self.executed_renders.set_dirty {
+                source::render_set_len_bounded(
+                    self.flavor,
+                    &self.executed,
+                    crate::meta::MAX_CURSOR_BYTES,
+                )
+                .is_none()
+            } else {
+                self.executed_renders
+                    .set
+                    .as_ref()
+                    .is_some_and(|text| text.len() > crate::meta::MAX_CURSOR_BYTES)
+            };
+            if too_large {
+                return Err("the saved GTID set exceeds the cursor schema bound");
+            }
+        }
+        Ok(self.executed_gtid_text())
+    }
+
     /// Saves the position replay must restart from: never past a change still pending (see
     /// [`Self::pending_floor`]) or an open prepared XA transaction (its rows must be re-read
     /// after a restart to be applied at XA COMMIT), unless that one stayed unresolved for
@@ -989,10 +1021,10 @@ impl Engine {
     /// byte for byte. `None` for the whole run too when the seed's claim could not be proven
     /// (`gtid_seed_unproven`): an unproven set must ride no save and anchor no dump.
     /// On the adopted-cursor refusal path this is at most once per stream session: the event
-    /// `Some(Err)` always ends the session (`src/engine/stream.rs:1002`); a refused connect waits
-    /// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:787`); so at most one
-    /// handler run per `CONNECT.cap`. Never per event or row; `set_text` counts the dirty render
-    /// and clone.
+    /// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
+    /// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
+    /// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
+    /// clones once; the handler reuses it, adding zero renders/clones. Never per event or row.
     pub(super) fn executed_gtid_text(&mut self) -> Option<String> {
         self.executed_renders
             .set_text(self.flavor, &self.executed, self.gtid_seed_unproven)
@@ -1104,10 +1136,10 @@ impl ExecutedRenders {
 
     /// See [`Engine::executed_gtid_text`]. On the adopted-cursor refusal path this is at most once
     /// per stream session: the event `Some(Err)` always ends the session
-    /// (`src/engine/stream.rs:1002`); a refused connect waits `Policy::CONNECT.cap` before the next
-    /// attempt (`src/engine/stream.rs:787`); so at most one handler run per `CONNECT.cap`. Never per
-    /// event or row. A dirty render walks the set once and the returned cache text is cloned once;
-    /// both are counted.
+    /// (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before the next
+    /// attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`. The
+    /// session start renders once only when the set changed and clones once; the handler reuses it,
+    /// adding zero renders/clones. A dirty render walks the set once and is counted.
     pub(super) fn set_text(
         &mut self,
         flavor: crate::binlog::Flavor,
@@ -1342,6 +1374,30 @@ mod render_cache_tests {
         assert_eq!(hit_work.tokens_rendered, 0);
         assert_eq!(hit_work.bytes_rendered, 0);
         assert_eq!(hit_work.bytes_cloned, small_text.len());
+    }
+
+    #[test]
+    fn refusal_reuses_session_text_without_render_or_clone() {
+        let executed = render_input(Flavor::MariaDb, 4);
+        let mut cache = ExecutedRenders::new();
+        let mut session_work = crate::source::RenderWork::default();
+        let session = cache
+            .set_text_counted(Flavor::MariaDb, &executed, false, &mut session_work)
+            .expect("the session renders its set");
+        let renders = cache.renders;
+        let cloned = session_work.bytes_cloned;
+
+        // The refusal handler passes this same text by borrow to `set_refused`; the refusal scan
+        // therefore adds no render or clone to the session's counted work.
+        let mut dump_work = crate::source::maria::DumpStateWork::default();
+        let refused =
+            crate::source::maria::dump_state_unnamed_counted("0-1-1", &session, &mut dump_work);
+        assert!(refused.is_some());
+        assert_eq!(dump_work.saved_pairs, 4);
+        assert_eq!(cache.renders, renders);
+        assert_eq!(session_work.bytes_cloned, cloned);
+        assert_eq!(session_work.tokens_rendered, 4);
+        assert_eq!(session_work.bytes_cloned, session.len());
     }
 
     #[test]
