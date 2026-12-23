@@ -1374,6 +1374,102 @@ fn key() -> crate::catalog::TableRef {
     ("db".to_string(), "t".to_string())
 }
 
+// The differential proof below uses invisible as an orthogonal catalog flag, not as a fourth
+// generated-column state: all six plain/STORED/VIRTUAL x visible/invisible shapes are enumerated.
+const DECISION_COLUMN_SHAPES: [(bool, Option<bool>); 6] = [
+    (false, None),
+    (true, None),
+    (false, Some(true)),
+    (true, Some(true)),
+    (false, Some(false)),
+    (true, Some(false)),
+];
+
+fn decision_column(shape: usize, ordinal: usize) -> crate::catalog::Column {
+    use crate::catalog::{Column, Generated};
+
+    let (invisible, generated) = DECISION_COLUMN_SHAPES[shape];
+    let mut column = Column::simple(&format!("c{ordinal}"), "int");
+    column.invisible = invisible;
+    if let Some(stored) = generated {
+        column.generated = Some(Generated {
+            expr: "(`c0` + 1)".into(),
+            stored,
+            deps: None,
+        });
+    }
+    column
+}
+
+fn decision_table(columns: Vec<crate::catalog::Column>) -> crate::catalog::TableInfo {
+    crate::catalog::TableInfo {
+        schema: "db".into(),
+        name: "t".into(),
+        pk: if columns.is_empty() { vec![] } else { vec![0] },
+        columns,
+        unique_keys: vec![],
+        cascades: vec![],
+        is_view: false,
+        view_bases: vec![],
+    }
+}
+
+fn walk_decision_tables(
+    columns: &mut Vec<crate::catalog::Column>,
+    len: usize,
+    out: &mut Vec<crate::catalog::TableInfo>,
+) {
+    if columns.len() == len {
+        out.push(decision_table(columns.clone()));
+        return;
+    }
+    for shape in 0..DECISION_COLUMN_SHAPES.len() {
+        columns.push(decision_column(shape, columns.len()));
+        walk_decision_tables(columns, len, out);
+        columns.pop();
+    }
+}
+
+fn decision_tables() -> Vec<crate::catalog::TableInfo> {
+    let mut out = vec![decision_table(vec![])];
+    for len in 1..=3 {
+        walk_decision_tables(&mut vec![], len, &mut out);
+    }
+    out
+}
+
+fn decision_needs(len: usize) -> Vec<Vec<usize>> {
+    let mut needs = vec![vec![]];
+    needs.extend((0..len).map(|column| vec![column]));
+    if len != 0 {
+        needs.push((0..len).collect());
+        needs.push(if len == 1 { vec![0] } else { vec![0, len - 1] });
+    }
+    needs.sort();
+    needs.dedup();
+    needs
+}
+
+fn decision_row(width: usize, unreadable: bool) -> mysql_async::binlog::row::BinlogRow {
+    use mysql_async::binlog::value::BinlogValue;
+    use mysql_async::consts::ColumnType;
+    use mysql_async::Value;
+
+    let values = (0..width)
+        .map(|ordinal| {
+            Some(if unreadable {
+                BinlogValue::JsonDiff(Vec::new())
+            } else {
+                BinlogValue::Value(Value::Int(ordinal as i64))
+            })
+        })
+        .collect();
+    let columns = (0..width)
+        .map(|_| mysql_async::Column::new(ColumnType::MYSQL_TYPE_LONG))
+        .collect::<Vec<_>>();
+    mysql_async::binlog::row::BinlogRow::new(values, std::sync::Arc::from(columns))
+}
+
 /// The candidate layouts follow the MEASURED table (`source::MEASURED_BASE_ONLY`), pinned per
 /// measured release: only 11.4.13 and 13.0.2 write base-only UPDATE/DELETE images and get the
 /// three layouts; every other measured release, every unmeasured one and the MySQL family log
@@ -1453,6 +1549,146 @@ fn image_layouts_matrix() {
              believed, never refused ({version})"
         );
     }
+}
+
+/// Differential proof for #966: run the merge-base reference and the unified implementation over
+/// the same catalog, row width, readability pattern, needed key/non-key positions, and every
+/// layout offered by the measured flavor list. The reference module in `cascade` contains the old
+/// `provable_omission` verbatim; the map reference is the old `Tracker::build_image_map` match.
+#[test]
+fn merge_base_and_unified_image_rules_answer_identically() {
+    use crate::cascade::{self, merge_base};
+    use crate::datum::RowImage;
+    use crate::source::{image_layouts, measured_base_only_releases, refused_layout, Flavor, Skip};
+
+    assert_eq!(
+        measured_base_only_releases(),
+        vec!["11.4.13".to_string(), "13.0.2".to_string()],
+        "the measured base-only list used by this matrix"
+    );
+    let flavors = [
+        (Flavor::MySql, "8.0.0"),
+        (Flavor::MySql, "8.4.0"),
+        (Flavor::MySql, "9.7.0"),
+        (Flavor::Percona, "8.4.0-2"),
+        (Flavor::Percona, "9.7.0-2"),
+        (Flavor::MariaDb, "10.11.14-MariaDB"),
+        (Flavor::MariaDb, "11.4.13-MariaDB-ubu2404-log"),
+        (Flavor::MariaDb, "11.4.14-MariaDB-ubu2404-log"),
+        (Flavor::MariaDb, "11.8.10-MariaDB-ubu2404-log"),
+        (Flavor::MariaDb, "12.3.4-MariaDB-ubu2404-log"),
+        (Flavor::MariaDb, "13.0.2-MariaDB-ubu2604-log"),
+        (Flavor::MariaDb, "5.5.5-13.0.2-MariaDB"),
+        (Flavor::MariaDb, "13.1.2-MariaDB-ubu2604-log"),
+        (Flavor::MariaDb, "13.2.1-MariaDB-ubu2604-log"),
+        (Flavor::Postgres, "17.12"),
+        (Flavor::Postgres, "18.7"),
+        (Flavor::Postgres, "19.0"),
+    ];
+    let tables = decision_tables();
+    let mut positional_combinations = 0usize;
+    let mut mapped_combinations = 0usize;
+    let mut map_combinations = 0usize;
+    let mut refused_widths = 0usize;
+    let mut differences = 0usize;
+    let mut first_difference = None;
+
+    // The positional arm is independent of the reader's flavor. Exercise every possible
+    // shortening, including widths a compacting reader would refuse before the feed.
+    for info in &tables {
+        let needs = decision_needs(info.columns.len());
+        for width in 0..=info.columns.len() {
+            for need in &needs {
+                for unreadable in [false, true] {
+                    let row = decision_row(width, unreadable);
+                    let row = RowImage::Binlog(&row);
+                    let old = merge_base::readable(info, row, None, need.iter().copied());
+                    let new = cascade::readable(info, row, None, need.iter().copied());
+                    positional_combinations += 1;
+                    if old != new {
+                        differences += 1;
+                        first_difference.get_or_insert_with(|| {
+                            format!(
+                                "positional flavor-independent case: columns={:?}, width={width}, need={need:?}, unreadable={unreadable}, old={old:?}, new={new:?}",
+                                info.columns
+                                    .iter()
+                                    .map(|c| (c.invisible, c.generated.as_ref().map(|g| g.stored)))
+                                    .collect::<Vec<_>>()
+                            )
+                        });
+                    }
+                    let old_bool = old == crate::cascade::Readable::Yes;
+                    let new_bool = cascade::carries(info, row, need.iter().copied());
+                    assert_eq!(old_bool, new_bool, "the carries wrapper changed answer");
+                }
+            }
+        }
+    }
+
+    for (flavor, version) in flavors {
+        let layouts = image_layouts(flavor, version);
+        if let Some(skip) = refused_layout(flavor, version) {
+            assert!(
+                skip == Skip::Base && !layouts.contains(&skip),
+                "{flavor:?}/{version}: a refused layout must not be offered"
+            );
+        }
+        for info in &tables {
+            let needs = decision_needs(info.columns.len());
+            let mut tracker = Tracker::new(flavor, &pos("db-bin.000001", 4));
+            tracker
+                .set_image_maps(key(), info, info.columns.len() as u64, layouts)
+                .unwrap_or_else(|why| panic!("{flavor:?}/{version}: {why}"));
+            for &skip in layouts {
+                let old_map = merge_base::build_image_map(info, skip);
+                let new_map = Tracker::build_image_map_for_test(info, skip);
+                map_combinations += 1;
+                assert_eq!(
+                    old_map, new_map,
+                    "{flavor:?}/{version}/{skip:?}: map construction changed the layout"
+                );
+            }
+            for width in 0..=info.columns.len() {
+                let image = match tracker.image_map(&key(), width) {
+                    ImageRead::Positional => continue,
+                    ImageRead::Mapped(map) => Some(map),
+                    ImageRead::Refused => {
+                        refused_widths += 1;
+                        continue;
+                    }
+                };
+                for need in &needs {
+                    for unreadable in [false, true] {
+                        let row = decision_row(width, unreadable);
+                        let row = RowImage::Binlog(&row);
+                        let old =
+                            merge_base::readable(info, row, image.as_ref(), need.iter().copied());
+                        let new =
+                            cascade::readable(info, row, image.as_ref(), need.iter().copied());
+                        mapped_combinations += 1;
+                        if old != new {
+                            differences += 1;
+                            first_difference.get_or_insert_with(|| {
+                                format!(
+                                    "mapped case: flavor={flavor:?}/{version}, columns={:?}, width={width}, need={need:?}, unreadable={unreadable}, old={old:?}, new={new:?}",
+                                    info.columns
+                                        .iter()
+                                        .map(|c| (c.invisible, c.generated.as_ref().map(|g| g.stored)))
+                                        .collect::<Vec<_>>()
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let combinations = positional_combinations + mapped_combinations;
+    println!(
+        "merge-base differential: combinations={combinations} (positional={positional_combinations}, mapped={mapped_combinations}), map_combinations={map_combinations}, refused_widths={refused_widths}, differences={differences}"
+    );
+    assert_eq!(differences, 0, "first difference: {first_difference:?}");
 }
 
 /// One entry per distinct width, each naming the catalog column of every slot; a column the
