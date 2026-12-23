@@ -24,12 +24,32 @@ pub fn plan_block(
     plan_block_or_full(def, default_schema, tables, None)
 }
 
+/// Plan a block produced by normalization. Its functions were already judged on the parsed
+/// definition before normalization, so planner-minted calls must not be judged a second time.
+pub(crate) fn plan_block_normalized(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
+    plan_block_impl(def, default_schema, tables, None, false)
+}
+
 /// [`plan_block`], or the full plan of the statement for the reason `why_full`.
 pub(crate) fn plan_block_or_full(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     why_full: Option<&str>,
+) -> Result<ViewPlan> {
+    plan_block_impl(def, default_schema, tables, why_full, true)
+}
+
+fn plan_block_impl(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    why_full: Option<&str>,
+    check_functions: bool,
 ) -> Result<ViewPlan> {
     let schema = def
         .schema
@@ -383,7 +403,7 @@ pub(crate) fn plan_block_or_full(
     // aggregate inputs) are read columns, whether or not they are projected (L1).
     let order_usage = order_by.clone();
     let top_n = top_n_limit;
-    let (reason, has_agg, windows) = scan_exprs(select, def.family);
+    let (reason, has_agg, windows) = scan_exprs_with_options(select, def.family, check_functions);
     if let Some(r) = reason {
         return Ok(full(&r));
     }
@@ -408,13 +428,12 @@ pub(crate) fn plan_block_or_full(
                 );
                 return ControlFlow::Break(());
             }
-            if let Expr::Function(f) = e {
-                let n = function_name(f);
-                if f.over.is_none() && NONDETERMINISTIC.contains(&n.as_str()) {
-                    why = Some(format!(
-                        "non-deterministic function {n} in the ORDER BY of a top-N view"
-                    ));
-                    return ControlFlow::Break(());
+            if check_functions {
+                if let Expr::Function(f) = e {
+                    if let Some(r) = function_determinism_reason(f, def.family, true) {
+                        why = Some(r);
+                        return ControlFlow::Break(());
+                    }
                 }
             }
             ControlFlow::Continue(())
