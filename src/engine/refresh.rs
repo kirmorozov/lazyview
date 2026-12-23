@@ -1178,6 +1178,7 @@ impl Engine {
             return finish_refresh(dirty, p, out);
         }
         let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
+        let mut failed_batches: BTreeMap<String, Arc<Option<UnitChunk>>> = BTreeMap::new();
         let mut work = crate::stats::Work::default();
         // The unsupervised form of the whole-view read: `dirty.all` is exactly the two branches
         // below (a global view without it returns without reading), so this is the once-per-
@@ -1436,6 +1437,9 @@ impl Engine {
             );
         }
         for chunk in chunks {
+            // Share the batch itself, not a copy of its keys, with every target that can fail it.
+            let chunk = Arc::new(Some(chunk));
+            let chunk_ref = chunk.as_ref().as_ref();
             self.metrics.beat();
             // One wait per chunk (PR G §3.2): the chunking is `cfg.query_chunk`, the wait is
             // the chunk's one statement on the read connection.
@@ -1443,7 +1447,7 @@ impl Engine {
             let fresh = self.caps.fresh_snapshot;
             let rows = self
                 .src
-                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
+                .read_source(plan, layout, chunk_ref, &self.metrics, fresh)
                 .await?;
             work.source_queries += 1;
             // One conversion per chunk, shared by the chunk's targets (see `mv::apply_prepared`).
@@ -1453,11 +1457,16 @@ impl Engine {
                     continue;
                 }
                 match self
-                    .apply_target(t, table, layout, plan, Some(&chunk), &new)
+                    .apply_target(t, table, layout, plan, chunk_ref, &new)
                     .await
                 {
                     Ok(a) => work.rows.applied(&a),
-                    Err(e) => failed.push((t.clone(), e)),
+                    Err(e) => {
+                        failed.push((t.clone(), e));
+                        failed_batches
+                            .entry(t.clone())
+                            .or_insert_with(|| chunk.clone());
+                    }
                 }
             }
         }
@@ -1470,6 +1479,7 @@ impl Engine {
             // refreshed here, in the same round, so nothing of the view waits for a later wake-up.
             all: swept,
             failed,
+            failed_batches,
             work,
             looked_up,
             // Not told apart here: a key looked up twice costs a lookup.
@@ -1917,6 +1927,7 @@ pub(super) fn finish_refresh(
     let mut failed = p.failed;
     let out = out?;
     failed.extend(out.failed);
+    let failed_batches = out.failed_batches;
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
     work.rows = out.rows;
@@ -1951,6 +1962,7 @@ pub(super) fn finish_refresh(
         partial: p.partial,
         all: false,
         failed,
+        failed_batches,
         work,
         looked_up,
         reached: out.reached,

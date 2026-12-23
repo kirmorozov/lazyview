@@ -639,6 +639,57 @@ impl ViewDirty {
         out
     }
 
+    /// Builds debt for exactly one failed refresh batch. The batch is borrowed because several
+    /// targets can fail on the same `Arc`'d chunk; only its keys are copied, never the branch's
+    /// other owed collections. Partial chunks retain their partial-set position.
+    pub(crate) fn from_batch(batch: &UnitChunk, plan: &ViewPlan) -> ViewDirty {
+        let mut out = ViewDirty::for_aliases(plan.aliases.len());
+        out.insert_batch(batch, plan, None);
+        out.rebalance();
+        out
+    }
+
+    fn insert_batch(&mut self, batch: &UnitChunk, plan: &ViewPlan, partial: Option<usize>) {
+        match batch {
+            UnitChunk::Ints(values) => {
+                for &value in values {
+                    if let Some(set) = partial {
+                        self.insert_partial_int(set, value);
+                    } else {
+                        self.insert_unit_int(value);
+                    }
+                }
+            }
+            UnitChunk::Keys(keys) => {
+                for key in keys {
+                    if let Some(set) = partial {
+                        self.insert_partial(set, key.clone());
+                    } else {
+                        self.insert_unit(key.clone());
+                    }
+                }
+            }
+            UnitChunk::Partial(at, inner) => {
+                let set = plan
+                    .partial
+                    .sets
+                    .iter()
+                    .position(|candidate| candidate == at)
+                    .expect("a refresh partial chunk must name a plan partial set");
+                self.insert_batch(inner, plan, Some(set));
+            }
+            UnitChunk::Branch(_, inner) => {
+                if let Some(inner) = inner {
+                    self.insert_batch(inner, plan, partial);
+                } else {
+                    // A whole-branch chunk is not an incremental key batch. Keep it conservative
+                    // rather than dropping debt if such a chunk ever reaches this helper.
+                    self.all = true;
+                }
+            }
+        }
+    }
+
     fn ensure_branches(&mut self, count: usize) {
         if self.branches.len() < count {
             let first = self.branches.len();
@@ -6169,6 +6220,29 @@ mod tests {
             assert_eq!(dirty.buffer_bytes(), 0);
             assert_eq!(dirty.pending_count(), 0);
             assert!(dirty.is_empty());
+        }
+    }
+
+    /// A failed K-key batch is copied as K debt entries even when the branch owes N or 10N
+    /// keys. The other owed keys are deliberately present only in `all`, never in the batch.
+    #[test]
+    fn failed_batch_debt_cost_is_independent_of_owed_total() {
+        let plan = plan_for("CREATE VIEW v AS SELECT id FROM items");
+        for owed in [1_000usize, 10_000] {
+            let mut all = ViewDirty::for_aliases(plan.aliases.len());
+            for i in 0..owed {
+                all.insert_unit_int(i as i64);
+            }
+            let batch = UnitChunk::Ints((0..32).collect());
+            dirty_work::take();
+            let debt = ViewDirty::from_batch(&batch, &plan);
+            assert_eq!(
+                dirty_work::take(),
+                32,
+                "failed batch copied more than its keys with {owed} owed"
+            );
+            assert_eq!(debt.key_count(), 32);
+            assert_eq!(all.key_count(), owed);
         }
     }
 

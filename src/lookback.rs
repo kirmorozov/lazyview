@@ -30,10 +30,53 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::accumulate::KeySet;
 use crate::binlog::Position;
+
+/// Running subtree total for one `Lookback` node. A branch's total has a weak link to its
+/// parent's total, so a mutation updates every ancestor without walking the tree. The parent owns
+/// the branch; the reverse link is weak.
+#[derive(Debug, Default)]
+struct LookbackTotals {
+    count: AtomicUsize,
+    parent: Mutex<Weak<LookbackTotals>>,
+}
+
+impl LookbackTotals {
+    fn parent(&self) -> Option<Arc<LookbackTotals>> {
+        self.parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+    }
+
+    fn set_parent(&self, parent: Option<&Arc<LookbackTotals>>) {
+        *self.parent.lock().unwrap_or_else(|e| e.into_inner()) =
+            parent.map_or_else(Weak::new, Arc::downgrade);
+    }
+
+    fn value(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    fn store(&self, count: usize) {
+        self.count.store(count, Ordering::Relaxed);
+    }
+
+    fn adjust(&self, delta: isize) {
+        if delta >= 0 {
+            self.count.fetch_add(delta as usize, Ordering::Relaxed);
+        } else {
+            self.count
+                .fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+        }
+        if let Some(parent) = self.parent() {
+            parent.adjust(delta);
+        }
+    }
+}
 
 /// Remembered images of one view version.
 pub struct Lookback {
@@ -41,11 +84,9 @@ pub struct Lookback {
     /// A UNION ALL branch's independent lookback. Ordinary plans leave this empty; the synthetic
     /// plan keeps one entry per branch so aliases and remembered images are never mixed.
     branches: Vec<Lookback>,
-    /// Running total shared by this lookback and its branches. The root reads it in O(1); branch
-    /// mutations add or subtract at the mutation site rather than invalidating a recursive cache.
-    key_count: Arc<AtomicUsize>,
-    /// Whether this node is the root whose shared total is its own subtree total.
-    shared_root: bool,
+    /// Running total of this node and its branches. Every node has its own total and a weak parent
+    /// link, so `key_count` is an atomic load on a root, a branch, or a nested branch alike.
+    totals: Arc<LookbackTotals>,
 }
 
 impl Default for Lookback {
@@ -53,8 +94,7 @@ impl Default for Lookback {
         Self {
             held: Vec::new(),
             branches: Vec::new(),
-            key_count: Arc::new(AtomicUsize::new(0)),
-            shared_root: true,
+            totals: Arc::new(LookbackTotals::default()),
         }
     }
 }
@@ -133,10 +173,8 @@ impl Lookback {
         if self.branches.len() < count {
             let first = self.branches.len();
             self.branches.resize_with(count, Lookback::default);
-            let counter = self.key_count.clone();
             for branch in &mut self.branches[first..] {
-                branch.key_count = counter.clone();
-                branch.shared_root = false;
+                branch.totals.set_parent(Some(&self.totals));
             }
         }
     }
@@ -158,7 +196,7 @@ impl Lookback {
         }
         let added = kept.iter().map(|s| s.len()).sum::<usize>();
         if added != 0 {
-            self.key_count.fetch_add(added, Ordering::Relaxed);
+            self.totals.adjust(added as isize);
             #[cfg(test)]
             work::visit(added);
             self.held.push(Held {
@@ -179,12 +217,12 @@ impl Lookback {
     /// change they could see has been combined with them. UNION branches prune independently;
     /// their vector positions stay stable because they are branch numbers, not a heap of entries.
     pub fn prune(&mut self, read: &Position) {
-        let counter = self.key_count.clone();
+        let totals = self.totals.clone();
         self.held.retain(|h| {
             let keep = h.until > *read;
             if !keep {
                 let removed = h.images.iter().map(HashSet::len).sum::<usize>();
-                counter.fetch_sub(removed, Ordering::Relaxed);
+                totals.adjust(-(removed as isize));
                 #[cfg(test)]
                 work::visit(removed);
             }
@@ -205,19 +243,42 @@ impl Lookback {
             .min()
     }
 
-    fn recounted(&self) -> usize {
+    fn own_count(&self) -> usize {
         self.held
             .iter()
             .map(|h| h.images.iter().map(HashSet::len).sum::<usize>())
-            .sum::<usize>()
+            .sum()
+    }
+
+    fn recounted(&self) -> usize {
+        self.own_count()
             + self.branches.iter().map(Lookback::recounted).sum::<usize>()
     }
 
-    pub fn key_count(&self) -> usize {
-        if !self.shared_root {
-            return self.recounted();
+    fn recount_and_link(&mut self, parent: Option<Arc<LookbackTotals>>) -> usize {
+        let mut count = self.own_count();
+        let totals = self.totals.clone();
+        for branch in &mut self.branches {
+            count += branch.recount_and_link(Some(totals.clone()));
         }
-        let count = self.key_count.load(Ordering::Relaxed);
+        self.totals.store(count);
+        self.totals.set_parent(parent.as_ref());
+        count
+    }
+
+    /// Recomputes a moved subtree once, then applies only its root delta to its old parent.
+    /// Ordinary inserts and prunes use `LookbackTotals::adjust` and never take this walk.
+    fn rebalance(&mut self) {
+        let parent = self.totals.parent();
+        let old = self.totals.value();
+        let new = self.recount_and_link(parent.clone());
+        if let Some(parent) = parent {
+            parent.adjust(new as isize - old as isize);
+        }
+    }
+
+    pub fn key_count(&self) -> usize {
+        let count = self.totals.value();
         #[cfg(debug_assertions)]
         debug_assert_eq!(count, self.recounted());
         count
@@ -227,8 +288,22 @@ impl Lookback {
         self.key_count() == 0
     }
 
-    /// Moves entries without changing the running total. `extend` has already added the incoming
-    /// subtree's count once; this recursive merge only links newly created branch nodes.
+    /// Takes this node's subtree out of its parent. The old parent loses exactly this subtree;
+    /// the replacement stays linked to that parent with an empty total.
+    pub fn take(&mut self) -> Lookback {
+        let parent = self.totals.parent();
+        let count = self.totals.value();
+        let mut out = std::mem::take(self);
+        if let Some(parent) = &parent {
+            parent.adjust(-(count as isize));
+        }
+        out.totals.set_parent(None);
+        self.totals.set_parent(parent.as_ref());
+        out
+    }
+
+    /// Moves entries into this node. The caller rebalances once after the complete recursive
+    /// merge, so branch totals are linked to their new parents without per-entry accounting.
     fn merge_entries(&mut self, other: Lookback) {
         self.held.extend(other.held);
         if !other.branches.is_empty() {
@@ -241,10 +316,12 @@ impl Lookback {
 
     /// Adds `other`'s entries (a new target joined the live version). Branch entries merge by
     /// branch number: appending a second vector would make branch numbers ambiguous.
-    pub fn extend(&mut self, other: Lookback) {
-        let added = other.recounted();
-        self.key_count.fetch_add(added, Ordering::Relaxed);
-        self.merge_entries(other);
+    pub fn extend(&mut self, mut other: Lookback) {
+        // Detach first: if the incoming node was a branch, its old parent must lose the whole
+        // subtree before the destination recount adds those entries to its own tree.
+        let detached = other.take();
+        self.merge_entries(detached);
+        self.rebalance();
     }
 }
 
@@ -360,6 +437,41 @@ mod tests {
     }
 
     #[test]
+    fn lookback_totals_follow_nested_take_and_extend() {
+        let mut root = Lookback::default();
+        root.branch_mut(0)
+            .remember(pos(500), pos(100), &[0], &imgs(&[&[10]]));
+        root.branch_mut(0)
+            .branch_mut(1)
+            .remember(pos(600), pos(200), &[0], &imgs(&[&[20], &[21]]));
+        root.branch_mut(1)
+            .remember(pos(700), pos(300), &[0], &imgs(&[&[30]]));
+        assert_eq!(root.key_count(), 4);
+        assert_eq!(root.branch_mut(0).key_count(), 3);
+
+        let mut detached = root.branch_mut(0).take();
+        assert_eq!(root.key_count(), 1);
+        assert_eq!(detached.key_count(), 3);
+        detached
+            .branch_mut(1)
+            .remember(pos(800), pos(400), &[0], &imgs(&[&[40]]));
+        assert_eq!(detached.key_count(), 4);
+        assert_eq!(root.key_count(), 1, "a detached subtree must not charge its old root");
+
+        let mut source = Lookback::default();
+        source
+            .branch_mut(0)
+            .remember(pos(900), pos(500), &[0], &imgs(&[&[50]]));
+        let incoming = source.branch_mut(0).take();
+        assert_eq!(source.key_count(), 0);
+        root.extend(incoming);
+        assert_eq!(root.key_count(), 2);
+        detached.prune(&pos(u64::MAX));
+        assert!(detached.is_empty());
+        assert_eq!(root.key_count(), 2);
+    }
+
+    #[test]
     fn union_lookback_key_count_is_cached_at_two_sizes() {
         use std::hint::black_box;
 
@@ -380,12 +492,26 @@ mod tests {
             for _ in 0..10 {
                 black_box(lb.key_count());
             }
-            assert_eq!(work::take(), 0, "key checks walked images at {size}");
+            assert_eq!(work::take(), 0, "root key checks walked images at {size}");
+            {
+                let branch = lb.branch_mut(0);
+                assert_eq!(branch.key_count(), size);
+                work::take();
+                for _ in 0..10 {
+                    black_box(branch.key_count());
+                }
+                assert_eq!(
+                    work::take(),
+                    0,
+                    "branch key checks walked images at {size}"
+                );
+            }
 
             work::take();
             lb.prune(&pos(u64::MAX));
             assert_eq!(work::take(), size as u64, "pruned keys at {size}");
             assert_eq!(lb.key_count(), 0);
+            assert_eq!(lb.branch_mut(0).key_count(), 0);
             assert!(lb.is_empty());
         }
     }

@@ -6,7 +6,7 @@
 //!   the background into shadow tables. Changes arriving meanwhile are buffered for it, applied
 //!   once the build finishes, and then the shadow is swapped in atomically (`RENAME TABLE`).
 
-use crate::accumulate::{UnitSet, ViewDirty};
+use crate::accumulate::{UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
@@ -2008,11 +2008,18 @@ struct Refreshed {
     looked_up: ViewDirty,
     /// A write of it may have reached a table ([`supervisor::Outcome::reached`]).
     reached: bool,
-    /// Resolved keys per UNION branch, before the ordinary aggregate result is folded.
-    branch_units: BTreeMap<usize, ViewDirty>,
+    /// Resolved keys per UNION branch, before the ordinary aggregate result is folded. Shared so
+    /// several excluded targets do not each clone the branch's resolved set at this boundary.
+    branch_units: BTreeMap<usize, Arc<ViewDirty>>,
     /// Exact key debt owed to a failed target, keyed by `(target, branch)`. A target failure never
     /// turns this into a branch-wide delete; an allowed whole-branch cause stays in the branch buffer.
-    branch_debt: BTreeMap<(String, usize), ViewDirty>,
+    /// Incremental failures hold the failed batch only; the Arc is shared by targets that failed
+    /// the same batch.
+    branch_debt: BTreeMap<(String, usize), Arc<ViewDirty>>,
+    /// The failed unit chunk for each target, shared with the other targets of that chunk. `None`
+    /// means the target failed before a chunk was available (for example, its own rows did not
+    /// answer); whole-view results do not use this map.
+    failed_batches: BTreeMap<String, Arc<Option<UnitChunk>>>,
 }
 
 /// A live refresh between [`Engine::live_begin`] and [`Engine::live_end`].
