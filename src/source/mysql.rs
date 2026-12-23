@@ -1666,13 +1666,13 @@ pub(super) fn render_len_bounded_impl<'a>(
     let mut work_len = 0usize;
     let mut rendered_len = 0usize;
     let mut first = true;
-    while let Some((key, ivals)) = entries.peek() {
+    while let Some((key, _)) = entries.peek() {
         let key_len = key.len().checked_add(1)?;
         let with_key = work_len.checked_add(key_len)?;
         if with_key > limit {
             return None;
         }
-        let (key, ivals) = entries.next().expect("the peeked map entry exists");
+        let (_, ivals) = entries.next().expect("the peeked map entry exists");
         if let Some(count) = visits.as_deref_mut() {
             *count += 1;
         }
@@ -1744,9 +1744,7 @@ fn uuid_key(text: &str) -> Option<super::StackKey<36>> {
             return None;
         }
     }
-    if uuid_bytes(text).is_none() {
-        return None;
-    }
+    uuid_bytes(text)?;
     Some(key)
 }
 
@@ -1765,7 +1763,7 @@ fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
             return None;
         }
         let digit = c.to_digit(16)? as u8;
-        if digits % 2 == 0 {
+        if digits.is_multiple_of(2) {
             high = digit;
         } else {
             out[digits / 2] = (high << 4) | digit;
