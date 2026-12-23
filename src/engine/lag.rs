@@ -448,7 +448,8 @@ impl KeptKeys {
 ///
 /// They are kept within `budget` bytes, the target's own share of the lag budget
 /// ([`crate::mem::MemoryBudget::lag_target_bytes`]). `false`: the next key would pass it. Nothing more
-/// is copied, and the caller owes the target the whole view instead ([`Engine::lag_shed_to_build`]).
+/// is copied, and the caller puts the overflow to the executor hook; a `ShedToBuild` answer owes
+/// the target the whole view instead ([`Engine::lag_shed_to_build`]).
 ///
 /// Cost (guard R3), per refresh and per target it keeps keys for: one lookup in a hashed set of the
 /// kept ones per key looked up, for each of the three kinds ([`KeptKeys`]), and a copy of a key only
@@ -592,7 +593,8 @@ fn copy_units(
 /// back into an entry the bound had just emptied.
 ///
 /// Returns the targets whose looked-up keys no longer fit `budget` ([`keep_looked_up`]): the caller
-/// sheds them in this same call, so no target ever holds more of these keys than its own share.
+/// asks the executor hook and executes its `LagAction` in this same call, so a `ShedToBuild` answer
+/// drops the keys before the target holds more than its own share.
 ///
 /// The refresh's units are not copied per target (#910, guard R3): they are moved out of `r`, once,
 /// into one shared [`Fed`], and each entry is handed a reference to it ([`Lag::feed`]), for its debt
@@ -1497,6 +1499,93 @@ pub(super) fn save_floor_of(
     floor
 }
 
+/// The state change of [`Engine::lag_shed_to_build`], split from the engine so the overflow
+/// decision and its action can be tested without a running engine. `live` is the version whose
+/// `own_reads` entry belongs to the target; a missing live version only means there is no such
+/// entry to remove.
+fn shed_to_build_in(
+    live: Option<&mut Version>,
+    g: &mut Lag,
+    name: &str,
+    t: &str,
+    held: usize,
+    metrics: &Metrics,
+    budget: usize,
+    hold_max: Duration,
+) {
+    if let Some(l) = live {
+        // The build writes the whole table, so nothing of an earlier read stays in it.
+        l.own_reads.remove(t);
+    }
+    g.owe_whole_view();
+    g.keys_shed = true;
+    g.retry_at = Instant::now();
+    if held > 0 {
+        Metrics::add(&metrics.lag_keys_dropped, 1);
+    }
+    warn!(view = %name, target = %t, freed_bytes = held,
+        budget = budget, behind_for = ?g.held_since.elapsed(),
+        hold_max = ?hold_max,
+        "the keys kept for this behind target passed its own budget: dropped, and it is owed the \
+         whole view instead, which the streamed catch-up build fills (lazyview_lag_keys_dropped) \
+         — one target behind never holds the reader the other targets are applied with");
+}
+
+/// Ask the executor about one target whose looked-up keys did not fit, and execute only the
+/// returned action. The map entry is taken out while the hook and the shed run, just as it is for
+/// the other overflow decisions, so no slot borrow aliases the entry being changed.
+fn route_kept_overflow(
+    slots: &mut [Slot],
+    dedup: &crate::exec::Dedup,
+    metrics: &Metrics,
+    budget: usize,
+    hold_max: Duration,
+    i: usize,
+    name: &str,
+    over: Vec<String>,
+) {
+    for t in over {
+        let Some(l) = slots[i].live.as_mut() else {
+            return;
+        };
+        let Some(mut g) = l.lag.remove(&t) else {
+            continue;
+        };
+        let held = lag_entry_held(&g) + l.own_key_bytes(&t);
+        // `keep_looked_up` stopped at the first key that would not fit. Ask about that key too:
+        // at an exact share the held bytes alone are still inside the hook's strict `>` bound,
+        // while the refused key is what made this an overflow. The shed log still reports the
+        // bytes actually held, not this prospective one-key estimate.
+        let action = dedup.lag_overflow(
+            held.saturating_add(KEY_BYTES),
+            g.held_since.elapsed(),
+            crate::exec::LagDebt::Keys,
+        );
+        match action {
+            // A key debt is answered by the streamed whole-view fill. `Release` is the defensive
+            // arm of the same key-debt match as `lag_end`: stage 2 is `lag_build`'s decision, not
+            // this refresh path's to give.
+            crate::exec::LagAction::ShedToBuild | crate::exec::LagAction::Release => {
+                shed_to_build_in(
+                    slots[i].live.as_mut(),
+                    &mut g,
+                    name,
+                    &t,
+                    held,
+                    metrics,
+                    budget,
+                    hold_max,
+                );
+            }
+            // Inside the executor's bounds the incremental entry stays exactly as it was.
+            crate::exec::LagAction::Keep => {}
+        }
+        if let Some(l) = slots[i].live.as_mut() {
+            l.lag.insert(t, g);
+        }
+    }
+}
+
 impl Engine {
     /// Oldest replay position of a change not yet applied to a maintained table: a restart from
     /// here re-reads everything still pending. Views in error do not hold it back (they are
@@ -2039,55 +2128,48 @@ impl Engine {
         g: &mut Lag,
         held: usize,
     ) {
-        if let Some(l) = self.slots[i].live.as_mut() {
-            // The build writes the whole table, so nothing of an earlier read stays in it.
-            l.own_reads.remove(t);
-        }
-        g.owe_whole_view();
-        g.keys_shed = true;
-        g.retry_at = Instant::now();
-        if held > 0 {
-            Metrics::add(&self.metrics.lag_keys_dropped, 1);
-        }
-        warn!(view = %name, target = %t, freed_bytes = held,
-            budget = self.cfg.mem.lag_target_bytes, behind_for = ?g.held_since.elapsed(),
-            hold_max = ?self.cfg.lag_hold_max,
-            "the keys kept for this behind target passed its own budget: dropped, and it is owed the \
-             whole view instead, which the streamed catch-up build fills (lazyview_lag_keys_dropped) \
-             — one target behind never holds the reader the other targets are applied with");
+        shed_to_build_in(
+            self.slots[i].live.as_mut(),
+            g,
+            name,
+            t,
+            held,
+            &self.metrics,
+            self.cfg.mem.lag_target_bytes,
+            self.cfg.lag_hold_max,
+        );
     }
 
-    /// [`Self::lag_shed_to_build`] for the targets `over` of slot `i`, whose looked-up keys
-    /// ([`OwnRead::keys`]) no longer fit their own share at the refresh that fed them
+    /// The executor's `lag_overflow` decision for the targets `over` of slot `i`, whose looked-up
+    /// keys ([`OwnRead::keys`]) no longer fit their own share at the refresh that fed them
     /// ([`hand_kept_keys`]). Decided there, not when a retry ends as for the owed units: until a retry
-    /// ends nothing else bounds what every flush adds. A retry under way is not disturbed: its fold
-    /// leaves a whole-view debt owed ([`Self::lag_subtract`]).
+    /// ends nothing else bounds what every flush adds. `ShedToBuild` performs
+    /// [`Self::lag_shed_to_build`]; `Keep` leaves the incremental entry alone. A retry under way is
+    /// not disturbed: its fold leaves a whole-view debt owed ([`Self::lag_subtract`]).
     ///
     /// Cost (guard R3), per refresh, nothing per event, and only for the targets in `over`: none in the
-    /// usual case, at most the view's targets (fixed by its definition), and each once per hold — the
-    /// shed sets `keys_shed`, after which [`hand_kept_keys`] keeps nothing for the target and never
-    /// names it again until its build lands. Per such target: one removal from and one insertion into
-    /// the version's lag map (the name moves back, no allocation); the bytes it held, for the WARN
-    /// line, from the sizes of its sets ([`lag_entry_held`]: two lengths per set of the plan's partial
-    /// units and two running sums; [`Version::own_key_bytes`]: one length per alias), with no walk
-    /// over a key; and [`Self::lag_shed_to_build`]: one removal from `own_reads`, the drop of the keys
-    /// kept there and of the entry's own sets and references ([`Lag::owe_whole_view`]), which frees
-    /// what the target alone held and nothing else, one counter add and one WARN line. No query, no
-    /// copy of a key.
+    /// usual case and at most the view's targets (fixed by its definition). Per such target: one
+    /// removal from and one insertion into the version's lag map (the name moves back, no allocation);
+    /// the bytes it held, for the hook and the WARN line, from the sizes of its sets
+    /// ([`lag_entry_held`]: two lengths per set of the plan's partial units and two running sums;
+    /// [`Version::own_key_bytes`]: one length per alias), with no walk over a key; one constant-time
+    /// executor hook call; and, only for `ShedToBuild` (or the defensive key-debt `Release` arm), one
+    /// removal from `own_reads`, the drop of the keys kept there and of the entry's own sets and
+    /// references ([`Lag::owe_whole_view`]), which frees what the target alone held and nothing else,
+    /// one counter add and one WARN line. A shed sets `keys_shed`, after which [`hand_kept_keys`]
+    /// keeps nothing for the target and never names it again until its build lands; a `Keep` answer
+    /// can be asked again on a later refresh. No query, no copy of a key.
     pub(super) fn lag_shed_kept(&mut self, i: usize, name: &str, over: Vec<String>) {
-        for t in over {
-            let Some(l) = self.slots[i].live.as_mut() else {
-                return;
-            };
-            let Some(mut g) = l.lag.remove(&t) else {
-                continue;
-            };
-            let held = lag_entry_held(&g) + l.own_key_bytes(&t);
-            self.lag_shed_to_build(i, name, &t, &mut g, held);
-            if let Some(l) = self.slots[i].live.as_mut() {
-                l.lag.insert(t, g);
-            }
-        }
+        route_kept_overflow(
+            &mut self.slots,
+            &self.dedup,
+            &self.metrics,
+            self.cfg.mem.lag_target_bytes,
+            self.cfg.lag_hold_max,
+            i,
+            name,
+            over,
+        );
     }
 
     /// Stage 2 of the bound: what was owed was already the whole view and its catch-up build has not
@@ -4927,6 +5009,84 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    /// The key-budget overflow is an executor decision, not an unconditional whole-view shed. The
+    /// recording hook counts the call; the two policies then prove that `Keep` leaves the entry and
+    /// its own read alone, while `ShedToBuild` performs that transition, including at an exact
+    /// share where the refused key is the overflow.
+    #[test]
+    pub(crate) fn kept_key_overflow_asks_executor_and_executes_its_action() {
+        let p = Arc::new(plan(
+            "CREATE VIEW v AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = i.kind_id",
+        ));
+        let slots_with_entry = || {
+            let mut l = live(&p, false, None);
+            l.reads_alone("t1");
+            let mut g = lag(("binlog.000003", 42), false);
+            g.units.insert_int(1);
+            l.lag.insert("t1".to_string(), g);
+            vec![slot(Some(l), None)]
+        };
+        let mut dedup = crate::exec::Dedup::new(pos("binlog.000003", 0), 100, 100, 1 << 20);
+        let metrics = Metrics::default();
+
+        dedup.set_lag_policy(crate::exec::LagPolicy {
+            arm: LagOverBudget::Pause,
+            target_bytes: usize::MAX,
+            hold_max: Duration::MAX,
+        });
+        let mut slots = slots_with_entry();
+        crate::metrics::work::take_lag_overflow_asks();
+        route_kept_overflow(
+            &mut slots,
+            &dedup,
+            &metrics,
+            usize::MAX,
+            Duration::MAX,
+            0,
+            "db.v",
+            vec!["t1".to_string()],
+        );
+        assert_eq!(crate::metrics::work::take_lag_overflow_asks(), 1);
+        let l = slots[0].live.as_ref().expect("live version stays");
+        let g = &l.lag["t1"];
+        assert!(!g.all && !g.keys_shed, "Keep does not owe the whole view");
+        assert!(l.own_reads.contains_key("t1"), "Keep keeps the own read");
+        assert_eq!(metrics.snapshot().lag_keys_dropped, 0);
+
+        let mut slots = slots_with_entry();
+        let held = {
+            let l = slots[0].live.as_ref().expect("live version stays");
+            lag_entry_held(&l.lag["t1"]) + l.own_key_bytes("t1")
+        };
+        // The held bytes alone are exactly at the share. The refused key must still make the
+        // executor choose ShedToBuild; asking with `held` alone would incorrectly return Keep.
+        dedup.set_lag_policy(crate::exec::LagPolicy {
+            arm: LagOverBudget::Pause,
+            target_bytes: held,
+            hold_max: Duration::MAX,
+        });
+        crate::metrics::work::take_lag_overflow_asks();
+        route_kept_overflow(
+            &mut slots,
+            &dedup,
+            &metrics,
+            held,
+            Duration::MAX,
+            0,
+            "db.v",
+            vec!["t1".to_string()],
+        );
+        assert_eq!(crate::metrics::work::take_lag_overflow_asks(), 1);
+        let l = slots[0].live.as_ref().expect("live version stays");
+        let g = &l.lag["t1"];
+        assert!(g.all && g.keys_shed, "ShedToBuild owes the whole view");
+        assert!(
+            !l.own_reads.contains_key("t1"),
+            "the shed drops the own read"
+        );
+        assert_eq!(metrics.snapshot().lag_keys_dropped, 1);
     }
 
     /// #910, guard R3: a refresh hands its units to the targets it went past as ONE shared set, not

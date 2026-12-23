@@ -293,6 +293,8 @@ impl Dedup {
     /// report; its whole-view debt keeps the two bounds above, since the fill is what pays it and
     /// only a fill that has not landed by the deadline ends the wait.
     pub fn lag_overflow(&self, kept: usize, behind_for: Duration, debt: LagDebt) -> LagAction {
+        #[cfg(test)]
+        crate::metrics::work::lag_overflow_ask();
         let over = kept > self.lag.target_bytes || behind_for >= self.lag.hold_max;
         match (self.lag.arm, debt, over) {
             // The drop arm answers a KEY debt with the refresh at once: waiting for the byte
