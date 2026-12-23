@@ -1049,6 +1049,19 @@ impl Dedup {
     /// may answer with a different spelling than the item queried (`= 'ABC'` finds 'abc '),
     /// while `complete` groups the pairs by the item's link with Rust equality — an unlabeled
     /// row would name the answered spelling, leaving the item's entry cached empty.
+    ///
+    /// Cost (guard R3): once per link chunk passed by `hop_statements` (one per hop/chunk in a
+    /// dedup flush, never per binlog event), L = `links.len()` is bounded by that chunk in the
+    /// production caller. The numeric checks walk L tuples and their plan-time partner width P.
+    /// The single-column integer arm collects, sorts and deduplicates a Vec<i64> of at most L
+    /// entries (O(L log L) sorting); the other numeric arm clones at most L tuples. Then
+    /// `UnitChunk::filter` walks those keys and allocates filter text and parameter/value vectors
+    /// bounded by L*P and their datum widths (integer runs may inline literals and bind none).
+    /// `with_keys`/`branch` grows SQL text bounded by the fixed hop template plus that filter.
+    /// The non-numeric arm instead visits L links, cloning one tuple and building one filter per
+    /// link, so its SQL/params are O(L*(S+P)) with S the fixed labelled template. It issues no
+    /// query; `hop_statements` returns one statement per chunk and the engine executes one source
+    /// query per returned statement.
     pub fn hop_sql(hop: &Hop, links: &[Tuple]) -> (String, Vec<mysql_async::Value>) {
         if links
             .iter()
@@ -1086,6 +1099,14 @@ impl Dedup {
 
     /// The statements that resolve `links`: at most `chunk` links per statement, one statement per
     /// chunk of one hop, in hop order.
+    ///
+    /// Cost (guard R3): once per dedup flush job, this groups the job's hop links by hop and
+    /// clones each tuple into `by_hop`, then walks each hop's list in chunks of at most
+    /// `chunk.max(1)`. In the engine caller the input batch and `chunk` are bounded by
+    /// query_chunk (the core schedule sets chunk_items = query_chunk.max(1)); the map and all
+    /// emitted links/SQL/params vectors are therefore bounded by that batch and plan-time tuple
+    /// width, with each statement additionally bounded by `chunk`. It issues no query;
+    /// `hop_lookups` executes one source query per returned statement.
     ///
     /// Building them here and running them in the engine (rather than running them here, on a
     /// connection the caller hands in) is what lets a hop lookup carry the read endpoint's cancel:

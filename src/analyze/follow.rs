@@ -352,7 +352,15 @@ const DERIVE_ALIAS: &str = "_lv_d";
 /// The base columns, in catalog order, whose values give the values of `cols` of `t`: each
 /// column of `cols` that is not generated, and each column a generated one of `cols` reads. The
 /// feed buffers an image at these and the refresh binds them in the same order ([`Derivation`]).
-/// Duplicate-free by construction; no allocation.
+/// Duplicate-free by construction.
+///
+/// Cost (guard R3): the iterator walks T = `t.columns.len()` catalog entries and at most C =
+/// `cols.len()` targets for each; a generated target also probes its plan-time dependency list
+/// (maximum D entries). The `buffer_derived -> derive_cols` path therefore does O(T*C) target
+/// checks plus at most O(T*C*D) dependency probes per old/new buffered row, with no allocation in
+/// the iterator itself. Its caller collects one Key of at most T entries per buffered row;
+/// `Derivation::of` makes the corresponding Vec<usize> once per site at plan time. No query is
+/// issued, and T, C and D are fixed by the catalog/plan rather than by pending keys.
 pub(crate) fn derive_cols<'a>(
     t: &'a TableInfo,
     cols: &'a [usize],
@@ -430,6 +438,14 @@ impl Derivation {
 
     /// The statement for `n` (>= 1) rows. A one-row chunk is emitted twice (R2), through
     /// [`Template::write`]; the production consumer inserts each returned key into a set.
+    ///
+    /// Cost (guard R3): once per derive chunk in `derive_pending` (the statement recorder also
+    /// asks for its fixed 1/3-row samples), `sql` -> `Template::fill` grows one SQL String and
+    /// `write`/`branch` walks S fixed template pieces. `Piece::More` evaluates n once and emits
+    /// max(n, 2) - 1 further copies of its stored row, so the work and appended text are
+    /// O(S + max(n, 2) * row width), with n <= per bounded by query_chunk and
+    /// MAX_FILTER_PARAMS / the plan-time derivation column count. It allocates no parameter Vec
+    /// and issues no query; the caller binds the chunk separately and executes one source query.
     pub(crate) fn sql(&self, n: usize) -> String {
         self.rows.fill("", |_| n)
     }

@@ -855,15 +855,30 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
     Ok(())
 }
 
+/// Fill `chunk` with at most `per` keys from `it`, retaining its allocation between calls.
+/// Returns `false` only when the iterator is exhausted.
+///
+/// Cost (guard R3): once per derive chunk, `clear` retains the chunk allocation and `extend` moves
+/// at most per keys from the taken set; the caller reserves per up front, so this adds no whole-K
+/// collection, query or allocation beyond that chunk buffer. The iterator holds the remaining K
+/// keys and the chunk holds at most per.
+fn fill_key_chunk(it: &mut impl Iterator<Item = Key>, chunk: &mut Vec<Key>, per: usize) -> bool {
+    chunk.clear();
+    chunk.extend(it.by_ref().take(per));
+    !chunk.is_empty()
+}
+
 /// C-01 (#7) on any [`Reads`]: the same derivation statements, chunked the same way, on the
 /// caller's session (see [`Engine::derive_pending`] for what they are for).
 ///
 /// Cost (guard R3): per flush, this walks the D dirty derivation sites and, for each nonempty
-/// site, its K dirty keys in chunks. It allocates the key vector, each chunk's SQL and bound
-/// parameter vector, and returned-row keys; a chunk has at most `per` rows, where `per` is
-/// clamped by `query_chunk` and MAX_FILTER_PARAMS / the plan-time derivation column count.
-/// It issues one source query per nonempty chunk (none for an empty site), and the walk is
-/// bounded by D, K, the chunk bound and the returned row width.
+/// site, its K dirty keys in chunks. Taking the site moves its HashSet into the iterator; no
+/// whole-K Vec is made. One reusable key chunk has capacity at most `per`, and each chunk also
+/// allocates its SQL String, bound parameter Vec and returned-row keys. `per` is clamped by
+/// `query_chunk` and MAX_FILTER_PARAMS / the plan-time derivation column count, so each chunk and
+/// its source answer have at most max(per, 2) rows (the one-key R2 duplicate included). It issues
+/// one source query per nonempty chunk (none for an empty site), and the per-flush walk is bounded
+/// by D, the pending K per site, that chunk bound and the plan-time returned row width.
 pub(super) async fn derive_pending<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
@@ -894,17 +909,17 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
             }
         };
         let per = (MAX_FILTER_PARAMS / d.cols.len().max(1)).clamp(1, r.query_chunk());
-        let mut rows: Vec<Key> = std::mem::take(&mut dirty.derive[site])
-            .into_iter()
-            .collect();
-        while !rows.is_empty() {
-            let from = rows.len() - rows.len().min(per);
-            let chunk = &rows[from..];
+        let set = std::mem::take(&mut dirty.derive[site]);
+        let mut it = set.into_iter();
+        let mut chunk = Vec::with_capacity(per);
+        while fill_key_chunk(&mut it, &mut chunk, per) {
             let (sql, params) = (d.sql(chunk.len()), d.params(t, chunk.iter()));
             let out = match r.source(sql, params).await {
                 Ok(out) => out,
                 Err(e) => {
-                    dirty.derive[site].extend(rows);
+                    // Put the current chunk and everything not visited back for the retry.
+                    dirty.derive[site].extend(chunk);
+                    dirty.derive[site].extend(it);
                     return Err(e.context(format!(
                         "computing the generated values of `{}` for view `{}`",
                         t.name, plan.name
@@ -925,7 +940,6 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                     }
                 }
             }
-            rows.truncate(from);
         }
     }
     Ok(())
@@ -1255,6 +1269,32 @@ impl Iterator for LookupRun<'_> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// Counted at N and 10N pending keys: the reusable chunk is the only key Vec, and its live
+    /// capacity stays at most `per` at both sizes. Every key is visited exactly once.
+    #[test]
+    fn derive_pending_chunks_have_a_bounded_live_allocation() {
+        const N: usize = 64;
+        const PER: usize = 7;
+
+        for n in [N, 10 * N] {
+            let set: KeySet = (0..n).map(|i| Key::from([Datum::Int(i as i64)])).collect();
+            let mut it = set.into_iter();
+            let mut chunk = Vec::with_capacity(PER);
+            let mut largest_live = 0;
+            let mut visited = 0;
+            while fill_key_chunk(&mut it, &mut chunk, PER) {
+                largest_live = largest_live.max(chunk.capacity());
+                visited += chunk.len();
+                assert!(chunk.len() <= PER, "chunk exceeds per at {n} keys");
+            }
+            assert_eq!(visited, n, "lost or duplicated keys at {n}");
+            assert!(
+                largest_live <= PER,
+                "largest live chunk allocation {largest_live} exceeds per at {n} keys"
+            );
+        }
+    }
 
     /// The bounded name read's chunk split for a two-column route: `query_chunk` keys, capped by the
     /// statement's placeholder budget divided by the COLUMNS per key — so `cols == 2` splits at

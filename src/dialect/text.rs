@@ -246,16 +246,26 @@ impl Template {
     /// [`Self::fill`], appended to `out`.
     ///
     /// Cost (guard R3), derivation path (`Derivation::sql` -> `fill`): once per derive chunk,
-    /// `fill` allocates/grows the SQL String and `write` walks the S fixed template pieces. The
-    /// derivation's `Piece::More` evaluates n once and emits N = max(n, 2) - 1 copies of its row,
-    /// so the work and appended text are O(S + N * row width), with n = r <= per (query_chunk and
-    /// MAX_FILTER_PARAMS / the plan-time derivation column count). It binds no parameters and
-    /// issues no query itself.
+    /// `fill` allocates/grows the SQL String and `write` -> `branch` walks the S fixed template
+    /// pieces. The derivation's `Piece::More` evaluates n once and emits N = max(n, 2) - 1 copies
+    /// of its row, so the work and appended text are O(S + N * row width), with n = r <= per
+    /// (query_chunk and MAX_FILTER_PARAMS / the plan-time derivation column count). It binds no
+    /// parameters and issues no query itself. The hop caller uses [`Self::branch`] directly; its
+    /// per-branch work, allocations and collection bounds are stated there.
     pub(crate) fn write(&self, out: &mut String, keys: &str, n: impl Fn(usize) -> usize) {
         self.branch(out, 0, keys, n);
     }
 
     /// [`Self::write`] for branch `nth` of a statement that holds several.
+    ///
+    /// Cost (guard R3): once per labelled hop link in `Dedup::hop_sql` (and once per derive chunk
+    /// through `write`), this walks S fixed template pieces and copies the key-filter text F.
+    /// F is bounded by the current link chunk and the plan-time partner columns; each `Piece::Nth`
+    /// allocates its small branch-number String, and each `Piece::More` appends max(n, 2) - 1
+    /// stored rows. Work and appended text are O(S + F + B + N * row width), where B is the total
+    /// branch-number text and N is the emitted row count; derivations bind n <= per and the hop
+    /// labelled path uses n = 1. It allocates no parameter Vec and issues no query; its caller
+    /// executes one source query for the completed statement.
     pub(crate) fn branch(
         &self,
         out: &mut String,
