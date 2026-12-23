@@ -1907,6 +1907,12 @@ struct LeaderWriteGate {
 /// released at once instead of after the lease.
 struct LockTask {
     stop: Option<watch::Sender<bool>>,
+    /// The beat task itself, for a clean stop to wait on: a lease row is given back by a statement
+    /// the task runs as it ends (#569), and a process that leaves at once would cut it off.
+    done: Option<tokio::task::JoinHandle<()>>,
+    /// How long that wait may take: the beat the task may be in, then the release, each bounded
+    /// by one heartbeat.
+    wait: Duration,
 }
 
 /// Result of [`Engine::refresh`].
