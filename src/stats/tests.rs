@@ -304,7 +304,10 @@ fn since_is_the_newest_batch_value() {
     assert_eq!(j["views"]["s.v"]["since"]["position"], "binlog.000004:400");
     assert_eq!(j["views"]["s.v"]["since"]["unix"], 1_766_000_000u64);
     agg.apply(vec![fold("s.v", Tally::default(), Flush::default(), 0)]);
-    assert_eq!(agg.snapshot().to_json()["views"]["s.v"]["since"], Value::Null);
+    assert_eq!(
+        agg.snapshot().to_json()["views"]["s.v"]["since"],
+        Value::Null
+    );
 }
 
 /// The sweep's accounting (R-02): `Flush::swept` is called once per sweep, so two sweeps of one
@@ -454,7 +457,10 @@ async fn full_channel_drops_and_counts_the_batch() {
     let (tx, task) = spawn_aggregator(reg.clone());
     // The current-thread runtime runs the task only at an await: nothing is consumed here.
     for _ in 0..=CHANNEL_BATCHES {
-        tx.send(read(0), vec![fold("s.v", Tally::default(), Flush::default(), 0)]);
+        tx.send(
+            read(0),
+            vec![fold("s.v", Tally::default(), Flush::default(), 0)],
+        );
     }
     assert_eq!(reg.snapshot().batches_dropped, 1);
     drop(tx);

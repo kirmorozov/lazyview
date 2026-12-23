@@ -3931,7 +3931,10 @@ pub(super) mod tests {
         slots[0].live.as_mut().expect("live").since = None;
         published_since(&mut shown, view_floor_of(&slots[0], |_| None), 700);
         assert_eq!(shown, None, "the rebuild went live: nothing owed");
-        assert_eq!(pending_floor_of(&boundary, &slots, |_| None, false), boundary);
+        assert_eq!(
+            pending_floor_of(&boundary, &slots, |_| None, false),
+            boundary
+        );
     }
 
     /// #920: a full-mode view is rebuilt once per `LAZYVIEW_FULL_REFRESH_MS`, so until its slot

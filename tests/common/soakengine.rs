@@ -11,7 +11,7 @@ use lazyview::binlog::Position;
 use lazyview::Snapshot;
 
 use super::engineproc::{EngineProc, Sample, Scraped, Signal, BIN_ENV};
-use super::soakcheck::{vm_rss_kib, Heap};
+use super::soakcheck::{unix_now, vm_rss_kib, Heap};
 use super::*;
 
 /// How often the memory of an engine process is read: often enough for a slope over two hours, and
@@ -147,7 +147,9 @@ impl ViewsNow {
         let read = match doc.get("read_position") {
             None => bail!("/stats has no `read_position`"),
             Some(serde_json::Value::Null) => None,
-            Some(p) => Some(position_of(p.as_str().context("a read position that is no text")?)?),
+            Some(p) => Some(position_of(
+                p.as_str().context("a read position that is no text")?,
+            )?),
         };
         let mut views = BTreeMap::new();
         for (name, v) in doc["views"].as_object().context("/stats has no `views`")? {
@@ -163,7 +165,9 @@ impl ViewsNow {
                 None => bail!("/stats has no `since` for {name}"),
                 Some(serde_json::Value::Null) => None,
                 Some(s) => {
-                    let at = s["position"].as_str().context("a `since` without a position")?;
+                    let at = s["position"]
+                        .as_str()
+                        .context("a `since` without a position")?;
                     Some((position_of(at)?, num(s, "unix")?))
                 }
             };
@@ -202,7 +206,10 @@ impl ViewsNow {
         let mut out = Standing::default();
         let read = self.read.as_ref().is_some_and(|r| r >= target);
         for (key, v) in &self.views {
-            let name = key.split_once('.').map_or(key.as_str(), |(_, n)| n).to_string();
+            let name = key
+                .split_once('.')
+                .map_or(key.as_str(), |(_, n)| n)
+                .to_string();
             let at = match &v.since {
                 None if read => continue,
                 Some((p, _)) if p >= target => continue,

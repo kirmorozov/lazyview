@@ -2459,6 +2459,7 @@ async fn replay_check(
         writers,
         approved,
         attribution,
+        crate::common::soakengine::FullViews::Wait,
         what,
     )
     .await?;
@@ -2583,6 +2584,8 @@ fn reg_cascade_refusal_seed_replay() {
                     // own caught-up point as the moment of the kill (#319): the window this test
                     // asserts on is the batch, not a sample of the writers' pace.
                     crash_window: &window,
+                    // The kill's anchor and the checks as before: every view caught up and compared.
+                    full: crate::common::soakengine::FullViews::Wait,
                 };
                 let (row, next) =
                     crate::common::soakchaos::run_event(&mut run, eng, kind, at).await?;
@@ -2808,6 +2811,7 @@ fn reg_cascade_window_seed_replay() {
             seed: SEED,
             toxi_i: 0,
             crash_window: &window,
+            full: crate::common::soakengine::FullViews::Wait,
         };
         let (row, mut eng) =
             crate::common::soakchaos::run_event(&mut run, eng, events[0].1, events[0].0).await?;
@@ -2828,6 +2832,7 @@ fn reg_cascade_window_seed_replay() {
             &mut writers,
             &mut approved,
             &mut attribution,
+            crate::common::soakengine::FullViews::Wait,
             "seed replay: the check after crash@+104s",
         )
         .await?;

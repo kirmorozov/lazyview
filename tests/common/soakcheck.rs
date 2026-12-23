@@ -1426,7 +1426,12 @@ async fn check_once<E: SoakEngine>(
     // was past the bound. A full-mode view that differs once compared is an engine that reported a
     // position its table does not have.
     let interval = eng.full_refresh_interval();
-    let stale = Standing::lines(&caught.deferred, specs, interval, "not compared at this check");
+    let stale = Standing::lines(
+        &caught.deferred,
+        specs,
+        interval,
+        "not compared at this check",
+    );
     for line in &stale {
         ctx.log(format!("check '{what}': {line}"));
     }
@@ -1435,13 +1440,12 @@ async fn check_once<E: SoakEngine>(
         .filter(|s| !caught.deferred.iter().any(|d| d.view == s.name))
         .cloned()
         .collect();
-    let specs_in = specs;
-    let specs = compared.as_slice();
+    let compared = compared.as_slice();
     let mut rechecks = 0usize;
-    if let Err(first) = check_views_targets(src, targets, specs).await {
+    if let Err(first) = check_views_targets(src, targets, compared).await {
         rechecks = 1;
         let again = wait_until("the oracle to match", Duration::from_secs(3), || async {
-            Ok(check_views_targets(src, targets, specs).await.is_ok())
+            Ok(check_views_targets(src, targets, compared).await.is_ok())
         })
         .await;
         if let Err(late) = again {
@@ -1599,6 +1603,12 @@ async fn check_once<E: SoakEngine>(
         ),
         None => String::new(),
     };
+    // The full-mode views this check did not compare, each with how stale it was (one line each).
+    let stale_note = if stale.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", stale.join("; "))
+    };
     let mut heap_note = mem.heap.map_or(String::new(), |h| {
         format!(" (heap: {} in use, {} kept)", h.used_kib, h.kept_kib)
     });
@@ -1607,7 +1617,7 @@ async fn check_once<E: SoakEngine>(
     }
     let detail = format!(
         "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {} ({split}){}, \
-         lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}, {} ms",
+         lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}{stale_note}, {} ms",
         views.len(),
         rechecks,
         counter(&counters, "full_rebuilds"),
