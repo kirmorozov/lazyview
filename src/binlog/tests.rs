@@ -1627,12 +1627,11 @@ fn merge_base_and_unified_image_rules_answer_identically() {
 
     for (flavor, version) in flavors {
         let layouts = image_layouts(flavor, version);
-        match refused_layout(flavor, version) {
-            Some(skip) => assert!(
+        if let Some(skip) = refused_layout(flavor, version) {
+            assert!(
                 skip == Skip::Base && !layouts.contains(&skip),
                 "{flavor:?}/{version}: a refused layout must not be offered"
-            ),
-            None => {}
+            );
         }
         for info in &tables {
             let needs = decision_needs(info.columns.len());
