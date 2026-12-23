@@ -468,9 +468,10 @@ fn reg_idle_neighbor_ddl_resume_is_idempotent() {
         let saves_restart = b.snapshot().position_saves;
         let saved_restart = soakchaos::saved_position(&db).await?;
         ensure!(
-                saved_restart < ddl_at,
-                "the restarted read of the unread DDL armed a save: saved {saved_restart}, DDL {ddl_at}"
-            );
+            saved_restart < ddl_at,
+            "the restarted read of the unread DDL armed a save: saved {saved_restart}, \
+             DDL {ddl_at}"
+        );
         exec(&mut side_c, "DROP TABLE aside").await?;
         let ddl2_at = server_position(&mut side_c).await?;
         b.wait_applied(&ddl2_at, t_catchup()).await?;
@@ -516,7 +517,7 @@ fn reg_idle_neighbor_ddl_resume_is_idempotent() {
         );
         ctx.log(format!(
             "unread DDL replay: saves {saves0}->{saves1} before crash, {saves_restart}->{saves2} \
-                 after restart; saved {saved0} < {ddl_at}; view rows unchanged"
+             after restart; saved {saved0} < {ddl_at}; view rows unchanged"
         ));
         b.stop().await?;
         Ok(())

@@ -1516,7 +1516,8 @@ struct Engine {
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,
     /// #853: the current transaction touched a table any view reads (a routed row, the core's
-    /// consumer, a chained view's upstream table) or is a statement/PostgreSQL change item.
+    /// consumer, a chained view's upstream table), is a statement whose re-plan reaches a view
+    /// (`on_tables_changed`, #982), or is a PostgreSQL change item.
     /// `txn_foreign` alone says only "not my own bookkeeping named in MY schema", and with
     /// several instances on one server that is the other instance's bookkeeping too: every save
     /// it wrote re-armed this engine's own save, and each save made the source busy for the

@@ -2562,25 +2562,37 @@ impl Engine {
                     }
                 }
                 // #853 (#901's design), #982: a statement arms the position save only when its
-                // re-plan reaches a view. `on_tables_changed` sets `txn_view_seen` exactly when its
-                // `todo` is non-empty (src/engine/routes.rs:469-521), so the save and rebuild use
-                // one decision.
+                // re-plan reaches a view. `on_tables_changed` raises `txn_view_seen` exactly when
+                // its `todo` is non-empty (a live, building or wanted view reads a table the
+                // statement names), so the save's arm and the rebuild's trigger are one decision.
+                // A statement over nothing a view reads arms nothing: on a shared server that is
+                // every neighbor's setup, its view builds' CREATE / RENAME / DROP and its DROP
+                // DATABASE, and the unconditional arm made an idle engine save once per persist
+                // interval for as long as they ran (#982). The two reasons that arm gave:
                 //
-                // 1) Resume: a restart resumes from the last saved cursor and executes this same
-                // Item::Statement again (src/engine/stream.rs:2521-2554). Catalog invalidation is
-                // repeated (src/engine/routes.rs:450-463), but an unread table produces an empty
-                // `todo`: no re-plan, no view state change, and no save (routes.rs:469-521). The
-                // replay is idempotent; the idle backstop still eventually moves the row past it.
+                // 1. "A correct resume needs the position saved past every DDL." Not past one no
+                //    view reads. A restart resumes from the saved cursor and reads the statement
+                //    again through this same arm: `note_statement_dml` passes over it (not DML),
+                //    `forget_image_maps` and `on_tables_changed` only drop caches of the tables
+                //    it names (image maps, catalog entries, read-ahead marks, shapes), `todo` is
+                //    empty again, so nothing is re-planned and nothing armed, and
+                //    `on_view_table_lost` finds no view's table among them. The re-read changes
+                //    nothing; the row passes the statement with the next save a view's change
+                //    arms, or with the idle backstop (`idle_save_interval`).
+                //    `idle::reg_idle_neighbor_ddl_resume_is_idempotent` kills an engine that
+                //    has not saved past such a statement and checks the restart: it re-reads it,
+                //    saves for none, leaves the view as it was and logs no WARN or ERROR.
+                // 2. "The visibility fence tests wait to be saved past DDL markers." Their markers
+                //    are rows of `t`, which their view reads (`marker`, `save_past_marker` in
+                //    tests/visibility.rs), and the held saves of tests/chaos_recovery.rs are armed
+                //    by a one-row burst on a table every view reads; each wait logs how long its
+                //    save took. A statement over a table a view reads still arms the save and
+                //    re-plans as before (the ALTER on `t` of `visibility_ddl_drain_is_fenced`).
                 //
-                // 2) Fence tests: visibility's marker() writes t, which view() reads, with odd v so
-                // v_even is unchanged (tests/visibility.rs:642-672). Its saved-position waits are
-                // driven by that view-read marker, not by an unread DDL or the 60 s backstop; the
-                // ALTER in ddl_drain_run is on t as well. Unread neighbor DDL is replayed without a
-                // save, while view-reaching DDL still arms and re-plans as before.
-                //
-                // Per statement event, statement_effects tokenizes and allocates its table/dropped
-                // vectors (src/ddl.rs:54-110,129-168), bounded by the query and named tables; the
-                // new arm itself is one bool take/OR, with no query, allocation, or row-event work.
+                // Cost: per statement event, never per row event. The arm is one bool take and
+                // one OR, with no query and no allocation; the statement's analysis above
+                // (`statement_effects`, `on_tables_changed`) is bounded by its text and by the
+                // tables it names.
                 self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }
