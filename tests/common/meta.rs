@@ -1,3 +1,4 @@
+use super::soakengine::SoakEngine;
 use super::*;
 
 // ---------------------------------------------------------------------------------------------
@@ -138,9 +139,9 @@ pub async fn view_state(conn: &mut Conn, name: &str) -> Result<Vec<StateRow>> {
 
 /// Waits until every named view has state rows and all of them are `ready`. Fails fast if a
 /// view stays in `error` for 5 s (with the engine's message) or if the engine dies.
-pub async fn wait_ready(
+pub async fn wait_ready<E: SoakEngine>(
     conn: &mut Conn,
-    engine: &mut Engine,
+    engine: &mut E,
     names: &[&str],
     timeout: Duration,
 ) -> Result<()> {
@@ -149,18 +150,18 @@ pub async fn wait_ready(
 
 /// Like [`wait_ready`] but tolerates `error` states until the timeout (for views expected to
 /// recover, e.g. after a source table comes back or a definition is fixed).
-pub async fn wait_ready_tolerant(
+pub async fn wait_ready_tolerant<E: SoakEngine>(
     conn: &mut Conn,
-    engine: &mut Engine,
+    engine: &mut E,
     names: &[&str],
     timeout: Duration,
 ) -> Result<()> {
     wait_ready_grace(conn, engine, names, timeout, None).await
 }
 
-async fn wait_ready_grace(
+async fn wait_ready_grace<E: SoakEngine>(
     conn: &mut Conn,
-    engine: &mut Engine,
+    engine: &mut E,
     names: &[&str],
     timeout: Duration,
     error_grace: Option<Duration>,
@@ -173,8 +174,7 @@ async fn wait_ready_grace(
     let start = Instant::now();
     let stall = engine_bounds::stall(
         engine
-            .cfg
-            .target_timeout
+            .target_timeout()
             .max(engine_bounds::default_target_timeout()),
     );
     let mut rule = ReadyProgress::new(
@@ -205,7 +205,7 @@ async fn wait_ready_grace(
                          (past what a living engine can account for), waiting for [{}] — last \
                          error {e:#} — log {}",
                         names.join(", "),
-                        engine.log_path.display()
+                        engine.log_path().display()
                     );
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -232,7 +232,7 @@ async fn wait_ready_grace(
                 if since.elapsed() >= Duration::from_secs(60) {
                     bail!(
                         "view {n} has no _lazyview_state row 60 s after other views became ready (engine never registered its definition?) — log {}",
-                        engine.log_path.display()
+                        engine.log_path().display()
                     );
                 }
             }
@@ -288,12 +288,14 @@ async fn wait_ready_grace(
             }
             return Ok(());
         }
-        let sig = ready_sig(&mine, engine.applied().as_ref());
+        // No answer is no progress; an engine that ended is found at the top of the loop.
+        let applied = engine.reading().await.ok().and_then(|r| r.applied);
+        let sig = ready_sig(&mine, applied.as_ref());
         if let CatchUpVerdict::Failed(why) = rule.sample(Instant::now(), &sig) {
             bail!(
                 "views not ready ({}): {why} — log {}",
                 pending.join(", "),
-                engine.log_path.display()
+                engine.log_path().display()
             );
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

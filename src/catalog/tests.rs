@@ -301,3 +301,18 @@ fn byte_images_bind_as_hex() {
         assert_eq!(c.bind(d), d.to_value(), "{}", c.column_type);
     }
 }
+
+/// A bound string loses its `COLLATE`; a param that has none, or is no bound string, is as it was.
+#[test]
+fn a_param_loses_only_its_collate() {
+    let of = |param: &str| {
+        let mut c = Column::simple("c", "varchar");
+        c.param = param.into();
+        c.param_without_collate().to_string()
+    };
+    let bound = "CAST(UNHEX(?) AS CHAR CHARACTER SET latin1)";
+    assert_eq!(of(&format!("{bound} COLLATE latin1_bin")), bound);
+    for same in [bound, "?", "CAST(? AS DECIMAL(10,2)) COLLATE utf8mb4_bin"] {
+        assert_eq!(of(same), same);
+    }
+}

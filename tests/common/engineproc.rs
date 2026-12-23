@@ -135,12 +135,13 @@ impl Signal {
     }
 }
 
-/// Sends `sig` with the `kill` program (no `libc`/`nix` dependency for three calls). A pid that
+/// Sends `sig` with the shell's own `kill` (no `libc`/`nix` dependency for three calls, and a slim
+/// image, like the one the long soak runs in, has no program of that name). A pid that
 /// already left is not an error: the caller waits for the exit anyway, and "is it alive" racing
 /// "signal it" is normal in a crash test.
 pub fn signal(pid: u32, sig: Signal) -> Result<()> {
-    let out = Command::new("kill")
-        .arg(sig.kill_arg())
+    let out = Command::new("sh")
+        .args(["-c", "kill \"$0\" \"$1\"", sig.kill_arg()])
         .arg(pid.to_string())
         .output()
         .with_context(|| format!("spawn `kill` to send {} to {pid}", sig.name()))?;
@@ -305,32 +306,34 @@ impl ProcUsage {
 /// `selftest_engineproc_sampler_vs_time` is what keeps the interval honest.
 pub struct Sampler {
     stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<JoinHandle<Vec<Sample>>>,
+    samples: Arc<std::sync::Mutex<Vec<Sample>>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Sampler {
     pub fn start(pid: u32, interval: Duration) -> Self {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop.clone();
+        let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = samples.clone();
         let thread = std::thread::Builder::new()
             .name(format!("lv-proc-sample-{pid}"))
             .spawn(move || {
-                let mut v = Vec::new();
                 let t0 = Instant::now();
                 while !stop2.load(Ordering::Relaxed) {
                     if let Ok(stat) = read_proc(pid) {
-                        v.push(Sample {
+                        seen.lock().expect("samples").push(Sample {
                             at: t0.elapsed(),
                             stat,
                         });
                     }
                     std::thread::sleep(interval);
                 }
-                v
             })
             .expect("spawn the /proc sampler");
         Sampler {
             stop,
+            samples,
             thread: Some(thread),
         }
     }
@@ -339,12 +342,8 @@ impl Sampler {
     /// contributing samples.
     pub fn finish(mut self) -> ProcUsage {
         self.stop.store(true, Ordering::Relaxed);
-        let samples = self
-            .thread
-            .take()
-            .expect("sampler thread")
-            .join()
-            .unwrap_or_default();
+        self.thread.take().expect("sampler thread").join().ok();
+        let samples = std::mem::take(&mut *self.samples.lock().expect("samples"));
         reduce_samples(samples)
     }
 }
@@ -537,6 +536,14 @@ impl Scraped {
             .map_or(0.0, |s| s.value)
     }
 
+    /// A metric without labels that has to be there. [`Self::gauge`] reads a missing one as 0, and a
+    /// check on such a 0 cannot fail.
+    pub fn need(&self, bare: &str) -> Result<f64> {
+        self.find(&format!("lazyview_{bare}"), None)
+            .map(|s| s.value)
+            .with_context(|| format!("/metrics has no lazyview_{bare}"))
+    }
+
     /// A counter, in the endpoint's shape: `lazyview_<name>_total`.
     pub fn counter(&self, name: &str) -> u64 {
         self.gauge(&format!("{name}_total")).round().max(0.0) as u64
@@ -643,7 +650,9 @@ async fn send_get(addr: &str, path: &str, token: Option<&str>, what: &str) -> Re
 async fn read_response(s: &mut TcpStream, what: &str) -> Result<(u16, String)> {
     use tokio::io::AsyncReadExt;
     let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
+    // On the heap: an array would be part of every future that reads an endpoint, and a soak's event,
+    // which awaits dozens of them, overflowed the 2 MiB stack of its thread (2026-12-17).
+    let mut chunk = vec![0u8; 16 * 1024];
     loop {
         let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut chunk))
             .await
@@ -978,6 +987,9 @@ pub struct EngineProc {
     /// `:0`, so it cannot know the number before the child does).
     served_health: std::sync::Mutex<Option<String>>,
     pub token: String,
+    /// Every variable the process was given beyond `PATH`, `HOME` and `LANG`: its configuration,
+    /// which the harness reads back with the engine's own parser ([`Self::config`]).
+    pub env: BTreeMap<String, String>,
     pub log_path: PathBuf,
     /// When the process was created. Every duration a recovery table prints is measured from here
     /// (owner's ruling: "process start" is the health port answering, and spawn→answer is the other
@@ -991,6 +1003,14 @@ pub struct EngineProc {
 impl EngineProc {
     pub async fn start(ctx: &Ctx, db: &Db, overrides: &[(&str, &str)]) -> Result<Self> {
         Self::start_with(ctx, db, overrides, &[]).await
+    }
+
+    /// [`Self::start`] with what a deployment has instead of the suites' short timings
+    /// ([`super::Defaults::Service`]): no `LAZYVIEW_*` beyond [`super::SERVICE_KEYS`], no metrics
+    /// token (unset in a stock deployment: `/metrics` and `/stats` answer on loopback), and the log in
+    /// the engine's own default format, which is text.
+    pub async fn start_service(ctx: &Ctx, db: &Db, overrides: &[(&str, &str)]) -> Result<Self> {
+        Self::start_as(ctx, db, overrides, &[], super::Defaults::Service).await
     }
 
     /// Spawns the binary against `db` with the harness's test defaults — the same ones
@@ -1007,17 +1027,17 @@ impl EngineProc {
         overrides: &[(&str, &str)],
         args: &[&str],
     ) -> Result<Self> {
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-        let dsn = match std::env::var("LAZYVIEW_TEST_ENGINE_USER") {
-            Ok(u) if !u.is_empty() => dsn_with_user(&db.dsn, &u),
-            _ => db.dsn.clone(),
-        };
-        let token = health_token(ctx.sub_seed(&format!("token-{}", db.name)));
-        env.insert("LAZYVIEW_DSN".into(), dsn);
-        env.insert("LAZYVIEW_SERVER_ID".into(), unique_server_id().to_string());
-        env.insert("LAZYVIEW_INSTANCE_ID".into(), "test".into());
-        env.insert("LAZYVIEW_BATCH_WINDOW_MS".into(), "50".into());
-        env.insert("LAZYVIEW_HEARTBEAT_MS".into(), "1000".into());
+        Self::start_as(ctx, db, overrides, args, super::Defaults::Test).await
+    }
+
+    async fn start_as(
+        ctx: &Ctx,
+        db: &Db,
+        overrides: &[(&str, &str)],
+        args: &[&str],
+        defaults: super::Defaults,
+    ) -> Result<Self> {
+        let mut env = super::engine_env(&db.dsn, defaults);
         // Port `0`, so the kernel picks it when the child binds: the harness used to hand over a
         // port it had released, and anything binding `:0` in that window could take it (issue #431).
         // [`EngineProc::health_addr`] reads back what the endpoint got from its own log.
@@ -1025,8 +1045,15 @@ impl EngineProc {
             "LAZYVIEW_HEALTH_ADDR".into(),
             super::engine::HEALTH_ADDR_ANY.into(),
         );
-        env.insert("LAZYVIEW_HEALTH_TOKEN".into(), token.clone());
-        env.insert("LAZYVIEW_LOG_FORMAT".into(), "text".into());
+        let token = match defaults {
+            super::Defaults::Test => {
+                let token = health_token(ctx.sub_seed(&format!("token-{}", db.name)));
+                env.insert("LAZYVIEW_HEALTH_TOKEN".into(), token.clone());
+                env.insert("LAZYVIEW_LOG_FORMAT".into(), "text".into());
+                token
+            }
+            super::Defaults::Service => String::new(),
+        };
         env.insert(
             "RUST_LOG".into(),
             // `lazyview::health=info` is the line the address is read from, so the leg's filter can
@@ -1036,10 +1063,6 @@ impl EngineProc {
                 std::env::var("LAZYVIEW_TEST_LOG").unwrap_or_else(|_| "lazyview=info,warn".into())
             ),
         );
-        // The CI leg's supervisor mode reaches every engine unless a test sets its own.
-        if let Ok(v) = std::env::var("LAZYVIEW_SUPERVISOR") {
-            env.insert("LAZYVIEW_SUPERVISOR".into(), v);
-        }
         for (k, v) in overrides {
             env.insert((*k).to_string(), (*v).to_string());
         }
@@ -1079,7 +1102,7 @@ impl EngineProc {
             )
             .env("HOME", "/")
             .env("LANG", "C.UTF-8")
-            .envs(env)
+            .envs(&env)
             .stdin(Stdio::null())
             .stdout(Stdio::from(
                 file.try_clone()
@@ -1093,12 +1116,26 @@ impl EngineProc {
             label: format!("{}#{}", db.flavor, seq),
             served_health: std::sync::Mutex::new(None),
             token,
+            env,
             log_path,
             spawned_at: Instant::now(),
             child,
             exit: None,
             sampler: None,
         })
+    }
+
+    /// The configuration the process runs with, read from the variables it was given by the
+    /// engine's own parser: every setting it was not given is the engine's default, as in a
+    /// deployment.
+    pub fn config(&self) -> Result<Config> {
+        Config::from_lookup(|k| self.env.get(k).cloned()).context("the engine's configuration")
+    }
+
+    /// The bearer token for `/metrics` and `/stats`, `None` when the process has none (an engine
+    /// started as a deployment runs: the endpoint is open on loopback).
+    fn bearer(&self) -> Option<&str> {
+        Some(self.token.as_str()).filter(|t| !t.is_empty())
     }
 
     pub fn pid(&self) -> u32 {
@@ -1179,12 +1216,7 @@ impl EngineProc {
 
     pub async fn get(&self, path: &str, authorized: bool) -> Result<(u16, String)> {
         let addr = self.health_addr().await?;
-        http_get(
-            &addr,
-            path,
-            if authorized { Some(&self.token) } else { None },
-        )
-        .await
+        http_get(&addr, path, if authorized { self.bearer() } else { None }).await
     }
 
     /// Polls an open probe until it answers 200 and returns the time **from the spawn**. The wait
@@ -1252,7 +1284,7 @@ impl EngineProc {
             // listening — and the ordinary scrape loop is the one that has to say so.
             let armed = tokio::time::timeout(
                 Duration::from_millis(250),
-                send_get(&addr, "/metrics", Some(&self.token), &what),
+                send_get(&addr, "/metrics", self.bearer(), &what),
             )
             .await;
             if let Ok(Ok(sock)) = armed {
@@ -1339,8 +1371,12 @@ impl EngineProc {
     // ---- the process ------------------------------------------------------------------------
 
     /// Starts the `/proc` sampler for the engine's lifetime (or until [`Self::stop_sampler`]).
-    pub fn start_sampler(&mut self, interval: Duration) {
-        self.sampler = Some(Sampler::start(self.pid(), interval));
+    /// The samples can be read while it runs, and after the process is gone.
+    pub fn start_sampler(&mut self, interval: Duration) -> Arc<std::sync::Mutex<Vec<Sample>>> {
+        let s = Sampler::start(self.pid(), interval);
+        let samples = s.samples.clone();
+        self.sampler = Some(s);
+        samples
     }
 
     /// Stops the sampler and returns what it saw.
@@ -1387,6 +1423,17 @@ impl EngineProc {
 
     pub fn kill_now(&mut self) -> Result<()> {
         self.send(Signal::Kill)
+    }
+
+    /// How the process ended, once it has. It waits for nothing.
+    pub fn try_exit(&mut self) -> Result<Option<ExitStatus>> {
+        if self.exit.is_none() {
+            self.exit = self.child.try_wait().context("try_wait")?;
+            if self.exit.is_some() {
+                self.sampler.take();
+            }
+        }
+        Ok(self.exit)
     }
 
     /// Waits for the process to leave. One that ignores the signal (a stopped process cannot die) is
