@@ -2636,7 +2636,7 @@ impl Engine {
                 // executable comments), A = readahead.len(), and
                 // V = slots.len(). For slot v, W_v = wanted.len(); T_v/C_v bound either its live
                 // or next plan's tables/cascades. The common prefix is note_statement_dml
-                // (stream.rs:2793; DDL only borrows the first keyword), end_txn (stream.rs:2825;
+                // (stream.rs:2800; DDL only borrows the first keyword), end_txn (stream.rs:2832;
                 // Cursor::from_position, dedup::Core::commit/Stage::commit and to_position at
                 // source/mod.rs:133,164, dedup/mod.rs:788 and dedup/stage.rs:200 clone file-name
                 // Strings; GTID or expired-prepare handling can allocate), and
@@ -2685,42 +2685,49 @@ impl Engine {
                 // String per hit. Swap/replan calls are per todo entry; lost-table hits are per
                 // statement, so a view can occur in both paths. The SQL is the existing flush,
                 // catalog and fence work just named, never work added by the unchanged arm.
-                // after_boundary (lag.rs:1208-1225) is not DDL-only. Its direct callers are
+                // after_boundary (lag.rs:1208-1226) is not DDL-only. Its direct callers are
                 // MySQL Item::Commit (XID/COMMIT and one-phase XA) at stream.rs:2561,
-                // Item::XaPrepare at :2451, Item::XaEnd at :2537, Item::Statement at :2725,
-                // Item::Incident at :2738 and a moved heartbeat at :2777; PostgreSQL
+                // Item::XaPrepare at :2451, Item::XaEnd at :2537, Item::Statement at :2732,
+                // Item::Incident at :2745 and a moved heartbeat at :2784; PostgreSQL
                 // PgItem::Commit at :1518; and flush.rs:942. Begin/Gtid/XaStart/Rows do not
                 // call it directly, but COMMIT/XID does, so these walks can run once per
                 // transaction as well as on statement, incident, heartbeat and flush boundaries.
                 //
                 // Let V = slots.len(). The first pass visits each live version once. For live
-                // version v, A_v = dirty.images.len() (per-alias, sized by ViewDirty::for_aliases at
-                // accumulate.rs:428-435): dirty.images.iter().all (lag.rs:1213) checks at most A_v
-                // sets with O(1) is_empty calls, short-circuiting, never pending keys, and
-                // allocates and queries nothing. If recent is nonempty and all sets are empty,
-                // recent.prune (lag.rs:1214 -> lookback.rs:138-140) visits H_v =
-                // recent.held.len() lookback batches. H_v is data-sized by the read-ahead
-                // window, not fixed by the plan/config; retain allocates no collection and
-                // issues no query, but expired batches drop their owned image keys, so their
-                // destruction is data-sized too.
+                // version v, A_v = dirty.images.len() (one set per alias, sized by
+                // ViewDirty::for_aliases at accumulate.rs:428-435, so plan-bounded):
+                // dirty.images.iter().all (lag.rs:1213) checks at most A_v sets with O(1)
+                // is_empty calls, short-circuits, never visits pending keys, and allocates and
+                // queries nothing. If recent is nonempty and all sets are empty, recent.prune
+                // (lag.rs:1214 -> lookback.rs:138-140) visits H_v = recent.held.len() batches.
+                // H_v is DATA-SIZED: a refresh of a view with two or more plain lookup aliases
+                // and fresh images pushes one batch (read.rs:848-852), kept until the reader
+                // passes that refresh's server snapshot position, so while the reader trails
+                // the server (a catch-up backlog) every refresh stays held and H_v grows with
+                // the refreshes of the window. retain allocates nothing and issues no query;
+                // expired batches drop their owned image keys (each batch dropped once).
                 //
                 // Unless defs_dirty, pending_floor(false) (lag.rs:1222,697-705) clones the
-                // boundary and floor_pins_of walks the V slots (lag.rs:548-617). For each
-                // non-error live version, the l.lag loop (lag.rs:584-600) visits L_v =
-                // lag.len() target entries, including shed ones; L_v is data-sized by lagging
-                // targets/pending state, not a fixed plan bound, and no entry's key sets are
-                // walked. The other pins add at most four per slot. There is no SQL query. If P
-                // is the number of pin visits (P <= 4V + sum L_v), at most P+V+4 Position
-                // clones are made: P in lower_pos, at most V in dedup.pinned, and four fixed
+                // boundary and floor_pins_of walks the V slots (lag.rs:548-617). With held =
+                // false the two lookback pins (lag.rs:575,602) are skipped, so no
+                // recent.floor walk runs. For each non-error live version, the l.lag loop
+                // (lag.rs:584-600) visits L_v = lag.len() entries; lag is a BTreeMap keyed by
+                // target name (mod.rs:164), so L_v <= G_v, the view's configured targets
+                // (config-bounded, shed entries included), and no entry's key sets are walked.
+                // The other pins add at most four per slot (stale_since, since, building_floor
+                // and dedup.pinned: one map get, exec.rs:975-979, then an O(1) slot lookup,
+                // dedup/mod.rs:472-476,1142-1150). There is no SQL query. With P pin visits
+                // (P <= 4V + sum_v G_v), at most P+V+4 Position clones are made, each one
+                // file-name String: P in lower_pos, at most V in dedup.pinned, and four fixed
                 // copies (read, pending_floor's to_position, pending_floor_of's initial floor,
-                // and applied(); source/mod.rs:164, lag.rs:231,697,1198, dedup/mod.rs:1142-1150,
-                // metrics.rs:1074-1079). The collection walks allocate no new collections;
-                // the final bool take/OR has no query or allocation. Thus an unaffected DDL pays
-                // the text/dedup/cache work, the O(K*(1+A+sum_v(...))) scan, the optional
-                // lost-table scan and this boundary work; an affected DDL adds the nested product
-                // and the per-todo work above. The data-sized lookback/lag walks can therefore
-                // run per transaction as well as per DDL; they are recorded separately, not
-                // redesigned here.
+                // applied(); source/mod.rs:164, lag.rs:231,697,1198, metrics.rs:1074-1079).
+                // No collection is allocated; the final bool take/OR has no query or
+                // allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
+                // O(K*(1+A+sum_v(...))) scan, the optional lost-table scan and this boundary
+                // work; an affected DDL adds the nested product and the per-todo work above.
+                // Per transaction (COMMIT/XID) the boundary work is O(sum_v (A_v + G_v + 4))
+                // plan/config-bounded plus the data-sized O(sum_v H_v) lookback prune; that
+                // prune is reported for its own issue, not redesigned here.
                 self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }
