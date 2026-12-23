@@ -1179,6 +1179,7 @@ impl Engine {
         }
         let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
         let mut failed_batches: BTreeMap<String, Arc<Option<UnitChunk>>> = BTreeMap::new();
+        let mut first_batch: Option<Arc<Option<UnitChunk>>> = None;
         let mut work = crate::stats::Work::default();
         // The unsupervised form of the whole-view read: `dirty.all` is exactly the two branches
         // below (a global view without it returns without reading), so this is the once-per-
@@ -1440,6 +1441,9 @@ impl Engine {
             // Share the batch itself, not a copy of its keys, with every target that can fail it.
             let chunk = Arc::new(Some(chunk));
             let chunk_ref = chunk.as_ref().as_ref();
+            if first_batch.is_none() {
+                first_batch = Some(chunk.clone());
+            }
             self.metrics.beat();
             // One wait per chunk (PR G §3.2): the chunking is `cfg.query_chunk`, the wait is
             // the chunk's one statement on the read connection.
@@ -1468,6 +1472,15 @@ impl Engine {
                             .or_insert_with(|| chunk.clone());
                     }
                 }
+            }
+        }
+        if let Some(batch) = &first_batch {
+            // A target that failed before its first write still gets the first batch as its
+            // bounded debt; the retained branch buffer covers any later skipped chunks.
+            for (target, _) in &failed {
+                failed_batches
+                    .entry(target.clone())
+                    .or_insert_with(|| batch.clone());
             }
         }
         let looked_up = if plan.branch.is_some() && !failed.is_empty() {
@@ -1936,7 +1949,14 @@ pub(super) fn finish_refresh(
     let mut failed = p.failed;
     let out = out?;
     failed.extend(out.failed);
-    let failed_batches = out.failed_batches;
+    let mut failed_batches = out.failed_batches;
+    if let Some(batch) = out.first_batch {
+        for (target, _) in &failed {
+            failed_batches
+                .entry(target.clone())
+                .or_insert_with(|| batch.clone());
+        }
+    }
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
     work.rows = out.rows;

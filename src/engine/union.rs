@@ -105,6 +105,7 @@ impl Engine {
                             // the same chunk (O(1) Arc clones). The later lag fold makes its two
                             // owned debt/posted copies, also O(K), never an O(N) branch clone.
                             let mut batch_debts = BTreeMap::<usize, Arc<ViewDirty>>::new();
+                            let empty_debt = Arc::new(ViewDirty::for_aliases(aliases));
                             for (target, _) in &r.failed {
                                 let debt = match failed_batches.get(target) {
                                     Some(batch) if batch.is_some() => {
@@ -120,11 +121,10 @@ impl Engine {
                                             })
                                             .clone()
                                     }
-                                    // A failure before any chunk has no K-key batch to name. Share
-                                    // the resolved debt instead of cloning the whole branch once
-                                    // per target; ordinary chunked write failures never take this
-                                    // conservative fallback.
-                                    _ => resolved.clone(),
+                                    // If no chunk started at all there is no K-key batch to copy.
+                                    // Share one empty debt; the retained original branch buffer
+                                    // carries any later work into the next healthy round.
+                                    _ => empty_debt.clone(),
                                 };
                                 out.branch_debt.insert((target.clone(), b), debt);
                             }
