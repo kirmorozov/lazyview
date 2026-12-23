@@ -366,10 +366,12 @@ pub(crate) fn derive_cols<'a>(
 }
 
 /// The statement that computes the values of some columns of a table (the targets) from rows of
-/// their base values ([`derive_cols`]): `SELECT <targets> FROM (<rows>) AS _lv_d`, one output row
-/// per input row. A generated target is its expression over the base values, converted to the
-/// column's type as the server converts it when it stores the value ([`virtual_expansion`]); every
-/// other target is its bound value. No table is read: one round trip per chunk of rows.
+/// their base values ([`derive_cols`]): `SELECT <targets> FROM (<rows>) AS _lv_d`. A generated
+/// target is its expression over the base values, converted to the column's type as the server
+/// converts it when it stores the value ([`virtual_expansion`]); every other target is its bound
+/// value. No table is read: one round trip per chunk of rows. R2 repeats a one-row parameter
+/// table; `derive_pending` consumes the answers as sets, so that duplicate row does not change
+/// the result.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Derivation {
     rows: Template,
@@ -426,7 +428,8 @@ impl Derivation {
         })
     }
 
-    /// The statement for `n` (>= 1) rows.
+    /// The statement for `n` (>= 1) rows. A one-row chunk is emitted twice (R2), through
+    /// [`Template::write`]; the production consumer inserts each returned key into a set.
     pub(crate) fn sql(&self, n: usize) -> String {
         self.rows.fill("", |_| n)
     }
