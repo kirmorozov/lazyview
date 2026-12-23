@@ -4139,29 +4139,25 @@ fn log_len(path: &std::path::Path) -> u64 {
 
 /// The engine's own report that target `{target}` became too slow to keep up (T5 §3 row 8's
 /// declared observables, F2: the test names what proves the toxic landed): a supervisor retry on a
-/// write that `timed out`, a `writing to target {target}` / `write failed: target {target}` line,
-/// or a `slow flush` of seconds while the link is capped. Each is attributable to the armed
-/// toxics; none of them requires the target to have been declared behind.
+/// write that `timed out`, or a `writing to target {target}` / `write failed: target {target}`
+/// line. Each accepted line names the target and is attributable to the armed toxics; an
+/// un-attributed `slow flush` is not enough to prove that this target fell behind.
 ///
 /// Only the bytes appended after `off` are read, for the reason the fenced scenario states: the
-/// file is the whole process's life, and a `slow flush` from an earlier phase of the same run
-/// would otherwise be accepted as proof that the capped link landed. It is windowed from 2026-11-28
-/// (ruling (A), condition 1); before that this read the whole file. The `slow flush` arm is the one
-/// needle here that does not name the target — the engine logs it for the flush, not per target —
-/// so within a window it means "a flush was slow while this target was starved", which is the claim
-/// the armed `wait_until` makes and no more.
+/// file is the whole process's life, and a report from an earlier phase of the same run would
+/// otherwise be accepted as proof that the capped link landed. It is windowed from 2026-11-28
+/// (ruling (A), condition 1); before that this read the whole file.
 fn slow_target_reported(log_path: &std::path::Path, target: &str, from_offset: u64) -> bool {
     let text = log_tail(log_path, from_offset).unwrap_or_default();
     text.lines().any(|l| {
-        (l.contains(target)
+        l.contains(target)
             && [
                 "timed out after",
                 &format!("writing to target {target}")[..],
                 &format!("write failed: target {target}")[..],
             ]
             .iter()
-            .any(|needle| l.contains(needle)))
-            || l.contains("slow flush")
+            .any(|needle| l.contains(needle))
     })
 }
 
@@ -6135,11 +6131,13 @@ fn chaos_tgt_pg_blackhole_during_flush() {
 /// drain, armed in **both** directions (F2: a symmetric RTT needs one toxic per direction — a
 /// downstream-only cap would throttle nothing but the small ACKs of a write), with the F5 bound
 /// `LAZYVIEW_TARGET_TIMEOUT_MS=2000` deciding when a too-slow write counts as behind. The target
-/// falls behind, is reported over budget, and then drains: the applied-position gap is measured at
-/// both points, as bounded waits (writers keep the source position moving; the two samples
-/// straddle the toxic removal). In the PostgreSQL family (T8) the starved link is the `pg17`
-/// proxy: the PG extended-protocol write round-trips are what the cap starves, and the same
-/// `lag_over_budget`/`target_catchups` pair plus the engine's own too-slow reports are the proof.
+/// falls behind, is reported over budget, and then drains at a quiesced source: the applied-position
+/// gap is measured at both points, and the writers are stopped before the bounded drain wait. The
+/// wait compares the starved target with the oracle at convergence, not the engine-wide
+/// `target_catchups` counter: when no write was lost there is no lag entry and no catch-up event to
+/// await. In the PostgreSQL family (T8) the starved link is the `pg17` proxy: the PG
+/// extended-protocol write round-trips are what the cap starves, and the target-named behind report
+/// plus the target's own oracle comparison are the proof.
 async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -> Result<()> {
     let (tag, sname, tname) = match pg_server {
         Some(_) => ("chaos_tgt_pg_bw", "chaos_tgt_pg_bw", PG_TARGET),
@@ -6211,18 +6209,19 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     // never lands is a test failure). ~600 rows land every 20 ms while a flush of the
     // same window needs seconds to push through the capped link — the write queue must
     // grow, writes must cross the 2 s timeout, and the target must be reported behind.
-    // The landing observables are declared: the behind-report counter (`lag_over_budget`)
-    // or any of the engine's own too-slow reports for the target (`slow_target_reported`).
+    // The landing observables are declared: a behind report or a write timeout/failure naming
+    // this target. The engine-wide `lag_over_budget` counter and an un-attributed slow flush do
+    // not prove that the starved target itself fell behind.
     let (tx, writers) = spawn_target_writers(ctx, &db, ids.clone(), &format!("{tag}_w"), 600);
     wait_until(
         "the starved target to be reported behind (the fault never landed)",
         FAULT_BUDGET,
         || {
-            let m = eng.metrics.clone();
             let lp = eng.log_path.clone();
+            let target = tname.to_string();
             async move {
-                Ok(m.snapshot().lag_over_budget > before.lag_over_budget
-                    || slow_target_reported(&lp, tname, log_off))
+                Ok(!behind_reported(&lp, &target, log_off).is_empty()
+                    || slow_target_reported(&lp, &target, log_off))
             }
         },
     )
@@ -6239,20 +6238,28 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
         "{sname}: the applied position never fell behind the server while the target \
          was starved (applied {applied:?}, server {pos})"
     );
+    // Quiesce the source before asking for a round to close. While writers keep arriving,
+    // `lag_subtract` deliberately leaves re-fed units owed, so requiring closure here would be a
+    // throughput race rather than a convergence condition (#766).
+    stop_writers(ctx, tx, writers).await?;
+    let pos = server_position(&mut c).await?;
+    drop(c);
     for name in ["bwu", "bwd", "latu", "latd"] {
         toxi.remove_toxic(&p1, name).await?;
     }
-    wait_until(
-        &format!("{tname} to drain after the starvation (the fault never went away)"),
-        FAULT_BUDGET,
-        || {
-            let m = eng.metrics.clone();
-            async move { Ok(m.snapshot().target_catchups > before.target_catchups) }
-        },
-    )
-    .await?;
-    stop_writers(ctx, tx, writers).await?;
-    // The gap, second sample: the same position, now applied.
+    // A lost write creates a lag entry and a catch-up event; a merely slow flush may create only a
+    // behind flag with nothing owed. Wait for THIS target's rows to converge, which is the property
+    // the drain is meant to prove in either case, rather than requiring an event that may not exist.
+    let what = format!("{tname} to converge after the starvation (the fault never went away)");
+    if !tpg.is_empty() {
+        wait_pg_target_exact(&db, &tpg, &specs, &what, FAULT_BUDGET).await?;
+    } else {
+        let t1 = tmysql.get(tname).ok_or_else(|| {
+            anyhow::anyhow!("{sname}: no MySQL target named {tname} in the oracle map")
+        })?;
+        wait_target_exact(&db, tname, t1, &specs, &what, FAULT_BUDGET).await?;
+    }
+    // The gap, second sample: the source is idle at this position, and it is now applied.
     eng.wait_applied(&pos, t_catchup()).await?;
     ctx.log(format!("{sname}: gap after the drain — applied {pos}"));
     verify_targets(
@@ -6267,16 +6274,15 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
     .await?;
     let d = eng.snapshot().since(&before);
     // The two halves, and why they are what they are (ruling (A), deputy #5 2026-11-28, owner:
-    // phase 1 waits on nobody). The drain half is mandatory and unchanged. The lag half used to be
+    // phase 1 waits on nobody). The drain half is mandatory, but it is compared at convergence
+    // with the writers stopped. The lag half used to be
     // `lag_over_budget >= 1` alone, which counts what the engine is *holding at the sampling
     // instant*: with #214's claim in place (`lag_subtract` takes a dispatched catch-up's owed set
     // out of the entry) a link that is slow rather than dead drains every debt inside its own
     // round, so the engine is never sampled holding one — measured at base seed 443255986223 as
     // `max_held_b = 0` and `max_retries_b = 0` over the whole run, `all = true` throughout, while
-    // the target was starved for real. The two arms now accepted beside the counter are the
-    // engine's own reports for this target inside the starvation window, and they are exactly the
-    // pair the armed `wait_until` above already accepts — which is the inconsistency that made this
-    // red: one shape of evidence for the wait, a stricter and different one for the assertion.
+    // the target was starved for real. The behind assertion below names this target, and the oracle
+    // waits above prove its convergence; the engine-wide counter is only corroboration.
     let behind = behind_reported(&eng.log_path, tname, log_off);
     let window = log_tail(&eng.log_path, log_off).unwrap_or_default();
     let budget_lines = window
@@ -6306,12 +6312,11 @@ async fn tgt_bandwidth(ctx: &Ctx, toxi: &Toxi, pg_server: Option<&pg::Server>) -
         d.target_catchups,
         d.units_refreshed,
     ));
+    // The oracle waits above are the drain assertion. Do not require `target_catchups` here: with
+    // no lost write there is no lag entry, and the counter correctly stays flat.
     ensure!(
-        d.target_catchups >= 1
-            && (d.lag_over_budget >= 1
-                || !behind.is_empty()
-                || slow_target_reported(&eng.log_path, tname, log_off)),
-        "{sname}: neither the starvation lag nor the drain was observed: {}",
+        !behind.is_empty() || slow_target_reported(&eng.log_path, tname, log_off),
+        "{sname}: the starved target never showed a behind report: {}",
         fmt_snapshot(&d)
     );
     assert_no_rebuilds(&eng, &db, &specs, &before, sname)?;
