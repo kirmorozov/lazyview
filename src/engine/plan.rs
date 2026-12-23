@@ -879,7 +879,9 @@ pub(super) mod tests {
             dirty_work::take();
             for b in 0..BRANCHES {
                 for k in 0..size / BRANCHES {
-                    dirty.branch_mut(b, 0).mark(vec![Datum::Int(k as i64)].into());
+                    dirty
+                        .branch_mut(b, 0)
+                        .mark(vec![Datum::Int(k as i64)].into());
                 }
             }
             assert_eq!(
@@ -897,7 +899,9 @@ pub(super) mod tests {
                 0,
                 "pending checks walked keys at {size}"
             );
-            dirty.branch_mut(0, 0).mark(vec![Datum::Int(999_999)].into());
+            dirty
+                .branch_mut(0, 0)
+                .mark(vec![Datum::Int(999_999)].into());
             assert_eq!(pending_ids(&dirty, &plan), size as u64 + 1);
         }
 

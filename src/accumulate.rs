@@ -2,8 +2,8 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
 use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
 use crate::binlog::ImageMap;
@@ -453,10 +453,8 @@ impl DirtyTotals {
     }
 
     fn set_parent(&self, parent: Option<&Arc<DirtyTotals>>) {
-        *self
-            .parent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = parent.map_or_else(Weak::new, Arc::downgrade);
+        *self.parent.lock().unwrap_or_else(|e| e.into_inner()) =
+            parent.map_or_else(Weak::new, Arc::downgrade);
     }
 
     fn values(&self) -> (usize, usize, usize) {
@@ -669,11 +667,8 @@ impl ViewDirty {
         self.ensure_branches(branch + 1);
         let out = std::mem::take(&mut self.branches[branch]);
         let (keys, bytes, pending) = out.totals.values();
-        self.totals.adjust(
-            -(keys as isize),
-            -(bytes as isize),
-            -(pending as isize),
-        );
+        self.totals
+            .adjust(-(keys as isize), -(bytes as isize), -(pending as isize));
         out.totals.set_parent(None);
         let totals = self.totals.clone();
         self.branches[branch].totals.set_parent(Some(&totals));
@@ -788,9 +783,7 @@ impl ViewDirty {
     }
 
     fn has_whole_debt(&self) -> bool {
-        self.all
-            || self.rebuild
-            || self.branches.iter().any(ViewDirty::has_whole_debt)
+        self.all || self.rebuild || self.branches.iter().any(ViewDirty::has_whole_debt)
     }
 
     /// Empty means no keyed debt and no whole-branch/rebuild flag. Key totals are O(1); only the
@@ -1190,11 +1183,7 @@ impl ViewDirty {
         // `out` owns the old subtree and its totals. The remaining buffer is empty but stays
         // linked to the same parent when `take` was called on a branch rather than on the root.
         if let Some(parent) = &parent {
-            parent.adjust(
-                -(keys as isize),
-                -(bytes as isize),
-                -(pending as isize),
-            );
+            parent.adjust(-(keys as isize), -(bytes as isize), -(pending as isize));
         }
         out.totals.set_parent(None);
         self.totals.set_parent(parent.as_ref());
@@ -6194,7 +6183,11 @@ mod tests {
         assert_eq!(root.key_count(), 1);
         assert_eq!(branch.key_count(), 1);
         branch.insert_unit_int(3);
-        assert_eq!(root.key_count(), 1, "a detached branch must not charge its old root");
+        assert_eq!(
+            root.key_count(),
+            1,
+            "a detached branch must not charge its old root"
+        );
         root.put_branch(0, branch);
         assert_eq!(root.key_count(), 3);
 

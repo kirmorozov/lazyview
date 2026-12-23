@@ -664,7 +664,7 @@ impl Engine {
                         posted_partial: Vec::new(),
                         posted_all: false,
                         branch_dirty: BTreeMap::new(),
-                branch_posted: BTreeMap::new(),
+                        branch_posted: BTreeMap::new(),
                     });
                     g.branch_dirty
                         .entry(*branch)
@@ -815,8 +815,8 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
-                branch_dirty: BTreeMap::new(),
-                branch_posted: BTreeMap::new(),
+                    branch_dirty: BTreeMap::new(),
+                    branch_posted: BTreeMap::new(),
                 },
             );
         }

@@ -391,8 +391,8 @@ pub(super) fn owe_excluded_target(
         posted: UnitSet::default(),
         posted_partial: Vec::new(),
         posted_all: false,
-            branch_dirty: BTreeMap::new(),
-            branch_posted: BTreeMap::new(),
+        branch_dirty: BTreeMap::new(),
+        branch_posted: BTreeMap::new(),
         held_since: now,
         last_try: false,
         shed: false,
@@ -445,8 +445,7 @@ pub(super) fn lag_entry_held(g: &Lag) -> usize {
         .values()
         .map(ViewDirty::buffer_bytes)
         .sum::<usize>();
-    units_bytes(&g.units, &g.partial)
-        .max(units_bytes(&g.posted, &g.posted_partial))
+    units_bytes(&g.units, &g.partial).max(units_bytes(&g.posted, &g.posted_partial))
         + branch_bytes.max(posted_branch_bytes)
         + (g.all as usize + g.posted_all as usize) * INT_KEY_BYTES
 }
@@ -1646,8 +1645,8 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
-            branch_dirty: BTreeMap::new(),
-            branch_posted: BTreeMap::new(),
+                    branch_dirty: BTreeMap::new(),
+                    branch_posted: BTreeMap::new(),
                 };
                 l.lag.entry(t).or_insert(seed);
             }
@@ -3341,7 +3340,10 @@ pub(super) mod tests {
         assert!(remaining.units.contains(&[Datum::Int(1)]));
         assert!(remaining.units.contains(&[Datum::Int(3)]));
         assert!(!remaining.units.contains(&[Datum::Int(2)]));
-        assert!(!remaining.all, "a target failure never makes branch-all debt");
+        assert!(
+            !remaining.all,
+            "a target failure never makes branch-all debt"
+        );
 
         let mut last = ViewDirty::for_aliases(0);
         last.insert_unit_int(1);
@@ -4428,8 +4430,8 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
-            branch_dirty: BTreeMap::new(),
-            branch_posted: BTreeMap::new(),
+                branch_dirty: BTreeMap::new(),
+                branch_posted: BTreeMap::new(),
             },
         );
         l.lag.insert(
@@ -4454,7 +4456,7 @@ pub(super) mod tests {
                 posted_partial: Vec::new(),
                 posted_all: true,
                 branch_dirty: BTreeMap::new(),
-            branch_posted: BTreeMap::new(),
+                branch_posted: BTreeMap::new(),
             },
         );
         // And one that was emptied: it pins nothing, holds nothing, and must not appear.
@@ -4479,8 +4481,8 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
-            branch_dirty: BTreeMap::new(),
-            branch_posted: BTreeMap::new(),
+                branch_dirty: BTreeMap::new(),
+                branch_posted: BTreeMap::new(),
             },
         );
         let slots = [slot(Some(l), None)];

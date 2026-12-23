@@ -1129,75 +1129,76 @@ async fn union_all_step(leg: &mut Leg, ctx: &Ctx, statements: &[&str], what: &st
 /// the branch, and never turns the incremental UNION into a full rebuild.
 #[test]
 fn efficiency_union_all_target_failure_retries_only_owed_keys() {
-    scenario("efficiency_union_all_target_failure_retries_only_owed_keys", |ctx| async move {
-        let specs = vec![ViewSpec::new(
-            "u_retry",
-            Kind::Incremental,
-            "SELECT id FROM orders WHERE status = 'paid' UNION ALL SELECT id FROM customers",
-        )];
-        let pre = ["INSERT INTO orders (id, customer_id, status, created_at) VALUES (990001, 1, 'paid', '2024-01-01 00:00:00')"];
-        let mut leg = start_leg(
-            &ctx,
-            "union_all_target_failure",
-            &specs,
-            Sizes::tiny(),
-            &pre,
-            &[("LAZYVIEW_BATCH_WINDOW_MS", "200")],
-            Family::Mysql,
-            None,
-        )
-        .await?;
-        leg.verify(&ctx, "initial UNION ALL target-failure build").await?;
-        let mut c = leg.db.conn().await?;
-        exec(
-            &mut c,
-            "CREATE TRIGGER u_retry_delete BEFORE DELETE ON u_retry FOR EACH ROW \
-             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected union delete failure'",
-        )
-        .await?;
-        exec(
-            &mut c,
-            "UPDATE orders SET status = 'new' WHERE id = 990001",
-        )
-        .await?;
-        let state_db = leg.db.clone();
-        wait_until(
-            "the UNION branch target failure to be recorded",
-            t_catchup(),
-            || {
-                let db = state_db.clone();
-                async move {
-                    let mut c = db.conn().await?;
-                    let states = view_state(&mut c, "u_retry").await?;
-                    Ok(states.iter().any(|s| {
-                        s.last_error.as_deref().is_some_and(|e| {
-                            e.contains("injected union delete failure")
-                        })
-                    }))
-                }
-            },
-        )
-        .await?;
-        let before_retry = leg.eng.snapshot();
-        exec(&mut c, "DROP TRIGGER u_retry_delete").await?;
-        leg.converge(&ctx, "retry only the owed UNION branch key", t_catchup())
+    scenario(
+        "efficiency_union_all_target_failure_retries_only_owed_keys",
+        |ctx| async move {
+            let specs = vec![ViewSpec::new(
+                "u_retry",
+                Kind::Incremental,
+                "SELECT id FROM orders WHERE status = 'paid' UNION ALL SELECT id FROM customers",
+            )];
+            let pre = ["INSERT INTO orders (id, customer_id, status, created_at) VALUES (990001, 1, 'paid', '2024-01-01 00:00:00')"];
+            let mut leg = start_leg(
+                &ctx,
+                "union_all_target_failure",
+                &specs,
+                Sizes::tiny(),
+                &pre,
+                &[("LAZYVIEW_BATCH_WINDOW_MS", "200")],
+                Family::Mysql,
+                None,
+            )
             .await?;
-        let d = leg.eng.snapshot().since(&before_retry);
-        ensure!(
-            d.full_rebuilds == 0,
-            "target failure caused a full rebuild: {}",
-            fmt_snapshot(&d)
-        );
-        ensure!(
-            d.mv_rows_deleted == 1,
-            "the retry must delete exactly the one owed key, not the branch: {}",
-            fmt_snapshot(&d)
-        );
-        leg.verify(&ctx, "UNION branch converged after key-only retry").await?;
-        leg.eng.stop().await?;
-        c.disconnect().await.ok();
-        Ok(())
-    });
+            leg.verify(&ctx, "initial UNION ALL target-failure build")
+                .await?;
+            let mut c = leg.db.conn().await?;
+            exec(
+                &mut c,
+                "CREATE TRIGGER u_retry_delete BEFORE DELETE ON u_retry FOR EACH ROW \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected union delete failure'",
+            )
+            .await?;
+            exec(&mut c, "UPDATE orders SET status = 'new' WHERE id = 990001").await?;
+            let state_db = leg.db.clone();
+            wait_until(
+                "the UNION branch target failure to be recorded",
+                t_catchup(),
+                || {
+                    let db = state_db.clone();
+                    async move {
+                        let mut c = db.conn().await?;
+                        let states = view_state(&mut c, "u_retry").await?;
+                        Ok(states.iter().any(|s| {
+                            s.last_error
+                                .as_deref()
+                                .is_some_and(|e| e.contains("injected union delete failure"))
+                        }))
+                    }
+                },
+            )
+            .await?;
+            let before_retry = leg.eng.snapshot();
+            exec(&mut c, "DROP TRIGGER u_retry_delete").await?;
+            leg.converge(&ctx, "retry only the owed UNION branch key", t_catchup())
+                .await?;
+            let d = leg.eng.snapshot().since(&before_retry);
+            ensure!(
+                d.full_rebuilds == 0,
+                "target failure caused a full rebuild: {}",
+                fmt_snapshot(&d)
+            );
+            ensure!(
+                d.mv_rows_deleted == 1,
+                "the retry must delete exactly the one owed key, not the branch: {}",
+                fmt_snapshot(&d)
+            );
+            leg.verify(&ctx, "UNION branch converged after key-only retry")
+                .await?;
+            leg.eng.stop().await?;
+            c.disconnect().await.ok();
+            Ok(())
+        },
+    );
 }
 
 /// Equivalent UNION ALL key shapes are refreshed through the same branch executor. The fixture
@@ -1260,7 +1261,8 @@ fn efficiency_union_all_equivalent_shapes() {
 }
 
 async fn union_all_equivalent_shapes_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
-    leg.verify(&ctx, "initial equivalent-shape UNION ALL build").await?;
+    leg.verify(&ctx, "initial equivalent-shape UNION ALL build")
+        .await?;
     union_all_step(
         &mut leg,
         &ctx,
