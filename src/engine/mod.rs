@@ -2103,6 +2103,9 @@ struct PendingRefresh {
     rebuild: bool,
     /// Targets that failed before the run.
     failed: Vec<(String, anyhow::Error)>,
+    /// Whether this is one UNION branch. A failed incremental branch keeps its original buffer so
+    /// later chunks skipped for a failed target remain owed by the next healthy round.
+    branch: bool,
     /// Lookups done so far (the run adds its reads and writes).
     work: crate::stats::Work,
 }

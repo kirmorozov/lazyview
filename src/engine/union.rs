@@ -84,23 +84,48 @@ impl Engine {
                 .await
             };
             match result {
-                Ok(r) => {
+                Ok(mut r) => {
                     let mut resolved = ViewDirty::for_aliases(aliases);
-                    resolved.units = r.units.clone();
-                    resolved.partial = r.partial.clone();
+                    resolved.units = std::mem::take(&mut r.units);
+                    resolved.partial = std::mem::take(&mut r.partial);
                     resolved.all = whole_branch;
                     resolved.rebalance();
+                    let resolved = Arc::new(resolved);
+                    let failed_batches = std::mem::take(&mut r.failed_batches);
                     if !r.failed.is_empty() {
                         if whole_branch {
                             // This debt was allowed before the target failed; retain that cause.
                             bd.all = true;
                             bd.rebuild = false;
                         } else {
-                            // An incremental target keeps exactly the keys it was asked for. The
-                            // lag retry is branch-scoped and never deletes the branch.
+                            // A chunked failure owes exactly that chunk's keys. Convert one
+                            // distinct Arc'd batch once (O(K) key insertions and one ViewDirty /
+                            // key-set allocation), then share it with every target that failed
+                            // the same chunk (O(1) Arc clones). The later lag fold makes its two
+                            // owned debt/posted copies, also O(K), never an O(N) branch clone.
+                            let mut batch_debts = BTreeMap::<usize, Arc<ViewDirty>>::new();
                             for (target, _) in &r.failed {
-                                out.branch_debt
-                                    .insert((target.clone(), b), resolved.clone_keys());
+                                let debt = match failed_batches.get(target) {
+                                    Some(batch) if batch.is_some() => {
+                                        let id = Arc::as_ptr(batch) as usize;
+                                        let batch_ref = batch
+                                            .as_ref()
+                                            .as_ref()
+                                            .expect("a present failed batch has a chunk");
+                                        batch_debts
+                                            .entry(id)
+                                            .or_insert_with(|| {
+                                                Arc::new(ViewDirty::from_batch(batch_ref, &bp))
+                                            })
+                                            .clone()
+                                    }
+                                    // A failure before any chunk has no K-key batch to name. Share
+                                    // the resolved debt instead of cloning the whole branch once
+                                    // per target; ordinary chunked write failures never take this
+                                    // conservative fallback.
+                                    _ => resolved.clone(),
+                                };
+                                out.branch_debt.insert((target.clone(), b), debt);
                             }
                         }
                     }

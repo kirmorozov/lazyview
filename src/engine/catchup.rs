@@ -468,6 +468,7 @@ impl BufferedCtx {
         let mut p = PendingRefresh {
             global: matches!(self.plan.mode, Mode::Global),
             rebuild: self.dirty.rebuild,
+            branch: self.plan.branch.is_some(),
             ..Default::default()
         };
         if p.global {

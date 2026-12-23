@@ -1470,7 +1470,15 @@ impl Engine {
                 }
             }
         }
-        let looked_up = take_looked_up(dirty, rebuild);
+        let looked_up = if plan.branch.is_some() && !failed.is_empty() {
+            // Keep the branch's original buffer when an incremental target failed. Chunks after
+            // the failed one were skipped for that target; leaving them in the live branch buffer
+            // makes the next healthy round feed them to the lagging target, while `branch_debt`
+            // itself remains exactly the failed batch. No whole-branch clone is needed.
+            ViewDirty::default()
+        } else {
+            take_looked_up(dirty, rebuild)
+        };
         Ok(Refreshed {
             units,
             partial,
@@ -1516,6 +1524,7 @@ impl Engine {
         let mut p = PendingRefresh {
             global: matches!(plan.mode, Mode::Global),
             rebuild: dirty.rebuild,
+            branch: plan.branch.is_some(),
             ..Default::default()
         };
         if p.global {
@@ -1956,7 +1965,13 @@ pub(super) fn finish_refresh(
             ..Default::default()
         });
     }
-    let looked_up = take_looked_up(dirty, p.rebuild);
+    let looked_up = if p.branch && !failed.is_empty() {
+        // As in the unsupervised branch path, retain the original branch buffer for chunks that
+        // were skipped after this target failed. The target's own debt is still only its batch.
+        ViewDirty::default()
+    } else {
+        take_looked_up(dirty, p.rebuild)
+    };
     Ok(Refreshed {
         units: p.units.unwrap_or_default(),
         partial: p.partial,

@@ -251,8 +251,7 @@ impl Lookback {
     }
 
     fn recounted(&self) -> usize {
-        self.own_count()
-            + self.branches.iter().map(Lookback::recounted).sum::<usize>()
+        self.own_count() + self.branches.iter().map(Lookback::recounted).sum::<usize>()
     }
 
     fn recount_and_link(&mut self, parent: Option<Arc<LookbackTotals>>) -> usize {
@@ -456,7 +455,11 @@ mod tests {
             .branch_mut(1)
             .remember(pos(800), pos(400), &[0], &imgs(&[&[40]]));
         assert_eq!(detached.key_count(), 4);
-        assert_eq!(root.key_count(), 1, "a detached subtree must not charge its old root");
+        assert_eq!(
+            root.key_count(),
+            1,
+            "a detached subtree must not charge its old root"
+        );
 
         let mut source = Lookback::default();
         source
@@ -500,11 +503,7 @@ mod tests {
                 for _ in 0..10 {
                     black_box(branch.key_count());
                 }
-                assert_eq!(
-                    work::take(),
-                    0,
-                    "branch key checks walked images at {size}"
-                );
+                assert_eq!(work::take(), 0, "branch key checks walked images at {size}");
             }
 
             work::take();
