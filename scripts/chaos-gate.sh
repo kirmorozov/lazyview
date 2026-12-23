@@ -40,7 +40,7 @@
 #   a test binary that printed `running N tests` but never its `test result:` line (it was killed
 #                             or crashed mid-run) -> the step fails: the tests after that point never
 #                             ran, and known reds before it must not make the run look complete;
-#   a `SKIP chaos…` line    -> the step fails: the steps set LAZYVIEW_TEST_STRICT=chaos_ (or
+#   a chaos `SKIP` line      -> the step fails: the steps set LAZYVIEW_TEST_STRICT=chaos_ (or
 #                             chaos_tgt_pg_), which turns a skip into a FAILED test, so a skip that
 #                             printed instead of failing means the step lost that env and the
 #                             scenario ran nowhere;
@@ -112,11 +112,21 @@ done
 #   V                     one test that produced a verdict (ok or FAILED)
 #   I                     a binary that printed `running N tests` and never its `test result:` line
 #   T<TAB><passed><TAB><failed>   a cargo `test result:` line, per test binary
-#   K<TAB><line>          a `SKIP chaos…` line (on its own or after `test <name> ... `)
+#   K<TAB><line>          a chaos SKIP line, by real name or bracketed tag (on its own or after
+#                         `test <name> ... `)
 # It streams the log; a `running N tests` header (libtest, per binary) resets it.
 # ---------------------------------------------------------------------------------------------
 gate_awk='
 function strip_ts(l){ sub(/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]+Z /, "", l); return l }
+function chaos_skip(l,   x, p, tag) {
+  if (l !~ /^SKIP /) return 0
+  x=l; sub(/^SKIP /, "", x); sub(/:[ ].*$/, "", x)
+  if (x ~ /^chaos([_ :]|$)/ || x ~ /::chaos([_ :]|$)/) return 1
+  p=index(x, " [")
+  if (!p || substr(x, length(x), 1) != "]") return 0
+  tag=substr(x, p+2, length(x)-p-2)
+  return tag ~ /^chaos([_:]|$)/
+}
 function header(l,  n){ n=substr(l,6); sub(/ (stdout|stderr) ----$/, "", n); printf "F\t%s\n", n }
 function result(l,  t,p,f){ t=l; p=0; f=0
   if (match(t,/[0-9]+ passed/)) p=substr(t,RSTART,RLENGTH-7)+0
@@ -132,11 +142,11 @@ mode=="SUMMARY" {
 line ~ /^failures:$/ { mode="SUMMARY"; next }
 line ~ /^test result:/ { open=0; mode="SUMMARY"; result(line); next }
 line ~ /^---- .* (stdout|stderr) ----$/ { header(line); next }
-line ~ /^SKIP chaos/ { printf "K\t%s\n", line; next }
+chaos_skip(line) { printf "K\t%s\n", line; next }
 line ~ /^test [A-Za-z0-9_:]+ \.\.\. / {
   nm=substr(line,6); sub(/ \.\.\..*$/, "", nm)
   t=line; sub(/^test [A-Za-z0-9_:]+ \.\.\. /, "", t); sub(/[ \t\r]+$/, "", t)
-  if (t ~ /^SKIP chaos/) printf "K\t%s\n", t
+  if (chaos_skip(t)) printf "K\t%s\n", t
   pend=nm
   if (t=="ok") { print "V"; printf "P\t%s\n", nm; pend="" }
   else if (t=="FAILED") { print "V"; printf "F\t%s\n", nm; pend="" }
@@ -451,6 +461,10 @@ EOF
     '' 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s' >"$work/skip2.log"
   expect "interleaved SKIP refused (strict lost)" 1 "refuse a chaos skip" "::error" \
     --status 0 --label mysql84 "$work/skip2.log" "$work/red-empty.txt"
+  printf '%s\n' 'running 2 tests' 'test chaos_x ... ok' 'SKIP module::unrelated [chaos_y]: server too old' 'test chaos_y ... ok' \
+    '' 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s' >"$work/skip3.log"
+  expect "real-name SKIP with a bracketed chaos tag refused" 1 "refuse a chaos skip" "::error" \
+    --status 0 --label mysql84 "$work/skip3.log" "$work/red-empty.txt"
   # cargo exited non-zero but named no failed test (did not compile / panicked outside a test):
   printf '%s\n' 'running 3 tests' 'test chaos_x ... ok' 'test chaos_y ... ok' 'test chaos_z ... ok' \
     '' 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s' \
