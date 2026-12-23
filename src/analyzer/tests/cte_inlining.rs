@@ -168,7 +168,7 @@ fn cte_names_are_case_sensitive_on_mysql() {
     assert_eq!(p.tables, vec![("db".to_string(), "orders".to_string())]);
     let server = "select `db`.`orders`.`id` AS `id` from `db`.`orders`";
     let check = validate(&d, server, "db", &cat);
-    assert!(check.is_ok(), "{check:?}");
+    assert!(matches!(&check, Ok(true)), "{check:?}");
 }
 
 /// #980 where the server folds CTE names: MariaDB (its caps, measured on 10.6 / 10.11 / 11.4 with
@@ -195,7 +195,10 @@ fn cte_names_fold_where_the_server_folds_them() {
         let p = crate::analyzer::plan(&d, "db", &cat).unwrap();
         assert_eq!(p.tables, customers, "{names:?}");
         assert_eq!(d.tables("db"), customers, "{names:?}");
-        assert!(validate(&d, maria, "db", &cat).is_ok(), "{names:?}");
+        assert!(
+            matches!(validate(&d, maria, "db", &cat), Ok(true)),
+            "{names:?}"
+        );
         assert!(validate(&d, mysql, "db", &cat).is_err(), "{names:?}");
     }
     // The default rule: `orders` is the base table, and the unreferenced body still counts in the
