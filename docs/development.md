@@ -546,24 +546,29 @@ verdict depends on how many significant digits the WAL happened to reach — whi
 first showed, red on pg19 and green on pg17 and pg18, that green being luck of the position rather
 than any property of those majors, until the comparison went through the parse),
 `pgsrc_source_select` (the S3b build read of a PostgreSQL source
-(#57): each of its seven cases takes one view definition through the real pipeline —
+(#57): six of its seven cases take one view definition through the real pipeline —
 `parse_definition` / `referenced_tables` / `plan` over a catalog the test reads from `pg_catalog`
-(`pg_attribute`, `format_type`, `pg_index`) — renders the plan with `ViewPlan::select_sql`, hidden
-`_lv_u<i>` unit and join lineage columns included, asks `dialect::postgres::source_select`
-for the read a first build runs, and **runs that text on the server**. Each case then pins, from
-the server: every result column comes back as `text` (which is what lets the read ask the driver
-for a `String` of each — no `with-*` type feature), every label is the name the plan gives the
-column, and the cells are the plan's rows — the join with its `_lv_u0` and `_lv_a1_pk0`, the
+(`pg_attribute`, `format_type`, `pg_index`) — render the plan with `ViewPlan::select_sql`, hidden
+`_lv_u<i>` unit and join lineage columns included. The first-build path calls
+`Layout::source_sql_family` (`src/pgsrc/build.rs`), whose PostgreSQL arm calls
+`dialect::postgres::source_select_labeled` with the layout's column labels, because the build reads
+the layout's columns rather than the plan text's names: every item is cast to `text` and given a
+quoted layout name, so mixed case survives and an item written without `AS` takes the layout's name.
+The live proof separately asks `dialect::postgres::source_select`
+directly and **runs that text on the server**. Each of those six cases then pins, from the server,
+that unlabeled rendering: every result column comes back as `text` (which is what lets the read ask
+the driver for a `String` of each — no `with-*` type feature), every label is the name the plan gives
+the column, and the cells are the plan's rows — the join with its `_lv_u0` and `_lv_a1_pk0`, the
 aggregate with a NULL group key, the `ORDER BY … LIMIT` tail copied verbatim, `DISTINCT` with
 aliased expressions, the `LEFT JOIN` NULL-extension, one row of every type the read carries (the
 integers, `numeric`, a float, a boolean, text, `date` at `0001-01-01`, both timestamps, `time`,
 both JSONs, `bytea` as hex, `uuid`) beside one row of NULLs, that row read through a name the
 server keeps the case of (a backtick-quoted name of the plan's text becomes this family's double
 quotes, so its label keeps its case while every unquoted name — a column's or an alias the plan
-wrote — is folded by the server), and the refusal: a plan whose item is written without `AS` is
-refused with the item named, and the same case shows the server rejects the plan's own text
-outright (the backtick quoting of its hidden unit column), which is why the read is a `Result`
-and not a text that quietly falls back. The session carries the GUCs of
+wrote — is folded by the server). The separate seventh case refuses a plan whose item is written
+without `AS` in that unlabeled live proof, naming the item, and shows the server rejecting the plan's
+own text outright (the backtick quoting of its hidden unit column), which is why the read is a
+`Result` and not a text that quietly falls back. The session carries the GUCs of
 `target::postgres::session_setup` (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
 `extra_float_digits=1`) and asserts them back, because those are the text forms the read's values
 are. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs all seven by name in `integration-pgsrc`'s leg
