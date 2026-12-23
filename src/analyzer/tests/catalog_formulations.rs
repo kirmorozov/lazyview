@@ -51,18 +51,32 @@ fn referenced_tables_follow_cte_scopes() {
 
 #[test]
 fn referenced_tables_walk_json_table_arguments() {
-    let d = parse_definition(
-        "CREATE VIEW v AS SELECT t.id, j.x FROM t, JSON_TABLE((SELECT u.doc FROM u WHERE u.id = 1), '$[*]' COLUMNS (x INT PATH '$')) j WHERE j.x = t.n",
-    )
-    .unwrap();
-    let tables = super::referenced_tables(&d.query, "db");
-    assert_eq!(
-        tables,
-        [
-            ("db".to_string(), "t".to_string()),
-            ("db".to_string(), "u".to_string()),
-        ]
-    );
+    let check = |sql: &str| {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}"))
+            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        let tables = super::referenced_tables(&d.query, "db");
+        assert_eq!(
+            tables,
+            [
+                ("db".to_string(), "t".to_string()),
+                ("db".to_string(), "u".to_string()),
+            ],
+            "{sql}"
+        );
+    };
+
+    // The same two base tables must be found when the table-valued factor is joined explicitly,
+    // nested in a CTE or a derived table, or when its argument and aliases are renamed.
+    for sql in [
+        "SELECT t.id, j.x FROM t, JSON_TABLE((SELECT u.doc FROM u WHERE u.id = 1), '$[*]' COLUMNS (x INT PATH '$')) j WHERE j.x = t.n",
+        "SELECT t.id, j.x FROM t JOIN JSON_TABLE((SELECT u.doc FROM u WHERE u.id = 1), '$[*]' COLUMNS (x INT PATH '$')) j ON j.x = t.n",
+        "WITH c AS (SELECT t.id, j.x FROM t, JSON_TABLE((SELECT u.doc FROM u WHERE u.id = 1), '$[*]' COLUMNS (x INT PATH '$')) j WHERE j.x = t.n) SELECT c.id, c.x FROM c",
+        "SELECT d.id, d.x FROM (SELECT t.id, j.x FROM t, JSON_TABLE((SELECT u.doc FROM u WHERE u.id = 1), '$[*]' COLUMNS (x INT PATH '$')) j WHERE j.x = t.n) AS d",
+        "SELECT t.id, j.x FROM t, JSON_TABLE((SELECT q.doc FROM (SELECT u.id, u.doc FROM u) AS q WHERE q.id = 1), '$[*]' COLUMNS (x INT PATH '$')) j WHERE j.x = t.n",
+        "SELECT t.id, k.x FROM t, JSON_TABLE((SELECT v.doc FROM u AS v WHERE v.id = 1), '$[*]' COLUMNS (x INT PATH '$')) AS k WHERE k.x = t.n",
+    ] {
+        check(sql);
+    }
 }
 
 /// The renderings of this file's formulations, pinned: what `select_sql` and `lookup_sql` really
