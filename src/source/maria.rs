@@ -1016,11 +1016,17 @@ mod tests {
         let (pair, lo, hi) = parse_gtid_token("0-0-1").expect("the shortest positive token parses");
         assert_eq!((pair.as_str(), lo, hi), ("0-0", 1, 1));
         assert_eq!("0-0-1".len(), 5);
-        assert_eq!(crate::meta::MAX_CURSOR_BYTES, 16_252_927);
-        assert_eq!(
-            crate::meta::MAX_CURSOR_BYTES / "0-0-1".len(),
-            3_250_585,
-            "16,252,927 saved bytes / 5 bytes per token"
-        );
+        // `meta` is a service module, so the library shape cannot name it. Keep the
+        // schema-bound assertion behind the same feature gate as the module; the
+        // parser and token-width checks above still run in both shapes.
+        #[cfg(feature = "service")]
+        {
+            assert_eq!(crate::meta::MAX_CURSOR_BYTES, 16_252_927);
+            assert_eq!(
+                crate::meta::MAX_CURSOR_BYTES / "0-0-1".len(),
+                3_250_585,
+                "16,252,927 saved bytes / 5 bytes per token"
+            );
+        }
     }
 }
