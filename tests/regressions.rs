@@ -101,6 +101,7 @@ async fn probe(
         primary: false,
         lineage: Vec::new(),
         epoch: Vec::new(),
+        reads: Default::default(),
         // JSON units: no row identity (written per unit).
         identity: Vec::new(),
         partial: Vec::new(),

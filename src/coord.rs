@@ -5,6 +5,10 @@
 //! infrastructure. The lock lives as long as that connection; if it drops, a standby takes over.
 //! The epoch (`_lazyview_status.epoch`, incremented on every takeover) is checked by every
 //! position write, so an instance that lost the lock stops at its next flush.
+//! A server that refuses `GET_LOCK` outright (ERROR 1105: Percona XtraDB Cluster's default
+//! `pxc_strict_mode=ENFORCING`, #569) gets no named lock: leadership is a lease on the instance's
+//! own `_lazyview_status` row instead — the epoch is the holder, `updated_at` the lease clock, on
+//! the server's `NOW(3)` — and hot standby works the same way ([`LEASE_TAKE`]).
 //! A ZooKeeper / ClickHouse Keeper backend can implement the same contract (ephemeral node +
 //! epoch from the node's version) without touching the engine.
 //!
@@ -36,6 +40,54 @@ const GET_LOCK_NOW: &str = "SELECT GET_LOCK(?, 0)";
 const BEAT_PROBE: &str = "DO 1";
 /// Whether this very session still holds the lock (the check [`MysqlLock::beat`] makes).
 const LOCK_OWNED: &str = "SELECT IS_USED_LOCK(?) = CONNECTION_ID()";
+/// The fencing epoch as the status row has it now: [`bump_epoch`]'s read-back and [`reacquire`]'s
+/// check, and what a lease rejoin reads to name the epoch that replaced ours.
+const EPOCH_OF: &str = "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?";
+/// The lock session's own clock: UTC. The lease compares `updated_at` (a `TIMESTAMP`, stored as
+/// UTC) with `NOW(3)`, and both are read in the session's time zone, so a zone with daylight saving
+/// would put a repeated or a missing hour between them; `'+00:00'` has neither, and it makes the
+/// released value of [`LEASE_RELEASE`] and [`LEASE_SEED`] (`1970-01-01 00:00:01`, the smallest
+/// `TIMESTAMP`) a valid one. Nothing else the lock session runs reads a time.
+const LOCK_SESSION_UTC: &str = "SET SESSION time_zone = '+00:00'";
+
+// The lease on a server that refuses named locks (#569, lv-super's design of 2026-12-22): no new
+// column and no token. The instance's `_lazyview_status` row is the lease: its `epoch` is the
+// holder, its `updated_at` the lease clock, and every time is the *server's* `NOW(3)`, so the
+// instances never compare their own clocks. A holder renews the row every beat; a candidate takes it
+// only when the row has not been renewed for a whole lease, and taking it moves the epoch, which
+// fences whatever the old holder still tries to write (every position write and every target write
+// already checks it). Every statement is one autocommit row write, keyed by the primary key.
+
+/// The row the lease lives on, made once if the instance has none yet, already run out and at
+/// epoch 0, so that taking it is the one [`LEASE_TAKE`] path a later start takes too (the first
+/// holder gets epoch 1, as the named lock's first start does). `IGNORE` = the row is there.
+const LEASE_SEED: &str = "INSERT IGNORE INTO `_lazyview_status` (`instance_id`, `binlog_file`, `binlog_pos`, `epoch`, `updated_at`) VALUES (?, '', 0, 0, '1970-01-01 00:00:01')";
+/// Takes the lease if it ran out: one row = ours, with the epoch moved past every earlier holder's;
+/// none = a live holder renewed it within the lease (or the row is not there yet). The new epoch is
+/// handed back by `LAST_INSERT_ID(expr)` in the statement's own OK packet: the value this very
+/// statement wrote, whatever another session writes after it. The argument is the lease in
+/// microseconds.
+const LEASE_TAKE: &str = "UPDATE `_lazyview_status` SET `epoch` = LAST_INSERT_ID(`epoch` + 1), `updated_at` = NOW(3) WHERE `instance_id` = ? AND `updated_at` < NOW(3) - INTERVAL ? MICROSECOND";
+/// The holder's beat: the lease starts again from the server's `NOW(3)`, if the row still carries
+/// our epoch. The lock session counts *matched* rows ([`lock_opts`]), so 1 = still ours whatever
+/// `updated_at` held before, and 0 can only mean the row carries another epoch: someone took the
+/// lease after ours ran out. (Counted as changed rows, a renew landing in the same millisecond as
+/// the holder's own position write — which moves `updated_at` too — would read 0 and fence a
+/// healthy leader.)
+const LEASE_RENEW: &str =
+    "UPDATE `_lazyview_status` SET `updated_at` = NOW(3) WHERE `instance_id` = ? AND `epoch` = ?";
+/// A clean stop gives the lease back: a standby takes it at its next beat instead of a lease later.
+/// Keyed by our epoch, so a holder that was already replaced gives back nothing.
+const LEASE_RELEASE: &str = "UPDATE `_lazyview_status` SET `updated_at` = '1970-01-01 00:00:01' WHERE `instance_id` = ? AND `epoch` = ?";
+/// The answer a lease statement gets when another session wrote the same row first and this one
+/// lost: `ER_LOCK_DEADLOCK`, which is also how Galera / PXC report a certification conflict between
+/// two members. Not ours this time; the next beat tries again.
+const LEASE_RACE_LOST: u16 = 1213;
+/// The server error a `GET_LOCK` is refused with when the server forbids named locks as a policy
+/// rather than answering about this lock (#569): Percona XtraDB Cluster's default
+/// `pxc_strict_mode=ENFORCING` answers `ERROR 1105 (HY000): Percona-XtraDB-Cluster prohibits use of
+/// GET_LOCK with pxc_strict_mode = ENFORCING`. No wait and no new session changes that answer.
+const NAMED_LOCK_REFUSED: u16 = 1105;
 
 /// Takes the leadership lock on a PostgreSQL session without waiting for it (`true` = this session
 /// holds it) — [`GET_LOCK_NOW`]'s counterpart on the control store's server (§3 of the lost-node
@@ -221,6 +273,19 @@ pub trait LockBackend: Send {
         l: &Leadership,
         instance_id: &str,
     ) -> impl Future<Output = Result<()>> + Send;
+
+    /// Whether a lock the server keeps is what holds leadership: `false` once the server refused
+    /// named locks at the start (#569, [`NAMED_LOCK_REFUSED`]) and the lease row holds it instead.
+    fn named_lock(&self) -> bool {
+        true
+    }
+
+    /// Gives leadership back at a clean stop, on a session that is about to close. A lock that dies
+    /// with its session needs nothing here; the lease row needs its release ([`LEASE_RELEASE`]),
+    /// or a standby would wait out the whole lease.
+    fn release(&mut self, _session: &mut Self::Session) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// The MySQL backend for [`LockSession`]: a named lock (`GET_LOCK`) on a session whose own
@@ -237,6 +302,17 @@ pub struct MysqlLock {
     /// most one `heartbeat` — so a statement that cannot be answered returns in time for the beat
     /// task to reach its time-driven `Uncertain` check (lv-super ruling 1, A-06).
     stmt_deadline: Duration,
+    /// `Some` when the server refused `GET_LOCK` outright at the start ([`NAMED_LOCK_REFUSED`],
+    /// #569): no named lock is held, and leadership is the lease on this row, which every beat
+    /// renews ([`LEASE_RENEW`]). `None` = the named lock.
+    lease_row: Option<LeaseRow>,
+}
+
+/// The lease this instance holds on a server that refuses named locks: its `_lazyview_status` row,
+/// at the epoch it took the lease with ([`LEASE_TAKE`]).
+struct LeaseRow {
+    instance_id: String,
+    epoch: u64,
 }
 
 impl MysqlLock {
@@ -248,15 +324,31 @@ impl MysqlLock {
             name: lock_name(schema, instance_id),
             lease_stmt: lease_statement(lease.lease),
             stmt_deadline: lease.beat_timeout,
+            lease_row: None,
         }
     }
+}
+
+/// The lock session's connection options: the caller's, counting *matched* rows
+/// (`CLIENT_FOUND_ROWS`), which is what [`LEASE_RENEW`]'s answer is read as. Nothing else on the
+/// lock session reads a row count.
+fn lock_opts(opts: Opts) -> Opts {
+    mysql_async::OptsBuilder::from_opts(opts)
+        .client_found_rows(true)
+        .into()
+}
+
+/// The lease as [`LEASE_TAKE`] takes its argument: whole microseconds, the unit `INTERVAL` takes
+/// without rounding the lease the settings asked for.
+fn lease_micros(lease: Duration) -> u64 {
+    u64::try_from(lease.as_micros()).unwrap_or(u64::MAX)
 }
 
 impl LockBackend for MysqlLock {
     type Session = Conn;
 
     fn lease_statements(&self) -> Vec<String> {
-        vec![self.lease_stmt.clone()]
+        vec![self.lease_stmt.clone(), LOCK_SESSION_UTC.to_string()]
     }
 
     async fn open(&mut self) -> Result<Conn> {
@@ -273,6 +365,16 @@ impl LockBackend for MysqlLock {
     }
 
     async fn beat(&mut self, conn: &mut Conn) -> Result<bool> {
+        if let Some(r) = &self.lease_row {
+            // No named lock to ask after (#569): the beat is the renew, one row write per beat,
+            // which is also the activity that keeps the session's `wait_timeout` from running out.
+            // 0 matched rows = the epoch moved, someone took the lease after ours ran out: the same
+            // verdict a lost named lock gives.
+            conn.exec_drop(LEASE_RENEW, (&r.instance_id, r.epoch))
+                .await
+                .context("lock session: lease renew")?;
+            return Ok(conn.affected_rows() == 1);
+        }
         conn.exec_drop(BEAT_PROBE, ())
             .await
             .context("lock session: keepalive")?;
@@ -284,7 +386,51 @@ impl LockBackend for MysqlLock {
     }
 
     async fn rejoin(&mut self, conn: &mut Conn, l: &Leadership, instance_id: &str) -> Result<()> {
+        if self.lease_row.is_some() {
+            // No named lock to take back: renewing the lease at our epoch is the way back. A renew
+            // that matches is ours again, however long the session was away, because nobody took
+            // the lease meanwhile; one that does not says somebody did.
+            let deadline = Some(self.stmt_deadline);
+            bounded(
+                deadline,
+                conn.exec_drop(LEASE_RENEW, (instance_id, l.epoch)),
+            )
+            .await?;
+            if conn.affected_rows() == 1 {
+                return Ok(());
+            }
+            let epoch = read_epoch(conn, instance_id, deadline).await?;
+            check_epoch(epoch.unwrap_or(0), l.epoch)?;
+            // Our epoch, yet no row matched: nothing was settled, so the next beat asks again.
+            return Err(lock_session_lost(
+                "the lease renew matched no row at our own epoch; retrying",
+            ));
+        }
         reacquire(conn, l, instance_id, Some(self.stmt_deadline)).await
+    }
+
+    fn named_lock(&self) -> bool {
+        self.lease_row.is_none()
+    }
+
+    async fn release(&mut self, conn: &mut Conn) {
+        let Some(r) = &self.lease_row else { return };
+        let given = bounded(
+            Some(self.stmt_deadline),
+            conn.exec_drop(LEASE_RELEASE, (&r.instance_id, r.epoch)),
+        )
+        .await;
+        match given {
+            Ok(()) if conn.affected_rows() == 1 => info!(
+                "leadership lease released (epoch {}): a standby takes over at its next beat",
+                r.epoch
+            ),
+            Ok(()) => {}
+            // Not given back: the lease simply runs out, as it does for a lost node.
+            Err(e) => warn!(
+                "leadership lease not released ({e:#}): a standby takes over once it runs out"
+            ),
+        }
     }
 }
 
@@ -676,10 +822,11 @@ impl LockSession<MysqlLock> {
         // A lease that cannot outlive the beats that guard it would fence a healthy instance; the
         // validated numbers, not the ones handed in, are what the session then uses.
         let lease = Lease::new(lease.heartbeat, lease.lease, lease.beat_timeout)?;
+        let opts = lock_opts(opts);
         let mut backend = MysqlLock::new(opts.clone(), schema, instance_id, lease);
         let mut session = backend.open().await?;
         let setup = backend.lease_statements();
-        let Some(leadership) = acquire_with_setup(
+        let Some((leadership, named)) = acquire_with_setup(
             &mut session,
             &opts,
             schema,
@@ -687,11 +834,18 @@ impl LockSession<MysqlLock> {
             metrics,
             shutdown,
             &setup,
+            lease,
         )
         .await?
         else {
             return Ok(None);
         };
+        if !named {
+            backend.lease_row = Some(LeaseRow {
+                instance_id: instance_id.to_string(),
+                epoch: leadership.epoch,
+            });
+        }
         Ok(Some(LockSession {
             backend,
             session: Some(session),
@@ -739,6 +893,21 @@ impl<B: LockBackend> LockSession<B> {
         Ok(())
     }
 
+    /// Whether the server keeps a lock for this instance, or the lease row holds its leadership
+    /// because the server refused named locks (#569, [`LockBackend::named_lock`]).
+    pub fn named_lock(&self) -> bool {
+        self.backend.named_lock()
+    }
+
+    /// Gives leadership back at a clean stop ([`LockBackend::release`]), bounded by the beat
+    /// timeout like every statement on this session. A session already dropped by a failed beat
+    /// gives back nothing: the lease then runs out on its own.
+    pub async fn release(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            let _ = tokio::time::timeout(self.beat_timeout, self.backend.release(session)).await;
+        }
+    }
+
     /// A session that already holds the lock, on any backend: what `open` and
     /// `open_control_store` return once they have taken it, for the engine's lock-task tests to
     /// drive through the beat task with a scripted backend (#444).
@@ -763,6 +932,13 @@ impl<B: LockBackend> LockSession<B> {
 /// re-opened (`opts`) with the session statements `setup` — the lease [`LockSession::open`] gives
 /// the lock, so a connection opened after a blip has the same lease as the one it replaces: the
 /// database being away for a while is not a reason to exit.
+///
+/// The `bool` says whether a named lock is held. A server that refuses `GET_LOCK` outright
+/// ([`NAMED_LOCK_REFUSED`], #569) is not a reason to exit either: the named lock is skipped — one
+/// WARN, here, and `GET_LOCK` is not asked again — and leadership is the lease on the instance's
+/// `_lazyview_status` row instead ([`try_lease`]), tried at once and then once per beat while a
+/// live holder renews it: the same standing by, on the row rather than on a lock.
+#[allow(clippy::too_many_arguments)]
 async fn acquire_with_setup(
     conn: &mut Conn,
     opts: &Opts,
@@ -771,14 +947,35 @@ async fn acquire_with_setup(
     metrics: &Metrics,
     shutdown: &mut watch::Receiver<bool>,
     setup: &[String],
-) -> Result<Option<Leadership>> {
+    lease: Lease,
+) -> Result<Option<(Leadership, bool)>> {
     let name = lock_name(schema, instance_id);
     let mut logged = false;
+    let mut named = true;
+    // The epoch the lease was taken at; the named lock bumps it after the loop instead.
+    let mut taken = None;
     let mut wait = Duration::from_millis(250);
     loop {
-        match try_hold(conn, &name, None).await {
+        let attempt = if named {
+            try_hold(conn, &name, None).await
+        } else {
+            match try_lease(conn, instance_id, lease.lease).await {
+                Ok(Some(epoch)) => {
+                    taken = Some(epoch);
+                    Ok(Take::Held)
+                }
+                Ok(None) => Ok(Take::Busy),
+                Err(e) => lease_error(e),
+            }
+        };
+        match attempt {
             Ok(Take::Held) => break,
             Ok(Take::Busy) => {}
+            Err(e) if named && named_lock_refused(&e) => {
+                warn!("the lock server refused the leadership lock `{name}` ({e:#}): the named lock is skipped; this instance (LAZYVIEW_INSTANCE_ID={instance_id}) holds leadership by a lease on its `_lazyview_status` row instead: the fencing epoch, renewed every beat on the server's clock, which a standby takes over once a lease of {} ms has run out", lease.lease.as_millis());
+                named = false;
+                continue;
+            }
             Ok(Take::Lost(e)) => {
                 warn!("standby: lock connection lost ({e}); reconnecting");
                 metrics.beat();
@@ -800,8 +997,11 @@ async fn acquire_with_setup(
             logged = true;
         }
         metrics.beat();
+        // The lease is tried once per beat: a holder that stops renewing is replaced within the
+        // lease and one beat. The named lock keeps its own backoff.
+        let pause = if named { wait } else { lease.heartbeat };
         tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
+            _ = tokio::time::sleep(pause) => {}
             _ = shutdown.changed() => if *shutdown.borrow() { return Ok(None) },
         }
         wait = (wait * 2).min(Duration::from_secs(5));
@@ -810,11 +1010,17 @@ async fn acquire_with_setup(
     if logged {
         info!("took over as active instance");
     }
-    let epoch = bump_epoch(conn, instance_id).await?;
-    Ok(Some(Leadership {
-        lock_name: name,
-        epoch,
-    }))
+    let epoch = match taken {
+        Some(epoch) => epoch,
+        None => bump_epoch(conn, instance_id).await?,
+    };
+    Ok(Some((
+        Leadership {
+            lock_name: name,
+            epoch,
+        },
+        named,
+    )))
 }
 
 /// Tries to take the leadership lock on `conn` without waiting for it, sorted into the cases
@@ -828,6 +1034,12 @@ async fn try_hold(conn: &mut Conn, name: &str, deadline: Option<Duration>) -> Re
             .await
             .map_err(|_| lock_deadline("lock session: GET_LOCK did not answer in time"))?,
     };
+    take_of(got)
+}
+
+/// [`try_hold`]'s answer, sorted: what one `GET_LOCK` came back with, apart from the round-trip so
+/// a unit test can hand it every answer.
+fn take_of(got: std::result::Result<Option<Option<i64>>, mysql_async::Error>) -> Result<Take> {
     match got {
         Ok(got) if got.flatten() == Some(1) => Ok(Take::Held),
         Ok(_) => Ok(Take::Busy),
@@ -837,6 +1049,52 @@ async fn try_hold(conn: &mut Conn, name: &str, deadline: Option<Duration>) -> Re
             Ok(Take::Lost(e.into()))
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `e`, the error a `GET_LOCK` was answered with, is the server refusing named locks as a
+/// policy ([`NAMED_LOCK_REFUSED`]) — decided on the server's error code alone, never on its name or
+/// version, so any server that answers the same way gets the same fallback. Every other error is
+/// what it was before (#569): fatal at the start, because the server refused this lock for a reason
+/// the epoch cannot stand in for.
+fn named_lock_refused(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref::<mysql_async::Error>(),
+        Some(mysql_async::Error::Server(s)) if s.code == NAMED_LOCK_REFUSED
+    )
+}
+
+/// One try at the lease row on a server that refuses named locks (#569): makes the row if the
+/// instance has none yet ([`LEASE_SEED`]), then takes the lease if it ran out ([`LEASE_TAKE`]).
+/// `Some(epoch)` = ours now, at that epoch; `None` = a live holder renewed it within the lease.
+/// Two autocommit row writes per try, and a try is once per beat while standing by.
+async fn try_lease(
+    conn: &mut Conn,
+    instance_id: &str,
+    lease: Duration,
+) -> std::result::Result<Option<u64>, mysql_async::Error> {
+    conn.exec_drop(LEASE_SEED, (instance_id,)).await?;
+    conn.exec_drop(LEASE_TAKE, (instance_id, lease_micros(lease)))
+        .await?;
+    if conn.affected_rows() == 0 {
+        return Ok(None);
+    }
+    match conn.last_insert_id() {
+        Some(epoch) => Ok(Some(epoch)),
+        // The OK packet carries what `LAST_INSERT_ID(expr)` set; a driver that dropped it still
+        // has the session's own copy, which no other session can move.
+        None => conn.query_first("SELECT LAST_INSERT_ID()").await,
+    }
+}
+
+/// What a failed lease statement means, sorted like [`take_of`]: a session to replace, a race for
+/// the row this session lost ([`LEASE_RACE_LOST`]: another candidate, or another member, wrote it
+/// first — standing by is right, and the next beat reads who won), or an error waiting will not fix.
+fn lease_error(e: mysql_async::Error) -> Result<Take> {
+    match e {
+        e @ (mysql_async::Error::Io(_) | mysql_async::Error::Driver(_)) => Ok(Take::Lost(e.into())),
+        mysql_async::Error::Server(s) if s.code == LEASE_RACE_LOST => Ok(Take::Busy),
+        e => Err(e.into()),
     }
 }
 
@@ -924,12 +1182,7 @@ async fn bump_epoch(conn: &mut Conn, instance_id: &str) -> Result<u64> {
             (instance_id,),
         )
         .await?;
-        let epoch: Option<u64> = conn
-            .exec_first(
-                "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?",
-                (instance_id,),
-            )
-            .await?;
+        let epoch: Option<u64> = conn.exec_first(EPOCH_OF, (instance_id,)).await?;
         Ok(epoch.unwrap_or(1))
     }
     .await;
@@ -967,14 +1220,7 @@ pub async fn reacquire(
     .await?;
     // Read our epoch back either way: it is what tells a takeover (fence) from our own previous
     // session still holding the lock under a lease that has not expired yet (stay `Uncertain`).
-    let epoch: Option<u64> = bounded(
-        deadline,
-        conn.exec_first(
-            "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?",
-            (instance_id,),
-        ),
-    )
-    .await?;
+    let epoch = read_epoch(conn, instance_id, deadline).await?;
     if epoch != Some(l.epoch) {
         // The epoch moved while we were away: another instance bumped it and took the lock. This
         // one is the replaced one and must stop (a definitive verdict, not a deferral).
@@ -994,6 +1240,16 @@ pub async fn reacquire(
         )));
     }
     Ok(())
+}
+
+/// The fencing epoch of `instance_id` as the status row has it now ([`EPOCH_OF`]), under the lock
+/// session's `deadline`: `None` when there is no row.
+async fn read_epoch(
+    conn: &mut Conn,
+    instance_id: &str,
+    deadline: Option<Duration>,
+) -> Result<Option<u64>> {
+    bounded(deadline, conn.exec_first(EPOCH_OF, (instance_id,))).await
 }
 
 #[cfg(test)]
@@ -1129,10 +1385,149 @@ mod tests {
         );
         assert_eq!(
             b.lease_statements(),
-            ["SET SESSION wait_timeout = 20".to_string()]
+            [
+                "SET SESSION wait_timeout = 20".to_string(),
+                "SET SESSION time_zone = '+00:00'".to_string()
+            ]
         );
         // The lock name is the one `acquire_with_setup` takes: schema + instance, hashed.
         assert_eq!(b.name, lock_name("testdb", "default"));
+        // A backend starts on the named lock; only a refused `GET_LOCK` moves it to the epoch.
+        assert!(b.named_lock());
+        assert_eq!(
+            EPOCH_OF,
+            "SELECT `epoch` FROM `_lazyview_status` WHERE `instance_id` = ?"
+        );
+    }
+
+    /// What the start does with each answer to `GET_LOCK` (#569): ours, someone else's, a session to
+    /// replace — and the server refusing named locks as a policy, ERROR 1105 (what Percona XtraDB
+    /// Cluster's default `pxc_strict_mode=ENFORCING` answers), which skips the named lock instead of
+    /// stopping the engine. Every other server error stays fatal, exactly as before: the decision is
+    /// the error code, not the server's name, and not "any refusal".
+    #[test]
+    fn get_lock_refused_by_policy_skips_the_named_lock_and_nothing_else_does() {
+        fn server(code: u16, message: &str) -> mysql_async::Error {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: message.to_string(),
+                state: "HY000".to_string(),
+            })
+        }
+        assert!(matches!(take_of(Ok(Some(Some(1)))), Ok(Take::Held)));
+        assert!(matches!(take_of(Ok(Some(Some(0)))), Ok(Take::Busy)));
+        assert!(matches!(take_of(Ok(Some(None))), Ok(Take::Busy)));
+        let lost = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "gone");
+        assert!(matches!(take_of(Err(lost.into())), Ok(Take::Lost(_))));
+
+        let refused = take_of(Err(server(
+            1105,
+            "Percona-XtraDB-Cluster prohibits use of GET_LOCK with pxc_strict_mode = ENFORCING",
+        )))
+        .err()
+        .expect("a refusal is not a lock");
+        assert!(named_lock_refused(&refused), "{refused:#}");
+        // Any wording: the server's code decides, not its message or its product.
+        let refused = take_of(Err(server(1105, "named locks are disabled here")))
+            .err()
+            .expect("a refusal is not a lock");
+        assert!(named_lock_refused(&refused), "{refused:#}");
+
+        // Every other answer the server refuses the lock with stays the fatal error it was:
+        // missing rights, a lock name the server will not take, a killed statement.
+        for (code, message) in [
+            (1044, "Access denied for user 'lv'@'%' to database 'lvtest'"),
+            (3057, "Incorrect user-level lock name 'x'."),
+            (1317, "Query execution was interrupted"),
+        ] {
+            let e = take_of(Err(server(code, message)))
+                .err()
+                .unwrap_or_else(|| panic!("{code} is an error"));
+            assert!(!named_lock_refused(&e), "{code}: {e:#}");
+            assert!(e.to_string().contains(message), "{code}: {e:#}");
+        }
+        // A refusal is a server answer: the same code from anywhere else is not one.
+        assert!(!named_lock_refused(&anyhow!(
+            "ERROR 1105 (HY000): text only"
+        )));
+    }
+
+    /// The lease on a server that refuses named locks (#569), as the server is asked: a candidate
+    /// takes the row only once it has gone a whole lease without a renew, on the server's own
+    /// `NOW(3)`, and moves the epoch as it does; a holder renews and releases only the row that still
+    /// carries its own epoch, so a replaced holder can neither keep nor give back the new one's lease.
+    #[test]
+    fn the_lease_is_taken_only_when_run_out_and_kept_only_at_our_epoch() {
+        // Take: the run-out condition on the server's clock, in the lease's own microseconds, and
+        // the new epoch handed back by the statement itself.
+        assert!(
+            LEASE_TAKE.contains(
+                "WHERE `instance_id` = ? AND `updated_at` < NOW(3) - INTERVAL ? MICROSECOND"
+            ),
+            "{LEASE_TAKE}"
+        );
+        assert!(
+            LEASE_TAKE.contains("SET `epoch` = LAST_INSERT_ID(`epoch` + 1), `updated_at` = NOW(3)"),
+            "{LEASE_TAKE}"
+        );
+        assert_eq!(lease_micros(Duration::from_millis(20_000)), 20_000_000);
+        assert_eq!(lease_micros(Duration::from_millis(4_001)), 4_001_000);
+        // Renew and release: our epoch, nothing else, decides.
+        for (what, stmt) in [("renew", LEASE_RENEW), ("release", LEASE_RELEASE)] {
+            assert!(
+                stmt.starts_with("UPDATE `_lazyview_status` SET `updated_at` = ")
+                    && stmt.ends_with(" WHERE `instance_id` = ? AND `epoch` = ?"),
+                "{what}: {stmt}"
+            );
+        }
+        assert!(
+            LEASE_RENEW.contains("`updated_at` = NOW(3) WHERE"),
+            "{LEASE_RENEW}"
+        );
+        // A released row and a new row are run out at once: the smallest TIMESTAMP, in the UTC the
+        // lock session reads times in.
+        const RELEASED: &str = "1970-01-01 00:00:01";
+        assert!(
+            LEASE_RELEASE.contains(&format!("`updated_at` = '{RELEASED}'")),
+            "{LEASE_RELEASE}"
+        );
+        assert!(
+            LEASE_SEED.starts_with("INSERT IGNORE INTO `_lazyview_status`")
+                && LEASE_SEED.ends_with(&format!("VALUES (?, '', 0, 0, '{RELEASED}')")),
+            "{LEASE_SEED}"
+        );
+        assert_eq!(LOCK_SESSION_UTC, "SET SESSION time_zone = '+00:00'");
+        // A renew is read as matched rows, so a renew in the same millisecond as the holder's own
+        // position write still counts as ours.
+        let o = lock_opts(Opts::from_url("mysql://u:p@127.0.0.1:3306/db").unwrap());
+        assert!(o.client_found_rows());
+        assert_eq!(
+            o.db_name(),
+            Some("db"),
+            "the caller's options, only that flag added"
+        );
+    }
+
+    /// How a failed lease statement is read: a dead session is replaced, a race for the row this
+    /// session lost (a Galera / PXC certification conflict, or a deadlock with the other candidate)
+    /// is standing by, and every other server error stops the start as it always did.
+    #[test]
+    fn a_lost_race_for_the_lease_is_standing_by_and_other_errors_stay_fatal() {
+        fn server(code: u16) -> mysql_async::Error {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: format!("error {code}"),
+                state: "HY000".to_string(),
+            })
+        }
+        let lost = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "gone");
+        assert!(matches!(lease_error(lost.into()), Ok(Take::Lost(_))));
+        assert!(matches!(lease_error(server(1213)), Ok(Take::Busy)));
+        // Missing rights, a missing table, a refused write: not a race, and waiting will not help.
+        for code in [1142, 1146, 1105] {
+            let e = lease_error(server(code)).err().expect("fatal");
+            assert!(e.to_string().contains(&format!("error {code}")), "{e:#}");
+        }
     }
 
     /// A row of one number: the PostgreSQL backend asks it only on the way in (`bump`) and on the
