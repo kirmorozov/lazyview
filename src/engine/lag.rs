@@ -2476,10 +2476,19 @@ impl Engine {
                      `all` debt is `lag_build`'s, never a refresh (guard R1)",
                     g.name, g.t
                 );
+                // The retry starts here: its claim clears the re-fed marks, so what it reads
+                // from now on it writes (#214; feeds after this moment post again).
+                if let Some(lg) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
+                    if let Some(g0) = lg.lag.get_mut(&g.t) {
+                        g0.clear_posted();
+                    }
+                    lg.reads_alone(&g.t);
+                }
                 if g.plan.branches.is_some() {
                     // A synthetic plan cannot become an ordinary supervisor job. Run its
                     // branch-scoped refresh through the same executor as the sequential retry,
-                    // then fold the result through `lag_end`.
+                    // then fold the result through `lag_end`. The claim above has already cleared
+                    // the overlapping posted marks, just as it does for an ordinary retry.
                     let result = self
                         .refresh(
                             i,
@@ -2494,14 +2503,6 @@ impl Engine {
                         .await;
                     self.lag_end(g, result).await;
                     continue;
-                }
-                // The retry starts here: its claim clears the re-fed marks, so what it reads
-                // from now on it writes (#214; feeds after this moment post again).
-                if let Some(lg) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
-                    if let Some(g0) = lg.lag.get_mut(&g.t) {
-                        g0.clear_posted();
-                    }
-                    lg.reads_alone(&g.t);
                 }
                 // The claim gets its identity here, with the task: the fold of this retry's
                 // result frees only the handle carrying this id, so a result that arrives after a
