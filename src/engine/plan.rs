@@ -4,7 +4,9 @@ use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{ImageMap, Position};
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::*;
-use crate::engine::{BuildKind, CaseClash, PlanTimedOut, RouteKind, RouteT, Version, WaitingFor};
+use crate::engine::{
+    BuildKind, CaseClash, PlanTimedOut, ReadCheck, RouteKind, RouteT, Version, WaitingFor,
+};
 use crate::meta::{self, SOURCE_TARGET};
 use crate::metrics::Metrics;
 use crate::source;
@@ -95,6 +97,22 @@ impl Engine {
         own_def: Option<u64>,
         pinned: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> Result<ViewPlan> {
+        let (plan, _) = self
+            .plan_and_read(definition, targets, own_def, pinned)
+            .await?;
+        Ok(plan)
+    }
+
+    /// [`Self::parse_and_plan`], with the analyzer's reading the plan was made from: what the
+    /// first build of the plan compares with the server's ([`ReadCheck`], the planning of a slot
+    /// and its re-plans).
+    pub(super) async fn plan_and_read(
+        &mut self,
+        definition: &str,
+        targets: &[String],
+        own_def: Option<u64>,
+        pinned: &HashMap<TableRef, Arc<TableInfo>>,
+    ) -> Result<(ViewPlan, ReadCheck)> {
         let mut parsed = analyze::parse_definition(definition)?;
         // Names are matched as this source matches them (its `lower_case_table_names`, its CTE
         // rule): the tables loaded below are the ones the analyzer then resolves (#979, #980).
@@ -319,6 +337,7 @@ impl Engine {
                 infos.insert(t, info);
             }
         }
+        let tables = infos.clone();
         let plan = self.plan_bounded(definition, &parsed, infos).await?;
         // Why each cascade the view rebuilds on cannot be traced (the analyzer's reason).
         let mut reasons: Vec<String> = plan
@@ -348,7 +367,7 @@ impl Engine {
         if !reasons.is_empty() && plan.is_incremental() {
             warn!(view = %plan.name, reasons = %reasons.join("; "), "reads a child of a cascading foreign key whose units cannot be derived from the parent; parent deletes/updates trigger an online rebuild");
         }
-        Ok(plan)
+        Ok((plan, ReadCheck::new(parsed, tables)))
     }
 
     /// Plans off the loop's thread, within `LAZYVIEW_PLAN_TIMEOUT_MS`: a definition that plans
@@ -519,7 +538,7 @@ impl Engine {
     ) -> Result<Option<Arc<ViewPlan>>> {
         let id = d.id;
         let plan = match self
-            .parse_and_plan(
+            .plan_and_read(
                 &d.effective_definition(),
                 &d.targets,
                 Some(id),
@@ -527,7 +546,10 @@ impl Engine {
             )
             .await
         {
-            Ok(p) => Arc::new(p),
+            Ok((p, read)) => {
+                self.slots[idx].read_check = Some(Arc::new(read));
+                Arc::new(p)
+            }
             Err(e) => {
                 self.plan_failed(idx, &e).await;
                 return Ok(None);
@@ -705,11 +727,12 @@ impl Engine {
         self.slots[i].replan_after = false;
         self.rebuild_routes();
         match self
-            .parse_and_plan(&def, &targets, Some(id), &HashMap::new())
+            .plan_and_read(&def, &targets, Some(id), &HashMap::new())
             .await
         {
-            Ok(plan) => {
+            Ok((plan, read)) => {
                 let plan = Arc::new(plan);
+                self.slots[i].read_check = Some(Arc::new(read));
                 self.slots[i].last_plan = Some(plan.clone());
                 self.slots[i].last_plan_head = self.catalog_head().await?;
                 self.slots[i].waiting = None;

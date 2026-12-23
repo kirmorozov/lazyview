@@ -12,7 +12,7 @@ use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::{self, SweepRound};
 use crate::engine::*;
 use crate::engine::{
-    BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, Refreshed, RoundDebt,
+    BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, ReadDiffers, Refreshed, RoundDebt,
 };
 use crate::lookback::Lookback;
 use crate::meta;
@@ -193,6 +193,13 @@ impl Engine {
             .map(|l| l.frozen)
             .unwrap_or(false);
         self.rebuild_routes();
+        // A definition the server reads differently (the build's read check) does not heal on a
+        // backoff: its one ERROR, and nothing plans it again until the definition changes or a
+        // DDL on a table it reads re-plans it (the rule of the plan's own refusals, `plan_failed`).
+        if e.downcast_ref::<ReadDiffers>().is_some() {
+            self.slot_error(i, &e).await;
+            return;
+        }
         if self.retry_is_enough(i, &e) {
             // The retry is what this view is still waiting for, so the floor the failed build held
             // at its read stays where it was until a build started at or after it swaps in
