@@ -1510,6 +1510,7 @@ impl Engine {
                     &g.name,
                     &mut g.look,
                     None,
+                    false,
                 )
                 .await;
             self.lag_end(g, r).await;
@@ -2421,7 +2422,7 @@ impl Engine {
                         Some(Ok(mut p)) => {
                             let out = run_pending(&sup, &mut p).await;
                             metrics.beat();
-                            finish_refresh(&mut g.dirty, p, out)
+                            finish_refresh(&mut g.dirty, p, out, false)
                         }
                         Some(Err(e)) => Err(e),
                         None => Ok(Refreshed::default()),

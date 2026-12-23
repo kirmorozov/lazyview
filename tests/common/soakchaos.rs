@@ -1703,7 +1703,9 @@ mod tests {
         use std::io::Write as _;
         let dir = crate::common::logs_root();
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(format!("builds-{}.log", std::process::id()));
+        // Suite containers can share both the logs root and the pid, so each run needs its own id.
+        let run_id = rand::random::<u64>();
+        let path = dir.join(format!("builds-{}-{run_id}.log", std::process::id()));
         let mut log = std::fs::File::create(&path).unwrap();
         let line = |what: &str, view: &str| {
             format!("2026-12-17T06:30:31Z  INFO lazyview::engine::build: {what} view={view} targets=source\n")
