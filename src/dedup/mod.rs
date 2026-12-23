@@ -1262,7 +1262,7 @@ mod tests {
     }
 
     /// An item that makes an accidental clone or `Vec::contains` walk visible to a test.
-    #[derive(Debug, Hash)]
+    #[derive(Debug)]
     struct CountedItem(usize);
 
     impl Clone for CountedItem {
@@ -1280,6 +1280,12 @@ mod tests {
     }
 
     impl Eq for CountedItem {}
+
+    impl std::hash::Hash for CountedItem {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            std::hash::Hash::hash(&self.0, state);
+        }
+    }
 
     fn reset_counted_item_work() {
         ITEM_CLONES.with(|n| n.set(0));
