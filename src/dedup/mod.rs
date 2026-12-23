@@ -2027,9 +2027,11 @@ mod tests {
         assert_eq!(core.pinned(t), None, "nothing pins once all is done");
     }
 
-    /// A whole-chunk retry moves the running item vector. Count clones and equality checks on the
-    /// completion call itself at 1k and 10k items: both must stay zero, so neither a chunk clone nor
-    /// the old `items.contains` nested scan can return unnoticed.
+    /// A whole-chunk retry moves the running item vector. Counted on the completion call itself at
+    /// 1k and 10k items: zero clones (the old `copy.items.clone()` made n), and equality checks
+    /// bounded by n. The only comparisons left are the pending item set's hash probes on a tag
+    /// collision as each moved item goes back in (expected O(1) per item, seed-dependent, so a bound
+    /// and not an exact count); a `Vec::contains` walk over the chunk would make about n²/2.
     #[test]
     fn retry_all_moves_items_without_clone_or_nested_scan() {
         for n in [1_000usize, 10_000] {
@@ -2059,10 +2061,11 @@ mod tests {
                 core.complete(job.id, JobResult::failed(None)),
                 Completed::Done
             );
-            assert_eq!(
-                counted_item_work(),
-                (0, 0),
-                "retry_all cloned or compared items at {n} items"
+            let (clones, comparisons) = counted_item_work();
+            assert_eq!(clones, 0, "retry_all cloned items at {n} items");
+            assert!(
+                comparisons <= n,
+                "retry_all compared items {comparisons} times at {n} items"
             );
             assert_eq!(core.pending(t), 2 * n, "ids and items are owed again");
             let stats = core.take_stats(t);
@@ -2071,6 +2074,45 @@ mod tests {
                 (n as u64, n as u64),
                 "the retry counters describe the moved chunk"
             );
+        }
+    }
+
+    /// The whole-chunk retry's hop pass, at 1k and 10k hop items: one visit per moved item forgets
+    /// each taken link (no `contains` against a cloned retry list), so nothing stays in flight and
+    /// every item is owed again.
+    #[test]
+    fn retry_all_forgets_every_taken_hop_at_two_sizes() {
+        for n in [1_000usize, 10_000] {
+            let mut core = core();
+            let mut s = spec(vec![testkit::plan(VIEW_HOP)]);
+            s.schedule = Schedule::immediate(n, n);
+            let t = core.add_target(s).unwrap();
+            let h = (0..16u32)
+                .map(HopId)
+                .find(|h| core.hops.plan(*h).is_some())
+                .expect("the join has one hop");
+            let ls = core.source(&links_ref(), None).unwrap();
+            for v in 0..n as i64 {
+                core.row(
+                    &ls,
+                    None,
+                    Some(RowImage::Binlog(&testkit::row(&[Some(v), Some(v)]))),
+                );
+            }
+            let now = Instant::now();
+            core.commit(1, true, now);
+            let jobs = core.due(now);
+            assert_eq!(jobs.len(), 1, "one chunk at {n} hop items");
+            assert_eq!(flush_items(&jobs[0]).len(), n, "one item per link value");
+            assert_eq!(core.hops.in_flight(h), n, "every link is taken");
+            let owed = core.pending(t);
+            assert_eq!(
+                core.complete(jobs[0].id, JobResult::failed(None)),
+                Completed::Done
+            );
+            assert_eq!(core.hops.in_flight(h), 0, "every taken link is forgotten at {n}");
+            assert_eq!(core.pending(t), owed, "the whole chunk is owed again at {n}");
+            assert_eq!(core.take_stats(t).items_retried, n as u64);
         }
     }
 
