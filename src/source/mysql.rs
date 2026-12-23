@@ -281,6 +281,12 @@ pub(crate) enum CommitStep {
 /// ([`crate::source::FenceState`]) belong to the engine; the WARN texts name the caller's
 /// `fallback` wait. `Err` is a transient connection failure (the caller heals and retries); a
 /// ruled-out fence caches why and answers [`CommitStep::RuledOut`].
+///
+/// Cost (per fence attempt, i.e. per flush): one query (commit) with the probe cached, or four
+/// or five queries (probe / commit, including table creation when needed) on the first successful
+/// attempt; one Position clone (the binlog file name) on success; no allocation sized by rows or
+/// events. The probe is cached once per connection. The file-name clone can be avoided on later
+/// successes by using `Position::clone_from` to reuse an existing buffer; this change is comment-only.
 pub(crate) async fn commit_order(
     conn: &mut Conn,
     boundary: &crate::source::Position,
