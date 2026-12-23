@@ -123,12 +123,16 @@ impl Version {
 impl Lag {
     /// Hands this entry one refresh it was not written by, by reference ([`hand_kept_keys`]): as #214's
     /// re-fed marks, and where `owed` as its debt too. Cost: an `Arc` clone, a push and two adds.
+    /// The aggregate update itself is O(1), with no allocation; its full recount is debug-only.
     fn feed(&mut self, f: &Arc<Fed>, owed: bool) {
+        #[cfg(test)]
+        crate::metrics::work::unfolded_update();
         self.fed.posted_bytes += f.bytes;
         if owed {
             self.fed.owed_bytes += f.bytes;
         }
         self.fed.refreshes.push((Arc::clone(f), owed));
+        self.fed.debug_assert_sums();
     }
 
     /// Copies the refreshes this entry was handed by reference ([`Lag::fed`]) into its own sets, so
@@ -148,7 +152,14 @@ impl Lag {
     /// [`Self::settle`]; with `posted` false, only into the debt: the re-fed marks are about to be
     /// cleared ([`Self::clear_posted`]), and copying into them would be thrown away.
     fn fold(&mut self, posted: bool) {
-        for (f, owed) in std::mem::take(&mut self.fed).refreshes {
+        self.fed.debug_assert_sums();
+        for (f, owed) in self.fed.refreshes.drain(..) {
+            self.fed.posted_bytes -= f.bytes;
+            if owed {
+                self.fed.owed_bytes -= f.bytes;
+            }
+            #[cfg(test)]
+            crate::metrics::work::unfolded_update();
             if !(owed || posted) {
                 continue;
             }
@@ -181,6 +192,10 @@ impl Lag {
                 }
             }
         }
+        // A fold releases the vector as well as its items, as `mem::take` did before the sums were
+        // maintained item by item. No capacity is retained after the unfolded set is empty.
+        self.fed.refreshes = Vec::new();
+        self.fed.debug_assert_sums();
     }
 
     /// The ids this entry is owed, from the sizes of its sets and of the refreshes it holds by
@@ -203,7 +218,7 @@ impl Lag {
     /// What this target is owed is the whole view from here on, and no list of keys beside it: the
     /// streamed build that pays it ([`Engine::lag_build`]) writes every row.
     pub(super) fn owe_whole_view(&mut self) {
-        self.fed = Unfolded::default();
+        self.fed.clear();
         self.units = UnitSet::default();
         self.partial.clear();
         self.clear_posted();
@@ -516,6 +531,32 @@ pub(super) struct Unfolded {
     /// What they count for at their sizes, summed: as the debt, and as the marks.
     owed_bytes: usize,
     posted_bytes: usize,
+}
+
+impl Unfolded {
+    /// Drops every unfolded refresh and both running sums. The old vector is released, not just
+    /// cleared, so a shed or released target does not retain its hand-off capacity.
+    fn clear(&mut self) {
+        self.debug_assert_sums();
+        *self = Self::default();
+        self.debug_assert_sums();
+    }
+
+    /// Checks both running sums against a full recount of the refreshes. The recount is compiled
+    /// only for debug assertions; release builds keep the O(1) aggregate reads.
+    fn debug_assert_sums(&self) {
+        #[cfg(debug_assertions)]
+        {
+            let (posted_bytes, owed_bytes) =
+                self.refreshes
+                    .iter()
+                    .fold((0usize, 0usize), |(posted, owed), (f, is_owed)| {
+                        (posted + f.bytes, owed + if *is_owed { f.bytes } else { 0 })
+                    });
+            debug_assert_eq!(self.posted_bytes, posted_bytes, "posted byte sum");
+            debug_assert_eq!(self.owed_bytes, owed_bytes, "owed byte sum");
+        }
+    }
 }
 
 /// Adds `units` and `partial`, which stay where they are, to a behind target's own sets: a copy of
@@ -2075,7 +2116,7 @@ impl Engine {
         g.posted = UnitSet::default();
         g.posted_partial = Vec::new();
         g.posted_all = false;
-        g.fed = Unfolded::default();
+        g.fed.clear();
         g.shed = true;
         if held > 0 {
             Metrics::add(&self.metrics.lag_targets_released, 1);
@@ -4992,6 +5033,89 @@ pub(super) mod tests {
         let g = l.lag.get_mut("a").expect("still owed");
         g.settle();
         assert_eq!((g.units.len(), g.posted.len()), (SIZE, SIZE));
+    }
+
+    /// The two running byte sums of an unfolded entry are exact through feeds, both fold modes and
+    /// a drop. At 1 000 and 10 000 refreshes the counted feed and removal work is one operation per
+    /// item at both sizes; the debug recount does not enter that counter.
+    #[test]
+    pub(crate) fn unfolded_byte_sums_keep_constant_counted_work() {
+        fn full(g: &Lag) -> (usize, usize) {
+            g.fed
+                .refreshes
+                .iter()
+                .fold((0usize, 0usize), |(posted, owed), (f, is_owed)| {
+                    (posted + f.bytes, owed + if *is_owed { f.bytes } else { 0 })
+                })
+        }
+        fn feed(g: &mut Lag, id: usize, owed: bool) {
+            let mut units = UnitSet::default();
+            units.insert_int(id as i64);
+            let mut partial = Vec::new();
+            let f = Fed::moved(&mut units, &mut partial);
+            g.feed(&f, owed);
+        }
+
+        let run = |size: usize| {
+            let mut g = lag(("binlog.000003", 42), false);
+            crate::metrics::work::take_unfolded_updates();
+            let mut feed_work = 0usize;
+            let mut removal_work = 0usize;
+            let mut from = 0;
+            while from < size {
+                let to = (from + 4).min(size);
+                crate::metrics::work::take_unfolded_updates();
+                for i in from..to {
+                    feed(&mut g, i, i % 3 != 0);
+                    assert_eq!(
+                        (g.fed.posted_bytes, g.fed.owed_bytes),
+                        full(&g),
+                        "after feed {i} at size {size}"
+                    );
+                }
+                feed_work += crate::metrics::work::take_unfolded_updates() as usize;
+                if to < size {
+                    crate::metrics::work::take_unfolded_updates();
+                    if (from / 4) % 2 == 0 {
+                        g.settle();
+                    } else {
+                        g.clear_posted();
+                    }
+                    removal_work += crate::metrics::work::take_unfolded_updates() as usize;
+                    assert_eq!(
+                        (g.fed.posted_bytes, g.fed.owed_bytes),
+                        full(&g),
+                        "after fold at size {size}"
+                    );
+                }
+                from = to;
+            }
+
+            // Check a non-empty final set as well as the empty set after its fold.
+            assert!(!g.fed.refreshes.is_empty());
+            crate::metrics::work::take_unfolded_updates();
+            g.settle();
+            removal_work += crate::metrics::work::take_unfolded_updates() as usize;
+            assert_eq!((g.fed.posted_bytes, g.fed.owed_bytes), full(&g));
+            assert_eq!((feed_work, removal_work), (size, size));
+
+            // The whole-view drop releases the same two sums and the refresh vector.
+            let mut dropped = lag(("binlog.000003", 42), false);
+            for i in 0..4 {
+                feed(&mut dropped, i, i % 2 == 0);
+            }
+            dropped.owe_whole_view();
+            assert_eq!(
+                (dropped.fed.posted_bytes, dropped.fed.owed_bytes),
+                full(&dropped)
+            );
+            assert!(dropped.fed.refreshes.is_empty());
+            (feed_work, removal_work)
+        };
+
+        for size in [1_000, 10_000] {
+            assert_eq!(run(size), (size, size), "{size} refreshes");
+        }
     }
 
     /// The cadence of the bound (R-01): what makes `housekeeping` ask `retry_lag` about a slot. It

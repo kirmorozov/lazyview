@@ -441,7 +441,7 @@ pub struct HeldGauge {
 /// Test-only counts of the work the code that holds bytes does, counted AT the site that does it —
 /// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614). A timer says this host was
 /// fast on the day it ran; these counts say what the code touches, whatever the size of what it
-/// could touch. Five of them, one per site whose work must not grow with what is held:
+/// could touch. Six of them, one per site whose work must not grow with what is held:
 ///
 /// * [`load`]: one read of a kind's aggregate ([`HeldGauge::held`]), which the keep site of a
 ///   cascade cache pays per kept child row (`crate::accumulate::cache_child`) — what a keep pays
@@ -458,7 +458,10 @@ pub struct HeldGauge {
 ///   `what_the_targets_left_out_keep_is_bounded_by_their_share_at_any_size`);
 /// * [`unit_copies`]: unit keys copied into the sets of a target that is behind, which the refresh
 ///   that went past it must not pay per target (`crate::engine::lag::hand_kept_keys`; pinned by
-///   `a_refresh_hands_its_units_to_the_targets_it_went_past_without_a_copy_at_any_size`).
+///   `a_refresh_hands_its_units_to_the_targets_it_went_past_without_a_copy_at_any_size`);
+/// * [`unfolded_update`]: one refresh fed to or removed from a target's unfolded byte aggregates
+///   (`crate::engine::lag::Lag::feed` and `Lag::fold`; pinned by
+///   `unfolded_byte_sums_keep_constant_counted_work`).
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
@@ -469,6 +472,7 @@ pub(crate) mod work {
         static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
         static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
         static UNIT_COPIES: Cell<u64> = const { Cell::new(0) };
+        static UNFOLDED_UPDATES: Cell<u64> = const { Cell::new(0) };
     }
 
     /// One load of a kind's aggregate, from the code that asks for it.
@@ -519,6 +523,16 @@ pub(crate) mod work {
     /// The unit keys copied on this thread since the last call.
     pub(crate) fn take_unit_copies() -> u64 {
         UNIT_COPIES.with(|v| v.replace(0))
+    }
+
+    /// One refresh fed to or removed from an unfolded byte aggregate.
+    pub(crate) fn unfolded_update() {
+        UNFOLDED_UPDATES.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The unfolded aggregate updates on this thread since the last call.
+    pub(crate) fn take_unfolded_updates() -> u64 {
+        UNFOLDED_UPDATES.with(|v| v.replace(0))
     }
 }
 
