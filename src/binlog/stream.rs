@@ -848,6 +848,12 @@ impl Tracker {
     /// keeps, so a skipped column has no entry at all. `Skip::omits` is the single
     /// generated-column predicate; cascade's positional fallback uses the same
     /// predicate through `Skip::NonVirtual` rather than a second catalog match.
+    /// Cost: at a TABLE_MAP shape reconciliation (never per row; an unchanged shape returns in
+    /// `set_image_maps` before this), each candidate layout walks `info.columns` O(catalog
+    /// columns) and collects a retained Vec; `ImageMap::new` then walks that Vec twice and
+    /// allocates its slot Arc and inverse Vec, all O(catalog columns). At most three candidates
+    /// are offered, and this function issues no query (the surrounding reconciliation's catalog
+    /// read is once per changed table shape).
     fn build_image_map(info: &crate::catalog::TableInfo, skip: Skip) -> ImageMap {
         let column_of_slot: Vec<u16> = info
             .columns

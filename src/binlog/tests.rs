@@ -1443,11 +1443,7 @@ fn decision_needs(len: usize) -> Vec<Vec<usize>> {
     needs.extend((0..len).map(|column| vec![column]));
     if len != 0 {
         needs.push((0..len).collect());
-        needs.push(if len == 1 {
-            vec![0]
-        } else {
-            vec![0, len - 1]
-        });
+        needs.push(if len == 1 { vec![0] } else { vec![0, len - 1] });
     }
     needs.sort();
     needs.dedup();
@@ -1597,6 +1593,38 @@ fn merge_base_and_unified_image_rules_answer_identically() {
     let mut differences = 0usize;
     let mut first_difference = None;
 
+    // The positional arm is independent of the reader's flavor. Exercise every possible
+    // shortening, including widths a compacting reader would refuse before the feed.
+    for info in &tables {
+        let needs = decision_needs(info.columns.len());
+        for width in 0..=info.columns.len() {
+            for need in &needs {
+                for unreadable in [false, true] {
+                    let row = decision_row(width, unreadable);
+                    let row = RowImage::Binlog(&row);
+                    let old = merge_base::readable(info, row, None, need.iter().copied());
+                    let new = cascade::readable(info, row, None, need.iter().copied());
+                    positional_combinations += 1;
+                    if old != new {
+                        differences += 1;
+                        first_difference.get_or_insert_with(|| {
+                            format!(
+                                "positional flavor-independent case: columns={:?}, width={width}, need={need:?}, unreadable={unreadable}, old={old:?}, new={new:?}",
+                                info.columns
+                                    .iter()
+                                    .map(|c| (c.invisible, c.generated.as_ref().map(|g| g.stored)))
+                                    .collect::<Vec<_>>()
+                            )
+                        });
+                    }
+                    let old_bool = old == crate::cascade::Readable::Yes;
+                    let new_bool = cascade::carries(info, row, need.iter().copied());
+                    assert_eq!(old_bool, new_bool, "the carries wrapper changed answer");
+                }
+            }
+        }
+    }
+
     for (flavor, version) in flavors {
         let layouts = image_layouts(flavor, version);
         match refused_layout(flavor, version) {
@@ -1608,35 +1636,6 @@ fn merge_base_and_unified_image_rules_answer_identically() {
         }
         for info in &tables {
             let needs = decision_needs(info.columns.len());
-            // The positional arm is independent of the reader's flavor. Exercise every possible
-            // shortening, including widths a compacting reader would refuse before the feed.
-            for width in 0..=info.columns.len() {
-                for need in &needs {
-                    for unreadable in [false, true] {
-                        let row = decision_row(width, unreadable);
-                        let row = RowImage::Binlog(&row);
-                        let old = merge_base::readable(&info, row, None, need.iter().copied());
-                        let new = cascade::readable(&info, row, None, need.iter().copied());
-                        positional_combinations += 1;
-                        if old != new {
-                            differences += 1;
-                            first_difference.get_or_insert_with(|| {
-                                format!(
-                                    "positional flavor-independent case: columns={:?}, width={width}, need={need:?}, unreadable={unreadable}, old={old:?}, new={new:?}",
-                                    info.columns
-                                        .iter()
-                                        .map(|c| (c.invisible, c.generated.as_ref().map(|g| g.stored)))
-                                        .collect::<Vec<_>>()
-                                )
-                            });
-                        }
-                        let old_bool = old == crate::cascade::Readable::Yes;
-                        let new_bool = cascade::carries(&info, row, need.iter().copied());
-                        assert_eq!(old_bool, new_bool, "the carries wrapper changed answer");
-                    }
-                }
-            }
-
             let mut tracker = Tracker::new(flavor, &pos("db-bin.000001", 4));
             tracker
                 .set_image_maps(key(), info, info.columns.len() as u64, layouts)
@@ -1663,18 +1662,10 @@ fn merge_base_and_unified_image_rules_answer_identically() {
                     for unreadable in [false, true] {
                         let row = decision_row(width, unreadable);
                         let row = RowImage::Binlog(&row);
-                        let old = merge_base::readable(
-                            info,
-                            row,
-                            image.as_ref(),
-                            need.iter().copied(),
-                        );
-                        let new = cascade::readable(
-                            info,
-                            row,
-                            image.as_ref(),
-                            need.iter().copied(),
-                        );
+                        let old =
+                            merge_base::readable(info, row, image.as_ref(), need.iter().copied());
+                        let new =
+                            cascade::readable(info, row, image.as_ref(), need.iter().copied());
                         mapped_combinations += 1;
                         if old != new {
                             differences += 1;

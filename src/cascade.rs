@@ -72,6 +72,9 @@ pub(crate) enum Readable {
 /// the shortening out: the server writes it into some images and not into others, so the image's
 /// length says nothing about which columns it holds. `Skip::NonVirtual` is the shared definition
 /// of that VIRTUAL-column predicate; the mapped reader uses it to build the same layout.
+/// Cost: once per unmapped row-side readability check, this walks `t.columns` at most once,
+/// bounded by the catalog schema column count, keeps only `virtuals` and `first`, allocates
+/// nothing, and issues no query; `Skip::NonVirtual::omits` is O(1) per column.
 fn provable_omission(t: &TableInfo, omitted: usize) -> Option<usize> {
     if omitted == 0 {
         return t.columns.len().checked_sub(1);
@@ -100,6 +103,9 @@ fn provable_omission(t: &TableInfo, omitted: usize) -> Option<usize> {
 /// partial JSON updates, the shape of every ordinary write — pays the one length comparison and
 /// one presence test per column read, as before. Since S1b the two tests are the ones every row
 /// shape answers ([`RowImage::readable_at`]), not a binlog row's own.
+/// Cost: exactly one no-map `readable` call per row side, with no additional walk, allocation,
+/// or query. The `need` iterator is bounded by the caller's route columns, and the catalog walk
+/// is bounded by `t.columns.len()`.
 pub fn carries(t: &TableInfo, r: RowImage<'_>, need: impl Iterator<Item = usize>) -> bool {
     readable(t, r, None, need) == Readable::Yes
 }
@@ -108,7 +114,13 @@ pub fn carries(t: &TableInfo, r: RowImage<'_>, need: impl Iterator<Item = usize>
 /// `carries`, verbatim. Under a map the image's width is the layout's own, so a row that is
 /// not as wide lost values (short), a needed column with no slot is the layout's (no slot), and
 /// a slot without a value is short — the rule `carries` applies to the catalog's positions.
-/// One length compare and one presence test per column read, as `carries` costs.
+/// Cost per row side:
+/// - no map: one `t.columns` walk (schema bound) plus at most one step per `need` item. Binlog
+///   `readable_at` is O(1); the Pg arm's existing tuple lookup is O(slot), bounded by that image
+///   width. No allocation or query.
+/// - ImageMap: one length check and at most one `slot_of` array lookup plus `readable_at` per
+///   needed item (O(needed), short-circuiting); slot storage is bounded by catalog width. No
+///   allocation or query in this function. `need` is bounded by the caller's plan route lists.
 pub(crate) fn readable(
     t: &TableInfo,
     r: RowImage<'_>,
@@ -503,6 +515,7 @@ impl Cache {
 /// `binlog::tests`. The `provable_omission` and `carries` bodies are verbatim from
 /// 807f9e8c; `readable` and `build_image_map` are the other sides of the same refactor.
 #[cfg(test)]
+#[rustfmt::skip]
 pub(crate) mod merge_base {
     use super::{ImageMap, Readable, RowImage, Skip, TableInfo};
 

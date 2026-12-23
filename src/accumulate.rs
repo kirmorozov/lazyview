@@ -1497,6 +1497,16 @@ fn feed_derived_cascade(
     after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
+    // Cost per parent event (old side, plus new side when present): `need` is a lazy chain over
+    // `parent_cols`, `pinned` and `partial_from_parent`, all plan-fixed, so it allocates no Vec.
+    // Readability walks the parent catalog (schema bound) without a map or only those needed
+    // positions with one; Pg's existing slot lookup is bounded by image width. The NoSlot check
+    // walks the same plan lists. Pinned matching walks each `Pinned::values` list (plan-fixed),
+    // and `push_once` scans `dirty.marks`/`holds`, bounded by the plan's pinned values; fresh
+    // marks/holds may allocate. Partial-unit handling walks `partial_from_parent` and each
+    // `pcols` list (plan-fixed), builds one boxed key per old/new side (plus datum bytes), and may
+    // grow `dirty.partial` and its hash sets. No SQL query is issued here; refresh queries are
+    // deferred to flush.
     // The parent columns the route reads: the key, the pinned ones, and the ones the partial
     // unit keys are made of, read on the layout the image is in ([`cascade::readable`]).
     // Built lazily per image read, as main passed it to `cascade::carries`: no allocation per
@@ -1602,6 +1612,15 @@ fn feed_mapped_cascade(
     after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
+    // Cost per parent event: up to two readability checks over `parent_cols` (the plan's key
+    // list; schema-bounded catalog walk without a map, O(parent_cols) with one). Building old/new
+    // keys walks `parent_cols` and allocates one boxed key per side (plus datum bytes). Gap helpers
+    // walk only the old/new FK bucket, bounded by the live kept-child count under that key (not a
+    // constant); `kept_under_new`'s nested walk is bounded by `child_cols` × `m.cols` (plan lists),
+    // and `expand` walks the returned rows and replays them through plan aliases/routes, allocating
+    // kept images/replay buffers per row. Cache access is by hash key, not a full cache scan;
+    // `cascade_budget_gap` is indexed by the plan's cascade count and `old.clone` is gap-only.
+    // No SQL query is issued here; naming and whole-view work are deferred to flush.
     // The route reads the parent's key, and nothing else of it — on the layout the image is in
     // ([`cascade::readable`]): a compacted parent image whose key has a slot is read, not charged.
     let read =
@@ -2430,6 +2449,15 @@ pub(crate) fn feed_map_with_image(
     let Some(m) = &c.map else {
         return Fed::Skipped;
     };
+    // Cost per child row side (before and after): the lazy `need` chain walks only `m.key`,
+    // `c.child_cols` and `m.cols` (plan-fixed), with `readable`'s schema-bounded no-map cost or
+    // O(needed) mapped cost and no iterator allocation. The slot checks walk those same plan lists;
+    // the update comparison walks `m.cols` and uses the existing slot-bounded row comparisons.
+    // `kept_mapped` walks the map's filters and their constant-value lists, key, FK and stored
+    // columns (all plan-fixed), and allocates the kept key and values Vec (plus datum bytes) per
+    // kept side; `old_key` may clone one boxed key. `cache_child` does old/new hash lookups and at
+    // most one entry/log update, with byte estimates bounded by that row's key/stored columns.
+    // No SQL query is issued here; seeding and refresh work are deferred.
     // #321, on every layout ([`cascade::readable`]): an image that cannot be read at a column the map
     // decides with (the session left it out of the image, or updated it as a partial JSON
     // diff) cannot say whether the map keeps the row at all (its key may be absent too, so it
