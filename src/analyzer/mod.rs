@@ -299,15 +299,16 @@ fn analyze_block(
 /// `def`): it must read the same base tables (CTE scoping applied on both sides) and, where the
 /// statement's output columns can be counted from it (`*` over base tables included), return as
 /// many columns. `Err` names the first difference; a canonical text the parser cannot read is
-/// not checked (its printing differs per flavor and version, it is a guard, not an input).
+/// not checked (its printing differs per flavor and version, it is a guard, not an input):
+/// `Ok(false)` then, `Ok(true)` when the two readings were compared.
 pub fn validate(
     def: &ParsedDef,
     canonical: &str,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
-) -> Result<()> {
-    let Some((server, _)) = source::parse_query(canonical) else {
-        return Ok(());
+) -> Result<bool> {
+    let Some(server) = source::parse_server_text(canonical) else {
+        return Ok(false);
     };
     let ours = referenced_tables(&def.query, default_schema);
     let theirs = referenced_tables(&server, default_schema);
@@ -374,7 +375,7 @@ pub fn validate(
             );
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether the statement uses anything the analyzer rewrites (otherwise the block planner sees

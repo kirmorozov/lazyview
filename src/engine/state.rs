@@ -708,7 +708,9 @@ impl Engine {
                 // change it was handed, so its stamp is the head it was fed to — one `u64` store
                 // per flush per view, never per event. A view with work kept, a build in flight,
                 // an error, or one waiting on an upstream or a blocked upstream keeps its older
-                // stamp, and its lag then grows with the time the source has been ahead.
+                // stamp, and its lag then grows with the time the source has been ahead. The
+                // settled bit also reaches `SourceClock::lag`: an unsettled view rounds a
+                // same-second age up to 1 instead of hiding pending work behind a zero.
                 let settled = pending == 0
                     && s.error.is_none()
                     && s.blocked.is_none()
@@ -720,7 +722,7 @@ impl Engine {
                 if settled && self.clock.fed_ts > s.applied_ts {
                     s.applied_ts = self.clock.fed_ts;
                 }
-                let source_lag_seconds = self.clock.lag(s.applied_ts);
+                let source_lag_seconds = self.clock.lag(s.applied_ts, settled);
                 crate::stats::Fold {
                     view: format!("{schema}.{}", s.name),
                     mode,

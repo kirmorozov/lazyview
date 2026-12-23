@@ -10,7 +10,7 @@ use crate::accumulate::{UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
-use crate::catalog::{Catalog, TableRef};
+use crate::catalog::{Catalog, TableInfo, TableRef};
 use crate::config::Config;
 use crate::coord;
 use crate::engine::indexes::decl_fingerprint;
@@ -29,7 +29,7 @@ use mysql_async::Opts;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -583,6 +583,10 @@ struct Slot {
     rebuild_ack: Option<u64>,
     /// Hash of the definition whose planning timed out: not planned again until it changes.
     plan_timed_out: Option<String>,
+    /// What a build of the slot's latest plan compares with the server's reading of the
+    /// definition ([`ReadCheck`]): set by each (re-)plan, carried by the builds that replace the
+    /// view's version until one has run it ([`Slot::read_check_for`]).
+    read_check: Option<Arc<ReadCheck>>,
     /// Refresh results and builds since the last hand-over to `/stats` (see `publish_stats`).
     stats: crate::stats::Flush,
     /// The source clock (`BinlogReader::event_ts`) of the newest change this view has applied:
@@ -1159,6 +1163,44 @@ impl std::fmt::Display for PlanTimedOut {
 }
 
 impl std::error::Error for PlanTimedOut {}
+
+/// The server reads a definition differently from the analyzer ([`build::check_reading`]): the
+/// view is refused — one ERROR naming the difference, nothing built — and not retried on a
+/// backoff. A change of the definition, or a DDL on a table it reads, plans it again.
+#[derive(Debug)]
+struct ReadDiffers(String);
+
+/// The analyzer's reading of a definition, kept from its plan for the build's definition read
+/// check ([`build::check_reading`]): the statement as parsed and the tables it was planned over
+/// (their columns count a `*`).
+struct ReadCheck {
+    def: analyze::ParsedDef,
+    tables: HashMap<TableRef, Arc<TableInfo>>,
+    /// Set by the build that compared the two readings, whatever the outcome it logged.
+    ran: AtomicBool,
+}
+
+impl ReadCheck {
+    fn new(def: analyze::ParsedDef, tables: HashMap<TableRef, Arc<TableInfo>>) -> Self {
+        Self {
+            def,
+            tables,
+            ran: AtomicBool::new(false),
+        }
+    }
+
+    fn ran(&self) -> bool {
+        self.ran.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Display for ReadDiffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadDiffers {}
 
 /// A state row as last written (see [`Engine::restore_state_rows`]).
 #[derive(Debug, Clone)]
@@ -1821,6 +1863,8 @@ struct SourceClock {
     /// reader take it away again. The engine's own writes (position saves, state rows,
     /// commit-fence rows, the views' own tables), rows of tables no view reads and rotations
     /// are not changes a view is behind on, whether they arrive while a flush runs or not.
+    /// This position proof does not replace the per-view settled predicate: `SourceClock::lag`
+    /// keeps the zero branch closed while that view still owes work (#561).
     at_head: bool,
     /// When the server last said its dump was empty (a heartbeat arrived), on the source's
     /// clock — whether or not that heartbeat proved the stream at the head. A view that has
@@ -2054,6 +2098,17 @@ struct PendingRefresh {
 }
 
 impl Slot {
+    /// The definition read check a build of this slot carries ([`ReadCheck`]): a build that
+    /// replaces the view's version (`new_version`) carries it until one of them has run it, so a
+    /// first build that failed before the check (its connection lost at the probe) leaves it to
+    /// its retry. A routine rebuild or a target's catch-up builds the version that was checked.
+    fn read_check_for(&mut self, new_version: bool) -> Option<Arc<ReadCheck>> {
+        if self.read_check.as_ref().is_some_and(|rc| rc.ran()) {
+            self.read_check = None;
+        }
+        self.read_check.clone().filter(|_| new_version)
+    }
+
     /// Whether the declaration `stmt` is recorded as failed on `target`.
     fn idx_failed_on(&self, target: &str, stmt: &str) -> bool {
         if self.idx_failed.is_empty() {
