@@ -10677,7 +10677,10 @@ fn chaos_selftest_floor_tail_owes_every_change_a_view_reads() {
             "CREATE TABLE items (id INT PRIMARY KEY)",
         ),
         ("CREATE DATABASE `lvt_s3`", "CREATE DATABASE `lvt_s3`"),
-        ("use `lvt_s`; UPDATE items SET n = 1", "UPDATE items SET n = 1"),
+        (
+            "use `lvt_s`; UPDATE items SET n = 1",
+            "UPDATE items SET n = 1",
+        ),
     ] {
         assert_eq!(tail("Query", q), TailEvent::Unread(text), "{q}");
     }
