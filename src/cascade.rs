@@ -30,10 +30,11 @@ use sqlparser::ast::{
 
 use crate::analyze::{follow, int_sql, qident, CascadeRoute, ConstFilter};
 use crate::analyzer::{binary, cast, is_in, number, table_factor};
-use crate::binlog::Position;
+use crate::binlog::{ImageMap, Position};
 use crate::catalog::{ColKind, Column, TableInfo};
 use crate::datum::{Datum, Key, RowImage};
 use crate::dialect::text;
+use crate::source::Skip;
 
 /// A child row as a cascade map keeps it: its FK value and, per stored column (`MapPlan::cols`),
 /// the datum its image carried (`None`: not in the image). `complete`: every column the map
@@ -46,19 +47,40 @@ pub struct KeptRow {
     pub complete: bool,
 }
 
+/// What a cascade feed can read of one image at the columns it decides with. Ordered by what
+/// each answer costs, so the worse of two images is their `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Readable {
+    /// Every needed column stands in the image, as a value.
+    Yes,
+    /// The layout the server compacted the image into has no slot for a needed column: a fact
+    /// of the layout, the same for every row of it, and refused at plan time where it is
+    /// permanent (`Dedup::map_refusal`). Not a short image, so #321's counter is not charged.
+    NoSlot,
+    /// The source wrote less than the image's layout holds at a needed column — a session's
+    /// non-FULL `binlog_row_image`, or a partial JSON diff whose value is not in the event:
+    /// #321's counted short image, whatever the layout.
+    Short,
+}
+
 /// The highest column index an image `omitted` columns shorter than `t` can still be read at,
 /// or `None` when the shortening is not one the catalog can account for.
 ///
-/// A row event that omits a column leaves no hole in its image: it shortens it, so the values of
-/// the columns it does carry stand in table order from slot 0 and no column of a shorter image
-/// can be told absent by looking at it. The one shortening the catalog can prove without the
-/// event is a table's VIRTUAL generated columns: neither server family writes them to an UPDATE
-/// or DELETE image (issue #7), no route reads one (the planner inlines it into its base columns,
-/// [`crate::catalog::Column::exact_key`]), and a VIRTUAL column can be neither updated nor
-/// indexed, so no image can carry one in place of a real column and the columns before the first
-/// of them are all present, in order, at their own index. A STORED column rules the shortening
-/// out: the server writes it into some images and not into others, so the image's length says
-/// nothing about which columns it holds.
+/// This is the positional fallback for an image the reader did not reconcile into an
+/// [`ImageMap`]. A row event that omits a column leaves no hole in its image: it shortens it, so
+/// the values of the columns it does carry stand in table order from slot 0 and no column of a
+/// shorter image can be told absent by looking at it. The one shortening the catalog can prove
+/// without the event is a table's VIRTUAL generated columns: neither server family writes them
+/// to an UPDATE or DELETE image (issue #7), no route reads one (the planner inlines it into its
+/// base columns, [`crate::catalog::Column::exact_key`]), and a VIRTUAL column can be neither
+/// updated nor indexed, so no image can carry one in place of a real column and the columns
+/// before the first of them are all present, in order, at their own index. A STORED column rules
+/// the shortening out: the server writes it into some images and not into others, so the image's
+/// length says nothing about which columns it holds. `Skip::NonVirtual` is the shared definition
+/// of that VIRTUAL-column predicate; the mapped reader uses it to build the same layout.
+/// Cost: once per unmapped row-side readability check, this walks `t.columns` at most once,
+/// bounded by the catalog schema column count, keeps only `virtuals` and `first`, allocates
+/// nothing, and issues no query; `Skip::NonVirtual::omits` is O(1) per column.
 fn provable_omission(t: &TableInfo, omitted: usize) -> Option<usize> {
     if omitted == 0 {
         return t.columns.len().checked_sub(1);
@@ -66,13 +88,11 @@ fn provable_omission(t: &TableInfo, omitted: usize) -> Option<usize> {
     let mut virtuals = 0;
     let mut first = None;
     for (i, c) in t.columns.iter().enumerate() {
-        match &c.generated {
-            Some(g) if !g.stored => {
-                virtuals += 1;
-                first.get_or_insert(i);
-            }
-            Some(_) => return None,
-            None => {}
+        if Skip::NonVirtual.omits(c) {
+            virtuals += 1;
+            first.get_or_insert(i);
+        } else if c.generated.is_some() {
+            return None;
         }
     }
     (virtuals != 0 && virtuals == omitted).then(|| first.expect("counted one").saturating_sub(1))
@@ -89,11 +109,52 @@ fn provable_omission(t: &TableInfo, omitted: usize) -> Option<usize> {
 /// partial JSON updates, the shape of every ordinary write — pays the one length comparison and
 /// one presence test per column read, as before. Since S1b the two tests are the ones every row
 /// shape answers ([`RowImage::readable_at`]), not a binlog row's own.
-pub fn carries(t: &TableInfo, r: RowImage<'_>, mut need: impl Iterator<Item = usize>) -> bool {
-    let Some(highest) = provable_omission(t, t.columns.len().saturating_sub(r.len())) else {
-        return false;
+/// Cost: exactly one no-map `readable` call per row side, with no additional walk, allocation,
+/// or query. The `need` iterator is bounded by the caller's route columns, and the catalog walk
+/// is bounded by `t.columns.len()`.
+pub fn carries(t: &TableInfo, r: RowImage<'_>, need: impl Iterator<Item = usize>) -> bool {
+    readable(t, r, None, need) == Readable::Yes
+}
+
+/// [`Readable`] of image `r` of table `t` at the columns `need`. With no map it is #321's
+/// `carries`, verbatim. Under a map the image's width is the layout's own, so a row that is
+/// not as wide lost values (short), a needed column with no slot is the layout's (no slot), and
+/// a slot without a value is short — the rule `carries` applies to the catalog's positions.
+/// Cost per row side:
+/// - no map: one `t.columns` walk (schema bound) plus at most one step per `need` item. Binlog
+///   `readable_at` is O(1); the Pg arm's existing tuple lookup is O(slot), bounded by that image
+///   width. No allocation or query.
+/// - ImageMap: one length check and at most one `slot_of` array lookup plus `readable_at` per
+///   needed item (O(needed), short-circuiting); slot storage is bounded by catalog width. No
+///   allocation or query in this function. `need` is bounded by the caller's plan route lists.
+pub(crate) fn readable(
+    t: &TableInfo,
+    r: RowImage<'_>,
+    image: Option<&ImageMap>,
+    mut need: impl Iterator<Item = usize>,
+) -> Readable {
+    let Some(im) = image else {
+        let Some(highest) = provable_omission(t, t.columns.len().saturating_sub(r.len())) else {
+            return Readable::Short;
+        };
+        return if need.all(|k| k <= highest && r.readable_at(k)) {
+            Readable::Yes
+        } else {
+            Readable::Short
+        };
     };
-    need.all(|k| k <= highest && r.readable_at(k))
+    if r.len() != im.len() {
+        return Readable::Short;
+    }
+    let mut out = Readable::Yes;
+    for k in need {
+        match im.slot_of(k) {
+            None => out = Readable::NoSlot,
+            Some(s) if !r.readable_at(s) => return Readable::Short,
+            Some(_) => {}
+        }
+    }
+    out
 }
 
 /// Whether `c`'s map keeps the child row `r`, and if so as what: its
@@ -446,6 +507,101 @@ impl Cache {
     }
 }
 
+/// The merge-base implementations, retained only for the differential proof in
+/// `binlog::tests`. The `provable_omission` and `carries` bodies are verbatim from
+/// 807f9e8c; `readable` and `build_image_map` are the other sides of the same refactor.
+#[cfg(test)]
+#[rustfmt::skip]
+pub(crate) mod merge_base {
+    use super::{ImageMap, Readable, RowImage, Skip, TableInfo};
+
+    /// The highest column index an image `omitted` columns shorter than `t` can still be read at,
+    /// or `None` when the shortening is not one the catalog can account for.
+    ///
+    /// A row event that omits a column leaves no hole in its image: it shortens it, so the values of
+    /// the columns it does carry stand in table order from slot 0 and no column of a shorter image
+    /// can be told absent by looking at it. The one shortening the catalog can prove without the
+    /// event is a table's VIRTUAL generated columns: neither server family writes them to an UPDATE
+    /// or DELETE image (issue #7), no route reads one (the planner inlines it into its base columns,
+    /// [`crate::catalog::Column::exact_key`]), and a VIRTUAL column can be neither updated nor
+    /// indexed, so no image can carry one in place of a real column and the columns before the first
+    /// of them are all present, in order, at their own index. A STORED column rules the shortening
+    /// out: the server writes it into some images and not into others, so the image's length says
+    /// nothing about which columns it holds.
+    fn provable_omission(t: &TableInfo, omitted: usize) -> Option<usize> {
+        if omitted == 0 {
+            return t.columns.len().checked_sub(1);
+        }
+        let mut virtuals = 0;
+        let mut first = None;
+        for (i, c) in t.columns.iter().enumerate() {
+            match &c.generated {
+                Some(g) if !g.stored => {
+                    virtuals += 1;
+                    first.get_or_insert(i);
+                }
+                Some(_) => return None,
+                None => {}
+            }
+        }
+        (virtuals != 0 && virtuals == omitted).then(|| first.expect("counted one").saturating_sub(1))
+    }
+
+    fn carries(t: &TableInfo, r: RowImage<'_>, mut need: impl Iterator<Item = usize>) -> bool {
+        let Some(highest) = provable_omission(t, t.columns.len().saturating_sub(r.len())) else {
+            return false;
+        };
+        need.all(|k| k <= highest && r.readable_at(k))
+    }
+
+    pub(crate) fn readable(
+        t: &TableInfo,
+        r: RowImage<'_>,
+        image: Option<&ImageMap>,
+        need: impl Iterator<Item = usize>,
+    ) -> Readable {
+        let Some(im) = image else {
+            return if carries(t, r, need) {
+                Readable::Yes
+            } else {
+                Readable::Short
+            };
+        };
+        if r.len() != im.len() {
+            return Readable::Short;
+        }
+        let mut out = Readable::Yes;
+        for k in need {
+            match im.slot_of(k) {
+                None => out = Readable::NoSlot,
+                Some(s) if !r.readable_at(s) => return Readable::Short,
+                Some(_) => {}
+            }
+        }
+        out
+    }
+
+    pub(crate) fn build_image_map(info: &TableInfo, skip: Skip) -> ImageMap {
+        let column_of_slot: Vec<u16> = info
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, c)| match skip {
+                Skip::None => Some(ordinal as u16),
+                Skip::NonVirtual
+                    if c.generated.is_some() && !c.generated.as_ref().unwrap().stored =>
+                {
+                    None
+                }
+                Skip::NonVirtual => Some(ordinal as u16),
+                Skip::Base if c.generated.is_some() => None,
+                Skip::Base => Some(ordinal as u16),
+            })
+            .collect();
+        ImageMap::new(column_of_slot)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +856,40 @@ mod tests {
             3..=4
         ));
         assert!(kept(&s, RowImage::Binlog(&with_stored)).unwrap().1.complete);
+    }
+
+    #[test]
+    fn readable_uses_the_same_non_virtual_rule_for_positions_and_slots() {
+        let mut c = route(vec![]);
+        let mut t = (*c.child_table).clone();
+        t.columns.insert(
+            2,
+            Column {
+                generated: Some(Generated {
+                    expr: "concat(`p1`,'x')".into(),
+                    stored: false,
+                    deps: None,
+                }),
+                ..Column::simple("g", "varchar")
+            },
+        );
+        c.child_table = Arc::new(t);
+        let t = &c.child_table;
+        // The catalog is (id, p1, g VIRTUAL, p2, ts, flag); the image omits g and
+        // therefore carries the other five values in slots 0..=4.
+        let row = image(vec![int(1), int(100), int(200), int(7), int(9)]);
+        let map = ImageMap::new(vec![0, 1, 3, 4, 5]);
+        assert!(Skip::NonVirtual.omits(&t.columns[2]));
+        assert_eq!(
+            readable(t, RowImage::Binlog(&row), Some(&map), 3..=4),
+            Readable::Yes,
+            "the reconciled slots name p2 and ts after the omitted column"
+        );
+        assert_eq!(
+            readable(t, RowImage::Binlog(&row), None, 3..=4),
+            Readable::Short,
+            "the positional fallback keeps #321's conservative answer"
+        );
+        assert!(!carries(t, RowImage::Binlog(&row), 3..=4));
     }
 }
