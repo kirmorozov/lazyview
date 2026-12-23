@@ -2561,15 +2561,17 @@ impl Engine {
                         self.on_view_table_lost(&effects.dropped, &before, "dropped");
                     }
                 }
-                // #853 round 3: a DDL statement ALWAYS arms the position save. DDL is a schema
-                // change — the engine must save its position past it for a correct resume, and
-                // the visibility fence tests use DDL (CREATE TABLE, ALTER TABLE) as markers that
-                // they wait to be saved past. DDL is rare (unlike row events), so an unconditional
-                // arm cannot storm: the #853 loop was row events of another instance's
-                // bookkeeping (status-row saves) re-arming each other forever, not DDL. The
-                // `txn_view_seen` flag is still set by `on_tables_changed` for the rows-feed
-                // arming; here the arm is the statement's own significance.
-                self.persist_needed = true;
+                // #853 (#901's design), #982: a statement arms the position save only when its
+                // re-plan reaches a view — `on_tables_changed` raises `txn_view_seen` on exactly the
+                // views its `todo` matches (live, building or wanted), so the save's arm and the
+                // rebuild's trigger are one decision. A statement over nothing a view reads arms
+                // nothing: on a shared server that is every neighbor's setup, its view builds'
+                // CREATE / RENAME / DROP and its DROP DATABASE, and an unconditional arm made an
+                // idle engine save once per persist interval for as long as they ran (#982, the
+                // two `idle::` regressions red whenever they shared a server). Re-reading such a
+                // statement after a restart changes nothing, and the idle backstop
+                // (`idle_save_interval`) still moves the row past it.
+                self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }
             Item::Heartbeat => {

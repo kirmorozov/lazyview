@@ -113,7 +113,8 @@ impl SaveQuiet {
                 climbed < SAVE_STORM,
                 "engine {} keeps saving with nothing to apply: position_saves climbed \
                  {last}->{n} ({climbed} since the run settled) with no real work on the source — \
-                 each instance is answering the other's saves with a save of its own (#853)",
+                 something no view reads keeps arming its save: another instance's saves (#853) \
+                 or a neighbor's DDL (#982)",
                 self.labels[i],
             );
         }
