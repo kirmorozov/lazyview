@@ -549,7 +549,7 @@ than any property of those majors, until the comparison went through the parse),
 (#57): each of its seven cases takes one view definition through the real pipeline —
 `parse_definition` / `referenced_tables` / `plan` over a catalog the test reads from `pg_catalog`
 (`pg_attribute`, `format_type`, `pg_index`) — renders the plan with `ViewPlan::select_sql`, hidden
-`_lv_u<i>` unit and join lineage columns included, asks `dialect::source_select(Family::Postgres, …)`
+`_lv_u<i>` unit and join lineage columns included, asks `dialect::postgres::source_select`
 for the read a first build runs, and **runs that text on the server**. Each case then pins, from
 the server: every result column comes back as `text` (which is what lets the read ask the driver
 for a `String` of each — no `with-*` type feature), every label is the name the plan gives the
