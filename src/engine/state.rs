@@ -5,8 +5,9 @@ use crate::binlog::Position;
 use crate::engine::connect::{server_gone, RoleConn};
 use crate::engine::fence::{is_leader_hold, XA_PIN_MAX};
 use crate::engine::lag::{
-    idle_save_interval, pair_publishes_the_rows_set, save_floor_of, set_write_affordable,
-    set_write_budget, set_write_hold_bound, set_write_hold_wait, set_write_wait_is_bounded,
+    idle_save_interval, pair_publishes_the_rows_set, published_since, save_floor_of,
+    set_write_affordable, set_write_budget, set_write_hold_bound, set_write_hold_wait,
+    set_write_wait_is_bounded, view_floor_of,
 };
 use crate::engine::plan::{mode_name, pending_ids};
 use crate::engine::*;
@@ -630,6 +631,7 @@ impl Engine {
     /// non-blocking channel send per flush, no lock (see src/stats.rs).
     pub(super) fn publish_stats(&mut self) {
         let schema = &self.schema;
+        let now_unix = crate::metrics::unix_now();
         let views = self
             .slots
             .iter_mut()
@@ -641,6 +643,11 @@ impl Engine {
                     .or(s.next.as_ref().map(|n| &n.plan))
                     .or(s.last_plan.as_ref());
                 let mode = plan.map(|p| mode_name(p).0).unwrap_or("unknown");
+                // The view's `since`: its own pins of the reported position, the walk
+                // `after_boundary` makes over every view once per flush, and the time it was first
+                // shown (see [`published_since`] for the cost).
+                let floor = view_floor_of(s, |id| self.dedup.pinned(id));
+                published_since(&mut s.shown_since, floor, now_unix);
                 let (tally, pending, cached, kept_bytes, budget_events) = match s.live.as_mut() {
                     Some(l) => {
                         let mut t = std::mem::take(&mut l.dirty.tally);
@@ -734,6 +741,7 @@ impl Engine {
                     // outcome; its zeroing is the success path's `std::mem::take`).
                     refresh_failures: u64::from(s.refresh_failures),
                     source_lag_seconds,
+                    since: s.shown_since.clone(),
                     // #278 (owner 2026-12-02): the view's degraded mark, a reference count per
                     // flush (the list moves only when a declaration fails or changes).
                     failed_indexes: s.idx_failed.clone(),
@@ -755,7 +763,9 @@ impl Engine {
         // scrape time. What used to happen — sum the live versions' counters and `Metrics::set` the
         // result — could publish bytes an engine had already given back, up to the next flush, and
         // it cost this pass a read per live version per flush for a number nobody was reading then.
-        self.stats_tx.send(views);
+        // The read position the views' `since` is measured against: a view with none had every
+        // change before it (one `Position` per hand-over, like the floor `after_boundary` takes).
+        self.stats_tx.send(self.boundary.to_position(), views);
     }
 
     /// Writes the fixed-size `binlog_file`/`binlog_pos` half and **times** it, which is the second

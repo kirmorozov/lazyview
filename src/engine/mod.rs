@@ -505,6 +505,10 @@ struct Slot {
     retired: Vec<(String, String)>,
     /// When the last full rebuild of this view started (LAZYVIEW_FULL_REFRESH_MS cadence).
     last_full: Option<Instant>,
+    /// The view's `since` as `/stats` last showed it: the oldest change its table does not have
+    /// yet ([`lag::view_floor_of`]) and the unix time it was first shown, kept by
+    /// [`lag::published_since`] at each hand-over to the aggregator. `None`: the view holds nothing.
+    shown_since: Option<Arc<(Position, u64)>>,
     /// Tables the definition reads (to retry a failed definition when they change/appear).
     wanted: Vec<TableRef>,
     /// Readers see a table that misses changes no dirty set covers (source DDL, upstream view

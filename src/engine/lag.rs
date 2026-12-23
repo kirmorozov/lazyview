@@ -705,6 +705,49 @@ pub(super) fn pending_floor_of(
     floor
 }
 
+/// The replay position of the oldest change the view of `s` does not have in its table yet: the
+/// lowest of ITS pins of [`floor_pins_of`], as the reported position takes them (`held == false`:
+/// images kept for a lookup are applied changes). `None` when nothing of the view holds the
+/// position, and for a view in error, which holds nothing. The reported position is the lowest of
+/// these over the views, or the read position when there is none ([`pending_floor_of`]).
+///
+/// More than `Version::since`: a build in flight, a stale table, a lagging target and the dedup
+/// core's buffer keep a change out of the view's table as well, and a reader of `/stats` who took
+/// a view with none of them as up to date would be told the truth only about the live buffer.
+pub(super) fn view_floor_of(
+    s: &Slot,
+    pinned: impl FnMut(u64) -> Option<Position>,
+) -> Option<Position> {
+    let mut floor: Option<Position> = None;
+    floor_pins_of(std::slice::from_ref(s), pinned, false, |_, p| {
+        if !p.file.is_empty() && floor.as_ref().is_none_or(|f| p < f) {
+            floor = Some(p.clone());
+        }
+    });
+    floor
+}
+
+/// `/stats`' `since` of a view after one hand-over to the aggregator, `shown` being what the last
+/// one showed: the view's [`view_floor_of`] and the unix time it was FIRST shown, so the time stays
+/// put while the view waits on the same change and an operator reads how long it has waited (a
+/// full-mode view: up to one `LAZYVIEW_FULL_REFRESH_MS` and its rebuild, by design). A floor that
+/// moved is shown from `now_unix`; none clears it.
+///
+/// Cost: one compare per view per hand-over (each flush, and every `STATS_PUBLISH_INTERVAL` while
+/// idle) and an `Arc` only when the floor moved, which the aggregator then shares by reference.
+/// Never per event.
+pub(super) fn published_since(
+    shown: &mut Option<Arc<(Position, u64)>>,
+    floor: Option<Position>,
+    now_unix: u64,
+) {
+    match floor {
+        None => *shown = None,
+        Some(f) if shown.as_ref().is_some_and(|s| s.0 == f) => {}
+        Some(f) => *shown = Some(Arc::new((f, now_unix))),
+    }
+}
+
 /// The position a build in flight holds the floor at: `Some(started)` unless the version being
 /// built is the routine rebuild of the live one (same plan, live version not frozen), when it is
 /// `None`. The one rule the saved position and the reported one share, so neither can claim more
@@ -3845,6 +3888,50 @@ pub(super) mod tests {
             !a_build_is_coming(&slots, 7),
             "a build of another view explains nothing about this one"
         );
+    }
+
+    /// `/stats`' `since` of a view: while a change is deferred (a full-mode view's buffer waiting for
+    /// its refresh slot) it is that change's position, shown from the hand-over that first saw it and
+    /// with that time at every later one; once the rebuild that has it went live, `null`. It is the
+    /// view's share of the reported position, so the two never disagree, and a pin of the view other
+    /// than its live buffer (here the dedup core's) counts as well.
+    #[test]
+    fn a_view_shows_its_oldest_deferred_change_until_it_goes_live() {
+        let boundary = pos("binlog.000009", 500);
+        let held = pos("binlog.000004", 400);
+        let mut full = plan("CREATE VIEW v AS SELECT i.id FROM items i");
+        full.mode = Mode::Full("a test".into());
+        let full = Arc::new(full);
+        let mut slots = vec![slot(Some(live(&full, false, Some(held.clone()))), None)];
+        let mut shown = None;
+        published_since(&mut shown, view_floor_of(&slots[0], |_| None), 100);
+        assert_eq!(shown.as_deref(), Some(&(held.clone(), 100)), "deferred");
+        assert_eq!(
+            pending_floor_of(&boundary, &slots, |_| None, false),
+            held,
+            "the reported position is the view's"
+        );
+        published_since(&mut shown, view_floor_of(&slots[0], |_| None), 160);
+        assert_eq!(
+            shown.as_deref(),
+            Some(&(held.clone(), 100)),
+            "still the same change: the time it was first shown"
+        );
+        let older = pos("binlog.000003", 90);
+        published_since(
+            &mut shown,
+            view_floor_of(&slots[0], |_| Some(older.clone())),
+            170,
+        );
+        assert_eq!(
+            shown.as_deref(),
+            Some(&(older, 170)),
+            "the dedup core's older change of the view"
+        );
+        slots[0].live.as_mut().expect("live").since = None;
+        published_since(&mut shown, view_floor_of(&slots[0], |_| None), 700);
+        assert_eq!(shown, None, "the rebuild went live: nothing owed");
+        assert_eq!(pending_floor_of(&boundary, &slots, |_| None, false), boundary);
     }
 
     /// #920: a full-mode view is rebuilt once per `LAZYVIEW_FULL_REFRESH_MS`, so until its slot

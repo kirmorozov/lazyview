@@ -17,7 +17,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::soakengine::{Life, SoakEngine};
+use super::soakengine::{FullViews, Life, SoakEngine, Standing};
 use super::soakwork::PacedWriters;
 use super::*;
 
@@ -1350,6 +1350,7 @@ pub async fn quiesce_and_check<E: SoakEngine>(
     writers: &mut PacedWriters,
     ledger: &mut Ledger,
     attribution: &mut Attribution,
+    full: FullViews,
     what: &str,
 ) -> Result<CheckRow> {
     let running = writers.running();
@@ -1370,6 +1371,7 @@ pub async fn quiesce_and_check<E: SoakEngine>(
         attribution,
         txns,
         running,
+        full,
         what,
     )
     .await;
@@ -1390,6 +1392,7 @@ async fn check_once<E: SoakEngine>(
     attribution: &mut Attribution,
     txns: u64,
     writers_running: bool,
+    full: FullViews,
     what: &str,
 ) -> Result<CheckRow> {
     let t = Instant::now();
@@ -1406,7 +1409,8 @@ async fn check_once<E: SoakEngine>(
     // 180 s could not tell apart was a catch-up behind a slow statement or a reconnect cycle from
     // one that had stopped — the case `supervisor_overload_errors` shows (#260). The floor stays
     // exactly where it was.
-    eng.catch_up(&mut sc, t_catchup(), 3)
+    let caught = eng
+        .catch_up(&mut sc, t_catchup(), 3, full)
         .await
         .with_context(|| format!("'{what}': catch-up before the oracle sweep"))?;
     eng.check_alive()?;
@@ -1414,11 +1418,25 @@ async fn check_once<E: SoakEngine>(
     // verify's re-check idea (`mod.rs:1013`–`1040`): poll before failing, so "applied() reported
     // too early" is told apart from "wrong"; both are recorded, only the second one fails.
     //
-    // A view the engine keeps in `full` mode is exact here too, with the production cadence: its
-    // deferred changes hold the reported position until the rebuild that has them goes live, so the
-    // catch-up above waited for it ([`SoakEngine::position_hold`] bounds that wait by the engine's
-    // own interval). A full-mode view that differs here is an engine that reported a position its
-    // table does not have.
+    // A view the engine keeps in `full` mode is compared once a rebuild that covers the catch-up's
+    // position has gone live: with [`FullViews::Wait`] the catch-up waited for it, and its deferred
+    // changes held the reported position until then ([`SoakEngine::position_hold`] bounds that wait
+    // by the engine's own interval). With [`FullViews::Defer`] one its refresh slot still defers is
+    // not compared at this check: the check says how stale it is, and the catch-up failed it if that
+    // was past the bound. A full-mode view that differs once compared is an engine that reported a
+    // position its table does not have.
+    let interval = eng.full_refresh_interval();
+    let stale = Standing::lines(&caught.deferred, specs, interval, "not compared at this check");
+    for line in &stale {
+        ctx.log(format!("check '{what}': {line}"));
+    }
+    let compared: Vec<ViewSpec> = specs
+        .iter()
+        .filter(|s| !caught.deferred.iter().any(|d| d.view == s.name))
+        .cloned()
+        .collect();
+    let specs_in = specs;
+    let specs = compared.as_slice();
     let mut rechecks = 0usize;
     if let Err(first) = check_views_targets(src, targets, specs).await {
         rechecks = 1;
