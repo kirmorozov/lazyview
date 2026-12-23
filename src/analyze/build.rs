@@ -19,6 +19,25 @@ pub fn plan_block(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
+    plan_block_impl(def, default_schema, tables, true)
+}
+
+/// Plan a block produced by normalization. Its functions were already judged on the parsed
+/// definition before normalization, so planner-minted calls must not be judged a second time.
+pub(crate) fn plan_block_normalized(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
+    plan_block_impl(def, default_schema, tables, false)
+}
+
+fn plan_block_impl(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    check_functions: bool,
+) -> Result<ViewPlan> {
     let schema = def
         .schema
         .clone()
@@ -370,7 +389,7 @@ pub fn plan_block(
     // aggregate inputs) are read columns, whether or not they are projected (L1).
     let order_usage = order_by.clone();
     let top_n = top_n_limit.map(|l| format!("{}{l}", order_by.as_ref().unwrap()));
-    let (reason, has_agg, windows) = scan_exprs(select, def.family);
+    let (reason, has_agg, windows) = scan_exprs_with_options(select, def.family, check_functions);
     if let Some(r) = reason {
         return Ok(full(&r));
     }
@@ -395,24 +414,10 @@ pub fn plan_block(
                 );
                 return ControlFlow::Break(());
             }
-            if let Expr::Function(f) = e {
-                let n = function_name(f);
-                // Aggregates and window calls ride their own paths (the grouping planner, the
-                // PARTITION BY units); the family's tables answer for every other call, the
-                // deny-list first so a known refusal keeps its wording (G8, as in `scan_exprs`).
-                if f.over.is_none() && !AGGREGATES.contains(&n.as_str()) {
-                    if crate::dialect::nondeterministic(def.family).contains(&n.as_str()) {
-                        why = Some(format!(
-                            "non-deterministic function {n} in the ORDER BY of a top-N view"
-                        ));
-                        return ControlFlow::Break(());
-                    }
-                    if !crate::analyzer::is_semi_marker(&n)
-                        && !crate::dialect::deterministic(def.family).contains(&n.as_str())
-                    {
-                        why = Some(format!(
-                            "unknown function {n} in the ORDER BY of a top-N view: not a built-in lazyview knows to be deterministic on this server"
-                        ));
+            if check_functions {
+                if let Expr::Function(f) = e {
+                    if let Some(r) = function_determinism_reason(f, def.family, true) {
+                        why = Some(r);
                         return ControlFlow::Break(());
                     }
                 }

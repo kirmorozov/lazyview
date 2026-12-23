@@ -3326,18 +3326,19 @@ fn rows_identified_by_the_unit_a_from_table_carries() {
 
 // --------------------------------------------------------------------------- G8 (advisor R2/R8):
 // the function check is an ALLOW-list. Unknown = non-deterministic (owner: zero
-// false-deterministic). The PostgreSQL family's legs run `scan_exprs` directly: a `postgres://`
+// false-deterministic). The PostgreSQL family's legs run the expression scan directly: a `postgres://`
 // source is refused at connect until S5d-2, so no live plan asks the PostgreSQL tables yet —
 // this is the exact question that wiring will ask.
 
-/// The PostgreSQL family's function check through `scan_exprs`: `(refusal reason, aggregates)`.
+/// The PostgreSQL family's function check through `scan_exprs_with_options`: `(refusal reason, aggregates)`.
 fn scan_pg(sql: &str) -> (Option<String>, bool) {
     let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
     let select = match *d.query.body {
         SetExpr::Select(s) => *s,
         _ => panic!("{sql}: expected a plain SELECT"),
     };
-    let (reason, has_agg, _windows) = super::expr::scan_exprs(&select, Family::Postgres);
+    let (reason, has_agg, _windows) =
+        super::expr::scan_exprs_with_options(&select, Family::Postgres, true);
     (reason, has_agg)
 }
 
