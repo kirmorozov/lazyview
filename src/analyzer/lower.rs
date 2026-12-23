@@ -96,7 +96,7 @@ pub(crate) fn plan_block(
         refused: def.refused.clone(),
         ignored: def.ignored.clone(),
     };
-    let mut plan = match analyze::plan_block(&flat, schema, tables) {
+    let mut plan = match analyze::plan_block_normalized(&flat, schema, tables) {
         Ok(p) => p,
         // The caller turns this into a Full plan whose reason the engine reports.
         Err(e) => {

@@ -695,11 +695,92 @@ pub(crate) fn json_valued(
     }
 }
 
-/// Reasons the query cannot be maintained incrementally, whether it aggregates, and the
-/// PARTITION BY expressions of each window function call.
-pub(crate) fn scan_exprs(
+/// The determinism answer for one function call in the statement as written.
+///
+/// This is deliberately a name-level answer: aggregate and window calls have their own planner
+/// paths, and a name is allowed only when the family's table vouches for it. In particular, a
+/// mixed-volatility PostgreSQL name stays unknown until argument types are wired into this
+/// classifier. `top_n_order` selects the existing ORDER BY wording.
+pub(crate) fn function_determinism_reason(
+    f: &sqlparser::ast::Function,
+    family: Family,
+    top_n_order: bool,
+) -> Option<String> {
+    let n = function_name(f);
+    if f.over.is_some() || AGGREGATES.contains(&n.as_str()) {
+        return None;
+    }
+    let suffix = if top_n_order {
+        " in the ORDER BY of a top-N view"
+    } else {
+        ""
+    };
+    if crate::dialect::nondeterministic(family).contains(&n.as_str()) {
+        return Some(format!("non-deterministic function {n}{suffix}"));
+    }
+    if crate::analyzer::is_semi_marker(&n) {
+        return None;
+    }
+    if !crate::dialect::deterministic(family).contains(&n.as_str()) {
+        return Some(format!(
+            "unknown function {n}{suffix}: not a built-in lazyview knows to be deterministic on this server"
+        ));
+    }
+    None
+}
+
+/// Scan function calls in one AST fragment of the statement as written.
+fn scan_functions(
+    node: &impl Visit,
+    family: Family,
+    top_n_order: bool,
+    reason: &mut Option<String>,
+) {
+    if reason.is_some() {
+        return;
+    }
+    let _ = visit_expressions(node, |e: &Expr| {
+        if let Expr::Function(f) = e {
+            if let Some(r) = function_determinism_reason(f, family, top_n_order) {
+                reason.get_or_insert(r);
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
+/// Classify the functions in a parsed definition before any planner normalization.
+///
+/// The top-level ORDER BY is scanned only for a real top-N query, matching the block planner's
+/// existing rule. The body and CTEs are scanned separately so that the top-level ORDER BY is not
+/// accidentally classified as an ordinary expression.
+///
+/// Cost (guard R3): per classification of a definition/replan, never per row or event. With A AST
+/// nodes, the body, WITH, and optional top-N ORDER BY scans are at most three O(A) walks. Each of
+/// the F visited calls (F <= A) allocates a temporary uppercase name; a refusal allocates its reason
+/// String. No source-row or event collection is visited. The engine's routine query and set cost is
+/// documented at its call site in `engine/plan.rs`.
+pub(crate) fn determinism_reason(query: &Query, family: Family) -> Option<String> {
+    let mut reason = None;
+    scan_functions(query.body.as_ref(), family, false, &mut reason);
+    if let Some(with) = &query.with {
+        scan_functions(with, family, false, &mut reason);
+    }
+    let top_n = query.order_by.is_some() && query.limit_clause.is_some() && query.fetch.is_none();
+    if top_n {
+        if let Some(order_by) = &query.order_by {
+            scan_functions(order_by, family, true, &mut reason);
+        }
+    }
+    reason
+}
+
+/// The block planner's scan. Normalized blocks have already been classified from the parsed
+/// definition, so they skip only the function-determinism part; all other scan reasons remain.
+pub(crate) fn scan_exprs_with_options(
     select: &Select,
     family: Family,
+    check_functions: bool,
 ) -> (Option<String>, bool, Vec<Vec<Expr>>) {
     let mut reason = None;
     let mut has_agg = false;
@@ -738,8 +819,10 @@ pub(crate) fn scan_exprs(
                     });
                 } else if AGGREGATES.contains(&n.as_str()) {
                     has_agg = true;
-                } else if crate::dialect::nondeterministic(family).contains(&n.as_str()) {
-                    reason.get_or_insert_with(|| format!("non-deterministic function {n}"));
+                } else if check_functions {
+                    if let Some(r) = function_determinism_reason(f, family, false) {
+                        reason.get_or_insert(r);
+                    }
                 }
             }
             _ => {}
