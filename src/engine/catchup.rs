@@ -424,7 +424,7 @@ impl BufferedCtx {
         }
         let mut p = self.prepare().await?;
         let out = run_pending(&self.sup, &mut p).await;
-        let r: Refreshed = finish_refresh(&mut self.dirty, p, out)?;
+        let r: Refreshed = finish_refresh(&mut self.dirty, p, out, false)?;
         Ok(Buffered {
             failed: r.failed,
             rest: std::mem::take(&mut self.dirty),
