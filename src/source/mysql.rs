@@ -1681,9 +1681,7 @@ pub(super) fn render_len_bounded_impl<'a>(
         for &(lo, hi) in ivals.iter() {
             let numbers_len = interval_numbers_len(lo, hi);
             let separator = usize::from(!first);
-            let token_len = key_len
-                .checked_add(numbers_len)?
-                .checked_add(separator)?;
+            let token_len = key_len.checked_add(numbers_len)?.checked_add(separator)?;
             // The entry's key charge was already paid above. Only the first interval reuses it;
             // each later interval renders another copy of the key and therefore pays it again.
             let charge = if first_interval {

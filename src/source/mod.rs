@@ -2973,10 +2973,8 @@ mod tests {
 
             // With no small limit the walk may finish, but empty values still produce no output
             // or token/byte work in either flavor's renderer.
-            let (small_len, small_visits) =
-                counted_length_visits(flavor, &small, usize::MAX);
-            let (large_len, large_visits) =
-                counted_length_visits(flavor, &large, usize::MAX);
+            let (small_len, small_visits) = counted_length_visits(flavor, &small, usize::MAX);
+            let (large_len, large_visits) = counted_length_visits(flavor, &large, usize::MAX);
             assert_eq!(small_len, Some(0));
             assert_eq!(large_len, Some(0));
             assert_eq!(small_visits, 4);
