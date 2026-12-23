@@ -200,7 +200,9 @@ impl Walk<'_> {
                     let name = name.value.clone();
                     let schema_opt = t.schema_name.as_ref().map(|i| i.value.clone());
                     let tref = (
-                        schema_opt.clone().unwrap_or_else(|| self.schema.to_string()),
+                        schema_opt
+                            .clone()
+                            .unwrap_or_else(|| self.schema.to_string()),
                         name.clone(),
                     );
                     if !(schema_opt.is_none() && scope.lookup(&name).is_some()) {
@@ -266,7 +268,8 @@ fn referenced_ctes(q: &Query, w: &With, names: NameCase) -> Vec<bool> {
         .iter()
         .map(|n| {
             let one = std::slice::from_ref(n);
-            mentions(&q.body, one, names) || q.order_by.as_ref().is_some_and(|o| mentions(o, one, names))
+            mentions(&q.body, one, names)
+                || q.order_by.as_ref().is_some_and(|o| mentions(o, one, names))
         })
         .collect();
     // To a fixed point: each round adds at least one CTE or ends, so at most n rounds.
@@ -277,9 +280,14 @@ fn referenced_ctes(q: &Query, w: &With, names: NameCase) -> Vec<bool> {
                 continue;
             }
             let readers = if w.recursive { 0 } else { i + 1 };
-            if (readers..ctes.len())
-                .any(|j| used[j] && mentions(&w.cte_tables[j].query, std::slice::from_ref(&ctes[i]), names))
-            {
+            if (readers..ctes.len()).any(|j| {
+                used[j]
+                    && mentions(
+                        &w.cte_tables[j].query,
+                        std::slice::from_ref(&ctes[i]),
+                        names,
+                    )
+            }) {
                 used[i] = true;
                 grew = true;
             }

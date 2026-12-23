@@ -702,10 +702,14 @@ fn timestamp_keys_are_not_key_exact() {
 /// the same statement with the outer alias spelled apart; a table alias keeps its own name.
 #[test]
 fn aliases_differing_in_case_stay_apart() {
-    let merged = p("CREATE VIEW v AS SELECT O.id FROM (SELECT d.id, d.region_id FROM customers d) O \
-                    WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = O.id)");
-    let apart = p("CREATE VIEW v AS SELECT Q.id FROM (SELECT d.id, d.region_id FROM customers d) Q \
-                   WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = Q.id)");
+    let merged = p(
+        "CREATE VIEW v AS SELECT O.id FROM (SELECT d.id, d.region_id FROM customers d) O \
+                    WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = O.id)",
+    );
+    let apart = p(
+        "CREATE VIEW v AS SELECT Q.id FROM (SELECT d.id, d.region_id FROM customers d) Q \
+                   WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = Q.id)",
+    );
     assert!(apart.is_incremental(), "{:?}", apart.mode);
     assert_eq!(merged.mode, apart.mode);
     assert_eq!(merged.clauses(), apart.clauses());
@@ -713,4 +717,41 @@ fn aliases_differing_in_case_stay_apart() {
                   WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = O.id)");
     let w = kept.clauses().where_sql.unwrap_or_default();
     assert!(w.contains("O.id") || w.contains("`O`.id"), "{w}");
+}
+
+/// #979 on every rule: MariaDB's (its CTE names fold, its aliases do not) keeps `O` and `o` apart
+/// like the default; a server with `lower_case_table_names=1` makes them one name, so inside the
+/// subquery `O.id` is the subquery's own `o.id`, as that server reads it.
+#[test]
+fn aliases_differing_in_case_follow_the_servers_rule() {
+    let sql = "CREATE VIEW v AS SELECT O.id FROM (SELECT d.id, d.region_id FROM customers d) O \
+               WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = O.id)";
+    let plan = |names: NameCase| {
+        let mut d = parse_definition(sql).unwrap();
+        d.names = names;
+        analyzer_plan(&d, "db", &wide_catalog()).unwrap()
+    };
+    let apart = p(
+        "CREATE VIEW v AS SELECT Q.id FROM (SELECT d.id, d.region_id FROM customers d) Q \
+                   WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = Q.id)",
+    );
+    assert_eq!(plan(NameCase::of(0, true)).clauses(), apart.clauses());
+    let one = p(
+        "CREATE VIEW v AS SELECT Q.id FROM (SELECT d.id, d.region_id FROM customers d) Q \
+                 WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = o.id)",
+    );
+    let folded = plan(NameCase::of(1, false));
+    assert_eq!(folded.mode, one.mode);
+    assert_eq!(folded.clauses(), one.clauses());
+}
+
+/// #979 in a block the block planner reads as written: `o.id` is the second item's column, not the
+/// first item's because it matches `O` ignoring case.
+#[test]
+fn flat_aliases_differing_in_case_stay_apart() {
+    let v = p("CREATE VIEW v AS SELECT O.id FROM customers O JOIN regions o ON o.id = O.region_id");
+    let (customers, regions) = (&v.aliases[0], &v.aliases[1]);
+    assert_eq!((customers.name.as_str(), regions.name.as_str()), ("O", "o"));
+    assert_eq!(customers.referenced, vec![true, false, true]);
+    assert_eq!(regions.referenced, vec![true, false]);
 }

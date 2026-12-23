@@ -170,3 +170,79 @@ fn cte_names_are_case_sensitive_on_mysql() {
     let check = validate(&d, server, "db", &cat);
     assert!(check.is_ok(), "{check:?}");
 }
+
+/// #980 where the server folds CTE names: MariaDB (its caps, measured on 10.6 / 10.11 / 11.4 with
+/// `lower_case_table_names=0`) and any server with `lower_case_table_names` 1 or 2 read `orders` as
+/// the CTE `Orders`. The read check finds MariaDB's stored text (measured on 10.11: it keeps the
+/// CTE) read the same, and MySQL's (the base table) not.
+#[test]
+fn cte_names_fold_where_the_server_folds_them() {
+    let mut d = parse_definition(
+        "CREATE VIEW v AS WITH Orders AS (SELECT id FROM customers) SELECT id FROM orders",
+    )
+    .unwrap();
+    let cat = wide_catalog();
+    let customers = vec![("db".to_string(), "customers".to_string())];
+    let maria = "with Orders as (select `db`.`customers`.`id` AS `id` from `db`.`customers`)\
+                 select `orders`.`id` AS `id` from `orders`";
+    let mysql = "select `db`.`orders`.`id` AS `id` from `db`.`orders`";
+    for names in [
+        NameCase::of(0, true),
+        NameCase::of(1, false),
+        NameCase::of(2, false),
+    ] {
+        d.names = names;
+        let p = crate::analyzer::plan(&d, "db", &cat).unwrap();
+        assert_eq!(p.tables, customers, "{names:?}");
+        assert_eq!(d.tables("db"), customers, "{names:?}");
+        assert!(validate(&d, maria, "db", &cat).is_ok(), "{names:?}");
+        assert!(validate(&d, mysql, "db", &cat).is_err(), "{names:?}");
+    }
+    // The default rule: `orders` is the base table, and the unreferenced body still counts in the
+    // superset the engine loads.
+    d.names = NameCase::default();
+    let both = vec![
+        ("db".to_string(), "customers".to_string()),
+        ("db".to_string(), "orders".to_string()),
+    ];
+    assert_eq!(d.tables("db"), both);
+}
+
+/// The read check reads only the CTE bodies a statement uses (MySQL's stored text drops the
+/// others): through a chain of CTEs, and never a RECURSIVE one nothing reads.
+#[test]
+fn read_tables_skip_unreferenced_ctes() {
+    let read = |sql: &str| {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        let t = |c| {
+            crate::analyzer::tables_of(&d.query, "db", NameCase::default(), c)
+                .into_iter()
+                .map(|t| t.1)
+                .collect::<Vec<_>>()
+        };
+        (
+            t(crate::analyzer::Ctes::Referenced),
+            t(crate::analyzer::Ctes::All),
+        )
+    };
+    assert_eq!(
+        read("WITH a AS (SELECT id FROM customers), b AS (SELECT id FROM a) SELECT id FROM orders"),
+        (
+            vec!["orders".into()],
+            vec!["customers".into(), "orders".into()]
+        )
+    );
+    assert_eq!(
+        read("WITH a AS (SELECT id FROM customers), b AS (SELECT id FROM a) SELECT id FROM b"),
+        (vec!["customers".into()], vec!["customers".into()])
+    );
+    assert_eq!(
+        read("WITH RECURSIVE r AS (SELECT id FROM customers UNION ALL SELECT id + 1 FROM r WHERE id < 3) \
+              SELECT id FROM orders"),
+        (vec!["orders".into()], vec!["customers".into(), "orders".into()])
+    );
+    assert_eq!(
+        read("WITH a AS (SELECT id FROM customers) SELECT id FROM orders WHERE id IN (SELECT id FROM a)"),
+        (vec!["customers".into(), "orders".into()], vec!["customers".into(), "orders".into()])
+    );
+}

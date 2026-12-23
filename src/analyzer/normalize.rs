@@ -2313,7 +2313,9 @@ pub(crate) fn semi_renamed(
                 for f in std::iter::once(&mut twj.relation)
                     .chain(twj.joins.iter_mut().map(|j| &mut j.relation))
                 {
-                    if let Some(new) = factor_name(f).and_then(|n| renames.get(&names.alias_key(&n))) {
+                    if let Some(new) =
+                        factor_name(f).and_then(|n| renames.get(&names.alias_key(&n)))
+                    {
                         let new = new.clone();
                         set_factor_alias(f, &new);
                     }
