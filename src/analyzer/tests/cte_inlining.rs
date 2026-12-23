@@ -152,3 +152,21 @@ fn metamorphic_cte_equals_inline() {
         assert_eq!(signature(&a), signature(&b), "\n{cte}\n  vs\n{inline}");
     }
 }
+
+/// #980: `WITH Orders AS (…) SELECT id FROM orders` on a MySQL server with
+/// `lower_case_table_names=0` (the default rule) reads the BASE table `orders`: measured on MySQL
+/// 8.4 / 9.7, whose stored text (below, measured on 8.4) drops the unreferenced CTE. The plan reads
+/// `orders`, and the read check finds the server's reading the same.
+#[test]
+fn cte_names_are_case_sensitive_on_mysql() {
+    let d = parse_definition(
+        "CREATE VIEW v AS WITH Orders AS (SELECT id FROM customers) SELECT id FROM orders",
+    )
+    .unwrap();
+    let cat = wide_catalog();
+    let p = crate::analyzer::plan(&d, "db", &cat).unwrap();
+    assert_eq!(p.tables, vec![("db".to_string(), "orders".to_string())]);
+    let server = "select `db`.`orders`.`id` AS `id` from `db`.`orders`";
+    let check = validate(&d, server, "db", &cat);
+    assert!(check.is_ok(), "{check:?}");
+}

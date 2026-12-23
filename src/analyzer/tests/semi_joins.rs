@@ -695,3 +695,22 @@ fn timestamp_keys_are_not_key_exact() {
         assert_eq!(plan(sql).mode, want, "{sql}");
     }
 }
+
+/// #979: on a server with `lower_case_table_names=0` (the default rule; measured on MySQL 8.4 and
+/// MariaDB 10.11) `O` and `o` are two aliases, so `O.id` inside the subquery is the outer item's
+/// column, never the subquery's `o.id`: the correlation stays. A merged derived table plans like
+/// the same statement with the outer alias spelled apart; a table alias keeps its own name.
+#[test]
+fn aliases_differing_in_case_stay_apart() {
+    let merged = p("CREATE VIEW v AS SELECT O.id FROM (SELECT d.id, d.region_id FROM customers d) O \
+                    WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = O.id)");
+    let apart = p("CREATE VIEW v AS SELECT Q.id FROM (SELECT d.id, d.region_id FROM customers d) Q \
+                   WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = Q.id)");
+    assert!(apart.is_incremental(), "{:?}", apart.mode);
+    assert_eq!(merged.mode, apart.mode);
+    assert_eq!(merged.clauses(), apart.clauses());
+    let kept = p("CREATE VIEW v AS SELECT O.id FROM customers O \
+                  WHERE EXISTS (SELECT 1 FROM customers o WHERE o.region_id = O.id)");
+    let w = kept.clauses().where_sql.unwrap_or_default();
+    assert!(w.contains("O.id") || w.contains("`O`.id"), "{w}");
+}
