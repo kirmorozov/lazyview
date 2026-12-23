@@ -1799,6 +1799,9 @@ struct Engine {
     /// attributed holder lines). A block is reprinted when what it names measurably changes (a holder
     /// appeared, vanished, or its bytes moved) or after a second, so `behind_for` keeps aging on screen.
     lag_holders_logged: (usize, usize, Instant),
+    /// [`Engine::feed_rows`]' per-route "blind" flags, reused from one rows event to the next so
+    /// the hot path allocates nothing once it has seen its longest route (guard R3).
+    feed_blind: Vec<bool>,
     /// Indexed by slot — one map per entry of [`Self::slots`], grown on the first claim of a
     /// slot — so a read on the scheduler path ([`Self::lag_schedules`]) takes `&str` and
     /// allocates nothing: the `(slot, String)` key it replaces had to hash an owned copy of the

@@ -1202,8 +1202,8 @@ fn efficiency_union_all_target_failure_retries_only_owed_keys() {
 }
 
 /// Equivalent UNION ALL key shapes are refreshed through the same branch executor. The fixture
-/// uses neutral tables and covers composite keys, an omitted key component, expression group keys,
-/// and signed/unsigned/width-mixed integer keys.
+/// uses neutral tables and covers composite keys, an omitted key component, a branch that omits the
+/// id beside one that keeps it, expression group keys, and signed/unsigned/width-mixed integer keys.
 #[test]
 fn efficiency_union_all_equivalent_shapes() {
     scenario("efficiency_union_all_equivalent_shapes", |ctx| async move {
@@ -1217,6 +1217,11 @@ fn efficiency_union_all_equivalent_shapes() {
                 "u_partial",
                 Kind::Incremental,
                 "SELECT a FROM pair UNION ALL SELECT b FROM pair",
+            ),
+            ViewSpec::new(
+                "u_mixed",
+                Kind::Incremental,
+                "SELECT id AS k, v FROM signed_entity UNION ALL SELECT v AS k, v FROM signed_entity",
             ),
             ViewSpec::new(
                 "u_expr",

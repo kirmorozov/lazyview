@@ -684,6 +684,13 @@ fn union_all_equivalent_key_shapes_and_integer_widths() {
         "SELECT a FROM pair UNION ALL SELECT a FROM pair",
         "SELECT b FROM pair UNION ALL SELECT b FROM pair",
     );
+    // One branch keeps its table's id and the other omits it: the qualified and aliased spelling
+    // of the same two branches plans each branch the same way.
+    same(
+        "SELECT id AS k, v FROM signed_entity UNION ALL SELECT v AS k, v FROM signed_entity",
+        "SELECT e.id AS k, e.v AS v FROM signed_entity AS e \
+         UNION ALL SELECT e.v AS k, e.v AS v FROM signed_entity e",
+    );
 
     // An expression group key is treated like the same key written through its alias; the plain
     // column form has the same planning shape as its aliased form.

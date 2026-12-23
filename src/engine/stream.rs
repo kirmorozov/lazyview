@@ -3144,10 +3144,12 @@ impl Engine {
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
     /// where a replay re-reads the row (the start of its transaction).
     ///
-    /// Cost (guard R3): the true bound is O(route) allocation and one route scan per rows event to
-    /// classify the blind routes, followed by O(rows × route) feed work. The route list is fixed at
-    /// plan time; no source-row-sized vector is built. Dirty-set growth is limited to the branches
-    /// actually fed, and each feed's key insertion is counted at its mutation site.
+    /// Cost (guard R3): one scan of `route` per rows event to classify the blind routes (two map
+    /// lookups per cascade/map route) into a reused scratch vector, so no allocation once the
+    /// longest route was seen, then O(rows × route) feed work: one version lookup and one feed per
+    /// (row, route). The route list is fixed at plan time; no source-row-sized vector is built.
+    /// Dirty-set growth is limited to the branches actually fed, and each feed's key insertion is
+    /// counted at its mutation site.
     pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         route: &[RouteT],
@@ -3161,18 +3163,17 @@ impl Engine {
         // rows are gone, so a cascaded or mapped child row cannot be resolved from the parent -
         // such a change marks the view for a rebuild instead (the rebuild reads the source and
         // seeds the map afresh) rather than being applied blind.
-        let blind: Vec<bool> = route
-            .iter()
-            .map(|r| {
-                matches!(
-                    r.kind,
-                    RouteKind::Cascade(_)
-                        | RouteKind::MapChild(_)
-                        | RouteKind::UnionCascade(..)
-                        | RouteKind::UnionMapChild(..)
-                ) && self.cache_with_core(r.slot, r.next)
-            })
-            .collect();
+        let mut blind = std::mem::take(&mut self.feed_blind);
+        blind.clear();
+        blind.extend(route.iter().map(|r| {
+            matches!(
+                r.kind,
+                RouteKind::Cascade(_)
+                    | RouteKind::MapChild(_)
+                    | RouteKind::UnionCascade(..)
+                    | RouteKind::UnionMapChild(..)
+            ) && self.cache_with_core(r.slot, r.next)
+        }));
         for (before, after) in rows {
             // One wrap per side, at the top of the loop: from here the feeds see the row as the
             // core's image, whichever family it came from (`crate::accumulate::FeedRow`).
@@ -3309,6 +3310,7 @@ impl Engine {
                 }
             }
         }
+        self.feed_blind = blind;
         self.first_dirty.get_or_insert_with(Instant::now);
         Metrics::add(&self.metrics.rows_seen, seen);
         Metrics::add(&self.metrics.rows_skipped, skipped);

@@ -903,6 +903,7 @@ impl Engine {
             stats_tx,
             sup,
             lag_holders_logged: (0, 0, Instant::now()),
+            feed_blind: Vec::new(),
             lag_retries: Vec::new(),
             lag_claim_seq: 0,
             lag_tx,
