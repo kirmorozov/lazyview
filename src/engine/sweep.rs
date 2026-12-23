@@ -52,6 +52,7 @@ use crate::accumulate::{UnitChunk, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::datum::Key;
 use crate::engine::connect::{connect_source, connect_target};
+use crate::engine::read;
 use crate::engine::Engine;
 use crate::metrics::Metrics;
 use crate::mv::{self, Layout};
@@ -61,7 +62,7 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// How many chunks one round of a sweep applies before it hands the loop back to the binlog reader
 /// and the other views. The bound is what makes the sweep interleaved; its size is a round's worth
@@ -221,8 +222,13 @@ impl Sweep {
             if let Err(e) = r {
                 let e = e.context(format!("the whole-view sweep of `{name}`"));
                 // A sweep whose cursors died is retried from the start, never answered by the
-                // single whole read the sweep replaced: say what failed on the way.
-                warn!("{e:#}");
+                // single whole read the sweep replaced: say what failed on the way. The read
+                // endpoint's streak already owns the one WARN of a refused position (#591).
+                if read::is_read_position_refused(&e) {
+                    debug!("{e:#}");
+                } else {
+                    warn!("{e:#}");
+                }
                 let _ = tx.send(Err(e)).await;
             }
         });
@@ -349,12 +355,12 @@ pub(crate) fn whole_read_reason(plan: &ViewPlan, layout: &Layout) -> Option<Whol
     if plan.unit_exprs.is_empty() {
         return Some(WholeReason::NoUnits);
     }
-    if plan.window_sql.is_some()
-        && (!matches!(plan.mode, Mode::Grouped) || plan.having_sql.is_some())
+    if plan.named_windows()
+        && (!matches!(plan.mode, Mode::Grouped) || plan.select().having.is_some())
     {
         return Some(WholeReason::Window);
     }
-    if plan.order_limit_sql.is_some() {
+    if plan.top_n() {
         return Some(WholeReason::OrderLimit);
     }
     if layout.unit_pos.len() != plan.unit_exprs.len() {
@@ -415,7 +421,7 @@ pub(crate) fn pool_permits(read_max: usize, mut target_maxes: impl Iterator<Item
 /// unsupervised arm's read, and the biggest op of the run on the supervised one, which for a run that
 /// read the view whole IS the whole view (`Outcome::max_chunk_rows`).
 pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize, said: &mut bool) {
-    if *said || !(matches!(plan.mode, Mode::Global) && plan.window_sql.is_some() && rows > chunk) {
+    if *said || !(matches!(plan.mode, Mode::Global) && plan.named_windows() && rows > chunk) {
         return;
     }
     *said = true;
@@ -651,10 +657,7 @@ impl Engine {
                     let fresh = self.caps.fresh_snapshot;
                     let rows = self
                         .src
-                        .run(async |c| {
-                            mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh)
-                                .await
-                        })
+                        .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                         .await?;
                     work.source_queries += 1;
                     sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
@@ -687,9 +690,7 @@ impl Engine {
                     let fresh = self.caps.fresh_snapshot;
                     let gone = match self
                         .src
-                        .run(async |c| {
-                            mv::vanished(c, plan, layout, &chunk, &self.metrics, fresh).await
-                        })
+                        .vanished(plan, layout, &chunk, &self.metrics, fresh)
                         .await?
                     {
                         mv::Vanished::Keys(k) => k,
@@ -700,17 +701,7 @@ impl Engine {
                             work.source_queries += 1;
                             let rows = self
                                 .src
-                                .run(async |c| {
-                                    mv::read_source(
-                                        c,
-                                        plan,
-                                        layout,
-                                        Some(&chunk),
-                                        &self.metrics,
-                                        fresh,
-                                    )
-                                    .await
-                                })
+                                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                                 .await?;
                             sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
                             let new = mv::prepare(layout, rows);

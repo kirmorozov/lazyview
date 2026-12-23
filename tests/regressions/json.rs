@@ -66,6 +66,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             &r,
             &w,
             &metrics,
+            mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_j", orc_j, on_j, "initial fill").await?;
@@ -90,6 +91,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             &r,
             &w,
             &metrics,
+            mv::Gate::OPEN,
         )
         .await?;
         check(
@@ -126,6 +128,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             &r,
             &w,
             &metrics,
+            mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_j", orc_j, on_j, "delete of a JSON group").await?;
@@ -140,6 +143,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             &r,
             &w,
             &metrics,
+            mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_gj", orc_gj, on_gj, "initial fill (composite)").await?;
@@ -173,6 +177,7 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             &r,
             &w,
             &metrics,
+            mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_gj", orc_gj, on_gj, "composite units with NULLs").await?;
@@ -259,7 +264,7 @@ fn reg_json_unit_delete_with_epoch_timestamps() {
         )
         .await?;
         let mut l = probe(&mut c, &db.name, "mv_jt", 1).await?;
-        l.epoch = vec![(1, "MAX(ts)".to_string())];
+        l.epoch = vec![1];
         let sel = "SELECT UNIX_TIMESTAMP(MAX(ts)) AS `_lv_ts0`, doc, MAX(ts) AS mx, COUNT(*) AS n \
                    FROM jt WHERE {F} GROUP BY doc";
         let orc = "SELECT doc, MAX(ts) AS mx, COUNT(*) AS n FROM jt GROUP BY doc";
@@ -282,6 +287,7 @@ fn reg_json_unit_delete_with_epoch_timestamps() {
             &r,
             &w,
             &metrics,
+            mv::Gate::OPEN,
         )
         .await?;
         check(&mut c, "mv_jt", orc, on, "initial fill").await?;
@@ -323,6 +329,7 @@ fn reg_json_unit_delete_with_epoch_timestamps() {
                 &r,
                 &w,
                 &metrics,
+                mv::Gate::OPEN,
             )
             .await?;
             check(&mut c, "mv_jt", orc, on, what).await?;

@@ -530,7 +530,23 @@ Gauges:
 | `lazyview_bytes_held{kind}` | estimated bytes one bounded buffer of the engine holds, loaded from the counter that bound itself maintains (never a copy computed about itself). The kinds are `cascade` — the child rows the in-memory cascade caches keep, summed over every live version of every view, and that sum IS the budget, because the pot is one for the process — and `xa`: the rows the unresolved XA transactions keep, together with the share each whole-view read holds while it reads, one pot for both. The `whole_*` kinds hold no bytes: their rows are the register of why a whole refresh is not a chunked sweep (below). Sizes and rules: [performance](performance.md#memory-what-is-bounded-and-by-what) |
 | `lazyview_bytes_budget_bytes{kind}` | the byte budget that kind is held to, as startup derived it from the process's memory total ([`LAZYVIEW_MEMORY_BUDGET_BYTES`](configuration.md#concurrent-refreshes); the split rule: [performance](performance.md#memory-what-is-bounded-and-by-what)) |
 | `lazyview_target_down{target}` | 1 while no write to this target lands (its changes are buffered and retried at the connect backoff); 0 once it answered and its owed rows were written. The entry appears when the target is first reported down and stays after the recovery, so "was down" is told apart from "never down" |
+| `lazyview_read_refused{endpoint}` | current streak of server-answered position refusals for one configured read endpoint (`endpoint="host:port"`); each such refusal increments it, a successful position ask resets it to `0`, and the series remains at `0` after recovery |
 | `lazyview_build_info{version}` | always 1 |
+
+When a read endpoint cannot reach the stream position within
+[`LAZYVIEW_READ_MAX_LAG_MS`](configuration.md#connection), lazyview keeps serving its current state and
+retries the read instead of stopping or rebuilding it. The first refused position ask in a streak logs
+one WARN, later position refusals log DEBUG, and the first successful position ask after a streak logs
+one INFO with the streak's `refused` count and `elapsed_ms` duration, and resets the gauge to `0`.
+Connection failures remain with the connection retry policy and do not move the gauge
+([`src/engine/read.rs`](../src/engine/read.rs#L77-L145),
+[`src/engine/read.rs`](../src/engine/read.rs#L227-L331), [`src/metrics.rs`](../src/metrics.rs#L784-L827)).
+
+If `lazyview_read_refused{endpoint="host:port"}` rises while the materialization is not catching up,
+check the reader's applier/replication status (the refusal names the endpoint-specific check, such as
+`SHOW REPLICA STATUS`), or unset `LAZYVIEW_READ_DSN` to return reads to the source
+([`src/engine/read.rs`](../src/engine/read.rs#L91-L107),
+[`src/health/prometheus.rs`](../src/health/prometheus.rs#L251-L269)).
 
 The counter that goes with those two series is `lazyview_budget_decisions_total{kind}`: times that
 kind's byte budget made a decision — a keep it refused (the rows were never kept, the route latched
@@ -1013,6 +1029,25 @@ touching the state rows the replacement now owns; an unchanged epoch means the l
 and it stays gated and tries again on the next beat. A merely slow instance is not replaced: its
 beats are answered by their own task, so a busy binlog loop, a long catch-up or a swap waiting its
 `lock_wait_timeout` never loses the lock.
+
+The gate is asked before every statement that writes view rows, not only when a refresh starts
+(#919): a refresh's deletes, inserts and moves on both target families, and every INSERT that fills
+a shadow table during a build. Each check reads the lease's own deadline from the clock — two beat
+periods after the last answered beat — so an instance frozen in the middle of a refresh (`SIGSTOP`,
+a paused VM, a starved host) issues none of that refresh's remaining statements when it wakes, even
+before its beat task has run again. What the gate cannot take back is a statement already on the
+wire when the freeze came: the server runs that one at once, before any lease can run out, and the
+zombie fence ends anything still running. A refused statement leaves its chunk half written — the
+same safe state a crash leaves, since the position is saved only after a whole chunk and the
+instance that holds the lock writes the rest.
+
+A target that is behind is not caught up while the gates are closed, with or without the
+supervisor. A catch-up that comes due is not started: nothing is read from the source or the
+target, the keys it owes stay owed, and it is tried again one backoff step later. A write that the
+instance's own gate refused is never counted as the target's failure. So `failures=` in the lagged
+target WARN, `lazyview_target_down` and the target error counters describe the target only, and a
+healthy target is never reported down because this instance lost its lock. Once the lock is
+confirmed again, the owed keys are caught up as usual.
 
 Every takeover increments `_lazyview_status.epoch`, and every position write checks it. An
 instance that lost the lock without noticing stops at its next flush with `another lazyview

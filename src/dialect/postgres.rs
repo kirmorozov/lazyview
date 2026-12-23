@@ -593,7 +593,7 @@ const SET_OPS: [&str; 3] = ["UNION", "EXCEPT", "INTERSECT"];
 /// is why the allow below stays too: the live proof names the dispatcher, and the dispatcher
 /// keeps both answers for the two questions they answer.
 #[allow(dead_code)]
-pub(crate) fn source_select(sql: &str, epoch: &[(usize, String)]) -> anyhow::Result<String> {
+pub fn source_select(sql: &str, epoch: &[(usize, String)]) -> anyhow::Result<String> {
     source_select_inner(sql, epoch, None)
 }
 

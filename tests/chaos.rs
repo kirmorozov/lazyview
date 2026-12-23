@@ -6562,8 +6562,15 @@ fn chaos_fragmented_link_catches_up_with_a_fragmented_cursor() {
             // mysql84 leg's row. It is past the limit the cursor column used to have, and the size
             // that turns one save into 147 s on a link that costs 2 ms a byte — the bill this leg
             // exists to price, not a smaller one that flatters it.
-            let (groups, s, server_bytes) =
-                fragment_gtid_stream(&mut c, &instance, maria, "frag_noise", 70_000).await?;
+            let (groups, s, server_bytes) = fragment_gtid_stream(
+                &mut c,
+                &instance,
+                maria,
+                "frag_noise",
+                70_000,
+                Some("UPDATE items SET qty = qty + 1 WHERE id = 1"),
+            )
+            .await?;
             saved = s;
             ctx.log(format!(
                 "fragmented the server's stream with {groups} transactions: the engine's saved cursor is \
@@ -9385,6 +9392,370 @@ fn chaos_lock_fenced_instance_builds_nothing() {
             f.disarm("lock", "black-hole-down").await?;
             f.disarm("lock", "black-hole-up").await?;
             quiesce_writers(&mut w).await?;
+            f.eng.check_alive()?;
+            Ok(())
+        },
+    );
+}
+
+/// #938 (owner: full refresh is the red path, one rebuild after an outage, never two): a whole-view
+/// catch-up must not be built while the lock is unconfirmed. CI's soak (run 50819669131, mysql84) had
+/// the source, which holds the lock, restart. The beat at 16:01:18.84 failed and its rejoin was
+/// deferred. The engine reconnected at 23.04 and built the three one-row views' catch-ups, live at
+/// 23.49. At 23.85 the proof of the last answered beat ran out (the next attempt comes two periods
+/// after a deferred rejoin). The gate refused the next write of those views, which made a whole-view
+/// debt again, and after the lock was confirmed at 28.9 every one was built a second time.
+///
+/// The scenario sets up that order with no timing to win. The lock link and the one target are
+/// each on a proxy of their own, and the view is one row (a global aggregate). Steps:
+/// 1. Cut the lock link and wait for the engine to say its beat failed. From that line the lock is
+///    unconfirmed while the gates stay open, for one heartbeat (10 s here).
+/// 2. Cut the target. The next flush's write of the view fails, and the view owes the target its
+///    whole view (the lag hold line says `owed_whole_view=true`).
+/// 3. Give the target back, then the lock link. The catch-up is due at once, while the lock is
+///    confirmed only at the next attempt, two heartbeats after the failed beat.
+///
+/// Before the fix the catch-up is built and goes live inside step 3's wait, while the lock is
+/// unconfirmed. With the fix it is held until the lock is confirmed and then built once. Either
+/// way the target is compared at convergence.
+#[test]
+fn chaos_lock_unconfirmed_builds_no_catch_up() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_lock_unconfirmed_builds_no_catch_up",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            /// The view of one row: a write of it that is lost owes the target the whole view.
+            const ONE_ROW: &str = "w_total_amount";
+            /// One heartbeat is the window between the failed beat and the proof's end. It is long
+            /// enough that the old engine's catch-up lands inside it whatever the host's load, and the
+            /// lease is the shortest the rules allow for it (`Lease::new`: four beats).
+            const BEAT: Duration = Duration::from_secs(10);
+            let tag = "chaos_lock4";
+            let db = ctx.new_db(tag).await?;
+            let _clean = toxi.for_schema(&db.name);
+            let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+            let ids = setup_soak(&db, ctx.sub_seed(tag), small_sizes()).await?;
+            let specs: Vec<ViewSpec> = soak_views()
+                .into_iter()
+                .filter(|s| s.name == ONE_ROW)
+                .map(|s| s.with_targets("t1"))
+                .collect();
+            ensure!(specs.len() == 1, "the neutral set has no view `{ONE_ROW}`");
+            let up = toxi::upstream(&db.flavor);
+            let lock = toxi.proxy(&db.name, "lock", &up).await?;
+            toxi.wait_listening(&lock).await?;
+            let p1 = toxi.proxy(&db.name, "t1", &up).await?;
+            toxi.wait_listening(&p1).await?;
+            let mut ov = toxi::proxied_target_env(&[("t1", t1.dsn.as_str(), Some(&p1))])?;
+            let beat_ms = BEAT.as_millis().to_string();
+            let lease_ms = (4 * BEAT).as_millis().to_string();
+            ov.extend([
+                (
+                    "LAZYVIEW_TEST_LOCK_DSN".to_string(),
+                    dsn_via_proxy(&engine_dsn(&db), lock.listen)?,
+                ),
+                ("LAZYVIEW_HEARTBEAT_MS".into(), "200".into()),
+                ("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()),
+                ("LAZYVIEW_LOCK_HEARTBEAT_MS".into(), beat_ms),
+                ("LAZYVIEW_LOCK_LEASE_MS".into(), lease_ms),
+            ]);
+            let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov_refs(&ov)).await?;
+            let mut w = spawn_writers(&db, &ids, ctx.sub_seed(tag));
+            let log = eng.log_path.clone();
+            // 1. The lock link goes; its session goes with it, and the next beat fails.
+            let mut at = std::fs::metadata(&log).map_or(0, |m| m.len());
+            toxi.disable(&lock).await?;
+            wait_until(
+                "the engine to say its lock beat failed",
+                2 * BEAT + FAULT_BUDGET,
+                || {
+                    let found =
+                        engineproc::first_line_with(&log, "leadership lock: beat failed", &mut at);
+                    async move { Ok(found.is_some()) }
+                },
+            )
+            .await?;
+            let failed_at = at;
+            // 2. The target goes, and the next write of the view to it is lost.
+            toxi.disable(&p1).await?;
+            let owed =
+                format!("lag hold: this behind target still keeps keys view={ONE_ROW} target=t1");
+            let mut scan = failed_at;
+            wait_until("the view to owe the target its whole view", FAULT, || {
+                let mut found = false;
+                while let Some(l) = engineproc::first_line_with(&log, &owed, &mut scan) {
+                    found |= l.contains("owed_whole_view=true");
+                }
+                async move { Ok(found) }
+            })
+            .await?;
+            // 3. The target answers, then the lock link. The lock is confirmed at the next attempt.
+            toxi.enable(&p1).await?;
+            toxi.wait_listening(&p1).await?;
+            toxi.enable(&lock).await?;
+            toxi.wait_listening(&lock).await?;
+            let mut confirmed_at = failed_at;
+            wait_until(
+                "the engine to confirm its lock again",
+                3 * BEAT + FAULT_BUDGET,
+                || {
+                    let found = engineproc::first_line_with(
+                        &log,
+                        "leadership lock: session re-opened, the lock and epoch confirmed",
+                        &mut confirmed_at,
+                    );
+                    async move { Ok(found.is_some()) }
+                },
+            )
+            .await?;
+            let live = format!("engine::build: live view={ONE_ROW} targets=t1");
+            let lives = |from: u64, to: Option<u64>| -> Result<Vec<String>> {
+                let tail = log_tail(&log, from)?;
+                let upto = to.map_or(tail.len(), |t| (t - from) as usize);
+                Ok(tail[..upto]
+                    .lines()
+                    .filter(|l| l.contains(&live))
+                    .map(str::to_string)
+                    .collect())
+            };
+            let early = lives(failed_at, Some(confirmed_at))?;
+            ensure!(
+            early.is_empty(),
+            "{} build(s) of `{ONE_ROW}` went live on t1 while the lock was unconfirmed (after the \
+             failed beat, before the lock was confirmed again); the gates were sure to close in \
+             between, so this catch-up is paid again for the first write they refuse: {early:?}",
+            early.len()
+        );
+            // The debt is paid once the lock is confirmed, and at convergence the target is exact.
+            wait_until("the catch-up after the confirmed lock", FAULT, || {
+                let n = lives(confirmed_at, None).map(|v| v.len());
+                async move { Ok(n? > 0) }
+            })
+            .await?;
+            quiesce_writers(&mut w).await?;
+            let mut c = db.conn().await?;
+            eng.wait_caught_up(&mut c, t_catchup()).await?;
+            c.disconnect().await.ok();
+            let targets = HashMap::from([("t1".to_string(), t1.clone())]);
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                "after the lock was confirmed again",
+            )
+            .await?;
+            let built = lives(failed_at, None)?;
+            ensure!(
+            built.len() == 1,
+            "`{ONE_ROW}` was built {} times on t1 from the failed beat on, once owed: {built:?}",
+            built.len()
+        );
+            measured(format!(
+            "chaos_lock_unconfirmed_builds_no_catch_up: the whole-view catch-up of `{ONE_ROW}` \
+             was held while the lock was unconfirmed and built once after it was confirmed"
+        ));
+            eng.check_alive()?;
+            eng.stop().await?;
+            Ok(())
+        },
+    );
+}
+
+/// A fenced instance must not start a target's catch-up either (#580, train C's red of
+/// `chaos_lock_fenced_instance_builds_nothing` on mariadb1011, supervisor off). A target that is
+/// behind keeps its keys in a lag entry, and its retry is a write: it reads the source and the
+/// target's old rows only to write the difference. In the sequential mode that retry is driven by
+/// the stream's tick with no flush in front of it, so the flush's leadership gate never saw it: on
+/// a build without the per-statement gate it wrote to the target with the lock gone, and with that
+/// gate it read both sides, charged the counters of a write and had its refusal counted as the
+/// TARGET's failure, so the fenced instance reported its healthy targets down. The supervised mode
+/// claims the same retry without a gate, and its op's refusal is counted the same way.
+///
+/// The shape is placed, not raced (the gate-tests style). A row lock the test holds on the view's
+/// row in the source's own target makes the flush's write of that row meet the target's row-lock
+/// bound, so that target is behind with the row's key in its lag entry while the other target
+/// took the write. Then the lock link is black-holed until the gate closes, no statement of a
+/// retry that started before is left waiting on the row, and the row lock goes: from here every
+/// retry that comes due finds the gate closed and a target that would take it. The fenced instance
+/// must start none: nothing read, nothing written, nothing counted against the target. Once the
+/// lock answers again, the kept key is what it catches up, exactly.
+#[test]
+fn chaos_lock_fenced_instance_retries_nothing() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_lock_fenced_instance_retries_nothing",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            // The bound's floor: a write that meets the test's row lock is refused within a second.
+            let env = [
+                LOCK_ENV[0],
+                LOCK_ENV[1],
+                ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "1000"),
+            ];
+            let mut f = setup_extra(&ctx, "chaos_lock4", &toxi, &["lock"], &env).await?;
+            let db = f.db.clone();
+            f.wait_streaming().await?;
+            const T: Duration = Duration::from_secs(60);
+            let mut c = db.conn().await?;
+            let id = scalar_i64(&mut c, "SELECT MIN(id) FROM items WHERE qty > 0").await?;
+            // The view's own column names (`soakwork`'s explicit list): `item_id`, `i_qty`.
+            async fn view_qty(c: &mut Conn, id: i64) -> Result<Option<String>> {
+                scalar(
+                    c,
+                    &format!("SELECT i_qty FROM w_items_direct WHERE item_id = {id}"),
+                )
+                .await
+            }
+            let before = view_qty(&mut c, id).await?;
+            ensure!(
+                before.is_some(),
+                "items row {id} is not in w_items_direct before the hold"
+            );
+
+            // The source's own target is behind on the row: its write meets the test's row lock.
+            let mut holder = db.conn().await?;
+            exec(&mut holder, "START TRANSACTION").await?;
+            exec(
+                &mut holder,
+                &format!("SELECT item_id FROM w_items_direct WHERE item_id = {id} FOR UPDATE"),
+            )
+            .await?;
+            exec(
+                &mut c,
+                &format!("UPDATE items SET qty = qty + 1 WHERE id = {id}"),
+            )
+            .await?;
+            wait_until(
+                "the source's target to keep the row's key as behind",
+                T,
+                || {
+                    let held = f.eng.metrics.gauges.lag_bytes_held.load(Ordering::Relaxed);
+                    async move { Ok(held > 0) }
+                },
+            )
+            .await?;
+
+            // The fence: the lock link black-holed until the gate closes.
+            let fence_off = std::fs::metadata(&f.eng.log_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            arm_black_hole_both_ways(&f, "lock").await?;
+            wait_until("the instance to close its write gates", T, || {
+                let log = f.eng.log_path.clone();
+                async move { Ok(log_tail(&log, fence_off)?.contains("holding every write gate")) }
+            })
+            .await?;
+            // A retry that started before the gate closed may still wait on the row: it was issued
+            // while the lock was proven, which is the zombie fence's to answer for, not this
+            // scenario's. It ends at the row-lock bound; the row lock goes only after it has.
+            let waiting = format!(
+                "INFO LIKE '%`{}`.`w_items_direct`%' AND COMMAND <> 'Sleep'",
+                db.name
+            );
+            wait_until("no statement of the instance to wait on the row", T, || {
+                let (db, waiting) = (&db, &waiting);
+                async move {
+                    let mut w = db.conn().await?;
+                    let ids = session_ids(&mut w, waiting).await?;
+                    w.disconnect().await.ok();
+                    Ok(ids.is_empty())
+                }
+            })
+            .await?;
+            let held = f.eng.snapshot();
+            let off = std::fs::metadata(&f.eng.log_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            exec(&mut holder, "ROLLBACK").await?;
+            holder.disconnect().await.ok();
+
+            // The witness that a retry came due inside the fence, whichever way it went: refused at
+            // its statement and counted as the target's failure, written, or not started at all.
+            let due = |tail: &str| {
+                tail.lines().any(|l| {
+                    l.contains("view=w_items_direct target=source")
+                        && (l.contains("lagged target refresh failed")
+                            || l.contains("lag retry held by the leadership lock")
+                            || l.contains("target caught up")
+                            || l.contains("the target's catch-up is held by the leadership lock"))
+                })
+            };
+            wait_until(
+                "a retry of the behind target to come due inside the fence",
+                T,
+                || {
+                    let log = f.eng.log_path.clone();
+                    async move { Ok(due(&log_tail(&log, off)?)) }
+                },
+            )
+            .await?;
+            let d = f.eng.snapshot().since(&held);
+            let tail = log_tail(&f.eng.log_path, off)?;
+            let now = view_qty(&mut c, id).await?;
+            measured(format!(
+                "chaos_lock_fenced_instance_retries_nothing: inside the fence the behind target's \
+                 retry read {} source and {} target statement(s), wrote {}/{}/{} row(s) \
+                 (inserted/upserted/deleted); w_items_direct row {id} holds qty {now:?} (before \
+                 the hold {before:?})",
+                d.source_queries,
+                d.mv_queries,
+                d.mv_rows_inserted,
+                d.mv_rows_upserted,
+                d.mv_rows_deleted,
+            ));
+            ensure!(
+                d.flushes == 0
+                    && d.full_rebuilds == 0
+                    && d.mv_queries == 0
+                    && d.mv_rows_inserted == 0
+                    && d.mv_rows_upserted == 0
+                    && d.mv_rows_deleted == 0,
+                "the fenced instance started the behind target's catch-up while its lock was gone: \
+                 {}",
+                fmt_snapshot(&d)
+            );
+            ensure!(
+                now == before,
+                "the fenced instance wrote the behind target's row while its lock was gone: \
+                 w_items_direct row {id} holds qty {now:?}, it held {before:?} before the hold"
+            );
+            let blamed: Vec<&str> = tail
+                .lines()
+                .filter(|l| {
+                    l.contains("the leadership lock does not allow new writes")
+                        && (l.contains("lagged target refresh failed") || l.contains("retrying in"))
+                })
+                .collect();
+            ensure!(
+                blamed.is_empty(),
+                "the fenced instance counted its own leadership refusal as the target's failure: \
+                 {blamed:#?}"
+            );
+
+            // The lock answers again: nobody else holds it, the gate opens, and the kept key is
+            // what the target catches up, on every (view, target) pair.
+            f.disarm("lock", "black-hole-down").await?;
+            f.disarm("lock", "black-hole-up").await?;
+            f.eng.wait_caught_up(&mut c, t_catchup()).await?;
+            c.disconnect().await.ok();
+            verify_targets(
+                &ctx,
+                &mut f.eng,
+                &f.db,
+                &f.targets,
+                &HashMap::new(),
+                &f.specs,
+                "after the fence",
+            )
+            .await?;
             f.eng.check_alive()?;
             Ok(())
         },

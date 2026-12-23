@@ -7,7 +7,9 @@ use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
-use crate::engine::fence::{is_leader_hold, leader_holds, LeaderHold, LEADER_HOLD_WORDS};
+use crate::engine::fence::{
+    is_leader_hold, leader_holds, leader_unconfirmed, LeaderHold, LEADER_HOLD_WORDS,
+};
 use crate::engine::flush::buffer_bytes;
 use crate::engine::lag::{
     holds_at_read, lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES,
@@ -135,10 +137,14 @@ impl Engine {
         let state = if routine {
             HashMap::new()
         } else {
-            self.meta
-                .run(async |c| meta::load_state(c).await)
-                .await
-                .unwrap_or_default()
+            match self.meta.run(async |c| meta::load_state(c).await).await {
+                Ok(rows) => rows,
+                Err(e) if self.meta.is_postgres() => {
+                    self.slot_error(idx, &e).await;
+                    return;
+                }
+                Err(_) => HashMap::new(),
+            }
         };
         let specs: Vec<BuildSpec> = targets
             .iter()
@@ -223,6 +229,7 @@ impl Engine {
             wsrep: rr.wsrep,
             ctrl_opts: rr.ctrl_opts.clone(),
             flavor: self.flavor,
+            refused: rr.refused.clone(),
         });
         let task = tokio::spawn(build_task(
             self.query_opts.clone(),
@@ -428,7 +435,7 @@ impl Engine {
                 return Ok(false);
             }
         };
-        let Some(head) = self.catalog_head().await else {
+        let Some(head) = self.catalog_head().await? else {
             return Ok(false);
         };
         let Some(l) = self.slots[i].live.as_mut() else {
@@ -1898,8 +1905,11 @@ impl Engine {
         // that does not answer, and an instance that has just lost its lock has no right to report
         // every target it maintains down. The entry keeps its whole-view debt and backs off one
         // step, so the catch-up starts on the first tick after the lock is confirmed again.
-        if leader_holds(&self.leader_state) {
-            debug!(view = %name, target = %t,
+        // The same holds while the gates are still open but a beat has gone unanswered (#938): they
+        // are sure to close before the lock is confirmed, and a catch-up paid before that is paid
+        // again for the write the closed gate refuses.
+        if leader_unconfirmed(&self.leader_state) {
+            debug!(view = %name, target = %t, writes_held = leader_holds(&self.leader_state),
                    "the whole view's catch-up is held by the leadership lock: no build started, \
                     nothing counted against the target");
             if let Some(g) = self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
@@ -2739,9 +2749,29 @@ pub(super) async fn build_task(
                     &rb.endpoint,
                     bound_ms,
                 );
-                on_source(&src_peer, every, m, wait)
-                    .await
-                    .with_context(|| format!("the build of `{name}` cannot read its source"))?;
+                let waited = on_source(&src_peer, every, m, wait).await;
+                let asked = crate::engine::read::note_read_ask(&rb.refused, &waited);
+                match &waited {
+                    Err(e) if asked.first_warn => {
+                        warn!(
+                            endpoint = %rb.endpoint,
+                            "read endpoint not caught up; lazyview keeps serving its current state and retries the read instead of stopping or rebuilding: {e:#}"
+                        );
+                    }
+                    Err(e) => {
+                        debug!("read endpoint not caught up: {e:#}");
+                    }
+                    Ok(()) => {}
+                }
+                if let Some((count, elapsed)) = asked.recovery {
+                    info!(
+                        endpoint = %rb.endpoint,
+                        refused = count,
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "the read endpoint answered again after a refusal streak; the view keeps serving its current state until the read can proceed"
+                    );
+                }
+                waited.with_context(|| format!("the build of `{name}` cannot read its source"))?;
             }
         }
         let mut seed_gap = Vec::new();
@@ -2795,7 +2825,6 @@ pub(super) async fn build_task(
             let filled = mv::fill(
                 &mut src,
                 &src_peer,
-                &plan,
                 &layout,
                 &mut bt,
                 &name,
@@ -3013,6 +3042,9 @@ pub(super) async fn build_task(
     }
     .await;
     match &result {
+        Err(e) if crate::engine::read::is_read_position_refused(e) => {
+            debug!(view = %name, "build failed: {e:#}")
+        }
         Err(e) => warn!(view = %name, "build failed: {e:#}"),
         Ok(b) => {
             for (t, e) in &b.failed {

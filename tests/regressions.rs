@@ -10,6 +10,8 @@ mod catchup;
 mod common;
 #[path = "regressions/full_mode.rs"]
 mod full_mode;
+#[path = "regressions/idle.rs"]
+mod idle;
 #[path = "regressions/joins.rs"]
 mod joins;
 #[path = "regressions/json.rs"]
@@ -97,6 +99,7 @@ async fn probe(
         primary: false,
         lineage: Vec::new(),
         epoch: Vec::new(),
+        reads: Default::default(),
         // JSON units: no row identity (written per unit).
         identity: Vec::new(),
         partial: Vec::new(),

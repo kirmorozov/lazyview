@@ -49,6 +49,7 @@ mod reconcile;
 mod refresh;
 mod routes;
 mod slots;
+mod source_session;
 mod startup;
 mod state;
 #[cfg(test)]
@@ -80,6 +81,24 @@ fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
     Box::pin(make())
 }
 
+/// What one successful connect read from a target's server besides the connection itself: the
+/// statement limits and upsert syntax of the server, and the session sql_mode of the write
+/// session. The two are one value because they were never filled or read apart:
+/// [`Engine::target_conn`] takes both from the same connect, in the same arm that puts the
+/// connection in [`Target::conn`], and nothing ever clears them. So `Some` says exactly one thing
+/// — a connect of this run has read them — and no accessor has to ask the two separately.
+///
+/// They outlive the connection on purpose (#214, #785): a refresh round writes through the
+/// supervisor's own pool and keeps using these after the engine's session went away, so such a
+/// round never waits for a connect to a target that may be dead.
+#[derive(Clone)]
+struct ServerSettings {
+    /// Statement limits and upsert syntax of this server.
+    write: mv::WriteOpts,
+    /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
+    sql_mode: String,
+}
+
 struct Target {
     /// The target family, from the DSN's scheme.
     kind: target::Kind,
@@ -103,10 +122,9 @@ struct Target {
     /// one statement that lowers the session's `lock_wait_timeout`
     /// (`target::decls::mysql_apply`), which must not become the write session's.
     ddl_conn: Option<target::Conn>,
-    /// Statement limits and upsert syntax of this server (read with the connection).
-    write: Option<mv::WriteOpts>,
-    /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
-    sql_mode: Option<String>,
+    /// Statement limits and upsert syntax of this server, and its session sql_mode: read with the
+    /// connection by [`Engine::target_conn`] and kept after it (see [`ServerSettings`]).
+    settings: Option<ServerSettings>,
     /// Unreachable: connection attempts fail fast until then (backoff), so a dead target never
     /// stalls the binlog loop for more than one connect timeout per period.
     retry_at: Option<Instant>,
@@ -117,6 +135,16 @@ struct Target {
     ddl_failures: u32,
     /// What the log says about this target not answering (#785).
     outage: lag::Outage,
+}
+
+impl Target {
+    /// The write session together with the statement limits of its server. The two are one
+    /// connect's ([`ServerSettings`]), so this hands out both or neither: a caller never holds a
+    /// session whose limits it has to go and look for apart, and never a connection that was
+    /// filled without them. `None` is the state [`Engine::target_conn`] connects from.
+    fn writing(&mut self) -> Option<(&mut target::Conn, mv::WriteOpts)> {
+        Some((self.conn.as_mut()?, self.settings.as_ref()?.write))
+    }
 }
 
 struct Version {
@@ -1263,6 +1291,8 @@ struct ReadRole {
     ctrl: SourceConn,
     /// The writer's endpoint: a build task connects its own writer session from it.
     ctrl_opts: Opts,
+    /// The endpoint's consecutive position-refusal streak, shared with background builds.
+    refused: Arc<crate::metrics::ReadEndpointRefusals>,
 }
 
 /// What a build must do on the read endpoint (PR G §3.3; Q-O2: the build's one big SELECT
@@ -1279,6 +1309,9 @@ struct ReadBarrier {
     wsrep: bool,
     ctrl_opts: Opts,
     flavor: Flavor,
+    /// The same streak the refresh waits update; a build and the flush must not keep separate
+    /// gauges or separate first-WARN latches for one endpoint.
+    refused: Arc<crate::metrics::ReadEndpointRefusals>,
 }
 
 struct Engine {
@@ -1482,6 +1515,16 @@ struct Engine {
     in_txn: bool,
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,
+    /// #853: the current transaction touched a table any view reads (a routed row, the core's
+    /// consumer, a chained view's upstream table) or is a statement/PostgreSQL change item.
+    /// `txn_foreign` alone says only "not my own bookkeeping named in MY schema", and with
+    /// several instances on one server that is the other instance's bookkeeping too: every save
+    /// it wrote re-armed this engine's own save, and each save made the source busy for the
+    /// other, once per persist interval and instance, forever. Only what a view can see is
+    /// worth a save of the position (the arm is `Item::Commit`'s); a position that moved over
+    /// nothing a view reads still gets saved, at the longer idle cadence of
+    /// [`crate::engine::lag::idle_save_interval`].
+    txn_view_seen: bool,
     persist_needed: bool,
     first_dirty: Option<Instant>,
     /// A version was marked `Dedup::mark_shape_stale` while draining: executor (b) takes its
@@ -1797,7 +1840,17 @@ pub enum LeaderState {
     /// a process that was frozen (`SIGSTOP`, a paused VM, a host whose plug was pulled) wakes with
     /// every task runnable at once, and a flush that runs before the lock task would otherwise
     /// start on a proof older than the lease another instance has taken the lock on (#472).
-    Active { until: tokio::time::Instant },
+    ///
+    /// `confirmed` is false from a beat that went unanswered until a beat or a rejoin answers again
+    /// (#938). The write gates do not read it: ruling 1's two periods still stand. What reads it is
+    /// the start of a whole-view catch-up ([`fence::leader_unconfirmed`]). After a failed beat whose
+    /// rejoin cannot confirm the lock, the next attempt comes after `until`, so the gates are sure to
+    /// close first, and a one-row view's write they refuse owes the whole view again. A catch-up
+    /// paid before that closure is paid twice.
+    Active {
+        until: tokio::time::Instant,
+        confirmed: bool,
+    },
     /// No beat has been answered for `2 x LAZYVIEW_LOCK_HEARTBEAT_MS`, so the lease this instance's
     /// lock lives on may be running out and another instance may take the lock at any moment
     /// (lv-super ruling 1, 2026-11-16). It closes the same gates as `Fenced` — no *new* write

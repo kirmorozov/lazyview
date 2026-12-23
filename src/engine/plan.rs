@@ -1,7 +1,7 @@
 //! the plan: parse, validate, replan, and the shape checks a version must pass before it serves.
 use crate::accumulate::{self, UnitSet, ViewDirty};
 use crate::analyze::{self, Mode, ViewPlan};
-use crate::binlog::{self, ImageMap, Position};
+use crate::binlog::{ImageMap, Position};
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::*;
 use crate::engine::{BuildKind, CaseClash, PlanTimedOut, RouteKind, RouteT, Version, WaitingFor};
@@ -81,7 +81,7 @@ impl Engine {
         }
         let caps = self.caps;
         self.src
-            .run(async |c| self.catalog.get(c, &t.0, &t.1, caps).await)
+            .catalog_get(&mut self.catalog, &t.0, &t.1, caps)
             .await
     }
 
@@ -120,21 +120,9 @@ impl Engine {
                     .owned
                     .contains_key(&(parsed.name.clone(), SOURCE_TARGET.to_string()))
                     || (marker.is_some()
-                        && self
-                            .src
-                            .run(async |c| {
-                                target::mysql::table_marker(c, &self.schema, &parsed.name).await
-                            })
-                            .await?
-                            == marker);
+                        && self.src.table_marker(&self.schema, &parsed.name).await? == marker);
                 if !ours {
-                    if let Some(kind) = self
-                        .src
-                        .run(async |c| {
-                            target::mysql::table_kind(c, &self.schema, &parsed.name).await
-                        })
-                        .await?
-                    {
+                    if let Some(kind) = self.src.table_kind(&self.schema, &parsed.name).await? {
                         if targets.iter().any(|t| t == SOURCE_TARGET) {
                             bail!(
                                 "refusing to replace existing {} `{}`.`{}` on target {SOURCE_TARGET} that lazyview does not manage (the view reads it: give the view another name)",
@@ -204,20 +192,22 @@ impl Engine {
             // G8: a failed catalog read is NOT an empty catalog. An unreadable catalog is kept
             // distinct from an empty one: names cannot be identified through it, and a call whose
             // name is not a built-in lazyview knows to be deterministic is planned as a full
-            // rebuild by `analyze::expr::scan_exprs` (the allow-list, R8) — the safe side, never
+            // rebuild by the pre-normalization determinism classifier — the safe side, never
             // accepted. The read only sharpens the refusal text ("stored function"), so a denial
             // is logged once per process (`catalog_denied_once`), not swallowed.
             static ROUTINES_DENIED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
-            let routines: Option<Vec<(String, String)>> = match self
-                .src
-                .run(async |c| Ok(c.query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'").await?))
-                .await
-            {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    catalog_denied_once(&ROUTINES_DENIED, "information_schema.ROUTINES", &e);
-                    None
+            // information_schema.ROUTINES is the MySQL-family catalog. PostgreSQL sources use
+            // the per-dialect allow-list and must not be sent the MySQL catalog query.
+            let routines: Option<Vec<(String, String)>> = if self.src.is_postgres() {
+                None
+            } else {
+                match self.src.routines().await {
+                    Ok(r) => Some(r),
+                    Err(e) => {
+                        catalog_denied_once(&ROUTINES_DENIED, "information_schema.ROUTINES", &e);
+                        None
+                    }
                 }
             };
             for (sch, f) in &calls {
@@ -455,15 +445,17 @@ impl Engine {
 
     /// The source's binlog position now (right after a catalog read: every DDL that read saw is
     /// before it); `None` if it cannot be read.
-    pub(super) async fn catalog_head(&mut self) -> Option<Position> {
+    pub(super) async fn catalog_head(&mut self) -> Result<Option<Position>> {
         // A position of the stream, so a position of the stream's server ([`Engine::on_stream`]):
         // it is compared against the cursor and against DDL the stream carries, and the reader's
         // coordinates describe its own relaying log. The catalog read itself stays on the reader:
         // every DDL it saw came out of the writer's stream, so the writer's position now is still
         // an upper bound for what that read could have seen.
-        self.on_stream(async |c| binlog::current_position(c).await)
-            .await
-            .ok()
+        match self.stream_role().current_position().await {
+            Ok(position) => Ok(Some(position)),
+            Err(e) if self.stream_is_postgres() => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     /// [`Version::catalog_head`] of `plan` in slot `idx`: that of the slot's latest plan or of
@@ -499,7 +491,7 @@ impl Engine {
         &mut self,
         idx: usize,
         d: &meta::DefRow,
-    ) -> Option<Arc<ViewPlan>> {
+    ) -> Result<Option<Arc<ViewPlan>>> {
         let id = d.id;
         let plan = match self
             .parse_and_plan(
@@ -513,11 +505,11 @@ impl Engine {
             Ok(p) => Arc::new(p),
             Err(e) => {
                 self.plan_failed(idx, &e).await;
-                return None;
+                return Ok(None);
             }
         };
         self.slots[idx].last_plan = Some(plan.clone());
-        self.slots[idx].last_plan_head = self.catalog_head().await;
+        self.slots[idx].last_plan_head = self.catalog_head().await?;
         let clash = match self.check_name(d, &plan).await {
             Err(e) => Some(e),
             Ok(()) if self.name_taken(idx, &plan.name) => Some(anyhow!(
@@ -533,10 +525,10 @@ impl Engine {
                 self.slots[idx].name = format!("#{id}");
             }
             self.slot_error(idx, &e).await;
-            return None;
+            return Ok(None);
         }
         self.slots[idx].waiting = None;
-        Some(plan)
+        Ok(Some(plan))
     }
 
     /// Plan, change buffer and "oldest unapplied change" of the routed version.
@@ -574,7 +566,7 @@ impl Engine {
         key: &TableRef,
         routes: Arc<Vec<RouteT>>,
         columns: u64,
-    ) -> Arc<Vec<RouteT>> {
+    ) -> Result<Arc<Vec<RouteT>>> {
         let expected = |plan: &ViewPlan, kind: RouteKind| match kind {
             RouteKind::Alias(a) => Some(plan.aliases[a].table.columns.len()),
             RouteKind::Cascade(c) => Some(plan.cascades[c].parent.columns.len()),
@@ -589,9 +581,9 @@ impl Engine {
                 .map(|p| mismatch(p, r.kind))
                 .unwrap_or(false)
         }) {
-            return routes;
+            return Ok(routes);
         }
-        let current = self.current_columns(key, columns).await;
+        let current = self.current_columns(key, columns).await?;
         let mut kept = Vec::with_capacity(routes.len());
         let mut outdated = Vec::new();
         for r in routes.iter() {
@@ -614,27 +606,28 @@ impl Engine {
                 self.schedule_replan(id, true, false);
             }
         }
-        Arc::new(kept)
+        Ok(Arc::new(kept))
     }
 
     /// The column count `key` really has now (the `current` of [`Self::check_shapes`], read
     /// once per (table, TABLE_MAP shape) until the next DDL clears the cache).
-    pub(super) async fn current_columns(&mut self, key: &TableRef, columns: u64) -> Option<usize> {
-        match self.shapes.get(&(key.clone(), columns)) {
-            Some(n) => *n,
-            None => {
-                // One fresh read per (table, shape) until the next DDL clears the cache.
-                self.catalog.invalidate(key);
-                let n = self
-                    .table_info(key)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|i| i.columns.len());
-                self.shapes.insert((key.clone(), columns), n);
-                n
-            }
+    pub(super) async fn current_columns(
+        &mut self,
+        key: &TableRef,
+        columns: u64,
+    ) -> Result<Option<usize>> {
+        if let Some(n) = self.shapes.get(&(key.clone(), columns)) {
+            return Ok(*n);
         }
+        // One fresh read per (table, shape) until the next DDL clears the cache.
+        self.catalog.invalidate(key);
+        let n = match self.table_info(key).await {
+            Ok(info) => info.map(|i| i.columns.len()),
+            Err(e) if self.src.is_postgres() => return Err(e),
+            Err(_) => None,
+        };
+        self.shapes.insert((key.clone(), columns), n);
+        Ok(n)
     }
 
     /// Column equality (`catalog::Column` carries no `PartialEq`): every field, so a
@@ -659,7 +652,7 @@ impl Engine {
             }
     }
 
-    pub(super) async fn replan_slot(&mut self, i: usize, freeze: bool) {
+    pub(super) async fn replan_slot(&mut self, i: usize, freeze: bool) -> Result<()> {
         let (def, targets, id) = {
             let s = &self.slots[i];
             (s.definition.clone(), s.targets.clone(), s.def_id)
@@ -667,7 +660,7 @@ impl Engine {
         // Planning it timed out: not again until the definition changes.
         if self.slots[i].plan_timed_out.as_ref() == Some(&self.slots[i].hash) {
             debug!(view = %self.slots[i].name, "not re-planned: planning timed out before");
-            return;
+            return Ok(());
         }
         if !freeze {
             // Upstream data replaced / retry of a failed build: if a build is already running,
@@ -679,7 +672,7 @@ impl Engine {
                     n.since.get_or_insert(p);
                 }
                 self.slots[i].replan_after = true;
-                return;
+                return Ok(());
             }
         } else if let Some(l) = self.slots[i].live.as_mut() {
             l.frozen = true;
@@ -693,7 +686,7 @@ impl Engine {
             Ok(plan) => {
                 let plan = Arc::new(plan);
                 self.slots[i].last_plan = Some(plan.clone());
-                self.slots[i].last_plan_head = self.catalog_head().await;
+                self.slots[i].last_plan_head = self.catalog_head().await?;
                 self.slots[i].waiting = None;
                 let name = plan.name.clone();
                 if freeze {
@@ -718,6 +711,7 @@ impl Engine {
                 self.schedule_replan(id, freeze, true);
             }
         }
+        Ok(())
     }
 }
 
