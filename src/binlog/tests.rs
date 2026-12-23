@@ -1642,7 +1642,7 @@ fn merge_base_and_unified_image_rules_answer_identically() {
                 .unwrap_or_else(|why| panic!("{flavor:?}/{version}: {why}"));
             for &skip in layouts {
                 let old_map = merge_base::build_image_map(info, skip);
-                let new_map = Tracker::build_image_map(info, skip);
+                let new_map = Tracker::build_image_map_for_test(info, skip);
                 map_combinations += 1;
                 assert_eq!(
                     old_map, new_map,

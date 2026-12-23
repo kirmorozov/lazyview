@@ -562,7 +562,7 @@ pub(crate) mod merge_base {
         t: &TableInfo,
         r: RowImage<'_>,
         image: Option<&ImageMap>,
-        mut need: impl Iterator<Item = usize>,
+        need: impl Iterator<Item = usize>,
     ) -> Readable {
         let Some(im) = image else {
             return if carries(t, r, need) {

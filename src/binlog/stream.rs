@@ -864,6 +864,14 @@ impl Tracker {
         ImageMap::new(column_of_slot)
     }
 
+    #[cfg(test)]
+    pub(super) fn build_image_map_for_test(
+        info: &crate::catalog::TableInfo,
+        skip: Skip,
+    ) -> ImageMap {
+        Self::build_image_map(info, skip)
+    }
+
     /// An entry whose images match no layout: every rows event of this table is
     /// refused (never read by guessed positions) until a TABLE_MAP reconciles.
     /// The sentinel `shape` keeps it out of [`Tracker::image_maps_reconciled`],
