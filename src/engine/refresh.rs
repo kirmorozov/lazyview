@@ -1769,7 +1769,7 @@ impl Engine {
                 self.live_end(i, st, r).await;
             }
         }
-        self.lag_service().await;
+        Box::pin(self.lag_service()).await;
     }
 
     /// Writes the new rows of a chunk (all rows: `None`) to `table` on target `t`. `new` is the

@@ -1080,7 +1080,7 @@ impl Engine {
                     if self.lag_any() {
                         // Claims and folds at their scheduled time (see `lag_wake`), even
                         // when no slot is due; when one is, the flush already did this.
-                        self.lag_service().await;
+                        Box::pin(self.lag_service()).await;
                     }
                     if self.idx_busy() {
                         // The reconcile turns' reports and the jobs that waited for a target's
