@@ -7,6 +7,7 @@
 //! [`crate::binlog::stream`] and [`crate::source::position_rule`]; `rotate_target`/`crc32`
 //! deliberately stay generic (they self-detect, no flavor branch).
 
+use std::collections::btree_map::Entry as BtreeEntry;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -444,8 +445,21 @@ pub(crate) fn parse_gtid_set(text: &str) -> mysql::GtidSet {
         let Some((pair, lo, hi)) = parse_gtid_token(tok) else {
             continue;
         };
-        let entry = set.entry(pair).or_default();
-        mysql::merge_interval(entry, lo, hi);
+        match set.entry(pair) {
+            BtreeEntry::Occupied(mut entry) => {
+                mysql::merge_interval(entry.get_mut(), lo, hi);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            BtreeEntry::Vacant(entry) => {
+                let mut intervals = Vec::new();
+                mysql::merge_interval(&mut intervals, lo, hi);
+                if !intervals.is_empty() {
+                    entry.insert(intervals);
+                }
+            }
+        }
     }
     set
 }
@@ -470,12 +484,19 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
         return false;
     };
     let key = format!("{d}-{s}");
-    match set.get_mut(key.as_str()) {
-        Some(ivals) => mysql::merge_interval(ivals, n, n),
-        None => {
+    match set.entry(key) {
+        BtreeEntry::Occupied(mut entry) => {
+            mysql::merge_interval(entry.get_mut(), n, n);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        BtreeEntry::Vacant(entry) => {
             let mut ivals = Vec::with_capacity(1);
             mysql::merge_interval(&mut ivals, n, n);
-            set.insert(key, ivals);
+            if !ivals.is_empty() {
+                entry.insert(ivals);
+            }
         }
     }
     true
@@ -510,13 +531,13 @@ pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::Render
     out
 }
 
-/// The byte length of [`render_list_counted`] without building its string. `None` means the length
-/// is over `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected
-/// before a render or a cache clone.
-pub(super) fn render_list_len_bounded(set: &mysql::GtidSet, limit: usize) -> Option<usize> {
+fn render_list_len_bounded_impl<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
+    limit: usize,
+) -> Option<usize> {
     let mut len: usize = 0;
     let mut first = true;
-    for (pair, ivals) in set {
+    for (pair, ivals) in entries {
         for &(lo, hi) in ivals {
             let token_len = pair.len() + 1 + mysql::decimal_len(lo) + 1 + mysql::decimal_len(hi);
             let with_separator = token_len.checked_add(if first { 0 } else { 1 })?;
@@ -528,6 +549,22 @@ pub(super) fn render_list_len_bounded(set: &mysql::GtidSet, limit: usize) -> Opt
         }
     }
     Some(len)
+}
+
+/// The byte length of [`render_list_counted`] without building its string. `None` means the length
+/// is over `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected
+/// before a render or a cache clone.
+pub(super) fn render_list_len_bounded(set: &mysql::GtidSet, limit: usize) -> Option<usize> {
+    render_list_len_bounded_impl(set.iter(), limit)
+}
+
+#[cfg(test)]
+pub(super) fn render_list_len_bounded_counted(
+    set: &mysql::GtidSet,
+    limit: usize,
+    visits: &mut usize,
+) -> Option<usize> {
+    render_list_len_bounded_impl(set.iter().inspect(|_| *visits += 1), limit)
 }
 
 /// MariaDB's GTID dump: the `domain-server-seq` list of the start cursor's `[g=…]` text, in the

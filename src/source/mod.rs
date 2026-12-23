@@ -2752,6 +2752,76 @@ mod tests {
     }
 
     #[test]
+    fn gtid_sets_omit_empty_interval_lists() {
+        let mysql = mysql::parse_gtid_set("bare:,bad:not-a-number,reversed:9-4,valid:1-2,valid:4");
+        assert!(mysql.values().all(|ivals| !ivals.is_empty()));
+        assert!(!mysql.contains_key("bare"));
+        assert!(!mysql.contains_key("bad"));
+        assert!(!mysql.contains_key("reversed"));
+        assert_eq!(
+            mysql.get("valid").map(Vec::as_slice),
+            Some(&[(1, 2), (4, 4)][..])
+        );
+
+        let maria = maria::parse_gtid_set("0-1-9-4,1-2-0,2-3,3-4-5-5");
+        assert!(maria.values().all(|ivals| !ivals.is_empty()));
+        assert_eq!(maria.len(), 1);
+        assert_eq!(maria.get("3-4").map(Vec::as_slice), Some(&[(5, 5)][..]));
+
+        // The difference and subset operations also tolerate an empty value left by a host:
+        // it names no transaction and must not be copied into the result.
+        let mut empty = mysql::GtidSet::new();
+        empty.insert("empty".into(), Vec::new());
+        assert!(mysql::gtid_missing(&empty, &mysql::GtidSet::new()).is_empty());
+        assert!(mysql::gtid_subset(&empty, &mysql::GtidSet::new()));
+    }
+
+    fn empty_interval_input(flavor: Flavor, count: usize) -> String {
+        (0..count)
+            .map(|i| match flavor {
+                Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}:"),
+                Flavor::MariaDb => format!("{}-1-5-3", 1000 + i),
+                _ => unreachable!("only the two binlog flavors have interval sets"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn counted_length_visits(flavor: Flavor, set: &mysql::GtidSet) -> (Option<usize>, usize) {
+        let mut visits = 0;
+        let length = match flavor {
+            Flavor::MySql | Flavor::Percona => {
+                mysql::render_set_len_bounded_counted(set, usize::MAX, &mut visits)
+            }
+            Flavor::MariaDb => maria::render_list_len_bounded_counted(set, usize::MAX, &mut visits),
+            Flavor::Postgres => unreachable!("PostgreSQL has no interval set"),
+        };
+        (length, visits)
+    }
+
+    #[test]
+    fn empty_interval_input_does_not_add_bounded_length_visits() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let small_input = empty_interval_input(flavor, 4);
+            let large_input = empty_interval_input(flavor, 40);
+            assert_eq!(small_input.split(',').count(), 4);
+            assert_eq!(large_input.split(',').count(), 40);
+            let small = super::parse_set(flavor, &small_input);
+            let large = super::parse_set(flavor, &large_input);
+            assert!(small.is_empty() && large.is_empty());
+
+            let (small_len, small_visits) = counted_length_visits(flavor, &small);
+            let (large_len, large_visits) = counted_length_visits(flavor, &large);
+            assert_eq!(small_len, Some(0));
+            assert_eq!(large_len, Some(0));
+            assert_eq!(small_visits, 0, "empty input keys must not be walked");
+            assert_eq!(large_visits, 0, "empty input keys must not be walked");
+            assert_eq!(super::render_set(flavor, &small), "");
+            assert_eq!(super::render_set(flavor, &large), "");
+        }
+    }
+
+    #[test]
     fn bounded_render_length_matches_and_rejects_before_allocating() {
         use super::{parse_set, render_set, render_set_len_bounded};
 

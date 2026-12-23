@@ -8,6 +8,7 @@
 //! The commit-order fence lives in [`crate::fence`], reached through these lines; per issue #57
 //! it must never be ported to PostgreSQL.
 
+use std::collections::btree_map::Entry as BtreeEntry;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -1375,13 +1376,15 @@ pub(crate) fn parse(text: &str) -> Option<(crate::source::Position, Option<Strin
 /// mapped to the sorted, disjoint intervals of transaction numbers executed from it. The two
 /// flavors spell the text differently — each `parse_gtid_set` owns its grammar and fills this
 /// shared shape — but the subset question is the same intervals either way, so MariaDB reaches
-/// [`gtid_subset`] through here rather than copying it.
+/// [`gtid_subset`] through here rather than copying it. Every value maintained by the parsers and
+/// mutation helpers is non-empty: removing the last interval removes the key as well.
 pub type GtidSet = std::collections::BTreeMap<String, Vec<(u64, u64)>>;
 
 /// The MySQL/Percona set grammar: comma-separated `uuid:interval[:interval…]` groups (the same
 /// uuid may recur across groups, so its intervals merge), each `interval` a single `n` or a range
-/// `n-m`. Empty text, blank groups and blank intervals contribute nothing (a `uuid:` group is a
-/// uuid with no transactions); a non-numeric interval is dropped, never guessed.
+/// `n-m`. Empty text, blank groups and blank intervals contribute nothing; a `uuid:` group and
+/// intervals dropped by `merge_interval` therefore do not create an empty entry. A non-numeric
+/// interval is dropped, never guessed.
 pub(crate) fn parse_gtid_set(text: &str) -> GtidSet {
     let mut set = GtidSet::new();
     for group in text.split(',') {
@@ -1397,10 +1400,30 @@ pub(crate) fn parse_gtid_set(text: &str) -> GtidSet {
         if sid.is_empty() {
             continue;
         }
-        let entry = set.entry(sid).or_default();
-        for iv in parts {
-            if let Some((lo, hi)) = parse_interval(iv) {
-                merge_interval(entry, lo, hi);
+        match set.entry(sid) {
+            BtreeEntry::Occupied(mut entry) => {
+                {
+                    let intervals = entry.get_mut();
+                    for iv in parts {
+                        if let Some((lo, hi)) = parse_interval(iv) {
+                            merge_interval(intervals, lo, hi);
+                        }
+                    }
+                }
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            BtreeEntry::Vacant(entry) => {
+                let mut intervals = Vec::new();
+                for iv in parts {
+                    if let Some((lo, hi)) = parse_interval(iv) {
+                        merge_interval(&mut intervals, lo, hi);
+                    }
+                }
+                if !intervals.is_empty() {
+                    entry.insert(intervals);
+                }
             }
         }
     }
@@ -1488,9 +1511,10 @@ fn covers_interval(src: &[(u64, u64)], lo: u64, hi: u64) -> bool {
 /// subset table.
 pub(crate) fn gtid_subset(saved: &GtidSet, source: &GtidSet) -> bool {
     saved.iter().all(|(sid, ivals)| {
-        source
-            .get(sid)
-            .is_some_and(|src| ivals.iter().all(|&(lo, hi)| covers_interval(src, lo, hi)))
+        ivals.is_empty()
+            || source
+                .get(sid)
+                .is_some_and(|src| ivals.iter().all(|&(lo, hi)| covers_interval(src, lo, hi)))
     })
 }
 
@@ -1500,6 +1524,9 @@ pub(crate) fn gtid_subset(saved: &GtidSet, source: &GtidSet) -> bool {
 pub fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
     let mut out = GtidSet::new();
     for (sid, ivals) in saved {
+        if ivals.is_empty() {
+            continue;
+        }
         let Some(src) = source.get(sid) else {
             out.insert(sid.clone(), ivals.clone());
             continue;
@@ -1551,12 +1578,19 @@ pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
     if sid.is_empty() || uuid_bytes(&sid).is_none() {
         return false;
     }
-    match set.get_mut(sid.as_str()) {
-        Some(ivals) => merge_interval(ivals, gno, gno),
-        None => {
+    match set.entry(sid) {
+        BtreeEntry::Occupied(mut entry) => {
+            merge_interval(entry.get_mut(), gno, gno);
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+        BtreeEntry::Vacant(entry) => {
             let mut ivals = Vec::with_capacity(1);
             merge_interval(&mut ivals, gno, gno);
-            set.insert(sid, ivals);
+            if !ivals.is_empty() {
+                entry.insert(ivals);
+            }
         }
     }
     true
@@ -1608,13 +1642,13 @@ pub(crate) fn decimal_len(mut n: u64) -> usize {
     len
 }
 
-/// The byte length of [`render_set`] without building its string. `None` means the length is over
-/// `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected before a
-/// render or a cache clone.
-pub(super) fn render_set_len_bounded(set: &GtidSet, limit: usize) -> Option<usize> {
+fn render_set_len_bounded_impl<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
+    limit: usize,
+) -> Option<usize> {
     let mut len: usize = 0;
     let mut first = true;
-    for (sid, ivals) in set {
+    for (sid, ivals) in entries {
         for &(lo, hi) in ivals {
             let token_len =
                 sid.len() + 1 + decimal_len(lo) + if hi > lo { 1 + decimal_len(hi) } else { 0 };
@@ -1627,6 +1661,22 @@ pub(super) fn render_set_len_bounded(set: &GtidSet, limit: usize) -> Option<usiz
         }
     }
     Some(len)
+}
+
+/// The byte length of [`render_set`] without building its string. `None` means the length is over
+/// `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected before a
+/// render or a cache clone.
+pub(super) fn render_set_len_bounded(set: &GtidSet, limit: usize) -> Option<usize> {
+    render_set_len_bounded_impl(set.iter(), limit)
+}
+
+#[cfg(test)]
+pub(super) fn render_set_len_bounded_counted(
+    set: &GtidSet,
+    limit: usize,
+    visits: &mut usize,
+) -> Option<usize> {
+    render_set_len_bounded_impl(set.iter().inspect(|_| *visits += 1), limit)
 }
 
 /// `xxxxxxxx-xxxx-…` (32 hex digits, hyphens optional, either case) → the 16 wire bytes; `None`
