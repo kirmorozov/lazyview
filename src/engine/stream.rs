@@ -2653,9 +2653,9 @@ impl Engine {
                 // image-map loop (binlog/stream.rs:897,905) does <=K removes or one clear.
                 // on_tables_changed (routes.rs:427) clears shapes/catalog in O(S+Cat) (their
                 // capacities), dropping entries without a query or new allocation, then:
-                //   * readahead filter/retain (routes.rs:450-456): O(A*K); clean <=A, one Vec
+                //   * readahead filter/retain (routes.rs:451-457): O(A*K); clean <=A, one Vec
                 //     allocation and two String clones per clean entry (owned keys outlive retain).
-                //   * slots/wanted/plans (routes.rs:470-500): at most
+                //   * slots/wanted/plans (routes.rs:467-497): at most
                 //     O(K * sum_v(2*W_v + 2*(T_v+C_v))) comparisons, because every hit scans K
                 //     statement tables, wanted is scanned at most twice per slot (the error/waiting
                 //     fast path and the affected test), and each live/next plan scans its tables
@@ -2671,20 +2671,20 @@ impl Engine {
                 // The scan bound ends at todo. For each entry (<=V), the existing affected-view
                 // branch is additional: swap_in_place (build.rs:356) may scan V slots in idx_of
                 // (startup.rs:1319), clone held TableRef keys and deep TableInfo values
-                // (build.rs:385-396), and may flush (flush_dedup, flush.rs:967; due jobs can
+                // (build.rs:387-398), and may flush (flush_dedup, flush.rs:967; due jobs can
                 // issue source/target SQL), fence (fence.rs:752), parse_and_plan (plan.rs:93;
                 // catalog queries on misses), and catalog_head (plan.rs:489; current_position
-                // query), then rebuild_routes (routes.rs:116), which allocates route/need/
-                // core_reads maps per affected plan. Otherwise stale_from (build.rs:476) scans
-                // H_v=table_heads.len() and clones its initial Position plus a table-head Position
+                // query), then rebuild_routes (routes.rs:116), which rebuilds
+                // route/need/core_reads maps over all V slots per call. Otherwise stale_from
+                // (build.rs:476) scans H_v=table_heads.len() and clones its initial Position plus a table-head Position
                 // for each improvement; schedule_replan_at (plan.rs:457) may find the slot in V,
                 // clone one since Position and allocate a replan entry. DROP/TRUNCATE may call
                 // on_view_table_lost even with empty todo (build.rs:497): view_table_hits
                 // (build.rs:531) scans V slots, each live target list G_v=targets.len() and K
                 // tables, and allocates a result Vec, one name String and optionally one Position
-                // String per hit. These happen at most once per affected view per DDL; the SQL is
-                // the existing flush, catalog and fence work just named, never work added by the
-                // unchanged arm. after_boundary (lag.rs:1208) is common to every statement: it
+                // String per hit. Swap/replan calls are per todo entry; lost-table hits are per
+                // statement, so a view can occur in both paths. The SQL is the existing flush,
+                // catalog and fence work just named, never work added by the unchanged arm. after_boundary (lag.rs:1208) is common to every statement: it
                 // walks live lookbacks and, unless defs_dirty, slots/lag maps in pending_floor
                 // (lag.rs:548,1196), with Position clones at to_position, pending_floor_of and
                 // lower_pos (source/mod.rs:164; lag.rs:231,697), but no SQL query. The last bool
