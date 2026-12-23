@@ -639,26 +639,6 @@ impl ViewDirty {
         out
     }
 
-    /// Clones only the key debt, not the cascade cache or statistics. Used to snapshot a lag
-    /// claim while its original buffer stays in the target's lag map.
-    pub(crate) fn clone_keys(&self) -> ViewDirty {
-        let mut out = ViewDirty {
-            units: self.units.clone(),
-            images: self.images.clone(),
-            derive: self.derive.clone(),
-            partial: self.partial.clone(),
-            marks: self.marks.clone(),
-            holds: self.holds.clone(),
-            name_pending: self.name_pending.clone(),
-            all: self.all,
-            rebuild: self.rebuild,
-            branches: self.branches.iter().map(ViewDirty::clone_keys).collect(),
-            ..Default::default()
-        };
-        out.rebalance();
-        out
-    }
-
     /// Clones at most `limit` keyed entries, leaving the rest of the source untouched. UNION lag
     /// debt uses this at a refresh or retry boundary: the unrecorded keys stay in the source buffer
     /// and are offered on a later round. The insertion helpers maintain the new buffer's totals and
@@ -1138,14 +1118,18 @@ impl ViewDirty {
 
     /// Extends alias images without recounting the destination. The incoming sets are consumed;
     /// only newly inserted keys change the running totals.
-    pub(crate) fn extend_images(&mut self, other: Vec<KeySet>) {
+    pub(crate) fn extend_image_sets(&mut self, other: Vec<KeySet>) {
         if self.images.len() < other.len() {
             self.images.resize_with(other.len(), KeySet::default);
         }
         let mut added = 0usize;
+        #[cfg(test)]
         let mut visited = 0usize;
         for (mine, theirs) in self.images.iter_mut().zip(other) {
-            visited += theirs.len();
+            #[cfg(test)]
+            {
+                visited += theirs.len();
+            }
             let before = mine.len();
             mine.extend(theirs);
             added += mine.len() - before;
@@ -1156,14 +1140,18 @@ impl ViewDirty {
     }
 
     /// Extends derivation keys with the same incremental accounting as alias images.
-    pub(crate) fn extend_derive(&mut self, other: Vec<KeySet>) {
+    pub(crate) fn extend_derive_sets(&mut self, other: Vec<KeySet>) {
         if self.derive.len() < other.len() {
             self.derive.resize_with(other.len(), KeySet::default);
         }
         let mut added = 0usize;
+        #[cfg(test)]
         let mut visited = 0usize;
         for (mine, theirs) in self.derive.iter_mut().zip(other) {
-            visited += theirs.len();
+            #[cfg(test)]
+            {
+                visited += theirs.len();
+            }
             let before = mine.len();
             mine.extend(theirs);
             added += mine.len() - before;
@@ -1316,8 +1304,8 @@ impl ViewDirty {
         for (set, partial) in other.partial.into_iter().enumerate() {
             self.extend_partial(set, partial);
         }
-        self.extend_images(other.images);
-        self.extend_derive(other.derive);
+        self.extend_image_sets(other.images);
+        self.extend_derive_sets(other.derive);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
     }

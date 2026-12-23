@@ -3317,7 +3317,8 @@ pub(super) mod tests {
         let mut claimed = ViewDirty::for_aliases(0);
         claimed.insert_unit_int(1);
         claimed.insert_unit_int(2);
-        g.branch_dirty.insert(0, claimed.clone_keys());
+        g.branch_dirty
+            .insert(0, claimed.clone_keys_bounded(usize::MAX));
 
         // A change fed while the claim ran may name the same key again, plus a new key. It must
         // survive the claim's subtraction rather than being mistaken for an already-paid key.
