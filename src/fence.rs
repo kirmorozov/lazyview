@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use mysql_async::prelude::Queryable;
 use mysql_async::Conn;
 
@@ -72,21 +72,34 @@ fn commit_sql(t: &str) -> String {
 /// lives in the default schema of `conn`. Because the table is created only when missing, an
 /// account without the CREATE privilege works once the table exists (for example created once
 /// by an administrator).
+///
+/// When the table is missing and the account cannot CREATE it, the error names the GRANT or the
+/// setup run that fixes it — an operator deviation is one clear message, not a raw server error.
 pub async fn probe(conn: &mut Conn) -> Result<bool> {
-    let var: Option<Option<String>> = conn
-        .query_first("SELECT @@GLOBAL.binlog_order_commits")
-        .await?;
+    // A server without the optional commit-order variable has no commit-order fence.  `var_opt`
+    // turns only ER_UNKNOWN_SYSTEM_VARIABLE into `None`; every other failure remains an error.
+    let var = crate::source::mysql::var_opt(conn, "SELECT @@GLOBAL.binlog_order_commits").await?;
     let aurora: Option<(String, String)> = conn
         .query_first("SHOW STATUS LIKE 'aurora_enhanced_binlog'")
         .await?;
-    let var = var.flatten();
     let aurora = aurora.map(|(_, v)| v);
     if !ordered(var.as_deref(), aurora.as_deref()) {
         return Ok(false);
     }
     let n: Option<u64> = conn.exec_first(exists_sql(), (table(),)).await?;
     if n.unwrap_or(0) == 0 {
-        conn.query_drop(create_sql(table())).await?;
+        if let Err(e) = conn.query_drop(create_sql(table())).await {
+            let e = anyhow::Error::from(e);
+            if crate::source::is_access_denied(&e) {
+                bail!(
+                    "cannot create the commit-fence table `{}` in the current schema: \
+                     the account lacks CREATE. Fix: run `lazyview setup` with the setup account, \
+                     or GRANT CREATE on this schema to the service account",
+                    table()
+                );
+            }
+            return Err(e).context("creating the commit-fence table");
+        }
     }
     Ok(true)
 }

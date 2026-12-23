@@ -110,11 +110,28 @@ pub(crate) fn fold_name(family: Family, name: String, quoted: bool) -> String {
 // PostgreSQL plan reads these yet. The lift hands the plan's real family and the vocabulary follows.
 
 /// The builtins whose value can differ between two evaluations of the same row: the MySQL and
-/// PostgreSQL times, random, sequences, ... (see each family's `NONDETERMINISTIC`).
+/// PostgreSQL times, random, sequences, ... (see each family's `NONDETERMINISTIC`). Asked FIRST:
+/// a name here refuses with its exact wording even though it is also not on
+/// [`deterministic`]. The list is a convenience for good refusal text, not the check — the check
+/// is the allow-list below (G8: an unlisted name is non-deterministic too).
 pub(crate) fn nondeterministic(family: Family) -> &'static [&'static str] {
     match family {
         Family::Mysql => mysql::NONDETERMINISTIC,
         Family::Postgres => postgres::NONDETERMINISTIC,
+    }
+}
+
+/// The builtins lazyview knows to be deterministic on `family` (advisor R2; PostgreSQL: the
+/// server's own `provolatile = 'i'` per overload, checked by the live leg). This is the
+/// ALLOW-list G8 turned the function check into: a scalar function call the analyzer cannot find
+/// here (and cannot find among the aggregates or as a window call) is treated as
+/// non-deterministic — the safe side, so a function neither list knows (a new server built-in,
+/// an extension, a loadable UDF) can never be accepted as deterministic-by-absence (owner: zero
+/// false-deterministic).
+pub(crate) fn deterministic(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::DETERMINISTIC,
+        Family::Postgres => postgres::DETERMINISTIC,
     }
 }
 

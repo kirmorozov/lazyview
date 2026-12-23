@@ -1058,15 +1058,25 @@ pub(super) fn holds_at_read(live: Option<&Version>, n: &Next) -> bool {
     !live.is_some_and(|l| Arc::ptr_eq(&l.plan, &n.plan) && !l.frozen)
 }
 
-/// Whether the slot's view has a build **still coming**: its task has not finished
-/// and its report has not arrived (`Next::done`). A still position behind such a build is not a
-/// stall (#511) — the floor it holds cannot move until that build reports and swaps.
+/// Whether the slot's view has a build **still coming**: a version in flight whose report has not
+/// been applied yet (`Next::done`), whatever the state of its task. A still position behind such a
+/// build is not a stall (#511) — the floor it holds cannot move until that build reports and swaps.
+///
+/// A task that is over counts too (#968). Each of the version's tasks — the build, the swap
+/// (`swap_task`), the catch-up of what it buffered — sends its report as its last act, so a task
+/// over without its report applied has its report in the channel, and the loop's next drain
+/// applies it. The watchdog looks once per loop turn, after the flush, so the look right after a
+/// flush that outlived its build saw exactly that state: on the rc.2 48 h soak (io some 90 %,
+/// flushes longer than the bound) the build of a view started and ended inside one flush, and
+/// the latch of the look before it turned the first look after it into a line (`in_flight=true
+/// build_done=false`, three times). A report that is really gone (the task panicked) is
+/// [`Engine::lost_build_report`]'s: the flush round abandons the build with its own WARN once it
+/// has missed the report twice ([`Engine::LOST_REPORT_GRACE`]), the slot then has no build, and
+/// the line's own bound runs from there. A version that reported and has not swapped is no
+/// longer coming either: that bounded step keeps the line's 30 s.
 /// Cost: O(1) per slot, no collection walked.
 pub(super) fn build_coming_of_slot(s: &Slot) -> bool {
-    !s.asked.is_empty()
-        || s.next
-            .as_ref()
-            .is_some_and(|n| n.done.is_none() && !n.task.is_finished())
+    !s.asked.is_empty() || s.next.as_ref().is_some_and(|n| n.done.is_none())
 }
 
 /// Whether the view that holds the floor has a build **still coming** (wrapper over
@@ -1912,6 +1922,7 @@ impl Engine {
                     &g.name,
                     &mut g.look,
                     None,
+                    false,
                 )
                 .await;
             self.lag_end(g, r).await;
@@ -2853,7 +2864,7 @@ impl Engine {
                         Some(Ok(mut p)) => {
                             let out = run_pending(&sup, &mut p).await;
                             metrics.beat();
-                            finish_refresh(&mut g.dirty, p, out)
+                            finish_refresh(&mut g.dirty, p, out, false)
                         }
                         Some(Err(e)) => Err(e),
                         None => Ok(Refreshed::default()),
@@ -4098,8 +4109,8 @@ pub(super) mod tests {
     /// #511: one stopped position, seen from the states of the view that holds it. A build still
     /// running is the one that is not a stall — the floor it holds cannot move until that build
     /// reports and swaps — and the rest are exactly what the line was written for: a flush that
-    /// never completes, a whole-view debt whose catch-up was never claimed, a build whose report
-    /// went missing, and a stalled view whose neighbour happens to be building. `Engine` is built
+    /// never completes, a whole-view debt whose catch-up was never claimed, a build abandoned
+    /// because its report went missing, and a stalled view whose neighbour happens to be building. `Engine` is built
     /// by `run`, not by a test, so what a test reaches is this decision; the latch and the WARN
     /// line read nothing else.
     #[test]
@@ -4143,12 +4154,28 @@ pub(super) mod tests {
             "a build still running is something coming"
         );
 
-        // Its task over and its report never arrived: the build stopped making progress, so a
-        // position frozen behind it is the stall worth naming (`lost_build_report` escalates it).
+        // Its task over and its report not applied yet (#968): the task sent the report as its
+        // last act, so the report is in the channel and the loop's next drain applies it.
         let slots = [slot(None, Some(next(&p, pos("binlog.000004", 90), None)))];
         assert!(
+            a_build_is_coming(&slots, 7),
+            "a task over whose report the loop has not drained yet is still coming"
+        );
+        // A report that never arrives is `lost_build_report`'s: the flush round that misses it
+        // twice abandons the build (`next_failed`), which pins the view stale at the build's read.
+        // From there the slot has no build, and the position frozen behind it is the stall worth
+        // naming.
+        let mut abandoned = slot(None, None);
+        abandoned.stale_since = Some(pos("binlog.000004", 90));
+        let slots = [abandoned];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::Stale { def_id: 7 }),
+            "the abandoned build's read is where the view's table misses changes"
+        );
+        assert!(
             !a_build_is_coming(&slots, 7),
-            "a task over with no report is not coming"
+            "a build abandoned for its lost report is not coming"
         );
 
         // The report came and the swap did not: the witness's `build_done=true`, a state an
@@ -4448,6 +4475,144 @@ pub(super) mod tests {
             looks(&slots, &mut (None, None), 60, 150),
             vec![90, 150],
             "past its slot the unknown units are a stall the line names"
+        );
+    }
+
+    /// #968: a rebuild the engine started itself — the new version a source column type change
+    /// re-planned (F5), and the routine rebuild a change the live version could not trace was
+    /// handed to — runs while the stream keeps moving, and the watchdog looks once per loop turn,
+    /// after the flush. On the rc.2 48 h soak (mysql84, io some 90 %) flushes outlived the bound:
+    /// a build started and ended inside one flush, and so did the swap task of a version that had
+    /// reported, so the first look that saw either saw its task over and its report still in the
+    /// channel (`in_flight=true build_done=false`), and the latch of the look before the flush
+    /// turned that look into a line (34 s, 53 s, 75 s). Neither is a stall: the loop's next drain
+    /// applies the report. Driven through the watchdog's own two steps on the test's clock, with
+    /// the production bound, one look at each second the loop reached, the reader's position
+    /// moving at every look. The real stalls keep their line: a version that reported and does
+    /// not swap, and a build abandoned because its report never came.
+    #[test]
+    pub(crate) fn a_rebuild_seen_only_after_its_task_ended_is_not_a_stall() {
+        let interval = Duration::from_secs(60);
+        let t0 = Instant::now();
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        // The version the schema change re-planned: a plan of its own (not the live one's `Arc`),
+        // so its build is not the routine rebuild of the live version.
+        let replanned = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let owed = || Some(pos("binlog.000004", 400));
+        let read_at = || pos("binlog.000004", 450);
+        let report = || Built {
+            buffered: None,
+            layout: layout(),
+            failed: Vec::new(),
+            swapped: vec!["t1".to_string()],
+            lock_wait: Vec::new(),
+            cache: crate::cascade::Cache::default(),
+            seed_gap: Vec::new(),
+            refused: Vec::new(),
+            carry: Vec::new(),
+        };
+        // The seconds, among `secs`, at which the line is printed. The reader is at `500 + sec`:
+        // the stream keeps moving while the view's floor stands.
+        type Latches = (Option<(Position, Instant)>, Option<Instant>);
+        let looks = |slots: &[Slot], latches: &mut Latches, secs: &[u64]| -> Vec<u64> {
+            secs.iter()
+                .copied()
+                .filter(|&sec| {
+                    let now = t0 + Duration::from_secs(sec);
+                    let boundary = pos("binlog.000009", 500 + sec);
+                    let (pin, floor) = floor_pin_of(&boundary, slots, |_| None, false)
+                        .expect("the view holds the position below the reader");
+                    let excused = floor_stall_excused(&pin, slots, now, interval);
+                    floor_stall_due(
+                        &mut latches.0,
+                        &mut latches.1,
+                        &floor,
+                        excused,
+                        now,
+                        FLOOR_STALL_WARN,
+                    )
+                })
+                .collect()
+        };
+
+        // (a) F5. Second 0: the column type change is read, the live version owes its buffer and
+        // the re-plan has not run: nothing is coming yet, the look latches the floor.
+        let mut latches = (None, None);
+        let before = [slot(Some(live(&p, false, owed())), None)];
+        assert_eq!(looks(&before, &mut latches, &[0]), Vec::<u64>::new());
+        // The flush of that turn freezes the live version and starts the re-planned version's
+        // build, which ends inside the same flush: at second 40 its task is over, its report is in
+        // the channel.
+        let frozen = || live(&p, true, owed());
+        let built = [slot(
+            Some(frozen()),
+            Some(next(&replanned, read_at(), None)),
+        )];
+        assert_eq!(
+            floor_pin_of(&pos("binlog.000009", 540), &built, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "the frozen version's buffer is the floor, the build is in flight"
+        );
+        assert_eq!(
+            looks(&built, &mut latches, &[40]),
+            Vec::<u64>::new(),
+            "a build whose task ended inside the flush is not a stall: its report is coming"
+        );
+        // The next turn applies the report, and its flush hands the rename to the swap task, which
+        // ends inside that flush too.
+        let mut n = next(&replanned, read_at(), None);
+        n.swapping = true;
+        let swapped = [slot(Some(frozen()), Some(n))];
+        assert_eq!(
+            looks(&swapped, &mut latches, &[80]),
+            Vec::<u64>::new(),
+            "a swap whose task ended inside the flush is not a stall either"
+        );
+
+        // (b) The routine rebuild a change the live version could not trace was handed to: the
+        // view is stale from that change (the soak's `w_chain_b` line, `stale=true swapping=true`).
+        let stale = |n: Option<Next>| {
+            let mut s = slot(Some(live(&p, false, None)), n);
+            s.stale_since = owed();
+            s
+        };
+        let mut latches = (None, None);
+        assert_eq!(looks(&[stale(None)], &mut latches, &[0]), Vec::<u64>::new());
+        let mut n = next(&p, read_at(), None);
+        n.routine = true;
+        n.swapping = true;
+        let slots = [stale(Some(n))];
+        assert_eq!(
+            floor_pin_of(&pos("binlog.000009", 575), &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::Stale { def_id: 7 }),
+            "the routine rebuild holds no floor of its own: the stale pin is the floor"
+        );
+        assert_eq!(
+            looks(&slots, &mut latches, &[75]),
+            Vec::<u64>::new(),
+            "the 75 s line of the soak: the swap's report was in the channel"
+        );
+
+        // (c) A real stall still prints: the re-planned version reported and does not swap. Its
+        // bounded step after the report keeps the line's 30 s, from the first look that sees it.
+        let mut n = next(&replanned, read_at(), None);
+        n.done = Some(Ok(report()));
+        let reported = [slot(Some(frozen()), Some(n))];
+        let every: Vec<u64> = (81..=150).collect();
+        assert_eq!(
+            looks(&reported, &mut (None, None), &every),
+            vec![111],
+            "a version that reported and does not swap is the stall the line names"
+        );
+        // (d) So does a build whose report never came: `lost_build_report` abandons it
+        // (`next_failed`, which pins the view stale at the build's read), and from then the slot
+        // has no build and the frozen version's buffer stands with nothing coming.
+        let mut abandoned = slot(Some(frozen()), None);
+        abandoned.stale_since = Some(read_at());
+        assert_eq!(
+            looks(&[abandoned], &mut (None, None), &every),
+            vec![111],
+            "a build abandoned for its lost report leaves a stall the line names"
         );
     }
 
