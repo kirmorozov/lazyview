@@ -49,6 +49,22 @@ fn referenced_tables_follow_cte_scopes() {
     );
 }
 
+#[test]
+fn referenced_tables_walk_json_table_arguments() {
+    let d = parse_definition(
+        "CREATE VIEW v AS SELECT t.id, j.x FROM t, JSON_TABLE((SELECT u.doc FROM u WHERE u.id = 1), '$[*]' COLUMNS (x INT PATH '$')) j WHERE j.x = t.n",
+    )
+    .unwrap();
+    let tables = super::referenced_tables(&d.query, "db");
+    assert_eq!(
+        tables,
+        [
+            ("db".to_string(), "t".to_string()),
+            ("db".to_string(), "u".to_string()),
+        ]
+    );
+}
+
 /// The renderings of this file's formulations, pinned: what `select_sql` and `lookup_sql` really
 /// produce for them. This is `show_plans`, the `LV_SQL` diagnostic that printed a plan and asserted
 /// nothing (with no `LV_SQL` it iterated over nothing): the cases are now fixed and checked, so a
