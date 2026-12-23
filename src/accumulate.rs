@@ -1,7 +1,8 @@
 //! Buffered, de-duplicated change sets per view (hot path: hash/bitmap inserts only).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::OnceLock;
 
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
@@ -19,6 +20,11 @@ use mysql_async::binlog::row::BinlogRow;
 /// Hash set of non-integer keys (and row images): std HashSet with the foldhash hasher.
 pub type KeySet = HashSet<Key, foldhash::fast::RandomState>;
 
+/// The engine's deterministic memory estimates for one buffered key. These live beside the
+/// dirty-buffer accounting so `accumulate` never has to depend on the engine module.
+pub(crate) const INT_KEY_BYTES: usize = 16;
+pub(crate) const KEY_BYTES: usize = 96;
+
 /// Unit keys. Single-column integer keys live in an `IntSet` (src/intset.rs), everything else
 /// in a `KeySet`.
 #[derive(Default, Debug, Clone)]
@@ -28,26 +34,52 @@ pub struct UnitSet {
 }
 
 impl UnitSet {
+    /// Inserts a key and also returns the byte estimate charged for a new entry. The counted form
+    /// is used by `ViewDirty`, whose running key/byte/pending totals are updated at this one site.
+    pub(crate) fn insert_counted(&mut self, key: Key) -> (bool, usize) {
+        if let [Datum::Int(i)] = &*key {
+            (self.ints.insert(intset::from_i64(*i)), INT_KEY_BYTES)
+        } else {
+            (self.keys.insert(key), KEY_BYTES)
+        }
+    }
+
     /// `false`: the key was in the set already.
     pub fn insert(&mut self, key: Key) -> bool {
-        if let [Datum::Int(i)] = &*key {
-            self.ints.insert(intset::from_i64(*i))
-        } else {
-            self.keys.insert(key)
-        }
+        self.insert_counted(key).0
+    }
+
+    pub(crate) fn insert_int_counted(&mut self, i: i64) -> (bool, usize) {
+        (self.ints.insert(intset::from_i64(i)), INT_KEY_BYTES)
     }
 
     /// `false`: the id was in the set already.
     pub fn insert_int(&mut self, i: i64) -> bool {
-        self.ints.insert(intset::from_i64(i))
+        self.insert_int_counted(i).0
+    }
+
+    pub(crate) fn insert_datum_counted(&mut self, d: Datum) -> (bool, usize) {
+        match d {
+            Datum::Int(i) => self.insert_int_counted(i),
+            d => (self.keys.insert(Key::from([d])), KEY_BYTES),
+        }
     }
 
     /// A one-column key; an integer never builds a `Key` (no per-event allocation).
     pub fn insert_datum(&mut self, d: Datum) -> bool {
-        match d {
-            Datum::Int(i) => self.insert_int(i),
-            d => self.keys.insert(Key::from([d])),
+        self.insert_datum_counted(d).0
+    }
+
+    pub(crate) fn remove_counted(&mut self, key: &Key) -> (bool, usize) {
+        if let [Datum::Int(i)] = &**key {
+            (self.ints.remove(intset::from_i64(*i)), INT_KEY_BYTES)
+        } else {
+            (self.keys.remove(key), KEY_BYTES)
         }
+    }
+
+    pub(crate) fn remove_int_counted(&mut self, i: i64) -> (bool, usize) {
+        (self.ints.remove(intset::from_i64(i)), INT_KEY_BYTES)
     }
 
     pub fn len(&self) -> usize {
@@ -58,9 +90,22 @@ impl UnitSet {
         self.ints.is_empty() && self.keys.is_empty()
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.ints.len() as usize * INT_KEY_BYTES + self.keys.len() * KEY_BYTES
+    }
+
     pub fn extend(&mut self, other: UnitSet) {
         self.ints.union_with(other.ints);
         self.keys.extend(other.keys);
+    }
+
+    /// Extends and returns the exact changes in the running key and byte totals. The union itself
+    /// is the bulk operation; the accounting after it is constant time.
+    pub(crate) fn extend_counted(&mut self, other: UnitSet) -> (usize, usize) {
+        let before = (self.len(), self.bytes());
+        self.extend(other);
+        let after = (self.len(), self.bytes());
+        (after.0 - before.0, after.1 - before.1)
     }
 
     pub fn contains(&self, key: &[Datum]) -> bool {
@@ -388,12 +433,64 @@ fn or_join(parts: Vec<String>) -> String {
     }
 }
 
-/// Cached pending-key count for one UNION branch. The count is invalidated by `branch_mut`, so
-/// checking a different branch never walks this branch's sets again.
-#[derive(Default, Debug)]
-pub(crate) struct PendingBranch {
-    count: AtomicU64,
-    valid: AtomicBool,
+/// Running totals for one `ViewDirty` subtree. A branch's totals have a weak link to its parent's
+/// totals, so an insert or removal in a branch updates the root aggregate without walking either
+/// the branch or the root. The link is weak: the parent owns the branch, never the other way round.
+#[derive(Debug, Default)]
+struct DirtyTotals {
+    keys: AtomicUsize,
+    bytes: AtomicUsize,
+    pending: AtomicUsize,
+    parent: Mutex<Weak<DirtyTotals>>,
+}
+
+impl DirtyTotals {
+    fn parent(&self) -> Option<Arc<DirtyTotals>> {
+        self.parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+    }
+
+    fn set_parent(&self, parent: Option<&Arc<DirtyTotals>>) {
+        *self
+            .parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = parent.map_or_else(Weak::new, Arc::downgrade);
+    }
+
+    fn values(&self) -> (usize, usize, usize) {
+        (
+            self.keys.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+            self.pending.load(Ordering::Relaxed),
+        )
+    }
+
+    fn store(&self, keys: usize, bytes: usize, pending: usize) {
+        self.keys.store(keys, Ordering::Relaxed);
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.pending.store(pending, Ordering::Relaxed);
+    }
+
+    fn adjust_one(value: &AtomicUsize, delta: isize) {
+        if delta >= 0 {
+            value.fetch_add(delta as usize, Ordering::Relaxed);
+        } else {
+            value.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+        }
+    }
+
+    /// Applies a signed delta to this subtree and, recursively, to its ancestors. Bulk
+    /// rebalancing uses `store` below and applies only the root delta to the ancestors.
+    fn adjust(&self, keys: isize, bytes: isize, pending: isize) {
+        Self::adjust_one(&self.keys, keys);
+        Self::adjust_one(&self.bytes, bytes);
+        Self::adjust_one(&self.pending, pending);
+        if let Some(parent) = self.parent() {
+            parent.adjust(keys, bytes, pending);
+        }
+    }
 }
 
 /// Buffered changes for one view (one plan version).
@@ -475,9 +572,10 @@ pub struct ViewDirty {
     /// UNION plan keeps one buffer per analyzer branch so a table event can feed only the branches
     /// that read it.
     pub branches: Vec<ViewDirty>,
-    /// Per-branch pending-count cache. It is private implementation state; all mutation goes
-    /// through the methods below so a cached count cannot go stale.
-    pub(crate) pending: Vec<PendingBranch>,
+    /// Running totals for this subtree. Kept private: collection fields are mutated through the
+    /// counted helpers below (or rebalanced after a bulk refresh), and debug builds check the
+    /// totals against a full recount.
+    totals: Arc<DirtyTotals>,
 }
 
 impl ViewDirty {
@@ -499,15 +597,26 @@ impl ViewDirty {
                 .map(|p| ViewDirty::for_aliases(p.aliases.len()))
                 .collect();
         }
+        // All branches are empty at construction; this only links their running totals to the root.
+        out.rebalance();
         out
     }
 
-    /// The dirty buffer of one UNION ALL branch, growing it if this is the first event for it.
-    pub fn branch_mut(&mut self, branch: usize, aliases: usize) -> &mut ViewDirty {
-        self.invalidate_branch(branch);
-        if self.branches.len() <= branch {
-            self.branches.resize_with(branch + 1, ViewDirty::default);
+    fn ensure_branches(&mut self, count: usize) {
+        if self.branches.len() < count {
+            let first = self.branches.len();
+            self.branches.resize_with(count, ViewDirty::default);
+            let totals = self.totals.clone();
+            for branch in &mut self.branches[first..] {
+                branch.totals.set_parent(Some(&totals));
+            }
         }
+    }
+
+    /// The dirty buffer of one UNION ALL branch, growing it if this is the first event for it.
+    /// New branches are linked to the root's running totals; existing branches need no invalidation.
+    pub fn branch_mut(&mut self, branch: usize, aliases: usize) -> &mut ViewDirty {
+        self.ensure_branches(branch + 1);
         let d = &mut self.branches[branch];
         if d.images.len() < aliases {
             d.images.resize_with(aliases, KeySet::default);
@@ -515,107 +624,288 @@ impl ViewDirty {
         d
     }
 
-    /// Invalidate one branch's cached pending count before taking or changing its buffer.
-    pub fn invalidate_branch(&mut self, branch: usize) {
-        if self.pending.len() <= branch {
-            self.pending.resize_with(branch + 1, PendingBranch::default);
-        }
-        self.pending[branch].valid.store(false, Ordering::Relaxed);
-    }
-
-    fn invalidate_all_branches(&mut self) {
-        for p in &self.pending {
-            p.valid.store(false, Ordering::Relaxed);
-        }
+    /// Takes one branch out of its parent without leaving its totals attached to the old root.
+    /// The root aggregate loses exactly this subtree; the detached buffer keeps its own totals.
+    pub(crate) fn take_branch(&mut self, branch: usize) -> ViewDirty {
+        self.ensure_branches(branch + 1);
+        let mut out = std::mem::take(&mut self.branches[branch]);
+        let (keys, bytes, pending) = out.totals.values();
+        self.totals.adjust(
+            -(keys as isize),
+            -(bytes as isize),
+            -(pending as isize),
+        );
+        out.totals.set_parent(None);
+        let totals = self.totals.clone();
+        self.branches[branch].totals.set_parent(Some(&totals));
+        out
     }
 
     /// Put a refreshed branch buffer back without overwriting changes merged while it ran.
     pub fn put_branch(&mut self, branch: usize, other: ViewDirty) {
-        self.invalidate_branch(branch);
-        if self.branches.len() <= branch {
-            self.branches.resize_with(branch + 1, ViewDirty::default);
-        }
+        self.ensure_branches(branch + 1);
         self.branches[branch].merge(other);
     }
 
     /// Merge only UNION branch buffers into the live root. Root tally/cache facts are deliberately
-    /// not duplicated by this operation.
+    /// not duplicated by this operation. The whole merge is rebalanced once, not once per branch.
     pub fn merge_branch_buffers(&mut self, other: &mut ViewDirty) {
         if other.branches.is_empty() {
             return;
         }
         let count = other.branches.len();
-        if self.pending.len() < count {
-            self.pending.resize_with(count, PendingBranch::default);
+        self.ensure_branches(count);
+        for b in 0..count {
+            let branch = other.take_branch(b);
+            self.branches[b].merge_uncounted(branch);
         }
-        if self.branches.len() < count {
-            self.branches.resize_with(count, ViewDirty::default);
-        }
-        for (b, mut branch) in other.branches.drain(..).enumerate() {
-            self.invalidate_branch(b);
-            self.branches[b].merge(std::mem::take(&mut branch));
-        }
-        other.pending.clear();
+        other.branches.clear();
+        self.rebalance();
     }
 
-    /// Pending unit count for one ordinary (non-synthetic) plan.
-    fn pending_plain(&self, plan: &ViewPlan) -> u64 {
-        (self.units.len() + self.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
-            + u64::from(self.all && matches!(plan.mode, Mode::Global))
+    /// Pending unit keys in this subtree, including branch buffers. This is a running total, not a
+    /// walk of `units` or `partial` on a flush check.
+    pub fn pending_count(&self) -> usize {
+        let count = self.totals.pending.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(count, self.recounted().2);
+        count
     }
 
-    /// Pending counts for a synthetic plan, cached independently per branch. A branch invalidated
-    /// by an event is recounted once; every other branch remains O(1) at the next check.
+    /// Pending counts for a synthetic plan. The analyzer branch list is fixed at plan time; each
+    /// branch reads its own running total, and a Global branch adds its one-row flag.
     pub fn pending_for_branches(&self, plans: &[ViewPlan]) -> u64 {
         let mut total = 0u64;
         for (b, plan) in plans.iter().enumerate() {
             let Some(dirty) = self.branches.get(b) else {
                 continue;
             };
-            let cached = self
-                .pending
-                .get(b)
-                .filter(|p| p.valid.load(Ordering::Relaxed))
-                .map(|p| p.count.load(Ordering::Relaxed));
-            let count = cached.unwrap_or_else(|| {
-                let count = dirty.pending_plain(plan);
-                if let Some(p) = self.pending.get(b) {
-                    p.count.store(count, Ordering::Relaxed);
-                    p.valid.store(true, Ordering::Relaxed);
-                }
-                count
-            });
-            total += count;
+            total += dirty.pending_count() as u64
+                + u64::from(dirty.all && matches!(plan.mode, Mode::Global));
         }
         total
     }
 
-    pub fn is_empty(&self) -> bool {
-        !self.all
-            && !self.rebuild
-            && self.units.is_empty()
-            && self.images.iter().all(HashSet::is_empty)
-            && self.derive.iter().all(HashSet::is_empty)
-            && self.partial.iter().all(UnitSet::is_empty)
-            && self.marks.is_empty()
-            && self.holds.is_empty()
-            && self.name_pending.is_empty()
-            && self.branches.iter().all(ViewDirty::is_empty)
-    }
-
-    pub fn key_count(&self) -> usize {
-        self.units.len()
+    fn own_counts(&self) -> (usize, usize, usize) {
+        let keys = self.units.len()
             + self.images.iter().map(HashSet::len).sum::<usize>()
             + self.derive.iter().map(HashSet::len).sum::<usize>()
             + self.partial.iter().map(UnitSet::len).sum::<usize>()
             + self.marks.len()
             + self.holds.len()
-            + self.name_pending.len()
-            + self
-                .branches
-                .iter()
-                .map(ViewDirty::key_count)
-                .sum::<usize>()
+            + self.name_pending.len();
+        let bytes = self.units.bytes()
+            + (self.images.iter().map(HashSet::len).sum::<usize>()
+                + self.derive.iter().map(HashSet::len).sum::<usize>()
+                + self.marks.len()
+                + self.holds.len()
+                + self.name_pending.len())
+                * KEY_BYTES
+            + self.partial.iter().map(UnitSet::bytes).sum::<usize>();
+        let pending = self.units.len() + self.partial.iter().map(UnitSet::len).sum::<usize>();
+        (keys, bytes, pending)
+    }
+
+    /// A full recount used only by debug assertions and by explicit bulk-mutation boundaries.
+    /// It does not go through the counted mutation helpers, so it cannot inflate their work count.
+    fn recounted(&self) -> (usize, usize, usize) {
+        let (mut keys, mut bytes, mut pending) = self.own_counts();
+        for branch in &self.branches {
+            let (k, b, p) = branch.recounted();
+            keys += k;
+            bytes += b;
+            pending += p;
+        }
+        (keys, bytes, pending)
+    }
+
+    fn recount_and_link(&mut self, parent: Option<Arc<DirtyTotals>>) -> (usize, usize, usize) {
+        let (mut keys, mut bytes, mut pending) = self.own_counts();
+        let totals = self.totals.clone();
+        for branch in &mut self.branches {
+            let (k, b, p) = branch.recount_and_link(Some(totals.clone()));
+            keys += k;
+            bytes += b;
+            pending += p;
+        }
+        self.totals.store(keys, bytes, pending);
+        self.totals.set_parent(parent.as_ref());
+        (keys, bytes, pending)
+    }
+
+    /// Recomputes every cached total after a bulk assignment or merge, then applies only the root
+    /// delta to the old parent. This is a once-per-merge/refresh boundary, never a per-item read.
+    pub(crate) fn rebalance(&mut self) {
+        let parent = self.totals.parent();
+        let old = self.totals.values();
+        let new = self.recount_and_link(parent.clone());
+        if let Some(parent) = parent {
+            parent.adjust(
+                new.0 as isize - old.0 as isize,
+                new.1 as isize - old.1 as isize,
+                new.2 as isize - old.2 as isize,
+            );
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.all && !self.rebuild && self.key_count() == 0
+    }
+
+    /// O(1) running key count. The debug-only recount checks the invariant without entering the
+    /// test work counter; release builds perform just the atomic load.
+    pub fn key_count(&self) -> usize {
+        let count = self.totals.keys.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(count, self.recounted().0);
+        count
+    }
+
+    /// O(1) running byte estimate for this subtree, including all branch buffers.
+    pub fn buffer_bytes(&self) -> usize {
+        let count = self.totals.bytes.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(count, self.recounted().1);
+        count
+    }
+
+    fn account(&self, keys: isize, bytes: isize, pending: isize) {
+        self.totals.adjust(keys, bytes, pending);
+    }
+
+    fn account_insert(&self, bytes: usize, pending: bool) {
+        self.account(1, bytes as isize, isize::from(pending));
+        #[cfg(test)]
+        work::visit(1);
+    }
+
+    fn account_remove(&self, bytes: usize, pending: bool) {
+        self.account(-1, -(bytes as isize), -isize::from(pending));
+        #[cfg(test)]
+        work::visit(1);
+    }
+
+    /// Counted mutation helpers keep the running totals exact at the point an entry comes or goes.
+    pub fn insert_unit(&mut self, key: Key) -> bool {
+        let (new, bytes) = self.units.insert_counted(key);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_unit_int(&mut self, i: i64) -> bool {
+        let (new, bytes) = self.units.insert_int_counted(i);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_unit_datum(&mut self, d: Datum) -> bool {
+        let (new, bytes) = self.units.insert_datum_counted(d);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn remove_unit(&mut self, key: &Key) -> bool {
+        let (removed, bytes) = self.units.remove_counted(key);
+        if removed {
+            self.account_remove(bytes, true);
+        }
+        removed
+    }
+
+    pub fn remove_unit_int(&mut self, i: i64) -> bool {
+        let (removed, bytes) = self.units.remove_int_counted(i);
+        if removed {
+            self.account_remove(bytes, true);
+        }
+        removed
+    }
+
+    pub fn extend_units(&mut self, other: UnitSet) {
+        let visited = other.len();
+        let (keys, bytes) = self.units.extend_counted(other);
+        self.account(keys as isize, bytes as isize, keys as isize);
+        #[cfg(test)]
+        work::visit(visited);
+    }
+
+    pub fn insert_image(&mut self, alias: usize, key: Key) -> bool {
+        if self.images.len() <= alias {
+            self.images.resize_with(alias + 1, KeySet::default);
+        }
+        let new = self.images[alias].insert(key);
+        if new {
+            self.account_insert(KEY_BYTES, false);
+        }
+        new
+    }
+
+    pub fn insert_derive(&mut self, site: usize, key: Key) -> bool {
+        if self.derive.len() <= site {
+            self.derive.resize_with(site + 1, KeySet::default);
+        }
+        let new = self.derive[site].insert(key);
+        if new {
+            self.account_insert(KEY_BYTES, false);
+        }
+        new
+    }
+
+    pub fn clear_derive(&mut self, site: usize) {
+        let Some(set) = self.derive.get_mut(site) else {
+            return;
+        };
+        let n = set.len();
+        set.clear();
+        if n != 0 {
+            self.account(-(n as isize), -((n * KEY_BYTES) as isize), 0);
+            #[cfg(test)]
+            work::visit(n);
+        }
+    }
+
+    pub fn extend_derive(&mut self, site: usize, rows: Vec<Key>) {
+        for key in rows {
+            self.insert_derive(site, key);
+        }
+    }
+
+    pub fn push_mark(&mut self, mark: (usize, Datum)) {
+        let before = self.marks.len();
+        push_once(&mut self.marks, mark);
+        let added = self.marks.len() - before;
+        if added != 0 {
+            self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+            #[cfg(test)]
+            work::visit(added);
+        }
+    }
+
+    pub fn push_hold(&mut self, hold: (usize, Datum)) {
+        let before = self.holds.len();
+        push_once(&mut self.holds, hold);
+        let added = self.holds.len() - before;
+        if added != 0 {
+            self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+            #[cfg(test)]
+            work::visit(added);
+        }
+    }
+
+    pub fn push_name(&mut self, name: (usize, Key)) {
+        let before = self.name_pending.len();
+        push_once(&mut self.name_pending, name);
+        let added = self.name_pending.len() - before;
+        if added != 0 {
+            self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+            #[cfg(test)]
+            work::visit(added);
+        }
     }
 
     /// Adds everything buffered in `other` (e.g. to retry after a failed refresh).
@@ -631,9 +921,13 @@ impl ViewDirty {
     /// structure, not a sum, and the arms that must not lose it keep it in the buffer (the rule of
     /// the engine's `kept_after_no_target_round`) instead.
     pub fn merge(&mut self, other: ViewDirty) {
-        if !other.branches.is_empty() {
-            self.invalidate_all_branches();
-        }
+        self.merge_uncounted(other);
+        self.rebalance();
+    }
+
+    /// Bulk merge without accounting. The caller rebalances once after the complete operation;
+    /// nested branch merges therefore do not repeatedly walk the whole tree.
+    fn merge_uncounted(&mut self, other: ViewDirty) {
         self.units.extend(other.units);
         if self.images.len() < other.images.len() {
             self.images.resize(other.images.len(), KeySet::default());
@@ -661,17 +955,9 @@ impl ViewDirty {
         self.rebuild |= other.rebuild;
         self.tally.merge_round(&other.tally);
         if !other.branches.is_empty() {
-            if self.branches.len() < other.branches.len() {
-                self.branches
-                    .resize_with(other.branches.len(), ViewDirty::default);
-            }
-            if self.pending.len() < self.branches.len() {
-                self.pending
-                    .resize_with(self.branches.len(), PendingBranch::default);
-            }
-            self.invalidate_all_branches();
+            self.ensure_branches(other.branches.len());
             for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
-                mine.merge(theirs);
+                mine.merge_uncounted(theirs);
             }
         }
     }
@@ -679,7 +965,7 @@ impl ViewDirty {
     /// Marks the target id `key`.
     #[inline]
     pub fn mark(&mut self, key: Key) {
-        let new = self.units.insert(key);
+        let new = self.insert_unit(key);
         self.tally.id(new);
     }
 
@@ -709,7 +995,7 @@ impl ViewDirty {
     /// cost. Deduplicated per (route, key), so a window pays at most one bounded read per route.
     #[inline]
     pub fn name_cascade(&mut self, route: usize, old: Key) {
-        push_once(&mut self.name_pending, (route, old));
+        self.push_name((route, old));
     }
 
     /// Counts one row image the view cannot read (a short image, a partial JSON update): the
@@ -742,7 +1028,20 @@ impl ViewDirty {
             std::mem::take(&mut self.cascade_budget_events),
             std::mem::take(&mut self.gap_mark_all),
         );
+        let parent = self.totals.parent();
+        let (keys, bytes, pending) = self.totals.values();
         let mut out = std::mem::take(self);
+        // `out` owns the old subtree and its totals. The remaining buffer is empty but stays
+        // linked to the same parent when `take` was called on a branch rather than on the root.
+        if let Some(parent) = &parent {
+            parent.adjust(
+                -(keys as isize),
+                -(bytes as isize),
+                -(pending as isize),
+            );
+        }
+        out.totals.set_parent(None);
+        self.totals.set_parent(parent.as_ref());
         self.images = vec![KeySet::default(); n];
         self.tally = std::mem::take(&mut out.tally);
         self.cache = std::mem::take(&mut out.cache);
@@ -753,8 +1052,6 @@ impl ViewDirty {
         if out.images.len() < n {
             out.images.resize(n, KeySet::default());
         }
-        out.pending.clear();
-        self.pending.clear();
         out
     }
 }
