@@ -8820,20 +8820,28 @@ async fn touch_bystander(db: &Db) -> Result<()> {
 /// below the head, and "saved >= head" is true only for a head read before that last save. This
 /// reads the binlog between the two and says whether anything else is there.
 ///
-/// "Anything else" is the engine's own rule, word for word: every transaction that is not a write
-/// to its own metadata arms a save — a change of another schema too, so a test running beside this
-/// one logs changes the holder will still save past. Those stay owed here, and the holder's next
-/// save makes the claim [`FloorClaim::Reached`]; only the state the engine itself calls finished
-/// is covered.
+/// "Anything else" is the engine's own rule, word for word. Since #901 (#853) a row transaction
+/// arms a save only when it carries a change of a table a view reads (`txn_view_seen`, set where a
+/// rows event meets a route or the core's consumer, `src/engine/stream.rs`), and a statement
+/// always arms one (`Item::Statement`). A change of a table no view reads — another schema's, or
+/// a table of this one that none of its views names — arms nothing: only the idle backstop
+/// (`idle_save_interval`, a minute at the shipped cadence) moves the row past it. Such a change
+/// is covered here exactly like the engine's own metadata writes (#969: a holder whose writers
+/// last touched only `sets_items` stood below it for the whole rest bound, waiting for a save the
+/// engine by design does not make). A change of a table a view reads stays owed until the
+/// holder's next save makes the claim [`FloorClaim::Reached`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FloorClaim {
     /// The saved row is at or past the position.
     Reached,
-    /// The saved row is below the position, and every change between them is a write to one of
-    /// the engine's own metadata tables (`own` of them, on `tables`): a change no save follows.
+    /// The saved row is below the position, and no change between them arms a save: each is a
+    /// write to one of the engine's own metadata tables (`own` of them, on `tables`) or a change
+    /// of a table no view reads (`unread` of them, on `unread_tables`).
     Covered {
         own: usize,
         tables: std::collections::BTreeSet<String>,
+        unread: usize,
+        unread_tables: std::collections::BTreeSet<String>,
     },
     /// The first event between them that arms a save of the engine, or that this reader cannot
     /// attribute: the floor does not cover the position yet.
@@ -8849,12 +8857,22 @@ impl FloorClaim {
 
 impl std::fmt::Display for FloorClaim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = |t: &std::collections::BTreeSet<String>| {
+            t.iter().cloned().collect::<Vec<_>>().join(", ")
+        };
         match self {
             FloorClaim::Reached => write!(f, "nothing (the saved row reached it)"),
-            FloorClaim::Covered { own, tables } => write!(
+            FloorClaim::Covered {
+                own,
+                tables,
+                unread,
+                unread_tables,
+            } => write!(
                 f,
-                "only the engine's own metadata writes ({own} on {})",
-                tables.iter().cloned().collect::<Vec<_>>().join(", ")
+                "no change that arms a save: the engine's own metadata writes ({own} on [{}]) and \
+                 changes of tables no view reads ({unread} on [{}])",
+                names(tables),
+                names(unread_tables)
             ),
             FloorClaim::Owed(e) => write!(f, "a change the floor does not cover yet: {e}"),
         }
@@ -8868,8 +8886,11 @@ enum TailEvent<'a> {
     Neutral,
     /// A `Table_map` of one of the engine's own metadata tables (`schema.table`).
     Own(&'a str),
-    /// A change the engine saves past (any other table, of any schema, or a statement), or an
-    /// event this reader cannot attribute.
+    /// A `Table_map` of a table no view of the engine reads (`schema.table`): a change that arms
+    /// no save since #901.
+    Unread(&'a str),
+    /// A change the engine saves past (a table a view reads, or a statement), or an event this
+    /// reader cannot attribute.
     Owed,
 }
 
@@ -8888,14 +8909,58 @@ fn own_metadata_tables(schema: &str) -> [String; 4] {
     .map(|t| format!("{schema}.{t}"))
 }
 
+/// The tables the views of `db`'s engine read, as `SHOW BINLOG EVENTS` names them
+/// (`schema.table`) (#969): the set whose changes arm the engine's position save since #901.
+/// It is the engine's routing set, built from the same inputs: every table each enabled
+/// definition of the schema names (the analyzer's own `referenced_tables`), and, through the
+/// catalog, every cascading-FK ancestor of those tables (`cascade_routes` routes a parent whose
+/// cascade changes the child rows a view reads, "and, conservatively, their ancestors") and the
+/// bases of a SQL VIEW. A chained view's upstream is its base view's table, named in its
+/// definition like any other. A definition the analyzer cannot parse is one the engine cannot run
+/// either, so it routes nothing.
+async fn view_read_tables(db: &Db) -> Result<Vec<String>> {
+    use lazyview::catalog::{Catalog, TableRef};
+    let mut c = db.conn().await?;
+    let defs = rows(
+        &mut c,
+        &format!(
+            "SELECT `definition` FROM `{}` WHERE `enabled` <> 0",
+            lazyview::meta::DEFS
+        ),
+    )
+    .await
+    .context("the definitions the holder runs")?;
+    let mut queue: Vec<TableRef> = Vec::new();
+    for d in defs.into_iter().filter_map(|r| r.into_iter().next().flatten()) {
+        if let Ok(p) = lazyview::analyze::parse_definition(&d) {
+            queue.extend(lazyview::analyzer::referenced_tables(&p.query, &db.name));
+        }
+    }
+    let mariadb = db.flavor.contains("mariadb");
+    let mut cat = Catalog::default();
+    let mut read: std::collections::BTreeSet<TableRef> = std::collections::BTreeSet::new();
+    while let Some(t) = queue.pop() {
+        if !read.insert(t.clone()) {
+            continue;
+        }
+        if let Some(info) = cat.get(&mut c, &t.0, &t.1, mariadb).await? {
+            queue.extend(info.cascades.iter().map(|f| f.parent.clone()));
+            queue.extend(info.view_bases.iter().cloned());
+        }
+    }
+    c.disconnect().await.ok();
+    Ok(read.into_iter().map(|(s, n)| format!("{s}.{n}")).collect())
+}
+
 /// One row of `SHOW BINLOG EVENTS` (`Event_type`, `Info`), judged for [`floor_claim`]: a
 /// `Table_map` names the table its group changes, so it alone says whose change a group is (the
-/// engine's own metadata of `schema`, or any other table, which arms a save); a
-/// `Query` other than a transaction's own `BEGIN`/`COMMIT`/`ROLLBACK` is a statement (DDL, or a
-/// statement-logged change) and is owed; a row event, a GTID, an XID and the file framing are
-/// neutral. Anything else — a compressed `Transaction_payload` hides its tables — is owed, so an
-/// event this reader cannot attribute is never read as covered.
-fn tail_event<'a>(kind: &str, info: &'a str, own: &[String]) -> TailEvent<'a> {
+/// engine's own metadata of `schema`; a table a view reads, `read`, which arms a save; or any
+/// other table, which arms none since #901); a `Query` other than a transaction's own
+/// `BEGIN`/`COMMIT`/`ROLLBACK` is a statement (DDL, or a statement-logged change) and is owed; a
+/// row event, a GTID, an XID and the file framing are neutral. Anything else — a compressed
+/// `Transaction_payload` hides its tables, a map whose `schema.table` cannot be read — is owed, so
+/// an event this reader cannot attribute is never read as covered.
+fn tail_event<'a>(kind: &str, info: &'a str, own: &[String], read: &[String]) -> TailEvent<'a> {
     match kind {
         "Table_map" => {
             // `table_id: 108 (schema.table)`.
@@ -8903,10 +8968,15 @@ fn tail_event<'a>(kind: &str, info: &'a str, own: &[String]) -> TailEvent<'a> {
                 .rsplit_once('(')
                 .and_then(|(_, r)| r.strip_suffix(')'))
                 .unwrap_or("");
+            let named = name
+                .split_once('.')
+                .is_some_and(|(s, t)| !s.is_empty() && !t.is_empty());
             if own.iter().any(|o| o == name) {
                 TailEvent::Own(name)
-            } else {
+            } else if !named || read.iter().any(|r| r.eq_ignore_ascii_case(name)) {
                 TailEvent::Owed
+            } else {
+                TailEvent::Unread(name)
             }
         }
         "Query" => {
@@ -8938,12 +9008,14 @@ fn tail_event<'a>(kind: &str, info: &'a str, own: &[String]) -> TailEvent<'a> {
 }
 
 /// [`FloorClaim`] for the saved row `saved` and the source position `head`, read from the binlog
-/// itself (`SHOW BINLOG EVENTS` from the saved row up to the head, every file in between). The
-/// scan stops at the first owed event, so a floor far behind costs one short page.
+/// itself (`SHOW BINLOG EVENTS` from the saved row up to the head, every file in between), with
+/// `read` the tables the engine's views read ([`view_read_tables`]). The scan stops at the first
+/// owed event, so a floor far behind costs one short page.
 async fn floor_claim(
     db: &Db,
     saved: &lazyview::binlog::Position,
     head: &lazyview::binlog::Position,
+    read: &[String],
 ) -> Result<FloorClaim> {
     const PAGE: usize = 256;
     if saved >= head {
@@ -8968,6 +9040,8 @@ async fn floor_claim(
     };
     let mut own = 0usize;
     let mut tables = std::collections::BTreeSet::new();
+    let mut unread = 0usize;
+    let mut unread_tables = std::collections::BTreeSet::new();
     for file in &files {
         let mut from = if *file == saved.file { saved.pos } else { 4 };
         loop {
@@ -8983,14 +9057,23 @@ async fn floor_claim(
                 let at: u64 = col(1).parse().unwrap_or(0);
                 if *file == head.file && at >= head.pos {
                     c.disconnect().await.ok();
-                    return Ok(FloorClaim::Covered { own, tables });
+                    return Ok(FloorClaim::Covered {
+                        own,
+                        tables,
+                        unread,
+                        unread_tables,
+                    });
                 }
                 let (kind, info) = (col(2), col(5));
-                match tail_event(&kind, &info, &own_names) {
+                match tail_event(&kind, &info, &own_names, read) {
                     TailEvent::Neutral => {}
                     TailEvent::Own(t) => {
                         own += 1;
                         tables.insert(t.rsplit_once('.').map_or(t, |(_, n)| n).to_string());
+                    }
+                    TailEvent::Unread(t) => {
+                        unread += 1;
+                        unread_tables.insert(t.to_string());
                     }
                     TailEvent::Owed => {
                         c.disconnect().await.ok();
@@ -9008,7 +9091,12 @@ async fn floor_claim(
         }
     }
     c.disconnect().await.ok();
-    Ok(FloorClaim::Covered { own, tables })
+    Ok(FloorClaim::Covered {
+        own,
+        tables,
+        unread,
+        unread_tables,
+    })
 }
 
 /// Both halves of the connection black-holed: `timeout{timeout:0}` on `downstream` alone still lets
@@ -9973,8 +10061,10 @@ fn unix_ms() -> u64 {
 /// a holder at full rest stands one own save below the head for good; the old claim held only for a
 /// head read before that last save, which is the race the frozen scenario lost on CI. The binlog
 /// between the two is read instead: the engine's own metadata writes there leave the head covered,
-/// and any other change — another schema's too, which the engine saves past as well — is still
-/// owed until the next save reaches it.
+/// and so, since #901, does every change of a table no view of the holder reads — another
+/// schema's, or one of its own schema none of its views names — which arms no save either (the
+/// idle backstop moves the row past it, a minute later; #969 was the bar waiting for that). A
+/// change of a table a view reads, or a statement, is still owed until the next save reaches it.
 async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
     wait_at_rest_arm(db, a, supervisor_off_leg(), what).await
 }
@@ -10042,6 +10132,13 @@ async fn wait_at_rest_bar(
         // the bar answers on the numbers of this scrape (see [`wait_at_rest_arm_now`]).
         a.scrape().await?
     };
+    // #969: the tables whose changes arm the holder's save (#901), read once per wait: the
+    // definitions do not change under a rest bar.
+    let read = if off_leg {
+        view_read_tables(db).await?
+    } else {
+        Vec::new()
+    };
     let mut last = at.counter("mv_rows_inserted") + at.counter("mv_rows_deleted");
     let mut still = 0;
     let deadline = Instant::now() + bound;
@@ -10069,7 +10166,7 @@ async fn wait_at_rest_bar(
         // exactly and ignores it.
         let floor_covers_head = if off_leg {
             let p = saved_row(db).await?.0;
-            let claim = floor_claim(db, &p, &head).await?;
+            let claim = floor_claim(db, &p, &head, &read).await?;
             let covers = claim.covers();
             last_saved = Some(p);
             last_claim = Some(claim);
@@ -10259,8 +10356,8 @@ enum RestStep {
 /// phase from the build's admission to its last rename (`Metrics::hold_build_writes`) — and a
 /// scrape showing a phase alive is NOT rest on either arm, whichever population a pool gauge
 /// happens to cover. `floor_covers_head` is [`FloorClaim::covers`]: the floor covers the head when
-/// the saved row reached it or every change between the two is one of the engine's own metadata
-/// writes, which by design arm no save of their own (#587).
+/// the saved row reached it or no change between the two arms a save: the engine's own metadata
+/// writes by design (#587), and since #901 every change of a table no view reads (#969).
 #[allow(clippy::too_many_arguments)]
 fn rest_step(
     off_leg: bool,
@@ -10427,14 +10524,22 @@ fn chaos_selftest_rest_step_arms_never_substitute() {
     ));
 }
 
-/// #587 (the second cause): [`tail_event`] reads as covered only what the engine itself never saves
-/// past — a `Table_map` of its own metadata tables in its own schema (`txn_foreign`'s rule) — and
-/// everything else, another schema's tables included, or anything that cannot be attributed, as
-/// owed. The rows are the `Event_type`/`Info` pairs MySQL and MariaDB print for them.
+/// #587 (the second cause) and #969: [`tail_event`] reads as covered only what the engine itself
+/// never saves past — a `Table_map` of its own metadata tables in its own schema (`txn_foreign`'s
+/// rule), or, since #901, of any table no view of the engine reads (`txn_view_seen`'s rule) — and
+/// a table a view reads, a statement, or anything that cannot be attributed, as owed. The rows
+/// are the `Event_type`/`Info` pairs MySQL and MariaDB print for them.
 #[test]
-fn chaos_selftest_floor_tail_owes_every_change_but_the_engines_own() {
+fn chaos_selftest_floor_tail_owes_every_change_a_view_reads() {
     let own = own_metadata_tables("lvt_s");
-    let tail = |k: &str, i: &'static str| tail_event(k, i, &own);
+    // The views read a source table, a chained view's base (the engine's own target write) and a
+    // cascade parent.
+    let read = [
+        "lvt_s.items".to_string(),
+        "lvt_s.w_groups_by_region".to_string(),
+        "lvt_s.sets".to_string(),
+    ];
+    let tail = |k: &str, i: &'static str| tail_event(k, i, &own, &read);
     // The save the engine makes at rest, as both families log it: covered.
     assert_eq!(
         tail("Table_map", "table_id: 92 (lvt_s._lazyview_status)"),
@@ -10450,18 +10555,37 @@ fn chaos_selftest_floor_tail_owes_every_change_but_the_engines_own() {
             "{info} is the engine's own and arms no save"
         );
     }
-    // A view's table (the engine's own target write, which a chained view reads), a source table,
-    // a table whose name only starts like an own one, another schema's tables — a test running
-    // beside this one, one of them sharing the engine's metadata name, one the schema's name as a
-    // prefix; the engine saves past all of them — and a map this reader cannot name: owed.
+    // A table a view reads, in whatever case the server names it: owed until the next save.
     for info in [
-        "table_id: 93 (lvt_s.w_items_direct)",
         "table_id: 94 (lvt_s.items)",
-        "table_id: 96 (lvt_s._lazyview_status_x)",
-        "table_id: 95 (other._lazyview_status)",
-        "table_id: 99 (lvt_s2.items)",
+        "table_id: 93 (lvt_s.w_groups_by_region)",
+        "table_id: 91 (lvt_s.sets)",
+        "table_id: 90 (LVT_S.Items)",
+    ] {
+        assert_eq!(tail("Table_map", info), TailEvent::Owed, "{info}");
+    }
+    // A table no view reads — a child of the cascade parent, a view table nothing chains from, a
+    // name that only starts like an own one, another schema's tables (a test running beside this
+    // one, one sharing the engine's metadata name, one the schema's name as a prefix): since #901
+    // none of them arms a save (#969: `sets_items` on main run 51194797903).
+    for (info, name) in [
+        ("table_id: 1164 (lvt_s.sets_items)", "lvt_s.sets_items"),
+        ("table_id: 95 (lvt_s.w_items_direct)", "lvt_s.w_items_direct"),
+        (
+            "table_id: 96 (lvt_s._lazyview_status_x)",
+            "lvt_s._lazyview_status_x",
+        ),
+        ("table_id: 97 (other._lazyview_status)", "other._lazyview_status"),
+        ("table_id: 99 (lvt_s2.items)", "lvt_s2.items"),
+    ] {
+        assert_eq!(tail("Table_map", info), TailEvent::Unread(name), "{info}");
+    }
+    // A map this reader cannot name is never read as unread: owed.
+    for info in [
         "table_id: 97",
         "table_id: 98 (garbled)",
+        "table_id: 98 (.items)",
+        "table_id: 98 (lvt_s.)",
     ] {
         assert_eq!(tail("Table_map", info), TailEvent::Owed, "{info}");
     }
@@ -10507,7 +10631,9 @@ fn chaos_selftest_floor_tail_owes_every_change_but_the_engines_own() {
     assert!(FloorClaim::Reached.covers());
     assert!(FloorClaim::Covered {
         own: 1,
-        tables: ["_lazyview_status".to_string()].into()
+        tables: ["_lazyview_status".to_string()].into(),
+        unread: 1,
+        unread_tables: ["lvt_s.sets_items".to_string()].into(),
     }
     .covers());
     assert!(!FloorClaim::Owed("Table_map".into()).covers());
@@ -10573,8 +10699,9 @@ fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
             })
             .await?;
             let batches = quiesce_writers(&mut w).await?;
+            let read = view_read_tables(&db).await?;
             // The trap: everything applied, the saved row below the head, and between them nothing
-            // but the engine's own save — with the recheck passes counted so far.
+            // that arms a save but the engine's own save — with the recheck passes counted so far.
             type Trap = (
                 lazyview::binlog::Position,
                 lazyview::binlog::Position,
@@ -10582,7 +10709,7 @@ fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
                 u64,
             );
             let seen: std::sync::Mutex<Option<Trap>> = std::sync::Mutex::new(None);
-            let (ar, dr, sr) = (&a, &db, &seen);
+            let (ar, dr, sr, rr) = (&a, &db, &seen, &read);
             wait_until(
                 "the holder's own last save to be the newest change on the source",
                 t_catchup(),
@@ -10595,7 +10722,7 @@ fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
                         return Ok(false);
                     }
                     let (saved, _) = saved_row(dr).await?;
-                    let tail = floor_claim(dr, &saved, &head).await?;
+                    let tail = floor_claim(dr, &saved, &head, rr).await?;
                     let trapped =
                         saved < head && matches!(tail, FloorClaim::Covered { own, .. } if own > 0);
                     if trapped {
@@ -10629,7 +10756,7 @@ fn chaos_rest_off_arm_holds_past_the_engines_own_save() {
                 p
             };
             let (saved, _) = saved_row(&db).await?;
-            let since = floor_claim(&db, &trap_head, &head).await?;
+            let since = floor_claim(&db, &trap_head, &head, &read).await?;
             ensure!(
                 since.covers(),
                 "a change the holder saves past was logged after the trap ({since}): the scenario \
