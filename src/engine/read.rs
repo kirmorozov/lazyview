@@ -213,10 +213,17 @@ impl Engine {
     /// fence's does. The target is selected here so the cached GTID text remains borrowed until the
     /// driver makes its one owned parameter copy.
     ///
-    /// Cost per item boundary while a read endpoint is configured: one bounded server wait; one copy of the GTID text for the bound parameter; one lock + counter update.
-    /// The wait is at most `bound_ms`; the endpoint itself is borrowed from `ReadRole`, never
-    /// cloned. Held turns return before that update and send no statement; error formatting and the
-    /// hold's position `String` are confined to error paths. This runs through the flush fence.
+    /// Cost per read item while a read endpoint is configured: the wait text is the cache's
+    /// borrowed render — O(1) when the set has not changed since the last item, and one render of
+    /// the changed set otherwise, O(cursor set bytes: ≤ `meta::MAX_CURSOR_BYTES` as a save checked
+    /// it, plus one interval per transaction consumed since), once per change and never per item
+    /// (bound and frequency: `ExecutedRenders::wait_text`); then one bounded
+    /// server wait, whose driver makes the one owned copy of that borrowed text (mysql_common binds
+    /// a `&str` as `Value::Bytes`, a `Vec<u8>`: the rendered bytes the statement carries anyway,
+    /// ≤ the same bound); then one lock + counter update. The wait is at most `bound_ms`; the
+    /// endpoint itself is borrowed from `ReadRole`, never cloned. Held turns return before that
+    /// update, send no statement and copy no text; error formatting and the hold's position
+    /// `String` are confined to error paths. This runs through the flush fence.
     pub(super) async fn read_wait_on(&mut self) -> Result<()> {
         let ask = self.read_role.is_some();
         let target = {

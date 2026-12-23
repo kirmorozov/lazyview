@@ -2696,11 +2696,10 @@ impl Engine {
 
     /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
     pub(super) fn consume_gtid(&mut self, g: &str) {
-        if source::merge_gtid(self.flavor, &mut self.executed, g) {
-            // The set grew: both render caches are stale (flags only — the render itself waits for
-            // a save or a fence to ask, never the event path; see [`ExecutedRenders`]).
-            self.executed_renders.changed();
-        }
+        // The set grows and both render caches go stale (flags only — the render itself waits for
+        // a save or a fence to ask, never the event path; see [`ExecutedRenders::merge`]).
+        self.executed_renders
+            .merge(self.flavor, &mut self.executed, g);
     }
 
     /// C-01 (#7): a rows event whose image cannot be read at all (its width matches no

@@ -1057,6 +1057,22 @@ impl ExecutedRenders {
         self.wait_dirty = true;
     }
 
+    /// One committed transaction's GTID `g` joins `executed`, the set these texts render (the
+    /// engine's `consume_gtid`, once per transaction): the flavor's in-place merge, then
+    /// [`Self::changed`] when it took. This is the only way a consumed transaction re-arms a render,
+    /// so "a render happens only after a transaction was consumed" is this method's call, counted
+    /// in the unit tests below rather than read off the engine.
+    pub(super) fn merge(
+        &mut self,
+        flavor: crate::binlog::Flavor,
+        executed: &mut mysql::GtidSet,
+        g: &str,
+    ) {
+        if source::merge_gtid(flavor, executed, g) {
+            self.changed();
+        }
+    }
+
     /// The consumed set was **replaced** (a re-anchor at a snapshot, the start's seeding): the
     /// texts of the old set are not merely stale but describe a set this run no longer has, so
     /// both caches go with it.
@@ -1119,6 +1135,21 @@ impl ExecutedRenders {
 
     /// See [`Engine::executed_wait_text`]. The `ask` check runs **before** the cache, so the run
     /// that has no one to ask does not even look at the set.
+    ///
+    /// Cost, per read item while a reader is asked: O(1) when the cache is clean — two flag checks
+    /// and a borrow of the cached `String`, no walk, no allocation, no copy. Once per **change** of
+    /// the set (a [`Self::merge`] or [`Self::reset`] since the last render, never per item): one
+    /// render through [`source::render_wait`], which walks every `(entry, interval)` of `executed`
+    /// once and builds one `String`. That walk is bounded by the schema's own wall, not a new one:
+    /// it is the set the run's cursor carries, the same walk the cursor's `[g=…]` render
+    /// ([`Self::set_text`]) does, and that text costs at least one byte per interval (MySQL
+    /// family one `uuid:n` per interval; MariaDB one `domain-server-lo-hi` per interval, where the
+    /// wait itself renders only one high-water line per pair). [`crate::meta::save_position`]
+    /// refuses a cursor above [`crate::meta::MAX_CURSOR_BYTES`] (16,252,927 bytes) and that error
+    /// stops the run, so the walk is O(`MAX_CURSOR_BYTES`) for the set a save checked, plus one
+    /// interval per transaction consumed since. A walk proportional to the rendered bytes also
+    /// relies on every entry holding an interval (the `GtidSet` rule PR #956 states: no
+    /// empty-interval entries): an entry without one costs a step and renders nothing.
     pub(super) fn wait_text(
         &mut self,
         ask: bool,
@@ -1146,6 +1177,7 @@ impl ExecutedRenders {
 mod render_cache_tests {
     use super::*;
     use crate::binlog::Flavor;
+    use crate::engine::read::read_wait_target;
 
     /// The one mark of the consumed set (#844): it counts from the moment the saved position reaches
     /// its boundary, only one waits at a time, and it goes with the set it was taken from.
@@ -1241,6 +1273,88 @@ mod render_cache_tests {
             unproven.renders, 0,
             "an unproven set renders no text in either grammar"
         );
+    }
+
+    /// `n` read items in a row with no transaction between them, each asking the cache and
+    /// selecting its wait target the way `Engine::read_wait_on` does. Every item must get the
+    /// cache's own buffer (the same pointer), never a copy of it; the text is returned once.
+    fn read_items(
+        r: &mut ExecutedRenders,
+        flavor: Flavor,
+        executed: &mysql::GtidSet,
+        n: usize,
+    ) -> String {
+        let mut seen: Option<(*const u8, String)> = None;
+        for _ in 0..n {
+            let target = read_wait_target(true, r.wait_text(true, flavor, executed, false), None)
+                .expect("a consumed set to wait on");
+            match &seen {
+                None => seen = Some((target.as_ptr(), target.to_string())),
+                Some((at, _)) => assert_eq!(
+                    target.as_ptr(),
+                    *at,
+                    "a read item got a copy of the cached wait text instead of a borrow"
+                ),
+            }
+        }
+        seen.expect("at least one read item").1
+    }
+
+    /// The read wait's frequency, counted (PR #946): read items between two consumed transactions
+    /// cost one render, then one borrow each, and a render runs again only after `merge` (the
+    /// engine's `consume_gtid`) took a transaction. Both wait grammars: the MySQL family waits on
+    /// its set text, MariaDB on one high-water line per pair.
+    #[test]
+    fn read_items_borrow_one_render_per_consumed_transaction() {
+        const ITEMS: usize = 1000;
+        let uuid = "3e123456-1111-1111-1111-111111111111";
+        let (my1, my2, my4) = (
+            format!("{uuid}:1"),
+            format!("{uuid}:2"),
+            format!("{uuid}:4"),
+        );
+        let (my_before, my_after) = (format!("{uuid}:1-2"), format!("{uuid}:1-2,{uuid}:4"));
+        let cases: [(Flavor, [&str; 3], &str, &str); 2] = [
+            (Flavor::MySql, [&my1, &my2, &my4], &my_before, &my_after),
+            (
+                Flavor::MariaDb,
+                ["0-1-1", "0-1-2", "0-1-4"],
+                "0-1-2",
+                "0-1-4",
+            ),
+        ];
+        for (flavor, [first, second, later], before, after) in cases {
+            let mut r = ExecutedRenders::new();
+            let mut executed = mysql::GtidSet::new();
+            r.merge(flavor, &mut executed, first);
+            r.merge(flavor, &mut executed, second);
+            assert_eq!(r.renders, 0, "{flavor:?}: the event path renders nothing");
+            assert_eq!(read_items(&mut r, flavor, &executed, ITEMS), before);
+            assert_eq!(
+                r.renders, 1,
+                "{flavor:?}: {ITEMS} read items with no transaction between them: one render"
+            );
+            r.merge(flavor, &mut executed, later);
+            assert_eq!(
+                r.renders, 1,
+                "{flavor:?}: a consumed transaction only arms the render"
+            );
+            assert_eq!(
+                read_items(&mut r, flavor, &executed, ITEMS),
+                after,
+                "{flavor:?}: the items after a transaction wait for it"
+            );
+            assert_eq!(
+                r.renders, 2,
+                "{flavor:?}: one render per consumed transaction, none per item"
+            );
+            r.merge(flavor, &mut executed, "not-a-gtid");
+            assert_eq!(read_items(&mut r, flavor, &executed, ITEMS), after);
+            assert_eq!(
+                r.renders, 2,
+                "{flavor:?}: a token the flavor cannot merge changes nothing and re-arms nothing"
+            );
+        }
     }
 }
 
