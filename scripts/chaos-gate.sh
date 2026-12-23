@@ -120,8 +120,8 @@ gate_awk='
 function strip_ts(l){ sub(/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9:.]+Z /, "", l); return l }
 function chaos_skip(l,   x, p, tag) {
   if (l !~ /^SKIP /) return 0
-  x=l; sub(/^SKIP /, "", x); sub(/:.*/, "", x)
-  if (x ~ /^chaos([_:]|$)/ || x ~ /::chaos([_:]|$)/) return 1
+  x=l; sub(/^SKIP /, "", x); sub(/:[ ].*$/, "", x)
+  if (x ~ /^chaos([_ :]|$)/ || x ~ /::chaos([_ :]|$)/) return 1
   p=index(x, " [")
   if (!p || substr(x, length(x), 1) != "]") return 0
   tag=substr(x, p+2, length(x)-p-2)
@@ -461,7 +461,7 @@ EOF
     '' 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s' >"$work/skip2.log"
   expect "interleaved SKIP refused (strict lost)" 1 "refuse a chaos skip" "::error" \
     --status 0 --label mysql84 "$work/skip2.log" "$work/red-empty.txt"
-  printf '%s\n' 'running 2 tests' 'test chaos_x ... ok' 'SKIP unrelated [chaos_y]: server too old' 'test chaos_y ... ok' \
+  printf '%s\n' 'running 2 tests' 'test chaos_x ... ok' 'SKIP module::unrelated [chaos_y]: server too old' 'test chaos_y ... ok' \
     '' 'test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s' >"$work/skip3.log"
   expect "real-name SKIP with a bracketed chaos tag refused" 1 "refuse a chaos skip" "::error" \
     --status 0 --label mysql84 "$work/skip3.log" "$work/red-empty.txt"
