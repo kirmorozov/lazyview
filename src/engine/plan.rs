@@ -58,7 +58,7 @@ pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
 
 /// A function-catalog read that failed, logged exactly once per catalog per process: a warning
 /// per plan would bury the log. Correctness does not depend on the read: the analyzer's
-/// deterministic allow-list (`crate::analyze::expr::scan_exprs`, advisor R8) treats any called
+/// pre-normalization determinism classifier (`crate::analyze::determinism_reason`, advisor R8) treats any called
 /// name it does not know as non-deterministic, so an unreadable catalog costs only the sharper
 /// "stored function" refusal wording, never a false-deterministic plan.
 fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err: &anyhow::Error) {

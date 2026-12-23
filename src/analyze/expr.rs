@@ -726,7 +726,7 @@ pub(crate) fn function_determinism_reason(
     None
 }
 
-/// Scan function calls in one AST fragment without judging planner-generated nodes.
+/// Scan function calls in one AST fragment of the statement as written.
 fn scan_functions(
     node: &impl Visit,
     family: Family,
