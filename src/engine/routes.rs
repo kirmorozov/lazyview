@@ -434,9 +434,9 @@ impl Engine {
         // The tables of this DDL whose rows since the last swap provably decoded with the layout
         // they had (no TABLE_MAP read in the read-ahead window); the window ends here.
         let hit_parts = |schema: &str, name: &str| {
-            tables.iter().any(|t| {
-                t.0.as_str() == schema && (t.1 == "*" || t.1.as_str() == name)
-            })
+            tables
+                .iter()
+                .any(|t| t.0.as_str() == schema && (t.1 == "*" || t.1.as_str() == name))
         };
         let hit_t = |x: &TableRef| hit_parts(&x.0, &x.1);
         // A DDL against the definitions table itself (the management user's ALTER, or a drop of
