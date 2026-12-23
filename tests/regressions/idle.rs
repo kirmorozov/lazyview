@@ -129,11 +129,44 @@ impl SaveQuiet {
     }
 }
 
+/// A neighbor on the same server changing its own schema (#982): one DDL statement per poll of
+/// the shared wait, a table no view reads created and dropped in turn — what a neighbor
+/// deployment's setup and view builds (CREATE, RENAME, DROP) put in every engine's stream on a
+/// shared server.
+struct NeighborDdl {
+    conn: mysql_async::Conn,
+    created: bool,
+    statements: u64,
+}
+
+impl NeighborDdl {
+    async fn step(&mut self) -> Result<()> {
+        let stmt = if self.created {
+            "DROP TABLE aside"
+        } else {
+            "CREATE TABLE aside (id INT PRIMARY KEY)"
+        };
+        exec(&mut self.conn, stmt).await?;
+        self.created = !self.created;
+        self.statements += 1;
+        Ok(())
+    }
+}
+
 /// The wait of #853: every engine's `position_saves` stays flat for three whole persist periods
 /// of its own `LAZYVIEW_POSITION_PERSIST_MS` configuration. The shared bounded condition wait
 /// does the polling; a save storm fails fast with the original #853 message once an engine gains
 /// [`SAVE_STORM`] saves since the measured idle window began.
 async fn wait_saves_quiet(engines: &[&Engine]) -> Result<()> {
+    wait_saves_quiet_beside(engines, None).await.map(drop)
+}
+
+/// [`wait_saves_quiet`] while `neighbor` changes its schema once per poll, from the first poll of
+/// the lead-in to the last of the quiet window (#982). Returns how many statements it ran.
+async fn wait_saves_quiet_beside(
+    engines: &[&Engine],
+    neighbor: Option<NeighborDdl>,
+) -> Result<u64> {
     let period = engines
         .iter()
         .map(|e| e.cfg.position_persist_interval)
@@ -145,15 +178,23 @@ async fn wait_saves_quiet(engines: &[&Engine]) -> Result<()> {
     );
     let bound = period * QUIET_BOUND_PERIODS;
     let state = Arc::new(Mutex::new(SaveQuiet::new(engines)));
+    let neighbor = Arc::new(tokio::sync::Mutex::new(neighbor));
     wait_until(
         &format!("position_saves to stay flat for {QUIET_PERIODS} whole engine persist periods"),
         bound,
         || {
-            let state = Arc::clone(&state);
-            async move { state.lock().unwrap().poll() }
+            let (state, neighbor) = (Arc::clone(&state), Arc::clone(&neighbor));
+            async move {
+                if let Some(n) = neighbor.lock().await.as_mut() {
+                    n.step().await?;
+                }
+                state.lock().unwrap().poll()
+            }
         },
     )
-    .await
+    .await?;
+    let statements = neighbor.lock().await.as_ref().map_or(0, |n| n.statements);
+    Ok(statements)
 }
 
 /// One schema, two instances of one lazyview deployment (different `LAZYVIEW_INSTANCE_ID`s).
@@ -306,6 +347,55 @@ fn reg_two_deployments_one_server_quiet_when_idle() {
             wait_saves_quiet(&[&a, &b]).await?;
             a.stop().await?;
             b.stop().await?;
+            Ok(())
+        },
+    )
+}
+
+/// #982: an idle engine beside a neighbor that changes its own schema. Every statement on the
+/// server is in this engine's stream. #901's design (#853) arms the save from a statement only
+/// when its re-plan reaches a view, and leaves a position that moved over anything else to the
+/// idle cadence; the merged arm stayed unconditional, so a neighbor's DDL made an idle engine save
+/// once per persist interval for as long as it ran. The two shapes above went red that way
+/// whenever they shared a server and one's idle window met the other's setup or view builds. Here
+/// the neighbor's DDL runs through the whole idle window, one statement per poll, on a table no
+/// view reads, in a schema of its own.
+#[test]
+fn reg_idle_engine_quiet_beside_neighbor_ddl() {
+    scenario(
+        "reg_idle_engine_quiet_beside_neighbor_ddl",
+        |ctx| async move {
+            let specs = [ViewSpec::new(
+                "r_idle",
+                Kind::Incremental,
+                "SELECT id, grp FROM entities",
+            )];
+            let (db, mut a) = setup_views(
+                &ctx,
+                "reg_982_idle",
+                IDLE_DDL,
+                &specs,
+                &[("LAZYVIEW_POSITION_PERSIST_MS", PERSIST_MS)],
+            )
+            .await?;
+            let side = ctx.new_db("reg_982_side").await?;
+            let mut src = db.conn().await?;
+            let mut neighbor = NeighborDdl {
+                conn: side.conn().await?,
+                created: false,
+                statements: 0,
+            };
+            // The engine reads the neighbor's statements: it applies past one before the window
+            // opens, and past every one after it closes.
+            neighbor.step().await?;
+            a.wait_caught_up(&mut src, t_catchup()).await?;
+            let n = wait_saves_quiet_beside(&[&a], Some(neighbor)).await?;
+            a.wait_caught_up(&mut src, t_catchup()).await?;
+            ctx.log(format!(
+                "the neighbor changed its schema {n} times in the idle window; the engine applied \
+                 every statement and saved for none"
+            ));
+            a.stop().await?;
             Ok(())
         },
     )
