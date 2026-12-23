@@ -635,8 +635,9 @@ src/lib.rs                               base lts
 # each test with the topology job that filters it -- the manifest audit of 'build test binaries'
 # reads the filters a job holds, so a leg nobody's job selects is an error (run 47493182175:
 # "3 test(s) belong to [cluster], but no job of those units selects them"). Three of the four
-# steps are gated off with `if: false` while their issues block them (#568 galera, #569 pxc,
-# #570 gr; the mysql84 promote leg runs again since the #576 fix) -- blocked legs, recorded as
+# steps are gated off with `if: false` while their issues block them (#568 galera, #945 pxc --
+# #569 was its lock, whose lease leg failover_pxc_lease_standby runs --, #570 gr; the mysql84
+# promote leg runs again since the #576 fix) -- blocked legs, recorded as
 # such in ci.yml, not passing ones; one line each re-arms them when the issues land.
 # failover_endpoint_ (#684) is a fifth cluster leg of the same kind: it moves one endpoint name from
 # the async pair's writer to its promoted reader under a running engine, so it needs the pair too.

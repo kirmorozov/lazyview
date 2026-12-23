@@ -43,7 +43,7 @@ use common::pg;
 use lazyview::analyze::{parse_definition, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::{Column, TableInfo};
-use lazyview::dialect::{self, Family};
+use lazyview::dialect;
 use tokio_postgres::{Client, Row};
 
 /// The plan of one definition, the `SELECT` the analyzer renders for it, and the read a build runs.
@@ -247,7 +247,7 @@ fn case_of(
     def: &'static str,
 ) -> Result<Case> {
     let (plan, own) = plan_of(cat, schema, def)?;
-    let read = dialect::source_select(Family::Postgres, &own, &[])
+    let read = dialect::postgres::source_select(&own, &[])
         .with_context(|| format!("the build read of {def}"))?;
     Ok(Case {
         def,
@@ -701,7 +701,7 @@ async fn pgsrc_source_select_refuses_an_unnamed_item() {
     let db = pg::new_pg_db(&servers[0], "srcselrefuse").await.unwrap();
     let (pg, cat) = prepared_schema(TEST, &db, &[("items", ITEMS_DDL)]).await;
     let (_, own) = plan_of(&cat, &db.schema, DEF).expect("the analyzer's plan");
-    let err = match dialect::source_select(Family::Postgres, &own, &[]) {
+    let err = match dialect::postgres::source_select(&own, &[]) {
         Ok(read) => panic!("an item written without AS has no name; the read answered {read}"),
         Err(e) => e,
     };

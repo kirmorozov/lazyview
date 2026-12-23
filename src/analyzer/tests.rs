@@ -163,7 +163,7 @@ fn signature(v: &ViewPlan) -> String {
         v.unit_exprs.len(),
         v.unit_unique,
         v.lineage.len(),
-        v.projection.len(),
+        v.clauses().projection.len(),
         aliases.join(", ")
     )
 }
