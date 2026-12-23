@@ -177,16 +177,17 @@ pub struct ViewRow {
     pub cascade_cached_rows: u64,
 }
 
-/// One lag sample (§4): the source's binlog end, how long the views took to have it ([`lag_sample`]),
-/// and the binlog depth the applied position stood behind it afterwards (`common::file_seq`).
+/// One lag sample (§4): the source's binlog end, how long the views took to have it
+/// ([`lag_sample`]), and the binlog depth the applied position stood behind it afterwards
+/// (`common::file_seq`).
 #[derive(Debug, Clone, Default)]
 pub struct Lag {
     /// Seconds between reading the source's binlog end and the views having it.
     pub settle_s: f64,
     /// The position the sample waited for.
     pub target: String,
-    /// The applied position afterwards: below `target` while a full-mode view in `deferred` holds it
-    /// at that view's oldest change.
+    /// The applied position afterwards: below `target` while a full-mode view in `deferred` holds
+    /// it at that view's oldest change.
     pub applied: String,
     pub file_seq_diff: u64,
     pub pos_diff: u64,
@@ -1616,7 +1617,10 @@ async fn check_once<E: SoakEngine>(
     let lag_note = if lag.deferred.is_empty() {
         String::new()
     } else {
-        format!(" (full-mode views left to their slot: {})", lag.deferred.join(", "))
+        format!(
+            " (full-mode views left to their slot: {})",
+            lag.deferred.join(", ")
+        )
     };
     let mut heap_note = mem.heap.map_or(String::new(), |h| {
         format!(" (heap: {} in use, {} kept)", h.used_kib, h.kept_kib)
@@ -2039,15 +2043,15 @@ pub fn budget_problems(
 // The lag sampler (S2.5)
 // ---------------------------------------------------------------------------------------------
 
-/// One lag sample (§4): `server_position` (`mod.rs:355`), then the wait until the views have it: the
-/// applied position passed it, or every view has ([`super::soakengine::ViewsNow::standing`] with
-/// [`FullViews::Defer`], whatever the check's own mode). A view in `full` mode its refresh slot
-/// defers holds the applied position at its oldest change for up to one `LAZYVIEW_FULL_REFRESH_MS`
-/// by design: that is its cadence, not lag, so the sample names it in [`Lag::deferred`] instead of
-/// waiting for it, and fails once one is deferred past [`SoakEngine::position_hold`]. The check's
-/// catch-up, before the sample, is where a long run waits for that view's rebuild and compares it.
-/// The binlog depth the applied position stood behind the target afterwards is the secondary number
-/// (`common::file_seq`).
+/// One lag sample (§4): `server_position` (`mod.rs:355`), then the wait until the views have it:
+/// the applied position passed it, or every view has
+/// ([`super::soakengine::ViewsNow::standing`] with [`FullViews::Defer`], whatever the check's own
+/// mode). A view in `full` mode its refresh slot defers holds the applied position at its oldest
+/// change for up to one `LAZYVIEW_FULL_REFRESH_MS` by design: that is its cadence, not lag, so the
+/// sample names it in [`Lag::deferred`] instead of waiting for it, and fails once one is deferred
+/// past [`SoakEngine::position_hold`]. The check's catch-up, before the sample, is where a long run
+/// waits for that view's rebuild and compares it. The binlog depth the applied position stood
+/// behind the target afterwards is the secondary number (`common::file_seq`).
 pub async fn lag_sample<E: SoakEngine>(src: &mut Conn, eng: &mut E) -> Result<Lag> {
     let target = server_position(src).await?;
     let hold = eng.position_hold(
@@ -2066,12 +2070,12 @@ pub async fn lag_sample<E: SoakEngine>(src: &mut Conn, eng: &mut E) -> Result<La
         // An engine that does not answer `/stats` for a moment only spends the time.
         if let Ok(views) = eng.views().await {
             let st = views.standing(&target, unix_now(), hold, FullViews::Defer);
+            let interval = eng.full_refresh_interval();
             ensure!(
                 st.overdue.is_empty(),
-                "lag sample: a full-mode view was not rebuilt within its slot and the stall bound \
-                 ({hold:?}): {}, log {}",
-                Standing::lines(&st.overdue, &[], eng.full_refresh_interval(), "past the bound")
-                    .join("; "),
+                "lag sample: a full-mode view was not rebuilt within its slot and the \
+                 stall bound ({hold:?}): {}, log {}",
+                Standing::lines(&st.overdue, &[], interval, "past the bound").join("; "),
                 eng.log_path().display()
             );
             if st.done() {
@@ -2080,8 +2084,8 @@ pub async fn lag_sample<E: SoakEngine>(src: &mut Conn, eng: &mut E) -> Result<La
         }
         ensure!(
             t.elapsed() < timeout,
-            "lag sample: timed out after {timeout:?} waiting for the views to have the source's \
-             binlog end {target}: {now:?}, log {}",
+            "lag sample: timed out after {timeout:?} waiting for the views to have the \
+             source's binlog end {target}: {now:?}, log {}",
             eng.log_path().display()
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2129,7 +2133,10 @@ pub fn append_samples(dir: &Path, rows: &[Lag]) -> Result<()> {
         .with_context(|| format!("open {}", path.display()))?;
     let mut chunk = String::new();
     if fresh {
-        writeln!(chunk, "settle_s,target,applied,file_seq_diff,pos_diff,deferred")?;
+        writeln!(
+            chunk,
+            "settle_s,target,applied,file_seq_diff,pos_diff,deferred"
+        )?;
     }
     for l in rows {
         writeln!(
