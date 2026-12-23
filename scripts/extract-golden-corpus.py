@@ -15,6 +15,7 @@ the ONLY writer of the corpus inputs:
 Usage:
     python3 scripts/extract-golden-corpus.py <output-dir>            # write the files
     python3 scripts/extract-golden-corpus.py --check <output-dir>    # fail if they differ
+    python3 scripts/extract-golden-corpus.py --root TREE <output-dir>  # scan TREE, not this script's tree
 
 The output directory is REQUIRED: the corpus is generated output, never
 committed (owner 2026-12-20: "commit the generator, not its output"). CI and
@@ -580,7 +581,7 @@ def parse_ddl(text, tables, seen_order):
 # main
 # --------------------------------------------------------------------------
 
-def build():
+def build(root=ROOT):
     corpus_lines = []
     catalog_lines = []
     skipped = []
@@ -589,7 +590,7 @@ def build():
     n_defs = 0
 
     for rel, mode in SOURCES:
-        path = os.path.join(ROOT, rel)
+        path = os.path.join(root, rel)
         with open(path, "r", encoding="utf-8") as f:
             src = f.read()
         code, strings = scan(src)
@@ -664,16 +665,32 @@ def build():
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--check"]
-    check = "--check" in sys.argv[1:]
+    args = []
+    root = ROOT
+    check = False
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--check":
+            check = True
+        elif arg == "--root":
+            i += 1
+            if i >= len(argv):
+                sys.stderr.write("extract-golden-corpus.py: --root needs a tree directory\n")
+                sys.exit(2)
+            root = os.path.abspath(argv[i])
+        else:
+            args.append(arg)
+        i += 1
     if len(args) != 1:
         sys.stderr.write(
-            "usage: extract-golden-corpus.py [--check] <output-dir>\n"
+            "usage: extract-golden-corpus.py [--check] [--root TREE] <output-dir>\n"
             "  <output-dir> is REQUIRED: the corpus is generated output, never committed.\n"
             "  CI and scripts/golden-plans-local-diff.sh pass their own run's output dir.\n")
         sys.exit(2)
     out_dir = args[0]
-    corpus, catalog, n_defs, n_skips = build()
+    corpus, catalog, n_defs, n_skips = build(root)
     paths = {
         os.path.join(out_dir, "corpus.tsv"): corpus,
         os.path.join(out_dir, "catalog.tsv"): catalog,

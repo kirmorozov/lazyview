@@ -820,6 +820,7 @@ mod tests {
             primary,
             lineage: Vec::new(),
             epoch: Vec::new(),
+            reads: Default::default(),
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,

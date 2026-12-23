@@ -1854,7 +1854,17 @@ pub enum LeaderState {
     /// a process that was frozen (`SIGSTOP`, a paused VM, a host whose plug was pulled) wakes with
     /// every task runnable at once, and a flush that runs before the lock task would otherwise
     /// start on a proof older than the lease another instance has taken the lock on (#472).
-    Active { until: tokio::time::Instant },
+    ///
+    /// `confirmed` is false from a beat that went unanswered until a beat or a rejoin answers again
+    /// (#938). The write gates do not read it: ruling 1's two periods still stand. What reads it is
+    /// the start of a whole-view catch-up ([`fence::leader_unconfirmed`]). After a failed beat whose
+    /// rejoin cannot confirm the lock, the next attempt comes after `until`, so the gates are sure to
+    /// close first, and a one-row view's write they refuse owes the whole view again. A catch-up
+    /// paid before that closure is paid twice.
+    Active {
+        until: tokio::time::Instant,
+        confirmed: bool,
+    },
     /// No beat has been answered for `2 x LAZYVIEW_LOCK_HEARTBEAT_MS`, so the lease this instance's
     /// lock lives on may be running out and another instance may take the lock at any moment
     /// (lv-super ruling 1, 2026-11-16). It closes the same gates as `Fenced` — no *new* write
@@ -1911,6 +1921,12 @@ struct LeaderWriteGate {
 /// released at once instead of after the lease.
 struct LockTask {
     stop: Option<watch::Sender<bool>>,
+    /// The beat task itself, for a clean stop to wait on: a lease row is given back by a statement
+    /// the task runs as it ends (#569), and a process that leaves at once would cut it off.
+    done: Option<tokio::task::JoinHandle<()>>,
+    /// How long that wait may take: the beat the task may be in, then the release, each bounded
+    /// by one heartbeat.
+    wait: Duration,
 }
 
 /// Result of [`Engine::refresh`].

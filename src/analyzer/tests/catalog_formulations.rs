@@ -111,7 +111,7 @@ fn plan_renderings_formulations() {
                 ),
                 (
                     "a",
-                    r#"SELECT DISTINCT `l`.`id` FROM link l JOIN entity e ON e.id = l.ent_id WHERE (TRUE) AND (EXISTS (SELECT 1 FROM (R) AS `a` WHERE (`a`.ent_id = e.id) AND (`a`.v > 5)))"#,
+                    r#"SELECT DISTINCT `l`.`id` FROM link l JOIN entity e ON e.id = l.ent_id WHERE (true) AND (EXISTS (SELECT 1 FROM (R) AS `a` WHERE (`a`.ent_id = e.id) AND (`a`.v > 5)))"#,
                 ),
             ],
         },
@@ -130,11 +130,11 @@ fn plan_renderings_formulations() {
             lookups: &[
                 (
                     "e",
-                    r#"SELECT DISTINCT `l`.`id` FROM link l JOIN (R) AS `e` ON e.id = l.ent_id WHERE TRUE"#,
+                    r#"SELECT DISTINCT `l`.`id` FROM link l JOIN (R) AS `e` ON e.id = l.ent_id WHERE true"#,
                 ),
                 (
                     "a",
-                    r#"SELECT DISTINCT `l`.`id` FROM link l LEFT JOIN entity e ON e.id = l.ent_id WHERE (TRUE) AND (EXISTS (SELECT 1 FROM (R) AS `a` WHERE (`a`.ent_id = e.id OR e.id IS NULL OR `a`.ent_id IS NULL) AND (`a`.v > 5)))"#,
+                    r#"SELECT DISTINCT `l`.`id` FROM link l LEFT JOIN entity e ON e.id = l.ent_id WHERE (true) AND (EXISTS (SELECT 1 FROM (R) AS `a` WHERE (`a`.ent_id = e.id OR e.id IS NULL OR `a`.ent_id IS NULL) AND (`a`.v > 5)))"#,
                 ),
             ],
         },
@@ -252,7 +252,7 @@ fn not_in_over_never_null_columns_formulations() {
         let v = plan(sql);
         assert_eq!(v.mode, Mode::Spj, "{sql}");
         assert_eq!(v.tracing(), tracing, "{sql}");
-        let w = v.where_sql.unwrap_or_default();
+        let w = v.clauses().where_sql.unwrap_or_default();
         assert!(
             w.contains("NOT EXISTS") && !w.contains("IS NULL"),
             "{sql}: {w}"
@@ -261,7 +261,7 @@ fn not_in_over_never_null_columns_formulations() {
     let not_in = |sql: &str, tracing: &str| {
         let v = plan(sql);
         assert_eq!(v.tracing(), tracing, "{sql}");
-        let w = v.where_sql.unwrap_or_default();
+        let w = v.clauses().where_sql.unwrap_or_default();
         assert!(w.contains("IS NOT NULL AND NOT EXISTS"), "{sql}: {w}");
     };
     let sub = "(SELECT a.ent_id FROM attr a WHERE a.v > 5)";
@@ -321,7 +321,7 @@ fn not_in_over_never_null_columns_formulations() {
         format!("SELECT x.eid FROM (SELECT e.id + 0 AS eid FROM entity e) x WHERE x.eid NOT IN {sub}"),
         format!("SELECT x.k FROM (SELECT COALESCE(a.ent_id, 0) AS k FROM attr_n a) x WHERE x.k NOT IN {sub}"),
     ] {
-        let w = plan(&sql).where_sql.unwrap_or_default();
+        let w = plan(&sql).clauses().where_sql.unwrap_or_default();
         assert!(w.contains("IS NOT NULL AND NOT EXISTS"), "{sql}: {w}");
     }
     // An aggregated derived block, and a RIGHT JOIN after the column's table, are Full anyway.
@@ -607,13 +607,13 @@ fn not_in_twins_across_join_placements() {
         assert_eq!(b.mode, Mode::Spj, "{twin}");
         assert_eq!(a.tracing(), tracing, "{not_in}");
         assert_eq!(b.tracing(), tracing, "{twin}");
-        let w = a.where_sql.unwrap_or_default();
+        let w = a.clauses().where_sql.unwrap_or_default();
         assert!(w.contains("NOT EXISTS") && !w.contains("IS NULL"), "{not_in}: {w}");
     }
     // A derived table on the NULL side of an outer LEFT JOIN keeps the NULL-aware NOT IN form.
     let sql = "SELECT l.id FROM link l LEFT JOIN (SELECT e.id AS eid FROM entity e) x ON x.eid = l.ent_id \
                WHERE x.eid NOT IN (SELECT a.ent_id FROM attr a WHERE a.v > 5)";
-    let w = plan(sql).where_sql.unwrap_or_default();
+    let w = plan(sql).clauses().where_sql.unwrap_or_default();
     assert!(w.contains("IS NOT NULL AND NOT EXISTS"), "{sql}: {w}");
 }
 
