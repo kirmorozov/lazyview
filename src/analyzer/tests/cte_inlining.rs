@@ -211,6 +211,41 @@ fn cte_names_fold_where_the_server_folds_them() {
     assert_eq!(d.tables("db"), both);
 }
 
+/// The test-only read-check hook changes the analyzer's rule alone. Both source rules must still
+/// refuse the deliberately reversed reading, while the unmodified validator accepts the same text.
+#[test]
+fn read_check_hook_changes_only_the_analyzer_rule() {
+    let cat = wide_catalog();
+    for (names, canonical) in [
+        (
+            NameCase::default(),
+            "select `db`.`orders`.`id` AS `id` from `db`.`orders`",
+        ),
+        (
+            NameCase::of(0, true),
+            "with Orders as (select `db`.`customers`.`id` AS `id` from `db`.`customers`)\
+             select `orders`.`id` AS `id` from `orders`",
+        ),
+    ] {
+        let mut d = parse_definition(
+            "CREATE VIEW v AS WITH Orders AS (SELECT id FROM customers) SELECT id FROM orders",
+        )
+        .unwrap();
+        d.names = names;
+        assert!(matches!(
+            crate::analyzer::validate(&d, canonical, "db", &cat),
+            Ok(true)
+        ));
+        let mut reversed = names;
+        reversed.ctes_fold = !reversed.ctes_fold;
+        assert!(
+            crate::analyzer::validate_with_analyzer_names(&d, canonical, "db", &cat, reversed)
+                .is_err(),
+            "{names:?}"
+        );
+    }
+}
+
 /// The read check reads only the CTE bodies a statement uses (MySQL's stored text drops the
 /// others): through a chain of CTEs, and never a RECURSIVE one nothing reads.
 #[test]

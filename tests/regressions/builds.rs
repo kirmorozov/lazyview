@@ -965,11 +965,13 @@ fn reg_failed_first_build_holds_applied() {
 /// The definition read check: the engine compares its analyzer's reading of a definition with the
 /// server's own (`analyzer::validate`: the base tables, the output column count) once per plan. A
 /// definition the server reads differently is refused with ONE ERROR naming the difference, nothing
-/// is built for it, and the other views go on. The difference is constructed from a measured rule:
-/// a CTE named like a base table but for the letter case. With `lower_case_table_names = 0` the
-/// MySQL family resolves `orders` to the BASE table, MariaDB to the CTE — and the analyzer reads the
-/// CTE on every flavor. On MariaDB the two readings agree, and the view is built like any other,
-/// with the server's own rows.
+/// is built for it, and the other views go on.
+///
+/// #980 made the CTE-cased definition agree with the server on every flavor, so it is now the
+/// positive case. The refusal leg is a second, marked definition: the debug-only
+/// `LAZYVIEW_TEST_READ_CHECK_MISREAD` hook reverses the analyzer's CTE case rule while the server
+/// text keeps its actual rule. That drives the real table-reading refusal without weakening the
+/// check or relying on a misread that #980 fixed.
 #[test]
 fn reg_definition_read_differently_is_refused() {
     scenario("reg_read_check", |ctx| async move {
@@ -978,73 +980,90 @@ fn reg_definition_read_differently_is_refused() {
             Kind::Incremental,
             "SELECT id, status FROM orders",
         )];
-        let (db, mut eng) = setup(&ctx, "reg_read_check", &[], &specs, &[]).await?;
+        let marker = "/*read_check_misread*/";
+        let ov = [("LAZYVIEW_TEST_READ_CHECK_MISREAD", marker)];
+        let (db, mut eng) = setup(&ctx, "reg_read_check", &[], &specs, &ov).await?;
         let mut c = db.conn().await?;
         let cased = "WITH Orders AS (SELECT id FROM customers) SELECT id FROM orders";
-        exec(
-            &mut c,
-            &format!("INSERT INTO _lazyview (name, definition) VALUES ('r_cased', '{cased}')"),
-        )
-        .await?;
-        let mut server: Vec<Vec<Option<String>>> = common::rows(&mut c, cased).await?;
-        server.sort();
-        if ctx.server().is_mariadb() {
-            wait_state(&mut c, &mut eng, "r_cased", "ready", t_ready()).await?;
-            let mut built = common::rows(&mut c, "SELECT id FROM r_cased").await?;
-            built.sort();
-            ensure!(
-                built == server,
-                "r_cased: built {built:?}, the server reads {server:?}"
-            );
-        } else {
-            let want = format!(
-                "the server reads tables `{0}`.`orders` where lazyview reads `{0}`.`customers`: \
-                 the definition is not read the same way",
-                db.name
-            );
-            let row = wait_state(&mut c, &mut eng, "r_cased", "error", t_ready()).await?;
-            ensure!(
-                row.last_error.as_deref() == Some(want.as_str()),
-                "r_cased: {row:?}"
-            );
-            // The other view goes on: an update reaches it.
-            exec(&mut c, "UPDATE orders SET status = 'held' WHERE id = 11").await?;
-            let deadline = std::time::Instant::now() + t_catchup();
-            loop {
-                let s: Option<String> =
-                    typed_first(&mut c, "SELECT status FROM r_plain WHERE id = 11").await?;
-                if s.as_deref() == Some("held") {
-                    break;
-                }
-                ensure!(
-                    std::time::Instant::now() < deadline,
-                    "r_plain did not follow its source while r_cased was refused"
-                );
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            // Nothing was built for it, and no view of the check is left behind.
-            let left = common::rows(
+        for (name, definition) in [
+            ("r_refused", format!("{cased} {marker}")),
+            ("r_cased", cased.to_string()),
+        ] {
+            exec(
                 &mut c,
-                &format!(
-                    "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{}' \
-                     AND (TABLE_NAME LIKE 'r\\_cased%' OR TABLE_NAME LIKE '\\_lv\\_probe\\_%')",
-                    db.name
-                ),
+                &format!("INSERT INTO _lazyview (name, definition) VALUES ('{name}', '{definition}')"),
             )
             .await?;
-            ensure!(left.is_empty(), "left on the source: {left:?}");
-            // One ERROR names it.
-            let log = std::fs::read_to_string(&eng.log_path)?;
-            let errors = log
-                .lines()
-                .filter(|l| l.contains("ERROR") && l.contains("is not read the same way"))
-                .count();
-            ensure!(
-                errors == 1,
-                "{errors} ERROR lines name the difference; log {}",
-                eng.log_path.display()
-            );
         }
+        let mut server: Vec<Vec<Option<String>>> = common::rows(&mut c, cased).await?;
+        server.sort();
+
+        // The marked view is refused. With the source's actual rule, MySQL reads the base table
+        // and MariaDB reads the CTE; the hook makes the analyzer choose the other reading.
+        let (server_table, analyzer_table) = if ctx.server().is_mariadb() {
+            ("customers", "orders")
+        } else {
+            ("orders", "customers")
+        };
+        let want = format!(
+            "the server reads tables `{0}`.`{1}` where lazyview reads `{0}`.`{2}`: \
+             the definition is not read the same way",
+            db.name, server_table, analyzer_table
+        );
+        let row = wait_state(&mut c, &mut eng, "r_refused", "error", t_ready()).await?;
+        ensure!(
+            row.last_error.as_deref() == Some(want.as_str()),
+            "r_refused: {row:?}"
+        );
+
+        // The identical, unmarked CTE-cased definition is read correctly and becomes ready on
+        // every flavor (#980), with exactly the rows the server returns for its own query.
+        wait_state(&mut c, &mut eng, "r_cased", "ready", t_ready()).await?;
+        let mut built = common::rows(&mut c, "SELECT id FROM r_cased").await?;
+        built.sort();
+        ensure!(
+            built == server,
+            "r_cased: built {built:?}, the server reads {server:?}"
+        );
+
+        // The other view goes on: an update reaches it while the marked view is refused.
+        exec(&mut c, "UPDATE orders SET status = 'held' WHERE id = 11").await?;
+        let deadline = std::time::Instant::now() + t_catchup();
+        loop {
+            let s: Option<String> =
+                typed_first(&mut c, "SELECT status FROM r_plain WHERE id = 11").await?;
+            if s.as_deref() == Some("held") {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "r_plain did not follow its source while r_refused was refused"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Nothing was built for the refused view, and no probe of the check is left behind. The
+        // positive r_cased table is expected to remain.
+        let left = common::rows(
+            &mut c,
+            &format!(
+                "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{}' \
+                 AND (TABLE_NAME LIKE 'r\\_refused%' OR TABLE_NAME LIKE '\\_lv\\_probe\\_%')",
+                db.name
+            ),
+        )
+        .await?;
+        ensure!(left.is_empty(), "left on the source: {left:?}");
+        // One ERROR names the difference.
+        let log = std::fs::read_to_string(&eng.log_path)?;
+        let errors = log
+            .lines()
+            .filter(|l| l.contains("ERROR") && l.contains("is not read the same way"))
+            .count();
+        ensure!(
+            errors == 1,
+            "{errors} ERROR lines name the difference; log {}",
+            eng.log_path.display()
+        );
         Ok(())
     })
 }

@@ -309,14 +309,49 @@ pub fn validate(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<bool> {
+    validate_with_names(def, canonical, default_schema, tables, def.names, def.names)
+}
+
+/// The read check with a deliberately different analyzer name rule, for its test-only misread
+/// hook. The server text still uses the source's actual rule: the hook must change only the
+/// analyzer's reading, not make both sides agree by changing the rule used for both texts.
+/// `Config` gates the hook to debug builds, so a release build never reaches this entry point.
+pub(crate) fn validate_with_analyzer_names(
+    def: &ParsedDef,
+    canonical: &str,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    analyzer_names: crate::dialect::NameCase,
+) -> Result<bool> {
+    validate_with_names(
+        def,
+        canonical,
+        default_schema,
+        tables,
+        analyzer_names,
+        def.names,
+    )
+}
+
+fn validate_with_names(
+    def: &ParsedDef,
+    canonical: &str,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    analyzer_names: crate::dialect::NameCase,
+    server_names: crate::dialect::NameCase,
+) -> Result<bool> {
     let Some(server) = source::parse_server_text(canonical) else {
         return Ok(false);
     };
     // Both texts by the source's name rule, and only the CTE bodies each one reads: MySQL drops
-    // an unreferenced CTE from the stored text, MariaDB keeps it.
-    let read = |q: &Query| scope::tables_of(q, default_schema, def.names, scope::Ctes::Referenced);
-    let ours = read(&def.query);
-    let theirs = read(&server);
+    // an unreferenced CTE from the stored text, MariaDB keeps it. The test hook supplies a
+    // different analyzer rule while keeping the server's rule on the other side.
+    let read = |q: &Query, names: crate::dialect::NameCase| {
+        scope::tables_of(q, default_schema, names, scope::Ctes::Referenced)
+    };
+    let ours = read(&def.query, analyzer_names);
+    let theirs = read(&server, server_names);
     if ours != theirs {
         let names = |ts: &[TableRef]| {
             ts.iter()
@@ -330,7 +365,7 @@ pub fn validate(
             names(&ours)
         );
     }
-    let count = |q: &Query| -> Option<usize> {
+    let count = |q: &Query, names: crate::dialect::NameCase| -> Option<usize> {
         let SetExpr::Select(s) = q.body.as_ref() else {
             return None;
         };
@@ -361,14 +396,17 @@ pub fn validate(
                     sqlparser::ast::SelectItem::QualifiedWildcard(k, _) => {
                         let q = k.to_string();
                         let q = q.rsplit('.').next().unwrap_or("").trim_matches('`');
-                        visible(&from.iter().find(|(n, _)| def.names.alias_eq(n, q))?.1)
+                        visible(&from.iter().find(|(n, _)| names.alias_eq(n, q))?.1)
                     }
                     _ => 1,
                 },
             )
         })
     };
-    if let (Some(a), Some(b)) = (count(&def.query), count(&server)) {
+    if let (Some(a), Some(b)) = (
+        count(&def.query, analyzer_names),
+        count(&server, server_names),
+    ) {
         if a != b {
             anyhow::bail!(
                 "the server's view has {b} columns where lazyview reads {a}: the definition is not read the same way"
