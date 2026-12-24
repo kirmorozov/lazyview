@@ -773,14 +773,6 @@ fn typed_verdict(call: &TypedCall) -> Option<bool> {
 /// Aggregate and window calls keep their existing planner paths. The deny-list is still asked
 /// first; only then does a uniquely resolved PostgreSQL overload override the name-level fallback.
 /// An exact STABLE/VOLATILE row refuses, while Unknown or ambiguous input keeps today's answer.
-pub(crate) fn function_determinism_reason(
-    f: &sqlparser::ast::Function,
-    family: Family,
-    top_n_order: bool,
-) -> Option<String> {
-    function_determinism_reason_with_types(f, family, top_n_order, None)
-}
-
 pub(crate) fn function_determinism_reason_with_types(
     f: &sqlparser::ast::Function,
     family: Family,
@@ -892,14 +884,6 @@ pub(crate) fn determinism_reason_with_types(
 
 /// The block planner's scan. Normalized blocks have already been classified from the parsed
 /// definition, so they skip only the function-determinism part; all other scan reasons remain.
-pub(crate) fn scan_exprs_with_options(
-    select: &Select,
-    family: Family,
-    check_functions: bool,
-) -> (Option<String>, bool, Vec<Vec<Expr>>) {
-    scan_exprs_with_options_and_types(select, family, check_functions, None)
-}
-
 pub(crate) fn scan_exprs_with_options_and_types(
     select: &Select,
     family: Family,

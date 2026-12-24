@@ -3356,7 +3356,7 @@ fn scan_pg(sql: &str) -> (Option<String>, bool) {
         _ => panic!("{sql}: expected a plain SELECT"),
     };
     let (reason, has_agg, _windows) =
-        super::expr::scan_exprs_with_options(&select, Family::Postgres, true);
+        super::expr::scan_exprs_with_options_and_types(&select, Family::Postgres, true, None);
     (reason, has_agg)
 }
 

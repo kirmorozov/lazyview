@@ -49,7 +49,7 @@ fn reason(sql: &str, tables: &HashMap<TableRef, Arc<TableInfo>>) -> Option<Strin
 fn assert_mode(sql: &str, tables: &HashMap<TableRef, Arc<TableInfo>>, full: bool) {
     let plan = plan(sql, tables);
     assert_eq!(
-        matches!(plan.mode, Mode::Full(_)),
+        matches!(&plan.mode, Mode::Full(_)),
         full,
         "{sql}: {:?}",
         plan.mode
@@ -161,7 +161,9 @@ fn ambiguous_base_columns_remain_unknown() {
         &tables,
     );
     assert!(
-        reason.is_some_and(|reason| reason.starts_with("unknown function DATE")),
+        reason
+            .as_ref()
+            .is_some_and(|reason| reason.starts_with("unknown function DATE")),
         "{reason:?}"
     );
 }

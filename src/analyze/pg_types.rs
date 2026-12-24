@@ -61,7 +61,7 @@ impl TypeMap {
             selects: Vec::new(),
             calls: HashMap::new(),
         };
-        query.visit(&mut builder);
+        let _ = query.visit(&mut builder);
         TypeMap {
             calls: builder.calls,
         }
@@ -78,8 +78,10 @@ where
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => type_of(e),
         Expr::Nested(inner) => expr_type_with(inner, type_of),
         Expr::Cast {
-            kind, data_type, ..
-        } if matches!(kind, CastKind::Cast | CastKind::DoubleColon) => data_type_type(data_type),
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            ..
+        } => data_type_type(data_type),
         Expr::TypedString(t) => data_type_type(&t.data_type),
         _ => None,
     }
@@ -282,11 +284,9 @@ impl Visitor for TypeMapBuilder<'_> {
             .unwrap_or_default();
         if let Some(with) = &query.with {
             for cte in &with.cte_tables {
-                if let Some(name) = single_ident(&cte.alias.name) {
-                    // Including later/recursive names is conservative: such a relation is opaque,
-                    // never accidentally treated as a base table with a guessed type.
-                    ctes.insert(ident_name(name).to_ascii_lowercase());
-                }
+                // Including later/recursive names is conservative: such a relation is opaque,
+                // never accidentally treated as a base table with a guessed type.
+                ctes.insert(ident_name(&cte.alias.name).to_ascii_lowercase());
             }
         }
         self.queries.push(QueryFrame {
@@ -507,11 +507,4 @@ fn resolve_in_select(select: &SelectFrame, expr: &Expr) -> Resolution {
 // These helpers are kept tiny so the relation resolver's quote rules stay explicit.
 fn relation_name_matches(ident: &Ident, relation: &TypeRelation) -> bool {
     ident_matches(ident, &relation.alias) && relation.alias_quoted == (ident.quote_style.is_some())
-}
-
-fn single_ident(name: &ObjectName) -> Option<&Ident> {
-    match name.0.as_slice() {
-        [ObjectNamePart::Identifier(ident)] => Some(ident),
-        _ => None,
-    }
 }
