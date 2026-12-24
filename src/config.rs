@@ -366,6 +366,11 @@ pub struct Config {
     /// Test hook `LAZYVIEW_TEST_BUILD_DELAY=<marker>:<ms>`: a build of a definition whose text
     /// contains `marker` first sleeps that long, after it took its build slot.
     pub test_build_delay: Option<(String, Duration)>,
+    /// Test hook `LAZYVIEW_TEST_READ_CHECK_MISREAD=<marker>`: for a definition whose text contains
+    /// `marker`, the definition read check analyzes the CTE names with the opposite rule from the
+    /// server's text. #980 removed the real CTE-case misread, so this deliberately drives the
+    /// refusal path without changing the plan or the server's reading.
+    pub test_read_check_misread: Option<String>,
     /// Test hook `LAZYVIEW_TEST_FLOOR_STALL_MS=<ms>`: the bound of the reported-position stall
     /// report (`Engine::report_floor_stall`, `FLOOR_STALL_WARN`) instead of 30 s, so a test can
     /// watch a stall mature — or prove that one never matures while a build holds the floor
@@ -1090,6 +1095,8 @@ impl Config {
             plan_timeout: Duration::from_millis(num("LAZYVIEW_PLAN_TIMEOUT_MS", 10_000)?.max(1)),
             test_plan_delay: marker_delay("LAZYVIEW_TEST_PLAN_DELAY")?,
             test_build_delay: marker_delay("LAZYVIEW_TEST_BUILD_DELAY")?,
+            test_read_check_misread: get("LAZYVIEW_TEST_READ_CHECK_MISREAD")
+                .filter(|m| !m.is_empty()),
             test_floor_stall_ms: Some(num("LAZYVIEW_TEST_FLOOR_STALL_MS", 0)?).filter(|&v| v > 0),
             test_build_hold_bytes,
             test_lag_hold_bytes,
@@ -1787,6 +1794,7 @@ mod tests {
         let c = cfg(&[("LAZYVIEW_DSN", "x")]).unwrap();
         assert_eq!(c.plan_timeout, Duration::from_secs(10));
         assert_eq!(c.test_plan_delay, None);
+        assert_eq!(c.test_read_check_misread, None);
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
         assert_eq!(c.swap_lock_wait_s, DEFAULT_SWAP_LOCK_WAIT_S);
         assert_eq!(
@@ -1811,6 +1819,7 @@ mod tests {
             ("LAZYVIEW_PLAN_TIMEOUT_MS", "1500"),
             ("LAZYVIEW_TEST_PLAN_DELAY", "/*slow:x*/:250"),
             ("LAZYVIEW_TEST_BUILD_DELAY", "/*long_build*/:20000"),
+            ("LAZYVIEW_TEST_READ_CHECK_MISREAD", "/*read_check_misread*/"),
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1700000"),
             ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "32"),
             ("LAZYVIEW_TEST_LAG_TARGET_BYTES", "24"),
@@ -1842,6 +1851,10 @@ mod tests {
         assert_eq!(
             c.test_build_delay,
             Some(("/*long_build*/".to_string(), Duration::from_millis(20_000)))
+        );
+        assert_eq!(
+            c.test_read_check_misread.as_deref(),
+            Some("/*read_check_misread*/")
         );
         assert_eq!(c.test_build_hold_bytes, Some(1_700_000));
         assert_eq!(c.test_lag_hold_bytes, Some(32));
@@ -1973,6 +1986,7 @@ mod tests {
             ("LAZYVIEW_DSN", dsn),
             ("LAZYVIEW_PLAN_TIMEOUT_MS", "1500"),
             ("LAZYVIEW_TEST_PLAN_DELAY", "/*slow:x*/:250"),
+            ("LAZYVIEW_TEST_READ_CHECK_MISREAD", "/*read_check_misread*/"),
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1700000"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_TEST_QUERY_DSN", "mysql://lv@other:3306/app"),
@@ -1987,6 +2001,7 @@ mod tests {
         );
         for hook in [
             "LAZYVIEW_TEST_PLAN_DELAY",
+            "LAZYVIEW_TEST_READ_CHECK_MISREAD",
             "LAZYVIEW_TEST_BUILD_HOLD_BYTES",
             "LAZYVIEW_TEST_LOCK_WAIT_S",
             "LAZYVIEW_TEST_QUERY_DSN",
@@ -2005,6 +2020,7 @@ mod tests {
         let c = Config::from_lookup_with_mem_read(|k| test_hook_get(false, &get, k), &mut |_| None)
             .unwrap();
         assert_eq!(c.test_plan_delay, None);
+        assert_eq!(c.test_read_check_misread, None);
         assert_eq!(c.test_build_hold_bytes, None);
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
         // Not `Some(dsn)`: an unset chaos hook is `None`, which is what lets `LAZYVIEW_READ_DSN`

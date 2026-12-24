@@ -261,6 +261,9 @@ pub(crate) fn caps() -> SourceCaps {
         // [`crate::source::MEASURED_BASE_ONLY`] measures leave every one of them out, STORED
         // included, and a VIRTUAL column is never in an image at all.
         generated_in_image: false,
+        // Its CTE lookup compares names case-insensitively whatever `lower_case_table_names` says
+        // (measured on 10.6, 10.11 and 11.4 with lower_case_table_names=0, #980).
+        cte_names_fold_case: true,
         // Set by the connect probe, never here.
         gtid: false,
     }
