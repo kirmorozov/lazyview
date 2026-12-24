@@ -276,6 +276,9 @@ impl Engine {
         // per crossing of the bound instead of one per flush. A MySQL stream answers `None`; the
         // reset at the round's end (`crate::engine::stream`) is what keeps a stream that is gone from
         // publishing a lag it no longer has.
+        if r.is_ok() {
+            self.ack_saved(reader).await?;
+        }
         if let Some(lag) = reader.slot_lag() {
             Metrics::set(&self.metrics.gauges.pg_flush_lsn, lag.flush_lsn);
             Metrics::set(
@@ -307,6 +310,28 @@ impl Engine {
         }
         reader.end_read_batch();
         r
+    }
+
+    /// The PostgreSQL slot's half of a flush: once the fence has answered for what the stream
+    /// delivered, the server may release WAL up to the position the meta store holds, and no
+    /// further. The save is this flush's `persist_position`, already done, so the reader's save
+    /// step has nothing left to write. A MySQL stream has no slot: one tag read per flush.
+    async fn ack_saved(&mut self, reader: &mut Reader) -> Result<()> {
+        let Reader::Postgres(r) = reader else {
+            return Ok(());
+        };
+        let saved = self.persisted_at.pos;
+        if saved <= self.pg_acked {
+            return Ok(());
+        }
+        let flushed = r
+            .flush_and_ack(saved, |_| std::future::ready(Ok(())))
+            .await?;
+        if let Some(at) = flushed.acked {
+            self.pg_acked = at;
+        }
+        self.pg_reopen |= flushed.restart;
+        Ok(())
     }
 
     /// Whether an event read while a flush ran is a change the targets owe: rows of a table

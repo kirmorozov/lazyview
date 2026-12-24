@@ -865,7 +865,7 @@ impl Admitted {
         // either pins the server's WAL or saves a position per beat, and a session that cannot answer
         // this one is a connect the supervisor retries.
         let wal_segment = super::slot::read_wal_segment_size(slot.client()).await?;
-        Ok(Self {
+        Ok(PgReader {
             slot,
             stream,
             maps: RelationMaps::default(),

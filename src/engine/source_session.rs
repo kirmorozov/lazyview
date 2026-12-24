@@ -317,10 +317,16 @@ impl SourceConnection {
     }
 
     pub(super) async fn source_clock(&mut self) -> Result<Option<i64>> {
-        self.mysql("source clock", async move |c| {
-            Ok(c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").await?)
-        })
-        .await
+        match self {
+            SourceConnection::Mysql(c) => {
+                Ok(c.query_first::<i64, _>("SELECT UNIX_TIMESTAMP()").await?)
+            }
+            SourceConnection::Postgres(c) => Ok(c
+                .client
+                .query_one("SELECT EXTRACT(EPOCH FROM pg_catalog.now())::int8", &[])
+                .await?
+                .try_get(0)?),
+        }
     }
 
     pub(super) async fn leftover_tables(
@@ -340,9 +346,7 @@ impl SourceConnection {
                     .unwrap_or_default();
                 Ok(rows)
             }
-            SourceConnection::Postgres(_) => {
-                bail!("source leftover view table search is not written for a PostgreSQL source connection")
-            }
+            SourceConnection::Postgres(c) => c.marked_tables(schema, prefix).await,
         }
     }
 }

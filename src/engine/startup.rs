@@ -25,7 +25,7 @@ use crate::source::{self, mysql, Cursor};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{bail, Context, Result};
-use mysql_async::{Conn, Opts};
+use mysql_async::Conn;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -496,7 +496,11 @@ impl Engine {
                 refused: metrics.read_endpoint(&endpoint),
             });
         } else {
-            src.startup_checks(&schema, &defs_schema, query_opts.db_name())
+            let source_schema = match &query_opts {
+                target::Opts::Mysql(o) => o.db_name(),
+                target::Opts::Postgres(_) => None,
+            };
+            src.startup_checks(&schema, &defs_schema, source_schema)
                 .await?;
         }
         // Two runs (owner 2026-11-16): the operations run (the default) never issues DDL on
