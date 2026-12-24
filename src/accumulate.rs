@@ -4568,19 +4568,13 @@ mod tests {
         );
         assert_eq!(
             (d.marks.clone(), d.holds.clone()),
-            (
-                MarkSet::from([(0, Datum::Int(7))]),
-                MarkSet::default()
-            )
+            (MarkSet::from([(0, Datum::Int(7))]), MarkSet::default())
         );
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(50)), Some(&row(7)), None);
         assert_eq!(
             (d.marks.clone(), d.holds.clone()),
-            (
-                MarkSet::default(),
-                MarkSet::from([(0, Datum::Int(7))])
-            )
+            (MarkSet::default(), MarkSet::from([(0, Datum::Int(7))]))
         );
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), Some(&row(51)), None);
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), None, None);
