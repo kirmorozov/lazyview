@@ -3953,7 +3953,10 @@ pub(super) mod tests {
                 }
                 requests
             });
-            assert_eq!(requests, 0, "MySQL has no reopen request at {batches} batches");
+            assert_eq!(
+                requests, 0,
+                "MySQL has no reopen request at {batches} batches"
+            );
             assert_eq!(
                 allocations, 0,
                 "the per-batch check allocates nothing at {batches} batches"
