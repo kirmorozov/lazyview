@@ -8,7 +8,7 @@ use crate::metrics::Metrics;
 use crate::mv::{self, Layout, Vanished};
 use crate::source::{self, mysql, Cursor, FenceReport, FenceState, Flavor, GtidState, SourceCaps};
 use crate::target;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Row, Value};
 use std::sync::Arc;
@@ -41,10 +41,18 @@ impl SourceConnection {
     }
 
     pub(super) async fn server_info(&mut self) -> Result<ServerInfo> {
-        self.mysql("server information", async move |c| {
-            binlog::server_info(c).await
-        })
-        .await
+        match self {
+            SourceConnection::Mysql(c) => binlog::server_info(c).await,
+            // The version the connect already read, held to the source's floor.
+            SourceConnection::Postgres(c) => {
+                let n = c.server_version_num;
+                crate::pgsrc::transport::check_server_version(n)?;
+                Ok(ServerInfo {
+                    flavor: Flavor::Postgres,
+                    version: format!("PostgreSQL {}.{}", n / 10000, n % 10000),
+                })
+            }
+        }
     }
 
     pub(super) async fn server_identity(
@@ -129,15 +137,30 @@ impl SourceConnection {
     }
 
     pub(super) async fn gtid_state(&mut self) -> Result<GtidState> {
-        self.mysql("GTID state", async move |c| binlog::gtid_state(c).await)
-            .await
+        match self {
+            SourceConnection::Mysql(c) => binlog::gtid_state(c).await,
+            // The server has none of the variables: its cursor carries a cluster identity.
+            SourceConnection::Postgres(_) => Ok(GtidState::default()),
+        }
     }
 
     pub(super) async fn current_position(&mut self) -> Result<Position> {
-        self.mysql("source head", async move |c| {
-            binlog::current_position(c).await
-        })
-        .await
+        match self {
+            SourceConnection::Mysql(c) => binlog::current_position(c).await,
+            SourceConnection::Postgres(c) => {
+                let row = c
+                    .client
+                    .query_one("SELECT pg_catalog.pg_current_wal_lsn()::text", &[])
+                    .await
+                    .context("reading pg_current_wal_lsn()")?;
+                let text: String = row.try_get(0).context("pg_current_wal_lsn() as text")?;
+                let at = crate::pgsrc::slot::parse_cursor(&text)?;
+                Ok(Position {
+                    file: crate::pgsrc::slot::cursor_text(at),
+                    pos: at,
+                })
+            }
+        }
     }
 
     pub(super) async fn can_resume(&mut self, cursor: &Cursor) -> Result<bool> {

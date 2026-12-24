@@ -71,6 +71,19 @@ pub(crate) fn check_missing_binlog(family: crate::dialect::Family, v: MissingBin
     Ok(())
 }
 
+/// The family a source DSN names. A `postgres://` one is a PostgreSQL source only with the test
+/// hook `LAZYVIEW_TEST_PG_SOURCE`; without it the scheme is refused as
+/// [`crate::dialect::Family::from_source_dsn`] refuses it.
+fn source_family_of(dsn: &str, pg_hook: bool) -> Result<crate::dialect::Family> {
+    use crate::dialect::Family;
+    match Family::from_source_dsn(dsn) {
+        Err(_) if pg_hook && Family::from_dsn(dsn).ok() == Some(Family::Postgres) => {
+            Ok(Family::Postgres)
+        }
+        r => r,
+    }
+}
+
 /// `LAZYVIEW_LAG_OVER_BUDGET`: the bound that acts on the keys kept for targets that are behind
 /// once they pass their byte budget (`Config::mem.lag_hold_bytes`, review R-01). Until this
 /// setting existed the budget only produced a warn, which left the buffer free to grow past any
@@ -240,9 +253,16 @@ pub fn default_cpu_workers() -> usize {
 pub struct Config {
     pub dsn: String,
     /// The family the source DSN's scheme chose, once at `from_lookup`; read at connect.
-    /// A `postgres://` source is refused there until the enabling PR (see
-    /// [`crate::dialect::Family::from_source_dsn`]).
+    /// A `postgres://` source is refused there unless [`Config::test_pg_source`] is set (see
+    /// [`source_family_of`]).
     pub source_family: crate::dialect::Family,
+    /// Test hook `LAZYVIEW_TEST_PG_SOURCE=1`: a `postgres://` source DSN is accepted and runs as a
+    /// PostgreSQL source. Unset, such a DSN is refused as it always was.
+    pub test_pg_source: bool,
+    /// The publication a PostgreSQL source streams (default `lazyview`). lazyview never creates
+    /// or alters it. Read from the test hook `LAZYVIEW_TEST_PUBLICATION` while the source itself
+    /// is behind [`Config::test_pg_source`].
+    pub publication: String,
     /// Named target instances for materialized tables (`_lazyview.target`); NULL/absent target
     /// means the source instance.
     pub targets: BTreeMap<String, String>,
@@ -756,15 +776,32 @@ impl Config {
         // build without hooks (a release build: readiness S-04) with the defaults those
         // variables have when unset. The name is the rule, so no hook can be missed here.
         let get = |k: &str| test_hook_get(TEST_HOOKS_ON, &get, k);
+        let num = |k: &str, d: u64| -> Result<u64> {
+            match get(k) {
+                Some(v) => v
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("{k} must be a number")),
+                None => Ok(d),
+            }
+        };
+        let flag = |k: &str, d: bool| -> Result<bool> {
+            match get(k).map(|v| v.trim().to_ascii_lowercase()) {
+                None => Ok(d),
+                Some(v) if ["1", "true", "yes", "on"].contains(&v.as_str()) => Ok(true),
+                Some(v) if ["0", "false", "no", "off"].contains(&v.as_str()) => Ok(false),
+                Some(v) => bail!("{k}: expected true/false, got {v}"),
+            }
+        };
+        let test_pg_source = flag("LAZYVIEW_TEST_PG_SOURCE", false)?;
         // Endpoints reached without TLS, named in a WARN at startup (see CleartextEndpoint).
         let mut cleartext: Vec<CleartextEndpoint> = Vec::new();
-        let dsn = connection(&get, "LAZYVIEW", false, Some(("source", &mut cleartext)))?.ok_or_else(|| {
+        let dsn = connection(&get, "LAZYVIEW", test_pg_source, Some(("source", &mut cleartext)))?.ok_or_else(|| {
             anyhow!("no database configured: set LAZYVIEW_HOST, LAZYVIEW_USER, LAZYVIEW_PASSWORD, LAZYVIEW_DATABASE (or LAZYVIEW_DSN=mysql://user:pass@host:3306/db)")
         })?;
-        // The DSN's scheme chooses the source's family once (a `postgres://` source is
-        // refused here with the "not supported yet" message; binlog::replica_opts stays
-        // the MySQL-only DSN parser).
-        let source_family = crate::dialect::Family::from_source_dsn(&dsn)?;
+        // The DSN's scheme chooses the source's family once; binlog::replica_opts stays the
+        // MySQL-only DSN parser.
+        let source_family = source_family_of(&dsn, test_pg_source)?;
         let instance_id = get("LAZYVIEW_INSTANCE_ID").unwrap_or_else(|| "default".into());
         // The telemetry gate, read once and here only: `crate::otel` is host-neutral code (H2) and
         // takes the resolved file as a parameter of `init`, so the same module serves lazy-wire-fire's
@@ -786,23 +823,6 @@ impl Config {
             otel_gate.file.clone()
         } else {
             None
-        };
-        let num = |k: &str, d: u64| -> Result<u64> {
-            match get(k) {
-                Some(v) => v
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("{k} must be a number")),
-                None => Ok(d),
-            }
-        };
-        let flag = |k: &str, d: bool| -> Result<bool> {
-            match get(k).map(|v| v.trim().to_ascii_lowercase()) {
-                None => Ok(d),
-                Some(v) if ["1", "true", "yes", "on"].contains(&v.as_str()) => Ok(true),
-                Some(v) if ["0", "false", "no", "off"].contains(&v.as_str()) => Ok(false),
-                Some(v) => bail!("{k}: expected true/false, got {v}"),
-            }
         };
         let start_mode = match get("LAZYVIEW_START_MODE").map(|v| v.to_ascii_lowercase()) {
             None => StartMode::Resume,
@@ -959,11 +979,10 @@ impl Config {
         // LAZYVIEW_DSN's. Unset ⇒ `dsn`, so a run without the hooks never leaves LAZYVIEW_DSN.
         let role_dsn_opt = |prefix: &str| -> Result<Option<String>> {
             // No cleartext warning for a test hook: those endpoints exist for the network tests.
-            let v = connection(&get, prefix, false, None)?;
+            let v = connection(&get, prefix, test_pg_source, None)?;
             if let Some(v) = &v {
-                // Same rule as the source DSN above: a role's DSN is a source DSN, so a
-                // `postgres://` one is refused here with the "not supported yet" message.
-                crate::dialect::Family::from_source_dsn(v)?;
+                // Same rule as the source DSN above: a role's DSN is a source DSN.
+                source_family_of(v, test_pg_source)?;
             }
             Ok(v)
         };
@@ -1036,6 +1055,11 @@ impl Config {
         Ok(Config {
             dsn,
             source_family,
+            test_pg_source,
+            publication: get("LAZYVIEW_TEST_PUBLICATION")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "lazyview".into()),
             targets,
             start_mode,
             sync: flag("LAZYVIEW_SYNC", true)?,
@@ -2189,7 +2213,53 @@ mod tests {
                 "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)",
                 "{dsn}"
             );
+            // A role DSN is a source DSN: the same refusal.
+            let e = cfg(&[("LAZYVIEW_DSN", "mysql://a@b/d"), ("LAZYVIEW_TEST_BINLOG_DSN", dsn)])
+                .unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)",
+                "{dsn}"
+            );
         }
+    }
+
+    /// `LAZYVIEW_TEST_PG_SOURCE=1` makes a `postgres://` source a PostgreSQL one; a build without
+    /// test hooks ignores the hook and refuses the DSN exactly as without it.
+    #[test]
+    fn the_pg_source_hook_accepts_a_postgres_source() {
+        let env: HashMap<String, String> = [
+            ("LAZYVIEW_DSN", "postgres://lv@pg:5432/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "1"),
+            ("LAZYVIEW_TEST_META_DSN", "mysql://lv@my:3306/app"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let get = |k: &str| env.get(k).cloned();
+        let c = Config::from_lookup(get).unwrap();
+        assert_eq!(c.source_family, crate::dialect::Family::Postgres);
+        assert!(c.test_pg_source);
+        assert_eq!(c.dsn, "postgres://lv@pg:5432/app");
+        assert_eq!(c.publication, "lazyview");
+        assert_eq!(c.test_meta_dsn.as_deref(), Some("mysql://lv@my:3306/app"));
+        // A MySQL source with the hook set stays MySQL.
+        let c = cfg(&[("LAZYVIEW_DSN", "mysql://lv@my/app"), ("LAZYVIEW_TEST_PG_SOURCE", "1")])
+            .unwrap();
+        assert_eq!(c.source_family, crate::dialect::Family::Mysql);
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "postgresql://lv@pg/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "true"),
+            ("LAZYVIEW_TEST_PUBLICATION", " lv_pub "),
+        ])
+        .unwrap();
+        assert_eq!(c.publication, "lv_pub");
+        let e = Config::from_lookup_with_mem_read(|k| test_hook_get(false, &get, k), &mut |_| None)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)"
+        );
     }
 
     /// PR S3c: `LAZYVIEW_ON_MISSING_BINLOG` is ONE knob for both sources, and the PostgreSQL family
