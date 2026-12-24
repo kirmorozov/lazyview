@@ -1,5 +1,5 @@
 //! the read endpoint: the barrier, the position a read must see, and the lookups a refresh asks it.
-use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{self, KeySet, MarkSet, NamePendingSet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
@@ -437,7 +437,7 @@ impl Engine {
         &mut self,
         plan: &ViewPlan,
         layout: &Layout,
-        (marks, holds): (&[(usize, Datum)], &[(usize, Datum)]),
+        (marks, holds): (&MarkSet, &MarkSet),
         (targets, table): (&[String], &str),
         units: &mut UnitSet,
     ) -> Result<()> {
@@ -456,7 +456,7 @@ impl Engine {
         &mut self,
         plan: &ViewPlan,
         layout: &Layout,
-        pending: &[(usize, Key)],
+        pending: &NamePendingSet,
         (targets, table): (&[String], &str),
         units: &mut UnitSet,
     ) -> Result<()> {
@@ -921,7 +921,7 @@ pub(super) async fn presence_lookups<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
     layout: &Layout,
-    (marks, holds): (&[(usize, Datum)], &[(usize, Datum)]),
+    (marks, holds): (&MarkSet, &MarkSet),
     (targets, table): (&[String], &str),
     units: &mut UnitSet,
 ) -> Result<()> {
@@ -955,7 +955,7 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
     metrics: &Metrics,
     plan: &ViewPlan,
     layout: &Layout,
-    pending: &[(usize, Key)],
+    pending: &NamePendingSet,
     (targets, table): (&[String], &str),
     units: &mut UnitSet,
 ) -> Result<()> {
@@ -1063,7 +1063,7 @@ pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<mysql_async::
 /// possible replay window, the task's own sessions outside one).
 pub(super) fn name_lookup_chunks<'a>(
     plan: &'a ViewPlan,
-    pending: &[(usize, Key)],
+    pending: &NamePendingSet,
     query_chunk: usize,
 ) -> Vec<(UnitChunk, &'a [String])> {
     // Group by route so a flush with many windows pays one chunked read per route, not per key.

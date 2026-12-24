@@ -668,14 +668,8 @@ impl Engine {
                         branch_dirty: BTreeMap::new(),
                         branch_posted: BTreeMap::new(),
                     });
-                    g.branch_dirty
-                        .entry(*branch)
-                        .or_default()
-                        .merge_union_debt(debt.clone_keys_bounded(chunk_size));
-                    g.branch_posted
-                        .entry(*branch)
-                        .or_default()
-                        .merge_union_debt(debt.clone_keys_bounded(chunk_size));
+                    g.feed_union_branch(*branch, debt.clone_keys_bounded(chunk_size), false);
+                    g.feed_union_branch(*branch, debt.clone_keys_bounded(chunk_size), true);
                 }
             }
             // Split each resolved branch once. A lagging target receives only one bounded chunk;
@@ -714,14 +708,8 @@ impl Engine {
                     continue;
                 };
                 for (branch, units) in &lag_chunks {
-                    g.branch_dirty
-                        .entry(*branch)
-                        .or_default()
-                        .merge_union_debt(units.clone_keys_bounded(chunk_size));
-                    g.branch_posted
-                        .entry(*branch)
-                        .or_default()
-                        .merge_union_debt(units.clone_keys_bounded(chunk_size));
+                    g.feed_union_branch(*branch, units.clone_keys_bounded(chunk_size), false);
+                    g.feed_union_branch(*branch, units.clone_keys_bounded(chunk_size), true);
                 }
             }
             if !r.failed.is_empty() {

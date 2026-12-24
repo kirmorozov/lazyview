@@ -99,6 +99,35 @@ impl Lag {
         self.branch_posted.clear();
     }
 
+    /// Feeds one UNION branch chunk to this target's debt or its posted copy. Once the target is
+    /// owed the whole view, key collections stay empty: the O(1) whole-view/posted flags are the
+    /// only debt carried while the streamed fill runs. A released target is handed nothing.
+    pub(super) fn feed_union_branch(&mut self, branch: usize, dirty: ViewDirty, posted: bool) {
+        if self.shed || dirty.is_empty() {
+            return;
+        }
+        if self.all || self.keys_shed || self.posted_all {
+            self.branch_dirty.clear();
+            self.branch_posted.clear();
+            self.posted_all = true;
+            return;
+        }
+        let debt = if posted {
+            &mut self.branch_posted
+        } else {
+            &mut self.branch_dirty
+        };
+        debt.entry(branch)
+            .or_default()
+            .merge_union_debt(dirty);
+    }
+
+    /// The byte bound's key-stage transition, shared by the engine and its memory proof.
+    fn shed_keys_to_whole_view(&mut self) {
+        self.owe_whole_view();
+        self.keys_shed = true;
+    }
+
     /// What this target is owed is the whole view from here on, and no list of keys beside it: the
     /// streamed build that pays it ([`Engine::lag_build`]) writes every row.
     pub(super) fn owe_whole_view(&mut self) {
@@ -131,6 +160,16 @@ impl Lag {
         if !self.all {
             return None;
         }
+        // UNION branch debt is not representable in the ordinary posted sets. If a branch chunk
+        // arrived while the fill was running, conservatively pay it with the posted whole-view
+        // flag and a streamed rebuild rather than retaining an unbounded branch collection.
+        let branch_debt = self.branch_dirty.values().any(|d| !d.is_empty())
+            || self.branch_posted.values().any(|d| !d.is_empty());
+        if branch_debt {
+            self.posted_all = true;
+        }
+        self.branch_dirty.clear();
+        self.branch_posted.clear();
         // The fill covered the whole view, so the key-side shed is no longer a live decision: if this
         // target falls behind again, its kept keys are a debt again and the bound may act on them.
         self.keys_shed = false;
@@ -401,7 +440,7 @@ pub(super) fn owe_excluded_target(
     let g = l.lag.get_mut(t).expect("just made room for it");
     match debt {
         RoundDebt::WholeView { posted } => {
-            g.all = true;
+            g.owe_whole_view();
             if *posted {
                 g.posted_all = true;
             }
@@ -1767,8 +1806,7 @@ impl Engine {
             // The build writes the whole table, so nothing of an earlier read stays in it.
             l.own_reads.remove(t);
         }
-        g.owe_whole_view();
-        g.keys_shed = true;
+        g.shed_keys_to_whole_view();
         g.retry_at = Instant::now();
         if held > 0 {
             Metrics::add(&self.metrics.lag_keys_dropped, 1);
@@ -1848,6 +1886,12 @@ impl Engine {
     /// removed only when its remaining buffer is empty; a whole-branch flag, when one was allowed,
     /// is cleared without discarding newer named keys.
     fn lag_subtract_branches(g: &mut Lag, claimed: &BTreeMap<usize, ViewDirty>) -> bool {
+        // A whole-view debt (including one recorded while the claim ran) has no key collections to
+        // subtract or post. Keep only its O(1) flag; the streamed fill and the posted flag pay it.
+        if g.all || g.keys_shed || g.posted_all {
+            g.owe_whole_view();
+            return false;
+        }
         for (branch, claimed_dirty) in claimed {
             let Some(dirty) = g.branch_dirty.get_mut(branch) else {
                 continue;
@@ -1858,10 +1902,7 @@ impl Engine {
         // only now, after the claim's own keys have been subtracted. The posted chunk is bounded;
         // merge it incrementally so a large earlier debt is not recounted.
         for (branch, dirty) in std::mem::take(&mut g.branch_posted) {
-            g.branch_dirty
-                .entry(branch)
-                .or_default()
-                .merge_union_debt(dirty);
+            g.feed_union_branch(branch, dirty, false);
         }
         g.branch_dirty.retain(|_, dirty| !dirty.is_empty());
         g.branch_dirty.is_empty()
@@ -3349,6 +3390,121 @@ pub(super) mod tests {
             &BTreeMap::from([(0, last)])
         ));
         assert!(g.branch_dirty.is_empty());
+    }
+
+    /// Repeating the same UNION branch keys while a target lags changes neither the collections nor
+    /// the per-entry measure charged to `lag_bytes_held`. The work counter also records every feed,
+    /// so the tenfold run is not hidden by a reset after the feeds.
+    #[test]
+    fn union_lag_repeated_keys_have_identical_held_bytes_and_sizes() {
+        let make_chunk = || {
+            let mut dirty = ViewDirty::for_aliases(1);
+            let key = || -> Key { vec![Datum::Int(7)].into() };
+            dirty.insert_unit_int(7);
+            dirty.insert_image(0, key());
+            dirty.insert_derive(0, key());
+            dirty.push_mark((0, Datum::Int(7)));
+            dirty.push_hold((1, Datum::Int(7)));
+            dirty.push_name((2, key()));
+            dirty
+        };
+        let run = |repetitions: usize| {
+            let mut g = lag(("binlog.000001", 1), false);
+            let chunks: Vec<ViewDirty> = (0..repetitions).map(|_| make_chunk()).collect();
+            dirty_work::take();
+            for dirty in chunks {
+                g.feed_union_branch(0, dirty, false);
+                g.feed_union_branch(0, make_chunk(), true);
+            }
+            let work = dirty_work::take();
+            let sizes = (
+                g.branch_dirty[&0].key_count(),
+                g.branch_posted[&0].key_count(),
+                g.branch_dirty[&0].marks.len(),
+                g.branch_dirty[&0].holds.len(),
+                g.branch_dirty[&0].name_pending.len(),
+            );
+            (lag_entry_held(&g), sizes, work)
+        };
+
+        let once = run(1);
+        let ten = run(10);
+        assert_eq!(once.0, ten.0, "held bytes grew with repeated events");
+        assert_eq!(once.1, ten.1, "collection sizes grew with repeated events");
+        assert_eq!(ten.2, 10 * once.2, "the counted feeds were not all visited");
+    }
+
+    /// Sustained distinct-key churn reaches the executor's byte bound, converts the UNION target to
+    /// whole-view debt, and then keeps only the O(1) flags. The streamed fill's read-start clear and
+    /// swap pay that debt and return the same per-entry gauge measure to zero.
+    #[test]
+    fn union_lag_distinct_churn_plateaus_then_streamed_fill_pays_it() {
+        use crate::config::LagOverBudget;
+        use crate::exec::{Dedup, LagAction, LagDebt, LagPolicy};
+
+        let bound = 2 * INT_KEY_BYTES;
+        let mut dedup = Dedup::new(
+            Position {
+                file: "binlog.000001".to_string(),
+                pos: 1,
+            },
+            32,
+            32,
+            1024,
+        );
+        dedup.set_lag_policy(LagPolicy {
+            arm: LagOverBudget::Pause,
+            target_bytes: bound,
+            hold_max: Duration::MAX,
+        });
+        let make_chunk = |i: usize| {
+            let mut dirty = ViewDirty::for_aliases(1);
+            let key = || -> Key { vec![Datum::Int(i as i64)].into() };
+            dirty.insert_unit_int(i as i64);
+            dirty.insert_image(0, key());
+            dirty.insert_derive(0, key());
+            dirty.push_mark((0, Datum::Int(i as i64)));
+            dirty.push_hold((1, Datum::Int(i as i64)));
+            dirty.push_name((2, key()));
+            dirty
+        };
+        let mut g = lag(("binlog.000001", 1), false);
+        let mut shed = false;
+
+        for i in 0..32 {
+            let debt = make_chunk(i);
+            let posted = make_chunk(i);
+            dirty_work::take();
+            g.feed_union_branch(0, debt, false);
+            g.feed_union_branch(0, posted, true);
+            let work = dirty_work::take();
+            let held = lag_entry_held(&g);
+            if !shed {
+                assert_eq!(work, 12, "a keyed feed walked its destination");
+                if matches!(
+                    dedup.lag_overflow(held, Duration::ZERO, LagDebt::Keys),
+                    LagAction::ShedToBuild
+                ) {
+                    g.shed_keys_to_whole_view();
+                    shed = true;
+                    assert!(g.all && g.keys_shed);
+                    assert!(g.branch_dirty.is_empty() && g.branch_posted.is_empty());
+                }
+            } else {
+                assert_eq!(work, 0, "whole-view debt kept collecting keys");
+                assert!(g.branch_dirty.is_empty() && g.branch_posted.is_empty());
+                assert_eq!(lag_entry_held(&g), bound, "the gauge did not plateau");
+            }
+        }
+        assert!(shed, "the distinct-key churn never crossed the byte bound");
+        assert_eq!(lag_entry_held(&g), bound);
+
+        // The fill's read starts after the churn, so its clear covers those keys. The swap then pays
+        // the whole-view flag; no branch collection or posted key set remains on the gauge.
+        g.clear_posted();
+        assert_eq!(lag_entry_held(&g), INT_KEY_BYTES);
+        assert!(g.pay_whole_view(&Mode::Spj).is_some());
+        assert_eq!(lag_entry_held(&g), 0);
     }
 
     /// Guard R1 (owner rule 2026-11-26) at the site lv-super's verdict of 2026-11-27 named: the

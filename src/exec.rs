@@ -2275,7 +2275,7 @@ mod tests {
         assert_eq!(dirty.units.len(), 2);
         assert_eq!(dirty.partial[0].len(), 1);
         assert_eq!(dirty.marks.len(), 1);
-        assert_eq!(&dirty.marks[0], &(3, Datum::Int(9)));
+        assert!(dirty.marks.contains(&(3, Datum::Int(9))));
         assert!(dirty.holds.is_empty() && hops.is_empty());
     }
 

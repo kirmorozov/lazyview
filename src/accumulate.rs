@@ -19,6 +19,11 @@ use mysql_async::binlog::row::BinlogRow;
 
 /// Hash set of non-integer keys (and row images): std HashSet with the foldhash hasher.
 pub type KeySet = HashSet<Key, foldhash::fast::RandomState>;
+/// Presence-column marks and holds. These are sets too: their plan-pinned values are distinct,
+/// and a set gives insertion, subtraction and merge without scanning the destination.
+pub type MarkSet = HashSet<(usize, Datum), foldhash::fast::RandomState>;
+/// Pending mapped-cascade names, keyed by `(route, parent key)` with the same hasher as `KeySet`.
+pub type NamePendingSet = HashSet<(usize, Key), foldhash::fast::RandomState>;
 
 /// The engine's deterministic memory estimates for one buffered key. These live beside the
 /// dirty-buffer accounting so `accumulate` never has to depend on the engine module.
@@ -527,15 +532,15 @@ pub struct ViewDirty {
     /// Pinned cascade children (see `CascadeRoute::pinned`) whose parent key changed, as
     /// (presence column, FK value): `marks` asks the materialized table for the units holding
     /// such rows (the parent's old key), `holds` the sources (a key update into a pinned value).
-    pub marks: Vec<(usize, Datum)>,
-    pub holds: Vec<(usize, Datum)>,
+    pub marks: MarkSet,
+    pub holds: MarkSet,
     /// Mapped cascade children that vanished in a gap window but the refresh can NAME from the
     /// materialized table (see `CascadeRoute::name_cols`), as (route, the parent's old key): the
     /// refresh reads `SELECT DISTINCT <units> ... WHERE <name_cols> IN (<old keys>)` (an index
     /// range on the row-key index) and marks those units — one chunked read per (view, route) per
     /// flush, not one per key — instead of the whole-view refresh `mark_all` would cost.
     /// Deduplicated per (route, key), so a flush pays at most one bounded read per route.
-    pub name_pending: Vec<(usize, Key)>,
+    pub name_pending: NamePendingSet,
     /// Gap-window parent changes whose vanished children the route could NOT name (no
     /// `name_cols`), so the whole-view refresh stood (`ViewDirty::mark_all_gap`). A plain fact the
     /// feed reports on the buffer, of the same kind as [`Self::cascade_budget_events`]: kept by
@@ -605,14 +610,19 @@ fn for_each_bounded<T>(iter: impl Iterator<Item = T>, left: &mut usize, mut f: i
     }
 }
 
-fn remove_claimed<T: Eq + std::hash::Hash>(values: &mut Vec<T>, claimed: &[T]) -> usize {
-    if claimed.is_empty() || values.is_empty() {
-        return 0;
+/// Removes only the claimed keys. Both sides are sets with the foldhash hasher, so this is
+/// O(claimed) lookups and never walks the destination's remaining entries.
+fn remove_claimed<T: Eq + std::hash::Hash>(
+    values: &mut HashSet<T, foldhash::fast::RandomState>,
+    claimed: &HashSet<T, foldhash::fast::RandomState>,
+) -> usize {
+    let mut removed = 0;
+    for value in claimed {
+        if values.remove(value) {
+            removed += 1;
+        }
     }
-    let claimed: HashSet<&T> = claimed.iter().collect();
-    let before = values.len();
-    values.retain(|value| !claimed.contains(value));
-    before - values.len()
+    removed
 }
 
 impl ViewDirty {
@@ -679,16 +689,19 @@ impl ViewDirty {
             });
         }
         for_each_bounded(self.marks.iter(), left, |mark| {
-            out.marks.push(mark.clone());
-            out.account_insert(KEY_BYTES, false);
+            if out.marks.insert(mark.clone()) {
+                out.account_insert(KEY_BYTES, false);
+            }
         });
         for_each_bounded(self.holds.iter(), left, |hold| {
-            out.holds.push(hold.clone());
-            out.account_insert(KEY_BYTES, false);
+            if out.holds.insert(hold.clone()) {
+                out.account_insert(KEY_BYTES, false);
+            }
         });
         for_each_bounded(self.name_pending.iter(), left, |name| {
-            out.name_pending.push(name.clone());
-            out.account_insert(KEY_BYTES, false);
+            if out.name_pending.insert(name.clone()) {
+                out.account_insert(KEY_BYTES, false);
+            }
         });
         for (branch, source) in self.branches.iter().enumerate() {
             if out.branches.len() <= branch {
@@ -1244,7 +1257,7 @@ impl ViewDirty {
 
     pub fn push_mark(&mut self, mark: (usize, Datum)) {
         let before = self.marks.len();
-        push_once(&mut self.marks, mark);
+        self.marks.insert(mark);
         let added = self.marks.len() - before;
         if added != 0 {
             self.account(added as isize, (added * KEY_BYTES) as isize, 0);
@@ -1255,7 +1268,7 @@ impl ViewDirty {
 
     pub fn push_hold(&mut self, hold: (usize, Datum)) {
         let before = self.holds.len();
-        push_once(&mut self.holds, hold);
+        self.holds.insert(hold);
         let added = self.holds.len() - before;
         if added != 0 {
             self.account(added as isize, (added * KEY_BYTES) as isize, 0);
@@ -1266,7 +1279,7 @@ impl ViewDirty {
 
     pub fn push_name(&mut self, name: (usize, Key)) {
         let before = self.name_pending.len();
-        push_once(&mut self.name_pending, name);
+        self.name_pending.insert(name);
         let added = self.name_pending.len() - before;
         if added != 0 {
             self.account(added as isize, (added * KEY_BYTES) as isize, 0);
@@ -1287,27 +1300,44 @@ impl ViewDirty {
     /// images this view cannot read. `cache` is NOT folded here on purpose: its routes are a keyed
     /// structure, not a sum, and the arms that must not lose it keep it in the buffer (the rule of
     /// the engine's `kept_after_no_target_round`) instead.
-    /// Merges the key shapes carried by UNION branch debt without a destination-wide rebalance.
-    /// Resolved and failed UNION debt contains unit/partial keys (and optionally images/derive);
-    /// those incoming sets are consumed and only their new keys are accounted. The conservative
-    /// fallback preserves every other buffer kind for callers outside that invariant.
+    /// Merges UNION branch debt without a destination-wide rebalance. Every incoming key set is
+    /// consumed and only its new keys are accounted; marks, holds and pending names use the same
+    /// incremental set path as units/images/derive, and nested branches are merged recursively.
+    /// Thus a large destination is never walked, including for callers outside the usual
+    /// unit/partial-only invariant. The tally rule of the conservative `merge` fallback is kept:
+    /// it is folded only for the shapes that used to take that fallback.
     pub(crate) fn merge_union_debt(&mut self, other: ViewDirty) {
-        if !other.marks.is_empty()
+        self.merge_union_debt_inner(other, false);
+    }
+
+    fn merge_union_debt_inner(&mut self, other: ViewDirty, fold_tally: bool) {
+        let fold_tally = fold_tally
+            || !other.marks.is_empty()
             || !other.holds.is_empty()
             || !other.name_pending.is_empty()
-            || !other.branches.is_empty()
-        {
-            self.merge(other);
-            return;
-        }
+            || !other.branches.is_empty();
         self.extend_units(other.units);
         for (set, partial) in other.partial.into_iter().enumerate() {
             self.extend_partial(set, partial);
         }
         self.extend_image_sets(other.images);
         self.extend_derive_sets(other.derive);
+        let mut added = 0;
+        added += extend_set_counted(&mut self.marks, other.marks);
+        added += extend_set_counted(&mut self.holds, other.holds);
+        added += extend_set_counted(&mut self.name_pending, other.name_pending);
+        self.account(added as isize, (added * KEY_BYTES) as isize, 0);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
+        if fold_tally {
+            self.tally.merge_round(&other.tally);
+        }
+        if !other.branches.is_empty() {
+            self.ensure_branches(other.branches.len());
+            for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
+                mine.merge_union_debt_inner(theirs, fold_tally);
+            }
+        }
     }
 
     pub fn merge(&mut self, other: ViewDirty) {
@@ -1332,9 +1362,9 @@ impl ViewDirty {
             mine.extend(theirs);
         }
         extend_partial(&mut self.partial, other.partial);
-        extend_once(&mut self.marks, other.marks);
-        extend_once(&mut self.holds, other.holds);
-        extend_once(&mut self.name_pending, other.name_pending);
+        extend_set_once(&mut self.marks, other.marks);
+        extend_set_once(&mut self.holds, other.holds);
+        extend_set_once(&mut self.name_pending, other.name_pending);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.tally.merge_round(&other.tally);
@@ -1480,22 +1510,28 @@ mod merge_work {
     }
 }
 
-fn push_once<T: PartialEq>(v: &mut Vec<T>, x: T) {
+/// Consumes an incoming set into an incremental UNION-debt destination. The counter records the
+/// incoming entries examined, not the destination's size; the return value is the number of new
+/// keys for the running totals.
+fn extend_set_counted<T: Eq + std::hash::Hash>(
+    into: &mut HashSet<T, foldhash::fast::RandomState>,
+    other: HashSet<T, foldhash::fast::RandomState>,
+) -> usize {
+    let visited = other.len();
+    let before = into.len();
+    into.extend(other);
     #[cfg(test)]
-    merge_work::visit(v.len());
-    if !v.contains(&x) {
-        v.push(x);
-    }
+    dirty_work::visit(visited);
+    into.len() - before
 }
 
-/// Appends the values of `other` that are not already in `into`, preserving both orders and
-/// removing duplicates within `other` just as repeated `push_once` calls did.
-///
-/// The membership sets borrow their values, so this moves no key and clones no datum. The linear
-/// passes are expected O(into + other), rather than the quadratic `Vec::contains` scan of a large
-/// held batch; the sets and the keep flags are the merge's only temporary allocations. It runs once
-/// per restored round, never per incoming event.
-fn extend_once<T: Eq + std::hash::Hash>(into: &mut Vec<T>, other: Vec<T>) {
+/// General bulk merge of two sets, retaining the old counted linear passes. UNION debt uses
+/// `extend_set_counted` above instead; this helper is for the ordinary `merge` boundary, which
+/// still rebalances its cached totals once after the complete operation.
+fn extend_set_once<T: Eq + std::hash::Hash>(
+    into: &mut HashSet<T, foldhash::fast::RandomState>,
+    other: HashSet<T, foldhash::fast::RandomState>,
+) {
     if other.is_empty() {
         return;
     }
@@ -1518,7 +1554,7 @@ fn extend_once<T: Eq + std::hash::Hash>(into: &mut Vec<T>, other: Vec<T>) {
         #[cfg(test)]
         merge_work::visit(1);
         if keep {
-            into.push(x);
+            into.insert(x);
         }
     }
 }
@@ -2457,8 +2493,8 @@ fn feed_derived_cascade(
     // Readability walks the parent catalog (schema bound) without a map or only those needed
     // positions with one; Pg's existing slot lookup is bounded by image width. The NoSlot check
     // walks the same plan lists. Pinned matching walks each `Pinned::values` list (plan-fixed),
-    // and `push_once` scans `dirty.marks`/`holds`, bounded by the plan's pinned values; fresh
-    // marks/holds may allocate. Partial-unit handling walks `partial_from_parent` and each
+    // `marks`/`holds` are foldhash sets with expected O(1) insertion; their distinct values are
+    // bounded by the plan's pinned values. Partial-unit handling walks `partial_from_parent` and each
     // `pcols` list (plan-fixed), builds one boxed key per old/new side (plus datum bytes), and may
     // grow `dirty.partial` and its hash sets. No SQL query is issued here; refresh queries are
     // deferred to flush.
@@ -2567,8 +2603,8 @@ fn feed_mapped_cascade(
     // `expand` walks the returned rows and replays them through plan aliases/routes, allocating
     // kept images/replay buffers per row. Cache access is by hash key, not a full cache scan;
     // `cascade_budget_gap` is indexed by the plan's cascade count and `old.clone` is gap-only.
-    // The optional naming path's `push_once` scans `dirty.name_pending`, bounded by the distinct
-    // pending parent keys in the current flush (data-dependent), and may allocate. No SQL query
+    // The optional naming path's `name_pending` is a foldhash set: duplicate parent keys do not
+    // grow it, insertion is expected O(1), and its size is distinct pending parent keys. No SQL query
     // is issued here; the naming read and whole-view work are deferred to flush.
     // The route reads the parent's key, and nothing else of it — on the layout the image is in
     // ([`cascade::readable`]): a compacted parent image whose key has a slot is read, not charged.
@@ -6496,7 +6532,9 @@ mod tests {
     }
 
     /// UNION lag fan-out records one bounded chunk per target and per debt/posted copy. The
-    /// resolved set may be N or 10N keys, but the per-target visit count must not grow with N.
+    /// resolved set may be N or 10N keys, but the snapshot, the subtraction and every per-target
+    /// visit count must not grow with N. The counter is started before the snapshot and is never
+    /// reset after the subtraction: the subtraction is part of the measured work.
     #[test]
     fn union_lag_fanout_work_is_independent_of_resolved_total() {
         const TARGETS: usize = 3;
@@ -6507,15 +6545,16 @@ mod tests {
             for i in 0..size {
                 resolved.insert_unit_int(i as i64);
             }
+            dirty_work::take();
             let chunk = resolved.clone_keys_bounded(CHUNK);
             assert_eq!(chunk.key_count(), CHUNK);
             resolved.subtract_keys(&chunk);
             assert_eq!(resolved.key_count(), size - CHUNK);
 
-            // The one-owner split is deliberately outside this measurement. What remains is the
-            // work repeated for every lagging target: two bounded snapshots and two incremental
-            // merges, each visiting CHUNK incoming keys.
-            dirty_work::take();
+            // The one-owner remainder merge is a separate, once-per-refresh step and is covered
+            // by the split test below. This measurement includes the snapshot and subtraction,
+            // then the work repeated for every lagging target: two bounded snapshots and two
+            // incremental merges, each visiting CHUNK incoming keys.
             let mut targets = Vec::new();
             for _ in 0..TARGETS {
                 let mut dirty = ViewDirty::for_aliases(0);
@@ -6529,8 +6568,8 @@ mod tests {
             assert_eq!(targets.len(), TARGETS);
             assert_eq!(
                 dirty_work::take(),
-                (TARGETS * 4 * CHUNK) as u64,
-                "lag fan-out visited resolved keys at size {size}"
+                ((2 + TARGETS * 4) * CHUNK) as u64,
+                "lag fan-out or its subtraction visited resolved keys at size {size}"
             );
         }
     }
@@ -6564,6 +6603,115 @@ mod tests {
             assert_eq!(destination.images[0].len(), size + CHUNK);
             assert_eq!(destination.derive[0].len(), size + CHUNK);
             assert_eq!(destination.key_count(), 2 * (size + CHUNK));
+        }
+    }
+
+    /// The subtraction half of the one-owner split is counted with marks, holds and pending names
+    /// beside N and 10N destination entries. Only the fixed claimed keys are visited; the counter
+    /// is not reset after subtraction. The unclaimed remainder is merged once by the refresh, not
+    /// once per target, and is accounted for separately in the cost line.
+    #[test]
+    fn union_one_owner_split_subtraction_is_independent_at_two_sizes() {
+        const CHUNK: usize = 32;
+        let key = |i: usize| -> Key { vec![Datum::Int(i as i64)].into() };
+
+        for size in [1_000usize, 10_000] {
+            let mut resolved = ViewDirty::for_aliases(0);
+            for i in 0..size {
+                resolved.push_mark((0, Datum::Int(i as i64)));
+                resolved.push_hold((1, Datum::Int(i as i64)));
+                resolved.push_name((2, key(i)));
+            }
+            let mut claimed = ViewDirty::for_aliases(0);
+            for i in 0..CHUNK {
+                claimed.push_mark((0, Datum::Int(i as i64)));
+                claimed.push_hold((1, Datum::Int(i as i64)));
+                claimed.push_name((2, key(i)));
+            }
+
+            dirty_work::take();
+            resolved.subtract_keys(&claimed);
+            assert_eq!(
+                dirty_work::take(),
+                (3 * CHUNK) as u64,
+                "subtraction walked the destination at size {size}"
+            );
+            assert_eq!(resolved.marks.len(), size - CHUNK);
+            assert_eq!(resolved.holds.len(), size - CHUNK);
+            assert_eq!(resolved.name_pending.len(), size - CHUNK);
+            assert_eq!(resolved.key_count(), 3 * (size - CHUNK));
+        }
+    }
+
+    /// A debt merge with every key shape and a nested branch visits the incoming entries, not the
+    /// destination's existing N or 10N entries. This covers the former conservative fallback and
+    /// its recursive branch path with one counted operation at both sizes.
+    #[test]
+    fn union_debt_merge_visits_only_incoming_shapes_at_two_sizes() {
+        const CHUNK: usize = 32;
+        let key = |i: usize| -> Key { vec![Datum::Int(i as i64)].into() };
+
+        for size in [1_000usize, 10_000] {
+            let mut destination = ViewDirty::for_aliases(1);
+            {
+                let branch = destination.branch_mut(0, 1);
+                for i in 0..size {
+                    branch.insert_unit_int(i as i64);
+                    branch.insert_image(0, key(i));
+                    branch.insert_derive(0, key(i));
+                    branch.push_mark((0, Datum::Int(i as i64)));
+                    branch.push_hold((1, Datum::Int(i as i64)));
+                    branch.push_name((2, key(i)));
+                }
+            }
+            for i in 0..size {
+                destination.insert_image(0, key(i));
+                destination.insert_derive(0, key(i));
+                destination.push_mark((0, Datum::Int(i as i64)));
+                destination.push_hold((1, Datum::Int(i as i64)));
+                destination.push_name((2, key(i)));
+            }
+
+            let mut incoming = ViewDirty::for_aliases(1);
+            {
+                let branch = incoming.branch_mut(0, 1);
+                for i in 0..CHUNK {
+                    branch.insert_unit_int((size + i) as i64);
+                    branch.insert_image(0, key(size + i));
+                    branch.insert_derive(0, key(size + i));
+                    branch.push_mark((0, Datum::Int((size + i) as i64)));
+                    branch.push_hold((1, Datum::Int((size + i) as i64)));
+                    branch.push_name((2, key(size + i)));
+                }
+            }
+            for i in 0..CHUNK {
+                incoming.insert_image(0, key(size + i));
+                incoming.insert_derive(0, key(size + i));
+                incoming.push_mark((0, Datum::Int((size + i) as i64)));
+                incoming.push_hold((1, Datum::Int((size + i) as i64)));
+                incoming.push_name((2, key(size + i)));
+            }
+
+            dirty_work::take();
+            destination.merge_union_debt(incoming);
+            assert_eq!(
+                dirty_work::take(),
+                (11 * CHUNK) as u64,
+                "debt merge walked the destination at size {size}"
+            );
+            assert_eq!(destination.images[0].len(), size + CHUNK);
+            assert_eq!(destination.derive[0].len(), size + CHUNK);
+            assert_eq!(destination.marks.len(), size + CHUNK);
+            assert_eq!(destination.holds.len(), size + CHUNK);
+            assert_eq!(destination.name_pending.len(), size + CHUNK);
+            let branch = &destination.branches[0];
+            assert_eq!(branch.units.len(), size + CHUNK);
+            assert_eq!(branch.images[0].len(), size + CHUNK);
+            assert_eq!(branch.derive[0].len(), size + CHUNK);
+            assert_eq!(branch.marks.len(), size + CHUNK);
+            assert_eq!(branch.holds.len(), size + CHUNK);
+            assert_eq!(branch.name_pending.len(), size + CHUNK);
+            assert_eq!(destination.key_count(), 11 * (size + CHUNK));
         }
     }
 
@@ -6628,11 +6776,13 @@ mod tests {
 
         let mut a = ViewDirty::for_aliases(1);
         let mut b = ViewDirty::for_aliases(1);
-        a.marks.push((0, Datum::Int(5)));
+        a.marks.insert((0, Datum::Int(5)));
         b.marks
             .extend([(0, Datum::Int(5)), (0, Datum::Int(6)), (0, Datum::Int(6))]);
         a.merge(b);
-        assert_eq!(a.marks, vec![(0, Datum::Int(5)), (0, Datum::Int(6))]);
+        assert_eq!(a.marks.len(), 2);
+        assert!(a.marks.contains(&(0, Datum::Int(5))));
+        assert!(a.marks.contains(&(0, Datum::Int(6))));
     }
 
     /// The held-round merge is counted, not timed: at 1k and 10k distinct marks, each destination
@@ -6643,8 +6793,8 @@ mod tests {
             let mut a = ViewDirty::for_aliases(1);
             let mut b = ViewDirty::for_aliases(1);
             for i in 0..n {
-                a.marks.push((0, Datum::Int(i as i64)));
-                b.marks.push((0, Datum::Int((i + n) as i64)));
+                a.marks.insert((0, Datum::Int(i as i64)));
+                b.marks.insert((0, Datum::Int((i + n) as i64)));
             }
             merge_work::take();
             a.merge(b);
@@ -7336,7 +7486,7 @@ mod tests {
             1,
             "the vanished children are named once: {d:?}"
         );
-        let (route, old) = &d.name_pending[0];
+        let (route, old) = d.name_pending.iter().next().expect("one pending name");
         assert_eq!(*route, ci);
         assert_eq!(old.len(), 1, "one FK column: {d:?}");
         assert!(!old[0].is_null(), "the parent's old key, not a NULL: {d:?}");
@@ -7557,7 +7707,7 @@ mod tests {
             1,
             "drain, a delete: the vanished children are named by the bounded read: {d:?}"
         );
-        let (route, old) = &d.name_pending[0];
+        let (route, old) = d.name_pending.iter().next().expect("one pending name");
         assert_eq!(*route, ci, "the latched route answers for itself: {d:?}");
         assert_eq!(old.len(), 1, "one FK column: {d:?}");
         assert!(
