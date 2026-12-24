@@ -4024,10 +4024,8 @@ pub(super) mod tests {
         ));
         let mut l = live(&p, false, None);
         l.targets = vec!["healthy".to_string(), "lagging".to_string()];
-        l.lag.insert(
-            "lagging".to_string(),
-            lag(("binlog.000001", 1), false),
-        );
+        l.lag
+            .insert("lagging".to_string(), lag(("binlog.000001", 1), false));
         let mut resolved = ViewDirty::for_aliases(1);
         for i in 0..8 {
             resolved.insert_unit_int(i);
