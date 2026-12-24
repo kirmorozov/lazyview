@@ -1736,7 +1736,7 @@ impl Engine {
             self.mark_any(routes, &since);
             // The layout the images are read by, from the relation's owner — the counterpart of the
             // TABLE_MAP's map a binlog rows event resolves through `Self::rows_image`.
-            self.feed_rows(routes, [(before, after)], imgs.image(), &since);
+            self.feed_rows(&key, routes, [(before, after)], imgs.image(), &since);
         }
         if let Some(s) = &src {
             self.feed_core(s, [(before, after)], None, routes.is_none());
@@ -2382,6 +2382,7 @@ impl Engine {
                 };
                 if let Some(route) = &route {
                     self.feed_rows(
+                        &key,
                         route,
                         rows.iter().map(|(b, a)| (b.as_ref(), a.as_ref())),
                         image.as_ref(),
@@ -3138,6 +3139,7 @@ impl Engine {
     /// where a replay re-reads the row (the start of its transaction).
     pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
+        key: &TableRef,
         route: &[RouteT],
         rows: impl IntoIterator<Item = (Option<R>, Option<R>)>,
         image: Option<&ImageMap>,
@@ -3162,9 +3164,10 @@ impl Engine {
             let (before, after) = (before.map(|r| r.image()), after.map(|r| r.image()));
             seen += 1;
             for (ri, r) in route.iter().enumerate() {
-                let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
+                let Some((plan, dirty, ver_since, recent)) = self.version_parts(*r) else {
                     continue;
                 };
+                recent.note_table_change(key);
                 let fed = match r.kind {
                     RouteKind::Alias(a) => feed_with_image(plan, a, dirty, before, after, image),
                     RouteKind::Cascade(c) => {

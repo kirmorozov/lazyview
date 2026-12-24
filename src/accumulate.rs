@@ -63,6 +63,14 @@ impl UnitSet {
         self.keys.extend(other.keys);
     }
 
+    /// Adds a borrowed set without cloning the set itself or allocating an integer walk.
+    pub(crate) fn extend_ref(&mut self, other: &UnitSet) {
+        other.ints.for_each(|v| {
+            self.ints.insert(v);
+        });
+        self.keys.extend(other.keys.iter().cloned());
+    }
+
     pub fn contains(&self, key: &[Datum]) -> bool {
         match key {
             [Datum::Int(i)] => self.ints.contains(intset::from_i64(*i)),

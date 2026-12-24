@@ -590,6 +590,7 @@ impl Engine {
                 // guessed positions.
                 match Self::rows_image(reader, &t, &rows) {
                     Ok(image) => self.feed_rows(
+                        &t,
                         &route,
                         rows.iter().map(|(b, a)| (b.as_ref(), a.as_ref())),
                         image.as_ref(),
