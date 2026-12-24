@@ -1486,7 +1486,7 @@ fn derived_cascades() {
     );
 
     // Out of the pinned value, twice: the consumer sends one item per row (the core
-    // dedups them per flush, as `push_once` did here).
+    // dedups them per flush, as the dirty-buffer set insertion does here).
     let mut rec = Rec::default();
     c.row(
         &kind_src,

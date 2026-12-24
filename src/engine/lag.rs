@@ -440,7 +440,10 @@ pub(super) fn owe_excluded_target(
     let g = l.lag.get_mut(t).expect("just made room for it");
     match debt {
         RoundDebt::WholeView { posted } => {
-            g.owe_whole_view();
+            if !g.all && !g.keys_shed && !g.posted_all {
+                g.owe_whole_view();
+            }
+            g.all = true;
             if *posted {
                 g.posted_all = true;
             }
@@ -2951,6 +2954,7 @@ pub(super) const FLOOR_STALL_WARN: Duration = Duration::from_secs(30);
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::accumulate::dirty_work;
     use crate::datum::{Datum, Key};
     use crate::engine::slots::tests::*;
     use crate::engine::*;
