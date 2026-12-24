@@ -163,17 +163,17 @@ impl Lookback {
     /// change they could see has been combined with them. Only expired entries are removed; the
     /// first retained entry (or the empty heap) is the one final frontier check.
     pub fn prune(&mut self, read: &Position) {
-        loop {
-            #[cfg(test)]
-            work::visit(1);
-            let Some(h) = self.held.peek() else {
-                break;
-            };
+        while let Some(h) = self.held.peek() {
             if h.0.until > *read {
                 break;
             }
+            #[cfg(test)]
+            work::visit(1);
             self.held.pop();
         }
+        // The last visit is the retained-entry or empty-heap check that ends the loop.
+        #[cfg(test)]
+        work::visit(1);
     }
 
     /// Replay position of the oldest remembered change (the saved position must not pass it).
