@@ -2082,6 +2082,7 @@ pub(super) fn finish_refresh(
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
     work.rows = out.rows;
+    work.lock_conflicts += out.lock_conflicts;
     if p.global {
         dirty.all = false;
         return Ok(Refreshed {

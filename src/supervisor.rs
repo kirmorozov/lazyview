@@ -210,28 +210,43 @@ pub(crate) fn pg_backend_lost(e: &anyhow::Error) -> bool {
     })
 }
 
-/// The PostgreSQL family's retried write-conflict codes (#772, the parity of the MySQL
-/// family's 1213/1205 in [`crate::binlog::is_transient`] — added at the caller site, never
-/// in that list, which is MySQL-only and copyable): a deadlock (SQLSTATE 40P01) or a
-/// serialization failure (40001) the server answered on a target statement. The chunk's
-/// writes are autocommit upserts and delete-by-key (T4, [`crate::mv`]), so repeating the
-/// op is safe (owner rule 2026-12-08: the same hardening as MySQL; #331/#751 name the
-/// limit cases where two lazyview writers still cross on a target's collation). 55P03
-/// (`lock_not_available`) is deliberately absent: #763 classifies it as contention
-/// (`Lag::lock_waits`) and it must stay there. These are answers, not lost wires: the arm
-/// rides the statement retry of [`is_overload`] only, never the connection side
-/// ([`is_conn_lost`]), and it is scoped to chains that carry a `tokio_postgres::Error`, so
-/// it cannot widen the MySQL retry. The source side already classifies these two codes
-/// transient where a read transaction can lose them (`pgsrc::fence`'s classify, T3.4).
-fn pg_transient(e: &anyhow::Error) -> bool {
+/// The PostgreSQL family's lock conflicts (#772, #1005; the parity of the MySQL family's 1213 / 1205
+/// in [`lock_conflict`], added at the caller site and never in [`crate::binlog::is_transient`],
+/// which is MySQL-only and copyable): a deadlock (SQLSTATE 40P01) or a serialization failure
+/// (40001) the server answered on a target statement, or a lock wait it ended at the session's
+/// `lock_timeout` (55P03, `lock_not_available`, the #416 row-lock bound of a write session). The
+/// chunk's writes are autocommit upserts and delete-by-key (T4, [`crate::mv`]), so repeating the
+/// op is safe (owner rule 2026-12-08: the same hardening as MySQL; #331/#751 name the limit cases
+/// where two lazyview writers still cross on a target's collation). A 55P03 the statement retry
+/// could not clear still reaches the engine as #763's contention (`Lag::lock_waits`, by
+/// [`crate::target::is_lock_wait_timeout`]), exactly as a MySQL 1205 always has. These are
+/// answers, not lost wires: the arm rides the statement retry of [`is_overload`] only, never the
+/// connection side ([`is_conn_lost`]), and it is scoped to chains that carry a
+/// `tokio_postgres::Error`, so it cannot widen the MySQL retry. The source side already classifies
+/// 40P01 and 40001 transient where a read transaction can lose them (`pgsrc::fence`'s classify,
+/// T3.4).
+fn pg_lock_conflict(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<tokio_postgres::Error>()
             .and_then(|e| e.code())
             .is_some_and(|code| {
                 code == &tokio_postgres::error::SqlState::T_R_DEADLOCK_DETECTED
                     || code == &tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE
+                    || code == &tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE
             })
     })
+}
+
+/// A lock conflict the target's server ANSWERED (#1005): MySQL 1205 (a lock wait that met its bound,
+/// the #416 `innodb_lock_wait_timeout` of a write session) or 1213 (a deadlock the server broke),
+/// and the PostgreSQL codes of [`pg_lock_conflict`]. The statement is over and its connection is
+/// alive: the op repeats on that same connection ([`write_op`]), and nothing about it is a lost
+/// backend — no park, no fence, no `KILL` of our own session, no `supervisor_zombie_kills`. The
+/// conflict is statement-level contention on a live connection, never "connection lost", which is
+/// why [`is_conn_lost`] leaves these codes out although the one list
+/// ([`crate::binlog::is_transient`]) carries 1205 and 1213 for its other callers.
+pub(crate) fn lock_conflict(e: &anyhow::Error) -> bool {
+    crate::source::server_errors(e).any(|se| matches!(se.code, 1205 | 1213)) || pg_lock_conflict(e)
 }
 
 /// Errors that mean the server is overloaded or unreachable rather than that the statement is
@@ -241,17 +256,19 @@ fn pg_transient(e: &anyhow::Error) -> bool {
 /// module's own [`Timeout`] (an op that exceeded `LAZYVIEW_TARGET_TIMEOUT_MS`) is the
 /// caller-side arm. The PostgreSQL family adds no overload-code list here (T5.3): tokio-postgres
 /// reports no overload codes and the write pool bounds its own backends (D10). Its connection-
-/// lost arms — [`pg_backend_lost`] — and its two retried write-conflict codes — [`pg_transient`],
-/// #772 — are added at this caller site, so one statement-edge policy retries a lost or
+/// lost arms — [`pg_backend_lost`] — and its retried lock conflicts — [`pg_lock_conflict`], #772,
+/// #1005 — are added at this caller site, so one statement-edge policy retries a lost or
 /// deadlocked write of either family the same way (owner: one retry policy); the same lost
 /// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]).
 pub fn is_overload(e: &anyhow::Error) -> bool {
-    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e) || pg_transient(e)
+    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e) || pg_lock_conflict(e)
 }
 
 /// A connection-class failure: the connection is unusable (and a transaction it began may or
-/// may not have committed). The MySQL family uses the one list, [`crate::binlog::is_transient`];
-/// the PostgreSQL family's own arms are added at this caller site, the way [`is_overload`] adds
+/// may not have committed). The MySQL family uses the one list, [`crate::binlog::is_transient`],
+/// less the lock conflicts the server answered ([`lock_conflict`], #1005: 1205 and 1213 end a
+/// statement on a connection that is still there, so they are no reason to fence, kill or redial
+/// it); the PostgreSQL family's own arms are added at this caller site, the way [`is_overload`] adds
 /// its [`Timeout`] arm — `is_transient` is a MySQL list, so a closed tokio-postgres backend
 /// (T5.3) would slip through it and the zombie fence of §4.3 would never run behind a newer
 /// write. The arms are `tokio_postgres::Error::is_closed()` and its IO kind (tokio-postgres 0.7
@@ -263,7 +280,7 @@ pub fn is_overload(e: &anyhow::Error) -> bool {
 /// server closed is classified here, by TYPE, which is the property that makes the pool's
 /// "never reuse what you cannot vouch for" rule need no message matching.
 pub(crate) fn is_conn_lost(e: &anyhow::Error) -> bool {
-    crate::binlog::is_transient(e)
+    (crate::binlog::is_transient(e) && !lock_conflict(e))
         || e.chain().any(|c| {
             c.downcast_ref::<tokio_postgres::Error>()
                 .is_some_and(|e| e.is_closed())
@@ -967,6 +984,11 @@ pub struct Outcome {
     /// A write op of this run got a connection, so rows of its read may be in a table, whatever the
     /// run reports. `false` proves that none is.
     pub reached: bool,
+    /// Lock conflicts the server answered on this run's writes (a lock wait at its bound, a
+    /// deadlock) that a retry on the same connection then won (#1005, [`write_op`]): the per-view
+    /// `lock_conflicts_retried` of `/stats`. A write whose retries were spent is not counted here;
+    /// it is the run's failed target.
+    pub lock_conflicts: u64,
 }
 
 /// State shared by the ops of one run.
@@ -993,6 +1015,8 @@ struct Run {
     chunk_rows: AtomicU64,
     /// [`Outcome::reached`]: one store per write op.
     reached: AtomicBool,
+    /// [`Outcome::lock_conflicts`]: one add per write op that succeeded.
+    lock_conflicts: AtomicU64,
     /// Rows written (one lock per chunk and target).
     rows: Mutex<crate::stats::Rows>,
     /// The leadership gate every write op of this run passes (review A-06 condition 3): shared by
@@ -1226,6 +1250,7 @@ impl Supervisor {
             serial,
             writes: AtomicUsize::new(0),
             chunk_rows: AtomicU64::new(0),
+            lock_conflicts: AtomicU64::new(0),
             reached: AtomicBool::new(false),
             rows: Mutex::new(Default::default()),
             gate: self.gate.clone(),
@@ -1299,6 +1324,7 @@ impl Supervisor {
             swept: false,
             rows,
             reached: run.reached.load(Ordering::Relaxed),
+            lock_conflicts: run.lock_conflicts.load(Ordering::Relaxed),
         })
     }
 
@@ -1515,6 +1541,7 @@ impl Supervisor {
             swept: true,
             rows,
             reached: run.reached.load(Ordering::Relaxed),
+            lock_conflicts: run.lock_conflicts.load(Ordering::Relaxed),
         })
     }
 
@@ -1608,10 +1635,9 @@ fn overload_log_gate(slot: &mut (Option<Instant>, u64), now: Instant) -> Option<
 /// chain; this WARN is what makes the lag visible at the default level. Returns `Some(count)`
 /// when this call logged (and `None` when it folded) so the unit test can watch the rate
 /// limiter without a live engine or a log subscriber. Called from the overload arm only
-/// (rare by definition: the source or target just overloaded). A write's lock conflict (a 1213
-/// deadlock, a 1205 lock wait timeout) also names the statement it ended (#331,
-/// [`mv::LockConflict`]): which of a chunk's statements crossed another writer's is the question
-/// such a line has to answer.
+/// (rare by definition: the source or target just overloaded), and never for a lock conflict the
+/// server answered (#1005: [`note_cleared`] when a retry wins it, the caller's failed-write WARN
+/// when the retries are spent). The cause it names is [`overload_cause`]'s.
 fn note_overload(
     metrics: &Metrics,
     what: &str,
@@ -1619,8 +1645,62 @@ fn note_overload(
     attempt: u32,
     e: &anyhow::Error,
 ) -> Option<u64> {
+    let count = log_due(metrics, what.to_owned())?;
+    warn!(
+        policy = policy.name,
+        attempt,
+        count,
+        "{what}: {}; retry {attempt} of {}",
+        overload_cause(e),
+        policy.attempts
+    );
+    Some(count)
+}
+
+/// The INFO of an op whose lock conflicts cleared on a retry (#1005). A lock conflict the server
+/// answered ([`lock_conflict`]: a lock wait at its bound, a deadlock) is contention on a live
+/// connection, and one a retry won is no problem of the deployment, so it is INFO and never the
+/// overload WARN of [`note_overload`], which stays for timeouts and lost connections. The per-view
+/// `lock_conflicts_retried` of `/stats` counts every one of them ([`Outcome::lock_conflicts`]).
+/// When the retries are spent the op's error reaches its caller, whose failed-write WARN is the one
+/// line for it (`engine::refresh`'s `write failed`, `engine::lag`'s `lagged target refresh
+/// failed`), with the statement of [`mv::LockConflict`] in its chain. Folded per (`what`, engine)
+/// per [`OVERLOAD_LOG_INTERVAL`] like that WARN, `count` being the ops it reports; reached only
+/// from an op that met a conflict, never on the success path of one that did not.
+fn note_cleared(
+    metrics: &Metrics,
+    what: &str,
+    policy: &Policy,
+    attempt: u32,
+    conflicts: u32,
+    cause: &str,
+) -> Option<u64> {
+    let count = log_due(metrics, format!("{what} (lock conflict cleared)"))?;
+    info!(
+        policy = policy.name,
+        attempt,
+        conflicts,
+        count,
+        "{what}: a lock conflict cleared on retry {attempt} of {} ({cause})",
+        policy.attempts
+    );
+    Some(count)
+}
+
+/// What an overload line says about `e`: its root cause, and for a lock conflict the statement it
+/// ended (#331, [`mv::LockConflict`]).
+fn overload_cause(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<mv::LockConflict>() {
+        Some(s) => format!("{} ({s})", e.root_cause()),
+        None => e.root_cause().to_string(),
+    }
+}
+
+/// The rate limit of the retry lines ([`note_overload`], [`note_cleared`]): `Some(count)` when a
+/// line for `key` of this engine is due ([`overload_log_gate`]), `None` when this one folds.
+fn log_due(metrics: &Metrics, key: String) -> Option<u64> {
     let now = Instant::now();
-    let key = (Arc::as_ptr(&metrics.view_stats) as usize, what.to_owned());
+    let key = (Arc::as_ptr(&metrics.view_stats) as usize, key);
     let mut map = metrics::lock(&OVERLOAD_LOG);
     let due = match map.get_mut(&key) {
         Some((_, slot)) => overload_log_gate(slot, now),
@@ -1641,30 +1721,17 @@ fn note_overload(
             overload_log_gate(&mut entry.1, now)
         }
     };
-    let count = due?;
-    let statement = e
-        .downcast_ref::<mv::LockConflict>()
-        .map(|s| format!(" ({s})"))
-        .unwrap_or_default();
-    warn!(
-        policy = policy.name,
-        attempt,
-        count,
-        "{what}: {}{statement}; retry {attempt} of {}",
-        e.root_cause(),
-        policy.attempts
-    );
-    Some(count)
+    due
 }
 
-/// One failed try of [`retrying`] / [`retrying_mut`]: the wait before the next try, or `None`
-/// when `e` is not repeated or `policy`'s retries are spent. Overload errors are repeated; a
-/// write's failed connect is not one, and neither is a zombie fence that could not confirm (one
-/// retry policy per edge, see [`is_write_connect`] and [`is_unfenced`]). A write the flush handed to
-/// its target's own retry ([`TargetLost`]) is counted here as the failed and repeated try it is, and
-/// not repeated here. Counts the overload
-/// error and the retry, logs it ([`note_overload`]) and beats the liveness heartbeat, so a retry
-/// loop cannot starve /livez.
+/// One failed try of [`retrying`] / [`retrying_mut`] / [`write_op`]: the wait before the next try,
+/// or `None` when `e` is not repeated or `policy`'s retries are spent. Overload errors are
+/// repeated; a write's failed connect is not one, and neither is a zombie fence that could not
+/// confirm (one retry policy per edge, see [`is_write_connect`] and [`is_unfenced`]). A write the
+/// flush handed to its target's own retry ([`TargetLost`]) is counted here as the failed and
+/// repeated try it is, and not repeated here. Counts the overload error and the retry, logs it
+/// ([`note_overload`]; a lock conflict only at DEBUG, see [`note_cleared`]) and beats the liveness
+/// heartbeat, so a retry loop cannot starve /livez.
 fn next_try(
     metrics: &Metrics,
     what: &str,
@@ -1683,9 +1750,67 @@ fn next_try(
     *attempt += 1;
     Metrics::add(&metrics.supervisor_retries, 1);
     debug!("{what}: {e:#}; retry {attempt} of {}", policy.attempts);
-    note_overload(metrics, what, policy, *attempt, e);
+    // #1005: a lock conflict the server answered is no overload WARN. It is said at INFO when a
+    // retry wins it ([`Tries::won`]), and by the caller's failed-write WARN when the retries are
+    // spent: one line for a real problem, none for contention that cleared.
+    if !lock_conflict(e) {
+        note_overload(metrics, what, policy, *attempt, e);
+    }
     metrics.beat();
     (!handed_over).then(|| backoff(*attempt, policy.base, policy.cap, policy.jitter))
+}
+
+/// The tries of one retry loop ([`retrying`], [`retrying_mut`], [`write_op`]): [`next_try`] decides
+/// each failed one, and the lock conflicts it repeated are said once the op wins ([`Tries::won`],
+/// #1005). Plain fields on the loop's own frame; the cause of a conflict is rendered only when one
+/// is met, never on the success path.
+struct Tries<'a> {
+    metrics: &'a Metrics,
+    what: &'a str,
+    policy: Policy,
+    attempt: u32,
+    /// Lock conflicts this loop repeated ([`lock_conflict`]), and what the last one said.
+    conflicts: u32,
+    cause: Option<String>,
+}
+
+impl<'a> Tries<'a> {
+    fn new(metrics: &'a Metrics, what: &'a str, policy: Policy) -> Tries<'a> {
+        Tries {
+            metrics,
+            what,
+            policy,
+            attempt: 0,
+            conflicts: 0,
+            cause: None,
+        }
+    }
+
+    /// One failed try: the wait before the next one, or `None` ([`next_try`]).
+    fn failed(&mut self, e: &anyhow::Error) -> Option<Duration> {
+        let wait = next_try(self.metrics, self.what, &self.policy, &mut self.attempt, e);
+        if wait.is_some() && lock_conflict(e) {
+            self.conflicts += 1;
+            self.cause = Some(overload_cause(e));
+        }
+        wait
+    }
+
+    /// The op succeeded: the lock conflicts it met cleared on a retry ([`note_cleared`]). Returns
+    /// how many it met.
+    fn won(self) -> u32 {
+        if let Some(cause) = self.cause.as_deref() {
+            note_cleared(
+                self.metrics,
+                self.what,
+                &self.policy,
+                self.attempt,
+                self.conflicts,
+                cause,
+            );
+        }
+        self.conflicts
+    }
 }
 
 /// Runs `op` until it succeeds or [`next_try`] says no more, sleeping `backoff(attempt)` between
@@ -1700,14 +1825,17 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
 {
-    let mut attempt = 0;
+    let mut tries = Tries::new(metrics, what, policy);
     loop {
         match op().await {
-            Err(e) => match next_try(metrics, what, &policy, &mut attempt, &e) {
+            Err(e) => match tries.failed(&e) {
                 Some(wait) => tokio::time::sleep(wait).await,
                 None => return Err(e),
             },
-            ok => return ok,
+            ok => {
+                tries.won();
+                return ok;
+            }
         }
     }
 }
@@ -1727,14 +1855,17 @@ where
     )
         -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>,
 {
-    let mut attempt = 0;
+    let mut tries = Tries::new(metrics, what, policy);
     loop {
         match op(&mut *state).await {
-            Err(e) => match next_try(metrics, what, &policy, &mut attempt, &e) {
+            Err(e) => match tries.failed(&e) {
                 Some(wait) => tokio::time::sleep(wait).await,
                 None => return Err(e),
             },
-            ok => return ok,
+            ok => {
+                tries.won();
+                return ok;
+            }
         }
     }
 }
@@ -2041,7 +2172,17 @@ async fn vanished_op(
     }
 }
 
-/// Writes a prepared chunk to target `t` (retried on overload errors).
+/// Writes a prepared chunk to target `t`, retried on overload errors under `Policy::STATEMENTS`
+/// ([`Tries`], the loop of [`retrying`]).
+///
+/// A try the server answered with a lock conflict ([`lock_conflict`]: a lock wait at its bound, a
+/// deadlock) leaves its connection to the next try, with the permit it ran under (#1005): the
+/// statement ended on a live connection, so the retry runs on that connection — it is not fenced,
+/// killed or replaced. The permit goes with it because the pool holds one connection per permit:
+/// a connection kept without its permit could leave the try that took the permit waiting for a
+/// connection that only the keeper's next try would give back. A connection still kept when the
+/// retries are spent goes back to its pool as a finished write's does (its last statement was
+/// answered; the PostgreSQL pool still checks the backend, [`Endpoint::recycle_pg`]).
 async fn write_op(
     run: &Run,
     t: usize,
@@ -2053,27 +2194,61 @@ async fn write_op(
         Some(s) => Some(s.clone().acquire_owned().await),
         None => None,
     };
-    retrying(
-        &run.metrics,
-        &format!("writing to target {}", target.name),
-        Policy::STATEMENTS,
-        || async {
-            let _permit = target.endpoint.acquire().await;
-            run.writes.fetch_add(1, Ordering::SeqCst);
-            let r = write_once(run, target, chunk, prepared).await;
-            run.writes.fetch_sub(1, Ordering::SeqCst);
-            r
-        },
-    )
-    .await
-    .with_context(|| format!("target {}", target.name))
+    let what = format!("writing to target {}", target.name);
+    let mut tries = Tries::new(&run.metrics, &what, Policy::STATEMENTS);
+    let mut kept: Option<(Permit, WriteConn)> = None;
+    loop {
+        let (permit, mut conn) = match kept.take() {
+            Some((permit, c)) => (permit, Some(c)),
+            None => (target.endpoint.acquire().await, None),
+        };
+        run.writes.fetch_add(1, Ordering::SeqCst);
+        let r = write_once(run, target, chunk, prepared, &mut conn).await;
+        run.writes.fetch_sub(1, Ordering::SeqCst);
+        let e = match r {
+            Ok(a) => {
+                let conflicts = tries.won();
+                run.lock_conflicts
+                    .fetch_add(u64::from(conflicts), Ordering::Relaxed);
+                return Ok(a);
+            }
+            Err(e) => e,
+        };
+        match tries.failed(&e) {
+            Some(wait) => {
+                kept = conn.map(|c| (permit, c));
+                tokio::time::sleep(wait).await;
+            }
+            None => {
+                if let Some(c) = conn {
+                    c.end(&target.endpoint);
+                }
+                return Err(e).with_context(|| format!("target {}", target.name));
+            }
+        }
+    }
 }
 
+impl WriteConn {
+    /// A connection [`write_op`] kept for a retry and no longer needs: back to its pool. Its last
+    /// statement was answered (a lock conflict) or it was never used by the try that held it.
+    fn end(self, ep: &Endpoint) {
+        match self {
+            WriteConn::Mysql(c) => c.end(ep, true),
+            WriteConn::Postgres(c) => c.end(ep, true),
+        }
+    }
+}
+
+/// One try of [`write_op`]. `slot` holds the connection the previous try left (a lock conflict) or
+/// `None`; on return it holds the connection this try leaves to the next one, which [`fenced`]
+/// decides, and `None` for every other end. A try the write gate refuses never takes it.
 async fn write_once(
     run: &Run,
     target: &TargetJob,
     chunk: &Option<UnitChunk>,
     prepared: &Arc<Prepared>,
+    slot: &mut Option<WriteConn>,
 ) -> Result<Applied> {
     let job = &run.job;
     // The write gate (review A-06 condition 3, lv-super ruling 1): leadership first, then the
@@ -2097,15 +2272,20 @@ async fn write_once(
     // retry of `write_op` does not repeat it, and it never reaches [`fenced`] — `began` is set
     // only by the write below, so an abandoned connect needs no fence (§4.3).
     // A target that cannot be reached is lost to the flush until it answers (#785).
-    let conn = ep.conn().await.map_err(|e| {
-        ep.lost.store(true, Ordering::SeqCst);
-        let e = anyhow::Error::new(WriteConnect(e));
-        if job.detached {
-            e
-        } else {
-            e.context(TargetLost)
-        }
-    })?;
+    // The previous try's connection comes first: the server answered its lock conflict on it, so it
+    // is alive and this try is its retry (#1005).
+    let conn = match slot.take() {
+        Some(c) => c,
+        None => ep.conn().await.map_err(|e| {
+            ep.lost.store(true, Ordering::SeqCst);
+            let e = anyhow::Error::new(WriteConnect(e));
+            if job.detached {
+                e
+            } else {
+                e.context(TargetLost)
+            }
+        })?,
+    };
     run.reached.store(true, Ordering::Relaxed);
     match conn {
         WriteConn::Mysql(mut conn) => {
@@ -2143,7 +2323,8 @@ async fn write_once(
                 .await
             })
             .await;
-            fenced(
+            let mut kept = None;
+            let r = fenced(
                 ep,
                 (job.detached, job.timeout),
                 &run.metrics,
@@ -2151,8 +2332,11 @@ async fn write_once(
                 &began,
                 r,
                 conn,
+                &mut kept,
             )
-            .await
+            .await;
+            *slot = kept.map(WriteConn::Mysql);
+            r
         }
         WriteConn::Postgres(mut conn) => {
             // Same timeout, same `lost && began` rule, same fence (T5.2 dispatches it to
@@ -2186,8 +2370,10 @@ async fn write_once(
             })
             .await;
             // The backend goes to `fenced`, which is where #786 decides its fate: back to the pool
-            // when the write finished, closed (before the fence, as the MySQL arm above) otherwise.
-            fenced(
+            // when the write finished, kept for the retry after a lock conflict the server answered
+            // (#1005), closed (before the fence, as the MySQL arm above) otherwise.
+            let mut kept = None;
+            let r = fenced(
                 ep,
                 (job.detached, job.timeout),
                 &run.metrics,
@@ -2195,8 +2381,11 @@ async fn write_once(
                 &began,
                 r,
                 conn,
+                &mut kept,
             )
-            .await
+            .await;
+            *slot = kept.map(WriteConn::Postgres);
+            r
         }
     }
 }
@@ -2233,15 +2422,20 @@ impl WriteConnEnd for crate::target::postgres::Pooled {
 /// parks it: the target's own retry settles it before its first write (`settle_zombies`), and until
 /// the target answers the flush leaves it alone (#785).
 ///
-/// An error the server itself answered (a deadlock, a lock wait) is no lost target: it keeps the
-/// fence and the statement retry in either run.
+/// An error the server itself answered is no lost target. A lock conflict it answered (a lock wait
+/// at its bound, a deadlock: [`lock_conflict`], #1005) is not a lost backend either: the statement
+/// is over and its connection alive, so the connection goes to `kept` for the op's retry, and it is
+/// never parked, fenced or killed — no `supervisor_zombie_kills` for contention. An answered error
+/// that does end the session (the server's own kill or shutdown, in the one list) keeps the fence
+/// and the statement retry in either run.
 ///
 /// The connection leaves first, and where it goes is the question #786 asks, one match per
 /// operation (never per row): an operation that FINISHED hands its PostgreSQL backend to
-/// [`Endpoint::recycle_pg`] for the next write, and one that did not — a timeout, an error, a fence,
-/// a park — closes it before the fence runs, so our own socket is gone before the server is asked to
-/// end the backend. A parked (`lost`) write's backend therefore never reaches the pool: the same
-/// `clean` flag that decides reuse says it is not fit to hand out.
+/// [`Endpoint::recycle_pg`] for the next write, one that met a lock conflict hands it to its own
+/// retry, and one that did not finish — a timeout, an error, a fence, a park — closes it before the
+/// fence runs, so our own socket is gone before the server is asked to end the backend. A parked
+/// (`lost`) write's backend therefore never reaches the pool: the same `clean` flag that decides
+/// reuse says it is not fit to hand out.
 async fn fenced<T: WriteConnEnd>(
     ep: &Endpoint,
     (detached, timeout): (bool, Duration),
@@ -2250,12 +2444,15 @@ async fn fenced<T: WriteConnEnd>(
     began: &AtomicBool,
     r: std::result::Result<anyhow::Result<Applied>, tokio::time::error::Elapsed>,
     conn: T,
+    kept: &mut Option<T>,
 ) -> Result<Applied> {
-    // `Ok(Ok(_))` is the only end that earned reuse. Everything else is closed, and the
-    // connection-level kind of "else" is classified by type, never by message text
-    // ([`is_conn_lost`]).
-    let clean = matches!(&r, Ok(Ok(_)));
-    conn.end(ep, clean);
+    // `Ok(Ok(_))` is the only end that earned reuse by the next op, and a lock conflict the only one
+    // whose connection this op's retry takes. Everything else is closed, and the connection-level
+    // kind of "else" is classified by type, never by message text ([`is_conn_lost`]).
+    match &r {
+        Ok(Err(e)) if lock_conflict(e) => *kept = Some(conn),
+        r => conn.end(ep, matches!(r, Ok(Ok(_)))),
+    }
     let e = match r {
         Ok(Ok(a)) => {
             if detached {
