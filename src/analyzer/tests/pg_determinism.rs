@@ -1,8 +1,10 @@
+//! #964: a PostgreSQL built-in's determinism by its argument types (`crate::analyze::pg_types`).
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::plan_for;
-use crate::analyze::{parse_definition, Mode, ViewPlan};
+use crate::analyze::{determinism_reason, parse_definition, Mode};
 use crate::catalog::test_catalog::typed;
 use crate::catalog::{Column, TableInfo, TableRef};
 use crate::dialect::Family;
@@ -13,8 +15,10 @@ fn column(name: &str, data_type: &str) -> Column {
     column
 }
 
+/// `datetime` and `timestamp` are what the PostgreSQL loader makes of `timestamp without time
+/// zone` and `timestamp with time zone`; `other.ts` is a timestamptz named like `sample.ts`.
 fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
-    let (key, info) = typed(
+    let sample = typed(
         "sample",
         vec![
             column("id", "int"),
@@ -22,148 +26,131 @@ fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
             column("tsz", "timestamp"),
             column("raw", "varbinary"),
             column("label", "varchar"),
-            column("doc", "json"),
         ],
         &[0],
     );
-    let mut tables = HashMap::new();
-    tables.insert(key, info);
-    tables
-}
-
-fn plan(sql: &str, tables: &HashMap<TableRef, Arc<TableInfo>>) -> ViewPlan {
-    let definition = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-    plan_for(&definition, "db", tables, Family::Postgres).unwrap()
-}
-
-fn reason(sql: &str, tables: &HashMap<TableRef, Arc<TableInfo>>) -> Option<String> {
-    let definition = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-    crate::analyze::determinism_reason_with_tables(
-        &definition.query,
-        Family::Postgres,
-        "db",
-        tables,
-    )
-}
-
-fn assert_mode(sql: &str, tables: &HashMap<TableRef, Arc<TableInfo>>, full: bool) {
-    let plan = plan(sql, tables);
-    assert_eq!(
-        matches!(&plan.mode, Mode::Full(_)),
-        full,
-        "{sql}: {:?}",
-        plan.mode
-    );
-}
-
-#[test]
-fn temporal_columns_casts_and_literals_select_the_measured_overload() {
-    let tables = catalog();
-    for (sql, full) in [
-        ("SELECT id, date(ts) AS d FROM sample", false),
-        ("SELECT id, date((ts)) AS d FROM sample", false),
-        ("SELECT id, pg_catalog.date(ts) AS d FROM sample", false),
-        ("SELECT id, date(tsz) AS d FROM sample", true),
-        ("SELECT id, public.date(ts) AS d FROM sample", true),
-        (
-            "SELECT id, date(CAST('2024-01-01' AS TIMESTAMP)) AS d FROM sample",
-            false,
-        ),
-        (
-            "SELECT id, date(CAST('2024-01-01' AS TIMESTAMPTZ)) AS d FROM sample",
-            true,
-        ),
-        (
-            "SELECT id, date(TIMESTAMP '2024-01-01') AS d FROM sample",
-            false,
-        ),
-        (
-            "SELECT id, date(TIMESTAMPTZ '2024-01-01') AS d FROM sample",
-            true,
-        ),
-        ("SELECT id, date('2024-01-01') AS d FROM sample", true),
-        ("SELECT id, date(DATE '2024-01-01') AS d FROM sample", true),
-    ] {
-        assert_mode(sql, &tables, full);
-    }
-}
-
-#[test]
-fn length_uses_only_exact_known_input_types() {
-    let tables = catalog();
-    for data_type in [
-        "TEXT",
-        "BYTEA",
-        "CHARACTER",
-        "BIT",
-        "LSEG",
-        "PATH",
-        "TSVECTOR",
-    ] {
-        let sql = format!("SELECT id, length(CAST(label AS {data_type})) AS n FROM sample");
-        assert_mode(&sql, &tables, false);
-    }
-    for (sql, full) in [
-        (
-            "SELECT id, length(CAST(label AS BYTEA), CAST(label AS NAME)) AS n FROM sample",
-            true,
-        ),
-        ("SELECT id, length(label) AS n FROM sample", true),
-        ("SELECT id, length(raw) AS n FROM sample", true),
-        ("SELECT id, length('abc') AS n FROM sample", true),
-        (
-            "SELECT id, public.length(CAST(label AS TEXT)) AS n FROM sample",
-            true,
-        ),
-    ] {
-        assert_mode(sql, &tables, full);
-    }
-}
-
-#[test]
-fn nested_scopes_and_top_n_order_by_do_not_leak_types() {
-    let tables = catalog();
-    for (sql, full) in [
-        ("SELECT id FROM sample ORDER BY date(ts) LIMIT 2", false),
-        ("SELECT id FROM sample ORDER BY date(tsz) LIMIT 2", true),
-        (
-            "WITH c AS (SELECT date(ts) AS d FROM sample) SELECT d FROM c",
-            false,
-        ),
-        (
-            "SELECT d FROM (SELECT date(ts) AS d FROM sample) AS x",
-            false,
-        ),
-        (
-            "WITH c AS (SELECT ts FROM sample) SELECT date(c.ts) AS d FROM c",
-            true,
-        ),
-        (
-            "SELECT date(x.ts) AS d FROM (SELECT ts FROM sample) AS x",
-            true,
-        ),
-    ] {
-        assert_mode(sql, &tables, full);
-    }
-}
-
-#[test]
-fn ambiguous_base_columns_remain_unknown() {
-    let mut tables = catalog();
-    let (key, info) = typed(
-        "sample_b",
-        vec![column("id", "int"), column("ts", "datetime")],
+    let other = typed(
+        "other",
+        vec![column("id", "int"), column("ts", "timestamp")],
         &[0],
     );
-    tables.insert(key, info);
-    let reason = reason(
-        "SELECT id, date(ts) AS d FROM sample JOIN sample_b ON sample.id = sample_b.id",
-        &tables,
+    HashMap::from([sample, other])
+}
+
+fn full(sql: &str) -> bool {
+    let def = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+    let plan = plan_for(&def, "db", &catalog(), Family::Postgres).unwrap();
+    matches!(plan.mode, Mode::Full(_))
+}
+
+fn reason(sql: &str, family: Family) -> Option<String> {
+    let def = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+    determinism_reason(&def.query, family, "db", &catalog())
+}
+
+const STABLE: &str = "non-deterministic function DATE: its overload for these argument types is STABLE";
+const UNKNOWN: &str = "unknown function DATE";
+
+#[test]
+fn temporal_columns_casts_and_typed_literals_select_the_overload() {
+    for (sql, want_full) in [
+        ("SELECT id, date(ts) AS d FROM sample", false),
+        ("SELECT id, date((ts)) AS d FROM sample", false),
+        ("SELECT id, pg_catalog.date(sample.ts) AS d FROM sample", false),
+        ("SELECT id, date(tsz) AS d FROM sample", true),
+        ("SELECT id, date(CAST(label AS TIMESTAMP)) AS d FROM sample", false),
+        ("SELECT id, date(CAST(label AS TIMESTAMPTZ)) AS d FROM sample", true),
+        ("SELECT id, date(TIMESTAMP '2024-01-01') AS d FROM sample", false),
+        ("SELECT id, date(TIMESTAMPTZ '2024-01-01') AS d FROM sample", true),
+    ] {
+        assert_eq!(full(sql), want_full, "{sql}");
+    }
+    let stable = reason("SELECT id, date(tsz) AS d FROM sample", Family::Postgres);
+    assert!(stable.as_deref().is_some_and(|r| r.starts_with(STABLE)), "{stable:?}");
+    // No overload resolves: an uncast literal, a type no row takes, another schema's function.
+    for sql in [
+        "SELECT id, date('2024-01-01') AS d FROM sample",
+        "SELECT id, date(DATE '2024-01-01') AS d FROM sample",
+        "SELECT id, public.date(ts) AS d FROM sample",
+    ] {
+        let r = reason(sql, Family::Postgres);
+        assert!(r.as_deref().is_some_and(|r| r.starts_with(UNKNOWN)), "{sql}: {r:?}");
+    }
+}
+
+#[test]
+fn length_resolves_only_exact_known_types() {
+    for ty in ["TEXT", "BYTEA", "CHARACTER", "BIT", "LSEG", "PATH", "TSVECTOR"] {
+        let sql = format!("SELECT id, length(CAST(label AS {ty})) AS n FROM sample");
+        assert!(!full(&sql), "{sql}");
+    }
+    let two = reason(
+        "SELECT id, length(CAST(raw AS BYTEA), CAST(label AS NAME)) AS n FROM sample",
+        Family::Postgres,
     );
+    assert!(two.as_deref().is_some_and(|r| r.ends_with("is STABLE")), "{two:?}");
+    // varchar and bytea load as the folded `varchar` / `varbinary`: not lossless, Unknown.
+    for sql in [
+        "SELECT id, length(label) AS n FROM sample",
+        "SELECT id, length(raw) AS n FROM sample",
+        "SELECT id, length('abc') AS n FROM sample",
+        "SELECT id, length(label || 'x') AS n FROM sample",
+        "SELECT id, public.length(CAST(label AS TEXT)) AS n FROM sample",
+    ] {
+        let r = reason(sql, Family::Postgres);
+        assert!(r.as_deref().is_some_and(|r| r.starts_with("unknown function LENGTH")), "{sql}: {r:?}");
+    }
+}
+
+#[test]
+fn each_call_resolves_in_its_own_lexical_scope() {
+    assert!(!full("SELECT id FROM sample ORDER BY date(ts) LIMIT 2"));
+    assert!(full("SELECT id FROM sample ORDER BY date(tsz) LIMIT 2"));
+    for (sql, want) in [
+        ("WITH c AS (SELECT id, date(ts) AS d FROM sample) SELECT id, d FROM c", None),
+        ("SELECT id, d FROM (SELECT id, date(ts) AS d FROM sample) AS x", None),
+        // The innermost FROM wins: `ts` of `other` is the timestamptz.
+        (
+            "SELECT id FROM sample WHERE EXISTS \
+             (SELECT 1 FROM other WHERE other.id = sample.id AND date(ts) = DATE '2024-01-01')",
+            Some(STABLE),
+        ),
+        // A correlated reference, a CTE or derived column, a CTE named like a base table and an
+        // alias column list are not typed.
+        (
+            "SELECT id FROM sample WHERE EXISTS \
+             (SELECT 1 FROM other WHERE other.id = sample.id AND date(sample.ts) = DATE '2024-01-01')",
+            Some(UNKNOWN),
+        ),
+        ("WITH c AS (SELECT id, ts FROM sample) SELECT id, date(c.ts) AS d FROM c", Some(UNKNOWN)),
+        ("SELECT id, date(x.ts) AS d FROM (SELECT id, ts FROM sample) AS x", Some(UNKNOWN)),
+        (
+            "WITH sample AS (SELECT id, tsz AS ts FROM sample) SELECT id, date(ts) AS d FROM sample",
+            Some(UNKNOWN),
+        ),
+        ("SELECT id, date(ts) AS d FROM sample AS s(id, tsz, ts)", Some(UNKNOWN)),
+    ] {
+        let r = reason(sql, Family::Postgres);
+        match want {
+            None => assert_eq!(r, None, "{sql}"),
+            Some(prefix) => {
+                assert!(r.as_deref().is_some_and(|r| r.starts_with(prefix)), "{sql}: {r:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn name_level_answers_stay_where_no_overload_resolves() {
+    // The MySQL family never consults the PostgreSQL table: the argument type changes nothing.
+    assert_eq!(
+        reason("SELECT id, date(ts) AS d FROM sample", Family::Mysql),
+        reason("SELECT id, date(tsz) AS d FROM sample", Family::Mysql)
+    );
+    assert_eq!(reason("SELECT id, abs(id) AS a FROM sample", Family::Postgres), None);
+    let random = reason("SELECT id, random() AS r FROM sample", Family::Postgres);
     assert!(
-        reason
-            .as_ref()
-            .is_some_and(|reason| reason.starts_with("unknown function DATE")),
-        "{reason:?}"
+        random.as_deref() == Some("non-deterministic function RANDOM"),
+        "{random:?}"
     );
 }
