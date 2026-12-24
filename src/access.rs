@@ -99,8 +99,11 @@ pub struct Hop {
     pub partner_cols: Vec<(usize, usize)>,
     pub positions: Vec<usize>,
     pub aliases: Vec<usize>,
+    /// The parameter-free hop SELECT, for text readers that append their own filter.
     pub select: Template,
-    /// `select` as one branch of a statement that asks for several links, each labelled.
+    /// `select` with the executor's key-filter place.
+    pub select_with_keys: Template,
+    /// `select_with_keys` as one branch of a statement that asks for several links, each labelled.
     pub labelled: Template,
 }
 
@@ -530,8 +533,9 @@ fn hop(p: &ViewPlan, y: usize) -> Result<Hop, String> {
             .iter()
             .map(|&(a, col)| follow::alias_column(&p.aliases[a], col).to_string())
             .collect(),
-        select: select(keys_place()).template(&[]),
-        labelled: follow::labelled(select(nested)).template(&[]),
+        select: select(None).template(&[]),
+        select_with_keys: select(Some(keys_place())).template(&[]),
+        labelled: follow::labelled(select(Some(nested))).template(&[]),
         partner_cols,
         positions: c.positions,
         aliases: c.aliases,

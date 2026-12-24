@@ -278,16 +278,17 @@ pub(crate) fn lookup(v: &ViewPlan, set: &[usize]) -> Statement {
     units_of(v, from, both(w, exists))
 }
 
-/// `SELECT DISTINCT <partner>, <units> FROM <tables> WHERE <edges and filters> AND <keys>`: the
+/// `SELECT DISTINCT <partner>, <units> FROM <tables> WHERE <edges and filters>[ AND <keys>]`: the
 /// units an occurrence reaches through the link tables `aliases`, by the `partner` columns its own
-/// link columns equal. `positions` are the units they reach.
+/// link columns equal. `positions` are the units they reach. `keys` is `None` for the
+/// parameter-free statement that a text reader can append its own filter to.
 pub(crate) fn hop(
     v: &ViewPlan,
     aliases: &[usize],
     partner: &[(usize, usize)],
     positions: &[usize],
     edges: impl Iterator<Item = ((usize, usize), (usize, usize))>,
-    keys: Expr,
+    keys: Option<Expr>,
 ) -> Statement {
     let col = |(a, c): (usize, usize)| alias_column(&v.aliases[a], c);
     let mut items: Vec<Expr> = partner.iter().copied().map(col).collect();
@@ -304,7 +305,11 @@ pub(crate) fn hop(
     let and = |a, b| binary(a, BinaryOperator::And, b);
     let own = edges.chain(filters).reduce(and);
     let own = own.unwrap_or(Expr::value(Value::Boolean(true)));
-    let mut s = select(unaliased(&items), from.collect(), Some(and(own, keys)));
+    let selection = Some(match keys {
+        Some(keys) => and(own, keys),
+        None => own,
+    });
+    let mut s = select(unaliased(&items), from.collect(), selection);
     s.distinct = Some(Distinct::Distinct);
     Statement::new(s)
 }

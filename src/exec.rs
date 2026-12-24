@@ -124,7 +124,7 @@ pub(crate) struct HopStatement {
     /// The links in the statement's chunk, in the order it was built from them: a labeled statement
     /// names the index into this list in each of its rows (see [`Dedup::hop_sql`]).
     pub(crate) links: Vec<Tuple>,
-    /// `hop.select` with the chunk's key filter.
+    /// `hop.select_with_keys` with the chunk's key filter.
     pub(crate) sql: String,
     /// The filter's parameters.
     pub(crate) params: Vec<mysql_async::Value>,
@@ -1043,7 +1043,7 @@ impl Dedup {
         (dirty, hops)
     }
 
-    /// One hop statement: `hop.select` and the key filter on the partner columns for `links`.
+    /// One hop statement: `hop.select_with_keys` and the key filter on the partner columns for `links`.
     /// Numeric links go as one statement. Any other link (text, date, JSON) goes as one branch
     /// per link, labeled with its index: the server matches under the column's collation and
     /// may answer with a different spelling than the item queried (`= 'ABC'` finds 'abc '),
@@ -1082,7 +1082,7 @@ impl Dedup {
                 UnitChunk::Keys(links.to_vec())
             };
             let (f, params) = chunk.filter(&hop.partner);
-            return (hop.select.with_keys(&f), params);
+            return (hop.select_with_keys.with_keys(&f), params);
         }
         let mut sql = String::new();
         let mut params = Vec::new();
@@ -2313,7 +2313,8 @@ mod tests {
         let links: Vec<Tuple> = [1i64, 2, 3, 4, 9].into_iter().map(link).collect();
         let (sql, params) = Dedup::hop_sql(&hop, &links);
         let (f, fp) = UnitChunk::Ints(vec![1, 2, 3, 4, 9]).filter(&hop.partner);
-        assert_eq!(sql, hop.select.with_keys(&f));
+        assert_eq!(sql, hop.select_with_keys.with_keys(&f));
+        assert!(!sql.contains('?'), "{sql}");
         assert!(f.contains("BETWEEN 1 AND 4"), "{f}");
         assert!(params.is_empty() && fp.is_empty(), "{params:?} {fp:?}");
         // A two-part link renders `IN ((?,?))` with 2 parameters.
@@ -2341,6 +2342,7 @@ mod tests {
             sql3.contains("SELECT 0 AS `__lnk`") && sql3.contains("SELECT 1 AS `__lnk`"),
             "{sql3}"
         );
+        assert!(sql3.contains('?'), "{sql3}");
         assert_eq!(params3.len(), 2, "{params3:?}"); // one bound parameter per branch
                                                      // An all-numeric multi-column link keeps the single unlabeled statement.
         assert!(!sql2.contains("__lnk"), "{sql2}");

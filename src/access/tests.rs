@@ -186,10 +186,11 @@ fn one_hop_reaches_the_full_id() {
             assert!(
                 h.select
                     .to_string()
-                    .ends_with("FROM `db`.`items` AS `i` WHERE true AND ?"),
+                    .ends_with("FROM `db`.`items` AS `i` WHERE true"),
                 "{}",
                 h.select
             );
+            assert!(!h.select.to_string().contains('?'), "{}", h.select);
             assert!(
                 !h.select.to_string().contains("`item_links`"),
                 "{}",
