@@ -776,12 +776,13 @@ fn scan_functions(
 /// documented at its call site in `engine/plan.rs`. A PostgreSQL definition adds one more O(A) walk
 /// that resolves argument types against `tables` and the static signature table: no catalog query.
 pub(crate) fn determinism_reason(
-    query: &Query,
-    family: Family,
+    def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Option<String> {
-    let types = (family == Family::Postgres).then(|| TypeMap::of(query, default_schema, tables));
+    let (query, family) = (&def.query, def.family);
+    let types =
+        (family == Family::Postgres).then(|| TypeMap::of(query, default_schema, def.names, tables));
     let types = types.as_ref().map(|t| t as &dyn CallTypes);
     let mut reason = None;
     scan_functions(query.body.as_ref(), family, false, types, &mut reason);

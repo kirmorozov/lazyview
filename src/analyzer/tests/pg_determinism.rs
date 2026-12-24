@@ -44,8 +44,9 @@ fn full(sql: &str) -> bool {
 }
 
 fn reason(sql: &str, family: Family) -> Option<String> {
-    let def = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-    determinism_reason(&def.query, family, "db", &catalog())
+    let mut def = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+    def.family = family;
+    determinism_reason(&def, "db", &catalog())
 }
 
 const STABLE: &str =

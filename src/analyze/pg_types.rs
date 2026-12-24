@@ -26,6 +26,7 @@ use super::ident_name;
 use crate::analyzer::object_table_ref;
 use crate::catalog::{Column, TableInfo, TableRef};
 use crate::dialect::postgres_signatures::{self, PG_CATALOG};
+use crate::dialect::NameCase;
 
 const TIMESTAMP: &str = "timestamp without time zone";
 const TIMESTAMPTZ: &str = "timestamp with time zone";
@@ -61,14 +62,16 @@ impl CallTypes for TypeMap {
 
 impl TypeMap {
     /// Resolve every call of `query` in its lexical scope: the FROM of the innermost SELECT, or of
-    /// the query's own SELECT for its ORDER BY.
+    /// the query's own SELECT for its ORDER BY. FROM names match by the source's `names` rule.
     pub(crate) fn of(
         query: &Query,
         default_schema: &str,
+        names: NameCase,
         tables: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> TypeMap {
         let mut walk = Walk {
             default_schema,
+            names,
             tables,
             queries: Vec::new(),
             selects: Vec::new(),
@@ -196,6 +199,7 @@ fn cast_type(t: &DataType) -> Option<&'static str> {
 /// table, a table function, an alias column list) may own an unqualified column.
 struct FromScope {
     aliases: Vec<(String, Arc<TableInfo>)>,
+    names: NameCase,
     opaque: bool,
 }
 
@@ -208,6 +212,7 @@ impl FromScope {
         // (a CTE's included) matches none of them.
         let (alias, column) = Scope {
             aliases: &self.aliases,
+            names: self.names,
         }
         .resolve(e)?;
         column_type(&self.aliases[alias].1.columns[column])
@@ -227,6 +232,7 @@ struct QueryFrame {
 /// A read-only lexical walk of the parsed statement.
 struct Walk<'a> {
     default_schema: &'a str,
+    names: NameCase,
     tables: &'a HashMap<TableRef, Arc<TableInfo>>,
     queries: Vec<QueryFrame>,
     selects: Vec<FromScope>,
@@ -305,6 +311,7 @@ impl Walk<'_> {
     fn from(&self, select: &Select) -> FromScope {
         let mut from = FromScope {
             aliases: Vec::new(),
+            names: self.names,
             opaque: false,
         };
         let ctes = self
@@ -345,7 +352,7 @@ impl Walk<'_> {
         }
         if let [ObjectNamePart::Identifier(one)] = name.0.as_slice() {
             let one = ident_name(one);
-            if ctes.iter().any(|cte| cte.eq_ignore_ascii_case(&one)) {
+            if ctes.iter().any(|cte| self.names.cte_eq(cte, &one)) {
                 return None;
             }
         }
