@@ -415,6 +415,7 @@ impl ViewPlan {
         let (mut sql, order) = self.sql.lookup.fill(&set);
         for (a, text) in rows {
             let table = template(&changed(self, *a), &params(self)).fill("", |_| 1);
+            // This is a cfg(test) helper; `changed_rows` always gives the derived table an explicit alias.
             let name = table.rsplit_once(" AS ").unwrap().1;
             assert!(sql.contains(&table), "{table} in {sql}");
             sql = sql.replacen(&table, &format!("{text} AS {name}"), 1);

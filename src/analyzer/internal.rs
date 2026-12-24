@@ -300,6 +300,8 @@ pub(crate) fn tuple_view(
         .map(|(k, (i, c))| SelectItem::ExprWithAlias {
             expr: qcol(
                 &b.items[*i].alias,
+                // `tuple_view` returns early unless every item is `Source::Table`; resolver indices
+                // and column indices are established by `Resolver::new` for those same items.
                 &qident(&b.items[*i].table().unwrap().columns[*c].name),
             ),
             alias: qident(&col_name(k)),

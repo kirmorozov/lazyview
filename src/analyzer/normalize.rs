@@ -428,6 +428,8 @@ fn rewrite_expr(
                         None => {
                             let col = match &*x {
                                 Expr::Identifier(id) => id.clone(),
+                                // `Resolver::resolve` returns `Res::Col` for a compound identifier
+                                // only with 2..=3 parts, so the last part is present.
                                 Expr::CompoundIdentifier(p) => p.last().unwrap().clone(),
                                 _ => unreachable!(),
                             };
@@ -736,6 +738,9 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
             let carries_null = null_propagating(&o.expr, inner.family) && has_column_ref(&o.expr);
             let e = if null_side && !carries_null {
                 let t = &inner.items[0];
+                // A LEFT-side pick passed `mergeable_at`: either all outputs carry NULL (so this
+                // branch is not taken), or its sole table has a row key. `pull_up` is Head/Inner only;
+                // catalog loaders establish that the key is nonempty and names a valid column.
                 // (A key column is NOT NULL in every real row: NULL only when extended.)
                 let pk = t
                     .table()
@@ -755,6 +760,7 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
     order.sort_by_key(|&i| std::cmp::Reverse(b.items[i].pos));
     let mut extra_where = Vec::new();
     for i in order {
+        // `inners` received an entry for every index in `picks`, and `order` is that same slice.
         let inner = inners.get_mut(&i).unwrap();
         let ifrom = std::mem::take(&mut inner.select.from);
         let iwhere = inner.select.selection.take();
@@ -783,6 +789,7 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
                 let single = ifrom.len() == 1 && ifrom[0].joins.is_empty();
                 if single {
                     let on = and_all(cond.into_iter().chain(iwhere).collect());
+                    // `single` requires `ifrom.len() == 1`, so `next()` yields that element.
                     join.relation = ifrom.into_iter().next().unwrap().relation;
                     if let Some(c) = join_constraint_mut(&mut join.join_operator) {
                         *c = on.map(JoinConstraint::On).unwrap_or(JoinConstraint::None);
@@ -1121,6 +1128,8 @@ fn pull_up_having(b: &mut Block, r: &Resolver, d: usize, out_agg: &[bool]) {
             if let Res::Col(i, c) = r.resolve(x) {
                 if i != d {
                     let it = &b.items[i];
+                    // `pull_up` requires exactly one derived item (`[d]`) and a block there;
+                    // every other item is therefore `Source::Table`, with resolver-valid indices.
                     let col = qcol(&it.alias, &qident(&it.table().unwrap().columns[c].name));
                     if seen.insert(col.to_string()) {
                         extra_keys.push(col);
@@ -1240,6 +1249,7 @@ fn pull_up(b: &mut Block) -> Result<()> {
     }
     pull_up_having(b, &r, d, &out_agg);
     let mut rest = merge_picks(b, &[d])?;
+    // `merge_picks` returns one residual block per picked item; this call picked exactly `[d]`.
     let inner = rest.pop().unwrap();
     let mut keys = group_exprs(&inner.select).cloned().unwrap_or_default();
     if let Some(es) = group_exprs(&b.select) {
@@ -1940,6 +1950,8 @@ fn semi_localize(
                             referenced[i][col] = true;
                             let id = match &*x {
                                 Expr::Identifier(id) => id.clone(),
+                                // `Resolver::resolve` returns `Res::Col` for a compound identifier
+                                // only with 2..=3 parts, so the last part is present.
                                 Expr::CompoundIdentifier(p) => p.last().unwrap().clone(),
                                 _ => unreachable!(),
                             };
@@ -2033,6 +2045,8 @@ fn semi_lhs_conditions(
         for (p, ph) in proj.iter().zip(&lhs_ph) {
             // (An expression relates rows by its value too; only a column can be a key.)
             if let Res::Col(t, col) = inner.resolve(p) {
+                // `ph` came from `placeholder(outer_exprs.len() - 1)` above; that exact unquoted
+                // decimal marker is recognized by `placeholder_index`.
                 correlation.push((t, col, placeholder_index(ph).unwrap()));
             }
             let p = compared(p.clone());
@@ -2448,6 +2462,8 @@ fn semis_to_joins(b: &mut Block) -> Result<()> {
             .as_ref()
             .and_then(|w| marker_args(w, s.id))
             .ok_or_else(|| anyhow!("internal: semi-join marker missing"))?;
+        // `unique` admits only one-table semis, and `Builder::next_semi` gives every semi a
+        // distinct id across the blocks sharing the builder, so this joinable semi has one table.
         let t = s.tables.into_iter().next().unwrap();
         let mut alias = t.alias.clone();
         if taken.contains(&alias.to_lowercase()) {

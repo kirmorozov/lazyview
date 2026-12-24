@@ -614,7 +614,7 @@ impl Names {
             Ok(s) => s,
             Err(_) if check_option_tail(sql).is_some() => {
                 // `CREATE VIEW … WITH [CASCADED | LOCAL] CHECK OPTION`: the parser does not read the
-                // clause, which names nothing.
+                // clause, which names nothing. The pure guard and this call read the same `sql`.
                 let at = check_option_tail(sql).unwrap();
                 let mut r = self.rename_sql(&sql[..at])?;
                 r.sql.push_str(&sql[at..]);
@@ -818,6 +818,7 @@ impl Names {
                     i += n.len();
                 }
                 None => {
+                    // `i < text.len()` and every advance stays on a char boundary, so `rest` is nonempty.
                     let c = rest.chars().next().unwrap();
                     out.push(c);
                     i += c.len_utf8();

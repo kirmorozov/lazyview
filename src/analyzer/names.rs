@@ -89,6 +89,7 @@ pub(crate) fn item_name_for(
     match e {
         Expr::Identifier(id) => return Name::new(named(family, id), NameKind::Column),
         Expr::CompoundIdentifier(parts) if !parts.is_empty() => {
+            // The arm's guard establishes that `parts.last()` is present.
             return Name::new(named(family, parts.last().unwrap()), NameKind::Column)
         }
         _ => {}

@@ -322,6 +322,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         SetExpr::Select(sel) => text.items(sel),
         _ => Vec::new(),
     };
+    // The view-name loop above pushes one word before it can break; every other shape bails.
     let name = parts.pop().unwrap();
     // #278 (D1): the rest of the script is the view's follow-up statements — the declarations.
     // Each is refused here, at parse, only if it is text the declaration grammar cannot read at
