@@ -881,7 +881,7 @@ fn reg_transient_snapshot_failure_keeps_exact_fence() {
         drop(c);
         let mut admin = db.conn().await?;
         for id in session_ids(&mut admin, &format!("DB = {}", q(&db.name))).await? {
-            let _ = exec(&mut admin, &format!("KILL {id}")).await;
+            kill_session(&mut admin, id).await?;
         }
         let mut c = db.conn().await?;
         exec(&mut c, "INSERT INTO entities VALUES (21, 5, 'new')").await?;
