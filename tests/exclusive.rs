@@ -711,7 +711,8 @@ fn exclusive_killed_connections_are_not_fatal() {
             let ids = session_ids(&mut c, &format!("USER = {}", q(&user))).await?;
             ensure!(!ids.is_empty(), "no engine sessions to kill");
             for id in ids {
-                let _ = c.query_drop(format!("KILL {id}")).await;
+                // The session may end after the process-list read; only 1094 is already gone.
+                kill_session(&mut c, id).await?;
             }
             exec(
                 &mut c,
