@@ -6,7 +6,7 @@
 # the six probes that ask the SERVER what a function is -- that a non-deterministic name is
 # volatile on the server, that null-strict names are strict there, that the table-returning kind
 # answers match, that the arrow operators follow the JSON rule, that the deterministic names
-# are immutable on the server, and that every active argument-type signature agrees -- run by
+# are immutable on the server, and that every row of the argument-type signature table agrees -- run by
 # name per major, the
 # catalog rows' words checked against the catalog itself. REQUIRE_PG=1 fails a missing server,
 # STRICT=pgsrc_ fails a skip, and because the log runs --nocapture the printed SKIP line is refused
@@ -22,7 +22,7 @@ PGSRC_LEG=pgsrc-fn-vocab
 PGSRC_MAJORS=(pg17 pg18 pg19)
 PGSRC_STRICT=pgsrc_
 PGSRC_SKIP_REFUSE=1
-PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --test-threads=1 --exact --nocapture pgsrc::fn_vocab::nondeterministic_names_are_volatile_on_the_server pgsrc::fn_vocab::null_strict_names_are_strict_on_the_server pgsrc::fn_vocab::kind_table_return_types_match_the_server pgsrc::fn_vocab::arrow_operators_follow_the_json_rule_on_the_server pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server pgsrc::fn_vocab::active_signatures_match_pg_proc_on_every_server "
+PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv lib -- --color never --test-threads=1 --exact --nocapture pgsrc::fn_vocab::nondeterministic_names_are_volatile_on_the_server pgsrc::fn_vocab::null_strict_names_are_strict_on_the_server pgsrc::fn_vocab::kind_table_return_types_match_the_server pgsrc::fn_vocab::arrow_operators_follow_the_json_rule_on_the_server pgsrc::fn_vocab::deterministic_names_are_immutable_on_the_server pgsrc::fn_vocab::signatures_match_pg_proc_on_every_server "
 PGSRC_UNITS="pgsrc"
 PGSRC_LEGS=(
   "lib pgsrc::fn_vocab:: pgsrc"

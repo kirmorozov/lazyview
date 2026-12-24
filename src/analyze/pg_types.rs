@@ -1,299 +1,257 @@
-//! The deliberately small PostgreSQL argument-type environment for determinism classification.
+//! The PostgreSQL argument types of the determinism classifier (#964): which measured overload of
+//! a built-in a call resolves to, so that `date(timestamp)` (IMMUTABLE) and `date(timestamptz)`
+//! (STABLE) get different answers.
 //!
-//! No PostgreSQL catalog is read here. A resolved base-table column contributes a type only when
-//! its existing `Column.data_type` is lossless for that mapping; explicit casts and typed literals
-//! contribute the type named by the syntax. CTE and derived relations are opaque in this first
-//! patch, so their output types are not propagated. Unknown, ambiguous and unsupported expressions
-//! simply produce no typed call and leave the existing name-level classifier in charge.
+//! Planning time only: nothing here reads a catalog or runs per event; the overloads are the static
+//! table of `crate::dialect::postgres_signatures`. An argument has a type only when it is
+//! - a base-table column whose `Column.data_type` maps losslessly ([`column_type`]);
+//! - an explicit `CAST`, `::` or typed literal of a type the table names ([`cast_type`]);
+//! - a parenthesized argument of a known type.
+//!
+//! Everything else is Unknown: an uncast literal, an operator or function result, a column of a CTE
+//! or derived table, a correlated reference, a named argument. A call with an Unknown argument
+//! resolves no overload, which leaves the name-level classifier in charge (the answer before #964).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use sqlparser::ast::{
     CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    ObjectName, ObjectNamePart, Query, Select, SetExpr, TableFactor, TimezoneInfo, Visit, Visitor,
+    ObjectNamePart, Query, Select, SetExpr, TableFactor, TimezoneInfo, Visit, Visitor,
 };
 
+use super::expr::Scope;
 use super::ident_name;
 use crate::analyzer::object_table_ref;
 use crate::catalog::{Column, TableInfo, TableRef};
-use crate::dialect::postgres_signatures::SIGNATURES;
+use crate::dialect::postgres_signatures::{self, PG_CATALOG};
 
 const TIMESTAMP: &str = "timestamp without time zone";
 const TIMESTAMPTZ: &str = "timestamp with time zone";
+const DATE: &str = "date";
 
-/// A call whose identity and every input type are known to the small typed path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TypedCall {
-    pub name: &'static str,
-    pub input_types: Vec<&'static str>,
+/// The measured volatility (`pg_proc.provolatile`: `i`, `s` or `v`) of the one overload a call
+/// resolves to; None when the call resolves to no measured overload.
+pub(crate) trait CallTypes {
+    fn volatility(&self, f: &Function) -> Option<char>;
 }
 
-/// Typed calls keyed by their AST address. The original query is not mutated between building the
-/// map and scanning it, so the addresses remain the identity of the calls.
-#[derive(Default)]
-pub(crate) struct TypeMap {
-    calls: HashMap<*const Function, TypedCall>,
+/// The block planner's flat scope. The analyzer judged the parsed statement in its lexical scopes
+/// first ([`TypeMap`]), and a block is planned only when that judgement passed, so this second
+/// look can add a refusal (a VIRTUAL column's inlined call, say) but never lift one.
+impl CallTypes for Scope<'_> {
+    fn volatility(&self, f: &Function) -> Option<char> {
+        call_volatility(f, &|e| {
+            let (alias, column) = self.resolve(e)?;
+            column_type(&self.aliases[alias].1.columns[column])
+        })
+    }
 }
 
-/// The read-only interface consumed by the function classifier.
-pub(crate) trait FunctionTypes {
-    fn typed_call(&self, f: &Function) -> Option<TypedCall>;
-}
+/// The calls of one parsed statement that resolve to a measured overload, by AST address: the
+/// statement is not changed between [`TypeMap::of`] and the classifier's scan of it.
+pub(crate) struct TypeMap(HashMap<*const Function, char>);
 
-impl FunctionTypes for TypeMap {
-    fn typed_call(&self, f: &Function) -> Option<TypedCall> {
-        self.calls.get(&(f as *const Function)).cloned()
+impl CallTypes for TypeMap {
+    fn volatility(&self, f: &Function) -> Option<char> {
+        self.0.get(&(f as *const Function)).copied()
     }
 }
 
 impl TypeMap {
-    pub(crate) fn for_query(
+    /// Resolve every call of `query` in its lexical scope: the FROM of the innermost SELECT, or of
+    /// the query's own SELECT for its ORDER BY.
+    pub(crate) fn of(
         query: &Query,
         default_schema: &str,
         tables: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> TypeMap {
-        let mut builder = TypeMapBuilder {
-            tables,
+        let mut walk = Walk {
             default_schema,
+            tables,
             queries: Vec::new(),
             selects: Vec::new(),
             calls: HashMap::new(),
         };
-        let _ = query.visit(&mut builder);
-        TypeMap {
-            calls: builder.calls,
-        }
+        let _ = query.visit(&mut walk);
+        TypeMap(walk.calls)
     }
 }
 
-/// Infer a type only from the forms accepted by the first patch. In particular, an uncast literal,
-/// a binary expression, a function result and a derived column all remain Unknown.
-pub(crate) fn expr_type_with<F>(e: &Expr, type_of: &F) -> Option<&'static str>
-where
-    F: Fn(&Expr) -> Option<&'static str>,
-{
-    match e {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => type_of(e),
-        Expr::Nested(inner) => expr_type_with(inner, type_of),
-        Expr::Cast {
-            kind: CastKind::Cast | CastKind::DoubleColon,
-            data_type,
-            ..
-        } => data_type_type(data_type),
-        Expr::TypedString(t) => data_type_type(&t.data_type),
+fn call_volatility(f: &Function, column: &impl Fn(&Expr) -> Option<&'static str>) -> Option<char> {
+    let name = builtin_name(&f.name.0)?;
+    let types = arg_types(f, column)?;
+    postgres_signatures::volatility(&name, &types)
+}
+
+/// The name a built-in is called by: unqualified (the name-level lists assume the same identity)
+/// or qualified by `pg_catalog`; never another schema's function of the same name.
+fn builtin_name(parts: &[ObjectNamePart]) -> Option<String> {
+    match parts {
+        [ObjectNamePart::Identifier(name)] => Some(folded(name)),
+        [ObjectNamePart::Identifier(schema), ObjectNamePart::Identifier(name)]
+            if folded(schema) == PG_CATALOG =>
+        {
+            Some(folded(name))
+        }
         _ => None,
     }
 }
 
-/// Build a typed call when the function is a measured built-in and all arguments have known types.
-pub(crate) fn typed_call_with<F>(f: &Function, type_of: &F) -> Option<TypedCall>
-where
-    F: Fn(&Expr) -> Option<&'static str>,
-{
-    let name = function_signature_name(f)?;
-    let input_types = typed_args(f, type_of)?;
-    Some(TypedCall { name, input_types })
+/// PostgreSQL's reading of an identifier: an unquoted one folds to lower case.
+fn folded(ident: &Ident) -> String {
+    match ident.quote_style {
+        Some(_) => ident.value.clone(),
+        None => ident.value.to_ascii_lowercase(),
+    }
 }
 
-fn typed_args<F>(f: &Function, type_of: &F) -> Option<Vec<&'static str>>
-where
-    F: Fn(&Expr) -> Option<&'static str>,
-{
-    // Named, wildcard, variadic and clause-bearing forms are not implicitly positional scalar
-    // calls for this patch. Reject them rather than guessing at their input signature.
-    if f.uses_odbc_syntax
-        || !matches!(&f.parameters, FunctionArguments::None)
-        || !f.within_group.is_empty()
-        || f.filter.is_some()
-        || f.null_treatment.is_some()
-    {
+/// Every argument's type, for a plain positional call only: a named argument or an ORDER BY,
+/// FILTER, WITHIN GROUP or OVER clause is not a scalar call of a measured signature.
+fn arg_types(
+    f: &Function,
+    column: &impl Fn(&Expr) -> Option<&'static str>,
+) -> Option<Vec<&'static str>> {
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    let plain = !f.uses_odbc_syntax
+        && matches!(f.parameters, FunctionArguments::None)
+        && f.filter.is_none()
+        && f.null_treatment.is_none()
+        && f.over.is_none()
+        && f.within_group.is_empty()
+        && list.duplicate_treatment.is_none()
+        && list.clauses.is_empty();
+    if !plain {
         return None;
     }
-    match &f.args {
-        FunctionArguments::None => Some(Vec::new()),
-        FunctionArguments::Subquery(_) => None,
-        FunctionArguments::List(list)
-            if list.duplicate_treatment.is_none() && list.clauses.is_empty() =>
-        {
-            list.args
-                .iter()
-                .map(|arg| match arg {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => expr_type_with(e, type_of),
-                    _ => None,
-                })
-                .collect()
-        }
-        FunctionArguments::List(_) => None,
-    }
-}
-
-/// The only base-column mappings retained by this patch. Other PostgreSQL catalog mappings fold
-/// distinct server types into `text`, `json`, `varbinary`, `char`, and so on, and therefore stay
-/// Unknown. The canonical spellings are accepted too for synthetic catalogs and embedders.
-pub(crate) fn column_type(column: &Column) -> Option<&'static str> {
-    match column.data_type.as_str() {
-        "datetime" | "timestamp without time zone" => Some(TIMESTAMP),
-        "timestamp" | "timestamp with time zone" | "timestamptz" => Some(TIMESTAMPTZ),
-        "date" => Some("date"),
-        _ => None,
-    }
-}
-
-fn data_type_type(data_type: &DataType) -> Option<&'static str> {
-    match data_type {
-        DataType::Date => Some("date"),
-        DataType::Timestamp(_, timezone) => match *timezone {
-            TimezoneInfo::None | TimezoneInfo::WithoutTimeZone => Some(TIMESTAMP),
-            TimezoneInfo::WithTimeZone | TimezoneInfo::Tz => Some(TIMESTAMPTZ),
-        },
-        DataType::Text => Some("text"),
-        DataType::Bytea => Some("bytea"),
-        DataType::Bit(_) => Some("bit"),
-        DataType::Character(_) | DataType::Char(_) => Some("character"),
-        DataType::Custom(name, _) => custom_type(name),
-        _ => None,
-    }
-}
-
-fn custom_type(name: &ObjectName) -> Option<&'static str> {
-    let parts = object_idents(name)?;
-    match parts.as_slice() {
-        [name] => custom_name(name),
-        [schema, name] if ident_matches(schema, "pg_catalog") => custom_name(name),
-        _ => None,
-    }
-}
-
-fn custom_name(name: &Ident) -> Option<&'static str> {
-    const NAMES: &[(&str, &str)] = &[
-        ("timestamp", TIMESTAMP),
-        ("timestamptz", TIMESTAMPTZ),
-        ("date", "date"),
-        ("text", "text"),
-        ("bytea", "bytea"),
-        ("name", "name"),
-        ("character", "character"),
-        ("bpchar", "character"),
-        ("bit", "bit"),
-        ("lseg", "lseg"),
-        ("path", "path"),
-        ("tsvector", "tsvector"),
-    ];
-    NAMES
+    list.args
         .iter()
-        .find(|(spelling, _)| ident_matches(name, spelling))
-        .map(|(_, ty)| *ty)
-}
-
-fn function_signature_name(f: &Function) -> Option<&'static str> {
-    let parts = object_idents(&f.name)?;
-    match parts.as_slice() {
-        [name] => signature_name(name),
-        [schema, name] if ident_matches(schema, "pg_catalog") => signature_name(name),
-        // A user-schema-qualified call is never assumed to be pg_catalog's built-in.
-        _ => None,
-    }
-}
-
-fn signature_name(name: &Ident) -> Option<&'static str> {
-    SIGNATURES
-        .iter()
-        .find(|signature| ident_matches(name, signature.name))
-        .map(|signature| signature.name)
-}
-
-/// PostgreSQL folds unquoted identifiers to lower case and preserves quoted ones exactly.
-fn ident_matches(ident: &Ident, expected: &str) -> bool {
-    match ident.quote_style {
-        Some(_) => ident.value == expected,
-        None => ident.value.eq_ignore_ascii_case(expected),
-    }
-}
-
-fn object_idents(name: &ObjectName) -> Option<Vec<&Ident>> {
-    name.0
-        .iter()
-        .map(|part| match part {
-            ObjectNamePart::Identifier(ident) => Some(ident),
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => expr_type(e, column),
             _ => None,
         })
         .collect()
 }
 
-#[derive(Clone)]
-struct TypeColumn {
-    name: String,
-    ty: Option<&'static str>,
-}
-
-#[derive(Clone)]
-struct TypeRelation {
-    alias: String,
-    alias_quoted: bool,
-    schema: Option<String>,
-    schema_quoted: bool,
-    columns: Vec<TypeColumn>,
-    opaque: bool,
-}
-
-impl TypeRelation {
-    fn opaque(alias: String, alias_quoted: bool) -> TypeRelation {
-        TypeRelation {
-            alias,
-            alias_quoted,
-            schema: None,
-            schema_quoted: false,
-            columns: Vec::new(),
-            opaque: true,
-        }
+fn expr_type(e: &Expr, column: &impl Fn(&Expr) -> Option<&'static str>) -> Option<&'static str> {
+    match e {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column(e),
+        Expr::Nested(inner) => expr_type(inner, column),
+        Expr::Cast {
+            kind: CastKind::Cast | CastKind::DoubleColon,
+            data_type,
+            ..
+        } => cast_type(data_type),
+        Expr::TypedString(t) => cast_type(&t.data_type),
+        _ => None,
     }
 }
 
-#[derive(Clone)]
-struct SelectFrame {
-    relations: Vec<TypeRelation>,
+/// A base column's server type where the PostgreSQL loader's `data_type` is lossless
+/// (`crate::pgsrc::catalog::catalog_types`): `timestamp without time zone` loads as `datetime`,
+/// `timestamp with time zone` as `timestamp`, `date` as `date`. Every other mapping folds several
+/// server types into one (`text`, `json`, `tinyint`, ...) and stays Unknown.
+fn column_type(c: &Column) -> Option<&'static str> {
+    match c.data_type.as_str() {
+        "datetime" => Some(TIMESTAMP),
+        "timestamp" => Some(TIMESTAMPTZ),
+        "date" => Some(DATE),
+        _ => None,
+    }
+}
+
+/// The type an explicit cast or typed literal names, spelled as `format_type` answers it, for the
+/// types the measured overloads take.
+fn cast_type(t: &DataType) -> Option<&'static str> {
+    Some(match t {
+        DataType::Date => DATE,
+        DataType::Timestamp(_, TimezoneInfo::None | TimezoneInfo::WithoutTimeZone) => TIMESTAMP,
+        DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => TIMESTAMPTZ,
+        DataType::Text => "text",
+        DataType::Bytea => "bytea",
+        DataType::Bit(_) => "bit",
+        DataType::Char(_) | DataType::Character(_) => "character",
+        DataType::Custom(name, _) => match builtin_name(&name.0)?.as_str() {
+            "timestamp" => TIMESTAMP,
+            "timestamptz" => TIMESTAMPTZ,
+            "date" => DATE,
+            "bpchar" | "character" => "character",
+            "text" => "text",
+            "bytea" => "bytea",
+            "bit" => "bit",
+            "name" => "name",
+            "lseg" => "lseg",
+            "path" => "path",
+            "tsvector" => "tsvector",
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// The FROM of one SELECT: its base tables by alias, and whether any other item (a CTE, a derived
+/// table, a table function, an alias column list) may own an unqualified column.
+struct FromScope {
+    aliases: Vec<(String, Arc<TableInfo>)>,
+    opaque: bool,
+}
+
+impl FromScope {
+    fn column_type(&self, e: &Expr) -> Option<&'static str> {
+        if self.opaque && matches!(e, Expr::Identifier(_)) {
+            return None;
+        }
+        // A qualified reference resolves against the base aliases only: an opaque item's name
+        // (a CTE's included) matches none of them.
+        let (alias, column) = Scope {
+            aliases: &self.aliases,
+        }
+        .resolve(e)?;
+        column_type(&self.aliases[alias].1.columns[column])
+    }
 }
 
 struct QueryFrame {
-    ctes: HashSet<String>,
-    plain_select: bool,
+    /// The CTE names in scope: a one-part table name among them is the CTE, not a base table.
+    ctes: Vec<String>,
+    /// `selects.len()` when the query started: a deeper SELECT is one of its own.
     select_base: usize,
-    /// The plain SELECT's scope, retained for ORDER BY/LIMIT after its Select node is closed.
-    main_select: Option<SelectFrame>,
+    plain: bool,
+    /// The FROM of its plain SELECT body, for the ORDER BY that follows the body.
+    body: Option<FromScope>,
 }
 
-/// A lexical AST walk used only to populate `TypeMap`. It does not normalize or rewrite the query.
-struct TypeMapBuilder<'a> {
-    tables: &'a HashMap<TableRef, Arc<TableInfo>>,
+/// A read-only lexical walk of the parsed statement.
+struct Walk<'a> {
     default_schema: &'a str,
+    tables: &'a HashMap<TableRef, Arc<TableInfo>>,
     queries: Vec<QueryFrame>,
-    selects: Vec<SelectFrame>,
-    calls: HashMap<*const Function, TypedCall>,
+    selects: Vec<FromScope>,
+    calls: HashMap<*const Function, char>,
 }
 
-impl Visitor for TypeMapBuilder<'_> {
+impl Visitor for Walk<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        // Every CTE of the WITH is in scope everywhere in it: one that is not (yet) visible only
+        // makes a column Unknown.
         let mut ctes = self
             .queries
             .last()
-            .map(|frame| frame.ctes.clone())
+            .map(|q| q.ctes.clone())
             .unwrap_or_default();
         if let Some(with) = &query.with {
-            for cte in &with.cte_tables {
-                // Including later/recursive names is conservative: such a relation is opaque,
-                // never accidentally treated as a base table with a guessed type.
-                ctes.insert(ident_name(&cte.alias.name).to_ascii_lowercase());
-            }
+            ctes.extend(with.cte_tables.iter().map(|c| ident_name(&c.alias.name)));
         }
         self.queries.push(QueryFrame {
             ctes,
-            plain_select: matches!(query.body.as_ref(), SetExpr::Select(_)),
             select_base: self.selects.len(),
-            main_select: None,
+            plain: matches!(query.body.as_ref(), SetExpr::Select(_)),
+            body: None,
         });
         ControlFlow::Continue(())
     }
@@ -304,207 +262,95 @@ impl Visitor for TypeMapBuilder<'_> {
     }
 
     fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
-        let ctes = self
-            .queries
-            .last()
-            .map(|frame| frame.ctes.clone())
-            .unwrap_or_default();
-        let relations = self.relations(select, &ctes);
-        self.selects.push(SelectFrame { relations });
+        let from = self.from(select);
+        self.selects.push(from);
         ControlFlow::Continue(())
     }
 
     fn post_visit_select(&mut self, _select: &Select) -> ControlFlow<()> {
-        let Some(frame) = self.selects.pop() else {
-            return ControlFlow::Continue(());
-        };
-        let is_main = self
-            .queries
-            .last()
-            .is_some_and(|query| query.plain_select && self.selects.len() == query.select_base);
-        if is_main {
-            if let Some(query) = self.queries.last_mut() {
-                query.main_select = Some(frame);
+        let from = self.selects.pop();
+        if let Some(q) = self.queries.last_mut() {
+            if q.plain && self.selects.len() == q.select_base {
+                q.body = from;
             }
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if let Expr::Function(function) = expr {
-            let call = typed_call_with(function, &|e| self.resolve_expr(e));
-            if let Some(call) = call {
-                self.calls.insert(function as *const Function, call);
+        if let Expr::Function(f) = expr {
+            if let Some(v) = self
+                .scope()
+                .and_then(|from| call_volatility(f, &|e| from.column_type(e)))
+            {
+                self.calls.insert(f as *const Function, v);
             }
         }
         ControlFlow::Continue(())
     }
 }
 
-impl TypeMapBuilder<'_> {
-    fn relations(&self, select: &Select, ctes: &HashSet<String>) -> Vec<TypeRelation> {
-        let mut out = Vec::new();
-        for table in &select.from {
-            out.push(self.relation(&table.relation, ctes));
-            for join in &table.joins {
-                out.push(self.relation(&join.relation, ctes));
-            }
+impl Walk<'_> {
+    /// The innermost SELECT's FROM; after a query's SELECT body (its ORDER BY), that body's. A set
+    /// operation's ORDER BY names output columns only: no scope, Unknown.
+    fn scope(&self) -> Option<&FromScope> {
+        let q = self.queries.last()?;
+        if self.selects.len() > q.select_base {
+            self.selects.last()
+        } else {
+            q.body.as_ref()
         }
-        out
     }
 
-    fn relation(&self, factor: &TableFactor, ctes: &HashSet<String>) -> TypeRelation {
-        let alias_ident = match factor {
-            TableFactor::Table { alias, .. }
-            | TableFactor::Derived { alias, .. }
-            | TableFactor::NestedJoin { alias, .. } => alias.as_ref().map(|a| &a.name),
-            _ => None,
+    fn from(&self, select: &Select) -> FromScope {
+        let mut from = FromScope {
+            aliases: Vec::new(),
+            opaque: false,
         };
-        let (alias, alias_quoted) = alias_ident
-            .map(|ident| (ident_name(ident), ident.quote_style.is_some()))
-            .unwrap_or_default();
+        let ctes = self.queries.last().map(|q| q.ctes.as_slice()).unwrap_or(&[]);
+        for item in &select.from {
+            let joined = item.joins.iter().map(|j| &j.relation);
+            for factor in std::iter::once(&item.relation).chain(joined) {
+                match self.base_table(factor, ctes) {
+                    Some(alias) => from.aliases.push(alias),
+                    None => from.opaque = true,
+                }
+            }
+        }
+        from
+    }
+
+    /// A FROM item that is a base table of the catalog under its alias, as the block planner names
+    /// it; None for anything else.
+    fn base_table(
+        &self,
+        factor: &TableFactor,
+        ctes: &[String],
+    ) -> Option<(String, Arc<TableInfo>)> {
         let TableFactor::Table {
-            name, args: None, ..
+            name,
+            alias,
+            args: None,
+            ..
         } = factor
         else {
-            return TypeRelation::opaque(alias, alias_quoted);
+            return None;
         };
-        let idents = object_idents(name);
-        let is_cte = idents.as_ref().is_some_and(|parts| {
-            parts.len() == 1 && ctes.contains(&ident_name(parts[0]).to_ascii_lowercase())
-        });
-        if is_cte {
-            return TypeRelation::opaque(alias, alias_quoted);
+        if alias.as_ref().is_some_and(|a| !a.columns.is_empty()) {
+            return None;
         }
-        let Some(table_ref) = object_table_ref(name, self.default_schema) else {
-            return TypeRelation::opaque(alias, alias_quoted);
-        };
-        let Some(info) = self.tables.get(&table_ref) else {
-            return TypeRelation::opaque(alias, alias_quoted);
-        };
-        let (alias, alias_quoted) = if alias_ident.is_some() {
-            (alias, alias_quoted)
-        } else {
-            let quoted = idents
-                .as_ref()
-                .and_then(|parts| parts.last())
-                .is_some_and(|ident| ident.quote_style.is_some());
-            (table_ref.1.clone(), quoted)
-        };
-        let schema_quoted = idents
+        if let [ObjectNamePart::Identifier(one)] = name.0.as_slice() {
+            let one = ident_name(one);
+            if ctes.iter().any(|cte| cte.eq_ignore_ascii_case(&one)) {
+                return None;
+            }
+        }
+        let table = object_table_ref(name, self.default_schema)?;
+        let info = self.tables.get(&table)?.clone();
+        let alias = alias
             .as_ref()
-            .is_some_and(|parts| parts.len() == 2 && parts[0].quote_style.is_some());
-        TypeRelation {
-            alias,
-            alias_quoted,
-            schema: Some(table_ref.0),
-            schema_quoted,
-            columns: info
-                .columns
-                .iter()
-                .map(|column| TypeColumn {
-                    name: column.name.clone(),
-                    ty: column_type(column),
-                })
-                .collect(),
-            opaque: false,
-        }
+            .map(|a| ident_name(&a.name))
+            .unwrap_or(table.1);
+        Some((alias, info))
     }
-
-    fn resolve_expr(&self, expr: &Expr) -> Option<&'static str> {
-        // Query ORDER BY/LIMIT is visited after the body Select has closed. Use that query's saved
-        // plain-select scope first, then any enclosing scopes for correlated references.
-        if let Some(main) = self
-            .queries
-            .last()
-            .and_then(|query| query.main_select.as_ref())
-        {
-            match resolve_in_select(main, expr) {
-                Resolution::Resolved(ty) => return ty,
-                Resolution::Ambiguous => return None,
-                Resolution::Unresolved => {}
-            }
-        }
-        for select in self.selects.iter().rev() {
-            match resolve_in_select(select, expr) {
-                Resolution::Resolved(ty) => return ty,
-                Resolution::Ambiguous => return None,
-                Resolution::Unresolved => {}
-            }
-        }
-        None
-    }
-}
-
-enum Resolution {
-    /// The reference resolved in this scope, with its type (None means resolved but unknown).
-    Resolved(Option<&'static str>),
-    Ambiguous,
-    Unresolved,
-}
-
-fn resolve_in_select(select: &SelectFrame, expr: &Expr) -> Resolution {
-    match expr {
-        Expr::Identifier(ident) => {
-            // An opaque derived/CTE relation may own this name. Do not fall through to an outer
-            // scope and accidentally type a different column.
-            if select.relations.iter().any(|relation| relation.opaque) {
-                return Resolution::Resolved(None);
-            }
-            let mut hits = select
-                .relations
-                .iter()
-                .flat_map(|relation| relation.columns.iter());
-            let Some(column) = hits.find(|column| ident_matches(ident, &column.name)) else {
-                return Resolution::Unresolved;
-            };
-            if hits.any(|other| ident_matches(ident, &other.name)) {
-                Resolution::Ambiguous
-            } else {
-                Resolution::Resolved(column.ty)
-            }
-        }
-        Expr::CompoundIdentifier(parts) if (2..=3).contains(&parts.len()) => {
-            let column = parts.last().expect("length checked");
-            let table = &parts[parts.len() - 2];
-            let schema = (parts.len() == 3).then(|| &parts[0]);
-            let mut relations = select.relations.iter().filter(|relation| {
-                relation_name_matches(table, relation)
-                    && schema.is_none_or(|schema| {
-                        relation.schema.as_ref().is_some_and(|name| {
-                            ident_matches(schema, name)
-                                && relation.schema_quoted == (schema.quote_style.is_some())
-                        })
-                    })
-            });
-            let Some(relation) = relations.next() else {
-                return Resolution::Unresolved;
-            };
-            if relations.next().is_some() {
-                return Resolution::Ambiguous;
-            }
-            if relation.opaque {
-                return Resolution::Resolved(None);
-            }
-            let mut hits = relation
-                .columns
-                .iter()
-                .filter(|candidate| ident_matches(column, &candidate.name));
-            let Some(found) = hits.next() else {
-                return Resolution::Resolved(None);
-            };
-            if hits.next().is_some() {
-                Resolution::Ambiguous
-            } else {
-                Resolution::Resolved(found.ty)
-            }
-        }
-        Expr::Nested(inner) => resolve_in_select(select, inner),
-        _ => Resolution::Unresolved,
-    }
-}
-
-// These helpers are kept tiny so the relation resolver's quote rules stay explicit.
-fn relation_name_matches(ident: &Ident, relation: &TypeRelation) -> bool {
-    ident_matches(ident, &relation.alias) && relation.alias_quoted == (ident.quote_style.is_some())
 }

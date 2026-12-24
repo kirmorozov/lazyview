@@ -1,90 +1,56 @@
-//! Measured PostgreSQL scalar signatures used by the argument-type determinism classifier.
+//! The measured volatility of PostgreSQL built-in overloads by exact input types (#964): the table
+//! the argument-type determinism classifier (`crate::analyze::pg_types`) resolves a call against.
 //!
-//! This is planning-time data, not a catalog connection: the analyzer never queries `pg_proc`.
-//! `scripts/pg-proc-signatures.py` generates the rows from read-only catalog probes. When several
-//! servers are supplied, a row is emitted only when its namespace, name, input types and
-//! volatility agree on every server; a disagreeing or unsupported row is omitted (Unknown).
-//! Every row here is a scalar, non-set-returning, non-variadic function with IN input arguments.
+//! Small measured data: `scripts/pg-proc-signatures.py` generates the rows from the read-only probe
+//! `scripts/pg-proc-signatures.sql` run on every supported major, and keeps an overload only when it
+//! is scalar (a plain function, not set-returning, not variadic, IN arguments only, no polymorphic
+//! argument) with the same `provolatile` on every major. An overload whose answer differs between
+//! majors is left out (Unknown), never per-version logic. The live leg
+//! `pgsrc::fn_vocab::signatures_match_pg_proc_on_every_server` checks every row on every major of
+//! the CI grid. Planning-time data only: the analyzer never queries `pg_proc`.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Signature {
-    pub namespace: &'static str,
-    pub name: &'static str,
-    pub input_types: &'static [&'static str],
-    pub volatility: char,
-    /// False rows are retained as measured history but never select an overload.
-    pub active: bool,
+/// The schema of every row.
+pub(crate) const PG_CATALOG: &str = "pg_catalog";
+
+/// `(name, input types as format_type spells them, provolatile)`.
+pub(crate) const SIGNATURES: &[(&str, &[&str], char)] = &[
+    ("date", &["timestamp with time zone"], 's'),
+    ("date", &["timestamp without time zone"], 'i'),
+    ("length", &["bit"], 'i'),
+    ("length", &["bytea"], 'i'),
+    ("length", &["bytea", "name"], 's'),
+    ("length", &["character"], 'i'),
+    ("length", &["lseg"], 'i'),
+    ("length", &["path"], 'i'),
+    ("length", &["text"], 'i'),
+    ("length", &["tsvector"], 'i'),
+];
+
+/// The `provolatile` of the overload `name(input_types)`, when the table has it.
+pub(crate) fn volatility(name: &str, input_types: &[&str]) -> Option<char> {
+    SIGNATURES
+        .iter()
+        .find(|(n, types, _)| *n == name && *types == input_types)
+        .map(|s| s.2)
 }
 
-pub(crate) const SIGNATURES: &[Signature] = &[
-    Signature {
-        namespace: "pg_catalog",
-        name: "date",
-        input_types: &["timestamp without time zone"],
-        volatility: 'i',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "date",
-        input_types: &["timestamp with time zone"],
-        volatility: 's',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "length",
-        input_types: &["bit"],
-        volatility: 'i',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "length",
-        input_types: &["bytea"],
-        volatility: 'i',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "length",
-        input_types: &["bytea", "name"],
-        volatility: 's',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "length",
-        input_types: &["character"],
-        volatility: 'i',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "length",
-        input_types: &["lseg"],
-        volatility: 'i',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "length",
-        input_types: &["path"],
-        volatility: 'i',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "length",
-        input_types: &["text"],
-        volatility: 'i',
-        active: true,
-    },
-    Signature {
-        namespace: "pg_catalog",
-        name: "length",
-        input_types: &["tsvector"],
-        volatility: 'i',
-        active: true,
-    },
-];
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_row_per_overload() {
+        for (i, (name, types, v)) in SIGNATURES.iter().enumerate() {
+            assert!(matches!(v, 'i' | 's' | 'v'), "{name}{types:?}: {v}");
+            assert!(
+                !SIGNATURES[..i]
+                    .iter()
+                    .any(|(n, t, _)| n == name && t == types),
+                "{name}{types:?} twice"
+            );
+        }
+        assert_eq!(volatility("date", &["timestamp without time zone"]), Some('i'));
+        assert_eq!(volatility("date", &["timestamp with time zone"]), Some('s'));
+        assert_eq!(volatility("date", &["date"]), None);
+    }
+}

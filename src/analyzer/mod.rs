@@ -105,7 +105,7 @@ pub fn analyze(
     // calls such as the IF used by null_without_row. Normalized blocks skip this check when
     // they are lowered back into the block planner.
     if let Some(reason) =
-        analyze::determinism_reason_with_tables(&def.query, def.family, default_schema, tables)
+        analyze::determinism_reason(&def.query, def.family, default_schema, tables)
     {
         return lower::full_plan(def, default_schema, tables, &reason).map(Outcome::Plan);
     }
