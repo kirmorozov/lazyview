@@ -8791,8 +8791,8 @@ async fn saved_row(db: &Db) -> Result<(lazyview::binlog::Position, u64)> {
 /// engine owes neither a target write nor, since #901, a position save of its own.
 const BYSTANDER: &str = "bystander";
 
-/// Creates [`BYSTANDER`]. Run before any engine starts: a DDL statement always arms a save, and
-/// the scenarios that touch the table want its row changes to be the only thing it adds.
+/// Creates [`BYSTANDER`]. Run before any engine starts: the scenarios that touch the table want
+/// its row changes to be the only thing it adds.
 async fn create_bystander(c: &mut Conn) -> Result<()> {
     exec(
         c,
@@ -8827,9 +8827,10 @@ async fn touch_bystander(db: &Db) -> Result<()> {
 ///
 /// "Anything else" is the engine's own rule, word for word. Since #901 (#853) a row transaction
 /// arms a save only when it carries a change of a table a view reads (`txn_view_seen`, set where a
-/// rows event meets a route or the core's consumer, `src/engine/stream.rs`), and a statement
-/// always arms one (`Item::Statement`). A change of a table no view reads — another schema's, or
-/// a table of this one that none of its views names — arms nothing: only the idle backstop
+/// rows event meets a route or the core's consumer, `src/engine/stream.rs`), and since #982 a
+/// statement arms one only when its re-plan reaches a view (`Item::Statement`, `txn_view_seen` from
+/// `on_tables_changed`). A change of a table no view reads — another schema's, or a table of this
+/// one that none of its views names, by a row or a statement — arms nothing: only the idle backstop
 /// (`idle_save_interval`, a minute at the shipped cadence) moves the row past it. Such a change
 /// is covered here exactly like the engine's own metadata writes (#969: a holder whose writers
 /// last touched only `sets_items` stood below it for the whole rest bound, waiting for a save the
@@ -8891,11 +8892,11 @@ enum TailEvent<'a> {
     Neutral,
     /// A `Table_map` of one of the engine's own metadata tables (`schema.table`).
     Own(&'a str),
-    /// A `Table_map` of a table no view of the engine reads (`schema.table`): a change that arms
-    /// no save since #901.
+    /// A `Table_map` of a table no view of the engine reads (`schema.table`), or a statement that
+    /// names none (its text): a change that arms no save since #901 (statements since #982).
     Unread(&'a str),
-    /// A change the engine saves past (a table a view reads, or a statement), or an event this
-    /// reader cannot attribute.
+    /// A change the engine saves past (a table a view reads, a statement over one, an XA step),
+    /// or an event this reader cannot attribute.
     Owed,
 }
 
@@ -8960,12 +8961,21 @@ async fn view_read_tables(db: &Db) -> Result<Vec<String>> {
     Ok(read.into_iter().map(|(s, n)| format!("{s}.{n}")).collect())
 }
 
+/// The default schema and the statement of a `Query` event's `Info`: `use `db`; stmt`, or the
+/// statement alone when its session had no default schema.
+fn query_info(info: &str) -> (&str, &str) {
+    info.strip_prefix("use `")
+        .and_then(|r| r.split_once("`; "))
+        .unwrap_or(("", info))
+}
+
 /// One row of `SHOW BINLOG EVENTS` (`Event_type`, `Info`), judged for [`floor_claim`]: a
 /// `Table_map` names the table its group changes, so it alone says whose change a group is (the
 /// engine's own metadata of `schema`; a table a view reads, `read`, which arms a save; or any
 /// other table, which arms none since #901); a `Query` other than a transaction's own
-/// `BEGIN`/`COMMIT`/`ROLLBACK` is a statement (DDL, or a statement-logged change) and is owed; a
-/// row event, a GTID, an XID and the file framing are neutral. Anything else — a compressed
+/// `BEGIN`/`COMMIT`/`ROLLBACK` is an XA step, which is owed, or a statement (DDL, or a
+/// statement-logged change), which is owed only when it names a table a view reads (#982) and
+/// otherwise arms no save either; a row event, a GTID, an XID and the file framing are neutral. Anything else — a compressed
 /// `Transaction_payload` hides its tables, a map whose `schema.table` cannot be read — is owed, so
 /// an event this reader cannot attribute is never read as covered.
 fn tail_event<'a>(kind: &str, info: &'a str, own: &[String], read: &[String]) -> TailEvent<'a> {
@@ -8988,14 +8998,40 @@ fn tail_event<'a>(kind: &str, info: &'a str, own: &[String], read: &[String]) ->
             }
         }
         "Query" => {
-            let q = info.trim();
+            let (schema, q) = query_info(info.trim());
             if ["BEGIN", "COMMIT", "ROLLBACK"]
                 .iter()
                 .any(|k| q.eq_ignore_ascii_case(k))
             {
                 TailEvent::Neutral
-            } else {
+            } else if q
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case("XA"))
+            {
+                // The engine reads these as the XA transaction's own steps, never as statements.
                 TailEvent::Owed
+            } else {
+                // #982: a statement arms a save only when its re-plan reaches a view — one of the
+                // tables `lazyview::ddl::statement_effects` names (a whole schema for `*`) is one
+                // a view reads. Every other statement, a neighbor's DDL or the engine's own swap of
+                // a table nothing reads, arms none.
+                let reaches = |(s, t): &(String, String)| {
+                    read.iter().any(|r| {
+                        r.split_once('.').is_some_and(|(rs, rt)| {
+                            rs.eq_ignore_ascii_case(s) && (t == "*" || rt.eq_ignore_ascii_case(t))
+                        })
+                    })
+                };
+                if lazyview::ddl::statement_effects(q, schema)
+                    .tables
+                    .iter()
+                    .any(reaches)
+                {
+                    TailEvent::Owed
+                } else {
+                    TailEvent::Unread(q)
+                }
             }
         }
         "Binlog_checkpoint" | "Xid" | "Rotate" | "Format_desc" | "Stop" | "Start_encryption" => {
@@ -9081,7 +9117,8 @@ async fn floor_claim(
                     }
                     TailEvent::Unread(t) => {
                         unread += 1;
-                        unread_tables.insert(t.to_string());
+                        // A statement's text stands for its table; long DDL is cut for the message.
+                        unread_tables.insert(t.chars().take(80).collect());
                     }
                     TailEvent::Owed => {
                         c.disconnect().await.ok();
@@ -10071,8 +10108,9 @@ fn unix_ms() -> u64 {
 /// between the two is read instead: the engine's own metadata writes there leave the head covered,
 /// and so, since #901, does every change of a table no view of the holder reads — another
 /// schema's, or one of its own schema none of its views names — which arms no save either (the
-/// idle backstop moves the row past it, a minute later; #969 was the bar waiting for that). A
-/// change of a table a view reads, or a statement, is still owed until the next save reaches it.
+/// idle backstop moves the row past it, a minute later; #969 was the bar waiting for that), and
+/// since #982 every statement that names no table a view reads. A change of a table a view reads,
+/// or a statement over one, is still owed until the next save reaches it.
 async fn wait_at_rest(db: &Db, a: &EngineProc, what: &str) -> Result<Scraped> {
     wait_at_rest_arm(db, a, supervisor_off_leg(), what).await
 }
@@ -10532,11 +10570,12 @@ fn chaos_selftest_rest_step_arms_never_substitute() {
     ));
 }
 
-/// #587 (the second cause) and #969: [`tail_event`] reads as covered only what the engine itself
-/// never saves past — a `Table_map` of its own metadata tables in its own schema (`txn_foreign`'s
-/// rule), or, since #901, of any table no view of the engine reads (`txn_view_seen`'s rule) — and
-/// a table a view reads, a statement, or anything that cannot be attributed, as owed. The rows
-/// are the `Event_type`/`Info` pairs MySQL and MariaDB print for them.
+/// #587 (the second cause), #969 and #982: [`tail_event`] reads as covered only what the engine
+/// itself never saves past — a `Table_map` of its own metadata tables in its own schema
+/// (`txn_foreign`'s rule), or, since #901, of any table no view of the engine reads
+/// (`txn_view_seen`'s rule), and since #982 a statement that names no such table — and a table a
+/// view reads, a statement over one, an XA step, or anything that cannot be attributed, as owed.
+/// The rows are the `Event_type`/`Info` pairs MySQL and MariaDB print for them.
 #[test]
 fn chaos_selftest_floor_tail_owes_every_change_a_view_reads() {
     let own = own_metadata_tables("lvt_s");
@@ -10607,12 +10646,43 @@ fn chaos_selftest_floor_tail_owes_every_change_a_view_reads() {
     for q in ["BEGIN", "COMMIT", "rollback"] {
         assert_eq!(tail("Query", q), TailEvent::Neutral, "{q}");
     }
+    // A statement over a table a view reads (a source table, a chained view's base swapped by its
+    // build, a cascade parent, a whole schema that holds one, in whatever case it is named), and
+    // the XA steps: owed.
     for q in [
-        "use `lvt_s`; ALTER TABLE `w_items_direct` ADD INDEX i (a)",
+        "use `lvt_s`; ALTER TABLE `items` ADD INDEX i (a)",
+        "use `other`; RENAME TABLE `lvt_s`.`w_groups_by_region` TO `lvt_s`.`w_old`",
+        "use `lvt_s`; TRUNCATE TABLE SETS",
+        "use `lvt_s`; DROP DATABASE `lvt_s`",
         "XA END X'01',X'',1",
-        "UPDATE items SET n = 1",
+        "XA COMMIT X'01',X'',1",
     ] {
         assert_eq!(tail("Query", q), TailEvent::Owed, "{q}");
+    }
+    // A statement that names no table a view reads arms no save since #982: the engine's own swap
+    // of a view table nothing chains from, a neighbor's table of the same name in its own schema, a
+    // statement naming no table at all, and a statement-logged change (`statement_effects` names no
+    // table for DML; the engine WARNs about it, C-03, and saves nothing for it).
+    for (q, text) in [
+        (
+            "use `lvt_s`; ALTER TABLE `w_items_direct` ADD INDEX i (a)",
+            "ALTER TABLE `w_items_direct` ADD INDEX i (a)",
+        ),
+        (
+            "use `lvt_s`; DROP TABLE IF EXISTS `w_items_direct__lv_old` /* generated by server */",
+            "DROP TABLE IF EXISTS `w_items_direct__lv_old` /* generated by server */",
+        ),
+        (
+            "use `lvt_s2`; CREATE TABLE items (id INT PRIMARY KEY)",
+            "CREATE TABLE items (id INT PRIMARY KEY)",
+        ),
+        ("CREATE DATABASE `lvt_s3`", "CREATE DATABASE `lvt_s3`"),
+        (
+            "use `lvt_s`; UPDATE items SET n = 1",
+            "UPDATE items SET n = 1",
+        ),
+    ] {
+        assert_eq!(tail("Query", q), TailEvent::Unread(text), "{q}");
     }
     // Row events and their annotations are judged by their group's `Table_map`; GTIDs, XIDs and
     // the file framing carry no change.

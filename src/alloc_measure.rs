@@ -41,6 +41,10 @@ struct Counting;
 // SAFETY: every call delegates to `System` with the same `Layout` and returns its pointer
 // unchanged; the hook only tallies the calling thread's successful allocations while its own
 // flag is on. `dealloc` adds nothing.
+// The one `unsafe` in the crate: a `#[global_allocator]` must implement `GlobalAlloc`,
+// whose trait methods are `unsafe fn`. This is the counting allocator of the unit tests
+// (`cfg(test)` only, never shipped); the safety argument is above.
+#[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(layout) };
