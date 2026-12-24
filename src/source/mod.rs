@@ -2844,6 +2844,103 @@ mod tests {
     }
 
     #[test]
+    fn merge_interval_binary_search_handles_gaps_and_coalescing() {
+        let cases: &[(&[(u64, u64)], u64, u64, &[(u64, u64)])] = &[
+            (&[], 5, 5, &[(5, 5)]),
+            (&[(1, 1), (5, 5)], 3, 3, &[(1, 1), (3, 3), (5, 5)]),
+            (&[(1, 1), (5, 5)], 2, 2, &[(1, 2), (5, 5)]),
+            (&[(1, 1), (5, 5)], 4, 4, &[(1, 1), (4, 5)]),
+            (&[(1, 1), (3, 3), (7, 7)], 2, 2, &[(1, 3), (7, 7)]),
+            (&[(1, 1), (3, 3), (7, 7)], 2, 6, &[(1, 7)]),
+            (&[(1, 5), (10, 15)], 7, 8, &[(1, 5), (7, 8), (10, 15)]),
+            (&[(1, 5), (10, 15)], 6, 9, &[(1, 15)]),
+            (&[(u64::MAX - 1, u64::MAX)], u64::MAX, u64::MAX, &[(u64::MAX - 1, u64::MAX)]),
+        ];
+        for &(initial, lo, hi, expected) in cases {
+            let mut actual = initial.to_vec();
+            mysql::merge_interval(&mut actual, lo, hi);
+            assert_eq!(actual.as_slice(), expected, "merge [{lo}, {hi}] into {initial:?}");
+        }
+    }
+
+    #[test]
+    fn non_sequential_merge_work_and_allocations_are_constant_at_two_sizes() {
+        use std::hint::black_box;
+
+        fn gaps(count: usize) -> Vec<(u64, u64)> {
+            (0..count)
+                .map(|i| {
+                    let n = 1 + 3 * i as u64;
+                    (n, n)
+                })
+                .collect()
+        }
+
+        let uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+        let mut observations = Vec::new();
+        for count in [10usize, 100] {
+            let index = count / 2;
+            let n = 1 + 3 * index as u64;
+            let mut intervals = gaps(count);
+            intervals.reserve(1);
+            let mut search_steps = 0;
+            let merged = mysql::merge_interval_counted(
+                &mut intervals,
+                n + 1,
+                n + 1,
+                &mut search_steps,
+            );
+            assert_eq!(merged, 1, "one neighbour, not a walk of {count} intervals");
+            assert_eq!(intervals[index], (n, n + 1));
+            let search_bound = 2 * (usize::BITS - count.leading_zeros()) as usize;
+            assert!(
+                search_steps <= search_bound,
+                "binary searches used {search_steps} probes, bound {search_bound}"
+            );
+
+            let mut measured = gaps(count);
+            measured.reserve(1);
+            let ((), core_allocations) = crate::alloc_measure::count(|| {
+                mysql::merge_interval(black_box(&mut measured), black_box(n + 1), black_box(n + 1));
+            });
+            assert_eq!(core_allocations, 0);
+
+            let mut mysql_set = mysql::GtidSet::new();
+            mysql_set.insert(uuid.to_string(), gaps(count));
+            let mysql_gtid = format!("{uuid}:{}", n + 1);
+            let ((), mysql_allocations) = crate::alloc_measure::count(|| {
+                assert!(black_box(mysql::merge_gtid(
+                    black_box(&mut mysql_set),
+                    black_box(mysql_gtid.as_str()),
+                )));
+            });
+            assert_eq!(mysql_allocations, 0);
+            assert_eq!(mysql_set.get(uuid).unwrap()[index], (n, n + 1));
+
+            let mut maria_set = mysql::GtidSet::new();
+            maria_set.insert("0-1".to_string(), gaps(count));
+            let maria_gtid = format!("0-1-{}", n + 1);
+            let ((), maria_allocations) = crate::alloc_measure::count(|| {
+                assert!(black_box(maria::merge_gtid(
+                    black_box(&mut maria_set),
+                    black_box(maria_gtid.as_str()),
+                )));
+            });
+            assert_eq!(maria_allocations, 0);
+            assert_eq!(maria_set.get("0-1").unwrap()[index], (n, n + 1));
+
+            println!(
+                "I={count}: search_steps={search_steps}, merged={merged}, core_allocations={core_allocations}, mysql_allocations={mysql_allocations}, maria_allocations={maria_allocations}"
+            );
+            observations.push((merged, core_allocations, mysql_allocations, maria_allocations));
+        }
+        assert_eq!(observations[0].0, observations[1].0);
+        assert_eq!(observations[0].1, observations[1].1);
+        assert_eq!(observations[0].2, observations[1].2);
+        assert_eq!(observations[0].3, observations[1].3);
+    }
+
+    #[test]
     fn gtid_sets_omit_empty_interval_lists() {
         let mysql = mysql::parse_gtid_set("bare:,bad:not-a-number,reversed:9-4,valid:1-2,valid:4");
         assert!(mysql.values().all(|ivals| !ivals.is_empty()));

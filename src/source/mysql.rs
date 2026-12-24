@@ -1388,13 +1388,16 @@ impl GtidSet {
         Self::default()
     }
 
-    /// Inserts a non-empty interval list. An empty list names no transaction, so it is dropped:
-    /// any previous value for `key` is removed and returned instead of storing an empty value.
+    /// Inserts a non-empty interval list, canonicalizing its ordering and coalescing overlaps or
+    /// adjacency in place. An empty list (or one containing only reversed ranges) names no
+    /// transaction, so it is dropped: any previous value for `key` is removed and returned instead
+    /// of storing an empty value.
     pub fn insert(
         &mut self,
         key: String,
         intervals: Vec<(u64, u64)>,
     ) -> Option<Vec<(u64, u64)>> {
+        let intervals = normalize_intervals(intervals);
         if intervals.is_empty() {
             return self.entries.remove(&key);
         }
@@ -1419,6 +1422,30 @@ impl GtidSet {
     ) -> BtreeEntry<'_, String, Vec<(u64, u64)>> {
         self.entries.entry(key)
     }
+}
+
+/// Canonicalizes a host-supplied interval vector in place. Public insertion therefore preserves
+/// the sorted, disjoint, coalesced precondition used by the binary-search merge, not just the
+/// non-empty-value invariant. Reversed ranges name no transaction and are dropped.
+fn normalize_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    intervals.retain(|(lo, hi)| lo <= hi);
+    intervals.sort_unstable();
+    let mut read = 0;
+    let mut write = 0;
+    while read < intervals.len() {
+        let (mut lo, mut hi) = intervals[read];
+        read += 1;
+        while read < intervals.len() && intervals[read].0 <= hi.saturating_add(1) {
+            let (next_lo, next_hi) = intervals[read];
+            read += 1;
+            lo = lo.min(next_lo);
+            hi = hi.max(next_hi);
+        }
+        intervals[write] = (lo, hi);
+        write += 1;
+    }
+    intervals.truncate(write);
+    intervals
 }
 
 impl std::ops::Deref for GtidSet {
@@ -1636,10 +1663,9 @@ fn covers_interval(src: &[(u64, u64)], lo: u64, hi: u64) -> bool {
 /// subset table.
 pub(crate) fn gtid_subset(saved: &GtidSet, source: &GtidSet) -> bool {
     saved.iter().all(|(sid, ivals)| {
-        ivals.is_empty()
-            || source
-                .get(sid)
-                .is_some_and(|src| ivals.iter().all(|&(lo, hi)| covers_interval(src, lo, hi)))
+        source
+            .get(sid)
+            .is_some_and(|src| ivals.iter().all(|&(lo, hi)| covers_interval(src, lo, hi)))
     })
 }
 
@@ -1649,9 +1675,6 @@ pub(crate) fn gtid_subset(saved: &GtidSet, source: &GtidSet) -> bool {
 pub fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
     let mut out = GtidSet::new();
     for (sid, ivals) in saved {
-        if ivals.is_empty() {
-            continue;
-        }
         let Some(src) = source.get(sid) else {
             out.insert(sid.clone(), ivals.clone());
             continue;

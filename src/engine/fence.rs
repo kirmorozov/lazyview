@@ -1153,7 +1153,9 @@ impl ExecutedRenders {
     }
 
     /// The counted implementation behind [`set_text`], including the cache clone on both a dirty
-    /// render and a cache hit. The counter is stack-only and the public wrapper supplies a dummy.
+    /// render and a cache hit. On a dirty save the renderer visits only the `GtidSet`'s real,
+    /// non-empty entries and counts them in `entries_rendered`. The counter is stack-only and the
+    /// public wrapper supplies a dummy.
     pub(super) fn set_text_counted(
         &mut self,
         flavor: crate::binlog::Flavor,
