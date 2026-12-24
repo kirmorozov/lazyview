@@ -1341,13 +1341,6 @@ async fn describe(
 /// What [`PgReader::flush_and_ack`] does before its ack: the fence's answer for `batch`, and on an
 /// `Exact` alone the caller's save of `through`. [`Flushed::acked`] is the position the ack may name;
 /// `None`: the save was never called.
-///
-/// Cost: an empty or xid-0 batch asks no query; a non-empty batch asks one snapshot statement.
-/// Parsing that answer allocates only the driver's text and the running-xid `Vec`; `Batch::prove`
-/// visits at most `MAX_UNPROVEN` (8192) existing `u32`s with `retain` and allocates no collection.
-/// `Exact` then runs the caller's save callback (the engine has already persisted in `flush`) and
-/// returns a copyable `Flushed`; error/refusal paths may allocate their error or warning text.
-/// There is no per-event work in this function.
 async fn prove_and_save<S, F, Fut>(
     server: &mut S,
     batch: &mut super::fence::Batch,

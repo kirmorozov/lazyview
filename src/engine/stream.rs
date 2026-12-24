@@ -574,15 +574,6 @@ pub(super) fn binlog_session(cfg: &crate::config::Config) -> Vec<binlog::Session
     .expect("net_write_timeout is a session variable name the reader accepts")]
 }
 
-/// Take the PostgreSQL reopen request at a batch boundary.
-///
-/// Cost: one bool read and one bool write, with no allocation, query or collection visit. MySQL
-/// never sets the flag, so its steady-state branch is a no-op; the counted test below drives the
-/// same operation at two batch counts.
-pub(super) fn take_pg_reopen(flag: &mut bool) -> bool {
-    std::mem::take(flag)
-}
-
 impl Engine {
     // ---------------------------------------------------------------- streaming
 
@@ -1063,9 +1054,9 @@ impl Engine {
                 if !self.in_txn && flush {
                     self.flush_draining(&mut reader, &mut drained, &mut live)
                         .await?;
-                    // Per batch on MySQL: one bool read/write and no allocation, query or
-                    // collection visit; the false branch does no work beyond that check.
-                    if take_pg_reopen(&mut self.pg_reopen) {
+                    // Once per flush: the PostgreSQL flush's request to re-open the stream at the
+                    // saved cursor (`ack_saved`). A MySQL stream never sets it.
+                    if std::mem::take(&mut self.pg_reopen) {
                         end = Some(StreamEnd::Transient);
                         break;
                     }
@@ -3938,45 +3929,6 @@ pub(super) mod tests {
     use crate::engine::build::tests::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
-
-    /// The per-batch reopen check has no batch-dependent input: on MySQL its flag is false, so
-    /// two batch counts must cost the same zero requests and zero allocations. The true case also
-    /// pins that a PostgreSQL request is consumed once rather than left for the next batch.
-    #[test]
-    fn pg_reopen_check_is_allocation_free_at_two_batch_sizes() {
-        for batches in [1usize, 1024] {
-            let mut reopen = false;
-            let (requests, allocations) = crate::alloc_measure::count(|| {
-                let mut requests = 0usize;
-                for _ in 0..batches {
-                    requests += usize::from(take_pg_reopen(&mut reopen));
-                }
-                requests
-            });
-            assert_eq!(
-                requests, 0,
-                "MySQL has no reopen request at {batches} batches"
-            );
-            assert_eq!(
-                allocations, 0,
-                "the per-batch check allocates nothing at {batches} batches"
-            );
-            assert!(!reopen);
-        }
-        for batches in [1usize, 1024] {
-            let mut reopen = true;
-            let (requests, allocations) = crate::alloc_measure::count(|| {
-                let mut requests = 0usize;
-                for _ in 0..batches {
-                    requests += usize::from(take_pg_reopen(&mut reopen));
-                }
-                requests
-            });
-            assert_eq!(requests, 1, "one PostgreSQL request at {batches} batches");
-            assert_eq!(allocations, 0, "the request check allocates nothing");
-            assert!(!reopen, "the request is consumed once");
-        }
-    }
 
     /// The drain queue keeps its byte total and the file of its oldest events in step with
     /// pushes and pops, stops at its bounds and at the end of the stream, and gives back its
