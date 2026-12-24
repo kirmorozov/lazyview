@@ -287,8 +287,7 @@ fn builds_and_whole_view_refreshes() {
         "affected ids unknown"
     );
     assert_eq!(
-        j["views"]["s.v"]["last_build"]["reason"],
-        "first build",
+        j["views"]["s.v"]["last_build"]["reason"], "first build",
         "a whole refresh leaves the last build's reason as it was"
     );
     // A view no longer listed is forgotten.

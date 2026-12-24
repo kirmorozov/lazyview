@@ -856,14 +856,18 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         )
         .await?;
         let end = server_position(&mut c).await?;
-        wait_until("the saved position past the deferred changes", t_catchup(), || {
-            let (db, end) = (&db, end.clone());
-            async move {
-                Ok(recovery::saved_position(db)
-                    .await?
-                    .is_some_and(|p| p >= end))
-            }
-        })
+        wait_until(
+            "the saved position past the deferred changes",
+            t_catchup(),
+            || {
+                let (db, end) = (&db, end.clone());
+                async move {
+                    Ok(recovery::saved_position(db)
+                        .await?
+                        .is_some_and(|p| p >= end))
+                }
+            },
+        )
         .await?;
         ensure!(
             eng.applied().as_ref().is_some_and(|v| *v < end),
@@ -885,12 +889,24 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
             .wait_log_line(START_READ_LINE, t_ready())
             .await
             .context("the start's whole read of the view saved in full mode")?;
-        ensure!(line.contains("view=v_readings"), "the line names the view: {line}");
+        ensure!(
+            line.contains("view=v_readings"),
+            "the line names the view: {line}"
+        );
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
-        verify(&ctx, &mut eng, &db, &specs, "after the start: every change kept").await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after the start: every change kept",
+        )
+        .await?;
         let now_mode = mode(&mut c).await?;
         ensure!(
-            now_mode.iter().all(|r| r[0].as_deref() == Some("incremental")),
+            now_mode
+                .iter()
+                .all(|r| r[0].as_deref() == Some("incremental")),
             "the premise: the same definition plans incrementally now: {now_mode:?}"
         );
         let st = eng.stats_of(&db, "v_readings")?;
