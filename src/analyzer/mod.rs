@@ -31,8 +31,8 @@ pub(crate) use normalize::expr_key;
 pub(crate) use normalize::is_semi_marker;
 
 pub(crate) use ast::{
-    and_all, binary, call, cast, exists, function_name, has_subquery, number, object_table_ref,
-    one_when, table_factor,
+    and_all, binary, call, cast, exists, function_name, has_subquery, is_in, number,
+    object_table_ref, one_when, table_factor,
 };
 pub(crate) use normalize::AGGREGATES;
 pub(crate) use source::{tokenize, Text};
