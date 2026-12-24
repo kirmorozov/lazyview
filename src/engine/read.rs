@@ -869,7 +869,11 @@ async fn lookups_inner<R: Reads + ?Sized>(
         }
     }
     let plain: Vec<usize> = plain_lookups(plan).collect();
-    if cache_hops && plain.len() == 1 && fresh(plain[0]) {
+    if cache_hops
+        && plan.family == crate::dialect::Family::Mysql
+        && plain.len() == 1
+        && fresh(plain[0])
+    {
         let alias = plain[0];
         if let Some(hop) = recent.prepare_hop(plan, alias) {
             return hop_lookup(r, plan, alias, hop, &images[alias], recent, units).await;

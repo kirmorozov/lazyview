@@ -96,7 +96,7 @@ impl IntSet {
     }
 
     /// Visits every element without building an iterator allocation.
-    pub(crate) fn for_each(&self, mut f: impl FnMut(u64)) {
+    pub(crate) fn for_each(&self, f: impl FnMut(u64)) {
         self.set.iter().copied().for_each(f);
     }
 
@@ -223,7 +223,7 @@ impl IntSet {
     }
 
     /// Visits every element without building an iterator allocation.
-    pub(crate) fn for_each(&self, mut f: impl FnMut(u64)) {
+    pub(crate) fn for_each(&self, f: impl FnMut(u64)) {
         self.set.iter().for_each(f);
     }
 
