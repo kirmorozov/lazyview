@@ -117,9 +117,7 @@ impl Lag {
         } else {
             &mut self.branch_dirty
         };
-        debt.entry(branch)
-            .or_default()
-            .merge_union_debt(dirty);
+        debt.entry(branch).or_default().merge_union_debt(dirty);
     }
 
     /// The byte bound's key-stage transition, shared by the engine and its memory proof.
