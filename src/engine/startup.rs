@@ -294,19 +294,61 @@ pub(super) fn served_sofar(
 
 /// What the lock task needs besides the session: [`LockStart::spawn`] is the one place a held
 /// session of either store becomes the published leadership and the task that beats it.
-struct LockStart {
-    heartbeat: std::time::Duration,
-    lease: std::time::Duration,
-    instance_id: String,
-    metrics: Arc<Metrics>,
-    leader_tx: watch::Sender<LeaderState>,
-    fence: Arc<Writes>,
-    shutdown: watch::Receiver<bool>,
-    stop: watch::Receiver<bool>,
+pub(super) struct LockStart {
+    pub(super) heartbeat: std::time::Duration,
+    pub(super) lease: std::time::Duration,
+    pub(super) instance_id: String,
+    pub(super) metrics: Arc<Metrics>,
+    pub(super) leader_tx: watch::Sender<LeaderState>,
+    pub(super) fence: Arc<Writes>,
+    pub(super) shutdown: watch::Receiver<bool>,
+    pub(super) stop: watch::Receiver<bool>,
+}
+
+/// The leadership lock on the store its endpoint names (`lock_role`, else `dsn`), taken and handed
+/// to its beat task. A `postgres://` endpoint holds a session advisory lock, and its epoch row is the
+/// status row of lazyview's schema there (the schema the DSN names); anything else is read as
+/// before, by the MySQL-family parser, with the lock named after `schema`. `Ok(None)`: shutdown
+/// was requested while waiting for the lock.
+pub(super) async fn open_lock(
+    lock_role: Option<&str>,
+    dsn: &str,
+    schema: &str,
+    lock_wait_s: u64,
+    lease: coord::Lease,
+    shutdown: &mut watch::Receiver<bool>,
+    beat: LockStart,
+) -> Result<Option<(coord::Leadership, tokio::task::JoinHandle<()>)>> {
+    let lock_dsn = lock_role.unwrap_or(dsn);
+    let metrics = beat.metrics.clone();
+    let instance_id = beat.instance_id.clone();
+    if let Ok(coord::LockStore::Postgres) = coord::LockStore::from_dsn(lock_dsn) {
+        let lock_schema = target::schema_of(
+            &target::Opts::Postgres(lock_dsn.to_string()),
+            "the leadership lock",
+        )?;
+        let row = meta::postgres::EpochRow::new(lock_dsn, &lock_schema, lock_wait_s);
+        let session = coord::LockSession::open_control_store(
+            lock_dsn,
+            &lock_schema,
+            &instance_id,
+            &metrics,
+            lease,
+            shutdown,
+            row,
+        )
+        .await?;
+        return Ok(session.map(|s| beat.spawn(s)));
+    }
+    let lock_opts = role_opts(lock_role, dsn)?;
+    let session =
+        coord::LockSession::open(lock_opts, schema, &instance_id, &metrics, lease, shutdown)
+            .await?;
+    Ok(session.map(|s| beat.spawn(s)))
 }
 
 impl LockStart {
-    fn spawn<B>(
+    pub(super) fn spawn<B>(
         self,
         session: coord::LockSession<B>,
     ) -> (coord::Leadership, tokio::task::JoinHandle<()>)
@@ -608,7 +650,6 @@ impl Engine {
             .test_lock_dsn
             .as_deref()
             .or(cfg.test_meta_dsn.as_deref());
-        let lock_dsn = lock_role.unwrap_or(&cfg.dsn);
         let lease = coord::Lease::from_config(&cfg);
         // The beat task, on the runtime and not on the binlog loop, so a loop occupied past the
         // lease cannot starve the beats (condition 2). The engine owns the only stop sender: when
@@ -633,47 +674,18 @@ impl Engine {
             shutdown: shutdown.clone(),
             stop: lock_stop_rx,
         };
-        // The lock's store is its DSN's family: a `postgres://` endpoint holds a session advisory
-        // lock, and its epoch row is the status row of lazyview's schema there. Anything else is
-        // read as before, by the MySQL-family parser.
-        let (leader, lock_done) = match coord::LockStore::from_dsn(lock_dsn) {
-            Ok(coord::LockStore::Postgres) => {
-                let lock_schema = target::schema_of(
-                    &target::Opts::Postgres(lock_dsn.to_string()),
-                    "the leadership lock",
-                )?;
-                let row = meta::postgres::EpochRow::new(lock_dsn, &lock_schema, cfg.lock_wait_s);
-                let Some(session) = coord::LockSession::open_control_store(
-                    lock_dsn,
-                    &lock_schema,
-                    &cfg.instance_id,
-                    &metrics,
-                    lease,
-                    shutdown,
-                    row,
-                )
-                .await?
-                else {
-                    return Ok(None);
-                };
-                beat.spawn(session)
-            }
-            _ => {
-                let lock_opts = role_opts(lock_role, &cfg.dsn)?;
-                let Some(session) = coord::LockSession::open(
-                    lock_opts,
-                    &schema,
-                    &cfg.instance_id,
-                    &metrics,
-                    lease,
-                    shutdown,
-                )
-                .await?
-                else {
-                    return Ok(None);
-                };
-                beat.spawn(session)
-            }
+        let Some((leader, lock_done)) = open_lock(
+            lock_role,
+            &cfg.dsn,
+            &schema,
+            cfg.lock_wait_s,
+            lease,
+            shutdown,
+            beat,
+        )
+        .await?
+        else {
+            return Ok(None);
         };
 
         let mut targets = BTreeMap::new();

@@ -43,6 +43,8 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
+#[cfg(all(test, feature = "service"))]
+mod meta_live;
 mod plan;
 mod read;
 mod reconcile;

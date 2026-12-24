@@ -1165,6 +1165,30 @@ pub(super) mod role_dsn_tests {
     use super::*;
     use crate::engine::read::*;
 
+    /// The metadata role's family is its own endpoint's: a `postgres://` (or libpq `postgresql://`)
+    /// DSN is the PostgreSQL store whatever the source is, and the schema of lazyview's tables is the
+    /// one it names; every other DSN is the MySQL-family role it always was, parsed the same way.
+    #[test]
+    fn the_metadata_role_takes_the_family_of_its_own_endpoint() {
+        let my = "mysql://lv:p@db:3306/app";
+        let pg = "postgres://lv:p@pg:5432/lvmeta?sslmode=disable";
+        for (role, dsn) in [
+            (Some(pg), my),
+            (None, pg),
+            (Some("POSTGRESQL://lv@pg/lvmeta"), my),
+        ] {
+            let o = meta_role_opts(role, dsn).unwrap();
+            assert!(matches!(o, target::Opts::Postgres(_)), "{role:?} {dsn}");
+            assert_eq!(target::schema_of(&o, "the metadata").unwrap(), "lvmeta");
+        }
+        for (role, dsn) in [(None, my), (Some(my), pg)] {
+            let target::Opts::Mysql(o) = meta_role_opts(role, dsn).unwrap() else {
+                panic!("{role:?} {dsn}: not the MySQL-family role");
+            };
+            assert_eq!(o, role_opts(role, dsn).unwrap());
+        }
+    }
+
     /// The three source roles the network tests aim a fault at (chaos plan F4): unset ⇒ the
     /// service's own endpoint (a run without the hooks opens nothing new), set ⇒ that role's
     /// endpoint alone (a Toxiproxy listener in front of the same server).
