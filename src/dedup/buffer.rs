@@ -78,10 +78,22 @@ impl IdSet {
         self.len() == 0
     }
 
-    /// Adds every id of `other`.
-    pub fn extend(&mut self, other: IdSet) {
+    /// Adds every id of `other`, returning the estimated bytes of the ids that were not already
+    /// present. The caller keeps its pending-byte aggregate with this delta instead of recounting
+    /// the whole destination set after a retry.
+    pub fn extend(&mut self, other: IdSet) -> usize {
+        let ints = self.ints.len();
         self.ints.union_with(other.ints);
-        self.keys.extend(other.keys);
+        let mut added = 16 * (self.ints.len() - ints) as usize;
+        self.keys.reserve(other.keys.len());
+        for k in other.keys {
+            // This is the same estimate as `walk_bytes` for a key stored in `keys`.
+            let b = 32 + 40 * k.len();
+            if self.keys.insert(k) {
+                added += b;
+            }
+        }
+        added
     }
 
     /// Removes and returns at most `n` ids: the smallest integers first, then tuples.
@@ -470,14 +482,11 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
         let mut back = false;
         for (s, set) in retry {
             if !set.is_empty() {
-                self.pending[s.index()].extend(set);
+                // A retried id may already be pending; `extend` reports only the new ids' bytes,
+                // so the aggregate stays incremental even when the union is smaller than the chunk.
+                self.pending_bytes += self.pending[s.index()].extend(set);
                 back = true;
             }
-        }
-        if back {
-            // A retried id may be pending again already (the union is smaller than the two sets):
-            // count the sets afresh. Once per failed chunk, never per event.
-            self.pending_bytes = self.pending.iter().map(IdSet::bytes).sum();
         }
         if !items.is_empty() {
             back = true;
@@ -643,6 +652,33 @@ mod tests {
         assert_eq!(b.bytes(), full(&b));
         b.drain();
         assert_eq!(b.bytes(), 0);
+    }
+
+    /// A retry updates the pending-byte aggregate from the returning chunk only. At 1k and 10k
+    /// tuple ids with another data-sized pending set behind the generation, no full `IdSet::bytes`
+    /// walk is allowed on the completion path.
+    #[test]
+    fn retry_updates_pending_bytes_without_a_full_walk() {
+        for n in [1_000usize, 10_000] {
+            let s = SpaceId::FULL;
+            let mut b = Buffer::<u64, NoItem>::new(1, false);
+            for i in 0..n {
+                assert!(b.mark_tuple(s, Box::new([Datum::UInt(i as u64)]), &1));
+            }
+            assert!(b.begin());
+            let taken = b.take(n, 0).expect("the first chunk");
+            for i in n..2 * n {
+                assert!(b.mark_tuple(s, Box::new([Datum::UInt(i as u64)]), &2));
+            }
+            work::take();
+            b.done(taken.ids, vec![]);
+            assert_eq!(
+                work::take(),
+                0,
+                "retry walked the pending tuple set at {n} ids"
+            );
+            assert_eq!(b.bytes(), 2 * n * 72, "the byte aggregate is exact");
+        }
     }
 
     #[test]

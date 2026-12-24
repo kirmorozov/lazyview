@@ -1,4 +1,5 @@
 use super::*;
+use crate::source::mysql::decode_twin;
 
 use mysql_async::binlog::value::BinlogValue;
 
@@ -373,8 +374,8 @@ fn short_fraction_negative_times() {
             Item::Rows { event, .. } => event,
             other => panic!("{other:?}"),
         };
-        let decoded = t.rows(id, &rows).unwrap();
-        let row = decoded[0].1.as_ref().unwrap();
+        let decoded = t.decoded_rows(id, &rows).unwrap();
+        let row = decoded.rows[0].1.as_ref().unwrap();
         assert_eq!(row.as_ref(0), Some(&BinlogValue::Value(Value::Int(-7))));
         assert_eq!(
             row.as_ref(1),
@@ -453,21 +454,25 @@ fn rows_of(t: &mut Tracker, e: Event, table_id: u64) -> DecodedRows {
 #[test]
 fn decode_twin_reads_what_the_table_map_reads() {
     let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
-    t.map_event(table_map_named(100, 9, true)).unwrap();
+    let tm_event = table_map_named(100, 9, true);
+    t.map_event(tm_event.clone()).unwrap();
     let e = match t.map_event(write_rows_named(200, 9)).unwrap() {
         Item::Rows { event, .. } => event,
         other => panic!("{other:?}"),
     };
-    let twin = t.rows(9, &e).unwrap();
     let tme = t.table_map(9).unwrap();
     assert_eq!(tme.database_name(), "db");
     assert_eq!(tme.table_name(), "tn");
+    let twin = decode_twin(&tm_event, tme)
+        .unwrap()
+        .expect("a body that lines up has a twin");
     let Some(mysql_async::binlog::events::EventData::RowsEvent(re)) = e.read_data().unwrap() else {
         panic!("a rows event");
     };
     let plain: Vec<_> = re.rows(tme).collect::<std::io::Result<_>>().unwrap();
-    assert_eq!(twin.len(), 2);
-    for ((tb, ta), (pb, pa)) in twin.iter().zip(&plain) {
+    let twin_rows: Vec<_> = re.rows(twin.tme()).collect::<std::io::Result<_>>().unwrap();
+    assert_eq!(twin_rows.len(), 2);
+    for ((tb, ta), (pb, pa)) in twin_rows.iter().zip(&plain) {
         assert!(tb.is_none() && pb.is_none());
         let (ta, pa) = (ta.as_ref().unwrap(), pa.as_ref().unwrap());
         assert_eq!(ta.len(), pa.len());
@@ -478,7 +483,7 @@ fn decode_twin_reads_what_the_table_map_reads() {
             assert_eq!(tc.schema_ref(), b"", "column {i}");
         }
     }
-    let first = twin[0].1.as_ref().unwrap();
+    let first = twin_rows[0].1.as_ref().unwrap();
     assert_ne!(
         first.as_ref(1),
         Some(&BinlogValue::Value(Value::Int(-1))),
@@ -622,9 +627,9 @@ fn mariadb_events_without_log_pos() {
         } => event,
         other => panic!("{other:?}"),
     };
-    let decoded = t.rows(5, &rows).unwrap();
-    assert_eq!(decoded.len(), 1);
-    assert!(decoded[0].0.is_none() && decoded[0].1.is_some());
+    let decoded = t.decoded_rows(5, &rows).unwrap();
+    assert_eq!(decoded.rows.len(), 1);
+    assert!(decoded.rows[0].0.is_none() && decoded.rows[0].1.is_some());
     // … so a statement now gets the previous boundary (replaying the transaction is safe).
     let d = query(0, "db", "DROP TEMPORARY TABLE IF EXISTS `tmp`");
     assert_eq!(
@@ -691,14 +696,17 @@ fn rotation_and_table_map_retention() {
     t.map_event(rotate(4, "binlog.000002", 250, false, false))
         .unwrap();
     assert_eq!(t.pos, pos("binlog.000002", 4));
-    assert!(t.rows(3, &rows).is_ok(), "table maps survive one rotation");
+    assert!(
+        t.decoded_rows(3, &rows).is_ok(),
+        "table maps survive one rotation"
+    );
     assert_eq!(
         commit_pos(t.map_event(xid(300)).unwrap()),
         pos("binlog.000002", 300)
     );
     t.map_event(rotate(4, "binlog.000003", 350, false, false))
         .unwrap();
-    let err = t.rows(3, &rows).unwrap_err();
+    let err = t.decoded_rows(3, &rows).unwrap_err();
     assert!(err.to_string().contains("no TABLE_MAP"), "{err}");
     // Heartbeats do not move the position.
     assert!(matches!(
@@ -856,10 +864,10 @@ fn mariadb_partial_rows_reassembled() {
         else {
             panic!("{item:?}");
         };
-        let rows = t.rows(5, &event).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].0.is_none());
-        let after = rows[0].1.as_ref().unwrap();
+        let rows = t.decoded_rows(5, &event).unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        assert!(rows.rows[0].0.is_none());
+        let after = rows.rows[0].1.as_ref().unwrap();
         assert!(
             matches!(after.as_ref(0), Some(BinlogValue::Value(Value::Int(-3)))),
             "{after:?}"
@@ -1232,7 +1240,7 @@ fn gtid_dump_sids_wire_shape() {
 #[test]
 fn undecodable_rows_event_names_kind_table_position() {
     let t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
-    let err = t.rows(7, &write_rows(240, 7, 1)).unwrap_err();
+    let err = t.decoded_rows(7, &write_rows(240, 7, 1)).unwrap_err();
     assert!(crate::source::is_undecodable(&err), "{err}");
     assert!(
         !is_transient(&err),
@@ -1259,7 +1267,7 @@ fn undecodable_rows_event_names_the_table() {
     t.map_event(table_map(100, 9, "shop", "items")).unwrap();
     // A rows event that names another table than the id it was filed under: the decoder refuses
     // it, and what the operator must see is the table the map was for.
-    let err = t.rows(9, &write_rows(320, 10, 1)).unwrap_err();
+    let err = t.decoded_rows(9, &write_rows(320, 10, 1)).unwrap_err();
     assert!(crate::source::is_undecodable(&err), "{err}");
     assert!(!is_transient(&err), "{err}");
     let m = format!("{err:#}");
