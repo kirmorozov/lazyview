@@ -439,8 +439,7 @@ impl LockBackend for MysqlLock {
 /// was away, and "the epoch moved" is what says this instance is the replaced one ([`reacquire`]).
 ///
 /// The row is the control store's own (03-control-store-plan: `_lazyview_status`, then the store's
-/// lock rows), so the store implements this; until it does, the backend below has no call site and
-/// [`LockStore::from_dsn`] is the seam that waits for it.
+/// lock rows), so the store implements this: `meta::postgres::EpochRow` on a PostgreSQL store.
 pub trait FencingRow: Send {
     /// The takeover bookkeeping, on the session that just took the lock: bumps the epoch for
     /// `instance_id` and returns the epoch that is now ours ([`bump_epoch`]'s equivalent).
@@ -482,8 +481,8 @@ pub fn advisory_key(schema: &str, instance_id: &str) -> i64 {
 /// the fencing-epoch row it guards must stay on one server (the split-brain rule the control-store
 /// plan holds). One choice, from the lock endpoint's DSN, picks both.
 ///
-/// Today's engine always lands on `MysqlLock` (`LockSession::open`, the metadata server); this is
-/// the dispatch 03-control-store-plan wires when the store moves.
+/// The engine picks the backend here (`Engine::start`): `MysqlLock` through `LockSession::open`,
+/// `PgAdvisory` through `LockSession::open_control_store`.
 #[derive(Debug)]
 pub enum LockStore {
     /// The metadata server: a MySQL-family named lock, leased by its own `wait_timeout`.
@@ -519,10 +518,8 @@ impl LockStore {
 /// (`open`, `try_hold`, `beat`, `rejoin`). Advisory locks die with their session — including when
 /// the postmaster itself dies — which is the whole release story.
 ///
-/// Nothing in the engine reaches it yet: the lock endpoint is read as a MySQL `Opts` and a
-/// `postgres://` lock DSN is refused where it is read (`Config::test_lock_dsn`), so what today's
-/// tests prove are the key, the statements and the epoch rule; the integration suite lands with the
-/// control store's server (03-control-store-plan, lv-devops).
+/// The engine reaches it when the lock endpoint is a `postgres://` one ([`LockStore::from_dsn`]);
+/// such a DSN is accepted only behind the test hook `LAZYVIEW_TEST_PG_SOURCE` for now.
 pub struct PgAdvisory<F: FencingRow> {
     dsn: String,
     /// The lock's name, for the messages: two instances say the same thing about the same lock

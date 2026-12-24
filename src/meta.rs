@@ -49,6 +49,8 @@ pub const SOURCE_TARGET: &str = "source";
 /// the one behind the target's [`crate::target::postgres::PgConn`] — plus the schema
 /// holding the tables, because a PostgreSQL DSN selects a database, not a schema. The
 /// family that decides is the **META** connection's (decision D7), never the source's.
+/// A PostgreSQL arm that writes is awaited boxed: the accessor's future keeps the MySQL arm's
+/// size (`clippy.toml`), and the MySQL path allocates nothing for it.
 pub enum MetaConn<'a> {
     /// The MySQL-family arm, unchanged from before #57 S4a.
     Mysql(&'a mut mysql_async::Conn),
@@ -66,7 +68,7 @@ impl<'a> From<&'a mut mysql_async::Conn> for MetaConn<'a> {
 }
 
 /// The connection the engine's metadata role owns, in the family of its endpoint. Every accessor
-/// borrows it as a [`MetaConn`]. Nothing opens the PostgreSQL one yet.
+/// borrows it as a [`MetaConn`]. The family is the endpoint's: `engine::connect::connect_meta`.
 pub enum MetaStore {
     Mysql(mysql_async::Conn),
     Postgres {
@@ -1012,7 +1014,15 @@ pub async fn serve_rebuild<'a>(
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::serve_rebuild(client, schema, definition_id, name, targets, served).await;
+            return Box::pin(postgres::serve_rebuild(
+                client,
+                schema,
+                definition_id,
+                name,
+                targets,
+                served,
+            ))
+            .await;
         }
     };
     if targets.is_empty() {
@@ -1282,7 +1292,10 @@ pub async fn set_failed_indexes<'a>(
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::set_failed_indexes(client, schema, name, target, list).await;
+            return Box::pin(postgres::set_failed_indexes(
+                client, schema, name, target, list,
+            ))
+            .await;
         }
     };
     let rendered = render_failed_indexes(list);
@@ -1323,7 +1336,7 @@ pub async fn set_state<'a>(conn: impl Into<MetaConn<'a>>, u: StateUpdate<'_>) ->
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::set_state(client, schema, u).await;
+            return Box::pin(postgres::set_state(client, schema, u)).await;
         }
     };
     let refreshed = u.state == "ready";
@@ -1370,7 +1383,7 @@ pub async fn mark_all_error<'a>(conn: impl Into<MetaConn<'a>>, reason: &str) -> 
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::mark_all_error(client, schema, reason).await;
+            return Box::pin(postgres::mark_all_error(client, schema, reason)).await;
         }
     };
     conn.exec_drop(
@@ -1396,7 +1409,10 @@ pub async fn set_last_error<'a>(
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::set_last_error(client, schema, name, target, error).await;
+            return Box::pin(postgres::set_last_error(
+                client, schema, name, target, error,
+            ))
+            .await;
         }
     };
     conn.exec_drop(
@@ -1462,7 +1478,10 @@ pub async fn set_pending_indexes<'a>(
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::set_pending_indexes(client, schema, name, target, list).await;
+            return Box::pin(postgres::set_pending_indexes(
+                client, schema, name, target, list,
+            ))
+            .await;
         }
     };
     conn.exec_drop(
@@ -1528,7 +1547,10 @@ pub async fn set_built_indexes<'a>(
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::set_built_indexes(client, schema, name, target, list).await;
+            return Box::pin(postgres::set_built_indexes(
+                client, schema, name, target, list,
+            ))
+            .await;
         }
     };
     conn.exec_drop(
@@ -1624,7 +1646,10 @@ pub async fn set_carry_indexes<'a>(
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::set_carry_indexes(client, schema, name, target, list).await;
+            return Box::pin(postgres::set_carry_indexes(
+                client, schema, name, target, list,
+            ))
+            .await;
         }
     };
     conn.exec_drop(
@@ -1652,7 +1677,13 @@ pub async fn delete_stale_state<'a>(
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            return postgres::delete_stale_state(client, schema, definition_id, keep_name).await;
+            return Box::pin(postgres::delete_stale_state(
+                client,
+                schema,
+                definition_id,
+                keep_name,
+            ))
+            .await;
         }
     };
     conn.exec_drop(
@@ -1796,7 +1827,8 @@ pub async fn load_position_row<'a>(
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
-            let (text, at) = postgres::load_position_row(client, schema, instance).await?;
+            let (text, at) =
+                Box::pin(postgres::load_position_row(client, schema, instance)).await?;
             let cursor = text.map(|t| saved_cursor(flavor, &t)).transpose()?;
             return Ok((cursor, at));
         }
@@ -2045,7 +2077,10 @@ pub async fn save_position_pair<'a>(
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
             let epoch = i64::try_from(epoch).context("the leadership epoch is past a BIGINT")?;
-            return postgres::save_position_pair(client, schema, instance, epoch).await;
+            return Box::pin(postgres::save_position_pair(
+                client, schema, instance, epoch,
+            ))
+            .await;
         }
     };
     conn.exec_drop(

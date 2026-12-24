@@ -6,8 +6,9 @@ use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::connect::{
-    connect_meta, connect_source, connect_source_role, connect_wait, retry_src, role_opts,
-    same_endpoint, server_identity, with_access_hint, HealBackoff, RoleConn, SourceConn,
+    connect_meta, connect_meta_wait, connect_source, connect_source_role, connect_wait,
+    meta_role_opts, retry_src, role_opts, same_endpoint, server_identity, with_access_hint,
+    HealBackoff, RoleConn, SourceConn,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
@@ -291,6 +292,71 @@ pub(super) fn served_sofar(
     served.unwrap_or(0)
 }
 
+/// What the lock task needs besides the session: [`LockStart::spawn`] is the one place a held
+/// session of either store becomes the published leadership and the task that beats it.
+struct LockStart {
+    heartbeat: std::time::Duration,
+    lease: std::time::Duration,
+    instance_id: String,
+    metrics: Arc<Metrics>,
+    leader_tx: watch::Sender<LeaderState>,
+    fence: Arc<Writes>,
+    shutdown: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
+}
+
+impl LockStart {
+    fn spawn<B>(
+        self,
+        session: coord::LockSession<B>,
+    ) -> (coord::Leadership, tokio::task::JoinHandle<()>)
+    where
+        B: coord::LockBackend + 'static,
+        B::Session: 'static,
+    {
+        // The lock was just taken: that is the first proof, good for one window like an answered
+        // beat's, and the beat task renews it from its first beat on.
+        publish_leader(
+            &self.leader_tx,
+            LeaderState::active(tokio::time::Instant::now(), self.heartbeat),
+        );
+        let leader = coord::Leadership {
+            lock_name: session.leadership.lock_name.clone(),
+            epoch: session.leadership.epoch,
+        };
+        if session.named_lock() {
+            info!(
+                "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
+                leader.lock_name,
+                self.heartbeat.as_secs_f64(),
+                self.lease.as_secs_f64()
+            );
+        } else {
+            info!(
+                "leadership held by the lease on `_lazyview_status` at epoch {} on a session of its own (no named lock): beat {} s, lease {} s",
+                leader.epoch,
+                self.heartbeat.as_secs_f64(),
+                self.lease.as_secs_f64()
+            );
+        }
+        let done = tokio::spawn(run_lock_beat(
+            LockSessionBeat {
+                session,
+                instance_id: self.instance_id,
+                epoch: leader.epoch,
+                lock_name: leader.lock_name.clone(),
+            },
+            self.heartbeat,
+            self.metrics,
+            self.leader_tx,
+            self.fence,
+            self.shutdown,
+            self.stop,
+        ));
+        (leader, done)
+    }
+}
+
 impl Engine {
     /// `Ok(None)`: shutdown requested while waiting for the database or the lock.
     pub(super) async fn start(
@@ -351,11 +417,17 @@ impl Engine {
         // The definitions schema (the advanced setup of S-02 / S-03): LAZYVIEW_DEFINITIONS_DATABASE
         // when set, otherwise the service's own schema, which is the simple setup unchanged. The
         // definitions table is the management user's: this process only reads and watches it.
+        // lazyview's own tables live in the metadata store's schema: the service's schema on a
+        // MySQL-family store, the schema its DSN names on a PostgreSQL one.
+        let own_schema = match &meta_opts {
+            target::Opts::Mysql(_) => schema.clone(),
+            target::Opts::Postgres(_) => target::schema_of(&meta_opts, "the metadata")?,
+        };
         let defs_schema = cfg
             .definitions_database
             .clone()
-            .unwrap_or_else(|| schema.clone());
-        if defs_schema != schema {
+            .unwrap_or_else(|| own_schema.clone());
+        if defs_schema != own_schema {
             info!(
                 "definitions table `{defs_schema}`.`{}` (the service reads it only)",
                 meta::DEFS
@@ -391,13 +463,9 @@ impl Engine {
         // one whose answer does not come back within the engine's statement bound has lost that
         // answer — the server answering fresh connections says nothing about it, and waiting on it
         // is what held the engine loop for the kernel's retransmission limit (#852).
-        let mut meta_conn = RoleConn::new(
-            meta_store,
-            meta_opts.clone(),
-            cfg.target_timeout,
-            &metrics,
-        )
-        .with_statement_deadline(cfg.target_timeout);
+        let mut meta_conn =
+            RoleConn::new(meta_store, meta_opts.clone(), cfg.target_timeout, &metrics)
+                .with_statement_deadline(cfg.target_timeout);
         // The read endpoint in effect (PR G): the server's own answers decide (§6), on the read
         // connection itself — grants, the wait function and the GTID state all answer through
         // it, in the server's own words; identity decides too (a reader that is the writer or
@@ -536,49 +604,12 @@ impl Engine {
         // the server enforces on it — is kept alive by the task below, never by this connection or
         // by the binlog loop. Its endpoint is the metadata one unless a test names another: the
         // lock and the `_lazyview_status` epoch row it fences must stay on one server.
-        let lock_opts = role_opts(
-            cfg.test_lock_dsn
-                .as_deref()
-                .or(cfg.test_meta_dsn.as_deref()),
-            &cfg.dsn,
-        )?;
-        let Some(session) = coord::LockSession::open(
-            lock_opts,
-            &schema,
-            &cfg.instance_id,
-            &metrics,
-            coord::Lease::from_config(&cfg),
-            shutdown,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        // The lock was just taken: that is the first proof, good for one window like an answered
-        // beat's, and the beat task renews it from its first beat on.
-        publish_leader(
-            &leader_tx,
-            LeaderState::active(tokio::time::Instant::now(), cfg.lock_heartbeat),
-        );
-        let leader = coord::Leadership {
-            lock_name: session.leadership.lock_name.clone(),
-            epoch: session.leadership.epoch,
-        };
-        if session.named_lock() {
-            info!(
-                "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
-                leader.lock_name,
-                cfg.lock_heartbeat.as_secs_f64(),
-                cfg.lock_lease.as_secs_f64()
-            );
-        } else {
-            info!(
-                "leadership held by the lease on `_lazyview_status` at epoch {} on a session of its own (no named lock): beat {} s, lease {} s",
-                leader.epoch,
-                cfg.lock_heartbeat.as_secs_f64(),
-                cfg.lock_lease.as_secs_f64()
-            );
-        }
+        let lock_role = cfg
+            .test_lock_dsn
+            .as_deref()
+            .or(cfg.test_meta_dsn.as_deref());
+        let lock_dsn = lock_role.unwrap_or(&cfg.dsn);
+        let lease = coord::Lease::from_config(&cfg);
         // The beat task, on the runtime and not on the binlog loop, so a loop occupied past the
         // lease cannot starve the beats (condition 2). The engine owns the only stop sender: when
         // it goes, the task stops and closes the session, which releases the named lock at once.
@@ -592,20 +623,58 @@ impl Engine {
             Some(s) => Writes::Supervised(s.clone()),
             None => Writes::None,
         });
-        let lock_done = tokio::spawn(run_lock_beat(
-            LockSessionBeat {
-                session,
-                instance_id: cfg.instance_id.clone(),
-                epoch: leader.epoch,
-                lock_name: leader.lock_name.clone(),
-            },
-            cfg.lock_heartbeat,
-            metrics.clone(),
+        let beat = LockStart {
+            heartbeat: cfg.lock_heartbeat,
+            lease: cfg.lock_lease,
+            instance_id: cfg.instance_id.clone(),
+            metrics: metrics.clone(),
             leader_tx,
             fence,
-            shutdown.clone(),
-            lock_stop_rx,
-        ));
+            shutdown: shutdown.clone(),
+            stop: lock_stop_rx,
+        };
+        // The lock's store is its DSN's family: a `postgres://` endpoint holds a session advisory
+        // lock, and its epoch row is the status row of lazyview's schema there. Anything else is
+        // read as before, by the MySQL-family parser.
+        let (leader, lock_done) = match coord::LockStore::from_dsn(lock_dsn) {
+            Ok(coord::LockStore::Postgres) => {
+                let lock_schema = target::schema_of(
+                    &target::Opts::Postgres(lock_dsn.to_string()),
+                    "the leadership lock",
+                )?;
+                let row = meta::postgres::EpochRow::new(lock_dsn, &lock_schema, cfg.lock_wait_s);
+                let Some(session) = coord::LockSession::open_control_store(
+                    lock_dsn,
+                    &lock_schema,
+                    &cfg.instance_id,
+                    &metrics,
+                    lease,
+                    shutdown,
+                    row,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                beat.spawn(session)
+            }
+            _ => {
+                let lock_opts = role_opts(lock_role, &cfg.dsn)?;
+                let Some(session) = coord::LockSession::open(
+                    lock_opts,
+                    &schema,
+                    &cfg.instance_id,
+                    &metrics,
+                    lease,
+                    shutdown,
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                beat.spawn(session)
+            }
+        };
 
         let mut targets = BTreeMap::new();
         targets.insert(
