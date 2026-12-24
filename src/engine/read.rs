@@ -1,5 +1,4 @@
 //! the read endpoint: the barrier, the position a read must see, and the lookups a refresh asks it.
-use crate::access::Hop;
 use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
@@ -8,7 +7,6 @@ use crate::engine::connect::{server_code, server_gone, ReadTimedOut, SourceConne
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
-use crate::exec::{Dedup, HopStatement};
 use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
@@ -17,7 +15,7 @@ use crate::source;
 use crate::target;
 use anyhow::{anyhow, bail, Result};
 use mysql_async::{Conn, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use tracing::{debug, info, warn};
 
 impl ReadRole {
@@ -409,7 +407,7 @@ impl Engine {
         units: &mut UnitSet,
     ) -> Result<()> {
         let boundary = self.boundary.to_position();
-        lookups_cached(
+        lookups(
             self, plan, layout, images, targets, table, recent, since, units, &boundary,
         )
         .await
@@ -824,76 +822,13 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
     units: &mut UnitSet,
     boundary: &Position,
 ) -> Result<()> {
-    lookups_inner(
-        r, plan, layout, images, targets, table, recent, since, units, boundary, false,
-    )
-    .await
-}
-
-/// The live engine's lookup path, with the per-link answer cache for a single hop alias.
-pub(super) async fn lookups_cached<R: Reads + ?Sized>(
-    r: &mut R,
-    plan: &ViewPlan,
-    layout: &Layout,
-    images: &[KeySet],
-    targets: &[String],
-    table: &str,
-    recent: &mut Lookback,
-    since: Option<&Position>,
-    units: &mut UnitSet,
-    boundary: &Position,
-) -> Result<()> {
-    lookups_inner(
-        r, plan, layout, images, targets, table, recent, since, units, boundary, true,
-    )
-    .await
-}
-
-async fn lookups_inner<R: Reads + ?Sized>(
-    r: &mut R,
-    plan: &ViewPlan,
-    layout: &Layout,
-    images: &[KeySet],
-    targets: &[String],
-    table: &str,
-    recent: &mut Lookback,
-    since: Option<&Position>,
-    units: &mut UnitSet,
-    boundary: &Position,
-    cache_hops: bool,
-) -> Result<()> {
     let fresh = |a: usize| images.get(a).is_some_and(|s| !s.is_empty());
     for a in (0..plan.aliases.len()).filter(|&a| fresh(a)) {
         if plan.lineage_of(a).is_some() {
-            if cache_hops && plan.family == crate::dialect::Family::Mysql {
-                if let Some(hop) = recent.prepare_hop(plan, a) {
-                    if lineage_hop_lookup(
-                        r, plan, layout, a, hop, &images[a], targets, table, recent, units,
-                    )
-                    .await?
-                    {
-                        continue;
-                    }
-                    lineage_source_lookup(r, plan, a, &images[a], units).await?;
-                    continue;
-                }
-            }
             lineage_lookup(r, plan, layout, a, &images[a], targets, table, units).await?;
         }
     }
     let plain: Vec<usize> = plain_lookups(plan).collect();
-    if cache_hops
-        && plan.family == crate::dialect::Family::Mysql
-        && plain.len() == 1
-        && fresh(plain[0])
-    {
-        let alias = plain[0];
-        if let Some(hop) = recent.prepare_hop(plan, alias) {
-            if hop_lookup(r, plan, alias, hop, &images[alias], recent, units).await? {
-                return Ok(());
-            }
-        }
-    }
     if plain.len() < 2 {
         // One statement per fresh alias, and the single-alias path neither remembers nor prunes:
         // there is no combination whose visibility a snapshot would have to cover.
@@ -918,72 +853,6 @@ async fn lookups_inner<R: Reads + ?Sized>(
     }
     recent.prune(boundary);
     Ok(())
-}
-
-/// Resolves one hop alias's images through its own SELECT, retaining each link's answer so a
-/// later change of the same link values needs no source statement. Only the chain tables
-/// invalidate an entry; a change of the occurrence's own table keeps the old and new answers.
-async fn hop_lookup<R: Reads + ?Sized>(
-    r: &mut R,
-    plan: &ViewPlan,
-    alias: usize,
-    hop: Hop,
-    images: &KeySet,
-    recent: &mut Lookback,
-    units: &mut UnitSet,
-) -> Result<bool> {
-    let mut missing = Vec::new();
-    for link in images {
-        if let Some(cached) = recent.hop_get(alias, link) {
-            units.extend_ref(cached);
-        } else {
-            missing.push(link.clone());
-        }
-    }
-    debug!(
-        view = %plan.name,
-        alias,
-        images = images.len(),
-        missing = missing.len(),
-        "host hop lookup"
-    );
-    for chunk in missing.chunks(r.query_chunk().max(1)) {
-        let (sql, params) = Dedup::hop_sql(&hop, chunk);
-        let rows = r.source(sql, params).await?;
-        let pairs = HopStatement::rows(chunk, hop.partner.len(), rows);
-        let pair_count = pairs.len();
-        let mut answers: HashMap<Key, UnitSet> = chunk
-            .iter()
-            .cloned()
-            .map(|link| (link, UnitSet::default()))
-            .collect();
-        let mut attributed = true;
-        for (link, key) in pairs {
-            if let Some(answer) = answers.get_mut(&link) {
-                answer.insert(key.parts());
-            } else {
-                // Never turn an unattributed row into an empty cache entry.
-                attributed = false;
-            }
-        }
-        debug!(
-            view = %plan.name,
-            alias,
-            pairs = pair_count,
-            attributed,
-            "host hop answers"
-        );
-        if !attributed {
-            // The established lookup remains the correct fallback for a driver row shape the
-            // hop parser cannot attribute to the item's own link bytes.
-            return Ok(false);
-        }
-        for (link, answer) in answers {
-            units.extend_ref(&answer);
-            recent.insert_hop(alias, link, answer);
-        }
-    }
-    Ok(true)
 }
 
 /// C-01 (#7) on any [`Reads`]: the same derivation statements, chunked the same way, on the
@@ -1156,103 +1025,6 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         units_add_source_rows(units, rows);
     }
     Ok(())
-}
-
-async fn lineage_old_lookup<R: Reads + ?Sized>(
-    r: &mut R,
-    plan: &ViewPlan,
-    layout: &Layout,
-    alias: usize,
-    keys: &KeySet,
-    targets: &[String],
-    table: &str,
-    units: &mut UnitSet,
-) -> Result<()> {
-    let k = plan
-        .lineage_of(alias)
-        .ok_or_else(|| anyhow!("internal: alias {alias} has no lineage key"))?;
-    let mut set = UnitSet::default();
-    for key in keys {
-        set.insert(key.clone());
-    }
-    let per = r
-        .query_chunk()
-        .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
-        .max(1);
-    for chunk in set.chunks(per) {
-        let rows = r
-            .mv_read(
-                layout,
-                targets,
-                table,
-                target::MvFilter::Keys {
-                    chunk: &chunk,
-                    cols: &k.cols,
-                },
-            )
-            .await?;
-        units_add_rows(units, rows);
-    }
-    Ok(())
-}
-
-async fn lineage_source_lookup<R: Reads + ?Sized>(
-    r: &mut R,
-    plan: &ViewPlan,
-    alias: usize,
-    keys: &KeySet,
-    units: &mut UnitSet,
-) -> Result<()> {
-    let k = plan
-        .lineage_of(alias)
-        .ok_or_else(|| anyhow!("internal: alias {alias} has no lineage key"))?;
-    let mut set = UnitSet::default();
-    for key in keys {
-        set.insert(key.clone());
-    }
-    let per = r
-        .query_chunk()
-        .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
-        .max(1);
-    for chunk in set.chunks(per) {
-        let (f, p) = chunk.filter(&k.exprs);
-        let rows = r.source(plan.key_lookup_sql(&f), p).await?;
-        units_add_source_rows(units, rows);
-    }
-    Ok(())
-}
-
-/// The old-row half is still required for deletes. The current-row half can use the hop's own
-/// link projection and its per-link answer cache when every lineage key projects to that link.
-async fn lineage_hop_lookup<R: Reads + ?Sized>(
-    r: &mut R,
-    plan: &ViewPlan,
-    layout: &Layout,
-    alias: usize,
-    hop: Hop,
-    keys: &KeySet,
-    targets: &[String],
-    table: &str,
-    recent: &mut Lookback,
-    units: &mut UnitSet,
-) -> Result<bool> {
-    lineage_old_lookup(r, plan, layout, alias, keys, targets, table, units).await?;
-    if hop.link_cols.is_empty() {
-        return Ok(false);
-    }
-    let a = &plan.aliases[alias];
-    let mut projected = KeySet::default();
-    for key in keys {
-        let mut link = Vec::with_capacity(hop.link_cols.len());
-        for &c in &hop.link_cols {
-            let Some(&at) = a.image_cols.iter().find(|&&x| x == c) else {
-                return Ok(false);
-            };
-            link.push(key[at].clone());
-        }
-        projected.insert(link.into_boxed_slice());
-    }
-    hop_lookup(r, plan, alias, hop, &projected, recent, units).await
 }
 
 /// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk

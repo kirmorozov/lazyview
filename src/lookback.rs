@@ -28,117 +28,15 @@
 //! position (a restart re-reads them); they are dropped once the binlog is read past their
 //! window, so they hold no more than the changes of that window.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use crate::access::{AccessPlan, Hop, Path};
-use crate::accumulate::{KeySet, UnitSet};
-use crate::analyze::ViewPlan;
+use crate::accumulate::KeySet;
 use crate::binlog::Position;
-use crate::catalog::TableRef;
-use crate::datum::Key;
-
-const MAX_HOP_CACHE_ENTRIES: usize = 1_000_000;
-const MAX_HOP_CACHE_BYTES: usize = 64 * 1024 * 1024;
-
-struct HopAnswer {
-    units: UnitSet,
-    bytes: usize,
-}
-
-#[derive(Default)]
-struct HopCache {
-    initialized: bool,
-    plan_hash: String,
-    hops: HashMap<usize, Hop>,
-    /// A chain table and the hop aliases whose answers it can invalidate.
-    invalidators: HashMap<TableRef, Vec<usize>>,
-    /// Per hop alias, the answer of each link value, including an empty answer.
-    entries: HashMap<usize, HashMap<Key, HopAnswer>>,
-    alias_bytes: HashMap<usize, usize>,
-    bytes: usize,
-    count: usize,
-}
-
-impl HopCache {
-    fn clear_entries(&mut self) {
-        self.entries.clear();
-        self.alias_bytes.clear();
-        self.bytes = 0;
-        self.count = 0;
-    }
-
-    fn clear_alias(&mut self, alias: usize) {
-        if let Some(entries) = self.entries.remove(&alias) {
-            self.count -= entries.len();
-        }
-        if let Some(bytes) = self.alias_bytes.remove(&alias) {
-            self.bytes -= bytes;
-        }
-    }
-
-    fn reset(&mut self, plan: &ViewPlan) {
-        self.clear_entries();
-        self.initialized = true;
-        self.plan_hash = plan.hash.clone();
-        self.hops.clear();
-        self.invalidators.clear();
-        let access = AccessPlan::of(plan);
-        for (alias, occurrence) in access.occurrences.iter().enumerate() {
-            let Path::Hop(hop) = &occurrence.path else {
-                continue;
-            };
-            self.hops.insert(alias, hop.clone());
-            for &chain in &hop.aliases {
-                let Some(a) = plan.aliases.get(chain) else {
-                    continue;
-                };
-                let table = (a.table.schema.clone(), a.table.name.clone());
-                let aliases = self.invalidators.entry(table).or_default();
-                if !aliases.contains(&alias) {
-                    aliases.push(alias);
-                }
-            }
-        }
-    }
-
-    fn insert(&mut self, alias: usize, link: Key, units: UnitSet) {
-        let bytes = hop_answer_bytes(&link, &units);
-        // An answer too large for the byte bound is used now, but never retained.
-        if bytes > MAX_HOP_CACHE_BYTES {
-            return;
-        }
-        let previous = self
-            .entries
-            .entry(alias)
-            .or_default()
-            .insert(link, HopAnswer { units, bytes });
-        let old_bytes = previous.as_ref().map_or(0, |a| a.bytes);
-        if previous.is_none() {
-            self.count += 1;
-        }
-        self.bytes -= old_bytes;
-        self.bytes += bytes;
-        let alias_bytes = self.alias_bytes.entry(alias).or_default();
-        *alias_bytes -= old_bytes;
-        *alias_bytes += bytes;
-        if self.count > MAX_HOP_CACHE_ENTRIES || self.bytes > MAX_HOP_CACHE_BYTES {
-            // A miss is always safe; dropping the whole cache is the bound's answer.
-            self.clear_entries();
-        }
-    }
-}
-
-fn hop_answer_bytes(link: &Key, units: &UnitSet) -> usize {
-    48 + 40 * link.len()
-        + 16 * units.ints.len() as usize
-        + units.keys.iter().map(|k| 32 + 40 * k.len()).sum::<usize>()
-}
 
 /// Remembered images of one view version.
 #[derive(Default)]
 pub struct Lookback {
     held: Vec<Held>,
-    hop: HopCache,
 }
 
 struct Held {
@@ -181,41 +79,6 @@ impl Combinations {
 }
 
 impl Lookback {
-    /// The hop plan of `alias`, initializing its chain invalidation map once per plan.
-    pub(crate) fn prepare_hop(&mut self, plan: &ViewPlan, alias: usize) -> Option<Hop> {
-        if !self.hop.initialized || self.hop.plan_hash != plan.hash {
-            self.hop.reset(plan);
-        }
-        self.hop.hops.get(&alias).cloned()
-    }
-
-    /// A row of `table` changed: answers of hops whose chain reads it are no longer trusted.
-    pub(crate) fn note_table_change(&mut self, table: &TableRef) {
-        let aliases = self.hop.invalidators.get(table).cloned();
-        if let Some(aliases) = aliases {
-            for alias in aliases {
-                self.hop.clear_alias(alias);
-            }
-        }
-    }
-
-    pub(crate) fn hop_get(&self, alias: usize, link: &Key) -> Option<&UnitSet> {
-        self.hop
-            .entries
-            .get(&alias)?
-            .get(link)
-            .map(|answer| &answer.units)
-    }
-
-    pub(crate) fn insert_hop(&mut self, alias: usize, link: Key, units: UnitSet) {
-        self.hop.insert(alias, link, units);
-    }
-
-    /// Drops only the answer cache; the lookback images keep their existing lifetime.
-    pub(crate) fn clear_hop_cache(&mut self) {
-        self.hop.clear_entries();
-    }
-
     /// The combinations to look up for the new `images` (per alias) of the lookup tables
     /// `aliases`. Only those with at least one new image: the others were looked up before.
     pub fn combinations(&self, aliases: &[usize], images: &[KeySet]) -> Combinations {
@@ -365,46 +228,6 @@ mod tests {
         assert_eq!(
             c.sets().collect::<Vec<_>>(),
             vec![vec![2], vec![0, 2], vec![1, 2], vec![0, 1, 2]]
-        );
-    }
-
-    #[test]
-    fn hop_answers_survive_occurrence_changes_but_not_chain_changes() {
-        let plan = crate::dedup::testkit::plan(
-            "SELECT i.id, l.child_id FROM items i JOIN item_links l ON l.parent_id = i.kind_id",
-        );
-        let access = AccessPlan::of(&plan);
-        let alias = access
-            .occurrences
-            .iter()
-            .position(|o| matches!(o.path, Path::Hop(_)))
-            .expect("the fixture has a hop");
-        let mut lb = Lookback::default();
-        assert!(lb.prepare_hop(&plan, alias).is_some());
-        let link: Key = vec![Datum::Int(7)].into_boxed_slice();
-        let mut units = UnitSet::default();
-        units.insert_int(9);
-        lb.insert_hop(alias, link.clone(), units);
-        assert!(lb.hop_get(alias, &link).is_some());
-
-        let unrelated = ("db".to_string(), "item_values".to_string());
-        lb.note_table_change(&unrelated);
-        assert!(
-            lb.hop_get(alias, &link).is_some(),
-            "the occurrence's own table does not invalidate its link answer"
-        );
-        let chain = ("db".to_string(), "item_links".to_string());
-        lb.note_table_change(&chain);
-        assert!(
-            lb.hop_get(alias, &link).is_none(),
-            "a chain row invalidates the answer"
-        );
-
-        let empty: Key = vec![Datum::Int(8)].into_boxed_slice();
-        lb.insert_hop(alias, empty.clone(), UnitSet::default());
-        assert!(
-            lb.hop_get(alias, &empty).is_some_and(UnitSet::is_empty),
-            "an empty answer is cached too"
         );
     }
 }

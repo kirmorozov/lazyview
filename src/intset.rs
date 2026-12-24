@@ -95,11 +95,6 @@ impl IntSet {
         self.set.len() as u64
     }
 
-    /// Visits every element without building an iterator allocation.
-    pub(crate) fn for_each(&self, f: impl FnMut(u64)) {
-        self.set.iter().copied().for_each(f);
-    }
-
     /// Whether the set has no elements.
     pub fn is_empty(&self) -> bool {
         self.set.is_empty()
@@ -220,11 +215,6 @@ impl IntSet {
     /// The number of elements.
     pub fn len(&self) -> u64 {
         self.set.len()
-    }
-
-    /// Visits every element without building an iterator allocation.
-    pub(crate) fn for_each(&self, f: impl FnMut(u64)) {
-        self.set.iter().for_each(f);
     }
 
     /// Whether the set has no elements.
