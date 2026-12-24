@@ -11,7 +11,7 @@ use lazyview::binlog::Position;
 use lazyview::Snapshot;
 
 use super::engineproc::{EngineProc, Sample, Scraped, Signal, BIN_ENV};
-use super::soakcheck::{vm_rss_kib, Heap};
+use super::soakcheck::{unix_now, vm_rss_kib, Heap};
 use super::*;
 
 /// How often the memory of an engine process is read: often enough for a slope over two hours, and
@@ -31,18 +31,109 @@ pub struct Reading {
 /// What the soak reads of `/stats` for one view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewNow {
+    /// `full` or `incremental`, as the engine keeps the view.
+    pub mode: String,
     pub whole_view_refreshes: u64,
     pub last_whole_view_refresh: Option<(String, u64)>,
     pub ids_pending: u64,
     pub cascade_cached_rows: u64,
+    /// The replay position of the oldest change the view's table does not have yet, and the unix
+    /// time the engine first showed it; `None` when the view holds nothing back.
+    pub since: Option<(Position, u64)>,
 }
 
 /// The `/stats` document, as far as the soak reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewsNow {
     pub batches_dropped: u64,
+    /// The replay position the engine had read when it handed over these numbers: a view whose
+    /// `since` is `None` had every change before it. `None` before the first hand-over.
+    pub read: Option<Position>,
     /// `<schema>.<view>`.
     views: BTreeMap<String, ViewNow>,
+}
+
+/// `file:pos`, the text `/stats` writes a position in.
+fn position_of(text: &str) -> Result<Position> {
+    let (file, pos) = text
+        .rsplit_once(':')
+        .with_context(|| format!("`{text}` is not a file:pos position"))?;
+    Ok(Position {
+        file: file.to_string(),
+        pos: pos
+            .parse()
+            .with_context(|| format!("`{text}` is not a file:pos position"))?,
+    })
+}
+
+/// What a wait asks of the views the engine keeps in `full` mode (lv-super ruling on
+/// soak-proposal.md, option (a)). Such a view is rebuilt at most once per `LAZYVIEW_FULL_REFRESH_MS`
+/// and keeps what changed meanwhile deferred until that rebuild goes live, by design: with the
+/// production cadence (600 s) waiting for it costs up to one interval per wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullViews {
+    /// Waited for like every other view: the wait ends once a rebuild that covers the target has
+    /// gone live, so the oracle can compare the view. The long run's checks: they compare full-mode
+    /// views at every slot they observe.
+    Wait,
+    /// Not waited for while its refresh slot defers it within [`SoakEngine::position_hold`]
+    /// ([`Standing::deferred`]); past that bound the wait fails ([`Standing::overdue`]).
+    Defer,
+}
+
+/// A view in `full` mode whose oldest change is not in its table yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deferral {
+    /// The view's name, without the schema.
+    pub view: String,
+    /// How long ago the engine first showed that change as the view's oldest.
+    pub age: Duration,
+}
+
+/// Where the views stand against one target position ([`ViewsNow::standing`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Standing {
+    /// Views that do not have every change up to the target yet and are waited for: every view in
+    /// `incremental` mode, and with [`FullViews::Wait`] every view.
+    pub behind: Vec<String>,
+    /// Full-mode views their refresh slot defers, within the bound ([`FullViews::Defer`]).
+    pub deferred: Vec<Deferral>,
+    /// Full-mode views deferred for longer than the bound: the engine did not rebuild them in time.
+    pub overdue: Vec<Deferral>,
+}
+
+impl Standing {
+    /// Every view has the target, or is a full-mode view its slot defers within the bound.
+    pub fn done(&self) -> bool {
+        self.behind.is_empty() && self.overdue.is_empty()
+    }
+
+    /// One line per (view, target) of the full-mode views in `of`, against the engine's
+    /// `interval` (e.g. `w_union_kinds@source: deferred 212 s of 600 s + stall, not compared at
+    /// this check`). A view `specs` does not name gets one line without a target.
+    pub fn lines(
+        of: &[Deferral],
+        specs: &[ViewSpec],
+        interval: Duration,
+        what: &str,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for d in of {
+            let at = |t: &str| {
+                format!(
+                    "{}{t}: deferred {} s of {} s + stall, {what}",
+                    d.view,
+                    d.age.as_secs(),
+                    interval.as_secs()
+                )
+            };
+            match specs.iter().find(|s| s.name == d.view) {
+                Some(s) => out.extend(s.target_names().iter().map(|t| at(&format!("@{t}")))),
+                None => out.push(at("")),
+            }
+        }
+        out
+    }
 }
 
 impl ViewsNow {
@@ -52,6 +143,13 @@ impl ViewsNow {
             v[key]
                 .as_u64()
                 .with_context(|| format!("/stats has no number `{key}`"))
+        };
+        let read = match doc.get("read_position") {
+            None => bail!("/stats has no `read_position`"),
+            Some(serde_json::Value::Null) => None,
+            Some(p) => Some(position_of(
+                p.as_str().context("a read position that is no text")?,
+            )?),
         };
         let mut views = BTreeMap::new();
         for (name, v) in doc["views"].as_object().context("/stats has no `views`")? {
@@ -63,18 +161,77 @@ impl ViewsNow {
                     Some((why.to_string(), num(l, "unix")?))
                 }
             };
+            let since = match v.get("since") {
+                None => bail!("/stats has no `since` for {name}"),
+                Some(serde_json::Value::Null) => None,
+                Some(s) => {
+                    let at = s["position"]
+                        .as_str()
+                        .context("a `since` without a position")?;
+                    Some((position_of(at)?, num(s, "unix")?))
+                }
+            };
             let now = ViewNow {
+                mode: v["mode"]
+                    .as_str()
+                    .with_context(|| format!("/stats has no `mode` for {name}"))?
+                    .to_string(),
                 whole_view_refreshes: num(v, "whole_view_refreshes")?,
                 last_whole_view_refresh: last,
                 ids_pending: num(v, "ids_pending")?,
                 cascade_cached_rows: num(v, "cascade_cached_rows")?,
+                since,
             };
             views.insert(name.clone(), now);
         }
         Ok(ViewsNow {
             batches_dropped: num(doc, "batches_dropped")?,
+            read,
             views,
         })
+    }
+
+    /// Where every view stands against `target` at `now_unix`: one that holds nothing back has it
+    /// once the engine has read past it, one that holds a change back has it once that change is
+    /// past it. A full-mode view below it is, with [`FullViews::Defer`], deferred while the change
+    /// has waited at most `hold` ([`SoakEngine::position_hold`]: one `LAZYVIEW_FULL_REFRESH_MS` for
+    /// the slot and the engine's stall bound for the rebuild), and overdue after that.
+    pub fn standing(
+        &self,
+        target: &Position,
+        now_unix: u64,
+        hold: Duration,
+        full: FullViews,
+    ) -> Standing {
+        let mut out = Standing::default();
+        let read = self.read.as_ref().is_some_and(|r| r >= target);
+        for (key, v) in &self.views {
+            let name = key
+                .split_once('.')
+                .map_or(key.as_str(), |(_, n)| n)
+                .to_string();
+            let at = match &v.since {
+                None if read => continue,
+                Some((p, _)) if p >= target => continue,
+                None => {
+                    out.behind.push(name);
+                    continue;
+                }
+                Some((_, at)) => *at,
+            };
+            if full == FullViews::Wait || v.mode != "full" {
+                out.behind.push(name);
+                continue;
+            }
+            let age = Duration::from_secs(now_unix.saturating_sub(at));
+            let d = Deferral { view: name, age };
+            if age <= hold {
+                out.deferred.push(d);
+            } else {
+                out.overdue.push(d);
+            }
+        }
+        out
     }
 
     /// `None` until a flush listed the view.
@@ -168,20 +325,27 @@ pub trait SoakEngine: Sized + Send + Sync {
     /// engine that stands still; one that gains goes on ([`CatchUp`], issue #248), and one that
     /// stands still longer than [`Self::position_hold`] fails.
     ///
-    /// A view in `full` mode is exact once this returns: its deferred changes hold the reported
-    /// position until the rebuild that has them goes live, so the catch-up IS the wait for it.
+    /// A round is over once the reported position has passed the source's position, or, with
+    /// [`FullViews::Defer`], once every view has ([`ViewsNow::standing`]) except the full-mode views
+    /// their refresh slot defers within that bound: those hold the reported position at their oldest
+    /// change by design, for up to one `LAZYVIEW_FULL_REFRESH_MS` and their rebuild. One deferred past
+    /// the bound fails the wait. Returns where the views stood when the last round ended: every
+    /// view not in [`Standing::deferred`] is exact at that round's position. With
+    /// [`FullViews::Wait`] the catch-up is the wait for their rebuild, and nothing is deferred.
     fn catch_up(
         &mut self,
         src: &mut Conn,
         floor: Duration,
         rounds: usize,
-    ) -> impl Future<Output = Result<()>> + Send {
+        full: FullViews,
+    ) -> impl Future<Output = Result<Standing>> + Send {
         async move {
             let deadline = Instant::now() + floor;
             let stall = self.position_hold(
                 self.target_timeout()
                     .max(engine_bounds::default_target_timeout()),
             );
+            let mut last = Standing::default();
             for _ in 0..rounds.max(1) {
                 let target = server_position(src).await?;
                 let start = Instant::now();
@@ -194,7 +358,31 @@ pub trait SoakEngine: Sized + Send + Sync {
                     let now = self.reading().await;
                     let applied = now.as_ref().ok().and_then(|r| r.applied.as_ref());
                     if applied.is_some_and(|p| *p >= target) {
+                        last = Standing::default();
                         break;
+                    }
+                    if full == FullViews::Defer {
+                        // An engine that does not answer `/stats` for a moment only spends the time.
+                        if let Ok(views) = self.views().await {
+                            let st = views.standing(&target, unix_now(), stall, full);
+                            ensure!(
+                                st.overdue.is_empty(),
+                                "not caught up to {target}: a full-mode view was not rebuilt within \
+                                 its slot and the stall bound ({stall:?}): {}, log {}",
+                                Standing::lines(
+                                    &st.overdue,
+                                    &[],
+                                    self.full_refresh_interval(),
+                                    "past the bound"
+                                )
+                                .join("; "),
+                                self.log_path().display()
+                            );
+                            if st.done() {
+                                last = st;
+                                break;
+                            }
+                        }
                     }
                     if let CatchUpVerdict::Failed(why) = rule.sample(Instant::now(), applied) {
                         bail!(
@@ -205,7 +393,7 @@ pub trait SoakEngine: Sized + Send + Sync {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
-            Ok(())
+            Ok(last)
         }
     }
 }

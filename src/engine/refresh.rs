@@ -706,6 +706,7 @@ impl Engine {
             for t in unread.drain(..) {
                 l.stands_alone(&t);
             }
+            l.left_unanswered(targets, lagging);
         }
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
@@ -744,6 +745,7 @@ impl Engine {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                fed: Default::default(),
                 branch_dirty: BTreeMap::new(),
                 branch_posted: BTreeMap::new(),
             });
@@ -806,6 +808,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    fed: Default::default(),
                     branch_dirty: BTreeMap::new(),
                     branch_posted: BTreeMap::new(),
                 },
@@ -832,9 +835,12 @@ impl Engine {
         }
         // The kept keys change hands here, by the rule of [`hand_kept_keys`]: a target the bound
         // reported shed is handed nothing, and every other owed entry gets this refresh's sets both
-        // as its debt and as #214's re-fed marks.
-        hand_kept_keys(l, &r, lagging);
-        s.stats.refreshed(r.units, r.partial, r.all, &r.work);
+        // as its debt and as #214's re-fed marks. One whose looked-up keys pass its own share is owed
+        // the executor hook decides whether the whole view is owed instead, before this call returns.
+        // The refresh's sets move into one that all of them share, so the statistics count them first.
+        s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
+        let over = hand_kept_keys(l, &mut r, lagging, self.cfg.mem.lag_target_bytes);
+        self.lag_shed_kept(i, name, over);
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.

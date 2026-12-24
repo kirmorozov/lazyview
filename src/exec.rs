@@ -7,6 +7,7 @@
 //! Cost: nothing per binlog row here (the engine calls the core itself); per flush, one hop query per hop
 //! and chunk of missed link values, then the refresh their ids need.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -293,6 +294,8 @@ impl Dedup {
     /// report; its whole-view debt keeps the two bounds above, since the fill is what pays it and
     /// only a fill that has not landed by the deadline ends the wait.
     pub fn lag_overflow(&self, kept: usize, behind_for: Duration, debt: LagDebt) -> LagAction {
+        #[cfg(test)]
+        crate::metrics::work::lag_overflow_ask();
         let over = kept > self.lag.target_bytes || behind_for >= self.lag.hold_max;
         match (self.lag.arm, debt, over) {
             // The drop arm answers a KEY debt with the refresh at once: waiting for the byte
@@ -972,10 +975,16 @@ impl Dedup {
         self.core.commit(at, true, now);
     }
 
-    pub fn pinned(&self, def_id: u64) -> Option<Position> {
+    /// The oldest position this definition pins, borrowed from the core for stats hand-overs.
+    pub fn pinned_ref(&self, def_id: u64) -> Option<Cow<'_, Position>> {
         self.entries
             .get(&def_id)
-            .and_then(|e| self.core.pinned(e.target))
+            .and_then(|e| self.core.pinned_ref(e.target))
+            .map(Cow::Borrowed)
+    }
+
+    pub fn pinned(&self, def_id: u64) -> Option<Position> {
+        self.pinned_ref(def_id).map(Cow::into_owned)
     }
 
     pub fn pending(&self, def_id: u64) -> u64 {

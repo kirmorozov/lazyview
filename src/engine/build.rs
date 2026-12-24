@@ -1995,6 +1995,7 @@ impl Engine {
                 .as_mut()
                 .and_then(|l| l.lag.remove(t))
                 .expect("just checked it is there");
+            entry.settle();
             let held = lag_entry_held(&entry);
             let action = self.dedup.lag_overflow(
                 held,

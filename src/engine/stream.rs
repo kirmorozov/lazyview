@@ -2598,15 +2598,132 @@ impl Engine {
                         self.on_view_table_lost(&effects.dropped, &before, "dropped");
                     }
                 }
-                // #853 round 3: a DDL statement ALWAYS arms the position save. DDL is a schema
-                // change — the engine must save its position past it for a correct resume, and
-                // the visibility fence tests use DDL (CREATE TABLE, ALTER TABLE) as markers that
-                // they wait to be saved past. DDL is rare (unlike row events), so an unconditional
-                // arm cannot storm: the #853 loop was row events of another instance's
-                // bookkeeping (status-row saves) re-arming each other forever, not DDL. The
-                // `txn_view_seen` flag is still set by `on_tables_changed` for the rows-feed
-                // arming; here the arm is the statement's own significance.
-                self.persist_needed = true;
+                // #853 (#901's design), #982: a statement arms the position save only when its
+                // re-plan reaches a view. `on_tables_changed` raises `txn_view_seen` exactly when
+                // its `todo` is non-empty (a live, building or wanted view reads a table the
+                // statement names), so the save's arm and the rebuild's trigger are one decision.
+                // A statement over nothing a view reads arms nothing: on a shared server that is
+                // every neighbor's setup, its view builds' CREATE / RENAME / DROP and its DROP
+                // DATABASE, and the unconditional arm made an idle engine save once per persist
+                // interval for as long as they ran (#982). The two reasons that arm gave:
+                //
+                // 1. "A correct resume needs the position saved past every DDL." Not past one no
+                //    view reads. A restart resumes from the saved cursor and reads the statement
+                //    again through this same arm: `note_statement_dml` passes over it (not DML),
+                //    `forget_image_maps` and `on_tables_changed` only drop caches of the tables
+                //    it names (image maps, catalog entries, read-ahead marks, shapes), `todo` is
+                //    empty again, so nothing is re-planned and nothing armed, and
+                //    `on_view_table_lost` finds no view's table among them. The re-read changes
+                //    nothing; the row passes the statement with the next save a view's change
+                //    arms, or with the idle backstop (`idle_save_interval`).
+                //    `idle::reg_idle_neighbor_ddl_resume_is_idempotent` kills an engine that
+                //    has not saved past such a statement and checks the restart: it re-reads it,
+                //    saves for none, leaves the view as it was and logs no WARN or ERROR.
+                // 2. "The visibility fence tests wait to be saved past DDL markers." Their markers
+                //    are rows of `t`, which their view reads (`marker`, `save_past_marker` in
+                //    tests/visibility.rs), and the held saves of tests/chaos_recovery.rs are armed
+                //    by a one-row burst on a table every view reads; each wait logs how long its
+                //    save took. A statement over a table a view reads still arms the save and
+                //    re-plans as before (the ALTER on `t` of `visibility_ddl_drain_is_fenced`).
+                //
+                // Cost (per DDL Item::Statement/QUERY event, never per row). K = tables.len(),
+                // M = raw parsed names before dedup (bounded by the tokens produced, including
+                // executable comments), A = readahead.len(), and
+                // V = slots.len(). For slot v, W_v = wanted.len(); T_v/C_v bound either its live
+                // or next plan's tables/cascades. The common prefix is note_statement_dml
+                // (stream.rs:2800; DDL only borrows the first keyword), end_txn (stream.rs:2832;
+                // Cursor::from_position, dedup::Core::commit/Stage::commit and to_position at
+                // source/mod.rs:133,164, dedup/mod.rs:788 and dedup/stage.rs:200 clone file-name
+                // Strings; GTID or expired-prepare handling can allocate), and
+                // statement_effects (ddl.rs:54,129). The last tokenizes the text (and executable
+                // comments recursively, depth <=4; word Strings move into Tok), scans once, and
+                // dedups in O(M^2); it allocates token/Tok and parser/result Vecs, one uppercase
+                // keyword per sub-statement and two Strings per parsed name (dedup moves those
+                // Strings). fallback (ddl.rs:172) allocates its keyword/schema/"*" Strings;
+                // statement-format DML additionally allocates in
+                // note_statement_dml (keyword/table/schema Strings and its map entry).
+                //
+                // Empty tables or !ddl_in_stream skips the image-map/on_tables_changed/lost-table
+                // blocks. Otherwise on_heap (engine/mod.rs:80) allocates one boxed future; the
+                // image-map loop (binlog/stream.rs:897,905) does <=K removes or one clear.
+                // on_tables_changed (routes.rs:427) clears shapes/catalog in O(S+Cat) (their
+                // capacities), dropping entries without a query or new allocation, then:
+                //   * readahead filter/retain (routes.rs:451-457): O(A*K); clean <=A, one Vec
+                //     allocation and two String clones per clean entry (owned keys outlive retain).
+                //   * slots/wanted/plans (routes.rs:467-497): at most
+                //     O(K * sum_v(2*W_v + 2*(T_v+C_v))) comparisons, because every hit scans K
+                //     statement tables, wanted is scanned at most twice per slot (the error/waiting
+                //     fast path and the affected test), and each live/next plan scans its tables
+                //     and cascades. The own_defs check adds one K. todo allocates one Vec with
+                //     <=V entries.
+                //     For an affected view, tables.iter().all is nested in slots.iter().any;
+                //     with R_o=o.retired.len(), slot_uses (startup.rs:1835) also scans that list,
+                //     so the added worst case is O(Affected*K*(V+sum_o R_o)), Affected <=V
+                //     (<=O(V*K*V*(1+R)), R=max R_o). base_name (target/mod.rs:571) borrows.
+                //     hit_parts borrows the cascade parent fields: zero cascade-parent String
+                //     clones (the old temporary TableRef's two Strings are removed).
+                //
+                // The scan bound ends at todo. For each entry (<=V), the existing affected-view
+                // branch is additional: swap_in_place (build.rs:356) may scan V slots in idx_of
+                // (startup.rs:1319), clone held TableRef keys and deep TableInfo values
+                // (build.rs:387-398), and may flush (flush_dedup, flush.rs:968; due jobs can
+                // issue source/target SQL), fence (fence.rs:752), parse_and_plan (plan.rs:93;
+                // catalog queries on misses), and catalog_head (plan.rs:489; current_position
+                // query), then rebuild_routes (routes.rs:116), which rebuilds
+                // route/need/core_reads maps over all V slots per call. Otherwise stale_from
+                // (build.rs:476) scans H_v=table_heads.len() and clones its initial Position plus a table-head Position
+                // for each improvement; schedule_replan_at (plan.rs:457) may find the slot in V,
+                // clone one since Position and allocate a replan entry. DROP/TRUNCATE may call
+                // on_view_table_lost even with empty todo (build.rs:497): view_table_hits
+                // (build.rs:531) scans V slots, each live target list G_v=targets.len() and K
+                // tables, and allocates a result Vec, one name String and optionally one Position
+                // String per hit. Swap/replan calls are per todo entry; lost-table hits are per
+                // statement, so a view can occur in both paths. The SQL is the existing flush,
+                // catalog and fence work just named, never work added by the unchanged arm.
+                // after_boundary (lag.rs:1208-1226) is not DDL-only. Its direct callers are
+                // MySQL Item::Commit (XID/COMMIT and one-phase XA) at stream.rs:2561,
+                // Item::XaPrepare at :2451, Item::XaEnd at :2537, Item::Statement at :2732,
+                // Item::Incident at :2745 and a moved heartbeat at :2784; PostgreSQL
+                // PgItem::Commit at :1518; and flush.rs:942. Begin/Gtid/XaStart/Rows do not
+                // call it directly, but COMMIT/XID does, so these walks can run once per
+                // transaction as well as on statement, incident, heartbeat and flush boundaries.
+                //
+                // Let V = slots.len(). The first pass visits each live version once. For live
+                // version v, A_v = dirty.images.len() (one set per alias, sized by
+                // ViewDirty::for_aliases at accumulate.rs:428-435, so plan-bounded):
+                // dirty.images.iter().all (lag.rs:1213) checks at most A_v sets with O(1)
+                // is_empty calls, short-circuits, never visits pending keys, and allocates and
+                // queries nothing. If recent is nonempty and all sets are empty, recent.prune
+                // (lag.rs:1214 -> lookback.rs:138-140) visits H_v = recent.held.len() batches.
+                // H_v is DATA-SIZED: a refresh of a view with two or more plain lookup aliases
+                // and fresh images pushes one batch (read.rs:848-852), kept until the reader
+                // passes that refresh's server snapshot position, so while the reader trails
+                // the server (a catch-up backlog) every refresh stays held and H_v grows with
+                // the refreshes of the window. retain allocates nothing and issues no query;
+                // expired batches drop their owned image keys (each batch dropped once).
+                //
+                // Unless defs_dirty, pending_floor(false) (lag.rs:1222,697-705) clones the
+                // boundary and floor_pins_of walks the V slots (lag.rs:548-617). With held =
+                // false the two lookback pins (lag.rs:575,602) are skipped, so no
+                // recent.floor walk runs. For each non-error live version, the l.lag loop
+                // (lag.rs:584-600) visits L_v = lag.len() entries; lag is a BTreeMap keyed by
+                // target name (mod.rs:164), so L_v <= G_v, the view's configured targets
+                // (config-bounded, shed entries included), and no entry's key sets are walked.
+                // The other pins add at most four per slot (stale_since, since, building_floor
+                // and dedup.pinned: one map get, exec.rs:975-979, then an O(1) slot lookup,
+                // dedup/mod.rs:472-476,1142-1150). There is no SQL query. With P pin visits
+                // (P <= 4V + sum_v G_v), at most P+V+4 Position clones are made, each one
+                // file-name String: P in lower_pos, at most V in dedup.pinned, and four fixed
+                // copies (read, pending_floor's to_position, pending_floor_of's initial floor,
+                // applied(); source/mod.rs:164, lag.rs:231,697,1198, metrics.rs:1074-1079).
+                // No collection is allocated; the final bool take/OR has no query or
+                // allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
+                // O(K*(1+A+sum_v(...))) scan, the optional lost-table scan and this boundary
+                // work; an affected DDL adds the nested product and the per-todo work above.
+                // Per transaction (COMMIT/XID) the boundary work is O(sum_v (A_v + G_v + 4))
+                // plan/config-bounded plus the data-sized O(sum_v H_v) lookback prune; that
+                // prune is reported for its own issue, not redesigned here.
+                self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }
             Item::Heartbeat => {
