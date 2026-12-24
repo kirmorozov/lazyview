@@ -586,7 +586,7 @@ impl Engine {
                     "{t}(all={} down={} units={} due={} failures={})",
                     g.all,
                     g.down,
-                    g.units.len() + g.partial.iter().map(UnitSet::len).sum::<usize>(),
+                    g.owed_len(),
                     g.retry_at <= now,
                     g.failures,
                 )

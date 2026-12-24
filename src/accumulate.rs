@@ -64,6 +64,16 @@ impl UnitSet {
         self.keys.extend(other.keys);
     }
 
+    /// [`Self::extend`] from a set that stays where it is: a key is copied only if it is new here.
+    pub fn extend_from(&mut self, other: &UnitSet) {
+        self.ints.union_from(&other.ints);
+        for k in &other.keys {
+            if !self.keys.contains(k) {
+                self.keys.insert(k.clone());
+            }
+        }
+    }
+
     pub fn contains(&self, key: &[Datum]) -> bool {
         match key {
             [Datum::Int(i)] => self.ints.contains(intset::from_i64(*i)),
@@ -640,6 +650,16 @@ pub fn extend_partial(into: &mut Vec<UnitSet>, from: Vec<UnitSet>) {
     }
     for (mine, theirs) in into.iter_mut().zip(from) {
         mine.extend(theirs);
+    }
+}
+
+/// [`extend_partial`] from sets that stay where they are ([`UnitSet::extend_from`]).
+pub fn extend_partial_from(into: &mut Vec<UnitSet>, from: &[UnitSet]) {
+    if into.len() < from.len() {
+        into.resize_with(from.len(), UnitSet::default);
+    }
+    for (mine, theirs) in into.iter_mut().zip(from) {
+        mine.extend_from(theirs);
     }
 }
 

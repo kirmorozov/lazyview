@@ -604,7 +604,8 @@ impl Engine {
     /// and — inside the replay window only — every other target of the live version that is
     /// behind and still owed keys. A target behind resolves nothing of its own while the window
     /// is closed: the targets that are written hold the rows it is owed through (it was handed
-    /// every unit of every refresh it missed, `hand_kept_keys`). In the window it may hold rows
+    /// every unit of every refresh it missed, `hand_kept_keys`), unless each of them answers for its
+    /// own rows only ([`Version::left_unanswered`], #910). In the window it may hold rows
     /// no target written now holds, so it is asked too. One owed the whole view, or released,
     /// has nothing to answer for. `None` (the usual case): read `targets`, no allocation.
     pub(super) fn replay_consult(&self, table: &str, targets: &[String]) -> Option<Vec<String>> {

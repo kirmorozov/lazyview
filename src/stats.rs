@@ -231,9 +231,9 @@ impl Flush {
     /// A refresh of the live version took `units` and the partial unit keys `partial` (per set
     /// of the plan's partial units; each counts as one id) from the buffer and refreshed them;
     /// `all`: the single row of a global view. One that neither refreshed nor queried anything
-    /// (a global view without a change) is not counted. Only the number of ids is kept: the
-    /// sets are dropped here.
-    pub fn refreshed(&mut self, units: UnitSet, partial: Vec<UnitSet>, all: bool, work: &Work) {
+    /// (a global view without a change) is not counted. Only the number of ids is kept, read from
+    /// the sizes of the sets.
+    pub fn refreshed(&mut self, units: &UnitSet, partial: &[UnitSet], all: bool, work: &Work) {
         let n =
             (units.len() + partial.iter().map(UnitSet::len).sum::<usize>()) as u64 + u64::from(all);
         self.work.add(work);
