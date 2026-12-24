@@ -4322,10 +4322,11 @@ jobs:
       # target, pass T paging its units by keyset statement, src/target/postgres.rs TargetUnitsPg),
       # and the chunked form of that family's whole read is this job's XA leg, required by name.
       - name: supervisor (postgres target)
-        # eight cases, each over both families: the seeded corpus, the build of every view on both
+        # nine cases, each over both families: the seeded corpus, the build of every view on both
         # target kinds, the writers, the lock holder on the leg's own target, the monitor that fails
         # on a reordering, the fenced timeout, the two ways a dead target comes to owe a whole view
-        # (#789), the row only a target's own retry or build saw (#811), the changes a build for one target
+        # (#789), the row only a target's own retry or build saw (#811), the row
+        # a retry no longer finds (#910), the changes a build for one target
         # buffers (held at its swap, with and without a crash), the version that went live without a
         # target (#846), and the exact oracle compares at convergence. Above the indexes, XA and throughput
         # legs in cost, under the job's own bound.
@@ -4344,7 +4345,7 @@ jobs:
           # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_HEALTH_ADDR: "off"
-        # --color never: the greps below read these files as plain text. --exact with the eight names:
+        # --color never: the greps below read these files as plain text. --exact with the nine names:
         # only this suite's both-family cases run, so no other test of the binary can put a line into
         # the files the step reads. The run writes stdout and stderr to SEPARATE files, never a merged
         # 2>&1 tee — the reason is the one the throughput step above gives: libtest prints the
@@ -4370,6 +4371,7 @@ jobs:
             sup_a_target_dead_at_the_start_holds_no_build_slot \
             sup_a_row_only_a_retry_saw_is_taken_back \
             sup_a_row_only_a_build_saw_is_taken_back \
+            sup_a_row_a_retry_no_longer_saw_is_taken_back \
             sup_a_build_for_one_target_keeps_what_it_buffered \
             sup_a_version_that_misses_a_target_owes_it_the_view \
             >"$log" 2>"$sup" || rc=$?
@@ -4382,11 +4384,11 @@ jobs:
           # accept the real path/last segment or that bracketed tag; STRICT matches either name too.
           # REQUIRE_PG plus STRICT must have turned a lost server or a lost opt-in into a failure, so
           # a SKIP at all means a leg did not run for real.
-          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_row_a_retry_no_longer_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
             grep -qE "SKIP ([^ ]*::)?${s}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$s\\]:" "$log" "$sup" \
               && { echo "::error::the $s case reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=sup_ must fail, not skip (see $log, $sup)"; exit 1; }
           done
-          # the same eight names as the --exact list above, one per line here too: this loop is what turns
+          # the same nine names as the --exact list above, one per line here too: this loop is what turns
           # a filtered-out or skipped case into a RED step, so the two lists have to read side by side, and
           # only lines with one name each make that a comparison of names rather than of paragraphs
           for t in sup_hot_units_converge_without_reordering \
@@ -4395,15 +4397,16 @@ jobs:
                    sup_a_target_dead_at_the_start_holds_no_build_slot \
                    sup_a_row_only_a_retry_saw_is_taken_back \
                    sup_a_row_only_a_build_saw_is_taken_back \
+                   sup_a_row_a_retry_no_longer_saw_is_taken_back \
                    sup_a_build_for_one_target_keeps_what_it_buffered \
                    sup_a_version_that_misses_a_target_owes_it_the_view; do
             grep -q "^test $t \.\.\. ok\$" "$log" \
               || { echo "::error::$t did not run and pass on the PostgreSQL target (see $log)"; exit 1; }
           done
-          # The libtest summary beside the by-name greps: eight passed and none failed, so no name
+          # The libtest summary beside the by-name greps: nine passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
-          grep -q 'test result: ok\. 8 passed; 0 failed; 0 ignored' "$log" \
-            || { echo "::error::the eight both-family cases did not all pass (no 'test result: ok. 8 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+          grep -q 'test result: ok\. 9 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the nine both-family cases did not all pass (no 'test result: ok. 9 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
           # server, keyed by the case's own scenario label (tests/common/mod.rs Ctx::test). Zero means
           # the target was never there; one means a case ran its MySQL leg alone.
@@ -4413,11 +4416,11 @@ jobs:
             printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$legs"
           echo "supervisor (postgres target): ${n} PostgreSQL leg(s) executed"
-          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_row_a_retry_no_longer_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
             printf '%s\n' "$legs" | grep -qE "^PG-LEG $s pg: ran on [a-z0-9]+$" \
               || { echo "::error::the $s case left no PG-LEG line: its PostgreSQL leg never reached a server, so the case proved its MySQL leg only (LAZYVIEW_TEST_PG_DSNS lost?) (see $sup)"; exit 1; }
           done
-          [ "$n" -eq 8 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the eight names (see $sup)"; exit 1; }
+          [ "$n" -eq 9 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the nine names (see $sup)"; exit 1; }
           exit "$rc"
       # pg-parity inventory row 8 (O2/P5, 2026-12-14): the lag gauge and the shipped behind-source
       # alert over a PostgreSQL target. The tests of the health binary that measure seconds
@@ -5459,6 +5462,33 @@ jobs:
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_source_pause 2>&1 | tee "$LV_TEST_LOGS/soak-pause.log"
           grep -q "^test result: ok\. 1 passed" "$LV_TEST_LOGS/soak-pause.log" \
             || { echo "::error::soak_source_pause did not run and pass"; exit 1; }
+      - name: soak XA writer legs (#575)
+        # The five XA writer tests of #575 (the retried collision, the collision under an id a live
+        # session still holds, the mid-XA crash, the writer-start sweep, and the privilege contract
+        # that provisions it) run NOWHERE else in CI: the two steps above filter to
+        # soak_smoke_30m and soak_source_pause, and no other job runs the soak binary. That is how
+        # the issue came back once already. This step is also where the XA privilege contract is
+        # pinned on the real server: the sweep and the probe both read what `XA RECOVER` answers
+        # (MySQL from 8.0.29 gates it on the dynamic XA_RECOVER_ADMIN, refusing with
+        # ERROR 1401/XAER_RMERR; MariaDB 10.11.20 gates it on neither RELOAD nor SUPER, and that
+        # leg says so instead of claiming a gate), and
+        # LAZYVIEW_TEST_STRICT=soak_xa_ (#407) refuses a skipped leg outright — so an account that
+        # loses what its grant carried is a red check here, never a green SKIP line.
+        # The five take seconds (no soak window: crafted branches, one KILL, one sweep).
+        if: ${{ !cancelled() && steps.servers-up.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_TEST_STRICT: soak_xa_
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_xa_ 2>&1 | tee "$LV_TEST_LOGS/soak-xa.log"
+          grep -q "^test result: ok\. 5 passed" "$LV_TEST_LOGS/soak-xa.log" \
+            || { echo "::error::the #575 XA writer legs did not run and pass (5 tests expected)"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

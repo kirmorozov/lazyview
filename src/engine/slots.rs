@@ -429,6 +429,7 @@ pub(super) mod tests {
             error: None,
             retired: Vec::new(),
             last_full: None,
+            shown_since: None,
             wanted: Vec::new(),
             stale_since: None,
             waiting: None,

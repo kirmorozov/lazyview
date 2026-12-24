@@ -31,11 +31,20 @@ fn fold(view: &str, tally: Tally, flush: Flush, pending: u64) -> Fold {
         cascade_cached_bytes: 0,
         refresh_failures: 0,
         source_lag_seconds: 0,
+        since: None,
         // The tests below count rows and flushes, not the index records of the view.
         failed_indexes: Arc::default(),
         pending_indexes: Arc::default(),
         built_indexes: Arc::default(),
         covered_keys: Arc::default(),
+    }
+}
+
+/// The replay position a batch is handed over at.
+fn read(at: u64) -> Position {
+    Position {
+        file: "binlog.000004".into(),
+        pos: at,
     }
 }
 
@@ -124,8 +133,8 @@ fn folds_keep_the_invariant() {
     }
     let mut f = Flush::default();
     f.refreshed(
-        std::mem::take(&mut buf),
-        Vec::new(),
+        &std::mem::take(&mut buf),
+        &[],
         false,
         &Work {
             source_queries: 1,
@@ -153,8 +162,8 @@ fn folds_keep_the_invariant() {
     let mut taken = std::mem::take(&mut buf);
     taken.extend(keys(&[("a", 1), ("a", 2), ("b", 1), ("c", 1), ("c", 2)]));
     f.refreshed(
-        taken,
-        Vec::new(),
+        &taken,
+        &[],
         false,
         &Work {
             ids_resolved: 5,
@@ -171,12 +180,7 @@ fn folds_keep_the_invariant() {
 
     // Flush 3: the pending ids are refreshed; a build hands 3 ids over, one already pending.
     let mut f = Flush::default();
-    f.refreshed(
-        std::mem::take(&mut buf),
-        Vec::new(),
-        false,
-        &Work::default(),
-    );
+    f.refreshed(&std::mem::take(&mut buf), &[], false, &Work::default());
     f.carried(3, 1);
     agg.apply(vec![fold("s.v", Tally::default(), f, 2)]);
     let s = agg.snapshot().views["s.v"].clone();
@@ -192,12 +196,12 @@ fn folds_keep_the_invariant() {
 #[test]
 fn idle_refreshes_are_not_counted() {
     let mut f = Flush::default();
-    f.refreshed(UnitSet::default(), Vec::new(), false, &Work::default());
+    f.refreshed(&UnitSet::default(), &[], false, &Work::default());
     assert_eq!((f.refreshes, f.updated), (0, 0));
     // Lookups that found nothing still cost a refresh.
     f.refreshed(
-        UnitSet::default(),
-        Vec::new(),
+        &UnitSet::default(),
+        &[],
         false,
         &Work {
             lookup_queries: 2,
@@ -217,8 +221,8 @@ fn partial_keys_count_as_ids() {
     }
     let mut f = Flush::default();
     f.refreshed(
-        ints(&[1]),
-        vec![ints(&[1, 2]), ints(&[1])],
+        &ints(&[1]),
+        &[ints(&[1, 2]), ints(&[1])],
         false,
         &Work::default(),
     );
@@ -238,12 +242,12 @@ fn global_views_count_their_single_unit() {
     t.id(true);
     t.id(false);
     let mut f = Flush::default();
-    f.refreshed(UnitSet::default(), Vec::new(), true, &Work::default());
+    f.refreshed(&UnitSet::default(), &[], true, &Work::default());
     agg.apply(vec![fold("s.g", t, f, 0)]);
     let mut f = Flush::default();
     let mut t = Tally::default();
     t.id(true);
-    f.refreshed(UnitSet::default(), Vec::new(), true, &Work::default());
+    f.refreshed(&UnitSet::default(), &[], true, &Work::default());
     agg.apply(vec![fold("s.g", t, f, 0)]);
     let s = agg.view("s.g");
     assert_eq!(
@@ -281,6 +285,24 @@ fn builds_and_whole_view_refreshes() {
     agg.apply(vec![fold("s.w", Tally::default(), Flush::default(), 0)]);
     let snap = agg.snapshot();
     assert_eq!(snap.views.keys().collect::<Vec<_>>(), ["s.w"]);
+}
+
+/// A view's `since` is the newest batch's, as `{position, unix}` (what the soak harness and an
+/// operator read), and `null` once a batch says the view holds nothing back.
+#[test]
+fn since_is_the_newest_batch_value() {
+    let mut agg = Aggregator::default();
+    let mut f = fold("s.v", Tally::default(), Flush::default(), 0);
+    f.since = Some(Arc::new((read(400), 1_766_000_000)));
+    agg.apply(vec![f]);
+    let j = agg.snapshot().to_json();
+    assert_eq!(j["views"]["s.v"]["since"]["position"], "binlog.000004:400");
+    assert_eq!(j["views"]["s.v"]["since"]["unix"], 1_766_000_000u64);
+    agg.apply(vec![fold("s.v", Tally::default(), Flush::default(), 0)]);
+    assert_eq!(
+        agg.snapshot().to_json()["views"]["s.v"]["since"],
+        Value::Null
+    );
 }
 
 /// The sweep's accounting (R-02): `Flush::swept` is called once per sweep, so two sweeps of one
@@ -362,7 +384,7 @@ fn prometheus_series_per_view() {
     t.row(false);
     t.id(true);
     let mut f = Flush::default();
-    f.refreshed(ints(&[1]), Vec::new(), false, &Work::default());
+    f.refreshed(&ints(&[1]), &[], false, &Work::default());
     agg.apply(vec![
         fold("s.a", t, f, 0),
         fold("s.b\"q", Tally::default(), Flush::default(), 0),
@@ -398,8 +420,8 @@ async fn aggregator_publishes_batches_and_ends_with_the_sender() {
     let mut t = Tally::default();
     t.id(true);
     t.id(false);
-    tx.send(vec![fold("s.v", t, Flush::default(), 1)]);
-    tx.send(vec![fold("s.v", t, Flush::default(), 2)]);
+    tx.send(read(400), vec![fold("s.v", t, Flush::default(), 1)]);
+    tx.send(read(410), vec![fold("s.v", t, Flush::default(), 2)]);
     let sent = reg.sent();
     assert_eq!(sent, 2);
     // The current-thread runtime has not run the task yet: nothing is published.
@@ -417,6 +439,8 @@ async fn aggregator_publishes_batches_and_ends_with_the_sender() {
     let j = snap.to_json();
     assert_eq!(j["views"]["s.v"]["ids_marked"], 4);
     assert_eq!(j["batches_dropped"], 0);
+    // The point the views' `since` is measured against: the newest batch's.
+    assert_eq!(j["read_position"], "binlog.000004:410");
     assert!(j.get("batches").is_none());
 }
 
@@ -428,7 +452,10 @@ async fn full_channel_drops_and_counts_the_batch() {
     let (tx, task) = spawn_aggregator(reg.clone());
     // The current-thread runtime runs the task only at an await: nothing is consumed here.
     for _ in 0..=CHANNEL_BATCHES {
-        tx.send(vec![fold("s.v", Tally::default(), Flush::default(), 0)]);
+        tx.send(
+            read(0),
+            vec![fold("s.v", Tally::default(), Flush::default(), 0)],
+        );
     }
     assert_eq!(reg.snapshot().batches_dropped, 1);
     drop(tx);
