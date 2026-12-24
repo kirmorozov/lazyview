@@ -1701,7 +1701,14 @@ pub async fn view_rows<E: SoakEngine>(
     )
     .await?;
     c.disconnect().await.ok();
-    let now = eng.views().await?;
+    let mut now = eng.views().await?;
+    // A restarted engine can have ready state rows before its first stats hand-over. Wait for the
+    // expected names with a bounded condition wait; a genuinely missing view still fails below.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while names.iter().any(|name| now.view(src, name).is_none()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        now = eng.views().await?;
+    }
     let dropped = now.batches_dropped;
     let mut out = Vec::new();
     for r in state {
