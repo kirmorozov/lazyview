@@ -6535,6 +6535,38 @@ mod tests {
         }
     }
 
+    /// The incremental image/derive merge path visits the incoming chunk, not the destination's
+    /// existing N or 10N entries. This is the counted counterpart of the fan-out proof above.
+    #[test]
+    fn union_image_derive_merge_work_is_independent_at_two_sizes() {
+        const CHUNK: usize = 32;
+        let key = |i: usize| -> Key { vec![Datum::Int(i as i64)].into() };
+
+        for size in [1_000usize, 10_000] {
+            let mut destination = ViewDirty::for_aliases(1);
+            for i in 0..size {
+                destination.insert_image(0, key(i));
+                destination.insert_derive(0, key(i));
+            }
+            let mut incoming = ViewDirty::for_aliases(1);
+            for i in 0..CHUNK {
+                incoming.insert_image(0, key(size + i));
+                incoming.insert_derive(0, key(size + i));
+            }
+
+            dirty_work::take();
+            destination.merge_union_debt(incoming);
+            assert_eq!(
+                dirty_work::take(),
+                (2 * CHUNK) as u64,
+                "image/derive merge walked the destination at size {size}"
+            );
+            assert_eq!(destination.images[0].len(), size + CHUNK);
+            assert_eq!(destination.derive[0].len(), size + CHUNK);
+            assert_eq!(destination.key_count(), 2 * (size + CHUNK));
+        }
+    }
+
     #[test]
     fn branch_totals_survive_detach_take_and_merge() {
         let mut root = ViewDirty::for_aliases(0);
