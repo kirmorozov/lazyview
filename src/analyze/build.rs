@@ -120,7 +120,7 @@ fn plan_block_impl(
             def.name
         );
     }
-    let all_tables = referenced_tables(&def.query, default_schema);
+    let all_tables = def.tables(default_schema);
     for t in &all_tables {
         if METADATA_TABLES.iter().any(|m| m.eq_ignore_ascii_case(&t.1)) {
             bail!("lazyview metadata table `{}` cannot be a view source", t.1);
@@ -347,7 +347,7 @@ fn plan_block_impl(
                 };
                 let (n, t) = aliases
                     .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(&q))
+                    .find(|(n, _)| def.names.alias_eq(n, &q))
                     .ok_or_else(|| anyhow!("unknown table {q}.*"))?;
                 for c in t.columns.iter().filter(|c| !c.invisible) {
                     projection.push(SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
@@ -400,7 +400,10 @@ fn plan_block_impl(
     }
     select.projection = projection;
 
-    let scope = Scope { aliases: &aliases };
+    let scope = Scope {
+        aliases: &aliases,
+        names: def.names,
+    };
     strip_column_schemas(select, &scope);
     // VIRTUAL generated columns have no value in the row images (lookups substitute literal
     // rows): every reference becomes the column's own expression over its base columns, before
@@ -986,7 +989,7 @@ fn plan_block_impl(
     // Tables read by subqueries in the ORDER BY of a top-N view: a change of a column they name
     // recomputes it, like a change of its own tables (cascades into them too).
     let order_tables = match (&order_usage, &top_n) {
-        (Some(o), Some(_)) => order_subquery_tables(o, default_schema, tables),
+        (Some(o), Some(_)) => order_subquery_tables(o, default_schema, tables, def.names),
         _ => Vec::new(),
     };
     let mut presence: Vec<Presence> = Vec::new();

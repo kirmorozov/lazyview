@@ -214,15 +214,15 @@ fn reg_hop_selects_cover_the_view_ids() {
                     &format!("SELECT DISTINCT `{pc}` FROM `{tbl}` WHERE `{pc}` IS NOT NULL"),
                 )
                 .await?;
-                let full = format!(
-                    "{} AND {} IN ({})",
-                    h.select,
+                // The partner values fill the hop's key-filter place, as the executor fills it.
+                let full = h.select.with_keys(&format!(
+                    "{} IN ({})",
                     h.partner[0],
                     vals.iter()
                         .map(|(v,)| v.to_string())
                         .collect::<Vec<_>>()
                         .join(", ")
-                );
+                ));
                 let got: Vec<(i64, i64)> = typed_rows(&mut c, &full).await?;
                 let got_ids: std::collections::BTreeSet<i64> = got.iter().map(|r| r.1).collect();
                 ensure!(
@@ -286,7 +286,7 @@ fn reg_hop_select_after_link_delete() {
         let lazyview::access::Path::Hop(h) = &o.path else {
             bail!("expected a hop for `d`, got {:?}", o.path);
         };
-        let sql = format!("{} AND {} IN (1)", h.select, h.partner[0]);
+        let sql = h.select.with_keys(&format!("{} IN (1)", h.partner[0]));
         let got: Vec<(i64, i64)> = typed_rows(&mut c, &sql).await?;
         let ids: Vec<i64> = got.iter().map(|r| r.1).collect();
         ensure!(

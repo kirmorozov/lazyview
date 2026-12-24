@@ -1418,6 +1418,9 @@ struct Engine {
     flavor: Flavor,
     /// Source capabilities, detected from the flavor once at connect.
     caps: SourceCaps,
+    /// How the source matches FROM names, case included (its `lower_case_table_names` and
+    /// `caps.cte_names_fold_case`, read once at connect): every definition is analyzed with it.
+    names: crate::dialect::NameCase,
     /// The server's `VERSION()` (the source's planning rules read it, see `refuse_for_source`).
     server_version: String,
     /// C-01 (#7): the layouts this server logs a row image in (`source::image_layouts` of

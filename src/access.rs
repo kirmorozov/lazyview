@@ -7,12 +7,14 @@ use std::sync::Arc;
 
 use sqlparser::ast::{BinaryOperator, Expr, InTarget, SetExpr};
 
+use crate::analyze::follow;
 use crate::analyze::{
     definition_hash, int_sql, is_create_statement, parse_definition, parse_select, quote_ident,
     referenced_tables, ConstFilter, Edge, Mode, ParsedDef, ViewPlan,
 };
 use crate::catalog::{ColKind, Column, FkAction, TableInfo, TableRef};
 use crate::datum::Datum;
+use crate::dialect::text::{keys_place, Template};
 
 /// The view's unit, by expression.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,8 +85,8 @@ pub enum Path {
     Whole,
 }
 
-/// The SELECT reads the chain's tables only, not the occurrence's: the executor appends
-/// `AND (<partner>) IN (<link values from the occurrence's images>)`, so a link row deleted or
+/// The SELECT reads the chain's tables only, not the occurrence's: the executor fills in
+/// `(<partner>) IN (<link values from the occurrence's images>)`, so a link row deleted or
 /// moved in the same window still finds the ids its old value reached (the chain rows exist
 /// unless their own, traced, events removed them).
 #[derive(Debug, Clone, PartialEq)]
@@ -92,12 +94,16 @@ pub struct Hop {
     pub link_cols: Vec<usize>,
     pub partner: Vec<String>,
     /// The partner columns as (alias, column) ordinals, in `link_cols` order. The executor
-    /// appends `AND (<partner>) IN (<link values>)`, single- or multi-column, built and
+    /// fills in `(<partner>) IN (<link values>)`, single- or multi-column, built and
     /// checked against the server rules in 6R/6T.
     pub partner_cols: Vec<(usize, usize)>,
     pub positions: Vec<usize>,
     pub aliases: Vec<usize>,
-    pub select: String,
+    /// The hop SELECT with one place, its key filter: a reader gets the statement only with the
+    /// filter filled in ([`Template::with_keys`]). It has no parameter slot of its own.
+    pub select: Template,
+    /// `select` as one branch of a statement that asks for several links, each labelled.
+    pub labelled: Template,
 }
 
 /// One cascading foreign key whose parent deletes / key updates the view must handle.
@@ -494,8 +500,8 @@ fn chain(
     Ok((c.aliases, c.links, c.positions))
 }
 
-/// The SELECT reads the chain's tables only, not the occurrence's: the executor appends
-/// `AND (<partner>) IN (<link values from the occurrence's images>)`, so a link row deleted or
+/// The SELECT reads the chain's tables only, not the occurrence's: the executor fills in
+/// `(<partner>) IN (<link values from the occurrence's images>)`, so a link row deleted or
 /// moved in the same window still finds the ids its old value reached (the chain rows exist
 /// unless their own, traced, events removed them).
 fn hop(p: &ViewPlan, y: usize) -> Result<Hop, String> {
@@ -525,68 +531,24 @@ fn hop(p: &ViewPlan, y: usize) -> Result<Hop, String> {
             return Err("link columns of different types".into());
         }
     }
-    let qcol = |al: usize, col: usize| {
-        format!(
-            "{}.{}",
-            quote_ident(&p.aliases[al].name),
-            quote_ident(&p.aliases[al].table.columns[col].name)
-        )
+    let partner_cols: Vec<(usize, usize)> = c.links.iter().map(|&(_, pc)| pc).collect();
+    let edges = || {
+        let own = c.edges.iter().map(|&ei| &p.edges[ei]);
+        own.filter(|e| e.a.0 != y && e.b.0 != y).map(|e| (e.a, e.b))
     };
-    let partner: Vec<String> = c
-        .links
-        .iter()
-        .map(|&(_, (al, col))| qcol(al, col))
-        .collect();
-    let mut sel = partner.clone();
-    sel.extend(c.positions.iter().map(|&i| p.unit_exprs[i].clone()));
-    let from: Vec<String> = c
-        .aliases
-        .iter()
-        .copied()
-        .map(|al| {
-            let a = &p.aliases[al];
-            format!(
-                "{}.{} AS {}",
-                quote_ident(&a.table.schema),
-                quote_ident(&a.table.name),
-                quote_ident(&a.name)
-            )
-        })
-        .collect();
-    let mut where_parts: Vec<String> = c
-        .edges
-        .iter()
-        .filter(|&&ei| p.edges[ei].a.0 != y && p.edges[ei].b.0 != y)
-        .map(|&ei| {
-            let e = &p.edges[ei];
-            format!("{} = {}", qcol(e.a.0, e.a.1), qcol(e.b.0, e.b.1))
-        })
-        .collect();
-    for &al in &c.aliases {
-        for f in p.filters_of(al) {
-            where_parts.push(format!(
-                "{} IN ({})",
-                qcol(al, f.col),
-                f.values.iter().map(int_sql).collect::<Vec<_>>().join(", ")
-            ));
-        }
-    }
+    let select = |keys| follow::hop(p, &c.aliases, &partner_cols, &c.positions, edges(), keys);
+    let nested = Expr::Nested(Box::new(keys_place()));
     Ok(Hop {
         link_cols: c.links.iter().map(|&(col, _)| col).collect(),
-        partner,
-        partner_cols: c.links.iter().map(|&(_, pc)| pc).collect(),
+        partner: partner_cols
+            .iter()
+            .map(|&(a, col)| follow::alias_column(&p.aliases[a], col).to_string())
+            .collect(),
+        select: select(keys_place()).template(&[]),
+        labelled: follow::labelled(select(nested)).template(&[]),
+        partner_cols,
         positions: c.positions,
         aliases: c.aliases,
-        select: format!(
-            "SELECT DISTINCT {} FROM {} WHERE {}",
-            sel.join(", "),
-            from.join(", "),
-            if where_parts.is_empty() {
-                "TRUE".to_string()
-            } else {
-                where_parts.join(" AND ")
-            }
-        ),
     })
 }
 
