@@ -377,6 +377,18 @@ pub(crate) fn save_position_pair_epoch_sql(schema: &str) -> String {
     )
 }
 
+/// The takeover's epoch bump: the instance's status row is created at epoch 1 or moved one up,
+/// and the epoch that is now ours comes back from the same statement.
+pub(crate) fn bump_epoch_sql(schema: &str) -> String {
+    format!(
+        "INSERT INTO {} AS s (\"instance_id\", \"epoch\") VALUES ($1, 1) \
+         ON CONFLICT (\"instance_id\") DO UPDATE \
+         SET \"epoch\" = s.\"epoch\" + 1, \"updated_at\" = pg_catalog.now() \
+         RETURNING \"epoch\"",
+        qname(schema, STATUS)
+    )
+}
+
 /// The columns the operations run requires of one table on this family: the MySQL list
 /// minus the two pre-cursor columns of the status row, which this family never had
 /// (see [`create_status`]). The fence table is not in it at all — that fence is not
@@ -544,6 +556,7 @@ pub async fn verify(client: &Client, schema: &str, defs_schema: &str) -> Result<
 /// convenience view when it is missing or outdated. No fence table, no collation fix,
 /// no cursor widening: this family has no pre-cursor history to widen (module doc).
 pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<()> {
+    ensure_schema(client, schema).await?;
     if !table_present(client, defs_schema, DEFS).await? {
         own_ddl(client, defs_schema, DEFS, &create_defs(defs_schema)).await?;
     }
@@ -602,6 +615,39 @@ pub async fn ensure(client: &Client, schema: &str, defs_schema: &str) -> Result<
         }
     }
     Ok(())
+}
+
+/// Creates lazyview's own schema when it is missing: a PostgreSQL DSN names a database, and the
+/// schema that holds lazyview's tables is the setup run's to create (a definitions schema of the
+/// management user's own is not). Asked first, so a run that finds it issues no DDL; a concurrent
+/// setup run that created it in between is the same answer, whichever way the server reports it.
+async fn ensure_schema(client: &Client, schema: &str) -> Result<()> {
+    let present = client
+        .query_opt(
+            "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = $1",
+            &[&schema],
+        )
+        .await?
+        .is_some();
+    if present {
+        return Ok(());
+    }
+    let sql = format!("CREATE SCHEMA IF NOT EXISTS {}", quote_ident(schema));
+    match client.execute(&sql, &[]).await {
+        Ok(_) => Ok(()),
+        Err(e)
+            if e.code() == Some(&SqlState::DUPLICATE_SCHEMA)
+                || e.code() == Some(&SqlState::UNIQUE_VIOLATION) =>
+        {
+            Ok(())
+        }
+        Err(e) if access_denied(&e) => Err(SetupRequired(vec![format!(
+            "no right to create schema {}",
+            quote_ident(schema)
+        )])
+        .into()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// The question [`overview_is_current`] asks, rendered apart so the lib test can quote it.
@@ -1124,6 +1170,84 @@ pub async fn save_position_pair(
         }
     }
     Ok(())
+}
+
+/// The epoch that is now this instance's, after the takeover's bump ([`bump_epoch_sql`]).
+pub async fn bump_epoch(client: &Client, schema: &str, instance: &str) -> Result<i64> {
+    let row = client
+        .query_one(&bump_epoch_sql(schema), &[&instance])
+        .await?;
+    field::<i64>(&row, 0, "_lazyview_status.epoch")
+}
+
+/// The epoch the instance's status row holds now; `None` when there is no row.
+pub async fn epoch_of(client: &Client, schema: &str, instance: &str) -> Result<Option<i64>> {
+    match client
+        .query_opt(&save_position_pair_epoch_sql(schema), &[&instance])
+        .await?
+    {
+        Some(r) => Ok(Some(field::<i64>(&r, 0, "_lazyview_status.epoch")?)),
+        None => Ok(None),
+    }
+}
+
+/// The fencing epoch's row on a PostgreSQL store, for its advisory lock
+/// ([`crate::coord::PgAdvisory`]): the status row in lazyview's own schema there. Each question —
+/// once per takeover, once per way back after a lost lock session — opens a session of its own
+/// and closes it after the answer, so it never waits on a connection a partition left half-dead.
+pub struct EpochRow {
+    dsn: String,
+    schema: String,
+    lock_wait_s: u64,
+}
+
+impl EpochRow {
+    pub fn new(dsn: &str, schema: &str, lock_wait_s: u64) -> EpochRow {
+        EpochRow {
+            dsn: dsn.to_string(),
+            schema: schema.to_string(),
+            lock_wait_s,
+        }
+    }
+
+    async fn connect(&self) -> Result<crate::target::postgres::PgConn> {
+        crate::target::postgres::PgConn::connect(
+            &self.dsn,
+            self.lock_wait_s,
+            None,
+            crate::supervisor::CONNECT_TIMEOUT,
+        )
+        .await
+        .with_context(|| format!("the epoch row at {}", crate::config::safe_dsn(&self.dsn)))
+    }
+}
+
+impl crate::coord::FencingRow for EpochRow {
+    async fn bump(&mut self, instance_id: &str) -> Result<u64> {
+        // The same span as the MySQL family's bump: the moment a takeover trace hangs on.
+        let mut s = crate::otel::span(crate::otel::span::EPOCH_TAKEOVER, |_| {});
+        let r = async {
+            let conn = self.connect().await?;
+            let epoch = bump_epoch(&conn.client, &self.schema, instance_id).await?;
+            u64::try_from(epoch).context("the fencing epoch is negative")
+        }
+        .await;
+        match &r {
+            Ok(epoch) => {
+                s.set_u64(crate::otel::attr::EPOCH, *epoch);
+                s.ok();
+            }
+            Err(_) => s.fail("meta"),
+        }
+        r
+    }
+
+    async fn epoch(&mut self, instance_id: &str) -> Result<u64> {
+        let conn = self.connect().await?;
+        // No row holds no epoch of ours: 0 is never one (a bump starts at 1).
+        let epoch = epoch_of(&conn.client, &self.schema, instance_id).await?;
+        Ok(epoch.map_or(0, |e| u64::try_from(e).unwrap_or(0)))
+    }
 }
 
 #[cfg(test)]

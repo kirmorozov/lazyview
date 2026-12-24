@@ -312,18 +312,25 @@ impl Engine {
             cfg.test_query_dsn.as_deref().or(cfg.read_dsn.as_deref()),
             &cfg.dsn,
         )?;
-        let meta_opts = role_opts(cfg.test_meta_dsn.as_deref(), &cfg.dsn)?;
+        // The metadata role's family is its own endpoint's (a `postgres://` one is the PostgreSQL
+        // store), never the source's.
+        let meta_opts = meta_role_opts(cfg.test_meta_dsn.as_deref(), &cfg.dsn)?;
         let binlog_opts = role_opts(cfg.test_binlog_dsn.as_deref(), &cfg.dsn)?;
         // Refused at connect, not warned (PR G §2): a read endpoint that is also the writer or
         // the metadata server makes the split pointless and the fence self-referential.
         let read_label = if cfg.read_dsn.is_some() {
             let label = format!("{}:{}", query_opts.ip_or_hostname(), query_opts.tcp_port());
             let writer = role_opts(None, &cfg.dsn)?;
+            // A PostgreSQL metadata store is never the MySQL-family reader.
+            let meta_mysql = match &meta_opts {
+                target::Opts::Mysql(o) => Some(o),
+                target::Opts::Postgres(_) => None,
+            };
             for (name, o) in [
-                ("the source (LAZYVIEW_DSN)", &writer),
-                ("the metadata role", &meta_opts),
+                ("the source (LAZYVIEW_DSN)", Some(&writer)),
+                ("the metadata role", meta_mysql),
             ] {
-                if same_endpoint(&query_opts, o) {
+                if o.is_some_and(|o| same_endpoint(&query_opts, o)) {
                     bail!(
                         "LAZYVIEW_READ_DSN ({label}) points at {name}: a read endpoint that also \
                          receives lazyview's writes makes the split pointless and the fence \
@@ -369,14 +376,12 @@ impl Engine {
             query_opts.ip_or_hostname(),
             query_opts.tcp_port()
         );
-        let Some(meta_conn) = connect_wait(
-            &meta_opts,
-            "source database",
-            &metrics,
-            shutdown,
-            cfg.lock_wait_s,
-        )
-        .await?
+        let meta_what = match &meta_opts {
+            target::Opts::Mysql(_) => "source database",
+            target::Opts::Postgres(_) => "metadata store",
+        };
+        let Some(meta_store) =
+            connect_meta_wait(&meta_opts, meta_what, &metrics, shutdown, cfg.lock_wait_s).await?
         else {
             return Ok(None);
         };
@@ -386,9 +391,8 @@ impl Engine {
         // one whose answer does not come back within the engine's statement bound has lost that
         // answer — the server answering fresh connections says nothing about it, and waiting on it
         // is what held the engine loop for the kernel's retransmission limit (#852).
-        let meta_opts = target::Opts::Mysql(meta_opts);
         let mut meta_conn = RoleConn::new(
-            MetaStore::Mysql(meta_conn),
+            meta_store,
             meta_opts.clone(),
             cfg.target_timeout,
             &metrics,

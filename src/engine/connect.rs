@@ -106,24 +106,86 @@ pub(super) async fn connect_wait(
                 waited = true;
             }
         }
-        // Still unreachable after a whole policy run: wait one cap, shutdown-aware. Beat
-        // every second meanwhile (as `hold_for_builds` does): the cap equals the stall
-        // limit, so an un-beaten wait of a whole cap would let `/livez` see a heartbeat as
-        // old as the limit says the loop beats - and it does not (health_probe_transitions
-        // samples the age while the database is unreachable). The wake every second is the
-        // same cost the loop already pays between `retrying` rounds.
-        let mut left = supervisor::Policy::CONNECT.cap;
-        while !left.is_zero() {
-            metrics.beat();
-            let step = left.min(Duration::from_secs(1));
-            tokio::select! {
-                biased;
-                _ = shutdown.changed() => if *shutdown.borrow() { return Ok(None) },
-                _ = tokio::time::sleep(step) => {}
-            }
-            left -= step;
+        if wait_one_cap(metrics, shutdown).await {
+            return Ok(None);
         }
     }
+}
+
+/// Still unreachable after a whole policy run: wait one cap, shutdown-aware; `true` when shutdown
+/// was requested. Beat every second meanwhile (as `hold_for_builds` does): the cap equals the
+/// stall limit, so an un-beaten wait of a whole cap would let `/livez` see a heartbeat as old as
+/// the limit says the loop beats - and it does not (health_probe_transitions samples the age
+/// while the database is unreachable). The wake every second is the same cost the loop already
+/// pays between `retrying` rounds.
+async fn wait_one_cap(metrics: &Metrics, shutdown: &mut watch::Receiver<bool>) -> bool {
+    let mut left = supervisor::Policy::CONNECT.cap;
+    while !left.is_zero() {
+        metrics.beat();
+        let step = left.min(Duration::from_secs(1));
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => if *shutdown.borrow() { return true },
+            _ = tokio::time::sleep(step) => {}
+        }
+        left -= step;
+    }
+    false
+}
+
+/// [`connect_wait`] for the metadata role, in the family of its endpoint. The MySQL family waits
+/// in that function, unchanged. A PostgreSQL store is waited for the same way while it does not
+/// answer; a refusal from the server itself (a wrong password, a missing database) or a failed TLS
+/// handshake ends the wait, as the MySQL family's fatal codes do.
+pub(super) async fn connect_meta_wait(
+    opts: &target::Opts,
+    what: &str,
+    metrics: &Metrics,
+    shutdown: &mut watch::Receiver<bool>,
+    lock_wait_s: u64,
+) -> Result<Option<MetaStore>> {
+    let dsn = match opts {
+        target::Opts::Mysql(o) => {
+            return Ok(connect_wait(o, what, metrics, shutdown, lock_wait_s)
+                .await?
+                .map(MetaStore::Mysql))
+        }
+        target::Opts::Postgres(dsn) => crate::config::safe_dsn(dsn),
+    };
+    loop {
+        match supervisor::retrying(
+            metrics,
+            &format!("waiting for {what}"),
+            supervisor::Policy::CONNECT,
+            || connect_meta(opts, lock_wait_s, metrics),
+        )
+        .await
+        {
+            Ok(m) => return Ok(Some(m)),
+            Err(e) if is_tls_error(&e) || pg_refused(&e) => {
+                return Err(e.context(format!("connecting to {what} at {dsn}")))
+            }
+            Err(e) => warn!(
+                "waiting for {what} at {dsn}: {}; retrying in {:?}",
+                e.root_cause(),
+                supervisor::Policy::CONNECT.cap
+            ),
+        }
+        if wait_one_cap(metrics, shutdown).await {
+            return Ok(None);
+        }
+    }
+}
+
+/// Whether a PostgreSQL server answered a connect with a refusal that waiting does not change: an
+/// error code of its own that is not one of the "the server is going away or not up yet" codes
+/// [`server_gone`] knows.
+fn pg_refused(e: &anyhow::Error) -> bool {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<tokio_postgres::Error>())
+        .and_then(|e| e.code())
+        .is_some()
+        && !server_gone(e)
 }
 
 /// Tries of one idempotent read of the source connection before it is given up on
@@ -440,6 +502,17 @@ pub(super) fn role_opts(role: Option<&str>, dsn: &str) -> Result<Opts> {
     binlog::replica_opts(role.unwrap_or(dsn))
 }
 
+/// The metadata role's endpoint, in the family its DSN names (the META endpoint's family decides,
+/// never the source's): `role` when set, `LAZYVIEW_DSN` otherwise. A `postgres://` one is the
+/// PostgreSQL store; anything else is parsed by [`role_opts`] exactly as before.
+pub(super) fn meta_role_opts(role: Option<&str>, dsn: &str) -> Result<target::Opts> {
+    let d = role.unwrap_or(dsn);
+    if matches!(target::Kind::from_dsn(d), Ok(target::Kind::Postgres)) {
+        return Ok(target::Opts::Postgres(d.to_string()));
+    }
+    role_opts(role, dsn).map(target::Opts::Mysql)
+}
+
 /// Opens a *source* connection (always MySQL-family, §0.2) with the service's
 /// session settings of the MySQL target family. The engine's connect bound
 /// ([`supervisor::CONNECT_TIMEOUT`]) covers the handshake and the session setup together, as it
@@ -489,7 +562,22 @@ pub(super) async fn connect_meta(
         target::Opts::Mysql(o) => connect_source(o, lock_wait_s, metrics)
             .await
             .map(MetaStore::Mysql),
-        target::Opts::Postgres(_) => bail!("a PostgreSQL metadata endpoint is not supported yet"),
+        // The bare session (no target floor: this is not a target), the same connect bound. The
+        // schema of lazyview's own tables is the one the DSN names, as for a PostgreSQL target.
+        target::Opts::Postgres(dsn) => {
+            let schema = target::schema_of(opts, "the metadata")?;
+            let conn = target::postgres::PgConn::connect(
+                dsn,
+                lock_wait_s,
+                None,
+                supervisor::CONNECT_TIMEOUT,
+            )
+            .await?;
+            Ok(MetaStore::Postgres {
+                client: conn.client,
+                schema,
+            })
+        }
     }
 }
 

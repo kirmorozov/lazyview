@@ -90,11 +90,6 @@ impl MetaStore {
     }
 }
 
-/// The answer of an accessor that has no PostgreSQL statement yet.
-fn no_twin<T>(accessor: &str) -> Result<T> {
-    anyhow::bail!("{accessor} is not written for a PostgreSQL metadata connection yet")
-}
-
 pub mod postgres;
 
 /// The largest value a `MEDIUMTEXT` column holds whole: 2^24-1 **bytes** (the width
@@ -1016,7 +1011,9 @@ pub async fn serve_rebuild<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("serve_rebuild"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::serve_rebuild(client, schema, definition_id, name, targets, served).await;
+        }
     };
     if targets.is_empty() {
         return Ok(());
@@ -1284,7 +1281,9 @@ pub async fn set_failed_indexes<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_failed_indexes"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::set_failed_indexes(client, schema, name, target, list).await;
+        }
     };
     let rendered = render_failed_indexes(list);
     conn.exec_drop(
@@ -1323,7 +1322,9 @@ pub struct StateUpdate<'a> {
 pub async fn set_state<'a>(conn: impl Into<MetaConn<'a>>, u: StateUpdate<'_>) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_state"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::set_state(client, schema, u).await;
+        }
     };
     let refreshed = u.state == "ready";
     conn.exec_drop(
@@ -1368,7 +1369,9 @@ pub async fn set_state<'a>(conn: impl Into<MetaConn<'a>>, u: StateUpdate<'_>) ->
 pub async fn mark_all_error<'a>(conn: impl Into<MetaConn<'a>>, reason: &str) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("mark_all_error"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::mark_all_error(client, schema, reason).await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `state` = 'error', `last_error` = ?",
@@ -1392,7 +1395,9 @@ pub async fn set_last_error<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_last_error"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::set_last_error(client, schema, name, target, error).await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `last_error` = ? WHERE `name` = ? AND `target` = ? AND `state` = 'ready'",
@@ -1456,7 +1461,9 @@ pub async fn set_pending_indexes<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_pending_indexes"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::set_pending_indexes(client, schema, name, target, list).await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `pending_indexes` = ? WHERE `name` = ? AND `target` = ?",
@@ -1520,7 +1527,9 @@ pub async fn set_built_indexes<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_built_indexes"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::set_built_indexes(client, schema, name, target, list).await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `built_indexes` = ? WHERE `name` = ? AND `target` = ?",
@@ -1614,7 +1623,9 @@ pub async fn set_carry_indexes<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_carry_indexes"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::set_carry_indexes(client, schema, name, target, list).await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `carry_indexes` = ? WHERE `name` = ? AND `target` = ?",
@@ -1640,7 +1651,9 @@ pub async fn delete_stale_state<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("delete_stale_state"),
+        MetaConn::Postgres { client, schema } => {
+            return postgres::delete_stale_state(client, schema, definition_id, keep_name).await;
+        }
     };
     conn.exec_drop(
         "DELETE FROM `_lazyview_state` WHERE `definition_id` = ? AND `name` <> ? AND `managed` = 0",
@@ -1782,7 +1795,11 @@ pub async fn load_position_row<'a>(
 ) -> Result<(Option<Cursor>, crate::binlog::Position)> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("load_position_row"),
+        MetaConn::Postgres { client, schema } => {
+            let (text, at) = postgres::load_position_row(client, schema, instance).await?;
+            let cursor = text.map(|t| saved_cursor(flavor, &t)).transpose()?;
+            return Ok((cursor, at));
+        }
     };
     let row: Option<(String, u64, Option<String>)> = conn
         .exec_first(
@@ -2026,7 +2043,10 @@ pub async fn save_position_pair<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("save_position_pair"),
+        MetaConn::Postgres { client, schema } => {
+            let epoch = i64::try_from(epoch).context("the leadership epoch is past a BIGINT")?;
+            return postgres::save_position_pair(client, schema, instance, epoch).await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_status` SET `binlog_file` = ?, `binlog_pos` = ? WHERE `instance_id` = ? AND `epoch` = ?",
