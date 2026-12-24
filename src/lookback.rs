@@ -70,6 +70,8 @@ impl PartialOrd for Held {
 
 impl Ord for Held {
     fn cmp(&self, other: &Self) -> Ordering {
+        #[cfg(test)]
+        work::compare();
         self.until.cmp(&other.until)
     }
 }
@@ -137,6 +139,8 @@ impl Lookback {
 
     /// Remembers the new `images` of `aliases`, looked up against a state in which every visible
     /// change is before `until`; `from` is the replay position of the oldest change among them.
+    /// A non-empty remember is one `BinaryHeap::push`: O(log H) sift-up work per refresh lookup,
+    /// where H is the number of held entries before the push.
     pub fn remember(
         &mut self,
         until: Position,
@@ -162,18 +166,17 @@ impl Lookback {
     /// Forgets the entries whose read-ahead window the binlog has been read past (`read`): every
     /// change they could see has been combined with them. Only expired entries are removed; the
     /// first retained entry (or the empty heap) is the one final frontier check.
+    ///
+    /// Cost: with H held entries and K expired, the initial `peek` is O(1). If K = 0, that is
+    /// the whole prune; otherwise each of the K pops sifts down in O(log H), for O(K log H)
+    /// heap work plus the O(1) final frontier check.
     pub fn prune(&mut self, read: &Position) {
         while let Some(h) = self.held.peek() {
             if h.0.until > *read {
                 break;
             }
-            #[cfg(test)]
-            work::visit(1);
             self.held.pop();
         }
-        // The last visit is the retained-entry or empty-heap check that ends the loop.
-        #[cfg(test)]
-        work::visit(1);
     }
 
     /// Replay position of the oldest remembered change (the saved position must not pass it).
@@ -198,22 +201,23 @@ impl Lookback {
     }
 }
 
-/// Test-only count of the heap frontiers inspected by `prune`. The counter is per test thread,
-/// so the two sizes can be checked without timing or sharing a global counter.
+/// Test-only count of the ordering comparisons made by the heap. Each `Held::cmp` call is one
+/// count; the counter is per test thread, so the two sizes can be checked without timing or
+/// sharing a global counter.
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
 
     thread_local! {
-        static VISITED: Cell<u64> = const { Cell::new(0) };
+        static COMPARISONS: Cell<u64> = const { Cell::new(0) };
     }
 
-    pub(crate) fn visit(n: usize) {
-        VISITED.with(|v| v.set(v.get() + n as u64));
+    pub(crate) fn compare() {
+        COMPARISONS.with(|v| v.set(v.get() + 1));
     }
 
     pub(crate) fn take() -> u64 {
-        VISITED.with(|v| v.replace(0))
+        COMPARISONS.with(|v| v.replace(0))
     }
 }
 
@@ -262,31 +266,65 @@ mod tests {
         assert!(lb.is_empty() && lb.floor().is_none());
     }
 
-    /// Pruning counts frontier visits, not the number of entries that happen to remain. Reverse
-    /// insertion also proves that the result does not depend on `remember` receiving sorted input.
+    fn heap_with(n: usize) -> Lookback {
+        let mut lb = Lookback::default();
+        // Reverse insertion also proves that the result does not depend on sorted input.
+        for k in (0..n).rev() {
+            lb.remember(
+                pos(k as u64 + 1),
+                pos(k as u64),
+                &[0],
+                &imgs(&[&[k as i64]]),
+            );
+        }
+        // Setup comparisons are not part of the operation being measured.
+        work::take();
+        lb
+    }
+
+    /// Count heap ordering comparisons, rather than just frontier visits. Each operation starts
+    /// with exactly H held entries; the counter is reset after setup and after each measurement.
     #[test]
-    fn prune_visits_only_expired_entries_at_two_sizes() {
+    fn heap_work_at_two_sizes() {
         const EXPIRED: u64 = 32;
-        for n in [1_000usize, 10_000] {
-            let mut lb = Lookback::default();
-            for k in (0..n).rev() {
-                lb.remember(
-                    pos(k as u64 + 1),
-                    pos(k as u64),
-                    &[0],
-                    &imgs(&[&[k as i64]]),
-                );
-            }
-            work::take();
+        const C: u64 = 2;
+        let mut no_expired = [0; 2];
+
+        for (i, n) in [1_000usize, 10_000].into_iter().enumerate() {
+            let levels = (usize::BITS - (n - 1).leading_zeros()) as u64;
+            let expired_bound = EXPIRED * (2 * levels + C);
+            let remember_bound = levels + C;
+
+            let mut lb = heap_with(n);
+            lb.prune(&pos(0));
+            let none = work::take();
+            no_expired[i] = none;
+            assert!(none <= 1, "one peek at H={n} used {none} comparisons");
+
             lb.prune(&pos(EXPIRED));
-            assert_eq!(
-                work::take(),
-                EXPIRED + 1,
-                "one visit per expired entry plus the final frontier check at {n}"
+            let expired = work::take();
+            assert!(
+                expired <= expired_bound,
+                "K={EXPIRED} prune at H={n} used {expired} comparisons; bound {expired_bound} (c={C})"
             );
             assert_eq!(lb.key_count(), n - EXPIRED as usize);
             assert_eq!(lb.floor(), Some(&pos(EXPIRED)));
+
+            let mut lb = heap_with(n);
+            lb.remember(pos(0), pos(0), &[0], &imgs(&[&[n as i64]]));
+            let pushed = work::take();
+            assert!(
+                pushed <= remember_bound,
+                "one remember at H={n} used {pushed} comparisons; bound {remember_bound} (c={C})"
+            );
+            println!(
+                "H={n}: no-expired prune={none} compares; K={EXPIRED} prune={expired} compares (bound {expired_bound}); one remember={pushed} compares (bound {remember_bound}); c={C}"
+            );
         }
+        assert_eq!(
+            no_expired[0], no_expired[1],
+            "an unexpired prune must have the same constant comparison count at both sizes"
+        );
     }
 
     /// `extend` can interleave two independently ordered sequences; expiry must still find every
