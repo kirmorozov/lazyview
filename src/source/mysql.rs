@@ -1554,11 +1554,13 @@ fn parse_interval(iv: &str) -> Option<(u64, u64)> {
 /// Inserts the inclusive range `[lo, hi]` into a sorted, disjoint interval list, coalescing with
 /// any range it overlaps or touches (so consecutive transactions stay one range).
 ///
-/// The general path does not rebuild or walk the whole vector. Two binary searches locate the
-/// contiguous run of intervals touched by the new range; the merged bounds come from its first
-/// and last interval. A single touched interval is updated in place. A new gap uses `Vec::insert`
-/// (an O(I) shift and possible capacity growth); coalescing several intervals can also shift the
-/// tail when the vector gets shorter. There is no general-path `Vec` allocation or rebuild.
+/// Cost, with I = the intervals in `v`: a range in or next to the last interval (the sequential
+/// case) is O(1) with no search. Otherwise two `partition_point` binary searches over the I
+/// intervals (O(log I): ceil(log2 I) + 1 probes each) find the run of intervals the range touches,
+/// and the merged bounds come from that run's first and last interval in O(1). Only a change in
+/// the interval count moves the tail, in place and O(I): a new gap (`Vec::insert`, no allocation
+/// apart from capacity growth) or a closed gap (the range bridges neighbours and the absorbed
+/// intervals are drained). There is no new `Vec` and no rebuild.
 pub(crate) fn merge_interval(v: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
     merge_interval_impl(v, lo, hi, || {});
 }
@@ -1701,14 +1703,14 @@ pub fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
 /// Merges one transaction's GTID (`uuid:gno`, or `uuid:tag:gno` for a tagged event) into the
 /// set the reader has **consumed**: the engine's call per `Item::Gtid`, once per committed
 /// transaction. The last `:` separates the number (the tag sits before it), the source id is
-/// everything up to the first `:`. For a known, normalised source id the cost is O(log K) borrowed
-/// lookup + O(log I) interval search + O(1) merge when one neighbour is touched. A new gap uses
-/// `Vec::insert` (O(I) shift, amortized no allocation); bridging two neighbours or absorbing a
-/// range can also shift the tail when the vector shrinks. There is no general-path vector rebuild
-/// or allocation, and only a vacant id allocates its key (and its first interval vector), apart
-/// from capacity growth. Text that is not a well-formed `sid:number` returns `false` and changes
-/// nothing — dropped, never guessed (the caller keeps its older set, which under-claims and so
-/// stays safe).
+/// everything up to the first `:`. Cost for a known, normalised source id with I intervals:
+/// O(log K) borrowed lookup + O(log I) search + O(1) merge ([`merge_interval`]; the sequential
+/// case skips the search). The tail moves in place, O(I), only when the interval count changes:
+/// a new gap (`Vec::insert`, no allocation apart from capacity growth) or a closed gap (the
+/// number bridges its two neighbours). No key `String` allocation; only a vacant id allocates its
+/// key and first interval vector. Text that is not a well-formed `sid:number` returns `false` and
+/// changes nothing — dropped, never guessed (the caller keeps its older set, which under-claims
+/// and so stays safe).
 pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
     let Some((head, gno)) = gtid.rsplit_once(':') else {
         return false;

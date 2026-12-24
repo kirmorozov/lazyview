@@ -340,11 +340,11 @@ pub fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
 
 /// Merge one stream GTID (`uuid:gno` / `uuid:tag:gno`, or `domain-server-seq`) into the
 /// consumed set — the engine's per-committed-transaction call. The grammar is the flavor's;
-/// each merge costs O(log K) for a borrowed known-key lookup plus O(log I) interval search and an
-/// O(1) neighbour update, with no key `String` allocation. A new gap uses an in-place `Vec::insert`
-/// (O(I) shift, amortized no allocation); coalescing several intervals can shift the tail too. A
-/// vacant key allocates one `String` (and its first interval vector). `false` = not this flavor's
-/// grammar: the set is left untouched.
+/// a known key costs O(log K) borrowed lookup + O(log I) search + O(1) merge, with no key `String`
+/// allocation (I = that key's intervals). The tail moves in place, O(I), only when the interval
+/// count changes: a new gap (`Vec::insert`, no allocation apart from capacity growth) or a closed
+/// gap. A vacant key allocates one `String` (and its first interval vector). `false` = not this
+/// flavor's grammar: the set is left untouched.
 pub fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::merge_gtid(set, gtid),
@@ -2897,8 +2897,11 @@ mod tests {
                 mysql::merge_interval_counted(&mut intervals, n + 1, n + 1, &mut search_steps);
             assert_eq!(merged, 1, "one neighbour, not a walk of {count} intervals");
             assert_eq!(intervals[index], (n, n + 1));
-            // Each of the two binary searches needs at most one probe more than the bit width.
-            let search_bound = 2 * ((usize::BITS - count.leading_zeros()) as usize + 1);
+            // Both `partition_point` calls search all `count` intervals. std's binary search halves
+            // `size` (size -= size / 2) while size > 1, one probe per halving, then probes once
+            // more: ceil(log2 count) + 1 probes per search at every split point (10: 5, 100: 8).
+            let probes_per_search = count.next_power_of_two().trailing_zeros() as usize + 1;
+            let search_bound = 2 * probes_per_search;
             assert!(
                 search_steps <= search_bound,
                 "binary searches used {search_steps} probes, bound {search_bound}"
@@ -2910,6 +2913,44 @@ mod tests {
                 mysql::merge_interval(black_box(&mut measured), black_box(n + 1), black_box(n + 1));
             });
             assert_eq!(core_allocations, 0);
+
+            // A closed gap: n + 2 bridges (n, n + 1) and (n + 3, n + 3), so one interval is
+            // drained in place (an O(I) tail shift, no allocation).
+            let mut closed_steps = 0;
+            let (closed, closed_allocations) = crate::alloc_measure::count(|| {
+                mysql::merge_interval_counted(
+                    black_box(&mut measured),
+                    n + 2,
+                    n + 2,
+                    &mut closed_steps,
+                )
+            });
+            assert_eq!(closed, 2);
+            assert_eq!(measured.len(), count - 1);
+            assert_eq!(measured[index], (n, n + 3));
+            assert_eq!(closed_allocations, 0);
+            assert!(closed_steps <= search_bound);
+
+            // A new gap: m + 2 touches neither (m, m) nor (m + 4, m + 4), so `Vec::insert` shifts
+            // the tail into the reserved slot (an O(I) tail shift, no allocation). It returns after
+            // the first search.
+            let mut spaced: Vec<(u64, u64)> = (0..count)
+                .map(|i| {
+                    let m = 1 + 4 * i as u64;
+                    (m, m)
+                })
+                .collect();
+            spaced.reserve(1);
+            let m = 1 + 4 * index as u64;
+            let mut gap_steps = 0;
+            let (opened, gap_allocations) = crate::alloc_measure::count(|| {
+                mysql::merge_interval_counted(black_box(&mut spaced), m + 2, m + 2, &mut gap_steps)
+            });
+            assert_eq!(opened, 0);
+            assert_eq!(spaced.len(), count + 1);
+            assert_eq!(spaced[index + 1], (m + 2, m + 2));
+            assert_eq!(gap_allocations, 0);
+            assert!(gap_steps <= probes_per_search);
 
             let mut mysql_set = mysql::GtidSet::new();
             mysql_set.insert(uuid.to_string(), gaps(count));
@@ -2936,19 +2977,20 @@ mod tests {
             assert_eq!(maria_set.get("0-1").unwrap()[index], (n, n + 1));
 
             println!(
-                "I={count}: search_steps={search_steps}, merged={merged}, core_allocations={core_allocations}, mysql_allocations={mysql_allocations}, maria_allocations={maria_allocations}"
+                "I={count}: search_steps={search_steps} (bound {search_bound}), merged={merged}, core_allocations={core_allocations}, mysql_allocations={mysql_allocations}, maria_allocations={maria_allocations}; closed_gap: steps={closed_steps}, merged={closed}, allocations={closed_allocations}; new_gap: steps={gap_steps} (bound {probes_per_search}), merged={opened}, allocations={gap_allocations}"
             );
             observations.push((
                 merged,
                 core_allocations,
                 mysql_allocations,
                 maria_allocations,
+                (closed, closed_allocations),
+                (opened, gap_allocations),
             ));
         }
-        assert_eq!(observations[0].0, observations[1].0);
-        assert_eq!(observations[0].1, observations[1].1);
-        assert_eq!(observations[0].2, observations[1].2);
-        assert_eq!(observations[0].3, observations[1].3);
+        // Only the O(log I) probe counts differ between the sizes; the merge work (intervals
+        // touched) and the allocations are identical.
+        assert_eq!(observations[0], observations[1]);
     }
 
     #[test]

@@ -467,14 +467,15 @@ pub(crate) fn parse_gtid_set(text: &str) -> mysql::GtidSet {
 
 /// MariaDB's merge of one transaction's GTID (`domain-server-seq`, the text
 /// [`gtid`] renders from the stream's event) into the consumed set: the engine's call once per
-/// committed transaction. The key is the `domain-server` pair, the value one number. For a known
-/// pair the cost is O(log K) borrowed lookup + O(log I) interval search + O(1) merge when one
-/// neighbour is touched. A new gap uses `Vec::insert` (O(I) shift, amortized no allocation);
-/// bridging two neighbours can also shift the tail when the vector shrinks. There is no
-/// general-path vector rebuild or allocation, and only a vacant pair allocates its key (and its
-/// first interval vector), apart from capacity growth. The pair is formatted into a 21-byte stack
-/// buffer, whose capacity is two `u32` decimal strings and one dash. A token that is not a
-/// well-formed `digits-digits-digits` returns `false` and changes nothing (dropped, never guessed).
+/// committed transaction. The key is the `domain-server` pair, the value one number. Cost for a
+/// known pair with I intervals: O(log K) borrowed lookup + O(log I) search + O(1) merge
+/// (`mysql::merge_interval`; the sequential case skips the search). The tail moves in place, O(I),
+/// only when the interval count changes: a new gap (`Vec::insert`, no allocation apart from
+/// capacity growth) or a closed gap (the number bridges its two neighbours). No key `String`
+/// allocation; only a vacant pair allocates its key and first interval vector. The pair is
+/// formatted into a 21-byte stack buffer, whose capacity is two `u32` decimal strings and one
+/// dash. A token that is not a well-formed `digits-digits-digits` returns `false` and changes
+/// nothing (dropped, never guessed).
 pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
     let mut f = gtid.trim().split('-');
     let (Some(dom), Some(server), Some(seq), None) = (f.next(), f.next(), f.next(), f.next())

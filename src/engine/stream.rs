@@ -2785,11 +2785,10 @@ impl Engine {
         self.in_txn = false;
         // The commit arrived: the whole transaction was read (the stream is sequential), so
         // its number joins the consumed set — once per transaction. A known source id costs
-        // O(log K) for a borrowed lookup plus O(log I) search and an O(1) neighbour merge in
-        // `mysql::merge_interval`; a new gap inserts in place (O(I) shift, amortized no allocation),
-        // and coalescing several intervals can shift the tail too. Only a vacant id allocates its
-        // key and first interval vector, apart from capacity growth (ruling 6). An XA transaction's
-        // prepared body waits in its `XaTxn` until it is resolved instead.
+        // O(log K) borrowed lookup + O(log I) search + O(1) merge in `mysql::merge_interval`; the
+        // tail moves in place, O(I), only when a gap opens (`Vec::insert`) or closes. Only a vacant
+        // id allocates its key and first interval vector, apart from capacity growth (ruling 6).
+        // An XA transaction's prepared body waits in its `XaTxn` until it is resolved instead.
         if let Some(g) = self.pending_gtid.take() {
             if self.in_xa_txn {
                 if let Some((_, xa)) = self.xa_current.as_mut() {
@@ -2808,10 +2807,10 @@ impl Engine {
         std::mem::replace(&mut self.boundary, next)
     }
 
-    /// `g` joins the consumed set. Known keys use an O(log K) borrowed lookup, O(log I) interval
-    /// search and an O(1) neighbour merge; a new gap inserts in place (O(I) shift), and coalescing
-    /// several intervals can shift the tail too. No general-path vector rebuild or key allocation;
-    /// only a vacant key allocates, apart from capacity growth (ruling 6).
+    /// `g` joins the consumed set. A known key costs O(log K) borrowed lookup + O(log I) search +
+    /// O(1) merge; the tail moves in place, O(I), only when a gap opens (`Vec::insert`) or closes.
+    /// No vector rebuild or key allocation; only a vacant key allocates, apart from capacity growth
+    /// (ruling 6).
     pub(super) fn consume_gtid(&mut self, g: &str) {
         if source::merge_gtid(self.flavor, &mut self.executed, g) {
             // The set grew: both render caches are stale (flags only — the render itself waits for
