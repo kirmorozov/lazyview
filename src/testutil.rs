@@ -229,7 +229,11 @@ pub(crate) mod fakes {
         let e = past.expect_err("the script has no answer for a second request");
         assert!(e.is_closed(), "the session closes under the request: {e}");
         drop(client);
-        assert_eq!(heard.await.unwrap(), b"QQ", "two statements and nothing else");
+        assert_eq!(
+            heard.await.unwrap(),
+            b"QQ",
+            "two statements and nothing else"
+        );
 
         // A client that asks nothing sends only its goodbye.
         let (client, heard) = pg_scripted(Vec::new()).await;
