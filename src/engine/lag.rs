@@ -5768,8 +5768,12 @@ pub(super) mod tests {
                     0 => {
                         d.images[k].insert(vec![Datum::Int(i)].into());
                     }
-                    1 => d.marks.push((0, Datum::Int(i))),
-                    _ => d.name_pending.push((0, vec![Datum::Int(i)].into())),
+                    1 => {
+                        d.marks.insert((0, Datum::Int(i)));
+                    }
+                    _ => {
+                        d.name_pending.insert((0, vec![Datum::Int(i)].into()));
+                    }
                 }
             }
             d
