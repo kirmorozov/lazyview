@@ -1024,9 +1024,10 @@ pub(crate) fn session_setup(
 
 /// Applies [`session_setup`] to a fresh connection — the pool's `setup` of PR T5 runs the same
 /// statements. The direct connection applies them inside [`PgConn`]::connect. Unreachable in
-/// this PR through the MySQL-typed dispatch of `crate::target::init_session`.
+/// this PR through the MySQL-typed dispatch of `crate::target::init_session`; the dispatch
+/// arms that name PostgreSQL go through [`PgConn`] directly instead.
 pub(crate) async fn init_session(_conn: &mut Conn, _lock_wait_s: u64) -> Result<()> {
-    unreachable!("the PostgreSQL pool lands in PR T5")
+    bail!("PostgreSQL session setup does not run on a MySQL connection; use PgConn::connect")
 }
 
 /// [`WriteOpts`] from `server_version_num` (no packet cap, `Upsert::OnConflict`). The engine's
@@ -1038,7 +1039,7 @@ pub(crate) async fn write_opts(
     _batch_rows: usize,
     _batch_bytes: usize,
 ) -> Result<WriteOpts> {
-    unreachable!("the engine reads PostgreSQL WriteOpts from the PgConn")
+    bail!("PostgreSQL write opts are read from PgConn, not from a MySQL connection")
 }
 
 // ---------------------------------------------------------------------------
@@ -1954,17 +1955,18 @@ impl PgConn {
             )
             .await
             .with_context(|| format!("reading the indexes of {schema}"))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| IndexRow {
-                table: r.get(0),
-                name: r.get(1),
-                unique: r.get(2),
-                invalid: !r.get::<_, bool>(3),
-                primary: r.get(6),
-                cols: r.get::<_, Option<Vec<String>>>(5).unwrap_or_default(),
+        rows.into_iter()
+            .map(|r| {
+                Ok(IndexRow {
+                    table: r.try_get(0)?,
+                    name: r.try_get(1)?,
+                    unique: r.try_get(2)?,
+                    invalid: !r.try_get::<_, bool>(3)?,
+                    primary: r.try_get(6)?,
+                    cols: r.try_get::<_, Option<Vec<String>>>(5)?.unwrap_or_default(),
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>>>()
     }
 
     /// The **hand-made** indexes (kind 3) of one of our tables, for the rebuild that carries them
@@ -2005,18 +2007,19 @@ impl PgConn {
             .with_context(|| format!("reading the indexes of {schema}.{table}"))?;
         let mut rows: Vec<crate::target::decls::CarryRow> = Vec::new();
         for r in stats {
-            let name: String = r.get(0);
+            let name: String = r.try_get(0)?;
             if crate::target::decls::is_engine_key(table, &name)
                 || owned.iter().any(|b| b.eq_ignore_ascii_case(&name))
             {
                 continue;
             }
-            let valid: bool = r.get(2);
-            let am: String = r.get(3);
-            let partial: bool = r.get(4);
-            let primary: bool = r.get(5);
-            let key: String = r.get::<_, Option<String>>(6).unwrap_or_default();
-            let cols_of: Vec<String> = r.get::<_, Option<Vec<String>>>(7).unwrap_or_default();
+            let valid: bool = r.try_get(2)?;
+            let am: String = r.try_get(3)?;
+            let partial: bool = r.try_get(4)?;
+            let primary: bool = r.try_get(5)?;
+            let key: String = r.try_get::<_, Option<String>>(6)?.unwrap_or_default();
+            let cols_of: Vec<String> = r.try_get::<_, Option<Vec<String>>>(7)?.unwrap_or_default();
+            let unique: bool = r.try_get(1)?;
             if primary {
                 // A key the catalog calls primary is the table's own key whatever name it carries
                 // (after a swap it may hold the renamed engine name): never carried, never an error.
@@ -2039,7 +2042,7 @@ impl PgConn {
                 cols: cols_of,
                 parts: Vec::new(),
                 expr,
-                unique: r.get(1),
+                unique,
                 btree: am == "btree",
                 fulltext: false,
                 kind: am,

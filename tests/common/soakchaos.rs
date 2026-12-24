@@ -30,7 +30,7 @@ use super::soakcheck::{
     counter, counters_since, quiesce_and_check, unix_now, view_rows, Attribution, Check, CheckRow,
     Lag, Ledger, MemRow, SourceLoss, ONE_LIFE_FROM_MIN,
 };
-use super::soakengine::{Life, SoakEngine};
+use super::soakengine::{FullViews, Life, SoakEngine, Standing};
 use super::soakwork::PacedWriters;
 use super::workload::names;
 use super::*;
@@ -409,6 +409,10 @@ pub struct ChaosRun<'a> {
     /// plain kill-9 at the scheduled instant, which is what made a pinned replay a lottery on host
     /// throughput.
     pub crash_window: &'a [String],
+    /// What the event's exactness check, and the anchored kill of a non-empty
+    /// [`Self::crash_window`], ask of the views in `full` mode. The waits of the event itself never
+    /// wait for their refresh slot ([`FullViews::Defer`]): the check is where they are compared.
+    pub full: FullViews,
 }
 
 impl ChaosRun<'_> {
@@ -509,7 +513,7 @@ pub async fn run_event<E: SoakEngine>(
                     .await
                     .with_context(|| format!("{what}: pausing the writers for the anchor"))?;
                 let mut c = run.src.conn().await?;
-                eng.catch_up(&mut c, t_catchup(), 3)
+                eng.catch_up(&mut c, t_catchup(), 3, run.full)
                     .await
                     .with_context(|| {
                         format!("{what}: the engine never reached a caught-up point to crash at")
@@ -610,14 +614,21 @@ pub async fn run_event<E: SoakEngine>(
             let mut c = run.src.conn().await?;
             wait_ready(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
             // Three rounds: one per chained level plus margin (`engine.rs:205`). The writers go on
-            // meanwhile, so an engine on a loaded host is let run on while it gains (#248).
-            eng.catch_up(&mut c, t_catchup(), 3)
+            // meanwhile, so an engine on a loaded host is let run on while it gains (#248). A
+            // full-mode view its refresh slot defers is not waited for: the event's check says how
+            // stale it is, and fails it past the bound.
+            let st = eng
+                .catch_up(&mut c, t_catchup(), 3, FullViews::Defer)
                 .await
                 .with_context(|| format!("{what}: the catch-up after the restart"))?;
+            // The old ready rows can precede this engine's first flush of every view. Wait for the
+            // actual hand-overs before the strict per-view table below reads them.
+            wait_flushed(&mut eng, run.src, run.specs).await?;
             let d = counters_since(&eng.reading().await?.counters, &Snapshot::default());
             extra.push(format!(
-                "2 statements while down, caught up in 3 rounds, full_rebuilds {} \
+                "2 statements while down, caught up in 3 rounds{}, full_rebuilds {} \
                  (the Full/Chained views rebuild by design, F5)",
+                deferred_note(&st, run.specs, eng.full_refresh_interval()),
                 counter(&d, "full_rebuilds")
             ));
             // The window's budget (the #167 remedy, the ruling lv-super kept since
@@ -837,9 +848,14 @@ pub async fn run_event<E: SoakEngine>(
             // swap on, one round later per level; the fourth round is margin. Until 2026-12-16 this
             // was a clock (20 s, then five equal reads), and a loaded host had not swapped the first
             // rebuild when it ran out, so every rebuild of the wave failed the checks after it.
-            eng.catch_up(&mut c, t_catchup(), 4)
+            let st = eng
+                .catch_up(&mut c, t_catchup(), 4, FullViews::Defer)
                 .await
                 .with_context(|| format!("{what}: the rebuilds after the source DDL"))?;
+            let note = deferred_note(&st, run.specs, eng.full_refresh_interval());
+            if !note.is_empty() {
+                extra.push(format!("the wave{note}"));
+            }
             c.disconnect().await.ok();
             let now = eng.reading().await?.counters;
             let (all, d) = (counters_since(&now, &before), now.since(&before));
@@ -1084,6 +1100,7 @@ pub async fn run_event<E: SoakEngine>(
         run.writers,
         run.approved,
         run.attribution,
+        run.full,
         &what,
     )
     .await
@@ -1522,15 +1539,19 @@ const BUILDS_TO_SETTLE: u64 = 5;
 /// target pays that, whatever was written meanwhile (#855). The soak has one target per view.
 const BUILDS_PER_OUTAGE: u64 = 1;
 
-/// An event is over for a user when a restart would no longer replay it: the saved position has to
-/// pass the place where the server stands now, while the writers go on. On 2026-12-17 an engine kept
-/// two views in an endless rebuild after a lost connection: every row was right, no line of the log
-/// warned, and the saved position stood still from then on. No check saw it, because a check pauses
-/// the writers, and the first quiet moment ends such a loop.
+/// An event is over for a user once the views have it, while the writers go on: every view has every
+/// change up to the place where the server stands now, except a view in `full` mode whose refresh slot
+/// defers it (for up to one `LAZYVIEW_FULL_REFRESH_MS` and its rebuild, by design; the views' own
+/// `since` in `/stats`, [`super::soakengine::ViewsNow::standing`]). Such a view holds the saved
+/// position at its oldest change, so the saved position passing that place says the same once no
+/// full-mode view holds it. On 2026-12-17 an engine kept two views in an endless rebuild after a lost
+/// connection: every row was right, no line of the log warned, and the saved position stood still from
+/// then on. No check saw it, because a check pauses the writers, and the first quiet moment ends such a
+/// loop.
 ///
 /// It goes on while the saved position moves, and fails when that stands for longer than a living
-/// engine can account for, or when a view is built again and again meanwhile. A view in `full` mode is
-/// built all the time by design and only counted.
+/// engine can account for, when a full-mode view is deferred past that bound, or when a view is built
+/// again and again meanwhile. A view in `full` mode is built all the time by design and only counted.
 async fn wait_settled<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) -> Result<String> {
     // Under load a view in `full` mode holds the saved position for up to one interval.
     let stall = eng.position_hold(eng.target_timeout());
@@ -1563,8 +1584,38 @@ async fn wait_settled<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) 
                 began.elapsed().as_secs_f64()
             ));
         }
+        // An engine that does not answer `/stats` for a moment only spends the time.
+        if let Ok(views) = eng.views().await {
+            let st = views.standing(&over, unix_now(), stall, FullViews::Defer);
+            let interval = eng.full_refresh_interval();
+            ensure!(
+                st.overdue.is_empty(),
+                "not settled {:?} after the event, with the writers running: {}",
+                began.elapsed(),
+                Standing::lines(&st.overdue, specs, interval, "past the bound").join("; ")
+            );
+            if st.done() {
+                return Ok(format!(
+                    "settled after {:.1} s under load (every view passed {over}{}), built \
+                     meanwhile: {builds}",
+                    began.elapsed().as_secs_f64(),
+                    deferred_note(&st, specs, interval)
+                ));
+            }
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// `, deferred: <lines>` for the full-mode views a wait left to their refresh slot, else nothing.
+fn deferred_note(st: &Standing, specs: &[ViewSpec], interval: Duration) -> String {
+    if st.deferred.is_empty() {
+        return String::new();
+    }
+    format!(
+        ", deferred: {}",
+        Standing::lines(&st.deferred, specs, interval, "not waited for").join("; ")
+    )
 }
 
 /// How often a build of each view has gone live, counted in the engine's log from one moment on. Not how
