@@ -268,6 +268,11 @@ impl Engine {
                 Err(_) => s.fail("flush"),
             }
         }
+        // A durable flush lets the PostgreSQL slot release WAL up to the saved position (E2); the
+        // gauges below then measure the slot after that ack.
+        if r.is_ok() {
+            self.ack_saved(reader).await?;
+        }
         // The PostgreSQL slot's two gauges (PR S2i), measured here and nowhere else: this is the pass
         // that decides what is durable, so this is the pass that knows how far that leaves the slot.
         // Both numbers are two relaxed loads of positions the walsender session already holds — no
@@ -276,9 +281,6 @@ impl Engine {
         // per crossing of the bound instead of one per flush. A MySQL stream answers `None`; the
         // reset at the round's end (`crate::engine::stream`) is what keeps a stream that is gone from
         // publishing a lag it no longer has.
-        if r.is_ok() {
-            self.ack_saved(reader).await?;
-        }
         if let Some(lag) = reader.slot_lag() {
             Metrics::set(&self.metrics.gauges.pg_flush_lsn, lag.flush_lsn);
             Metrics::set(
