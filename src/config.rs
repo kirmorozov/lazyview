@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMode {
@@ -237,6 +237,129 @@ fn test_hook_get(
     None
 }
 
+/// Which per-view engine op a [`LAZYVIEW_TEST_PANIC_VIEW`] hook panics inside. The four are the
+/// per-view ops the engine's panic boundary wraps (see `Engine::view_panic`), and the name is what
+/// the panic message and the hook's second field both carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestPanicOp {
+    /// The view's read and writes, before they are dispatched (`Engine::prepare_refresh`): the
+    /// round has taken its buffer out of the live version and done its lookups.
+    Refresh,
+    /// One chunk of the view's rows, on the inline (unsupervised) write loop of `Engine::refresh`.
+    /// With a `skip` of one or more this is the half-written chunk: the chunks before it landed.
+    Write,
+    /// The swap of a built version into readers (`Engine::finish_next`).
+    Swap,
+    /// The re-plan of the view (`Engine::replan_slot`).
+    Replan,
+    /// The streamed build of the view, in its own task (`build_task`).
+    Build,
+}
+
+impl TestPanicOp {
+    /// Every op, in the order their counters sit in a slot's array.
+    pub const ALL: [TestPanicOp; 5] = [
+        TestPanicOp::Refresh,
+        TestPanicOp::Write,
+        TestPanicOp::Swap,
+        TestPanicOp::Replan,
+        TestPanicOp::Build,
+    ];
+
+    /// The hook's spelling of this op, and the word its panic message names.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TestPanicOp::Refresh => "refresh",
+            TestPanicOp::Write => "write",
+            TestPanicOp::Swap => "swap",
+            TestPanicOp::Replan => "replan",
+            TestPanicOp::Build => "build",
+        }
+    }
+
+    /// The index of this op's counter pair in a slot's `test_panics`.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            TestPanicOp::Refresh => 0,
+            TestPanicOp::Write => 1,
+            TestPanicOp::Swap => 2,
+            TestPanicOp::Replan => 3,
+            TestPanicOp::Build => 4,
+        }
+    }
+
+    /// The op a hook's second field names, `None` for anything else.
+    fn parse(s: &str) -> Option<TestPanicOp> {
+        TestPanicOp::ALL.into_iter().find(|o| o.as_str() == s)
+    }
+}
+
+/// One armed `LAZYVIEW_TEST_PANIC_VIEW` hook: which view (a marker in its definition text, the
+/// convention of `LAZYVIEW_TEST_PLAN_DELAY`), which of its ops, and in which of that op's calls it
+/// fires. See [`Config::test_panic_view`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestPanic {
+    pub marker: String,
+    pub op: TestPanicOp,
+    /// Calls of this op to let through before the hook starts firing. `1` at [`TestPanicOp::Write`]
+    /// is the half-written chunk: the first chunk lands, the call for the next one panics.
+    pub skip: u32,
+    /// How many times the hook fires for one view's one op before it lets the rest through. `1` is
+    /// the case the boundary is for: the view fails once and recovers on the round after it.
+    pub fire: u32,
+}
+
+impl TestPanic {
+    /// Whether the hook fires on this call of the op: `calls` is how many times this op of this
+    /// view has been asked so far, `fired` how many of them the hook already panicked in. Pure, so
+    /// the rule a test's bounds are built from is a rule with a test of its own.
+    pub(crate) fn fires(&self, calls: u32, fired: u32) -> bool {
+        calls >= self.skip && fired < self.fire
+    }
+
+    /// `<marker>[:<op>[:<skip>[:<fire>]]]`, positional from the left. Unlike
+    /// `LAZYVIEW_TEST_PLAN_DELAY` this marker holds no `:`: the op's name and its two counts are
+    /// separated with the same character, and a marker that swallowed one would quietly arm no view
+    /// — which reads as a boundary that does not work.
+    fn parse(key: &str, v: &str) -> Result<TestPanic> {
+        let mut it = v.split(':').map(|s| s.trim());
+        let marker = it.next().unwrap_or("").to_string();
+        ensure!(!marker.is_empty(), "{key} needs a marker to name the view");
+        let op = match it.next() {
+            None => TestPanicOp::Refresh,
+            Some(s) => TestPanicOp::parse(s).with_context(|| {
+                format!(
+                    "{key}: {s} is not an op (the form is \
+                                  <marker>[:<op>[:<skip>[:<fire>]]], with <op> one of \
+                                  refresh|write|swap|replan|build)"
+                )
+            })?,
+        };
+        let count = |s: &str, what: &str| -> Result<u32> {
+            s.parse::<u32>()
+                .with_context(|| format!("{key}: {s} is not a {what}"))
+        };
+        let skip = match it.next() {
+            None => 0,
+            Some(s) => count(s, "skip count")?,
+        };
+        let fire = match it.next() {
+            None => 1,
+            Some(s) => count(s, "fire count")?,
+        };
+        ensure!(
+            it.next().is_none(),
+            "{key} has too many fields (the form is <marker>[:<op>[:<skip>[:<fire>]]])"
+        );
+        Ok(TestPanic {
+            marker,
+            op,
+            skip,
+            fire,
+        })
+    }
+}
+
 /// `min(4, max(1, cores / 4))`.
 pub fn default_cpu_workers() -> usize {
     let cores = std::thread::available_parallelism()
@@ -371,6 +494,16 @@ pub struct Config {
     /// server's text. #980 removed the real CTE-case misread, so this deliberately drives the
     /// refusal path without changing the plan or the server's reading.
     pub test_read_check_misread: Option<String>,
+    /// Test hook `LAZYVIEW_TEST_PANIC_VIEW=<marker>[:<op>[:<skip>[:<fire>]]]`: one op of a view
+    /// whose definition text contains `marker` reaches a `panic!`, the way the defect this engine
+    /// must survive does, INSIDE the op the per-view panic boundary wraps
+    /// (`Engine::view_panic`; `<op>` picks which one, see [`TestPanicOp`]). `skip` lets that many
+    /// calls of the op through first — at `write` it is the half-written chunk, the rows of the
+    /// chunks before it already on the target — and `fire` is how many calls panic before the view
+    /// is let through, so the test of recovery is "fails once, converges on the round after it".
+    /// A release build reads no hook at all (`TEST_HOOKS_ON`): the shipping binary has no panic in
+    /// it for a view to fall over.
+    pub test_panic_view: Option<TestPanic>,
     /// Test hook `LAZYVIEW_TEST_FLOOR_STALL_MS=<ms>`: the bound of the reported-position stall
     /// report (`Engine::report_floor_stall`, `FLOOR_STALL_WARN`) instead of 30 s, so a test can
     /// watch a stall mature — or prove that one never matures while a build holds the floor
@@ -1097,6 +1230,9 @@ impl Config {
             test_build_delay: marker_delay("LAZYVIEW_TEST_BUILD_DELAY")?,
             test_read_check_misread: get("LAZYVIEW_TEST_READ_CHECK_MISREAD")
                 .filter(|m| !m.is_empty()),
+            test_panic_view: get("LAZYVIEW_TEST_PANIC_VIEW")
+                .map(|v| TestPanic::parse("LAZYVIEW_TEST_PANIC_VIEW", &v))
+                .transpose()?,
             test_floor_stall_ms: Some(num("LAZYVIEW_TEST_FLOOR_STALL_MS", 0)?).filter(|&v| v > 0),
             test_build_hold_bytes,
             test_lag_hold_bytes,
@@ -1882,6 +2018,73 @@ mod tests {
                 cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_BUILD_DELAY", bad)]).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    /// The hook that puts a `panic!` inside one view's op (see `Engine::test_panic`): the shape is
+    /// `<marker>[:<op>[:<skip>[:<fire>]]]`, every field but the marker optional, and the rule a
+    /// test's bounds are built from — which call of the op panics — is `TestPanic::fires`, checked
+    /// here rather than trusted from the test that reads it.
+    #[test]
+    fn the_panic_view_hook() {
+        let p = |v: &str| {
+            cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_PANIC_VIEW", v)])
+                .unwrap()
+                .test_panic_view
+        };
+        // The bare marker: the refresh op, no call let through, one call panics.
+        assert_eq!(
+            p("/*boom*/"),
+            Some(TestPanic {
+                marker: "/*boom*/".into(),
+                op: TestPanicOp::Refresh,
+                skip: 0,
+                fire: 1
+            })
+        );
+        assert_eq!(
+            p("/*boom*/:write:1:2"),
+            Some(TestPanic {
+                marker: "/*boom*/".into(),
+                op: TestPanicOp::Write,
+                skip: 1,
+                fire: 2
+            })
+        );
+        for bad in [
+            "",
+            ":refresh",
+            "/*boom*/:swapsh",
+            "/*boom*/:write:x",
+            "/*boom*/:write:1:1:1",
+        ] {
+            assert!(
+                cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_PANIC_VIEW", bad)]).is_err(),
+                "{bad}"
+            );
+        }
+        // The window a test writes its bounds from: `skip` calls pass, `fire` of the ones after
+        // them panic, and the calls after that run for real — which is what lets one engine both
+        // fail a view and recover it without a second start.
+        let t = TestPanic {
+            marker: "m".into(),
+            op: TestPanicOp::Refresh,
+            skip: 2,
+            fire: 2,
+        };
+        assert!(
+            !t.fires(0, 0) && !t.fires(1, 0),
+            "the calls before `skip` pass"
+        );
+        assert!(
+            t.fires(2, 0) && t.fires(3, 1),
+            "the `fire` calls after it panic"
+        );
+        assert!(!t.fires(4, 2), "and the view is let through after them");
+        // Every op is spellable, and the array order is the slot's counter order.
+        for (n, o) in TestPanicOp::ALL.into_iter().enumerate() {
+            assert_eq!(o.index(), n);
+            assert_eq!(TestPanicOp::parse(o.as_str()), Some(o));
         }
     }
 
