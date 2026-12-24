@@ -288,13 +288,14 @@ impl Template {
         }
     }
 
-    /// The text of a statement without rows, its key filter `keys`.
-    pub(crate) fn with_keys(&self, keys: &str) -> String {
+    /// The text of a statement without rows, its key filter `keys`: how a reader sends it.
+    pub fn with_keys(&self, keys: &str) -> String {
         self.fill(keys, |_| 1)
     }
 }
 
-/// The statement to read, `?` for its key filter.
+/// The statement for logs and plan dumps, `?` marking the place of its key filter. That `?` is
+/// not a bound parameter: a reader sends [`Template::with_keys`], never this text.
 impl std::fmt::Display for Template {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.with_keys("?"))

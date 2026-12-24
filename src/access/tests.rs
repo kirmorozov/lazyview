@@ -186,11 +186,17 @@ fn one_hop_reaches_the_full_id() {
             assert!(
                 h.select
                     .to_string()
-                    .ends_with("FROM `db`.`items` AS `i` WHERE true"),
+                    .ends_with("FROM `db`.`items` AS `i` WHERE true AND ?"),
                 "{}",
                 h.select
             );
-            assert!(!h.select.to_string().contains('?'), "{}", h.select);
+            // The `?` above only marks the key filter's place: the hop has no parameter slot, so
+            // the statement a reader sends with a literal filter has no placeholder left.
+            let filled = h.select.with_keys("`i`.`kind_id` IN (1, 2)");
+            assert!(
+                filled.ends_with("WHERE true AND `i`.`kind_id` IN (1, 2)") && !filled.contains('?'),
+                "{filled}"
+            );
             assert!(
                 !h.select.to_string().contains("`item_links`"),
                 "{}",

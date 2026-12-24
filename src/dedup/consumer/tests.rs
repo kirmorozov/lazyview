@@ -51,25 +51,15 @@ fn compile_hop(
 ) -> (C, AccessPlan) {
     let p = plan(sql);
     let mut ap = AccessPlan::of(&p);
-    let (positions, aliases, select, select_with_keys, labelled) = match &ap.occurrences[ai].path {
-        Path::Hop(h) => (
-            h.positions.clone(),
-            h.aliases.clone(),
-            h.select.clone(),
-            h.select_with_keys.clone(),
-            h.labelled.clone(),
-        ),
+    let hop = match &ap.occurrences[ai].path {
+        Path::Hop(h) => h.clone(),
         other => panic!("occurrence {ai} is not a hop: {other:?}"),
     };
     ap.occurrences[ai].path = Path::Hop(Hop {
         link_cols: link_cols.to_vec(),
         partner: vec![],
         partner_cols: partner_cols.to_vec(),
-        positions,
-        aliases,
-        select,
-        select_with_keys,
-        labelled,
+        ..hop
     });
     let spaces = Spaces::of(p.unit_exprs.len(), &p.partial.sets);
     let mut c = Consumer::default();

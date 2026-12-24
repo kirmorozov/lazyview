@@ -7199,10 +7199,13 @@ mod tests {
             "{sql}"
         );
         let row: Key = vec![Datum::Int(3)].into();
-        assert_eq!(
-            dv.params(t, std::iter::once(&row)),
-            vec![Value::Int(3), Value::Int(3)]
-        );
+        let params = dv.params(t, std::iter::once(&row));
+        assert_eq!(params, vec![Value::Int(3), Value::Int(3)]);
+        // Every placeholder of the statement is bound, at one row and at several.
+        assert_eq!(sql.matches('?').count(), params.len(), "{sql}");
+        let rows: Vec<Key> = (1..=3).map(|i| vec![Datum::Int(i)].into()).collect();
+        let (sql3, params3) = (dv.sql(rows.len()), dv.params(t, rows.iter()));
+        assert_eq!(sql3.matches('?').count(), params3.len(), "{sql3}");
     }
 
     /// C-01 (#7), option 2 for a lookup alias: a STORED membership column (`ON t.s = u.id`) no
