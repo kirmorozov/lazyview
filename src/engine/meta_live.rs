@@ -413,13 +413,14 @@ fn instance() -> (
     )
 }
 
-/// Advisory locks granted under `key` on the server, as `pg_locks` reports a bigint key.
+/// Advisory locks granted under `key` on the server: the halves compared as `int4`, the way the
+/// lock's own ownership check (`coord::PG_LOCK_OWNED`) reads them.
 async fn held(c: &Client, key: i64) -> Result<i64> {
     let row = c
         .query_one(
             "SELECT count(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted \
-             AND classid::text::int8 = $1 AND objid::text::int8 = $2 AND objsubid = 1",
-            &[&(key >> 32), &(key & 0xFFFF_FFFF)],
+             AND classid::int4 = ($1 >> 32)::int4 AND objid::int4 = (($1 << 32) >> 32)::int4",
+            &[&key],
         )
         .await?;
     row.try_get::<_, i64>(0).context("pg_locks count")
@@ -447,8 +448,13 @@ async fn takeover(server: &Server, db: &FreshDb) -> Result<()> {
     let s = db.name.clone();
     m.run(async |c| meta::ensure(c, &s, &s).await).await?;
     let key = coord::advisory_key(&s, INSTANCE);
-    let epoch_now =
-        async || -> Result<Option<i64>> { meta::postgres::epoch_of(&check, &s, INSTANCE).await };
+    // What the store says: the epoch row, and how many sessions hold the key.
+    let seen = async || -> Result<(Option<i64>, i64)> {
+        Ok((
+            meta::postgres::epoch_of(&check, &s, INSTANCE).await?,
+            held(&check, key).await?,
+        ))
+    };
 
     let (a, a_stop, a_leader, a_shutdown) = instance();
     let (leader_a, done_a) = open(
@@ -461,8 +467,12 @@ async fn takeover(server: &Server, db: &FreshDb) -> Result<()> {
     )
     .await?
     .context("the first instance was asked to shut down")?;
-    if leader_a.epoch != 1 || epoch_now().await? != Some(1) || held(&check, key).await? != 1 {
-        bail!("the first instance holds epoch {}", leader_a.epoch);
+    let now = seen().await?;
+    if leader_a.epoch != 1 || now != (Some(1), 1) {
+        bail!(
+            "the first instance took epoch {}; (epoch row, holders) = {now:?}",
+            leader_a.epoch
+        );
     }
 
     let (b, b_stop, b_leader, b_shutdown) = instance();
@@ -479,10 +489,12 @@ async fn takeover(server: &Server, db: &FreshDb) -> Result<()> {
         Ok(Metrics::get(&b_metrics.gauges.standby) == 1)
     })
     .await?;
-    if waiting.is_finished() || epoch_now().await? != Some(1) || held(&check, key).await? != 1 {
+    let now = seen().await?;
+    if waiting.is_finished() || now != (Some(1), 1) {
         bail!(
-            "[{}] the second instance did not wait for the lock",
-            server.flavor
+            "[{}] the second instance did not wait: finished {}, (epoch row, holders) = {now:?}",
+            server.flavor,
+            waiting.is_finished()
         );
     }
 
@@ -494,12 +506,13 @@ async fn takeover(server: &Server, db: &FreshDb) -> Result<()> {
         .await
         .context("the second instance did not take over")???
         .context("the second instance was asked to shut down")?;
-    if leader_b.epoch != 2
-        || epoch_now().await? != Some(2)
-        || Metrics::get(&b_metrics.gauges.standby) != 0
-        || held(&check, key).await? != 1
-    {
-        bail!("the takeover holds epoch {}", leader_b.epoch);
+    let now = seen().await?;
+    let standby = Metrics::get(&b_metrics.gauges.standby);
+    if leader_b.epoch != 2 || now != (Some(2), 1) || standby != 0 {
+        bail!(
+            "the takeover took epoch {} (standby {standby}); (epoch row, holders) = {now:?}",
+            leader_b.epoch
+        );
     }
     b.stop.send(true)?;
     tokio::time::timeout(WAIT, done_b)

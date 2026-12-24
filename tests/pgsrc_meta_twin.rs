@@ -1095,13 +1095,18 @@ async fn engine_setup_run(mysql_dsn: &str, pg_dsn: &str, schema: &str) -> Result
     let cfg = lazyview::Config::from_lookup(|k| env.get(k).cloned()).context("engine config")?;
     let dir = common::logs_root().join(schema);
     std::fs::create_dir_all(&dir).ok();
-    let engine = common::Engine::spawn(cfg, format!("{schema}-setup"), dir.join("engine-setup.log"))?;
+    let engine =
+        common::Engine::spawn(cfg, format!("{schema}-setup"), dir.join("engine-setup.log"))?;
     let metrics = engine.metrics.clone();
     // The setup's DDL comes before the lock: the run stands by with the tables already made.
-    common::wait_until("the setup run standing by for the lock", Duration::from_secs(60), || {
-        let m = metrics.clone();
-        async move { Ok(lazyview::Metrics::get(&m.gauges.standby) == 1) }
-    })
+    common::wait_until(
+        "the setup run standing by for the lock",
+        Duration::from_secs(60),
+        || {
+            let m = metrics.clone();
+            async move { Ok(lazyview::Metrics::get(&m.gauges.standby) == 1) }
+        },
+    )
     .await?;
     let want = [
         "_lazyview:r",
@@ -1112,7 +1117,9 @@ async fn engine_setup_run(mysql_dsn: &str, pg_dsn: &str, schema: &str) -> Result
     let rels = pg_relations(&check, schema).await?;
     anyhow::ensure!(rels == want, "the schema holds {rels:?}, not {want:?}");
     anyhow::ensure!(
-        postgres::epoch_of(&check, schema, M1B_INSTANCE).await?.is_none(),
+        postgres::epoch_of(&check, schema, M1B_INSTANCE)
+            .await?
+            .is_none(),
         "an epoch was taken while the lock was held elsewhere"
     );
     holder
