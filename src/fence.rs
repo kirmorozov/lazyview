@@ -8,7 +8,7 @@
 
 use std::sync::OnceLock;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use mysql_async::prelude::Queryable;
 use mysql_async::Conn;
 
@@ -67,14 +67,30 @@ fn commit_sql(t: &str) -> String {
     )
 }
 
+/// Adds the host-neutral advice for a refused fence-table CREATE without discarding the server's
+/// error. The original error remains the source, so `{error:#}` prints the account and
+/// `source::is_access_denied` can still classify the chain by the server's error code.
+fn create_error(e: mysql_async::Error, table: &str) -> anyhow::Error {
+    let e = anyhow::Error::from(e);
+    if crate::source::is_access_denied(&e) {
+        e.context(format!(
+            "cannot create the commit-fence table `{table}` in the current schema: \
+             the account lacks CREATE. Fix: GRANT CREATE on this schema to the service account"
+        ))
+    } else {
+        e.context("creating the commit-fence table")
+    }
+}
+
 /// Reads the server's commit-order settings on `conn` and creates the fence table only when it
 /// is missing, when commits are ordered. `Ok(false)`: not ordered, nothing created. The table
 /// lives in the default schema of `conn`. Because the table is created only when missing, an
 /// account without the CREATE privilege works once the table exists (for example created once
 /// by an administrator).
 ///
-/// When the table is missing and the account cannot CREATE it, the error names the GRANT or the
-/// setup run that fixes it — an operator deviation is one clear message, not a raw server error.
+/// When the table is missing and the account cannot CREATE it, the error names the GRANT that
+/// fixes it. Host-specific setup advice belongs to the caller; the server's own error stays in the
+/// chain so its account detail is not lost.
 pub async fn probe(conn: &mut Conn) -> Result<bool> {
     // A server without the optional commit-order variable has no commit-order fence.  `var_opt`
     // turns only ER_UNKNOWN_SYSTEM_VARIABLE into `None`; every other failure remains an error.
@@ -89,16 +105,7 @@ pub async fn probe(conn: &mut Conn) -> Result<bool> {
     let n: Option<u64> = conn.exec_first(exists_sql(), (table(),)).await?;
     if n.unwrap_or(0) == 0 {
         if let Err(e) = conn.query_drop(create_sql(table())).await {
-            let e = anyhow::Error::from(e);
-            if crate::source::is_access_denied(&e) {
-                bail!(
-                    "cannot create the commit-fence table `{}` in the current schema: \
-                     the account lacks CREATE. Fix: run `lazyview setup` with the setup account, \
-                     or GRANT CREATE on this schema to the service account",
-                    table()
-                );
-            }
-            return Err(e).context("creating the commit-fence table");
+            return Err(create_error(e, table()));
         }
     }
     Ok(true)
@@ -160,5 +167,27 @@ mod tests {
              AND TABLE_NAME = ?"
         );
         assert!(exists_sql().contains("TABLE_NAME = ?"));
+    }
+
+    #[test]
+    fn create_denied_keeps_server_detail_and_host_neutral_advice() {
+        let err = create_error(
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code: 1142,
+                message: "CREATE command denied to user 'x'@'host' for table 'db'.'t'".into(),
+                state: "42000".into(),
+            }),
+            "_lazyview_fence",
+        );
+        let msg = format!("{err:#}");
+        assert!(msg.contains("the account lacks CREATE"), "{msg}");
+        assert!(msg.contains("GRANT CREATE on this schema"), "{msg}");
+        assert!(!msg.contains("lazyview setup"), "{msg}");
+        assert!(msg.contains("1142"), "{msg}");
+        assert!(msg.contains("'x'@'host'"), "{msg}");
+        assert!(crate::source::is_access_denied(&err), "{err:#}");
+        assert!(err
+            .chain()
+            .any(|c| c.downcast_ref::<mysql_async::Error>().is_some()));
     }
 }
