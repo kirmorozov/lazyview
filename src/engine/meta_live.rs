@@ -419,7 +419,8 @@ async fn held(c: &Client, key: i64) -> Result<i64> {
     let row = c
         .query_one(
             "SELECT count(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted \
-             AND classid::int4 = ($1 >> 32)::int4 AND objid::int4 = (($1 << 32) >> 32)::int4",
+             AND classid::int4 = ($1::int8 >> 32)::int4 \
+             AND objid::int4 = (($1::int8 << 32) >> 32)::int4",
             &[&key],
         )
         .await?;

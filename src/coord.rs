@@ -103,8 +103,9 @@ const PG_BEAT_PROBE: &str = "SELECT 1";
 /// key's halves bit for bit, while the halves taken from a bigint are signed, so both sides are
 /// compared as `int4`. Verified on a real server: the key `0x1_FFFFFFFF` reads back as
 /// `classid = 1, objid = 4294967295`, and this predicate is `true` for the backend that holds the
-/// lock and `false` for another key and for another pid.
-const PG_LOCK_OWNED: &str = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid::int4 = ($1 >> 32)::int4 AND objid::int4 = (($1 << 32) >> 32)::int4 AND pid = $2)";
+/// lock and `false` for another key and for another pid. The key's `::int8` is needed too: without
+/// it the server types `$1` from `$1 >> 32` as `int4`, and the bigint key cannot be bound at all.
+const PG_LOCK_OWNED: &str = "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid::int4 = ($1::int8 >> 32)::int4 AND objid::int4 = (($1::int8 << 32) >> 32)::int4 AND pid = $2)";
 /// The server's own version, read before the lease is set ([`MIN_PG_SERVER_VERSION`]).
 const PG_SERVER_VERSION: &str = "SELECT current_setting('server_version_num')::int8";
 
@@ -1608,11 +1609,11 @@ mod tests {
             "{PG_LOCK_OWNED}"
         );
         assert!(
-            PG_LOCK_OWNED.contains("classid::int4 = ($1 >> 32)::int4"),
+            PG_LOCK_OWNED.contains("classid::int4 = ($1::int8 >> 32)::int4"),
             "{PG_LOCK_OWNED}"
         );
         assert!(
-            PG_LOCK_OWNED.contains("objid::int4 = (($1 << 32) >> 32)::int4"),
+            PG_LOCK_OWNED.contains("objid::int4 = (($1::int8 << 32) >> 32)::int4"),
             "{PG_LOCK_OWNED}"
         );
         assert!(PG_LOCK_OWNED.contains("pid = $2"), "{PG_LOCK_OWNED}");
