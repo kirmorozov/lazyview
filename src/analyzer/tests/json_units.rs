@@ -212,6 +212,11 @@ fn validate_against_the_canonical_definition() {
         let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
         super::validate(&d, canonical, "db", &cat)
     };
+    let check_folded = |sql: &str, canonical: &str| {
+        let mut d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        d.names = NameCase::of(0, true);
+        super::validate(&d, canonical, "db", &cat)
+    };
     for (sql, canonical) in [
         (
             "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id",
@@ -284,13 +289,13 @@ fn validate_against_the_canonical_definition() {
     // MySQL family to the base table, and drops the unused CTE.
     let cased = "WITH Orders AS (SELECT id FROM customers) SELECT id FROM orders";
     assert!(matches!(
-        check(
+        check_folded(
             cased,
             "with Orders as (select `db`.`customers`.`id` AS `id` from `db`.`customers`)select `orders`.`id` AS `id` from `orders`"
         ),
         Ok(true)
     ));
-    let e = check(
+    let e = check_folded(
         cased,
         "select `db`.`orders`.`id` AS `id` from `db`.`orders`",
     )
