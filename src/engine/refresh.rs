@@ -665,6 +665,7 @@ impl Engine {
                         posted: UnitSet::default(),
                         posted_partial: Vec::new(),
                         posted_all: false,
+                        fed: Default::default(),
                         branch_dirty: BTreeMap::new(),
                         branch_posted: BTreeMap::new(),
                     });
@@ -690,14 +691,7 @@ impl Engine {
             if !r.failed.is_empty() {
                 s.retry_at = Some(Instant::now() + connect_retry_delay(1));
             }
-            let all = r.all;
-            let work = r.work;
-            s.stats.refreshed(
-                std::mem::take(&mut r.units),
-                std::mem::take(&mut r.partial),
-                all,
-                &work,
-            );
+            s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
             return;
         }
         // Outside the replay window a target that did not answer is owed the keys it was asked for
