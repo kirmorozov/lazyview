@@ -399,6 +399,9 @@ tests/efficiency.rs                      base lts slow pg
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/health.rs                          base lts slow pg
 tests/view_stats.rs                      base lts slow pg
+# JSON_TABLE accepts a subquery argument on MariaDB only; the suite is filtered by
+# family in skips() rather than making the test print SKIP on MySQL.
+tests/json_table.rs                      base groups
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -875,6 +878,19 @@ src/lib.rs                               base lts
 # `cells` is one a shard rebalance or a filter has to move deliberately rather than drop by accident —
 # the difference between a regression that outlives its author's shard table and one that quietly
 # stops running.
+#
+# The five XA writer tests of #575 (soak_xa_: the retried XAER_DUPID collision, the same collision
+# under an id a live session still holds, the mid-XA crash, the writer-start sweep, and the privilege
+# contract that provisions it) are a `soak` leg, not the binary's `* cells` default: no cell runs the
+# soak binary (the two bounded soaks are the soak-pr job's steps by name), and the third step of that
+# job — ci.yml "soak XA writer legs (#575)" — is where the XA privilege contract is pinned on the
+# live server. Measured on the grid's own images (`tmp/lv-worker-fix-575-gate-probe.sh`): MySQL from
+# 8.0.29 gates `XA RECOVER` on the dynamic XA_RECOVER_ADMIN and refuses with `ERROR 1401 (XAE03):
+# XAER_RMERR`, while MariaDB 10.11.20 answers it even with RELOAD *and* SUPER revoked — so the
+# privilege leg claims no gate for MariaDB instead of implying one. There the sweep test SKIPS and
+# the privilege test FAILS by name when the account lacks it, and the step's
+# LAZYVIEW_TEST_STRICT=soak_xa_ (#407) turns that skip red, so a provisioning change that drops the
+# privilege can never read green.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -895,6 +911,7 @@ chaos_recovery      m3_connection_crash_mid_flush                   chaos
 chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
 soak                soak_source_pause                               soak
+soak                soak_xa_                                        soak
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
@@ -910,6 +927,7 @@ failover_source     *                                               cells cluste
 read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 public_surface      *                                               base
+json_table          json_table_subquery_tracks_its_argument_table     cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
 indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
@@ -930,6 +948,14 @@ health                lag_grows_while_the_reader_is_held                        
 health                lag_reports_the_gap_after_a_restart                           cells pg
 health                alert_rules_behind_source_and_paused_reader                   cells pg
 view_stats            view_stats_balance_follows_a_postgres_target                  pg
+'
+
+# Tests whose SQL is accepted only by MariaDB. ci-shard-d.sh calls skips() with
+# LV_MATRIX_GROUP set: filter these out of MySQL-only and mixed-family cells instead of
+# making the test print SKIP. The mariadb, advisory and supervisor-off groups contain
+# only MariaDB servers and keep the test.
+MARIADB_ONLY='
+json_table json_table_subquery_tracks_its_argument_table
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
@@ -1240,7 +1266,7 @@ binaries() { # run -> suites
   esac
 }
 cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl) $(binaries own) $(binaries d)"; }
-skips() { # the filters of the cells' suites that another job runs
+skips() { # the filters of the cells' suites that another job or family cannot run
   local cs; cs=" $(cell_suites) "
   legs | while read -r b t u; do
     [ "$t" != "*" ] || continue
@@ -1248,6 +1274,19 @@ skips() { # the filters of the cells' suites that another job runs
     case " $u " in *" cells "*|" child ") continue;; esac
     printf -- '--skip %s ' "$t"
   done
+  # The group is present in the shard-D environment. Do not silently turn an unsupported
+  # definition into a passing test on a MySQL or mixed-family cell; libtest filters it out.
+  if [ -n "${LV_MATRIX_GROUP:-}" ]; then
+    case "$LV_MATRIX_GROUP" in
+      mariadb|advisory|supervisor-off) ;;
+      *)
+        while read -r b t; do
+          [ -n "$b" ] || continue
+          case $cs in *" $b "*) printf -- '--skip %s ' "$t";; esac
+        done <<< "$MARIADB_ONLY"
+        ;;
+    esac
+  fi
   echo
 }
 

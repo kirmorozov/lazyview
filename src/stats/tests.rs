@@ -124,8 +124,8 @@ fn folds_keep_the_invariant() {
     }
     let mut f = Flush::default();
     f.refreshed(
-        std::mem::take(&mut buf),
-        Vec::new(),
+        &std::mem::take(&mut buf),
+        &[],
         false,
         &Work {
             source_queries: 1,
@@ -153,8 +153,8 @@ fn folds_keep_the_invariant() {
     let mut taken = std::mem::take(&mut buf);
     taken.extend(keys(&[("a", 1), ("a", 2), ("b", 1), ("c", 1), ("c", 2)]));
     f.refreshed(
-        taken,
-        Vec::new(),
+        &taken,
+        &[],
         false,
         &Work {
             ids_resolved: 5,
@@ -171,12 +171,7 @@ fn folds_keep_the_invariant() {
 
     // Flush 3: the pending ids are refreshed; a build hands 3 ids over, one already pending.
     let mut f = Flush::default();
-    f.refreshed(
-        std::mem::take(&mut buf),
-        Vec::new(),
-        false,
-        &Work::default(),
-    );
+    f.refreshed(&std::mem::take(&mut buf), &[], false, &Work::default());
     f.carried(3, 1);
     agg.apply(vec![fold("s.v", Tally::default(), f, 2)]);
     let s = agg.snapshot().views["s.v"].clone();
@@ -192,12 +187,12 @@ fn folds_keep_the_invariant() {
 #[test]
 fn idle_refreshes_are_not_counted() {
     let mut f = Flush::default();
-    f.refreshed(UnitSet::default(), Vec::new(), false, &Work::default());
+    f.refreshed(&UnitSet::default(), &[], false, &Work::default());
     assert_eq!((f.refreshes, f.updated), (0, 0));
     // Lookups that found nothing still cost a refresh.
     f.refreshed(
-        UnitSet::default(),
-        Vec::new(),
+        &UnitSet::default(),
+        &[],
         false,
         &Work {
             lookup_queries: 2,
@@ -217,8 +212,8 @@ fn partial_keys_count_as_ids() {
     }
     let mut f = Flush::default();
     f.refreshed(
-        ints(&[1]),
-        vec![ints(&[1, 2]), ints(&[1])],
+        &ints(&[1]),
+        &[ints(&[1, 2]), ints(&[1])],
         false,
         &Work::default(),
     );
@@ -238,12 +233,12 @@ fn global_views_count_their_single_unit() {
     t.id(true);
     t.id(false);
     let mut f = Flush::default();
-    f.refreshed(UnitSet::default(), Vec::new(), true, &Work::default());
+    f.refreshed(&UnitSet::default(), &[], true, &Work::default());
     agg.apply(vec![fold("s.g", t, f, 0)]);
     let mut f = Flush::default();
     let mut t = Tally::default();
     t.id(true);
-    f.refreshed(UnitSet::default(), Vec::new(), true, &Work::default());
+    f.refreshed(&UnitSet::default(), &[], true, &Work::default());
     agg.apply(vec![fold("s.g", t, f, 0)]);
     let s = agg.view("s.g");
     assert_eq!(
@@ -362,7 +357,7 @@ fn prometheus_series_per_view() {
     t.row(false);
     t.id(true);
     let mut f = Flush::default();
-    f.refreshed(ints(&[1]), Vec::new(), false, &Work::default());
+    f.refreshed(&ints(&[1]), &[], false, &Work::default());
     agg.apply(vec![
         fold("s.a", t, f, 0),
         fold("s.b\"q", Tally::default(), Flush::default(), 0),
