@@ -403,7 +403,8 @@ fn plan_block_impl(
     // aggregate inputs) are read columns, whether or not they are projected (L1).
     let order_usage = order_by.clone();
     let top_n = top_n_limit;
-    let (reason, has_agg, windows) = scan_exprs_with_options(select, def.family, check_functions);
+    let (reason, has_agg, windows) =
+        scan_exprs_with_options_and_types(select, def.family, check_functions, Some(&scope));
     if let Some(r) = reason {
         return Ok(full(&r));
     }
@@ -430,7 +431,9 @@ fn plan_block_impl(
             }
             if check_functions {
                 if let Expr::Function(f) = e {
-                    if let Some(r) = function_determinism_reason(f, def.family, true) {
+                    if let Some(r) =
+                        function_determinism_reason_with_types(f, def.family, true, Some(&scope))
+                    {
                         why = Some(r);
                         return ControlFlow::Break(());
                     }

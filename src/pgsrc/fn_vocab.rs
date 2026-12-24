@@ -22,7 +22,16 @@
 use crate::dialect::postgres::{
     DETERMINISTIC, JSON_PRODUCING, NONDETERMINISTIC, NULL_STRICT, STR_FUNCTIONS,
 };
+use crate::dialect::postgres_signatures::SIGNATURES;
 use crate::livetest::{servers, Db};
+
+fn types_equal(actual: &[String], expected: &[&str]) -> bool {
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual == expected)
+}
 
 /// The `IN (…)` list of the lower-cased names, each a `pg_catalog` identifier of `[a-z_]` only.
 fn quoted(names: &[&str]) -> String {
@@ -383,5 +392,139 @@ async fn arrow_operators_follow_the_json_rule_on_the_server() {
             server.flavor,
             by_op.get("->>")
         );
+    }
+}
+
+/// Every active measured signature is present with the same input types and volatility on each
+/// server supplied by the CI grid. The query reads `proargtypes`/`pronargs`, not the display string
+/// of identity arguments, so OUT parameters cannot turn into input signature entries.
+#[tokio::test]
+async fn active_signatures_match_pg_proc_on_every_server() {
+    struct Row {
+        namespace: String,
+        name: String,
+        input_types: Vec<String>,
+        volatility: String,
+        eligible: bool,
+    }
+
+    let Some(servers) = servers("pgsrc::fn_vocab::active_signatures_match_pg_proc_on_every_server")
+    else {
+        return;
+    };
+    assert!(
+        !SIGNATURES.is_empty(),
+        "the live signature check is vacuous"
+    );
+    for server in &servers {
+        let db = Db::new(server, "fnv_signatures").await.unwrap();
+        let sql = "SELECT n.nspname::text, p.proname::text, p.pronargs::text, \
+                   COALESCE((SELECT pg_catalog.json_agg(pg_catalog.format_type(t, NULL) ORDER BY ord) \
+                             FROM pg_catalog.unnest(p.proargtypes) WITH ORDINALITY AS a(t, ord)), \
+                            '[]'::pg_catalog.json)::text, \
+                   p.provolatile::text, p.prokind::text, p.proretset::text, \
+                   p.provariadic::text, p.proargmodes::text \
+              FROM pg_catalog.pg_proc p \
+              JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'pg_catalog' AND p.proname IN ('date','length')";
+        let rows = db.rows(sql).await.unwrap();
+        db.cleanup().await;
+
+        let mut found = Vec::new();
+        for row in rows {
+            assert_eq!(
+                row.len(),
+                9,
+                "{}: unexpected pg_proc row shape",
+                server.flavor
+            );
+            let text = |index: usize| row[index].as_deref().unwrap_or_default();
+            let input_types: Vec<String> = serde_json::from_str(text(3)).unwrap();
+            let modes_ok = row[8].as_deref().is_none_or(|modes| {
+                let modes = modes.trim();
+                let modes = modes
+                    .strip_prefix('{')
+                    .and_then(|modes| modes.strip_suffix('}'))
+                    .unwrap_or(modes);
+                modes.is_empty() || modes.split(',').all(|mode| mode.trim_matches('"') == "i")
+            });
+            let eligible = text(5) == "f"
+                && text(6) == "false"
+                && text(7) == "false"
+                && text(2).parse::<usize>().ok() == Some(input_types.len())
+                && modes_ok;
+            found.push(Row {
+                namespace: text(0).to_string(),
+                name: text(1).to_string(),
+                input_types,
+                volatility: text(4).to_string(),
+                eligible,
+            });
+        }
+        assert!(
+            !found.is_empty(),
+            "{}: no date/length rows found",
+            server.flavor
+        );
+
+        for signature in SIGNATURES.iter().filter(|signature| signature.active) {
+            let matches: Vec<_> = found
+                .iter()
+                .filter(|row| {
+                    row.namespace == signature.namespace
+                        && row.name == signature.name
+                        && types_equal(&row.input_types, signature.input_types)
+                })
+                .collect();
+            assert_eq!(
+                matches.len(),
+                1,
+                "{}: active signature {}.{} ({:?}) matched {} catalog rows",
+                server.flavor,
+                signature.namespace,
+                signature.name,
+                signature.input_types,
+                matches.len()
+            );
+            let row = matches[0];
+            assert!(
+                row.eligible,
+                "{}: active signature {}.{} ({:?}) is not a scalar IN-only overload",
+                server.flavor, signature.namespace, signature.name, signature.input_types
+            );
+            assert_eq!(
+                row.volatility,
+                signature.volatility.to_string(),
+                "{}: volatility changed for {}.{} ({:?})",
+                server.flavor,
+                signature.namespace,
+                signature.name,
+                signature.input_types
+            );
+        }
+
+        // The check must find the motivating temporal rows and the measured STABLE length row,
+        // not merely pass because the active table happened to be empty or incomplete.
+        let required: &[(&str, &[&str])] = &[
+            ("date", &["timestamp without time zone"]),
+            ("date", &["timestamp with time zone"]),
+            ("length", &["bytea", "name"]),
+            ("length", &["text"]),
+        ];
+        for (name, input_types) in required {
+            if SIGNATURES.iter().any(|signature| {
+                signature.active && signature.name == *name && signature.input_types == *input_types
+            }) {
+                assert!(
+                    found.iter().any(|row| {
+                        row.name == *name && types_equal(&row.input_types, input_types)
+                    }),
+                    "{}: expected active signature {}({:?}) was not found",
+                    server.flavor,
+                    name,
+                    input_types
+                );
+            }
+        }
     }
 }

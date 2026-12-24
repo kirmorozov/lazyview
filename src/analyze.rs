@@ -29,6 +29,7 @@ pub(crate) mod decls;
 mod expr;
 pub(crate) mod follow;
 mod parse;
+mod pg_types;
 mod plan;
 mod routes;
 mod vocab;
@@ -37,7 +38,7 @@ pub(crate) use self::build::{expand_star_over_using, plan_block_normalized, plan
 pub use self::build::{plan, plan_block};
 pub(crate) use self::columns::virtual_expansion;
 pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
-pub(crate) use self::expr::{determinism_reason, null_propagating};
+pub(crate) use self::expr::{determinism_reason, determinism_reason_with_tables, null_propagating};
 use self::parse::tokenize;
 pub use self::parse::{
     body_hash, body_hashes, decls_hash, definition_hash, definition_name, function_calls,

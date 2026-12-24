@@ -77,11 +77,9 @@ where
     match e {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => type_of(e),
         Expr::Nested(inner) => expr_type_with(inner, type_of),
-        Expr::Cast { kind, data_type, .. }
-            if matches!(kind, CastKind::Cast | CastKind::DoubleColon) =>
-        {
-            data_type_type(data_type)
-        }
+        Expr::Cast {
+            kind, data_type, ..
+        } if matches!(kind, CastKind::Cast | CastKind::DoubleColon) => data_type_type(data_type),
         Expr::TypedString(t) => data_type_type(&t.data_type),
         _ => None,
     }
@@ -134,8 +132,8 @@ where
 /// Unknown. The canonical spellings are accepted too for synthetic catalogs and embedders.
 pub(crate) fn column_type(column: &Column) -> Option<&'static str> {
     match column.data_type.as_str() {
-        "datetime" | TIMESTAMP => Some(TIMESTAMP),
-        "timestamp" | TIMESTAMPTZ | "timestamptz" => Some(TIMESTAMPTZ),
+        "datetime" | "timestamp without time zone" => Some(TIMESTAMP),
+        "timestamp" | "timestamp with time zone" | "timestamptz" => Some(TIMESTAMPTZ),
         "date" => Some("date"),
         _ => None,
     }
@@ -320,9 +318,10 @@ impl Visitor for TypeMapBuilder<'_> {
         let Some(frame) = self.selects.pop() else {
             return ControlFlow::Continue(());
         };
-        let is_main = self.queries.last().is_some_and(|query| {
-            query.plain_select && self.selects.len() == query.select_base
-        });
+        let is_main = self
+            .queries
+            .last()
+            .is_some_and(|query| query.plain_select && self.selects.len() == query.select_base);
         if is_main {
             if let Some(query) = self.queries.last_mut() {
                 query.main_select = Some(frame);
@@ -365,9 +364,7 @@ impl TypeMapBuilder<'_> {
             .map(|ident| (ident_name(ident), ident.quote_style.is_some()))
             .unwrap_or_default();
         let TableFactor::Table {
-            name,
-            args: None,
-            ..
+            name, args: None, ..
         } = factor
         else {
             return TypeRelation::opaque(alias, alias_quoted);
@@ -509,8 +506,7 @@ fn resolve_in_select(select: &SelectFrame, expr: &Expr) -> Resolution {
 
 // These helpers are kept tiny so the relation resolver's quote rules stay explicit.
 fn relation_name_matches(ident: &Ident, relation: &TypeRelation) -> bool {
-    ident_matches(ident, &relation.alias)
-        && relation.alias_quoted == (ident.quote_style.is_some())
+    ident_matches(ident, &relation.alias) && relation.alias_quoted == (ident.quote_style.is_some())
 }
 
 fn single_ident(name: &ObjectName) -> Option<&Ident> {

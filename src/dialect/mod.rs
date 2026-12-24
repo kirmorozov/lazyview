@@ -26,6 +26,7 @@ use sqlparser::tokenizer::TokenWithSpan;
 
 pub mod mysql;
 pub mod postgres;
+pub(crate) mod postgres_signatures;
 pub mod text;
 
 /// The family of one server, source or target. The target module (`src/target/mod.rs`)

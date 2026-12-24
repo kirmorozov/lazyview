@@ -246,8 +246,9 @@ pub(crate) const DETERMINISTIC: &[&str] = &[
     "SQRT",
     "TAN",
     "TRUNC",
-    // strings: immutable text transformations. (`LENGTH` is absent: its `timestamptz` overloads
-    // count characters in the TimeZone-dependent rendering and answer STABLE — the live leg.)
+    // strings: immutable text transformations. `LENGTH` is absent from this name-level list:
+    // argument types select its measured overloads instead. pg17 has no `length(timestamptz)` row;
+    // its STABLE row is `length(bytea, name)`.
     "ASCII",
     "BTRIM",
     "CHR",
@@ -1329,8 +1330,8 @@ mod tests {
         // P6 witnesses these are NOT immutable across every overload: a name-level allow-list
         // would be false until the classifier resolves overloads (S5d-2/PR2). The json/jsonb
         // builders and conversions, `array_to_string` and `length` join them on the live leg's
-        // word (`provolatile = 's'` on some overload, measured on pg17): their output depends on
-        // the type-output catalog, so the server itself calls them STABLE.
+        // word (`provolatile = 's'` on some overload, measured on pg17): `length(bytea, name)` is
+        // STABLE, while pg17 has no `length(timestamptz)` overload.
         for name in [
             "DATE_TRUNC",
             "TO_CHAR",

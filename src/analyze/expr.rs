@@ -1,3 +1,4 @@
+use super::pg_types::{self, FunctionTypes, TypeMap, TypedCall};
 use super::*;
 use super::{parse::*, plan::*, routes::*, vocab::*};
 
@@ -51,6 +52,61 @@ impl Scope<'_> {
             .iter()
             .enumerate()
             .find_map(|(i, (_, t))| t.col_index(col).map(|c| (i, c)))
+    }
+}
+
+/// Resolve a column for the typed path without the block planner's first-match rule: two possible
+/// base columns are ambiguous and therefore Unknown, not an invitation to choose one.
+fn scoped_column(scope: &Scope, expr: &Expr) -> Option<ColRef> {
+    match expr {
+        Expr::Identifier(ident) => {
+            let name = ident_name(ident);
+            let mut found = None;
+            for (alias, (_, table)) in scope.aliases.iter().enumerate() {
+                if let Some(column) = table.col_index(&name) {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((alias, column));
+                }
+            }
+            found
+        }
+        Expr::CompoundIdentifier(parts) if (2..=3).contains(&parts.len()) => {
+            let column = ident_name(parts.last()?);
+            let table = ident_name(&parts[parts.len() - 2]);
+            let schema = (parts.len() == 3).then(|| ident_name(&parts[0]));
+            let mut found = None;
+            for (alias, (name, info)) in scope.aliases.iter().enumerate() {
+                let matches = name.eq_ignore_ascii_case(&table)
+                    && schema
+                        .as_ref()
+                        .is_none_or(|schema| info.schema.eq_ignore_ascii_case(schema));
+                if matches {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(alias);
+                }
+            }
+            let alias = found?;
+            Some((alias, scope.aliases[alias].1.col_index(&column)?))
+        }
+        Expr::Nested(inner) => scoped_column(scope, inner),
+        _ => None,
+    }
+}
+
+fn expr_type_in_scope(scope: &Scope, expr: &Expr) -> Option<&'static str> {
+    pg_types::expr_type_with(expr, &|expr| {
+        let (alias, column) = scoped_column(scope, expr)?;
+        pg_types::column_type(&scope.aliases[alias].1.columns[column])
+    })
+}
+
+impl FunctionTypes for Scope<'_> {
+    fn typed_call(&self, f: &sqlparser::ast::Function) -> Option<TypedCall> {
+        pg_types::typed_call_with(f, &|expr| expr_type_in_scope(self, expr))
     }
 }
 
@@ -692,16 +748,44 @@ pub(crate) fn json_valued(
     }
 }
 
+/// The exact measured overload's answer, or None when resolution is not unique/active.
+fn typed_verdict(call: &TypedCall) -> Option<bool> {
+    let matching: Vec<_> = crate::dialect::postgres_signatures::SIGNATURES
+        .iter()
+        .filter(|signature| {
+            signature.namespace == "pg_catalog"
+                && signature.name == call.name
+                && signature.input_types == call.input_types.as_slice()
+        })
+        .collect();
+    if matching.len() != 1 || !matching[0].active {
+        return None;
+    }
+    match matching[0].volatility {
+        'i' => Some(true),
+        's' | 'v' => Some(false),
+        _ => None,
+    }
+}
+
 /// The determinism answer for one function call in the statement as written.
 ///
-/// This is deliberately a name-level answer: aggregate and window calls have their own planner
-/// paths, and a name is allowed only when the family's table vouches for it. In particular, a
-/// mixed-volatility PostgreSQL name stays unknown until argument types are wired into this
-/// classifier. `top_n_order` selects the existing ORDER BY wording.
+/// Aggregate and window calls keep their existing planner paths. The deny-list is still asked
+/// first; only then does a uniquely resolved PostgreSQL overload override the name-level fallback.
+/// An exact STABLE/VOLATILE row refuses, while Unknown or ambiguous input keeps today's answer.
 pub(crate) fn function_determinism_reason(
     f: &sqlparser::ast::Function,
     family: Family,
     top_n_order: bool,
+) -> Option<String> {
+    function_determinism_reason_with_types(f, family, top_n_order, None)
+}
+
+pub(crate) fn function_determinism_reason_with_types(
+    f: &sqlparser::ast::Function,
+    family: Family,
+    top_n_order: bool,
+    types: Option<&dyn FunctionTypes>,
 ) -> Option<String> {
     let n = function_name(f);
     if f.over.is_some() || AGGREGATES.contains(&n.as_str()) {
@@ -718,6 +802,16 @@ pub(crate) fn function_determinism_reason(
     if crate::analyzer::is_semi_marker(&n) {
         return None;
     }
+    if family == Family::Postgres {
+        if let Some(call) = types.and_then(|types| types.typed_call(f)) {
+            if let Some(immutable) = typed_verdict(&call) {
+                if immutable {
+                    return None;
+                }
+                return Some(format!("non-deterministic function {n}{suffix}"));
+            }
+        }
+    }
     if !crate::dialect::deterministic(family).contains(&n.as_str()) {
         return Some(format!(
             "unknown function {n}{suffix}: not a built-in lazyview knows to be deterministic on this server"
@@ -731,6 +825,7 @@ fn scan_functions(
     node: &impl Visit,
     family: Family,
     top_n_order: bool,
+    types: Option<&dyn FunctionTypes>,
     reason: &mut Option<String>,
 ) {
     if reason.is_some() {
@@ -738,7 +833,7 @@ fn scan_functions(
     }
     let _ = visit_expressions(node, |e: &Expr| {
         if let Expr::Function(f) = e {
-            if let Some(r) = function_determinism_reason(f, family, top_n_order) {
+            if let Some(r) = function_determinism_reason_with_types(f, family, top_n_order, types) {
                 reason.get_or_insert(r);
             }
         }
@@ -758,15 +853,38 @@ fn scan_functions(
 /// String. No source-row or event collection is visited. The engine's routine query and set cost is
 /// documented at its call site in `engine/plan.rs`.
 pub(crate) fn determinism_reason(query: &Query, family: Family) -> Option<String> {
+    determinism_reason_with_types(query, family, None)
+}
+
+/// Classify the original query with its read-only base-table type environment. The map is static
+/// planning data plus AST resolution; it performs no catalog query and runs never per event.
+pub(crate) fn determinism_reason_with_tables(
+    query: &Query,
+    family: Family,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Option<String> {
+    if family != Family::Postgres {
+        return determinism_reason(query, family);
+    }
+    let types = TypeMap::for_query(query, default_schema, tables);
+    determinism_reason_with_types(query, family, Some(&types))
+}
+
+pub(crate) fn determinism_reason_with_types(
+    query: &Query,
+    family: Family,
+    types: Option<&dyn FunctionTypes>,
+) -> Option<String> {
     let mut reason = None;
-    scan_functions(query.body.as_ref(), family, false, &mut reason);
+    scan_functions(query.body.as_ref(), family, false, types, &mut reason);
     if let Some(with) = &query.with {
-        scan_functions(with, family, false, &mut reason);
+        scan_functions(with, family, false, types, &mut reason);
     }
     let top_n = query.order_by.is_some() && query.limit_clause.is_some() && query.fetch.is_none();
     if top_n {
         if let Some(order_by) = &query.order_by {
-            scan_functions(order_by, family, true, &mut reason);
+            scan_functions(order_by, family, true, types, &mut reason);
         }
     }
     reason
@@ -778,6 +896,15 @@ pub(crate) fn scan_exprs_with_options(
     select: &Select,
     family: Family,
     check_functions: bool,
+) -> (Option<String>, bool, Vec<Vec<Expr>>) {
+    scan_exprs_with_options_and_types(select, family, check_functions, None)
+}
+
+pub(crate) fn scan_exprs_with_options_and_types(
+    select: &Select,
+    family: Family,
+    check_functions: bool,
+    types: Option<&dyn FunctionTypes>,
 ) -> (Option<String>, bool, Vec<Vec<Expr>>) {
     let mut reason = None;
     let mut has_agg = false;
@@ -817,7 +944,8 @@ pub(crate) fn scan_exprs_with_options(
                 } else if AGGREGATES.contains(&n.as_str()) {
                     has_agg = true;
                 } else if check_functions {
-                    if let Some(r) = function_determinism_reason(f, family, false) {
+                    if let Some(r) = function_determinism_reason_with_types(f, family, false, types)
+                    {
                         reason.get_or_insert(r);
                     }
                 }
