@@ -25,6 +25,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use common::pg;
@@ -1025,4 +1026,142 @@ async fn pgsrc_meta_twin_save_position_pair_moves_only_the_time() {
             .await
             .expect("the pair database goes away");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The engine's own store on PostgreSQL (M1b of #57)
+// ---------------------------------------------------------------------------------------------
+
+/// A fresh PostgreSQL database with no schema of its own: the engine's setup run is what has to
+/// create the one its DSN names. Returns its DSN and name.
+async fn bare_pg_db(server: &pg::Server) -> Result<(String, String)> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let name = format!("lvt_m1b_{:x}{:x}", std::process::id(), nanos);
+    let admin = pg::connect(&server.base_dsn).await?;
+    admin
+        .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+        .await
+        .with_context(|| format!("[{}] CREATE DATABASE {name}", server.flavor))?;
+    Ok((common::dsn_with_db(&server.base_dsn, &name), name))
+}
+
+async fn drop_pg_db(server: &pg::Server, name: &str) -> Result<()> {
+    let admin = pg::connect(&server.base_dsn).await?;
+    admin
+        .batch_execute(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+        .await
+        .with_context(|| format!("DROP DATABASE {name}"))
+}
+
+const M1B_INSTANCE: &str = "lvt-m1b";
+
+/// The relations of `schema`, sorted, as `relname:relkind`.
+async fn pg_relations(c: &Client, schema: &str) -> Result<Vec<String>> {
+    let rows = c
+        .query(
+            "SELECT c.relname::text || ':' || c.relkind::text FROM pg_catalog.pg_class c \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relkind IN ('r', 'v') ORDER BY 1",
+            &[&schema],
+        )
+        .await?;
+    rows.iter()
+        .map(|r| r.try_get::<_, String>(0).context("relation name"))
+        .collect()
+}
+
+/// One setup run of the engine: MySQL-family source `mysql_dsn`, metadata endpoint `pg_dsn`.
+async fn engine_setup_run(mysql_dsn: &str, pg_dsn: &str, schema: &str) -> Result<()> {
+    let check = pg::connect(pg_dsn).await?;
+    // Another holder of the lock this engine asks for: the same key, on the same store.
+    let key = lazyview::coord::advisory_key(schema, M1B_INSTANCE);
+    let holder = pg::connect(pg_dsn).await?;
+    holder
+        .execute("SELECT pg_catalog.pg_advisory_lock($1)", &[&key])
+        .await?;
+    let mut env = common::in_process_env(mysql_dsn, common::Defaults::Test);
+    for (k, v) in [
+        ("LAZYVIEW_DSN", mysql_dsn),
+        ("LAZYVIEW_TEST_PG_SOURCE", "1"),
+        ("LAZYVIEW_TEST_META_DSN", pg_dsn),
+        ("LAZYVIEW_SYNC", "false"),
+        ("LAZYVIEW_INSTANCE_ID", M1B_INSTANCE),
+    ] {
+        env.insert(k.into(), v.into());
+    }
+    let cfg = lazyview::Config::from_lookup(|k| env.get(k).cloned()).context("engine config")?;
+    let dir = common::logs_root().join(schema);
+    std::fs::create_dir_all(&dir).ok();
+    let engine = common::Engine::spawn(cfg, format!("{schema}-setup"), dir.join("engine-setup.log"))?;
+    let metrics = engine.metrics.clone();
+    // The setup's DDL comes before the lock: the run stands by with the tables already made.
+    common::wait_until("the setup run standing by for the lock", Duration::from_secs(60), || {
+        let m = metrics.clone();
+        async move { Ok(lazyview::Metrics::get(&m.gauges.standby) == 1) }
+    })
+    .await?;
+    let want = [
+        "_lazyview:r",
+        "_lazyview_overview:v",
+        "_lazyview_state:r",
+        "_lazyview_status:r",
+    ];
+    let rels = pg_relations(&check, schema).await?;
+    anyhow::ensure!(rels == want, "the schema holds {rels:?}, not {want:?}");
+    anyhow::ensure!(
+        postgres::epoch_of(&check, schema, M1B_INSTANCE).await?.is_none(),
+        "an epoch was taken while the lock was held elsewhere"
+    );
+    holder
+        .execute("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key])
+        .await?;
+    engine
+        .wait_finished(Duration::from_secs(60))
+        .await?
+        .map_err(|e| anyhow::anyhow!(e))?;
+    anyhow::ensure!(
+        postgres::epoch_of(&check, schema, M1B_INSTANCE).await? == Some(1),
+        "the run did not take the lock at epoch 1"
+    );
+    let free: bool = check
+        .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&key])
+        .await?
+        .try_get(0)?;
+    anyhow::ensure!(free, "the lock is still held after the run ended");
+    check
+        .execute("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key])
+        .await?;
+    Ok(())
+}
+
+/// The engine's setup run (`LAZYVIEW_SYNC=false`) on a MySQL-family source with its metadata
+/// endpoint on PostgreSQL (`LAZYVIEW_TEST_META_DSN`, admitted by `LAZYVIEW_TEST_PG_SOURCE=1`):
+/// it creates the schema the DSN names and lazyview's tables in it, stands by while another session
+/// holds its leadership lock on that store, takes the lock once the holder lets go (its epoch row
+/// is then 1), finishes, and leaves the lock free.
+#[tokio::test]
+async fn pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres() {
+    const TEST: &str = "pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres";
+    let Some(pg_servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let Some((mysql_conn, mysql_db, mysql_base)) = mysql_fam().await else {
+        eprintln!("SKIP {TEST}: no MySQL server (LAZYVIEW_TEST_DSNS unset)");
+        return;
+    };
+    drop(mysql_conn);
+    let mysql_dsn = common::dsn_with_db(&mysql_base, &mysql_db);
+    let mut failed = Vec::new();
+    for server in &pg_servers {
+        let (pg_dsn, name) = bare_pg_db(server).await.unwrap();
+        if let Err(e) = engine_setup_run(&mysql_dsn, &pg_dsn, &name).await {
+            failed.push(format!("[{}] {e:#}", server.flavor));
+        }
+        drop_pg_db(server, &name).await.unwrap();
+    }
+    drop_mysql_db(&mysql_base, &mysql_db).await;
+    assert!(failed.is_empty(), "{failed:#?}");
 }
