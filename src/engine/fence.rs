@@ -1426,6 +1426,13 @@ mod render_cache_tests {
             assert_eq!(large_work.tokens_rendered, small_work.tokens_rendered);
             assert_eq!(small_work.bytes_rendered, small_text.len());
             assert_eq!(large_work.bytes_rendered, large_text.len());
+            println!(
+                "{flavor:?}: dirty_save_entries={}/{}, dirty_save_tokens={}/{}",
+                small_work.entries_rendered,
+                large_work.entries_rendered,
+                small_work.tokens_rendered,
+                large_work.tokens_rendered
+            );
         }
     }
 

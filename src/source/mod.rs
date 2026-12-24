@@ -3106,6 +3106,13 @@ mod tests {
             assert_eq!(large_len, Some(large_text.len()));
             assert_eq!(small_visits, 1);
             assert_eq!(large_visits, small_visits);
+            println!(
+                "{flavor:?}: render_entries={}/{}, length_visits={}/{}",
+                small_work.entries_rendered,
+                large_work.entries_rendered,
+                small_visits,
+                large_visits
+            );
         }
     }
 
