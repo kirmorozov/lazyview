@@ -243,7 +243,10 @@ async fn scale_case(ctx: &Ctx, items: u64) -> Result<()> {
 }
 
 fn scale_scenario(name: &'static str, items: u64) {
-    scenario(name, move |ctx| async move { scale_case(&ctx, items).await });
+    scenario(
+        name,
+        move |ctx| async move { scale_case(&ctx, items).await },
+    );
 }
 
 #[test]
