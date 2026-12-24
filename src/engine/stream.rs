@@ -1465,8 +1465,9 @@ impl Engine {
                     anyhow!("a PostgreSQL stream is opened only after the start's admission")
                 })?;
                 let cursor = Cursor::from_position(self.flavor, pos).with_gtid(Some(identity));
-                let saved = crate::pgsrc::resume::saved(&cursor)
-                    .ok_or_else(|| anyhow!("the stream position {pos} is no PostgreSQL position"))?;
+                let saved = crate::pgsrc::resume::saved(&cursor).ok_or_else(|| {
+                    anyhow!("the stream position {pos} is no PostgreSQL position")
+                })?;
                 Reader::connect_postgres(
                     self.pg_stream_config(crate::pgsrc::stream::ResumeFrom::Saved(saved)),
                 )
@@ -1538,7 +1539,6 @@ impl Engine {
         self.pg_identity = Some(carried);
         Ok((start, identity.system_identifier))
     }
-
 
     /// The engine's answer to a PostgreSQL item while the family's values are unreadable (PR S2g;
     /// lv-super's ruling of 2026-12-10, option (b)).

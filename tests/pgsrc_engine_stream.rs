@@ -177,7 +177,11 @@ fn spawn(env: &BTreeMap<String, String>, logs: &std::path::Path, n: u32) -> Resu
         (1_000_000 + (rand::random::<u32>() % 1_000_000)).to_string(),
     );
     let cfg = Config::from_lookup(|k| env.get(k).cloned()).context("engine config")?;
-    common::Engine::spawn(cfg, format!("pgsrc-e2#{n}"), logs.join(format!("engine-{n}.log")))
+    common::Engine::spawn(
+        cfg,
+        format!("pgsrc-e2#{n}"),
+        logs.join(format!("engine-{n}.log")),
+    )
 }
 
 /// The database a DSN names: the schema the engine keeps its own tables under.
@@ -226,7 +230,9 @@ async fn wal_lsn(fx: &Fixture) -> Result<u64> {
 async fn saved_cursor(my: &mut mysql_async::Conn, schema: &str, instance: &str) -> Result<String> {
     let cursor: Option<Option<String>> = my
         .exec_first(
-            format!("SELECT binlog_cursor FROM `{schema}`.`_lazyview_status` WHERE instance_id = ?"),
+            format!(
+                "SELECT binlog_cursor FROM `{schema}`.`_lazyview_status` WHERE instance_id = ?"
+            ),
             (instance,),
         )
         .await?;
@@ -253,7 +259,11 @@ async fn wait_confirmed_past(fx: &Fixture, lsn: u64, eng: &mut common::Engine) -
 }
 
 /// The slot's confirmed position (read first) is never past the saved one (read after it).
-async fn check_ack_behind_save(fx: &Fixture, my: &mut mysql_async::Conn, schema: &str) -> Result<()> {
+async fn check_ack_behind_save(
+    fx: &Fixture,
+    my: &mut mysql_async::Conn,
+    schema: &str,
+) -> Result<()> {
     let (confirmed, _) = slot_row(fx).await?;
     let saved = lsn_of(&saved_cursor(my, schema, &fx.instance).await?)?;
     if confirmed > saved {

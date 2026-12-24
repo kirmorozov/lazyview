@@ -483,7 +483,7 @@ impl Engine {
                 // read Opts: `host:port` label, bound + cancel allowance, and the session that
                 // carries the `KILL QUERY` (see [`super::connect::ReadBound`]).
                 bound: super::connect::ReadBound::new(
-                    &query_opts,
+                    query_opts,
                     cfg.read_max_lag_ms,
                     super::read::READ_KILL_ALLOWANCE_MS,
                     cfg.lock_wait_s,
