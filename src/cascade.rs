@@ -24,10 +24,16 @@ use mysql_async::binlog::row::BinlogRow;
 use mysql_async::binlog::value::BinlogValue;
 use mysql_async::Value;
 
-use crate::analyze::{int_sql, quote_ident, CascadeRoute};
+use sqlparser::ast::{
+    BinaryOperator, DataType, Expr, ObjectName, ObjectNamePart, SelectItem, TableWithJoins,
+};
+
+use crate::analyze::{follow, int_sql, qident, CascadeRoute, ConstFilter};
+use crate::analyzer::{binary, cast, is_in, number, table_factor};
 use crate::binlog::{ImageMap, Position};
 use crate::catalog::{ColKind, Column, TableInfo};
 use crate::datum::{Datum, Key, RowImage};
+use crate::dialect::text;
 use crate::source::Skip;
 
 /// A child row as a cascade map keeps it: its FK value and, per stored column (`MapPlan::cols`),
@@ -214,12 +220,12 @@ pub fn kept_image(c: &CascadeRoute, row: &KeptRow, fk: Option<&Key>) -> BinlogRo
 /// A select expression for stored column `col` whose value [`seed_datum`] turns into the datum
 /// a binlog image of it gives (`Datum::from_binlog`): TIMESTAMP as epoch seconds, BIT as an
 /// unsigned integer; ENUM / SET labels, JSON text and the rest as read.
-fn seed_expr(col: &Column) -> String {
-    let q = quote_ident(&col.name);
+fn seed_expr(col: &Column) -> Expr {
+    let e = Expr::Identifier(qident(&col.name));
     match col.kind {
-        ColKind::Timestamp => format!("UNIX_TIMESTAMP({q})"),
-        ColKind::Bit(_) => format!("CAST({q} AS UNSIGNED)"),
-        _ => q,
+        ColKind::Timestamp => follow::epoch(&e),
+        ColKind::Bit(_) => cast(e, DataType::Unsigned),
+        _ => e,
     }
 }
 
@@ -237,50 +243,40 @@ fn seed_datum(v: Value, col: &Column) -> Datum {
 pub fn seed_sql(c: &CascadeRoute) -> Option<String> {
     let m = c.map.as_ref()?;
     let t = &c.child_table;
-    let mut select: Vec<String> = m
-        .key
-        .iter()
-        .map(|&k| quote_ident(&t.columns[k].name))
-        .collect();
-    select.extend(
-        c.child_cols
-            .iter()
-            .map(|&k| quote_ident(&t.columns[k].name)),
-    );
-    select.extend(m.cols.iter().map(|&k| seed_expr(&t.columns[k])));
-    let mut conds: Vec<String> = c
+    let col = |&k: &usize| Expr::Identifier(qident(&t.columns[k].name));
+    let names = m.key.iter().chain(&c.child_cols).map(col);
+    let items = names.chain(m.cols.iter().map(|&k| seed_expr(&t.columns[k])));
+    let held = c
         .child_cols
         .iter()
-        .map(|&k| format!("{} IS NOT NULL", quote_ident(&t.columns[k].name)))
-        .collect();
-    if !m.filters.is_empty() && m.filters.iter().all(|f| !f.is_empty()) {
-        let any: Vec<String> = m
-            .filters
-            .iter()
-            .map(|fs| {
-                let all: Vec<String> = fs
-                    .iter()
-                    .map(|f| {
-                        let vals: Vec<String> = f.values.iter().map(int_sql).collect();
-                        format!(
-                            "{} IN ({})",
-                            quote_ident(&t.columns[f.col].name),
-                            vals.join(", ")
-                        )
-                    })
-                    .collect();
-                format!("({})", all.join(" AND "))
-            })
-            .collect();
-        conds.push(format!("({})", any.join(" OR ")));
-    }
-    Some(format!(
-        "SELECT {} FROM {}.{} WHERE {}",
-        select.join(", "),
-        quote_ident(&t.schema),
-        quote_ident(&t.name),
-        conds.join(" AND ")
-    ))
+        .map(|k| Expr::IsNotNull(Box::new(col(k))));
+    let paren = |e: Expr| Expr::Nested(Box::new(e));
+    let join = |op: BinaryOperator| move |a, b| binary(a, op.clone(), b);
+    // (A filter list without a filter keeps every row.)
+    let kept = m.filters.iter().map(|fs| {
+        let of = |f: &ConstFilter| is_in(col(&f.col), f.values.iter().map(|d| number(int_sql(d))));
+        fs.iter()
+            .map(of)
+            .reduce(join(BinaryOperator::And))
+            .map(paren)
+    });
+    let kept: Option<Vec<Expr>> = kept.collect();
+    let kept = kept.and_then(|any| any.into_iter().reduce(join(BinaryOperator::Or)));
+    let name = ObjectName(vec![
+        ObjectNamePart::Identifier(qident(&t.schema)),
+        ObjectNamePart::Identifier(qident(&t.name)),
+    ]);
+    let from = TableWithJoins {
+        relation: table_factor(name, None),
+        joins: vec![],
+    };
+    let s = text::select(
+        items.map(SelectItem::UnnamedExpr).collect(),
+        vec![from],
+        held.chain(kept.map(paren))
+            .reduce(join(BinaryOperator::And)),
+    );
+    Some(text::Statement::new(s).template(&[]).with_keys(""))
 }
 
 /// One seed row: `vals` in the `seed_sql` order (child key, FK columns, stored columns)
@@ -715,17 +711,18 @@ mod tests {
     fn seed_expr_pins_the_type_wrappers() {
         // TIMESTAMP and BIT carry different binlog representations; the seed must wrap them.
         assert_eq!(
-            seed_expr(&Column::simple("ts", "timestamp")),
+            seed_expr(&Column::simple("ts", "timestamp")).to_string(),
             "UNIX_TIMESTAMP(`ts`)"
         );
         assert_eq!(
             seed_expr(&Column::new(
                 "flag", "bit", "bit(4)", None, None, None, false
-            )),
+            ))
+            .to_string(),
             "CAST(`flag` AS UNSIGNED)"
         );
         // Every other kind is selected as is.
-        assert_eq!(seed_expr(&Column::simple("p1", "int")), "`p1`");
+        assert_eq!(seed_expr(&Column::simple("p1", "int")).to_string(), "`p1`");
     }
 
     #[test]

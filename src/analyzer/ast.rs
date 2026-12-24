@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     visit_expressions, BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Join,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, Join,
     JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select,
     SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit,
     Visitor,
@@ -76,6 +76,16 @@ pub(crate) fn exists(select: Select) -> Expr {
             select,
         )))),
         negated: false,
+    }
+}
+
+/// `e IN (list)`.
+pub(crate) fn is_in(e: Expr, list: impl IntoIterator<Item = Expr>) -> Expr {
+    Expr::In {
+        expr: Box::new(e),
+        target: InTarget::List(list.into_iter().collect()),
+        negated: false,
+        global: false,
     }
 }
 
