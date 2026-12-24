@@ -1392,11 +1392,7 @@ impl GtidSet {
     /// adjacency in place. An empty list (or one containing only reversed ranges) names no
     /// transaction, so it is dropped: any previous value for `key` is removed and returned instead
     /// of storing an empty value.
-    pub fn insert(
-        &mut self,
-        key: String,
-        intervals: Vec<(u64, u64)>,
-    ) -> Option<Vec<(u64, u64)>> {
+    pub fn insert(&mut self, key: String, intervals: Vec<(u64, u64)>) -> Option<Vec<(u64, u64)>> {
         let intervals = normalize_intervals(intervals);
         if intervals.is_empty() {
             return self.entries.remove(&key);
@@ -1416,10 +1412,7 @@ impl GtidSet {
     }
 
     /// Crate-internal parser entry. Both arms of the parsers remove or decline an empty result.
-    pub(crate) fn entry(
-        &mut self,
-        key: String,
-    ) -> BtreeEntry<'_, String, Vec<(u64, u64)>> {
+    pub(crate) fn entry(&mut self, key: String) -> BtreeEntry<'_, String, Vec<(u64, u64)>> {
         self.entries.entry(key)
     }
 }

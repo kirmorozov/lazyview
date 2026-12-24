@@ -2854,12 +2854,21 @@ mod tests {
             (&[(1, 1), (3, 3), (7, 7)], 2, 6, &[(1, 7)]),
             (&[(1, 5), (10, 15)], 7, 8, &[(1, 5), (7, 8), (10, 15)]),
             (&[(1, 5), (10, 15)], 6, 9, &[(1, 15)]),
-            (&[(u64::MAX - 1, u64::MAX)], u64::MAX, u64::MAX, &[(u64::MAX - 1, u64::MAX)]),
+            (
+                &[(u64::MAX - 1, u64::MAX)],
+                u64::MAX,
+                u64::MAX,
+                &[(u64::MAX - 1, u64::MAX)],
+            ),
         ];
         for &(initial, lo, hi, expected) in cases {
             let mut actual = initial.to_vec();
             mysql::merge_interval(&mut actual, lo, hi);
-            assert_eq!(actual.as_slice(), expected, "merge [{lo}, {hi}] into {initial:?}");
+            assert_eq!(
+                actual.as_slice(),
+                expected,
+                "merge [{lo}, {hi}] into {initial:?}"
+            );
         }
     }
 
@@ -2884,12 +2893,8 @@ mod tests {
             let mut intervals = gaps(count);
             intervals.reserve(1);
             let mut search_steps = 0;
-            let merged = mysql::merge_interval_counted(
-                &mut intervals,
-                n + 1,
-                n + 1,
-                &mut search_steps,
-            );
+            let merged =
+                mysql::merge_interval_counted(&mut intervals, n + 1, n + 1, &mut search_steps);
             assert_eq!(merged, 1, "one neighbour, not a walk of {count} intervals");
             assert_eq!(intervals[index], (n, n + 1));
             let search_bound = 2 * (usize::BITS - count.leading_zeros()) as usize;
@@ -2932,7 +2937,12 @@ mod tests {
             println!(
                 "I={count}: search_steps={search_steps}, merged={merged}, core_allocations={core_allocations}, mysql_allocations={mysql_allocations}, maria_allocations={maria_allocations}"
             );
-            observations.push((merged, core_allocations, mysql_allocations, maria_allocations));
+            observations.push((
+                merged,
+                core_allocations,
+                mysql_allocations,
+                maria_allocations,
+            ));
         }
         assert_eq!(observations[0].0, observations[1].0);
         assert_eq!(observations[0].1, observations[1].1);
