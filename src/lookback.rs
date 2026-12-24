@@ -367,4 +367,44 @@ mod tests {
             vec![vec![2], vec![0, 2], vec![1, 2], vec![0, 1, 2]]
         );
     }
+
+    #[test]
+    fn hop_answers_survive_occurrence_changes_but_not_chain_changes() {
+        let plan = crate::dedup::testkit::plan(
+            "SELECT i.id, l.child_id FROM items i JOIN item_links l ON l.parent_id = i.kind_id",
+        );
+        let access = AccessPlan::of(&plan);
+        let alias = access
+            .occurrences
+            .iter()
+            .position(|o| matches!(o.path, Path::Hop(_)))
+            .expect("the fixture has a hop");
+        let mut lb = Lookback::default();
+        assert!(lb.prepare_hop(&plan, alias).is_some());
+        let link: Key = vec![Datum::Int(7)].into_boxed_slice();
+        let mut units = UnitSet::default();
+        units.insert_int(9);
+        lb.insert_hop(alias, link.clone(), units);
+        assert!(lb.hop_get(alias, &link).is_some());
+
+        let unrelated = ("db".to_string(), "item_values".to_string());
+        lb.note_table_change(&unrelated);
+        assert!(
+            lb.hop_get(alias, &link).is_some(),
+            "the occurrence's own table does not invalidate its link answer"
+        );
+        let chain = ("db".to_string(), "item_links".to_string());
+        lb.note_table_change(&chain);
+        assert!(
+            lb.hop_get(alias, &link).is_none(),
+            "a chain row invalidates the answer"
+        );
+
+        let empty: Key = vec![Datum::Int(8)].into_boxed_slice();
+        lb.insert_hop(alias, empty.clone(), UnitSet::default());
+        assert!(
+            lb.hop_get(alias, &empty).is_some_and(UnitSet::is_empty),
+            "an empty answer is cached too"
+        );
+    }
 }

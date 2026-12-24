@@ -229,10 +229,13 @@ impl Engine {
         layout: &Layout,
         dirty: ViewDirty,
         since: Option<Position>,
-        recent: Lookback,
+        mut recent: Lookback,
         pending: Vec<String>,
         shadow: String,
     ) -> tokio::task::JoinHandle<()> {
+        // The off-loop task does not share the live version's chain invalidation feed. Start
+        // without answers; its ordinary lookback images keep their existing lifetime.
+        recent.clear_hop_cache();
         let def_id = self.slots[i].def_id;
         let mut targets = Vec::with_capacity(pending.len());
         let mut dial_failed: Vec<(String, anyhow::Error)> = Vec::new();

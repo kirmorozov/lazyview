@@ -1,4 +1,5 @@
 //! the read endpoint: the barrier, the position a read must see, and the lookups a refresh asks it.
+use crate::access::Hop;
 use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
@@ -7,6 +8,7 @@ use crate::engine::connect::{server_code, server_gone, ReadTimedOut, SourceConne
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
+use crate::exec::{Dedup, HopStatement};
 use crate::lookback::Lookback;
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
@@ -15,7 +17,7 @@ use crate::source;
 use crate::target;
 use anyhow::{anyhow, bail, Result};
 use mysql_async::{Conn, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tracing::{debug, info, warn};
 
 impl ReadRole {
@@ -407,7 +409,7 @@ impl Engine {
         units: &mut UnitSet,
     ) -> Result<()> {
         let boundary = self.boundary.to_position();
-        lookups(
+        lookups_cached(
             self, plan, layout, images, targets, table, recent, since, units, &boundary,
         )
         .await
@@ -822,6 +824,44 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
     units: &mut UnitSet,
     boundary: &Position,
 ) -> Result<()> {
+    lookups_inner(
+        r, plan, layout, images, targets, table, recent, since, units, boundary, false,
+    )
+    .await
+}
+
+/// The live engine's lookup path, with the per-link answer cache for a single hop alias.
+pub(super) async fn lookups_cached<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    layout: &Layout,
+    images: &[KeySet],
+    targets: &[String],
+    table: &str,
+    recent: &mut Lookback,
+    since: Option<&Position>,
+    units: &mut UnitSet,
+    boundary: &Position,
+) -> Result<()> {
+    lookups_inner(
+        r, plan, layout, images, targets, table, recent, since, units, boundary, true,
+    )
+    .await
+}
+
+async fn lookups_inner<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    layout: &Layout,
+    images: &[KeySet],
+    targets: &[String],
+    table: &str,
+    recent: &mut Lookback,
+    since: Option<&Position>,
+    units: &mut UnitSet,
+    boundary: &Position,
+    cache_hops: bool,
+) -> Result<()> {
     let fresh = |a: usize| images.get(a).is_some_and(|s| !s.is_empty());
     for a in (0..plan.aliases.len()).filter(|&a| fresh(a)) {
         if plan.lineage_of(a).is_some() {
@@ -829,6 +869,12 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
         }
     }
     let plain: Vec<usize> = plain_lookups(plan).collect();
+    if cache_hops && plain.len() == 1 && fresh(plain[0]) {
+        let alias = plain[0];
+        if let Some(hop) = recent.prepare_hop(plan, alias) {
+            return hop_lookup(r, plan, alias, hop, &images[alias], recent, units).await;
+        }
+    }
     if plain.len() < 2 {
         // One statement per fresh alias, and the single-alias path neither remembers nor prunes:
         // there is no combination whose visibility a snapshot would have to cover.
@@ -852,6 +898,57 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
         recent.remember(until, from, &plain, images);
     }
     recent.prune(boundary);
+    Ok(())
+}
+
+/// Resolves one hop alias's images through its own SELECT, retaining each link's answer so a
+/// later change of the same link values needs no source statement. Only the chain tables
+/// invalidate an entry; a change of the occurrence's own table keeps the old and new answers.
+async fn hop_lookup<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    alias: usize,
+    hop: Hop,
+    images: &KeySet,
+    recent: &mut Lookback,
+    units: &mut UnitSet,
+) -> Result<()> {
+    let mut missing = Vec::new();
+    for link in images {
+        if let Some(cached) = recent.hop_get(alias, link) {
+            units.extend_ref(cached);
+        } else {
+            missing.push(link.clone());
+        }
+    }
+    for chunk in missing.chunks(r.query_chunk().max(1)) {
+        let (sql, params) = Dedup::hop_sql(&hop, chunk);
+        let rows = r.source(sql, params).await?;
+        let pairs = HopStatement::rows(chunk, hop.partner.len(), rows);
+        let mut answers: HashMap<Key, UnitSet> = chunk
+            .iter()
+            .cloned()
+            .map(|link| (link, UnitSet::default()))
+            .collect();
+        let mut attributed = true;
+        for (link, key) in pairs {
+            if let Some(answer) = answers.get_mut(&link) {
+                answer.insert(key.parts());
+            } else {
+                // Never turn an unattributed row into an empty cache entry.
+                attributed = false;
+            }
+        }
+        if !attributed {
+            // The established lookup remains the correct fallback for a driver row shape the
+            // hop parser cannot attribute to the item's own link bytes.
+            return lookup(r, plan, &[(alias, images)], units).await;
+        }
+        for (link, answer) in answers {
+            units.extend_ref(&answer);
+            recent.insert_hop(alias, link, answer);
+        }
+    }
     Ok(())
 }
 

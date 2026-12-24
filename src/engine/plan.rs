@@ -587,23 +587,13 @@ impl Engine {
     )> {
         let s = self.slots.get_mut(r.slot)?;
         if r.next {
-            s.next.as_mut().map(|n| {
-                (
-                    &*n.plan,
-                    &mut n.dirty,
-                    &mut n.since,
-                    &mut n.recent,
-                )
-            })
+            s.next
+                .as_mut()
+                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since, &mut n.recent))
         } else {
-            s.live.as_mut().map(|l| {
-                (
-                    &*l.plan,
-                    &mut l.dirty,
-                    &mut l.since,
-                    &mut l.recent,
-                )
-            })
+            s.live
+                .as_mut()
+                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since, &mut l.recent))
         }
     }
 

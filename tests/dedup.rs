@@ -29,11 +29,7 @@ fn dedup_view() -> ViewSpec {
     ViewSpec::new("d_item_vals", Kind::Incremental, VIEW)
 }
 
-async fn setup(
-    ctx: &Ctx,
-    tag: &str,
-    specs: &[ViewSpec],
-) -> Result<(Db, Engine)> {
+async fn setup(ctx: &Ctx, tag: &str, specs: &[ViewSpec]) -> Result<(Db, Engine)> {
     setup_views(ctx, tag, DDL, specs, &[]).await
 }
 
@@ -82,12 +78,37 @@ async fn burst(c: &mut mysql_async::Conn) -> Result<()> {
     .await
 }
 
+/// One item and one link per item, with one pinned value per item. This keeps the scale sweep
+/// about the number of distinct hop links, not about a second Cartesian product of key values.
+async fn load_scale(c: &mut mysql_async::Conn, items: u64) -> Result<()> {
+    let rows: Vec<String> = (1..=items).map(|i| format!("({i}, 0, 0)")).collect();
+    insert_rows(c, "items", "id, kind_id, owner_id", &rows).await?;
+    let links: Vec<String> = (1..=items).map(|i| format!("({i}, {i})")).collect();
+    insert_rows(c, "item_links", "child_id, parent_id", &links).await
+}
+
+async fn burst_scale(c: &mut mysql_async::Conn, items: u64) -> Result<()> {
+    let values: Vec<String> = (1..=items)
+        .map(|i| format!("({i}, {PINNED}, 0, 1, 0)"))
+        .collect();
+    insert_rows(
+        c,
+        "item_values",
+        "item_id, key_id, scope_id, val, note",
+        &values,
+    )
+    .await
+}
+
 fn delta(now: &ViewStats, before: &ViewStats) -> ViewStats {
     ViewStats {
         source_rows: now.source_rows - before.source_rows,
         source_rows_skipped: now.source_rows_skipped - before.source_rows_skipped,
         ids_marked: now.ids_marked - before.ids_marked,
         ids_absorbed: now.ids_absorbed - before.ids_absorbed,
+        images_marked: now.images_marked - before.images_marked,
+        images_absorbed: now.images_absorbed - before.images_absorbed,
+        source_queries: now.source_queries - before.source_queries,
         entities_updated: now.entities_updated - before.entities_updated,
         flushes: now.flushes - before.flushes,
         whole_view_refreshes: now.whole_view_refreshes - before.whole_view_refreshes,
@@ -110,16 +131,15 @@ fn moving(a: &ViewStats, b: &ViewStats) -> bool {
 /// Wait for catch-up and for two consecutive published statistics snapshots to be quiet.
 async fn settled(eng: &mut Engine, db: &Db, view: &str) -> Result<ViewStats> {
     let mut c = db.conn().await?;
-    eng.wait_caught_up_progressive(&mut c, t_catchup())
-        .await?;
+    eng.wait_caught_up_progressive(&mut c, t_catchup()).await?;
     c.disconnect().await.ok();
     let mut last: Option<ViewStats> = None;
     wait_until("the dedup view statistics to settle", t_catchup(), || {
         let result = match eng.stats_of(db, view) {
             Ok(now) => {
-                let stable = last.as_ref().is_some_and(|previous| {
-                    now.ids_pending == 0 && !moving(previous, &now)
-                });
+                let stable = last
+                    .as_ref()
+                    .is_some_and(|previous| now.ids_pending == 0 && !moving(previous, &now));
                 last = Some(now);
                 Ok(stable)
             }
@@ -153,20 +173,14 @@ fn dedup_hop_cache_serves_repeat_changes() {
         let (db, mut eng) = setup(&ctx, "dedup_hop_cache", &specs).await?;
         let mut c = db.conn().await?;
         let s0 = world(&ctx, &mut eng, &db, &mut c, &specs).await?;
+        let before = eng.snapshot();
 
         exec(
             &mut c,
             "UPDATE item_values SET val = val + 1 WHERE key_id = 99",
         )
         .await?;
-        verify(
-            &ctx,
-            &mut eng,
-            &db,
-            &specs,
-            "after the repeat change",
-        )
-        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the repeat change").await?;
         let s1 = settled(&mut eng, &db, "d_item_vals").await?;
         let d1 = delta(&s1, &s0);
         ctx.log(format!("d_item_vals after the repeat change: {d1:?}"));
@@ -175,6 +189,74 @@ fn dedup_hop_cache_serves_repeat_changes() {
             "the repeat change queried {} links the cache should have served: {d1:?}",
             d1.lookup_queries
         );
+
+        exec(
+            &mut c,
+            "UPDATE item_links SET parent_id = parent_id % 100 + 1",
+        )
+        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the links moved").await?;
+        let s2 = settled(&mut eng, &db, "d_item_vals").await?;
+        let d2 = delta(&s2, &s1);
+        ctx.log(format!("d_item_vals after the links moved: {d2:?}"));
+        ensure!(
+            d2.lookup_queries > 0,
+            "the moved links were not queried again: {d2:?}"
+        );
+        let g = eng.snapshot().since(&before);
+        ensure!(
+            g.full_rebuilds == 0,
+            "the hop cache changes rebuilt the view: {}",
+            fmt_snapshot(&g)
+        );
         eng.stop().await
     });
+}
+
+async fn scale_case(ctx: &Ctx, items: u64) -> Result<()> {
+    let tag = format!("dedup_hop_scale_{items}");
+    let specs = vec![dedup_view()];
+    let (db, mut eng) = setup(ctx, &tag, &specs).await?;
+    let mut c = db.conn().await?;
+    load_scale(&mut c, items).await?;
+    burst_scale(&mut c, items).await?;
+    verify(ctx, &mut eng, &db, &specs, "after the scale world").await?;
+    let s0 = settled(&mut eng, &db, "d_item_vals").await?;
+
+    exec(
+        &mut c,
+        "UPDATE item_values SET val = val + 1 WHERE key_id = 99",
+    )
+    .await?;
+    verify(ctx, &mut eng, &db, &specs, "after the scale repeat").await?;
+    let s1 = settled(&mut eng, &db, "d_item_vals").await?;
+    let d = delta(&s1, &s0);
+    ctx.log(format!(
+        "hop items {items}: lookup_queries={} images_marked={} ids_marked={}",
+        d.lookup_queries, d.images_marked, d.ids_marked
+    ));
+    ensure!(
+        d.lookup_queries == 0,
+        "hop items {items} re-queried links on a settled repeat: {d:?}"
+    );
+    eng.stop().await
+}
+
+fn scale_scenario(name: &'static str, items: u64) {
+    scenario(name, move |ctx| async move { scale_case(&ctx, items).await });
+}
+
+#[test]
+fn dedup_hop_cache_scale_1k() {
+    scale_scenario("dedup_hop_cache_scale_1k", 1_000);
+}
+
+#[test]
+fn dedup_hop_cache_scale_10k() {
+    scale_scenario("dedup_hop_cache_scale_10k", 10_000);
+}
+
+#[test]
+fn dedup_hop_cache_scale_100k() {
+    scale_scenario("dedup_hop_cache_scale_100k", 100_000);
 }
