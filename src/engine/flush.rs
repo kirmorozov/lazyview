@@ -276,6 +276,8 @@ impl Engine {
         // per crossing of the bound instead of one per flush. A MySQL stream answers `None`; the
         // reset at the round's end (`crate::engine::stream`) is what keeps a stream that is gone from
         // publishing a lag it no longer has.
+        // Cost on MySQL: one r.is_ok() read and one Reader tag read in ack_saved; no allocation,
+        // query or collection visit. The PostgreSQL chain is bounded by ack_saved/prove_and_save.
         if r.is_ok() {
             self.ack_saved(reader).await?;
         }
@@ -316,6 +318,12 @@ impl Engine {
     /// delivered, the server may release WAL up to the position the meta store holds, and no
     /// further. The save is this flush's `persist_position`, already done, so the reader's save
     /// step has nothing left to write. A MySQL stream has no slot: one tag read per flush.
+    ///
+    /// Cost on MySQL: the `Reader::Postgres` pattern is one enum tag read and an immediate `Ok`;
+    /// zero allocations, queries and collection visits, and `prove_and_save` is not called. On
+    /// PostgreSQL the saved-position compare is two integer reads; `flush_and_ack` then does the
+    /// fence/save/ack chain described at `prove_and_save`, followed by two scalar field
+    /// updates and one optional protocol status update.
     async fn ack_saved(&mut self, reader: &mut Reader) -> Result<()> {
         let Reader::Postgres(r) = reader else {
             return Ok(());
