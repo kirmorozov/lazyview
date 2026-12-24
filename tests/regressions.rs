@@ -10,6 +10,8 @@ mod catchup;
 mod common;
 #[path = "regressions/full_mode.rs"]
 mod full_mode;
+#[path = "regressions/idle.rs"]
+mod idle;
 #[path = "regressions/joins.rs"]
 mod joins;
 #[path = "regressions/json.rs"]
@@ -31,6 +33,32 @@ use common::*;
 use lazyview::accumulate::UnitChunk;
 use lazyview::mv::{Layout, MvCol};
 use mysql_async::Value;
+
+/// The cascade cache has one byte budget per process, not per engine. Every scenario in this
+/// binary installs this same default before starting an engine; the override in
+/// `pinned::reg_cascade_window_ends_at_seed` is therefore the same value as every other engine,
+/// including a restart, rather than a second process-wide setting.
+pub const CASCADE_POT: &[(&str, &str)] = &[("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "1073741824")];
+
+/// Runs a regression scenario with the binary-wide engine defaults installed.
+fn scenario<F, Fut>(test: &str, f: F)
+where
+    F: Fn(std::sync::Arc<Ctx>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    common::set_engine_defaults(CASCADE_POT);
+    common::scenario(test, f)
+}
+
+/// [`scenario`] for the multi-server form of a regression scenario.
+fn scenario_multi<F, Fut>(test: &str, n_peers: usize, f: F)
+where
+    F: Fn(std::sync::Arc<Ctx>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    common::set_engine_defaults(CASCADE_POT);
+    common::scenario_multi(test, n_peers, f)
+}
 
 /// Tiny schema used by most reproductions.
 const DDL: &[&str] = &[
@@ -97,6 +125,7 @@ async fn probe(
         primary: false,
         lineage: Vec::new(),
         epoch: Vec::new(),
+        reads: Default::default(),
         // JSON units: no row identity (written per unit).
         identity: Vec::new(),
         partial: Vec::new(),

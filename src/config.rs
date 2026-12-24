@@ -433,7 +433,7 @@ pub struct Config {
     /// start check whose answer does not come back on its own connection within this bound is a
     /// lost answer — an error to retry on a new connection, never a wait (the liveness probe of
     /// the old rule asks the server whether **it** answers, which a dead statement's connection
-    /// cannot influence; see `engine::connect::SourceConn::with_statement_deadline`).
+    /// cannot influence; see `engine::connect::RoleConn::with_statement_deadline`).
     pub target_timeout: Duration,
     /// `LAZYVIEW_TARGET_LOCK_WAIT_MS` (default [`DEFAULT_TARGET_LOCK_WAIT_MS`], floor 1000): the
     /// bound on one **row-lock wait** of a target write session (#416). A target whose rows another
@@ -622,7 +622,7 @@ pub struct Config {
     pub test_lock_dsn: Option<String>,
     /// Test hook `LAZYVIEW_TEST_LOCK_WAIT_S=<s>` (default 60): how long at most a session the
     /// engine opens waits for a table lock (`SET SESSION lock_wait_timeout`, the third statement
-    /// of `crate::target::source_session_setup`); a refresh blocked longer fails and is retried with backoff.
+    /// of `crate::target::session_setup`); a refresh blocked longer fails and is retried with backoff.
     pub lock_wait_s: u64,
     /// `LAZYVIEW_SWAP_LOCK_WAIT_S=<s>` (default 5): how long at most one try of the shadow
     /// swap waits for the view table's metadata lock (MySQL `lock_wait_timeout`, PostgreSQL
@@ -636,7 +636,11 @@ pub struct Config {
     /// Wait before reading sources when no GTID fence is available (binlog events can arrive
     /// before their transaction is visible to readers).
     pub visibility_delay: Duration,
-    /// How often the binlog position is persisted when nothing else is written.
+    /// How often the binlog position is persisted while changes that a view reads are flowing
+    /// (and while the status row owes a set rewrite). A stream that touches no table any view
+    /// reads does not arm a save at all (#853: two instances on one server must not answer each
+    /// other's saves with saves of their own); the backstop save for such a position move runs
+    /// on the longer idle cadence of `crate::engine::lag::idle_save_interval`.
     pub position_persist_interval: Duration,
     /// HTTP health/metrics endpoint (`/healthz`, `/readyz`, `/metrics`); None = disabled.
     pub health_addr: Option<std::net::SocketAddr>,

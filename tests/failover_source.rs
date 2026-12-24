@@ -1937,6 +1937,190 @@ fn failover_pxc_member_switch() {
     });
 }
 
+/// The leadership lease on a server that refuses named locks (#569): PXC's default
+/// `pxc_strict_mode=ENFORCING` answers `GET_LOCK` with ERROR 1105, and leadership is then the lease
+/// on the instance's `_lazyview_status` row (`src/coord.rs`, `LEASE_TAKE`). Two instances with one
+/// `LAZYVIEW_INSTANCE_ID`: exactly one leads, the other stands by without moving the epoch while the
+/// leader renews past a whole lease; the leader killed, the standby takes over within the lease and
+/// a beat; a leader stopped cleanly gives the lease back and its standby takes over within a beat.
+/// Only keyed views: a keyless one cannot get a table on this server at all (#945).
+#[test]
+fn failover_pxc_lease_standby() {
+    scenario("failover_pxc_lease_standby", |ctx| async move {
+        let kind = probe_kind(&ctx.server().base_dsn).await?;
+        if kind.maria || !kind.wsrep {
+            wrong_topology(&ctx, "a MySQL-family wsrep member (pxc84)");
+            return Ok(());
+        }
+        let db = ctx.new_db("lease_pxc").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, &recovery::neutral_ddl()).await?;
+        ensure_lazyview_table(&mut c).await?;
+        let views: Vec<recovery::View> = recovery::neutral_views()
+            .into_iter()
+            .filter(|v| v.spec.name != "v_join")
+            .collect();
+        add_views(&mut c, &recovery::specs(&views)).await?;
+        exec_all(
+            &mut c,
+            &recovery::seed_statements(ctx.sub_seed("lease"), 50),
+        )
+        .await?;
+        c.disconnect().await.ok();
+
+        let env = engine_env(&recovery::lease_env());
+        let ms = |i: usize| -> Result<Duration> {
+            Ok(Duration::from_millis(recovery::lease_env()[i].1.parse()?))
+        };
+        let (beat, lease) = (ms(0)?, ms(1)?);
+        // What a takeover may take besides the lease and the beat it is tried at: the standby's
+        // two statements and the scrape that sees the result (20 ms apart).
+        let observe = Duration::from_millis(500);
+        let refused = "the named lock is skipped";
+
+        let mut a = EngineProc::start(&ctx, &db, &env).await?;
+        a.wait_streaming(T_CATCH).await?;
+        let a_log = a.log_tail(400);
+        ensure!(
+            a_log.matches(refused).count() == 1,
+            "the first instance did not log the refusal exactly once, so this server's GET_LOCK \
+             was not refused and the scenario proves no lease (log tail:\n{})",
+            a.log_tail(30)
+        );
+        let (epoch0, _, _) = lease_row(&db).await?;
+
+        let mut b = EngineProc::start(&ctx, &db, &env).await?;
+        b.wait_scrape(T_CATCH, "the second instance to stand by", |s| {
+            s.gauge("standby") == 1.0
+        })
+        .await?;
+        // The leader renews past a whole lease and two beats more while the second one waits:
+        // every poll reads the lease row on the server's clock, and the epoch must not move.
+        let (_, from_us, _) = lease_row(&db).await?;
+        let need_us = i64::try_from((lease + 2 * beat).as_micros())?;
+        let lease_us = i64::try_from(lease.as_micros())?;
+        let (a_ref, b_ref, db_ref) = (&a, &b, &db);
+        wait_until(
+            "the leader to renew its lease past a whole lease while the other instance stands by",
+            T_CATCH,
+            || async move {
+                let (epoch, renewed_us, age_us) = lease_row(db_ref).await?;
+                ensure!(
+                    epoch == epoch0,
+                    "the epoch moved from {epoch0} to {epoch} under a live leader: the standby took \
+                     its lease"
+                );
+                ensure!(
+                    age_us < lease_us,
+                    "the live leader's lease ran out: last renewed {age_us} us ago, lease {lease_us} us"
+                );
+                let sb = b_ref.scrape().await?;
+                ensure!(
+                    sb.gauge("standby") == 1.0 && sb.gauge("streaming") == 0.0,
+                    "the second instance stopped standing by under a live leader: {}",
+                    sb.state_line()
+                );
+                let sa = a_ref.scrape().await?;
+                ensure!(
+                    sa.counter("leader_fenced") == 0 && sa.gauge("streaming") == 1.0,
+                    "the leader lost its leadership to a standby: {}",
+                    sa.state_line()
+                );
+                Ok(renewed_us >= from_us + need_us)
+            },
+        )
+        .await?;
+        ctx.log(format!(
+            "epoch {epoch0}: one leader, one standby over more than a lease ({lease:?}, beat {beat:?})"
+        ));
+
+        // The leader dies without a word: its lease runs out and the standby takes it.
+        a.kill_now()?;
+        a.wait_exit(T_FATAL)?;
+        let t_kill = Instant::now();
+        b.wait_scrape(lease + beat + observe, "the standby to take over", |s| {
+            s.gauge("standby") == 0.0
+        })
+        .await
+        .with_context(|| format!("no takeover within lease {lease:?} + beat {beat:?}"))?;
+        let took = t_kill.elapsed();
+        b.wait_streaming(T_CATCH).await?;
+        let (epoch1, _, _) = lease_row(&db).await?;
+        ensure!(
+            epoch1 == epoch0 + 1,
+            "one takeover moved the epoch from {epoch0} to {epoch1}"
+        );
+        ensure!(
+            b.log_tail(400).contains("took over as active instance"),
+            "the second instance streams without having taken over"
+        );
+        recovery::measured(format!(
+            "failover_pxc_lease_standby: leader killed, standby took over in {took:?} \
+             (lease {lease:?}, beat {beat:?})"
+        ));
+
+        // A clean stop gives the lease back: the next standby takes over at its next beat, long
+        // before the lease would have run out.
+        let mut c3 = EngineProc::start(&ctx, &db, &env).await?;
+        c3.wait_scrape(T_CATCH, "the third instance to stand by", |s| {
+            s.gauge("standby") == 1.0
+        })
+        .await?;
+        b.stop()?;
+        let t_stop = Instant::now();
+        ensure!(
+            b.log_tail(60).contains("leadership lease released"),
+            "the leader stopped cleanly without giving its lease back: {}",
+            b.log_tail(15)
+        );
+        c3.wait_scrape(
+            beat + observe,
+            "the standby to take over the released lease",
+            |s| s.gauge("standby") == 0.0,
+        )
+        .await
+        .with_context(|| format!("a released lease was not taken within a beat ({beat:?})"))?;
+        let released = t_stop.elapsed();
+        c3.wait_streaming(T_CATCH).await?;
+        let (epoch2, _, _) = lease_row(&db).await?;
+        ensure!(
+            epoch2 == epoch1 + 1,
+            "the takeover of a released lease moved the epoch from {epoch1} to {epoch2}"
+        );
+        recovery::measured(format!(
+            "failover_pxc_lease_standby: leader stopped, its released lease taken in {released:?} \
+             (beat {beat:?})"
+        ));
+        c3.stop()?;
+        Ok(())
+    });
+}
+
+/// The test instance's lease row as the server reads it: `(epoch, updated_at in microseconds since
+/// the Unix epoch, microseconds since updated_at on the server's NOW)`. `UNIX_TIMESTAMP` of a
+/// `TIMESTAMP` column is its stored value, with no time zone in between.
+async fn lease_row(db: &Db) -> Result<(i64, i64, i64)> {
+    let mut c = db.conn().await?;
+    let row = scalar(
+        &mut c,
+        "SELECT CONCAT_WS(',', `epoch`, CAST(UNIX_TIMESTAMP(`updated_at`) * 1000000 AS SIGNED), \
+         TIMESTAMPDIFF(MICROSECOND, `updated_at`, NOW(6))) FROM `_lazyview_status` \
+         WHERE `instance_id` = 'test'",
+    )
+    .await?
+    .context("no status row for instance `test`")?;
+    c.disconnect().await.ok();
+    let f: Vec<i64> = row
+        .split(',')
+        .map(|v| {
+            v.parse::<i64>()
+                .with_context(|| format!("lease row {row:?}"))
+        })
+        .collect::<Result<_>>()?;
+    ensure!(f.len() == 3, "lease row {row:?}");
+    Ok((f[0], f[1], f[2]))
+}
+
 /// GR single-primary (§3.5): members stamp with the group uuid, so a primary change is a
 /// non-event for the cursor — stop the group on the primary, wait for the election (bounded, at
 /// the shared 50 ms beat), resume on the new primary with no rebuild.

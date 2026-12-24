@@ -1,11 +1,13 @@
 //! flushes: when the buffers go out, what a flush still owes, and the dedup job it hands work to.
 use crate::accumulate::{UnitSet, ViewDirty};
-use crate::analyze::Mode;
 use crate::binlog::{self, Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
+use crate::engine::fence::is_leader_hold;
+use crate::engine::lag::idle_save_interval;
 use crate::engine::refresh::view_op;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
+use crate::engine::slots::waits_for_refresh_slot;
 use crate::engine::state::OTEL_CORE;
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::*;
@@ -175,7 +177,11 @@ impl Engine {
         // view's own refresh span. Built only when telemetry is on; off, `otel_batch` stays `None`
         // and every span call below is one atomic load.
         let mut otel_flush = if otel::enabled() {
-            let parent = reader.mysql().read_batch_parent();
+            let parent = match reader {
+                Reader::Mysql(r) => r.read_batch_parent(),
+                #[cfg(feature = "service")]
+                Reader::Postgres(_) => None,
+            };
             let links = self.otel_links.remove(&OTEL_CORE).unwrap_or_default();
             let epoch = self.leader.epoch;
             Some(otel::span(otel::span::VIEW_FLUSH, |a| {
@@ -621,8 +627,8 @@ impl Engine {
                 due.extend(s.decl_due);
             }
             // Stale full-mode views (and rebuilds for unknown units) wake the loop when their
-            // next refresh slot opens.
-            let rebuild = l.dirty.rebuild || (l.dirty.all && matches!(l.plan.mode, Mode::Full(_)));
+            // next refresh slot opens (#923 round 2: the one predicate the watchdog shares).
+            let rebuild = waits_for_refresh_slot(l);
             if rebuild && s.next.is_none() && !self.replan.contains_key(&s.def_id) {
                 due.push(self.full_due(s).unwrap_or(now));
             }
@@ -669,6 +675,14 @@ impl Engine {
         let batch = self.first_dirty.map(|t| t + self.cfg.batch_window);
         let persist = (self.persist_needed || self.set_pending)
             .then(|| self.last_persist + self.cfg.position_persist_interval);
+        // #853: the row is behind the stream. A position that moved only over transactions
+        // touching no table any view reads never armed `persist_needed` (that is the fix), so
+        // without this wake the row would wait for the next change a view cares about to be
+        // saved again: the backstop save asks on the longer idle cadence. Cost (guard R3): one
+        // in-place position compare and one `Instant` add per deadline call — `is_at` compares
+        // without copying the file name.
+        let idle_save = (!self.boundary.is_at(&self.persisted_at))
+            .then(|| self.last_persist + idle_save_interval(self.cfg.position_persist_interval));
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
@@ -683,7 +697,10 @@ impl Engine {
             .into_iter()
             .flatten()
             .max();
-        let next = [urgent, batch, persist].into_iter().flatten().min();
+        let next = [urgent, batch, persist, idle_save]
+            .into_iter()
+            .flatten()
+            .min();
         match (next, hold) {
             (Some(d), Some(hold)) => Some(d.max(hold)),
             (None, hold) => hold,
@@ -812,11 +829,11 @@ impl Engine {
                     // version is started, is this view's error and its next re-plan, not the end of
                     // the run. The entry is already out of `replan`, and `view_panic` puts a fresh
                     // one with its backoff in its place, so the view is neither retried hot nor left
-                    // without a retry.
-                    if let Err(e) =
-                        view_op("re-plan", on_heap(|| self.replan_slot(i, freeze))).await
-                    {
-                        self.view_panic(i, &e).await;
+                    // without a retry. The inner `Result` keeps main's ordinary error propagation;
+                    // only the outer `Err` is a caught panic.
+                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze))).await {
+                        Ok(result) => result?,
+                        Err(e) => self.view_panic(i, &e).await,
                     }
                 }
             }
@@ -913,11 +930,23 @@ impl Engine {
         if let Err(e) = self.persist_position(false).await {
             self.meta_failed(e, "saving the binlog position").await?;
         }
-        if !self.refreshed.is_empty() && self.last_touch.elapsed() >= Duration::from_secs(10) {
+        // #854: this is a write of the control store like the save above, so it asks the same
+        // gate. The flush entered while the lock was believed, and the line is reached only after
+        // every refresh, build and index turn of this round: an instance whose beats stopped being
+        // answered (or that was frozen and replaced) in the middle of a long flush would otherwise
+        // advance `refreshed_at` of rows the new leader owns. Held back, never failed: the names
+        // stay in `refreshed`, so the touch follows the next flush the same way `persist_needed`
+        // keeps a held save armed, and `meta::touch_refreshed`'s own epoch is the backstop for the
+        // one touch already on the wire when the gate closed.
+        if !self.refreshed.is_empty()
+            && self.last_touch.elapsed() >= Duration::from_secs(10)
+            && !self.leader_holds_writes()
+        {
             let names: Vec<String> = self.refreshed.drain().collect();
+            let (instance, epoch) = (&self.cfg.instance_id, self.leader.epoch);
             let touched = self
                 .meta
-                .run(async |c| meta::touch_refreshed(c, &names).await)
+                .run(async |c| meta::touch_refreshed(c, &names, instance, epoch).await)
                 .await;
             if let Err(e) = touched {
                 warn!("recording refresh times: {e:#}");
@@ -966,6 +995,10 @@ impl Engine {
     /// Executor (a): the dedup core's due jobs until none is due (a failed job's lane holds it
     /// back, so the loop ends). One job at a time; each job's refresh runs its chunks
     /// concurrently when supervised.
+    ///
+    /// The caller has fenced ([`Self::fence`] answered `true`) since the last row was fed: these are
+    /// the jobs of every view on the core, each reads its sources once and its marks are gone after
+    /// it, so a read that comes before its transaction is visible is never repeated.
     pub(super) async fn flush_dedup(&mut self) {
         loop {
             let jobs = self.dedup.core.due(Instant::now());
@@ -1017,7 +1050,7 @@ impl Engine {
                 n,
             } = st;
             let rows = self
-                .read_statement(async |c| crate::mv::exec_source(c, sql, params, fresh).await)
+                .read_statement(async |c| c.exec_source(sql, params, fresh).await)
                 .await?;
             by_hop
                 .entry(hop)
@@ -1028,7 +1061,7 @@ impl Engine {
         Ok((by_hop.into_iter().collect(), stmts))
     }
 
-    /// One job: its hop items answered on the source (the flush's fence covers `Chunk::high`),
+    /// One job: its hop items answered on the source (the caller's fence covers `Chunk::high`),
     /// then its ids refreshed on every target database of the version through `refresh`, as
     /// executor (b) refreshes units.
     ///
@@ -1233,6 +1266,7 @@ impl Engine {
                 &name,
                 &mut Lookback::default(),
                 None,
+                true,
             )
             .await;
         match r {
@@ -1254,6 +1288,16 @@ impl Engine {
                         resolved,
                         ..crate::dedup::JobResult::ok()
                     },
+                );
+            }
+            Err(e) if is_leader_hold(&e) => {
+                // The dedup job keeps the chunk owed for its next attempt. A leadership hold is
+                // this instance's own refusal, not a target failure or a refresh error.
+                let delay = self.dedup.backoff(def_id, true);
+                debug!(view = %name, "write held by the leadership lock: {e:#}; the dedup batch stays owed");
+                self.dedup.core.complete(
+                    job.id,
+                    crate::dedup::JobResult::failed(Some(Instant::now() + delay)),
                 );
             }
             Err(e) => {

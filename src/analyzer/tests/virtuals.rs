@@ -65,14 +65,17 @@ fn virtual_columns_convert_to_their_declared_type() {
     let gi = "(CAST(LEAST(GREATEST(CAST((`g1`.`a` / 3) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED))";
     let v = plan("SELECT id, gi, gd FROM g1 WHERE gi = 0");
     assert_eq!(
-        v.projection,
+        v.clauses().projection,
         [
             "id".to_string(),
             format!("{gi} AS `gi`"),
             "(CAST((`g1`.`a` / 3) AS DECIMAL(6,1))) AS `gd`".into()
         ]
     );
-    assert_eq!(v.where_sql.as_deref(), Some(format!("{gi} = 0").as_str()));
+    assert_eq!(
+        v.clauses().where_sql.as_deref(),
+        Some(format!("{gi} = 0").as_str())
+    );
     let v = plan("SELECT gbin, COUNT(*) AS n FROM g1 GROUP BY gbin");
     assert_eq!(v.mode, Mode::Grouped);
     assert_eq!(
@@ -81,7 +84,7 @@ fn virtual_columns_convert_to_their_declared_type() {
     );
     let v = plan("SELECT id FROM g1 WHERE gdate = '2026-01-01'");
     assert_eq!(
-        v.where_sql.as_deref(),
+        v.clauses().where_sql.as_deref(),
         Some("(CAST(CAST((`g1`.`dt`) AS DATETIME) AS DATE)) = '2026-01-01'")
     );
     // Nested: gchain reads gi through gi's conversion, the same text everywhere (MySQL's
@@ -89,12 +92,12 @@ fn virtual_columns_convert_to_their_declared_type() {
     let v = plan("SELECT gchain, COUNT(*) AS n FROM g1 GROUP BY gchain");
     let chain = format!("(CAST(LEAST(GREATEST(CAST(({gi} * 10) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED))");
     assert_eq!(v.unit_exprs, std::slice::from_ref(&chain));
-    assert_eq!(v.projection[0], format!("{chain} AS `gchain`"));
-    assert_eq!(v.group_sql.as_deref(), Some(chain.as_str()));
+    assert_eq!(v.clauses().projection[0], format!("{chain} AS `gchain`"));
+    assert_eq!(v.clauses().group_sql.as_deref(), Some(chain.as_str()));
     // An unaliased expression keeps the server's name for it as an alias.
     let v = plan("SELECT gi + 1, COUNT(*) AS n FROM g1 GROUP BY gi + 1");
-    assert_eq!(v.projection[0], format!("{gi} + 1 AS `gi + 1`"));
-    assert_eq!(v.group_sql, Some(format!("{gi} + 1")));
+    assert_eq!(v.clauses().projection[0], format!("{gi} + 1 AS `gi + 1`"));
+    assert_eq!(v.clauses().group_sql, Some(format!("{gi} + 1")));
     // Window partitions (and the units taken from them) after the inlining.
     let v = plan("SELECT id, SUM(a) OVER (PARTITION BY gsum) AS s FROM g1");
     assert_eq!(v.mode, Mode::Grouped);
@@ -117,7 +120,10 @@ fn virtual_columns_convert_to_their_declared_type() {
             !look.contains("gsum") && look.contains("`g`.`a` + `g`.`b`"),
             "{sql}: {look}"
         );
-        assert!(!v.where_sql.as_deref().unwrap().contains("gsum"), "{sql}");
+        assert!(
+            !v.clauses().where_sql.as_deref().unwrap().contains("gsum"),
+            "{sql}"
+        );
         assert_eq!(v.aliases[1].image_cols, vec![1, 2], "{sql}");
     }
     // No exact conversion: Full, naming the column and its type.
@@ -203,7 +209,7 @@ fn virtual_integers_clip_and_nesting_is_bounded() {
     };
     let v = plan("SELECT id, gi, gb, gr, gn FROM vu");
     assert_eq!(
-        v.projection,
+        v.clauses().projection,
         [
             "id",
             "(CAST(LEAST(GREATEST(CAST((`vu`.`u`) AS DECIMAL(65,0)), -2147483648), 2147483647) AS SIGNED)) AS `gi`",

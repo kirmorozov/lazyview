@@ -248,6 +248,25 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
             );
         }
     }
+    // One series per configured read endpoint: consecutive asks whose server answered that the
+    // needed position was not reached. The entry remains at zero after recovery, so a scrape can
+    // distinguish "never refused" from "recovered". Alert on this rising while the view is not
+    // catching up; a stuck applier never takes down a working materialization by itself (#591).
+    let read_endpoints = m.read_endpoints();
+    if !read_endpoints.is_empty() {
+        let _ = writeln!(
+            out,
+            "# HELP lazyview_read_refused Consecutive read-endpoint asks refused at LAZYVIEW_READ_MAX_LAG_MS since the last answered ask; 0 after recovery. A stuck applier is a degraded deployment: alert on this rising while the materialization is not catching up; never stop a working materialization because a replica fell behind.\n# TYPE lazyview_read_refused gauge"
+        );
+        for (endpoint, refused) in read_endpoints {
+            let _ = writeln!(
+                out,
+                "lazyview_read_refused{{endpoint=\"{}\"}} {}",
+                escape_label(&endpoint),
+                refused
+            );
+        }
+    }
     if let Some(p) = m.applied() {
         let _ = writeln!(
             out,
@@ -399,6 +418,27 @@ mod tests {
         assert_eq!(m.build_writes_in_flight(), 1);
         drop(_phase);
         assert_eq!(m.build_writes_in_flight(), 0);
+    }
+
+    /// #591: the read endpoint's consecutive-refusal gauge is labeled by endpoint, follows the
+    /// streak, and remains visible at zero after recovery.
+    #[test]
+    fn read_endpoint_refusals_render_and_reset() {
+        let m = Metrics::default();
+        let refused = m.read_endpoint("reader:3306");
+        assert!(refused.refused());
+        assert!(!refused.refused());
+        let text = prometheus(&m, &healthy(), &Settings::default());
+        assert!(
+            text.contains("lazyview_read_refused{endpoint=\"reader:3306\"} 2"),
+            "{text}"
+        );
+        assert!(refused.answered().is_some());
+        let text = prometheus(&m, &healthy(), &Settings::default());
+        assert!(
+            text.contains("lazyview_read_refused{endpoint=\"reader:3306\"} 0"),
+            "{text}"
+        );
     }
 
     /// Every kind reaches the text an operator scrapes, and each on its own row (review R-7.2): a

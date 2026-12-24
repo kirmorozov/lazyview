@@ -229,8 +229,11 @@ line naming what was ignored (`src/config.rs`).
   events other sessions write meanwhile would stop every engine reading them.
 * `LAZYVIEW_TEST_GLOBAL_BINLOG_COMMIT=1` enables `tests/visibility.rs`, which changes the servers'
   GLOBAL `sync_binlog`, `binlog_group_commit_sync_delay` and `binlog_order_commits` while each test
-  runs (restored afterwards). It only runs against Oracle MySQL with `gtid_mode=OFF`; every other
-  server skips it. Same rule: no other suite on the same server at the same time (CI sets it).
+  runs (restored afterwards); the killed-session test also changes MariaDB's `binlog_commit_wait_count`
+  and `binlog_commit_wait_usec`. Each test runs where its fence applies:
+  `visibility_fence_per_flavor` and `visibility_killed_session_is_listed_until_its_commit_ends` run on
+  every server, the others only on the flavor their fence covers. Same rule: no other suite on the same
+  server at the same time (CI sets it).
 * `LAZYVIEW_TEST_PURGE_BINLOGS=1` enables `reg_saved_position_purged_while_down`, which purges the
   server's binlogs up to the newest file; only on a server no other binlog reader uses (CI sets it).
 * `LAZYVIEW_TEST_SKIP_VIEWS` and `LAZYVIEW_TEST_ONLY_VIEWS` (comma-separated view names) drop or
@@ -543,24 +546,29 @@ verdict depends on how many significant digits the WAL happened to reach — whi
 first showed, red on pg19 and green on pg17 and pg18, that green being luck of the position rather
 than any property of those majors, until the comparison went through the parse),
 `pgsrc_source_select` (the S3b build read of a PostgreSQL source
-(#57): each of its seven cases takes one view definition through the real pipeline —
+(#57): six of its seven cases take one view definition through the real pipeline —
 `parse_definition` / `referenced_tables` / `plan` over a catalog the test reads from `pg_catalog`
-(`pg_attribute`, `format_type`, `pg_index`) — renders the plan with `ViewPlan::select_sql`, hidden
-`_lv_u<i>` unit and join lineage columns included, asks `dialect::source_select(Family::Postgres, …)`
-for the read a first build runs, and **runs that text on the server**. Each case then pins, from
-the server: every result column comes back as `text` (which is what lets the read ask the driver
-for a `String` of each — no `with-*` type feature), every label is the name the plan gives the
-column, and the cells are the plan's rows — the join with its `_lv_u0` and `_lv_a1_pk0`, the
+(`pg_attribute`, `format_type`, `pg_index`) — render the plan with `ViewPlan::select_sql`, hidden
+`_lv_u<i>` unit and join lineage columns included. The first-build path calls
+`Layout::source_sql_family` (`src/pgsrc/build.rs`), whose PostgreSQL arm calls
+`dialect::postgres::source_select_labeled` with the layout's column labels, because the build reads
+the layout's columns rather than the plan text's names: every item is cast to `text` and given a
+quoted layout name, so mixed case survives and an item written without `AS` takes the layout's name.
+The live proof separately asks `dialect::postgres::source_select`
+directly and **runs that text on the server**. Each of those six cases then pins, from the server,
+that unlabeled rendering: every result column comes back as `text` (which is what lets the read ask
+the driver for a `String` of each — no `with-*` type feature), every label is the name the plan gives
+the column, and the cells are the plan's rows — the join with its `_lv_u0` and `_lv_a1_pk0`, the
 aggregate with a NULL group key, the `ORDER BY … LIMIT` tail copied verbatim, `DISTINCT` with
 aliased expressions, the `LEFT JOIN` NULL-extension, one row of every type the read carries (the
 integers, `numeric`, a float, a boolean, text, `date` at `0001-01-01`, both timestamps, `time`,
 both JSONs, `bytea` as hex, `uuid`) beside one row of NULLs, that row read through a name the
 server keeps the case of (a backtick-quoted name of the plan's text becomes this family's double
 quotes, so its label keeps its case while every unquoted name — a column's or an alias the plan
-wrote — is folded by the server), and the refusal: a plan whose item is written without `AS` is
-refused with the item named, and the same case shows the server rejects the plan's own text
-outright (the backtick quoting of its hidden unit column), which is why the read is a `Result`
-and not a text that quietly falls back. The session carries the GUCs of
+wrote — is folded by the server). The separate seventh case refuses a plan whose item is written
+without `AS` in that unlabeled live proof, naming the item, and shows the server rejecting the plan's
+own text outright (the backtick quoting of its hidden unit column), which is why the read is a
+`Result` and not a text that quietly falls back. The session carries the GUCs of
 `target::postgres::session_setup` (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
 `extra_float_digits=1`) and asserts them back, because those are the text forms the read's values
 are. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs all seven by name in `integration-pgsrc`'s leg
@@ -653,6 +661,27 @@ subject — the `integration-pg` step `throughput (postgres target)` runs it wit
 `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=bench_` exactly for that.
 The nightly runs the suite in release and publishes its table —
 [the nightly throughput report](#the-nightly-throughput-report).
+
+### Golden plan corpus
+
+The analyzer's golden plan check covers the static view definitions used by the test suites.
+`scripts/extract-golden-corpus.py <output-dir>` writes `corpus.tsv` (the definitions) and
+`catalog.tsv` (the static tables they resolve against) into the directory you choose. Runtime-built
+definitions are recorded as `# skipped:` notes. The lib test in
+`src/analyzer/tests/golden_plans.rs` reads that directory through `LAZYVIEW_GOLDEN_CORPUS_DIR` and
+renders MySQL and PostgreSQL plans; parse errors, plan errors and Full reasons are included in the
+dumps. The corpus and its catalog are generated output, not files to commit.
+
+`scripts/golden-plans.sh dump` wraps the lib test's `golden_plan_corpus_dump` command and sets
+`LAZYVIEW_GOLDEN_DUMP`, `LAZYVIEW_GOLDEN_OUT` and `LAZYVIEW_GOLDEN_CORPUS_DIR`. For a local
+comparison with a base ref (default `origin/main`), run:
+
+```sh
+scripts/golden-plans-local-diff.sh [origin/main]
+```
+
+The script keeps its trees, extracted corpora, plan dumps and binaries under
+`tmp/out/golden-plans/`; it prints the comparison and exits nonzero when the plans differ.
 
 ### Chaos tests
 
@@ -760,21 +789,53 @@ The run's shape comes from the environment too, each with the default the soak p
 `LAZYVIEW_TEST_SOAK_TOXI=1` to draw the network-fault kind into the long mode's schedule (it needs
 the toxiproxy daemon as well).
 
+The soak uses the in-process engine by default. For a release run, set `LAZYVIEW_TEST_SOAK_ENGINE=process`,
+`LAZYVIEW_TEST_ENGINE_BIN` to the release binary to test, and `LAZYVIEW_TEST_SOAK_ENGINE_VERSION` to the bare
+version reported by `lazyview --version`; the harness checks the full `lazyview <version>` line. The published
+musl image uses a different allocator from the test build, so this form is the release check for that binary.
+A release build ignores the engine's `LAZYVIEW_TEST_*` hooks, and the network-fault event is refused in
+process mode when it is drawn because it needs those test-only proxy settings.
+
+Both forms start with deployment defaults for `LAZYVIEW_FULL_REFRESH_MS`, `LAZYVIEW_BATCH_WINDOW_MS`,
+`LAZYVIEW_HEARTBEAT_MS`, `LAZYVIEW_INSTANCE_ID` and `LAZYVIEW_SERVER_ID`, with no metrics token and the
+default text log, rather than the short timings of the ordinary in-process test engines (including their
+default `LAZYVIEW_FULL_REFRESH_MS=0`). The harness gives the normal engines `LAZYVIEW_DSN` and
+`LAZYVIEW_HEALTH_ADDR=127.0.0.1:0`; port `0` lets the kernel choose a port for each engine on a shared
+test host. The soak uses that endpoint for `/metrics`, and for `/stats` when the engine is a separate
+process. It also passes the run's `LAZYVIEW_SUPERVISOR` to every engine when that variable is set, before
+applying event-specific overrides (a CI leg; the release runner does not set one). The target-down event uses a
+dedicated engine with `LAZYVIEW_SUPERVISOR=off` so its checks measure the changes kept for a down target
+without the supervisor. In the in-process form it also sets `LAZYVIEW_TEST_LAG_HOLD_BYTES=1`; the process
+form does not set that hook, and release builds ignore it in any case.
+
 What a run is judged on. A check pauses the writers, waits (bounded) for the engine to apply the
 source's position, and only then compares every view with its oracle, both reads in one consistent
-snapshot: a view that still disagrees on its re-check ends the run there and then, because a schema
-that disagrees with its oracle is not worth 40 more hours, and an `ERROR` or `panicked at` line in the
+snapshot. Routine whole-view rebuilds of a view the engine keeps in `full` mode
+(`_lazyview_state.mode`) happen at most once per `LAZYVIEW_FULL_REFRESH_MS` while its tables change.
+Until that rebuild goes live, its oldest pending change holds the engine's reported and saved positions
+there, so the check's catch-up waits for the rebuild and the oracle comparison includes the full-mode
+view too. The harness allows one failed connect cycle and one timed-out statement, using the engine's
+timeout bounds, plus one full-refresh interval; the post-event settle check uses the same bound.
+
+A view that still disagrees on its re-check ends the run there and then, because a schema that
+disagrees with its oracle is not worth 40 more hours, and an `ERROR` or `panicked at` line in the
 engine log that check scans ends it the same way. The rest are rows of the report, read once the run
 is over: a `WARN` bucket outside the expected list, a rise of one of the four hard-budget counters
 (`refresh_errors`, `plans_timed_out`, `binlog_backpressure`, `supervisor_zombie_kills`) that no chaos
 event of the run owns, an incremental view rebuilt past the bar its events and the engine's own
 documented reasons earned, and the own check of a chaos event — that last row was read by nothing until
-#843, so a run whose `stop` event failed still printed `ALL_OK`. The long run adds the leak check: it
-fails when the process grew over the second half of the run by more than
-`LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB`, which is that half's least-squares slope times the length of that
-half, and it fails when the second half holds fewer than four samples. The first half is warm-up: its
-slope is printed, never judged. The figure is the `VmRSS` of the test process, which holds the engine
-inside it.
+#843, so a run whose `stop` event failed still printed `ALL_OK`.
+
+The long run adds the leak check. With the engine inside the test process, it uses the test process's
+heap in use when a heap series is available, otherwise its `VmRSS`. Growth over the second half of the
+run may not exceed `LAZYVIEW_TEST_SOAK_RSS_GROWTH_MIB`, which is that half's least-squares slope times
+the length of that half, and the second half needs at least four samples. The first half is warm-up:
+its slope is printed, never judged.
+
+With the engine as a process of its own, each engine process has its own `VmRSS` life series. The same
+growth and sample rules apply to lives of at least two hours; shorter lives are listed as `NOT JUDGED`,
+not passed. In a run of 24 hours or more, the schedule keeps engine-restarting events in the first half
+only, and the memory check fails if no process engine was eligible to judge.
 
 A source outage the run causes itself explains two things while it lasts, and nothing else: the
 `WARN` lines that name the lost server, and rises of `refresh_errors` and `supervisor_zombie_kills` —
@@ -791,6 +852,13 @@ directory under `tmp/out/lvs-soak/runs/` (`<utc>-smoke-<flavor>`, `<utc>-long-<h
 the path of the one-page `report.md` (with `report.json` and `samples.csv` beside it) that the
 harness writes under `tmp/out/lvs-soak/runs/`. The script exits non-zero when the run or one of its
 checks failed.
+
+The report separates whole-view rebuilds into `incremental: N` and `full-mode, by design …: M` in
+each check row and in the run's top-level rebuilds line (the cadence is printed as `every <interval>`
+or `on every flush`). `report.json` carries the same split under `whole_view_rebuilds`; when a rate is
+measurable, the run line and its JSON `line` string include rebuilds per full-mode view per minute.
+Full-mode views are expected to rebuild on that cadence while their tables change, and their rate is
+judged separately; incremental views remain subject to the per-view rebuild rule.
 
 ### The nightly scale report
 
@@ -1243,8 +1311,8 @@ Workflows in `.github/workflows/`:
   the routes rule 7 pins, or a pull-request step that would pay for the nightly's benchmark of the
   dedup core (rule 6b, under `src/scale_check.rs` below).
   * a **draft pull request** runs the `base` jobs and nothing that needs a server or a container:
-    `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `deny` and `features` —
-    minutes, which is what makes pushing work in progress cheap. Marking the PR ready
+    `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `golden plans`, `deny` and
+    `features` — minutes, which is what makes pushing work in progress cheap. Marking the PR ready
     (`ready_for_review`, one of `ci.yml`'s pull-request types) is what starts the heavy set.
     `ci.yml` is the only workflow that **runs checks** on a pull request: the other two that
     trigger on `pull_request` are `ci-full-label.yml` and `ci-selected-label.yml`, both only for
@@ -1262,9 +1330,9 @@ Workflows in `.github/workflows/`:
     guesses smaller than its diff.
   * a **prose-only pull request** — every one of its paths routes to `none`: a file under `docs/`,
     a `*.md` outside `.github/` and `.claude/` (the map sends those two directories to `base`),
-    or `LICENSE` — runs `lint` and `unit tests` and nothing else: minutes, and no test binary is
-    built. `.github/workflows/ci.yml`, the CI scripts (`scripts/ci-*.sh`), the known-red files the
-    gate reads (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files,
+    or `LICENSE` — runs `lint` and `unit tests`, and the `golden plans` job reports a docs-only
+    no-op: minutes, and no test binary is built. `.github/workflows/ci.yml`, the CI scripts
+    (`scripts/ci-*.sh`), the known-red files the gate reads (`tests/*-known-red.txt`), the compose test stack with its `docker/initdb/` files,
     and the manifest and lockfile are not prose: the map routes each of them to the full set. The
     other workflow files are not on that list: `publish-image.yml` routes to `base e2e`, and
     `nightly.yml`, `soak.yml` (the graph it calls, #327) and `ci-full-label.yml` to `base` under
@@ -1294,11 +1362,17 @@ Workflows in `.github/workflows/`:
     benchmark, because a rule that guards a run it can no longer read guards nothing. There is no
     workflow-level `paths` filter, so `unit tests` reports on every pull request (a required check
     that never reports blocks the merge forever).
+  * the **`golden plans`** job generates the MySQL and PostgreSQL plan dumps at run time and compares
+    plans at the pull request's merge base with `origin/main` and at the PR head. Identical plans
+    pass; moved plans report the diff count and first 40 lines per family in the job summary and fail
+    unless the PR carries `plans-change`. A push to `main` generates and caches the pushed commit's
+    plans for later pull requests instead of comparing them. The corpus and dumps are generated,
+    never committed.
   * the label **`ci:full`** on a pull request runs the COMPREHENSIVE set on the pull request's own
     run, **draft included** (lv-super, 2026-12-03): the author gets the full proof from the PR's own
     run, with no second run of the same head sha. Before it the draft flag won, so a labelled draft
-    ran only the fast set (`lint`, `helm`, `unit tests`, `deny`, `features`) while the author paid
-    for a manual full run of the same commit; an unlabelled draft still runs just that fast `base`
+    ran only the fast base set while the author paid for a manual full run of the same commit; an
+    unlabelled draft still runs just that fast `base`
     set. `ci-full-label.yml` still dispatches `ci.yml` when the label is *added* — a trigger cannot
     be filtered by label (`labeled` inside `ci.yml` would start a run for every label, and a run that
     skips its jobs leaves skipped check-runs on the head), so that is the only moment the label
@@ -1310,7 +1384,8 @@ Workflows in `.github/workflows/`:
     own `ci:full` run runs: the 30-minute smoke is no check of `ci.yml` at all (it is `soak.yml`'s
     `soak-smoke`, `scripts/ci-cells.sh` rule 6), so the two differ only in their event, and a completed
     successful pull request run of the same head covers a manual run like any other tier (the cover
-    bullet below). Any other label starts only `ci-full-label.yml`, whose one job is skipped.
+    bullet below). Only `ci:full` and `ci:selected` have label-dispatch workflows; any other label,
+    including `plans-change`, starts both workflows but skips their jobs without dispatching `ci.yml`.
   * the label **`ci:selected`** on a pull request runs the PATH-SELECTED required set — the
     units a *ready* pull request of the same diff runs — on the **draft** (owner, 2026-12-06:
     "will it speed up ci/cd?"). It is not the cheap draft base set and not the comprehensive
@@ -1340,6 +1415,12 @@ Workflows in `.github/workflows/`:
     draft run covers the ready run; the same proof missing one integration cell, FAILED, or on
     another sha does not; and a base-only (fast) run never covers a `ci:selected` run, whose
     cells must actually execute.
+  * the label **`plans-change`** tells the `golden plans` job that moved plans are intentional. When
+    the comparison finds differences, the label makes the job report the diff and pass instead of
+    failing; the diff count and first 40 lines per family stay in the job summary. Adding it starts
+    workflow runs of `ci-full-label.yml` and `ci-selected-label.yml`, but both `dispatch` jobs are
+    skipped for `plans-change` because their conditions require `ci:full` or `ci:selected`; it does
+    not start a `ci.yml` run. A later `pull_request` run reads the label from its event payload.
   * a **push to `main` or a `v*` tag** gets the COMPREHENSIVE set (`full`): every supported
     flavor with the slow tier included, the chaos binary on every flavor (one cell each), the
     multi-server job, every PostgreSQL grid, the bounded soak and the image — but not the

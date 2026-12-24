@@ -73,7 +73,7 @@
 #                                                 assignment as a strict value of the leg's scope,
 #                                                 exactly as it read the inline LAZYVIEW_TEST_STRICT
 #                                                 of the step bodies this file replaced.
-#   PGSRC_SKIP_REFUSE=1                            Also refuse the printed `SKIP <name>:` line, by
+#   PGSRC_SKIP_REFUSE=1                            Also refuse the printed real-name/tag SKIP line, by
 #                                                 name, as the catalog and fn-vocab rows did (their
 #                                                 --nocapture logs carry the test's own skip prose).
 #   PGSRC_UNITS="<units>"                          The map units of the rows derived from the test
@@ -160,6 +160,7 @@ PGSRC_LEGS_PINNED=(
   generic
   harness-selftest
   items
+  meta-twin
   metrics
   pg-source-tests
   pgsrc-catalog
@@ -177,8 +178,10 @@ PGSRC_LEGS_PINNED=(
   row-image-layout
   slot
   slot-lost
+  slot-reopen
   smoke
   stream-admission
+  throttled-bytes
   transport
   transport-tls-pg17-tls
   truncation
@@ -386,6 +389,18 @@ leg_map_rules() {
   for p in "${PGSRC_PATHS[@]}"; do printf '%s %s\n' "$p" "${PGSRC_PATH_UNITS:-base lts pgsrc}"; done
 }
 
+# A skip line used to be `SKIP <tag>: ...`; it is now `SKIP <real> [tag]: ...` when the
+# scenario tag differs. Accept the real path, its last segment, the bracketed tag, and the old
+# tag-only shape so this gate keeps refusing a skip after either harness spelling appears.
+skip_named() {
+  local name=$1 log=$2
+  grep -qF "SKIP $name:" "$log" ||
+    grep -qF "SKIP $name [" "$log" ||
+    grep -qF "::$name:" "$log" ||
+    grep -qF "::$name [" "$log" ||
+    grep -qF " [$name]:" "$log"
+}
+
 # one run of one leg: the environment, the command, then the by-name gate on its log.
 # leg_run_one <flavor-or-empty> <log>
 leg_run_one() {
@@ -423,7 +438,7 @@ leg_run_one() {
     set -e
     [ "$rc" = 0 ] || { echo "::error::$PGSRC_LEG${major:+ on $major}: $CMD_BIN exited $rc (see $log)"; exit 1; }
     for t in "${CMD_TESTS[@]}"; do
-      if [ "${PGSRC_SKIP_REFUSE:-0}" = 1 ] && grep -qF "SKIP $t:" "$log"; then
+      if [ "${PGSRC_SKIP_REFUSE:-0}" = 1 ] && skip_named "$t" "$log"; then
         echo "::error::$PGSRC_LEG${major:+ on $major}: $t reported SKIP (the require gate must fail a missing server, not skip; see $log)"
         exit 1
       fi
@@ -517,7 +532,10 @@ if [ "${STUB_FAIL:-0}" = 1 ]; then echo "the suite failed"; exit 1; fi
 for n in ${names[@]+"${names[@]}"}; do
   [ "$n" = "${STUB_DROP:-}" ] && continue
   echo "test $n ... ok"
-  if [ "${STUB_SKIP_PRINT:-0}" = 1 ]; then echo "SKIP $n: no server"; fi
+  case "${STUB_SKIP_PRINT:-0}" in
+    1) echo "SKIP $n: no server" ;;
+    2) echo "SKIP $n [scenario_tag]: no server" ;;
+  esac
 done
 echo "test result: ok. passed; 0 failed; 0 ignored; 0 measured"
 STUB
@@ -599,6 +617,8 @@ WANT
   #    same printed SKIP passes a leg that does not: the flag, not the by-name grep, is the gate.
   build_fixture
   run_fix fail "reported SKIP" STUB_SKIP_PRINT=1
+  build_fixture
+  run_fix fail "reported SKIP" STUB_SKIP_PRINT=2
   build_fixture
   sed -i '/^PGSRC_SKIP_REFUSE=/d' "$fix/scripts/pgsrc-legs.d/30-skiprefuse.sh"
   run_fix ok "ran its named tests for real" STUB_SKIP_PRINT=1

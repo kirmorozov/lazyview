@@ -26,6 +26,7 @@ use sqlparser::tokenizer::TokenWithSpan;
 
 pub mod mysql;
 pub mod postgres;
+pub mod text;
 
 /// The family of one server, source or target. The target module (`src/target/mod.rs`)
 /// re-exports this enum as its `Kind` and owns the host-side answers about it (the DSN rules,
@@ -109,11 +110,28 @@ pub(crate) fn fold_name(family: Family, name: String, quoted: bool) -> String {
 // PostgreSQL plan reads these yet. The lift hands the plan's real family and the vocabulary follows.
 
 /// The builtins whose value can differ between two evaluations of the same row: the MySQL and
-/// PostgreSQL times, random, sequences, ... (see each family's `NONDETERMINISTIC`).
+/// PostgreSQL times, random, sequences, ... (see each family's `NONDETERMINISTIC`). Asked FIRST:
+/// a name here refuses with its exact wording even though it is also not on
+/// [`deterministic`]. The list is a convenience for good refusal text, not the check — the check
+/// is the allow-list below (G8: an unlisted name is non-deterministic too).
 pub(crate) fn nondeterministic(family: Family) -> &'static [&'static str] {
     match family {
         Family::Mysql => mysql::NONDETERMINISTIC,
         Family::Postgres => postgres::NONDETERMINISTIC,
+    }
+}
+
+/// The builtins lazyview knows to be deterministic on `family` (advisor R2; PostgreSQL: the
+/// server's own `provolatile = 'i'` per overload, checked by the live leg). This is the
+/// ALLOW-list G8 turned the function check into: a scalar function call the analyzer cannot find
+/// here (and cannot find among the aggregates or as a window call) is treated as
+/// non-deterministic — the safe side, so a function neither list knows (a new server built-in,
+/// an extension, a loadable UDF) can never be accepted as deterministic-by-absence (owner: zero
+/// false-deterministic).
+pub(crate) fn deterministic(family: Family) -> &'static [&'static str] {
+    match family {
+        Family::Mysql => mysql::DETERMINISTIC,
+        Family::Postgres => postgres::DETERMINISTIC,
     }
 }
 
@@ -211,52 +229,6 @@ pub(crate) fn json_tail_arg_functions(family: Family) -> &'static [&'static str]
     match family {
         Family::Mysql => mysql::JSON_TAIL_ARG_FUNCTIONS,
         Family::Postgres => &[],
-    }
-}
-
-/// The `SELECT` a build read runs for the plan's already-rendered `SELECT`: the MySQL family
-/// prefixes one `UNIX_TIMESTAMP(<expr>)` epoch column per TIMESTAMP column of the layout
-/// (`mysql::source_select`, whose extras `crate::mv` reads back through `mysql::epoch_to_utc`);
-/// PostgreSQL adds none and casts every item to `text` instead (`postgres::source_select`,
-/// D1/D5: its server has one text form per type, and the source's reader decodes that form).
-/// `pub`, unlike the answers above with an in-crate caller only, because the read's live proof
-/// (`tests/pgsrc_source_select.rs`) is a test crate and must name it — and because it is the
-/// seam `crate::mv`'s `Layout::source_sql` grows its PostgreSQL branch onto: the family branch
-/// belongs to the pgsrc build read (S3b), not to a server-name check at the call site.
-///
-/// The PostgreSQL answer is a `Result` because that read refuses a plan it cannot render as text
-/// (see [`postgres::source_select`]) rather than handing back the plan's own text: a build read
-/// that quietly kept the plan's text would send the other family's quoting to this family's
-/// server, and the plan's columns would come back in types the read does not ask for. The caller
-/// names the view in its context, the way every other refused read does.
-pub fn source_select(
-    family: Family,
-    sql: &str,
-    epoch: &[(usize, String)],
-) -> anyhow::Result<String> {
-    match family {
-        Family::Mysql => Ok(mysql::source_select(sql, epoch)),
-        Family::Postgres => postgres::source_select(sql, epoch),
-    }
-}
-
-/// The build read a [`Layout`](crate::mv::Layout) runs: the same rewrite as
-/// [`source_select`], with every output column labelled by the layout's own column name —
-/// quoted and exact, so the result-set names equal the layout's on a server that would fold an
-/// unquoted alias (the rule and its proof are `postgres::source_select_labeled`; the read maps
-/// cells by position, so the labels are what the operator sees, never what the read reads by).
-/// The MySQL arm ignores `labels`: its columns are named by the probe on the source itself, so
-/// the plan's aliases already *are* the layout's names there — this arm exists to keep the one
-/// family-taking call `crate::mv::Layout::source_sql_family` makes, not to relabel MySQL rows.
-pub fn source_select_labeled(
-    family: Family,
-    sql: &str,
-    epoch: &[(usize, String)],
-    labels: &[String],
-) -> anyhow::Result<String> {
-    match family {
-        Family::Mysql => Ok(mysql::source_select(sql, epoch)),
-        Family::Postgres => postgres::source_select_labeled(sql, epoch, labels),
     }
 }
 

@@ -7,7 +7,9 @@ use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
     connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
 };
-use crate::engine::fence::{is_leader_hold, leader_holds, LeaderHold, LEADER_HOLD_WORDS};
+use crate::engine::fence::{
+    is_leader_hold, leader_holds, leader_unconfirmed, LeaderHold, LEADER_HOLD_WORDS,
+};
 use crate::engine::flush::buffer_bytes;
 use crate::engine::lag::{
     holds_at_read, lag_entry_held, lower_since, target_takes_writes, LAG_MAX_FAILURES,
@@ -18,7 +20,7 @@ use crate::engine::refresh::view_op;
 use crate::engine::*;
 use crate::engine::{
     BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier,
-    Slot, Version,
+    ReadCheck, ReadDiffers, Slot, Version,
 };
 use crate::lookback::Lookback;
 use crate::meta::{self, SOURCE_TARGET};
@@ -131,15 +133,20 @@ impl Engine {
             && self.slots[idx].live.as_ref().is_some_and(|l| {
                 Arc::ptr_eq(&l.plan, &plan) && l.name == name && l.targets == targets
             });
+        let read_check = self.slots[idx].read_check_for(!partial && !routine);
         // Side tables (`<name>__lv_new` / `__lv_old`) are only ever ours if a state row of this
         // definition exists for that name and target; the table itself if we created it.
         let state = if routine {
             HashMap::new()
         } else {
-            self.meta
-                .run(async |c| meta::load_state(c).await)
-                .await
-                .unwrap_or_default()
+            match self.meta.run(async |c| meta::load_state(c).await).await {
+                Ok(rows) => rows,
+                Err(e) if self.meta.is_postgres() => {
+                    self.slot_error(idx, &e).await;
+                    return;
+                }
+                Err(_) => HashMap::new(),
+            }
         };
         let specs: Vec<BuildSpec> = targets
             .iter()
@@ -224,6 +231,7 @@ impl Engine {
             wsrep: rr.wsrep,
             ctrl_opts: rr.ctrl_opts.clone(),
             flavor: self.flavor,
+            refused: rr.refused.clone(),
         });
         // LAZYVIEW_TEST_PANIC_VIEW=<marker>:build: the build's own op reaches a `panic!` in the task
         // it runs in, where [`build_task`]'s boundary catches it and reports it as this build's
@@ -251,6 +259,7 @@ impl Engine {
             rb,
             self.leader_state.clone(),
             self.cfg.source_family,
+            read_check,
         ));
         if routine {
             debug!(view = %name, "rebuilding");
@@ -407,6 +416,18 @@ impl Engine {
         }
         held.retain(|t, _| !touched.contains(t));
         let (def, targets) = (s.definition.clone(), s.targets.clone());
+        // The fence comes before the drain, and the one fence covers both reads below. The catalog
+        // read must see the DDL; and the drain runs the due jobs of EVERY view on the core, not only
+        // this one's, each a read of its own sources ([`Self::flush_dedup`]). Drained before the
+        // fence, a view this DDL does not touch read its table while a transaction the stream had
+        // already delivered was not visible yet: its mark was spent on a read without those rows,
+        // and the view stayed wrong for good (the 48 h soak of 0.2.0-rc.1: a group missing).
+        // `false` leaves every queued row where it is. A PostgreSQL source reaching the MySQL-family
+        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
+        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
+        if !self.fence().await? {
+            return Ok(false);
+        }
         // A core-owned version's queued rows predate this DDL: drain them here, between
         // transactions, while (a) is still the authority and `l.plan` is not swapped yet (a job
         // of a version the executor has taken over only drains the queue and answers empty, so
@@ -416,12 +437,6 @@ impl Engine {
         if !self.in_txn && self.on_core(id) {
             self.flush_dedup().await;
         }
-        // The catalog read below must see the DDL. A PostgreSQL source reaching the MySQL-family
-        // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
-        // carries the named cause up to the reader's own error path (issue #57, PR S3a).
-        if !self.fence().await? {
-            return Ok(false);
-        }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
             Err(e) => {
@@ -429,7 +444,7 @@ impl Engine {
                 return Ok(false);
             }
         };
-        let Some(head) = self.catalog_head().await else {
+        let Some(head) = self.catalog_head().await? else {
             return Ok(false);
         };
         let Some(l) = self.slots[i].live.as_mut() else {
@@ -691,6 +706,10 @@ impl Engine {
                 }
                 n.done = Some(done.result);
                 n.lost = None;
+                // A check this build ran is owed by no later build (`Slot::read_check_for`).
+                if built && slots[i].read_check.as_ref().is_some_and(|rc| rc.ran()) {
+                    slots[i].read_check = None;
+                }
                 debug!(
                     view = %view,
                     generation,
@@ -1217,6 +1236,7 @@ impl Engine {
                     &shadow,
                     &mut n.recent,
                     since.as_ref(),
+                    false,
                 )
                 .await
             {
@@ -1906,8 +1926,11 @@ impl Engine {
         // that does not answer, and an instance that has just lost its lock has no right to report
         // every target it maintains down. The entry keeps its whole-view debt and backs off one
         // step, so the catch-up starts on the first tick after the lock is confirmed again.
-        if leader_holds(&self.leader_state) {
-            debug!(view = %name, target = %t,
+        // The same holds while the gates are still open but a beat has gone unanswered (#938): they
+        // are sure to close before the lock is confirmed, and a catch-up paid before that is paid
+        // again for the write the closed gate refuses.
+        if leader_unconfirmed(&self.leader_state) {
+            debug!(view = %name, target = %t, writes_held = leader_holds(&self.leader_state),
                    "the whole view's catch-up is held by the leadership lock: no build started, \
                     nothing counted against the target");
             if let Some(g) = self.slots[i].live.as_mut().and_then(|l| l.lag.get_mut(t)) {
@@ -1986,6 +2009,7 @@ impl Engine {
                 .as_mut()
                 .and_then(|l| l.lag.remove(t))
                 .expect("just checked it is there");
+            entry.settle();
             let held = lag_entry_held(&entry);
             let action = self.dedup.lag_overflow(
                 held,
@@ -2639,6 +2663,35 @@ fn refuse_postgres_at_build(source_family: crate::dialect::Family) -> Result<()>
     Ok(())
 }
 
+/// The server's reading of a definition (`reading`, [`mv::server_reading`]) against the
+/// analyzer's ([`crate::analyzer::validate`]): the same base tables and as many output columns.
+/// A misread would build a silently wrong view, so a difference refuses the definition
+/// ([`ReadDiffers`]: one ERROR naming it, nothing built). Not compared: a text the server shows
+/// that the parser cannot read (its printing differs per flavor and version), and a statement
+/// the server answered with an error (a WARN says why, and the view is built).
+pub(super) fn check_reading(
+    rc: &ReadCheck,
+    schema: &str,
+    reading: std::result::Result<String, String>,
+) -> Result<()> {
+    let view = &rc.def.name;
+    let text = match reading {
+        Ok(text) => text,
+        Err(why) => {
+            warn!(%view, "the definition read check did not run: {why}");
+            return Ok(());
+        }
+    };
+    match crate::analyzer::validate(&rc.def, &text, schema, &rc.tables) {
+        Ok(true) => debug!(%view, "the definition read check found the same reading"),
+        Ok(false) => {
+            debug!(%view, server = %text, "the definition read check did not compare: the server's text is not one the parser reads")
+        }
+        Err(e) => return Err(ReadDiffers(format!("{e:#}")).into()),
+    }
+    Ok(())
+}
+
 pub(super) async fn build_task(
     src_opts: Opts,
     src_schema: String,
@@ -2664,6 +2717,7 @@ pub(super) async fn build_task(
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
     source_family: crate::dialect::Family,
+    read_check: Option<Arc<ReadCheck>>,
 ) {
     // The build is one view's op, and this is its boundary: a `panic!` anywhere in the read, the
     // fill or the declared-index passes becomes THIS build's failure — the ordinary report of a
@@ -2729,6 +2783,21 @@ pub(super) async fn build_task(
             Some((c, peer)) => on_source(peer, every, m, mv::probe(c, &src_schema, &plan)).await?,
             None => on_source(&src_peer, every, m, mv::probe(&mut src, &src_schema, &plan)).await?,
         };
+        // The definition read check, on the probe's session and before anything is written: a
+        // definition the server reads differently is refused here, with nothing built for it.
+        if let Some(rc) = &read_check {
+            let reading = match &mut ctrl {
+                Some((c, peer)) => {
+                    on_source(peer, every, m, mv::server_reading(c, &src_schema, &rc.def)).await?
+                }
+                None => {
+                    let read = mv::server_reading(&mut src, &src_schema, &rc.def);
+                    on_source(&src_peer, every, m, read).await?
+                }
+            };
+            rc.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+            check_reading(rc, &src_schema, reading)?;
+        }
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
         layout.key_budget = target::min_key_budget(targets.iter().map(|s| s.kind));
@@ -2778,9 +2847,29 @@ pub(super) async fn build_task(
                     &rb.endpoint,
                     bound_ms,
                 );
-                on_source(&src_peer, every, m, wait)
-                    .await
-                    .with_context(|| format!("the build of `{name}` cannot read its source"))?;
+                let waited = on_source(&src_peer, every, m, wait).await;
+                let asked = crate::engine::read::note_read_ask(&rb.refused, &waited);
+                match &waited {
+                    Err(e) if asked.first_warn => {
+                        warn!(
+                            endpoint = %rb.endpoint,
+                            "read endpoint not caught up; lazyview keeps serving its current state and retries the read instead of stopping or rebuilding: {e:#}"
+                        );
+                    }
+                    Err(e) => {
+                        debug!("read endpoint not caught up: {e:#}");
+                    }
+                    Ok(()) => {}
+                }
+                if let Some((count, elapsed)) = asked.recovery {
+                    info!(
+                        endpoint = %rb.endpoint,
+                        refused = count,
+                        elapsed_ms = elapsed.as_millis() as u64,
+                        "the read endpoint answered again after a refusal streak; the view keeps serving its current state until the read can proceed"
+                    );
+                }
+                waited.with_context(|| format!("the build of `{name}` cannot read its source"))?;
             }
         }
         let mut seed_gap = Vec::new();
@@ -2834,7 +2923,6 @@ pub(super) async fn build_task(
             let filled = mv::fill(
                 &mut src,
                 &src_peer,
-                &plan,
                 &layout,
                 &mut bt,
                 &name,
@@ -3054,6 +3142,13 @@ pub(super) async fn build_task(
     .await
     .flatten();
     match &result {
+        // A refused definition: the loop's one ERROR names it (`Engine::next_failed`).
+        Err(e)
+            if crate::engine::read::is_read_position_refused(e)
+                || e.downcast_ref::<ReadDiffers>().is_some() =>
+        {
+            debug!(view = %name, "build failed: {e:#}")
+        }
         Err(e) => warn!(view = %name, "build failed: {e:#}"),
         Ok(b) => {
             for (t, e) in &b.failed {

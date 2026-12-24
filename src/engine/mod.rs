@@ -10,7 +10,7 @@ use crate::accumulate::{UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
-use crate::catalog::{Catalog, TableRef};
+use crate::catalog::{Catalog, TableInfo, TableRef};
 use crate::config::Config;
 use crate::coord;
 use crate::engine::indexes::decl_fingerprint;
@@ -29,7 +29,7 @@ use mysql_async::Opts;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -49,6 +49,7 @@ mod reconcile;
 mod refresh;
 mod routes;
 mod slots;
+mod source_session;
 mod startup;
 mod state;
 #[cfg(test)]
@@ -80,6 +81,24 @@ fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
     Box::pin(make())
 }
 
+/// What one successful connect read from a target's server besides the connection itself: the
+/// statement limits and upsert syntax of the server, and the session sql_mode of the write
+/// session. The two are one value because they were never filled or read apart:
+/// [`Engine::target_conn`] takes both from the same connect, in the same arm that puts the
+/// connection in [`Target::conn`], and nothing ever clears them. So `Some` says exactly one thing
+/// — a connect of this run has read them — and no accessor has to ask the two separately.
+///
+/// They outlive the connection on purpose (#214, #785): a refresh round writes through the
+/// supervisor's own pool and keeps using these after the engine's session went away, so such a
+/// round never waits for a connect to a target that may be dead.
+#[derive(Clone)]
+struct ServerSettings {
+    /// Statement limits and upsert syntax of this server.
+    write: mv::WriteOpts,
+    /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
+    sql_mode: String,
+}
+
 struct Target {
     /// The target family, from the DSN's scheme.
     kind: target::Kind,
@@ -103,10 +122,9 @@ struct Target {
     /// one statement that lowers the session's `lock_wait_timeout`
     /// (`target::decls::mysql_apply`), which must not become the write session's.
     ddl_conn: Option<target::Conn>,
-    /// Statement limits and upsert syntax of this server (read with the connection).
-    write: Option<mv::WriteOpts>,
-    /// Session sql_mode of the connection (the supervisor's pooled connections set it too).
-    sql_mode: Option<String>,
+    /// Statement limits and upsert syntax of this server, and its session sql_mode: read with the
+    /// connection by [`Engine::target_conn`] and kept after it (see [`ServerSettings`]).
+    settings: Option<ServerSettings>,
     /// Unreachable: connection attempts fail fast until then (backoff), so a dead target never
     /// stalls the binlog loop for more than one connect timeout per period.
     retry_at: Option<Instant>,
@@ -117,6 +135,16 @@ struct Target {
     ddl_failures: u32,
     /// What the log says about this target not answering (#785).
     outage: lag::Outage,
+}
+
+impl Target {
+    /// The write session together with the statement limits of its server. The two are one
+    /// connect's ([`ServerSettings`]), so this hands out both or neither: a caller never holds a
+    /// session whose limits it has to go and look for apart, and never a connection that was
+    /// filled without them. `None` is the state [`Engine::target_conn`] connects from.
+    fn writing(&mut self) -> Option<(&mut target::Conn, mv::WriteOpts)> {
+        Some((self.conn.as_mut()?, self.settings.as_ref()?.write))
+    }
 }
 
 struct Version {
@@ -191,8 +219,9 @@ struct OwnRead {
     /// read past it ends the entry ([`Engine::end_own_reads`]). `None` until a flush has asked.
     until: Option<Position>,
     /// The keys flushes looked up while the target was behind, so without asking it. They are looked
-    /// up again when it is back ([`Engine::lag_end`]).
-    keys: ViewDirty,
+    /// up again when it is back ([`Engine::lag_end`]). Never more than the target's own share of the
+    /// lag budget ([`lag::hand_kept_keys`]).
+    keys: lag::KeptKeys,
 }
 
 struct Lag {
@@ -259,6 +288,10 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// The refreshes this entry was handed by reference since its sets were last read
+    /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
+    /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
+    fed: lag::Unfolded,
 }
 
 /// What a round of the engine owed to a target it did not write to, handed over by
@@ -523,6 +556,10 @@ struct Slot {
     retired: Vec<(String, String)>,
     /// When the last full rebuild of this view started (LAZYVIEW_FULL_REFRESH_MS cadence).
     last_full: Option<Instant>,
+    /// The view's `since` as `/stats` last showed it: the oldest change its table does not have
+    /// yet ([`lag::view_floor_of`]) and the unix time it was first shown, kept by
+    /// [`lag::published_since`] at each hand-over to the aggregator. `None`: the view holds nothing.
+    shown_since: Option<Arc<(Position, u64)>>,
     /// Tables the definition reads (to retry a failed definition when they change/appear).
     wanted: Vec<TableRef>,
     /// Readers see a table that misses changes no dirty set covers (source DDL, upstream view
@@ -589,6 +626,10 @@ struct Slot {
     rebuild_ack: Option<u64>,
     /// Hash of the definition whose planning timed out: not planned again until it changes.
     plan_timed_out: Option<String>,
+    /// What a build of the slot's latest plan compares with the server's reading of the
+    /// definition ([`ReadCheck`]): set by each (re-)plan, carried by the builds that replace the
+    /// view's version until one has run it ([`Slot::read_check_for`]).
+    read_check: Option<Arc<ReadCheck>>,
     /// Refresh results and builds since the last hand-over to `/stats` (see `publish_stats`).
     stats: crate::stats::Flush,
     /// The source clock (`BinlogReader::event_ts`) of the newest change this view has applied:
@@ -1156,6 +1197,44 @@ impl std::fmt::Display for PlanTimedOut {
 
 impl std::error::Error for PlanTimedOut {}
 
+/// The server reads a definition differently from the analyzer ([`build::check_reading`]): the
+/// view is refused — one ERROR naming the difference, nothing built — and not retried on a
+/// backoff. A change of the definition, or a DDL on a table it reads, plans it again.
+#[derive(Debug)]
+struct ReadDiffers(String);
+
+/// The analyzer's reading of a definition, kept from its plan for the build's definition read
+/// check ([`build::check_reading`]): the statement as parsed and the tables it was planned over
+/// (their columns count a `*`).
+struct ReadCheck {
+    def: analyze::ParsedDef,
+    tables: HashMap<TableRef, Arc<TableInfo>>,
+    /// Set by the build that compared the two readings, whatever the outcome it logged.
+    ran: AtomicBool,
+}
+
+impl ReadCheck {
+    fn new(def: analyze::ParsedDef, tables: HashMap<TableRef, Arc<TableInfo>>) -> Self {
+        Self {
+            def,
+            tables,
+            ran: AtomicBool::new(false),
+        }
+    }
+
+    fn ran(&self) -> bool {
+        self.ran.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Display for ReadDiffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ReadDiffers {}
+
 /// A state row as last written (see [`Engine::restore_state_rows`]).
 #[derive(Debug, Clone)]
 struct ShownState {
@@ -1315,6 +1394,8 @@ struct ReadRole {
     ctrl: SourceConn,
     /// The writer's endpoint: a build task connects its own writer session from it.
     ctrl_opts: Opts,
+    /// The endpoint's consecutive position-refusal streak, shared with background builds.
+    refused: Arc<crate::metrics::ReadEndpointRefusals>,
 }
 
 /// What a build must do on the read endpoint (PR G §3.3; Q-O2: the build's one big SELECT
@@ -1331,6 +1412,9 @@ struct ReadBarrier {
     wsrep: bool,
     ctrl_opts: Opts,
     flavor: Flavor,
+    /// The same streak the refresh waits update; a build and the flush must not keep separate
+    /// gauges or separate first-WARN latches for one endpoint.
+    refused: Arc<crate::metrics::ReadEndpointRefusals>,
 }
 
 struct Engine {
@@ -1534,6 +1618,17 @@ struct Engine {
     in_txn: bool,
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,
+    /// #853: the current transaction touched a table any view reads (a routed row, the core's
+    /// consumer, a chained view's upstream table), is a statement whose re-plan reaches a view
+    /// (`on_tables_changed`, #982), or is a PostgreSQL change item.
+    /// `txn_foreign` alone says only "not my own bookkeeping named in MY schema", and with
+    /// several instances on one server that is the other instance's bookkeeping too: every save
+    /// it wrote re-armed this engine's own save, and each save made the source busy for the
+    /// other, once per persist interval and instance, forever. Only what a view can see is
+    /// worth a save of the position (the arm is `Item::Commit`'s); a position that moved over
+    /// nothing a view reads still gets saved, at the longer idle cadence of
+    /// [`crate::engine::lag::idle_save_interval`].
+    txn_view_seen: bool,
     persist_needed: bool,
     first_dirty: Option<Instant>,
     /// A version was marked `Dedup::mark_shape_stale` while draining: executor (b) takes its
@@ -1543,8 +1638,10 @@ struct Engine {
     /// The GTID of the transaction being read, whose commit has not arrived yet: merged into
     /// the consumed set by `end_txn` (the commit proves the whole transaction was read — an
     /// undecodable event or a lost connection stops the stream before it, and the dump must
-    /// come back to that transaction, never resume past it). An XA transaction moves it to
-    /// [`XaTxn::gtid`] at `Item::XaStart` and gets it merged only at its XA COMMIT.
+    /// come back to that transaction, never resume past it). A round that ends before the
+    /// commit forgets it, so no boundary of the next round can merge it (#925). An XA
+    /// transaction moves it to [`XaTxn::gtid`] at `Item::XaStart` and gets it merged only at
+    /// its XA COMMIT.
     pending_gtid: Option<String>,
     /// An XA COMMIT was read for a transaction this run never saw prepared: its rows are a
     /// gap the consumed set cannot name, so the stream anchors on file and position (the GTID
@@ -1800,6 +1897,8 @@ struct SourceClock {
     /// reader take it away again. The engine's own writes (position saves, state rows,
     /// commit-fence rows, the views' own tables), rows of tables no view reads and rotations
     /// are not changes a view is behind on, whether they arrive while a flush runs or not.
+    /// This position proof does not replace the per-view settled predicate: `SourceClock::lag`
+    /// keeps the zero branch closed while that view still owes work (#561).
     at_head: bool,
     /// When the server last said its dump was empty (a heartbeat arrived), on the source's
     /// clock — whether or not that heartbeat proved the stream at the head. A view that has
@@ -1847,7 +1946,17 @@ pub enum LeaderState {
     /// a process that was frozen (`SIGSTOP`, a paused VM, a host whose plug was pulled) wakes with
     /// every task runnable at once, and a flush that runs before the lock task would otherwise
     /// start on a proof older than the lease another instance has taken the lock on (#472).
-    Active { until: tokio::time::Instant },
+    ///
+    /// `confirmed` is false from a beat that went unanswered until a beat or a rejoin answers again
+    /// (#938). The write gates do not read it: ruling 1's two periods still stand. What reads it is
+    /// the start of a whole-view catch-up ([`fence::leader_unconfirmed`]). After a failed beat whose
+    /// rejoin cannot confirm the lock, the next attempt comes after `until`, so the gates are sure to
+    /// close first, and a one-row view's write they refuse owes the whole view again. A catch-up
+    /// paid before that closure is paid twice.
+    Active {
+        until: tokio::time::Instant,
+        confirmed: bool,
+    },
     /// No beat has been answered for `2 x LAZYVIEW_LOCK_HEARTBEAT_MS`, so the lease this instance's
     /// lock lives on may be running out and another instance may take the lock at any moment
     /// (lv-super ruling 1, 2026-11-16). It closes the same gates as `Fenced` — no *new* write
@@ -1904,6 +2013,12 @@ struct LeaderWriteGate {
 /// released at once instead of after the lease.
 struct LockTask {
     stop: Option<watch::Sender<bool>>,
+    /// The beat task itself, for a clean stop to wait on: a lease row is given back by a statement
+    /// the task runs as it ends (#569), and a process that leaves at once would cut it off.
+    done: Option<tokio::task::JoinHandle<()>>,
+    /// How long that wait may take: the beat the task may be in, then the release, each bounded
+    /// by one heartbeat.
+    wait: Duration,
 }
 
 /// Result of [`Engine::refresh`].
@@ -2010,6 +2125,17 @@ struct PendingRefresh {
 }
 
 impl Slot {
+    /// The definition read check a build of this slot carries ([`ReadCheck`]): a build that
+    /// replaces the view's version (`new_version`) carries it until one of them has run it, so a
+    /// first build that failed before the check (its connection lost at the probe) leaves it to
+    /// its retry. A routine rebuild or a target's catch-up builds the version that was checked.
+    fn read_check_for(&mut self, new_version: bool) -> Option<Arc<ReadCheck>> {
+        if self.read_check.as_ref().is_some_and(|rc| rc.ran()) {
+            self.read_check = None;
+        }
+        self.read_check.clone().filter(|_| new_version)
+    }
+
     /// Whether the declaration `stmt` is recorded as failed on `target`.
     fn idx_failed_on(&self, target: &str, stmt: &str) -> bool {
         if self.idx_failed.is_empty() {

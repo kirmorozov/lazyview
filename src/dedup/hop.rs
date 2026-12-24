@@ -162,6 +162,12 @@ impl Hops {
         self.flight[h.0 as usize].remove(link);
     }
 
+    /// Link values of hop `h` taken by a running job and not yet answered or forgotten.
+    #[cfg(test)]
+    pub fn in_flight(&self, h: HopId) -> usize {
+        self.flight[h.0 as usize].len()
+    }
+
     /// Cached entries.
     pub fn len(&self) -> usize {
         self.entries

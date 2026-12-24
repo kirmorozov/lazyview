@@ -56,9 +56,11 @@ fn internal_views_for_aggregates_joined_on_non_keys() {
     assert_eq!(v.mode, Mode::Spj);
     assert_eq!(v.aliases[1].table.name, iv.name);
     assert!(
-        v.from_sql.contains(&format!("`db`.`{}` AS `t`", iv.name)),
+        v.clauses()
+            .from_sql
+            .contains(&format!("`db`.`{}` AS `t`", iv.name)),
         "{}",
-        v.from_sql
+        v.clauses().from_sql
     );
     // Without internal views: Full, naming the construct.
     assert_eq!(
@@ -112,7 +114,7 @@ fn semi_join_lookups() {
     assert_eq!(a.aliases[s].direct_unit, None);
     assert_eq!(
         a.lookup_sql(s, "(R)"),
-        "SELECT DISTINCT `o`.`id` FROM orders o WHERE ((o.status <> 'x') AND TRUE) AND (EXISTS (SELECT 1 FROM (R) AS `orders` \
+        "SELECT DISTINCT `o`.`id` FROM orders o WHERE ((o.status <> 'x') AND true) AND (EXISTS (SELECT 1 FROM (R) AS `orders` \
          WHERE (`orders`.customer_id = o.customer_id) AND (`orders`.total > 100)))"
     );
     // Together with a table of the FROM clause: both substituted, parameters in statement order.
@@ -120,15 +122,13 @@ fn semi_join_lookups() {
         "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id \
                WHERE NOT EXISTS (SELECT 1 FROM regions r WHERE r.id = c.region_id)",
     );
-    let (sql, order) = j
-        .lookup_sql_multi(&[(2, "(R)".into()), (1, "(C)".into())])
-        .unwrap();
+    let (sql, order) = j.lookup_sql_multi(&[(2, "(R)".into()), (1, "(C)".into())]);
     assert_eq!(
         sql,
-        "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id WHERE (TRUE) AND \
+        "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id WHERE (true) AND \
          (EXISTS (SELECT 1 FROM (R) AS `r` WHERE (`r`.id = c.region_id)))"
     );
-    assert_eq!(order, vec![1, 0]);
+    assert_eq!(order, vec![1, 1, 0, 0]);
     // NOT IN: a NULL key or a NULL operand relates every row.
     let n = v("SELECT id FROM orders WHERE customer_id NOT IN (SELECT id FROM customers)");
     assert!(
@@ -162,13 +162,13 @@ fn semi_joins_over_joined_subqueries() {
     assert_eq!(a.tracing(), "c:unit,o:unit,i:lookup");
     assert_eq!(a.aliases[1].direct_unit, Some(vec![1]));
     assert_eq!(
-        a.where_sql.as_deref(),
+        a.clauses().where_sql.as_deref(),
         Some("(c.id IN (SELECT `o`.customer_id FROM `db`.`orders` AS `o`, `db`.`order_items` AS `i` \
               WHERE (`i`.order_id = `o`.id) AND (`i`.qty > 4)))")
     );
     assert_eq!(
         a.lookup_sql(2, "(I)"),
-        "SELECT DISTINCT `c`.`id` FROM customers c WHERE (TRUE) AND (EXISTS (SELECT 1 FROM `db`.`orders` AS `o`, \
+        "SELECT DISTINCT `c`.`id` FROM customers c WHERE (true) AND (EXISTS (SELECT 1 FROM `db`.`orders` AS `o`, \
          (I) AS `i` WHERE (`o`.customer_id = c.id) AND (`i`.order_id = `o`.id) AND (`i`.qty > 4)))"
     );
     assert_eq!(a.aliases[2].image_cols, vec![0, 2]);
@@ -180,15 +180,13 @@ fn semi_joins_over_joined_subqueries() {
                GROUP BY c.region_id");
     assert_eq!(g.mode, Mode::Grouped);
     assert_eq!(g.tracing(), "c:unit,o:lookup,i:lookup");
-    let (sql, order) = g
-        .lookup_sql_multi(&[(2, "(I)".into()), (1, "(O)".into())])
-        .unwrap();
+    let (sql, order) = g.lookup_sql_multi(&[(2, "(I)".into()), (1, "(O)".into())]);
     assert_eq!(
         sql,
-        "SELECT DISTINCT c.region_id FROM customers c WHERE (TRUE) AND (EXISTS (SELECT 1 FROM (O) AS `o`, (I) AS `i` \
+        "SELECT DISTINCT c.region_id FROM customers c WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, (I) AS `i` \
          WHERE (`i`.order_id = `o`.id) AND (`o`.customer_id = c.id) AND (`i`.qty > 4)))"
     );
-    assert_eq!(order, vec![1, 0]);
+    assert_eq!(order, vec![1, 1, 0, 0]);
     assert!(
         g.lookup_sql(1, "(O)")
             .contains("FROM (O) AS `o`, `db`.`order_items` AS `i` WHERE"),
@@ -196,14 +194,12 @@ fn semi_joins_over_joined_subqueries() {
         g.lookup_sql(1, "(O)")
     );
     // With a table of the view's FROM: its own substitution, the subquery's EXISTS.
-    let (sql, order) = g
-        .lookup_sql_multi(&[(1, "(O)".into()), (0, "(C)".into())])
-        .unwrap();
+    let (sql, order) = g.lookup_sql_multi(&[(1, "(O)".into()), (0, "(C)".into())]);
     assert!(
-        sql.starts_with("SELECT DISTINCT c.region_id FROM (C) AS `c` WHERE (TRUE) AND (EXISTS (SELECT 1 FROM (O) AS `o`, `db`.`order_items` AS `i` "),
+        sql.starts_with("SELECT DISTINCT c.region_id FROM (C) AS `c` WHERE (true) AND (EXISTS (SELECT 1 FROM (O) AS `o`, `db`.`order_items` AS `i` "),
         "{sql}"
     );
-    assert_eq!(order, vec![1, 0]);
+    assert_eq!(order, vec![1, 1, 0, 0]);
     // NOT EXISTS: the correlated table's changes are direct units too.
     let n = v("SELECT c.id FROM customers c WHERE NOT EXISTS \
                (SELECT 1 FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.customer_id = c.id)");
@@ -223,11 +219,12 @@ fn semi_joins_over_joined_subqueries() {
                (SELECT r.id FROM regions r JOIN customers c2 USING (id, name))");
     assert_eq!(u.mode, Mode::Spj);
     assert!(
-        u.where_sql
+        u.clauses()
+            .where_sql
             .as_deref()
             .is_some_and(|w| w.contains("WHERE ((`r`.id = `c2`.id) AND (`r`.name = `c2`.name))")),
         "{:?}",
-        u.where_sql
+        u.clauses().where_sql
     );
     // What keeps a subquery a subquery.
     for (sql, why) in [
@@ -392,7 +389,10 @@ fn tuple_lineage_views_for_untraceable_groups() {
         panic!("expected a plan")
     };
     assert_eq!(v.mode, Mode::Grouped);
-    assert_eq!(v.where_sql.as_deref(), Some("(`_lv_j`.`_lv_c1` <> 'y')"));
+    assert_eq!(
+        v.clauses().where_sql.as_deref(),
+        Some("(`_lv_j`.`_lv_c1` <> 'y')")
+    );
 }
 
 /// Scalar subqueries that look one row up by its primary key are LEFT JOINs.
@@ -402,14 +402,14 @@ fn scalar_lookups_unnested() {
     let a = v("SELECT o.id, (SELECT name FROM customers c WHERE c.id = o.customer_id) AS cname FROM orders o");
     assert_eq!(a.mode, Mode::Spj);
     assert_eq!(
-        a.from_sql,
+        a.clauses().from_sql,
         "orders o LEFT JOIN `db`.`customers` AS `c` ON (`c`.`id` = o.customer_id)"
     );
-    assert_eq!(a.projection[1], "`c`.`name` AS `cname`");
+    assert_eq!(a.clauses().projection[1], "`c`.`name` AS `cname`");
     // Not NULL-propagating: NULL when no row matches, as the subquery would be.
     let g = v("SELECT o.id, (SELECT COALESCE(name, '?') FROM customers c WHERE c.id = o.customer_id) AS n FROM orders o");
     assert_eq!(
-        g.projection[1],
+        g.clauses().projection[1],
         "IF(`c`.`id` IS NULL, NULL, COALESCE(`c`.`name`, '?')) AS `n`"
     );
     // In WHERE, and unaliased (named after its text, as by the server).
@@ -419,7 +419,7 @@ fn scalar_lookups_unnested() {
     );
     assert_eq!(w.mode, Mode::Spj);
     assert_eq!(
-        w.projection[1],
+        w.clauses().projection[1],
         "`c`.`name` AS `(SELECT name FROM customers c WHERE c.id = o.customer_id)`"
     );
     assert_eq!(w.aliases.len(), 3);
@@ -449,7 +449,7 @@ fn join_syntax_normalized() {
         "the preserved side is the anchor"
     );
     assert_eq!(
-        r.from_sql,
+        r.clauses().from_sql,
         "orders o LEFT JOIN customers c ON o.customer_id = c.id"
     );
     let s =
@@ -463,7 +463,10 @@ fn join_syntax_normalized() {
     assert_eq!(n.aliases.len(), 3);
     let u = v("SELECT r.id, r.name FROM regions r NATURAL JOIN customers c");
     assert_eq!(u.mode, Mode::Spj);
-    assert_eq!(u.from_sql, "regions r JOIN customers c USING(`id`, `name`)");
+    assert_eq!(
+        u.clauses().from_sql,
+        "regions r JOIN customers c USING(`id`, `name`)"
+    );
     // A LEFT JOIN inside parentheses keeps its own NULL semantics: not flattened.
     assert_eq!(
         reason("CREATE VIEW v AS SELECT o.id FROM orders o JOIN (customers c LEFT JOIN regions r ON r.id = c.region_id) ON c.id = o.customer_id"),
@@ -497,7 +500,7 @@ fn union_all_branch_plans() {
         [Mode::Spj, Mode::Spj, Mode::Grouped]
     );
     assert_eq!(
-        b.plans[1].projection,
+        b.plans[1].clauses().projection,
         ["`o`.id AS `id`", "`c`.id AS `who`", "'c' AS `src`"]
     );
     assert!(b.probe_sql.contains("UNION ALL"), "{}", b.probe_sql);

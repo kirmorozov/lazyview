@@ -304,23 +304,20 @@ fn fingerprint(
         put(&k("image_cols"), format!("{:?}", a.image_cols));
         put(&k("pos"), format!("{:?}", a.pos));
         put(&k("lookup_where"), format!("{}", a.lookup_where));
-        put(
-            &k("subst_from"),
-            format!("{} | {}", text(&a.subst_from.0), text(&a.subst_from.1)),
-        );
-        put(&k("semi"), format!("{:?}", a.semi.as_deref().map(text)));
+        put(&k("semi"), format!("{:?}", a.semi));
     }
     let list = |v: &[String]| format!("{:?}", v.iter().map(|s| text(s)).collect::<Vec<_>>());
     let opt = |v: &Option<String>| format!("{:?}", v.as_deref().map(text));
-    put("projection", list(&p.projection));
-    put("from_sql", text(&p.from_sql));
-    put("where_sql", opt(&p.where_sql));
-    put("group_sql", opt(&p.group_sql));
-    put("having_sql", opt(&p.having_sql));
+    let c = p.clauses();
+    put("projection", list(&c.projection));
+    put("from_sql", text(&c.from_sql));
+    put("where_sql", opt(&c.where_sql));
+    put("group_sql", opt(&c.group_sql));
+    put("having_sql", opt(&c.having_sql));
     put("unit_exprs", list(&p.unit_exprs));
     put("unit_in_projection", format!("{:?}", p.unit_in_projection));
     put("unit_unique", format!("{}", p.unit_unique));
-    put("full_select", text(&p.full_select));
+    put("full_select", opt(&p.full_select));
     for (i, l) in p.lineage.iter().enumerate() {
         put(
             &format!("lineage[{i}]"),
@@ -363,9 +360,16 @@ fn fingerprint(
                 .map(|v| v.iter().map(|n| name(n)).collect::<Vec<_>>())
         ),
     );
-    put("order_limit_sql", opt(&p.order_limit_sql));
-    put("window_sql", opt(&p.window_sql));
-    put("lookup_where_sql", opt(&p.lookup_where_sql));
+    put("top_n", format!("{}", p.top_n()));
+    put("window_sql", opt(&c.window_sql));
+    put("lookup_where_sql", opt(&c.lookup_where_sql));
+    for (i, s) in p.semis.iter().enumerate() {
+        let on = s.on.as_ref().map(|e| e.to_string());
+        put(
+            &format!("semis[{i}]"),
+            format!("{:?} {}", s.aliases, opt(&on)),
+        );
+    }
     // The statements the executor runs.
     let hidden: Vec<usize> = (0..p.unit_exprs.len()).collect();
     put("select_sql", text(&p.select_sql(&hidden, None)));

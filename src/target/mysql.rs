@@ -699,6 +699,16 @@ fn kill_is_gone(err: &mysql_async::Error) -> bool {
 
 /// `KILL CONNECTION id` on a fresh connection, then waits until `SHOW PROCESSLIST` (which lists
 /// the user's own threads without privileges) no longer has it.
+///
+/// Leaving that list proves the killed write over, its commit included. The KILL shuts the
+/// session's socket down at once, but the server leaves a session out only once its `net.vio` is
+/// null, and the session's own thread clears that after its last statement has returned
+/// (`THD::release_resources` in MySQL 8.0.46 and 8.4.13, `THD::free_connection` in MariaDB
+/// 10.11.20). A statement past its last kill check, such as one inside a group commit, stays
+/// listed as `Killed` until it has committed. Pinned on live servers by
+/// `visibility_killed_session_is_listed_until_its_commit_ends` (tests/visibility.rs). Not measured:
+/// `performance_schema_show_processlist=ON` (the test servers run without performance_schema); by
+/// the 8.4.13 source that list drops a session later still, after its `THD` is deleted.
 pub(crate) async fn kill_and_wait(
     opts: &Opts,
     id: u32,
@@ -810,6 +820,7 @@ mod tests {
             primary,
             lineage: Vec::new(),
             epoch: Vec::new(),
+            reads: Default::default(),
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,

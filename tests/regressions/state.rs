@@ -134,7 +134,6 @@ fn reg_first_build_swap_does_not_stall_other_views() {
 #[test]
 fn reg_swap_bg_abandoned_swap_rearms_the_next_rebuild() {
     scenario("reg_swap_bg", |ctx| async move {
-        use std::time::Instant;
         let specs = vec![
             ViewSpec::new(
                 "r_names",
@@ -175,35 +174,62 @@ fn reg_swap_bg_abandoned_swap_rearms_the_next_rebuild() {
         soakchaos::wait_streaming(&mut eng).await?;
         eng.wait_caught_up_progressive(&mut c, t_catchup()).await?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let lock_warning = "the swap could not get the table lock";
+        let warnings_before = std::fs::read_to_string(&eng.log_path)
+            .unwrap_or_default()
+            .matches(lock_warning)
+            .count();
         request_rebuild(&mut c, "r_locked").await?;
         let r = async {
+            // Do not release the reader before the abandoned-swap premise is observable: otherwise
+            // a fast run can let the first swap succeed and never exercise the re-arm at all. Wait
+            // for a NEW warning after this request, not an earlier cadence rebuild's warning.
+            let log_path = eng.log_path.clone();
+            wait_until(
+                "a new r_locked table-lock warning after the rebuild request",
+                t_catchup(),
+                || {
+                    let log_path = log_path.clone();
+                    async move {
+                        let log = std::fs::read_to_string(log_path).unwrap_or_default();
+                        Ok(log.matches(lock_warning).count() > warnings_before)
+                    }
+                },
+            )
+            .await?;
             // The swap is waiting, and cannot succeed while the reader is open: the OTHER view is
-            // refreshed promptly all the same. A loop that waits for the table lock stalls these.
+            // refreshed all the same. A loop that waits for the table lock stalls these. Each poll
+            // requires both halves of the witness in the same processlist observation: the swap is
+            // still waiting AND the inserted r_names row is visible. The bound is the harness's
+            // normal catch-up floor, not a three-second guess about a loaded host.
             for k in 0..4 {
                 let id = 300 + k;
-                let t = Instant::now();
                 exec(
                     &mut c,
                     &format!("INSERT INTO customers VALUES ({id}, 'm{id}', NULL)"),
                 )
                 .await?;
-                loop {
-                    let n: Option<i64> = typed_first(
-                        &mut c,
-                        format!("SELECT COUNT(*) FROM r_names WHERE id = {id}"),
-                    )
-                    .await?;
-                    if n == Some(1) {
-                        break;
-                    }
-                    ensure!(
-                        t.elapsed() < Duration::from_secs(3),
-                        "insert {k}: r_names was not refreshed within 3 s while r_locked's swap \
-                         waited for its table lock: {}",
-                        fmt_snapshot(&eng.snapshot())
-                    );
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
+                let poll_db = db.clone();
+                wait_until(
+                    "r_names to refresh while r_locked's swap waits for its table lock",
+                    t_catchup(),
+                    || {
+                        let db = poll_db.clone();
+                        async move {
+                            let mut poll = db.conn().await?;
+                            if !swap_waiting(&mut poll, &db.name).await? {
+                                return Ok(false);
+                            }
+                            let n: Option<i64> = typed_first(
+                                &mut poll,
+                                format!("SELECT COUNT(*) FROM r_names WHERE id = {id}"),
+                            )
+                            .await?;
+                            Ok(n == Some(1))
+                        }
+                    },
+                )
+                .await?;
             }
             // A transient lock wait must not look like an operator's problem (lv-super's note).
             let (state, last_error) = state_detail(&mut c, "r_locked")
@@ -238,6 +264,17 @@ fn reg_swap_bg_abandoned_swap_rearms_the_next_rebuild() {
         .await?;
         eng.stop().await
     });
+}
+
+/// Whether this schema has a `RENAME TABLE` session waiting for a metadata lock. The processlist
+/// is the witness of the swap's lock wait, not the view's state row (which also changes between
+/// retries and therefore cannot prove that this particular wait is in flight).
+async fn swap_waiting(c: &mut mysql_async::Conn, schema: &str) -> Result<bool> {
+    let filter = format!(
+        "INFO LIKE 'RENAME TABLE %' AND LOCATE({}, INFO) > 0 AND STATE LIKE '%metadata lock%'",
+        q(&format!("{}.", ident(schema)))
+    );
+    Ok(!session_ids(c, &filter).await?.is_empty())
 }
 
 /// `(state, mode, detail, last_error)` of a view's state row on target `source`.
@@ -933,4 +970,165 @@ fn reg_view_named_like_its_source_table() {
         );
         eng.stop().await
     });
+}
+
+/// #854: the periodic `refreshed_at` touch was the one control-store write with no fencing at all
+/// — no write gate at its call site, no epoch in its `WHERE` — so an instance frozen in the middle
+/// of a flush (a paused VM, a host whose packets are lost) and replaced meanwhile stamped the rows
+/// of the new leader with its own idea of when the views were last refreshed. `meta::touch_refreshed`
+/// now carries the same `instance_id`/`epoch` pair the position save puts in its `WHERE`, and this
+/// is what that guard has to refuse and still allow, on the server itself. The engine's own frozen
+/// leg — the touch on the wire when the takeover happened — is the chaos suite's
+/// `m2_touch_refreshed_matches_no_row`.
+#[test]
+fn reg_touch_refreshed_writes_only_while_its_epoch_is_current() {
+    scenario(
+        "reg_touch_refreshed_writes_only_while_its_epoch_is_current",
+        |ctx| async move {
+            let db = ctx.new_db("reg_touch_fence").await?;
+            setup_run(&db).await?;
+            let mut c = db.conn().await?;
+            // Four rows, all stamped long ago, so every part of the statement has a row that
+            // answers for it alone: the two `r_touch` rows are what a legal touch must move (both
+            // of a view's targets, as the flush's name list asks), `r_stale` is named but not
+            // `ready`, and `r_other` is `ready` but not named. `updated_at` is the `ON UPDATE`
+            // column: the assert is about whether the statement matched the row at all, and an
+            // `UPDATE` that matched nothing leaves every column exactly as it was.
+            exec_all(
+                &mut c,
+                &[
+                    "INSERT INTO _lazyview_state (name, target, definition_id, definition_hash, \
+                     mode, state, refreshed_at) VALUES \
+                     ('r_touch', 'source', 1, 'aaaaaaaaaaaaaaaa', 'incremental', 'ready', '2020-01-01 00:00:00.000'), \
+                     ('r_touch', 't2', 1, 'aaaaaaaaaaaaaaaa', 'incremental', 'ready', '2020-01-01 00:00:00.000'), \
+                     ('r_stale', 'source', 2, 'bbbbbbbbbbbbbbbb', 'incremental', 'error', '2020-01-01 00:00:00.000'), \
+                     ('r_other', 'source', 3, 'cccccccccccccccc', 'incremental', 'ready', '2020-01-01 00:00:00.000')",
+                ],
+            )
+            .await?;
+            // The coordination row as `coord::claim` writes it: this instance, epoch 7 — the epoch
+            // a takeover left behind, which is what the frozen instance's next touch must be refused
+            // for. `reg_other` holds the same epoch under another name: the guard is on the pair,
+            // so a row of someone else's proves nothing.
+            exec(
+                &mut c,
+                "INSERT INTO _lazyview_status (instance_id, binlog_file, binlog_pos, epoch) \
+                 VALUES ('reg_fenced', '', 0, 7), ('reg_other', '', 0, 7)",
+            )
+            .await?;
+            // `ORDER BY name, target` puts them where the indices below name them.
+            async fn stamps(c: &mut mysql_async::Conn) -> Result<Vec<Vec<Option<String>>>> {
+                // `common::rows`, not this binary's `rows` (the MV oracle's reader).
+                common::rows(
+                    c,
+                    "SELECT CAST(`name` AS CHAR), CAST(`target` AS CHAR), \
+                     CAST(`refreshed_at` AS CHAR), CAST(`updated_at` AS CHAR) \
+                     FROM `_lazyview_state` ORDER BY `name`, `target`",
+                )
+                .await
+            }
+            async fn touch(c: &mut mysql_async::Conn, instance: &str, epoch: u64) -> Result<()> {
+                lazyview::meta::touch_refreshed(
+                    c,
+                    &["r_touch".to_string(), "r_stale".to_string()],
+                    instance,
+                    epoch,
+                )
+                .await
+            }
+            /// The rows whose four columns differ between the two reads.
+            fn moved(a: &[Vec<Option<String>>], b: &[Vec<Option<String>>]) -> Vec<usize> {
+                (0..a.len()).filter(|&i| a[i] != b[i]).collect()
+            }
+            const OTHER: usize = 0;
+            const STALE: usize = 1;
+            const SRC: usize = 2;
+            const T2: usize = 3;
+            let old = stamps(&mut c).await?;
+            ensure!(
+                old.len() == 4
+                    && old
+                        .iter()
+                        .all(|r| r[2].as_deref() == Some("2020-01-01 00:00:00.000")),
+                "the four rows did not start at the old stamp: {old:?}"
+            );
+
+            // 1. The replaced instance wakes and sends its touch: epoch 6 was the one it believed,
+            // and the takeover moved the row to 7. Nothing it writes may reach a row — this is
+            // #854 itself, the statement that used to advance the new leader's rows unchecked.
+            touch(&mut c, "reg_fenced", 6).await?;
+            let after = stamps(&mut c).await?;
+            ensure!(
+                moved(&old, &after).is_empty(),
+                "the touch of an instance whose epoch moved wrote rows {:?}: the row's epoch is \
+                 the fencing rule, and a replaced instance advancing `refreshed_at` is #854 \
+                 (each row is name, target, refreshed_at, updated_at)",
+                moved(&old, &after)
+            );
+
+            // 2. The epoch alone proves nothing: another instance holds 7, we hold no row at all.
+            touch(&mut c, "reg_nobody", 7).await?;
+            let after = stamps(&mut c).await?;
+            ensure!(
+                moved(&old, &after).is_empty(),
+                "the touch of an instance with no coordination row wrote rows {:?}: the guard is \
+                 the pair `instance_id` AND `epoch`, not the epoch alone",
+                moved(&old, &after)
+            );
+
+            // 3. The current owner's touch works, and only on what its name list and the `ready`
+            // filter allow. Without this leg the two above pass for the wrong reason: a statement
+            // that never wrote anything would look like a perfect fence.
+            touch(&mut c, "reg_fenced", 7).await?;
+            let touched = stamps(&mut c).await?;
+            ensure!(
+                moved(&old, &touched) == vec![SRC, T2],
+                "the current owner's touch wrote rows {:#?}, expected the two r_touch rows {SRC} \
+                 and {T2} and neither the ready-but-unnamed r_other ({OTHER}) nor the named-but-\
+                 not-ready r_stale ({STALE}): {old:#?} -> {touched:#?}",
+                moved(&old, &touched)
+            );
+            ensure!(
+                touched[SRC][2] != old[SRC][2] && touched[T2][2] != old[T2][2],
+                "r_touch kept the old stamp while its row was written: {touched:?}"
+            );
+
+            // 4. The takeover itself, on the row: the same instance id, a higher epoch. The old
+            // instance's next touch is refused and the new leader's is not, so the guard neither
+            // lets a replaced run advance a row nor ever wedges the row for the real owner. The
+            // stamp is put back to a value of the test's own first: CURRENT_TIMESTAMP(3) is a
+            // millisecond clock, and two touches inside one millisecond would be the one case
+            // where "the value moved" could not be told from "it did not".
+            exec(
+                &mut c,
+                "UPDATE _lazyview_status SET `epoch` = 8 WHERE `instance_id` = 'reg_fenced'",
+            )
+            .await?;
+            exec(
+                &mut c,
+                "UPDATE _lazyview_state SET `refreshed_at` = '2021-02-02 00:00:00.000' \
+                 WHERE `name` = 'r_touch'",
+            )
+            .await?;
+            let old2 = stamps(&mut c).await?;
+            touch(&mut c, "reg_fenced", 7).await?;
+            let after = stamps(&mut c).await?;
+            ensure!(
+                moved(&old2, &after).is_empty(),
+                "the instance the takeover replaced wrote rows {:?} after its epoch moved to 8",
+                moved(&old2, &after)
+            );
+            touch(&mut c, "reg_fenced", 8).await?;
+            let after = stamps(&mut c).await?;
+            ensure!(
+                moved(&old2, &after) == vec![SRC, T2]
+                    && after[SRC][2] != old2[SRC][2]
+                    && after[T2][2] != old2[T2][2],
+                "the new leader could not stamp its own rows: {old2:#?} -> {after:#?}"
+            );
+            ctx.log("the fenced touch wrote nothing; the current epoch wrote its two rows");
+            c.disconnect().await.ok();
+            Ok(())
+        },
+    );
 }

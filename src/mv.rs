@@ -6,16 +6,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use mysql_async::prelude::*;
 use mysql_async::{BinaryProtocol, Conn, QueryResult, Row, Value};
 
 use crate::accumulate::{UnitChunk, UnitKind};
-use crate::analyze::{quote_ident as q, Mode, ViewPlan};
+use crate::analyze::{follow, quote_ident as q, Mode, ParsedDef, ViewPlan};
 use crate::datum::{Datum, Key};
+use crate::dialect::text::Template;
 use crate::metrics::Metrics;
 use crate::target::Kind;
+use sqlparser::ast::Expr;
 
 // The JSON canonical form is the dialect's answer (A4); the forwarder keeps the old path (the ADDED
 // rule for the files in flight), `crate::dialect::mysql` is the owner.
@@ -60,10 +63,14 @@ pub struct Layout {
     /// Lineage keys, in the order of the plan's: per key, the positions in `cols` of its hidden
     /// `_lv_a<alias>_pk<j>` columns (after the hidden unit columns).
     pub lineage: Vec<Vec<usize>>,
-    /// TIMESTAMP columns as `(position in cols, SQL expression)`, read from the source as
-    /// `UNIX_TIMESTAMP(<expression>)` and written in a `+00:00` session (see
-    /// [`Layout::source_sql`]). Empty when the view has none or one cannot be read that way.
-    pub epoch: Vec<(usize, String)>,
+    /// TIMESTAMP columns (positions in `cols`), read from the source as epochs and written in a
+    /// `+00:00` session (see [`Layout::source_sql`]). Empty when the view has none or one cannot
+    /// be read that way.
+    pub epoch: Vec<usize>,
+    /// The finished reads of the source ([`Layout::finish`]), on the heap: the engine's futures
+    /// hold layouts by value, and in line these five lists made each of them 120 bytes larger
+    /// for every layout it holds (a clone shares them).
+    pub reads: Arc<Reads>,
     /// Columns no two rows agree on (positions in `cols`): the unit columns of views with at most
     /// one row per unit, followed by the lineage columns for select/join views whose rows they
     /// identify (see [`ViewPlan::rows_identified`]). Empty when rows have no identity. Rows are
@@ -103,6 +110,19 @@ pub struct Layout {
     /// physical key, the upsert's conflict target and the resume check cannot disagree about which
     /// key the table has.
     pub decl_pk: Option<DeclPk>,
+}
+
+/// The statements that read a view from its source and depend on the types of its columns.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Reads {
+    /// The rows of the whole view, and those of some units.
+    whole: Template,
+    keyed: Template,
+    /// How each unit comes back from the units cursor, in the plan's order.
+    unit: Vec<UnitRead>,
+    /// The units of the whole view, and those of a chunk that still have rows.
+    units: Template,
+    chunk_units: Template,
 }
 
 /// One declared UNIQUE index of a view as positions in [`Layout::cols`] (see
@@ -228,22 +248,40 @@ impl Layout {
         !self.epoch.is_empty()
     }
 
+    /// Finishes the reads of the source for `plan`, once the layout is known.
+    pub fn finish(&mut self, plan: &ViewPlan) {
+        let rows = |keyed| plan.rows_template(&self.hidden, &self.epoch, keyed);
+        let mut reads = Reads {
+            whole: rows(false),
+            keyed: rows(true),
+            ..Reads::default()
+        };
+        if streamable(plan, self).is_ok() {
+            let (cols, unit) = unit_cols(plan, self);
+            let units = |keyed| follow::units(plan, &cols, keyed).template(&[]);
+            reads.units = units(false);
+            reads.chunk_units = units(true);
+            reads.unit = unit;
+        }
+        self.reads = Arc::new(reads);
+    }
+
     /// The SELECT that reads the source rows (filtered by a unit predicate): the plan's SELECT
-    /// with the epoch columns of [`crate::dialect::mysql::source_select`] in front of its select
-    /// list.
-    pub fn source_sql(&self, plan: &ViewPlan, filter: Option<&str>) -> String {
-        let sql = plan.select_sql(&self.hidden, filter);
-        crate::dialect::mysql::source_select(&sql, &self.epoch)
+    /// with the epoch columns in front of its select list.
+    pub fn source_sql(&self, filter: Option<&str>) -> String {
+        match filter {
+            Some(f) => self.reads.keyed.with_keys(f),
+            None => self.reads.whole.with_keys(""),
+        }
     }
 
     /// The SELECT a build read runs on a source of `family` — the family branch this layout's
     /// MySQL-only [`Layout::source_sql`] predates (PR S3b). The MySQL arm is that answer exactly;
     /// the PostgreSQL one is the plan's text requoted and every item cast to `text` and named by
-    /// **this layout's own column names** ([`crate::dialect::source_select_labeled`]: an item
+    /// **this layout's own column names** ([`crate::dialect::postgres::source_select_labeled`]: an item
     /// written without `AS` is named from the layout, every label is quoted so a mixed-case name
     /// survives the server's fold, and the read maps cells by position). A PostgreSQL layout
-    /// carries no epochs (D1), so none is read; `self.epoch` is passed for the shared call and
-    /// the PostgreSQL answer ignores it.
+    /// carries no epochs (D1), so none is read.
     ///
     /// A `Result` because the PostgreSQL answer refuses a plan it cannot render as text rather
     /// than handing back the plan's own (the other family's quoting on its way to this family's
@@ -256,15 +294,11 @@ impl Layout {
         plan: &ViewPlan,
         filter: Option<&str>,
     ) -> Result<String> {
-        let sql = plan.select_sql(&self.hidden, filter);
         match family {
-            crate::dialect::Family::Mysql => {
-                Ok(crate::dialect::mysql::source_select(&sql, &self.epoch))
-            }
-            crate::dialect::Family::Postgres => crate::dialect::source_select_labeled(
-                family,
-                &sql,
-                &self.epoch,
+            crate::dialect::Family::Mysql => Ok(self.source_sql(filter)),
+            crate::dialect::Family::Postgres => crate::dialect::postgres::source_select_labeled(
+                &plan.select_sql(&self.hidden, filter),
+                &[],
                 &self.column_labels(),
             ),
         }
@@ -281,8 +315,7 @@ impl Layout {
     /// [`crate::dialect::mysql::read_list`]).
     fn read_list(&self) -> String {
         let names: Vec<String> = self.cols.iter().map(|c| c.name.clone()).collect();
-        let epoch: Vec<usize> = self.epoch.iter().map(|(p, _)| *p).collect();
-        crate::dialect::mysql::read_list(&names, &epoch)
+        crate::dialect::mysql::read_list(&names, &self.epoch)
     }
 
     /// Brings a row read with [`Layout::source_sql`] into the form of [`Layout::normalize`]: the
@@ -290,7 +323,7 @@ impl Layout {
     /// [`crate::dialect::mysql::normalize_source_row`]).
     pub fn normalize_source(&self, row: Vec<Value>) -> Vec<Value> {
         let row = crate::dialect::mysql::normalize_source_row(
-            self.epoch.iter().map(|(p, _)| *p),
+            self.epoch.iter().copied(),
             self.epoch.len(),
             self.cols.len(),
             self.epoch_timestamps(),
@@ -306,7 +339,7 @@ impl Layout {
     pub fn normalize(&self, mut row: Vec<Value>) -> Vec<Value> {
         crate::dialect::mysql::normalize_row(
             self.cols.iter().map(|c| c.data_type.as_str()),
-            self.epoch.iter().map(|(p, _)| *p),
+            self.epoch.iter().copied(),
             &mut row,
             crate::dialect::mysql::epoch_to_utc,
         );
@@ -430,36 +463,21 @@ fn lineage_keys(cols: &[MvCol], from: usize) -> Option<Vec<Vec<usize>>> {
     Some(keys.into_iter().map(|(_, k)| k).collect())
 }
 
-/// The TIMESTAMP columns of a probed layout with the expressions that compute them (see
-/// [`Layout::epoch`]); empty unless every one has a known expression. The rule is the
-/// dialect's ([`crate::dialect::mysql::epoch_prefix`]): this adapts the probe's types to it
-/// (the alias cut stays here until `dialect-call-sites` moves `item_expr`).
-fn epoch_exprs(
-    plan: &ViewPlan,
-    cols: &[MvCol],
-    n_visible: usize,
-    hidden: &[usize],
-) -> Vec<(usize, String)> {
-    let ts: Vec<usize> = cols
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.data_type == "timestamp")
-        .map(|(i, _)| i)
+/// The TIMESTAMP columns of a probed layout (see [`Layout::epoch`]), or none unless each is an
+/// expression of the plan.
+fn epoch_cols(plan: &ViewPlan, cols: &[MvCol], hidden: &[usize]) -> Vec<usize> {
+    if matches!(plan.mode, Mode::Full(_)) {
+        return Vec::new();
+    }
+    let ts: Vec<usize> = (0..cols.len())
+        .filter(|&p| cols[p].data_type == "timestamp")
         .collect();
-    let projection: Vec<String> = plan
-        .projection
-        .iter()
-        .map(|s| crate::dialect::mysql::item_expr(s).to_string())
-        .collect();
-    crate::dialect::mysql::epoch_prefix(
-        !matches!(plan.mode, Mode::Full(_)),
-        &plan.select_sql(hidden, None),
-        &projection,
-        &plan.unit_exprs,
-        &ts,
-        n_visible,
-        hidden,
-    )
+    let known = |&p: &usize| follow::column(plan, hidden, p).is_some();
+    if ts.iter().all(known) {
+        ts
+    } else {
+        Vec::new()
+    }
 }
 
 /// Derives the materialized layout by creating a temporary view on the source and reading its
@@ -516,6 +534,60 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
     Ok(cols)
 }
 
+/// The server's own reading of a definition, for [`crate::analyzer::validate`]: a view created
+/// from the statement as written (its column list included), its `VIEW_DEFINITION` read back, the
+/// view dropped. Run by the first build of a plan right after its [`probe`], on the same session
+/// and off the engine's loop: one catalog read per planned definition, never per event. The view's
+/// name is not the probe's, so a build's probe and this read never take each other's view.
+/// `Ok(Err(why))`: the server answered without a text to compare (it refused the statement or a
+/// grant, or it showed no text); a connection that failed is an `Err` like any other read.
+pub async fn server_reading(
+    src: &mut Conn,
+    src_schema: &str,
+    def: &ParsedDef,
+) -> Result<std::result::Result<String, String>> {
+    let view = format!("_lv_probe_{}_def", def.hash);
+    let columns = if def.columns.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = def.columns.iter().map(|c| q(c)).collect();
+        format!(" ({})", names.join(", "))
+    };
+    let create = format!(
+        "CREATE OR REPLACE VIEW {}.{}{columns} AS {}",
+        q(src_schema),
+        q(&view),
+        def.query_sql
+    );
+    match src.query_drop(create).await {
+        Ok(()) => {}
+        Err(mysql_async::Error::Server(e)) => {
+            return Ok(Err(format!(
+                "the server answered `CREATE VIEW {view}` from the statement as written with: {e}"
+            )))
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let text: Result<Option<Option<String>>> = src
+        .exec_first(
+            "SELECT CAST(VIEW_DEFINITION AS CHAR) FROM information_schema.VIEWS \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            (src_schema, &view),
+        )
+        .await
+        .map_err(Into::into);
+    src.query_drop(format!(
+        "DROP VIEW IF EXISTS {}.{}",
+        q(src_schema),
+        q(&view)
+    ))
+    .await?;
+    Ok(text?
+        .flatten()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| format!("the server shows no `VIEW_DEFINITION` for `{view}`")))
+}
+
 /// The pure layout computation of [`probe`]: derive the [`Layout`] from the columns
 /// [`probe_columns`] read back, unit-testable without a server. A PostgreSQL source reaches the
 /// same function from its own catalog read — its columns come from `pg_catalog`, not from the
@@ -529,7 +601,7 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
     // Projection, hidden unit columns, then lineage columns (incremental plans).
     let n_visible = match plan.mode {
         Mode::Full(_) => cols.len().saturating_sub(hidden.len()),
-        _ => plan.projection.len(),
+        _ => plan.select().projection.len(),
     };
     if n_visible + hidden.len() > cols.len() {
         bail!(
@@ -558,7 +630,7 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
                 plan.name
             )
         })?;
-    let epoch = epoch_exprs(plan, &cols, n_visible, &hidden);
+    let epoch = epoch_cols(plan, &cols, &hidden);
     let mut cols = cols;
     if let Some(names) = &plan.output_names {
         // `CREATE VIEW v (a, b) AS ...`: the view's column names, applied positionally. This is
@@ -600,7 +672,7 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
     } else {
         Vec::new()
     };
-    Ok(Layout {
+    let mut layout = Layout {
         cols,
         n_visible,
         hidden,
@@ -608,12 +680,15 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         primary,
         lineage,
         epoch,
+        reads: Arc::default(),
         identity,
         partial: plan.partial.sets.clone(),
         key_budget: crate::target::MY_KEY_BYTES,
         declared_unique: Vec::new(),
         decl_pk: None,
-    })
+    };
+    layout.finish(plan);
+    Ok(layout)
 }
 
 /// Session time zone in which TIMESTAMPs are written (see [`Layout::epoch_timestamps`]).
@@ -736,9 +811,68 @@ impl std::fmt::Display for LockConflict {
     }
 }
 
+/// The leadership gate a write statement asks right before it is issued (#580, lv-super's ruling
+/// on its option 2): a statement that writes view rows goes out only while this instance can still
+/// prove it holds the lock. The gate a write op passed at its admission says nothing about its later
+/// statements: a freeze between them (`SIGSTOP`, a paused VM, a starved host) wakes the op with its
+/// read answered and its writes still to issue, after the replacement took the lease, and the beat
+/// task that would end it is only just rescheduled itself. So every statement asks again, and the
+/// engine's predicate behind it reads the lease's own deadline from the clock (`Active { until }`
+/// against now, `LeaderState::allows_writes`), not only the verdict the beat task published, which a
+/// woken process has not had the chance to update.
+///
+/// What it guarantees is exactly this: no write statement is issued after the instance can know its
+/// gate is closed. What is left, a statement between this check and the server receiving it, or one
+/// already on the wire when the freeze came, is the zombie fence's (`Endpoint::fence`, which kills
+/// the session and waits until the server no longer lists it).
+///
+/// Cost: one call through this reference per write statement, behind which the engine's gate is one
+/// `watch` borrow and one monotonic clock read: no allocation and no round trip, never per row or per
+/// event. A refusal is an error, the op's statements stop there, and the chunk is left half written,
+/// which `write_tx_mysql` already makes safe (the position is saved only after a whole chunk).
+#[derive(Clone, Copy)]
+pub struct Gate<'a>(&'a (dyn Fn() -> Result<()> + Sync));
+
+impl<'a> Gate<'a> {
+    /// The gate `check` keeps: `Ok(())` while a write may go out, the refusal otherwise.
+    pub fn new(check: &'a (dyn Fn() -> Result<()> + Sync)) -> Gate<'a> {
+        Gate(check)
+    }
+
+    /// The gate of a writer that holds no leadership lock at all: the tests and tools that drive
+    /// the writes directly. Every write path of the engine hands over the engine's own gate.
+    pub const OPEN: Gate<'static> = Gate(&open_gate);
+
+    /// Asks the gate: `Err` is the refusal, and the statement must not be issued.
+    pub fn check(self) -> Result<()> {
+        (self.0)()
+    }
+}
+
+/// [`Gate::OPEN`]'s answer.
+fn open_gate() -> Result<()> {
+    Ok(())
+}
+
 /// One write statement of a chunk; a lock conflict it ends with names it ([`LockConflict`]).
-async fn exec_write<C: Queryable>(conn: &mut C, sql: String, params: Vec<Value>) -> Result<()> {
-    conn.exec_drop(sql.as_str(), params)
+///
+/// The gate is asked between the prepare and the execute (#580): the prepare is a round trip of its
+/// own whenever the connection's statement cache does not hold the text yet, and a freeze in it would
+/// otherwise send the execute out on the wake unasked. The two steps are the ones `exec_drop` took on
+/// a text: the cached statement, prepared and cached if it was not, then its execute. Split, they
+/// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row.
+async fn exec_write<C: Queryable>(
+    conn: &mut C,
+    sql: String,
+    params: Vec<Value>,
+    gate: Gate<'_>,
+) -> Result<()> {
+    let stmt = conn
+        .prep(sql.as_str())
+        .await
+        .map_err(|e| LockConflict::attach(&sql, e.into()))?;
+    gate.check()?;
+    conn.exec_drop(&stmt, params)
         .await
         .map_err(|e| LockConflict::attach(&sql, e.into()))
 }
@@ -754,8 +888,12 @@ pub async fn insert_rows<C: Queryable>(
     w: &WriteOpts,
     upsert: bool,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
-    insert_rows_each(conn, schema, table, layout, rows, w, upsert, metrics, None).await
+    insert_rows_each(
+        conn, schema, table, layout, rows, w, upsert, metrics, None, gate,
+    )
+    .await
 }
 
 /// [`insert_rows`], with the writes a refused statement answers to (#661, see [`defer`]). The
@@ -776,9 +914,11 @@ async fn insert_rows_each<C: Queryable>(
     upsert: bool,
     metrics: &Metrics,
     mut park: Option<&mut defer::Parked<'_>>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     for chunk in insert_batches(layout, rows, w) {
-        let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics).await
+        let Err(e) =
+            insert_batch(conn, schema, table, layout, chunk, w, upsert, metrics, gate).await
         else {
             continue;
         };
@@ -798,6 +938,7 @@ async fn insert_rows_each<C: Queryable>(
                 w,
                 upsert,
                 metrics,
+                gate,
             )
             .await
             {
@@ -838,6 +979,7 @@ async fn insert_batch<C: Queryable>(
     w: &WriteOpts,
     upsert: bool,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let sql = crate::target::insert_sql(
         w.kind,
@@ -849,7 +991,7 @@ async fn insert_batch<C: Queryable>(
         upsert.then(|| layout.row_key_for(w.kind)).flatten(),
     );
     let params: Vec<Value> = chunk.iter().flatten().cloned().collect();
-    exec_write(conn, sql, params).await?;
+    exec_write(conn, sql, params, gate).await?;
     Metrics::add(&metrics.mv_queries, 1);
     Metrics::add(&metrics.mv_rows_inserted, chunk.len() as u64);
     if upsert {
@@ -884,9 +1026,11 @@ async fn insert_new_rows<C: Queryable>(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     for chunk in insert_batches(layout, rows, w) {
-        let Err(e) = insert_batch(conn, schema, table, layout, chunk, w, false, metrics).await
+        let Err(e) =
+            insert_batch(conn, schema, table, layout, chunk, w, false, metrics, gate).await
         else {
             continue;
         };
@@ -906,6 +1050,7 @@ async fn insert_new_rows<C: Queryable>(
                 w,
                 false,
                 metrics,
+                gate,
             )
             .await
             {
@@ -936,6 +1081,7 @@ async fn insert_new_rows<C: Queryable>(
             true,
             metrics,
             Some(park),
+            gate,
         )
         .await?;
     }
@@ -954,6 +1100,7 @@ async fn delete_keys<C: Queryable>(
     kind: Kind,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let cols: Vec<String> = key.iter().map(|&p| q(&layout.cols[p].name)).collect();
     let kinds = layout.write_kinds(key);
@@ -966,6 +1113,7 @@ async fn delete_keys<C: Queryable>(
             conn,
             format!("DELETE FROM {}.{} WHERE {f}", q(schema), q(table)),
             p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1048,6 +1196,7 @@ async fn delete_vanished_keys<C: Queryable>(
     kind: Kind,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
@@ -1076,6 +1225,7 @@ async fn delete_vanished_keys<C: Queryable>(
                 exact.join(" OR ")
             ),
             p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1096,6 +1246,7 @@ async fn delete_rows_exact<C: Queryable>(
     layout: &Layout,
     plan: &[RowDelete<'_>],
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let all: Vec<usize> = (0..layout.cols.len()).collect();
     for step in plan {
@@ -1124,6 +1275,7 @@ async fn delete_rows_exact<C: Queryable>(
                 exact.join(" OR ")
             ),
             p,
+            gate,
         )
         .await?;
         Metrics::add(&metrics.mv_queries, 1);
@@ -1210,7 +1362,6 @@ pub struct Filled {
 pub async fn fill(
     src: &mut Conn,
     src_opts: &crate::target::Opts,
-    plan: &ViewPlan,
     layout: &Layout,
     targets: &mut [BuildTarget<'_>],
     name: &str,
@@ -1226,7 +1377,24 @@ pub async fn fill(
         ));
     }
     let shadow = crate::target::shadow_name(name);
-    let sql = layout.source_sql(plan, None);
+    // #580: the per-chunk ask below is the fill's; this one is every INSERT's own, asked by the
+    // statement itself between its prepare and its execute ([`exec_write`] and its PostgreSQL twin).
+    // A freeze inside a target's write of a chunk (a statement on the wire, its prepare, or between
+    // two targets) otherwise wakes with that chunk's remaining statements unasked. A refusal is that
+    // target's failure, a typed [`crate::engine::LeaderHold`], and the next ask of the chunk loop ends
+    // the fill for every target.
+    let refused = || {
+        if hold() {
+            Err(fill_hold(
+                name,
+                "stopped before a statement it may no longer issue",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let gate = Gate::new(&refused);
+    let sql = layout.source_sql(None);
     // Read in pieces of a batch; each target splits them by its own limits.
     let per = rows_per_insert(layout, batch_rows);
     let mut failed: Vec<(usize, anyhow::Error)> = Vec::new();
@@ -1294,13 +1462,13 @@ pub async fn fill(
                     match &mut t.conn {
                         crate::target::Conn::Mysql(c) => {
                             insert_rows(
-                                c, &t.schema, &shadow, layout, &buf, &t.write, false, metrics,
+                                c, &t.schema, &shadow, layout, &buf, &t.write, false, metrics, gate,
                             )
                             .await
                         }
                         crate::target::Conn::Postgres(c) => {
                             c.insert_rows(
-                                &t.schema, &shadow, layout, &buf, &t.write, false, metrics,
+                                &t.schema, &shadow, layout, &buf, &t.write, false, metrics, gate,
                             )
                             .await
                         }
@@ -1348,9 +1516,9 @@ pub async fn read_source(
     match chunk {
         Some(c) => {
             let (f, p) = c.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
-            read_source_filtered(src, plan, layout, Some(&f), p, metrics, fresh).await
+            read_source_filtered(src, layout, Some(&f), p, metrics, fresh).await
         }
-        None => read_source_filtered(src, plan, layout, None, Vec::new(), metrics, fresh).await,
+        None => read_source_filtered(src, layout, None, Vec::new(), metrics, fresh).await,
     }
 }
 
@@ -1382,14 +1550,13 @@ where
 /// `params`), in the form [`diff`] and [`insert_rows`] expect (see [`Layout::normalize_source`]).
 pub async fn read_source_filtered(
     src: &mut Conn,
-    plan: &ViewPlan,
     layout: &Layout,
     filter: Option<&str>,
     params: Vec<Value>,
     metrics: &Metrics,
     fresh: bool,
 ) -> Result<Vec<Vec<Value>>> {
-    let sql = layout.source_sql(plan, filter);
+    let sql = layout.source_sql(filter);
     let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
     Metrics::add(&metrics.source_queries, 1);
     Ok(rows
@@ -1443,13 +1610,13 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
     if plan.unit_exprs.is_empty() {
         bail!("view `{}`: the unit cursor needs a unit", plan.name);
     }
-    if plan.order_limit_sql.is_some() {
+    if plan.top_n() {
         bail!(
             "view `{}`: a top-N view has no unit list to stream",
             plan.name
         );
     }
-    if plan.window_sql.is_some() {
+    if plan.named_windows() {
         if !matches!(plan.mode, Mode::Grouped) {
             bail!(
                 "view `{}`: its window partitions are not a unit a chunk keeps whole",
@@ -1462,7 +1629,7 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
         // (the incremental unit path has the same dependence today, the cursors must not add a
         // worse one — and a units statement projects the unit expressions only, so a HAVING
         // written against a window alias would name a column the server never heard of).
-        if plan.having_sql.is_some() {
+        if plan.clauses().having_sql.is_some() {
             bail!(
                 "view `{}`: its HAVING filters rows of a window partition",
                 plan.name
@@ -1480,31 +1647,19 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
     Ok(())
 }
 
-/// The source side of a units cursor: one projection item per unit expression, with how it comes
-/// back from the server (see [`UnitRead`]). The caller has checked [`streamable`].
-fn unit_cols(plan: &ViewPlan, layout: &Layout) -> (Vec<String>, Vec<UnitRead>) {
-    let mut cols: Vec<String> = Vec::with_capacity(plan.unit_exprs.len());
-    let mut read: Vec<UnitRead> = Vec::with_capacity(plan.unit_exprs.len());
-    for (j, e) in plan.unit_exprs.iter().enumerate() {
-        // (The epoch entry of the column, when it has one: the very expression `source_sql`
-        // reads, so the key of a TIMESTAMP unit is the key a chunk read gives.)
-        let item = match layout.epoch.iter().find(|(p, _)| *p == layout.unit_pos[j]) {
-            Some((_, expr)) => {
-                read.push(UnitRead::Epoch);
-                format!("UNIX_TIMESTAMP({expr})")
-            }
-            None if layout.cols[layout.unit_pos[j]].data_type == "json" => {
-                read.push(UnitRead::Json);
-                format!("CAST({e} AS CHAR)")
-            }
-            None => {
-                read.push(UnitRead::Raw);
-                e.clone()
-            }
-        };
-        cols.push(item);
-    }
-    (cols, read)
+/// The source side of a units cursor: how each unit is read, and how it comes back from the server
+/// (see [`UnitRead`]).
+fn unit_cols(plan: &ViewPlan, layout: &Layout) -> (Vec<Expr>, Vec<UnitRead>) {
+    let units = plan.units.iter().zip(&layout.unit_pos);
+    units
+        .map(|(e, p)| match follow::column(plan, &layout.hidden, *p) {
+            // (The very expression `source_sql` reads, so the key of a TIMESTAMP unit is the key
+            // a chunk read gives.)
+            Some(read) if layout.epoch.contains(p) => (follow::epoch(read), UnitRead::Epoch),
+            _ if layout.cols[*p].data_type == "json" => (follow::json_text(e), UnitRead::Json),
+            _ => (e.clone(), UnitRead::Raw),
+        })
+        .unzip()
 }
 
 /// The target side of a units cursor: one projection item per unit *column* of the materialized
@@ -1514,12 +1669,11 @@ fn unit_cols(plan: &ViewPlan, layout: &Layout) -> (Vec<String>, Vec<UnitRead>) {
 /// chunk read of the source gives for the same unit — which is what lets [`vanished`] compare the
 /// two sides at all.
 fn target_unit_cols(layout: &Layout) -> (Vec<String>, Vec<UnitRead>) {
-    let epoch: Vec<usize> = layout.epoch.iter().map(|(p, _)| *p).collect();
     let mut cols: Vec<String> = Vec::with_capacity(layout.unit_pos.len());
     let mut read: Vec<UnitRead> = Vec::with_capacity(layout.unit_pos.len());
     for name in layout.unit_cols() {
         let p = layout.unit_pos[cols.len()];
-        let item = if epoch.contains(&p) {
+        let item = if layout.epoch.contains(&p) {
             read.push(UnitRead::Epoch);
             format!("UNIX_TIMESTAMP({name})")
         } else if layout.cols[p].data_type == "json" {
@@ -1545,88 +1699,14 @@ fn unit_types(layout: &Layout) -> Vec<String> {
         .collect()
 }
 
-/// `SELECT [DISTINCT] <cols>[, <alias_items>] FROM <from> [WHERE <where> [AND <extra>]]
-/// [GROUP BY <group>] [HAVING <having>] ORDER BY <cols>`: the shape a units cursor streams and the
-/// existence read of [`vanished`] asks. The order is by the unit expressions, which `SELECT DISTINCT`
-/// requires of an ORDER BY item; it costs the server nothing when the units are an index's columns,
-/// because the loose index scan answers the DISTINCT and the order in one pass. `extra` is a
-/// predicate over the same FROM clause AND-ed onto the plan's own `WHERE` (the chunk filter).
-///
-/// `alias_items` are the plan's own projection items, carried so its `GROUP BY` and `HAVING` still
-/// resolve (see [`units_alias_items`]); they are never ordered by. Where there are any, the
-/// `GROUP BY` is what folds the rows into units, so `DISTINCT` goes: it would otherwise refuse a
-/// TEXT or JSON view column, and it is the unit columns alone that the cursor reads by position.
-fn distinct_units_sql(
-    cols: &[String],
-    alias_items: &[String],
-    from: &str,
-    where_sql: Option<&str>,
-    group_sql: Option<&str>,
-    having_sql: Option<&str>,
-    extra: Option<&str>,
-) -> String {
-    let mut sql = if alias_items.is_empty() {
-        format!("SELECT DISTINCT {} FROM {}", cols.join(", "), from)
-    } else {
-        let mut items = cols.to_vec();
-        items.extend_from_slice(alias_items);
-        format!("SELECT {} FROM {}", items.join(", "), from)
-    };
-    match (where_sql, extra) {
-        (Some(w), Some(e)) => sql.push_str(&format!(" WHERE ({w}) AND ({e})")),
-        (Some(w), None) => sql.push_str(&format!(" WHERE {w}")),
-        (None, Some(e)) => sql.push_str(&format!(" WHERE {e}")),
-        (None, None) => {}
-    }
-    if let Some(g) = group_sql {
-        sql.push_str(" GROUP BY ");
-        sql.push_str(g);
-    }
-    if let Some(h) = having_sql {
-        sql.push_str(" HAVING ");
-        sql.push_str(h);
-    }
-    sql.push_str(" ORDER BY ");
-    sql.push_str(&cols.join(", "));
-    sql
-}
-
-/// The plan's own projection items to carry into a units statement, so the aliases its `GROUP BY`
-/// and `HAVING` were written against still mean something: a units statement projects the unit
-/// expressions only, and a definition that groups by a select alias (`SELECT status AS st, COUNT(*)
-/// AS n FROM orders GROUP BY st`) then names a column the server has never heard of — MariaDB and
-/// MySQL both answer `ERROR 1054 (42S22): Unknown column 'st' in 'GROUP BY'`, and the whole refresh
-/// of that view would retry the same failing statement forever. Only a grouped plan needs the
-/// carries, and only a grouped plan can afford them: its `GROUP BY` is what yields one row per unit,
-/// so the view's own aggregates ride along without adding a unit to the cursor's list. Every other
-/// plan (a filter, a window) keeps the bare unit projection and the `DISTINCT` that folds it.
-fn units_alias_items(plan: &ViewPlan) -> &[String] {
-    if plan.group_sql.is_some() {
-        &plan.projection
-    } else {
-        &[]
-    }
-}
-
 /// The statement of [`source_units`]: the plan's own unit expressions over its own FROM clause,
-/// with the plan's `WHERE`, `GROUP BY` and `HAVING`. That is all it is: the cursor answers "which
+/// with the plan's `WHERE`, `GROUP BY` and `HAVING` ([`follow::units`]). The cursor answers "which
 /// units are there", the per-unit chunk reads do the work, so refreshing a whole view is a
-/// sequence of chunks and never one collected view (R-02).
+/// sequence of chunks and never one collected view.
 pub(crate) fn units_sql(plan: &ViewPlan, layout: &Layout) -> Result<(String, Vec<UnitRead>)> {
     streamable(plan, layout)?;
-    let (cols, read) = unit_cols(plan, layout);
-    Ok((
-        distinct_units_sql(
-            &cols,
-            units_alias_items(plan),
-            &plan.from_sql,
-            plan.where_sql.as_deref(),
-            plan.group_sql.as_deref(),
-            plan.having_sql.as_deref(),
-            None,
-        ),
-        read,
-    ))
+    let sql = layout.reads.units.with_keys("");
+    Ok((sql, layout.reads.unit.clone()))
 }
 
 /// The statement of [`vanished`]: [`units_sql`] for the units of `chunk` alone, with its parameters.
@@ -1635,19 +1715,9 @@ pub(crate) fn chunk_units_sql(
     plan: &ViewPlan,
     layout: &Layout,
     chunk: &UnitChunk,
-) -> (String, Vec<Value>, Vec<UnitRead>) {
-    let (cols, read) = unit_cols(plan, layout);
+) -> (String, Vec<Value>) {
     let (filter, params) = chunk.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
-    let sql = distinct_units_sql(
-        &cols,
-        units_alias_items(plan),
-        &plan.from_sql,
-        plan.where_sql.as_deref(),
-        plan.group_sql.as_deref(),
-        plan.having_sql.as_deref(),
-        Some(&filter),
-    );
-    (sql, params, read)
+    (layout.reads.chunk_units.with_keys(&filter), params)
 }
 
 /// The unit key of one row of a units cursor ([`units_sql`], [`target_units_sql`], the existence
@@ -1930,13 +2000,13 @@ pub async fn vanished(
             )
         }
     };
-    let (sql, params, read) = chunk_units_sql(plan, layout, chunk);
+    let (sql, params) = chunk_units_sql(plan, layout, chunk);
     let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
     Metrics::add(&metrics.source_queries, 1);
     let types = unit_types(layout);
     let answers: HashSet<Key> = rows
         .into_iter()
-        .map(|r| unit_datums(&read, &types, r.unwrap()))
+        .map(|r| unit_datums(&layout.reads.unit, &types, r.unwrap()))
         .collect();
     // (Every answer that is one of the chunk's own keys settles that key: it has rows. An answer
     // that is none of them is a key the server matched to a chunk key without spelling it the same
@@ -2621,6 +2691,7 @@ pub async fn write_diff(
     w: &WriteOpts,
     metrics: &Metrics,
     began: &AtomicBool,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     if d.changed.is_empty() {
         return Ok(Applied {
@@ -2641,7 +2712,7 @@ pub async fn write_diff(
     // transaction; this arm is unreachable because the connection here is a MySQL one and the
     // pool that hands a write a `PgConn` is PR T5.
     let r = match w.kind {
-        Kind::Mysql => write_tx_mysql(conn, schema, table, layout, d, w, metrics).await,
+        Kind::Mysql => write_tx_mysql(conn, schema, table, layout, d, w, metrics, gate).await,
         Kind::Postgres => unreachable!(
             "the PostgreSQL write transaction runs on the target's own connection (PgConn::write_tx)"
         ),
@@ -2665,6 +2736,7 @@ async fn write_tx_mysql(
     d: &Diff,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let out = Applied {
         units_changed: d.changed.len() as u64,
@@ -2697,9 +2769,11 @@ async fn write_tx_mysql(
         // that keeps a unique value is moved in place between the two, and a value one unit gives
         // up is taken in a later group; without one there is one group and no moves.
         for g in d.groups() {
-            write_rows_mysql(tx, schema, table, layout, d, &g, w, metrics, &mut park)
-                .await
-                .map_err(|e| d.explain(e))?;
+            write_rows_mysql(
+                tx, schema, table, layout, d, &g, w, metrics, &mut park, gate,
+            )
+            .await
+            .map_err(|e| d.explain(e))?;
         }
     } else {
         // Keyed, one group after the other (a table without a declared UNIQUE has one group and
@@ -2716,9 +2790,11 @@ async fn write_tx_mysql(
             .row_key_for(w.kind)
             .expect("internal: rows of a by-row diff have no row key");
         for g in d.groups() {
-            write_group_mysql(tx, schema, table, layout, key, &g, w, metrics, &mut park)
-                .await
-                .map_err(|e| d.explain(e))?;
+            write_group_mysql(
+                tx, schema, table, layout, key, &g, w, metrics, &mut park, gate,
+            )
+            .await
+            .map_err(|e| d.explain(e))?;
         }
     }
     // #661 (see [`defer`]): the writes the target refused for a value another row of this chunk
@@ -2728,7 +2804,7 @@ async fn write_tx_mysql(
     // the write met before #661, with the cycle the plan named attached to it (#650).
     if !park.empty() {
         let key = (!d.by_unit).then(|| layout.row_key_for(w.kind)).flatten();
-        flush_parked_mysql(tx, schema, table, layout, key, w, metrics, &mut park)
+        flush_parked_mysql(tx, schema, table, layout, key, w, metrics, &mut park, gate)
             .await
             .map_err(|e| d.explain(e))?;
     }
@@ -2749,6 +2825,7 @@ async fn write_rows_mysql(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     insert_rows_each(
         tx,
@@ -2760,9 +2837,10 @@ async fn write_rows_mysql(
         false,
         metrics,
         Some(park),
+        gate,
     )
     .await?;
-    move_rows_exact(tx, schema, table, layout, g.moves, metrics, park).await?;
+    move_rows_exact(tx, schema, table, layout, g.moves, metrics, park, gate).await?;
     if !g.delete_rows.is_empty() {
         let plan = row_deletes(layout, w, g.delete_rows);
         // The cost line per chunk: the row-value deletes are the price of the order, and
@@ -2775,7 +2853,7 @@ async fn write_rows_mysql(
             rows = d.deleted_rows,
             "keyless chunk: row-value deletes after the inserts"
         );
-        delete_rows_exact(tx, schema, table, layout, &plan, metrics).await?;
+        delete_rows_exact(tx, schema, table, layout, &plan, metrics, gate).await?;
     }
     Ok(())
 }
@@ -2797,6 +2875,7 @@ async fn move_rows_exact(
     moves: &[Move],
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<usize> {
     let mut wrote = 0;
     if moves.is_empty() {
@@ -2830,6 +2909,7 @@ async fn move_rows_exact(
                 q(table)
             ),
             params,
+            gate,
         )
         .await;
         Metrics::add(&metrics.mv_queries, 1);
@@ -2857,6 +2937,7 @@ async fn write_group_mysql(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     delete_keys(
         tx,
@@ -2868,6 +2949,7 @@ async fn write_group_mysql(
         w.kind,
         w,
         metrics,
+        gate,
     )
     .await?;
     insert_rows_each(
@@ -2880,6 +2962,7 @@ async fn write_group_mysql(
         true,
         metrics,
         Some(park),
+        gate,
     )
     .await?;
     // #278, #463 (a declared UNIQUE only; empty otherwise, so no statement): a row whose key the
@@ -2893,9 +2976,23 @@ async fn write_group_mysql(
     // was freed by an earlier group ([`order`], #650). A key new only by its bytes, which the
     // table holds under a collation-equal spelling, is refused on the row's own key and goes back
     // to the upsert ([`insert_new_rows`], #469).
-    insert_new_rows(tx, schema, table, layout, g.inserts_new, w, metrics, park).await?;
+    insert_new_rows(
+        tx,
+        schema,
+        table,
+        layout,
+        g.inserts_new,
+        w,
+        metrics,
+        park,
+        gate,
+    )
+    .await?;
     // #650: a re-keyed row, moved in place after its unit's inserts and before its vanished keys.
-    move_rows(tx, schema, table, layout, key, g.moves, w, metrics, park).await?;
+    move_rows(
+        tx, schema, table, layout, key, g.moves, w, metrics, park, gate,
+    )
+    .await?;
     delete_vanished_keys(
         tx,
         schema,
@@ -2906,6 +3003,7 @@ async fn write_group_mysql(
         w.kind,
         w,
         metrics,
+        gate,
     )
     .await
 }
@@ -2934,6 +3032,7 @@ async fn move_rows(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<usize> {
     let mut wrote = 0;
     if moves.is_empty() {
@@ -2966,6 +3065,7 @@ async fn move_rows(
                 q(table)
             ),
             params,
+            gate,
         )
         .await;
         Metrics::add(&metrics.mv_queries, 1);
@@ -2986,6 +3086,7 @@ async fn move_rows(
                     true,
                     metrics,
                     Some(park),
+                    gate,
                 )
                 .await?;
                 delete_vanished_keys(
@@ -2998,6 +3099,7 @@ async fn move_rows(
                     w.kind,
                     w,
                     metrics,
+                    gate,
                 )
                 .await?;
                 wrote += 1;
@@ -3027,6 +3129,7 @@ async fn flush_parked_mysql(
     w: &WriteOpts,
     metrics: &Metrics,
     park: &mut defer::Parked<'_>,
+    gate: Gate<'_>,
 ) -> Result<()> {
     while !park.empty() {
         let mut wrote = 0usize;
@@ -3043,6 +3146,7 @@ async fn flush_parked_mysql(
                     w,
                     true,
                     metrics,
+                    gate,
                 )
                 .await
                 .map(|()| true),
@@ -3056,6 +3160,7 @@ async fn flush_parked_mysql(
                         w,
                         false,
                         metrics,
+                        gate,
                     )
                     .await
                     {
@@ -3073,6 +3178,7 @@ async fn flush_parked_mysql(
                                 true,
                                 metrics,
                                 Some(park),
+                                gate,
                             )
                             .await
                             .map(|()| true)
@@ -3091,6 +3197,7 @@ async fn flush_parked_mysql(
                         w,
                         metrics,
                         park,
+                        gate,
                     )
                     .await
                     .map(|n| n > 0),
@@ -3102,6 +3209,7 @@ async fn flush_parked_mysql(
                         std::slice::from_ref(m),
                         metrics,
                         park,
+                        gate,
                     )
                     .await
                     .map(|n| n > 0),
@@ -3138,6 +3246,7 @@ pub async fn apply_prepared(
     new: &Prepared,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let old = read_old(conn, schema, table, layout, w.kind, chunk, metrics).await?;
     let d = diff(layout, old, new);
@@ -3150,6 +3259,7 @@ pub async fn apply_prepared(
         w,
         metrics,
         &AtomicBool::new(false),
+        gate,
     )
     .await
 }
@@ -3166,9 +3276,10 @@ pub async fn apply(
     new_rows: &[Vec<Value>],
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     let new = prepare(layout, new_rows.to_vec());
-    apply_prepared(conn, schema, table, layout, chunk, &new, w, metrics).await
+    apply_prepared(conn, schema, table, layout, chunk, &new, w, metrics, gate).await
 }
 
 /// [`apply_prepared`] on a target connection of either family (the unsupervised refresh, M-02):
@@ -3186,10 +3297,11 @@ pub async fn apply_prepared_on(
     new: &Prepared,
     w: &WriteOpts,
     metrics: &Metrics,
+    gate: Gate<'_>,
 ) -> Result<Applied> {
     match conn {
         crate::target::Conn::Mysql(c) => {
-            apply_prepared(c, schema, table, layout, chunk, new, w, metrics).await
+            apply_prepared(c, schema, table, layout, chunk, new, w, metrics, gate).await
         }
         crate::target::Conn::Postgres(c) => {
             let old = c.read_old(schema, table, layout, chunk, metrics).await?;
@@ -3209,6 +3321,7 @@ pub async fn apply_prepared_on(
                 w,
                 metrics,
                 &AtomicBool::new(false),
+                gate,
             )
             .await
         }
@@ -3264,6 +3377,7 @@ mod tests {
             primary,
             lineage: Vec::new(),
             epoch: Vec::new(),
+            reads: Default::default(),
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
@@ -3309,6 +3423,13 @@ mod tests {
         plan(&parse_definition(sql).unwrap(), "db", &tables).unwrap()
     }
 
+    /// `l` with the reads of `p`.
+    fn finished(l: &Layout, p: &ViewPlan) -> Layout {
+        let mut l = l.clone();
+        l.finish(p);
+        l
+    }
+
     /// TIMESTAMP columns are read as `UNIX_TIMESTAMP` of their own expressions, in front of the
     /// plan's select list (never through a derived table), and the epochs replace the values.
     #[test]
@@ -3320,24 +3441,16 @@ mod tests {
             col("mx", "timestamp", "timestamp(6)", None),
             col("n", "bigint", "bigint", None),
         ];
-        let epoch = epoch_exprs(&p, &cols, 3, &[]);
-        assert_eq!(
-            epoch,
-            vec![(
-                1,
-                crate::dialect::mysql::item_expr(&p.projection[1]).to_string()
-            )]
-        );
-        assert!(epoch[0].1.starts_with("MAX(") && !epoch[0].1.contains(" AS "));
         let mut l = layout(cols, 3, vec![0], true);
-        l.epoch = epoch;
+        l.epoch = epoch_cols(&p, &l.cols, &[]);
+        l.finish(&p);
+        assert_eq!(l.epoch, vec![1]);
         let plain = p.select_sql(&[], Some("(g) IN (1)"));
-        let sql = l.source_sql(&p, Some("(g) IN (1)"));
+        let sql = l.source_sql(Some("(g) IN (1)"));
         assert_eq!(
             sql,
             format!(
-                "SELECT UNIX_TIMESTAMP({}) AS `_lv_ts0`, {}",
-                l.epoch[0].1,
+                "SELECT UNIX_TIMESTAMP(MAX(ts)) AS `_lv_ts0`, {}",
                 plain.strip_prefix("SELECT ").unwrap()
             )
         );
@@ -3381,26 +3494,20 @@ mod tests {
             col("n", "bigint", "bigint", None),
             col("_lv_u0", "timestamp", "timestamp(6)", None),
         ];
-        assert_eq!(
-            epoch_exprs(&p, &cols, 1, &[0]),
-            vec![(1, p.unit_exprs[0].clone())]
-        );
+        assert_eq!(epoch_cols(&p, &cols, &[0]), vec![1]);
         let p = ev_plan("CREATE VIEW v AS SELECT id, ts FROM ev");
         let cols = vec![
             col("id", "int", "int", None),
             col("ts", "timestamp", "timestamp(6)", None),
         ];
-        assert_eq!(
-            epoch_exprs(&p, &cols, 2, &[]),
-            vec![(1, p.projection[1].clone())]
-        );
+        assert_eq!(epoch_cols(&p, &cols, &[]), vec![1]);
         // A TIMESTAMP lineage column has no known expression: no epochs at all.
         let cols = vec![
             col("id", "int", "int", None),
             col("ts", "timestamp", "timestamp(6)", None),
             col("_lv_a1_pk0", "timestamp", "timestamp", None),
         ];
-        assert!(epoch_exprs(&p, &cols, 2, &[]).is_empty());
+        assert!(epoch_cols(&p, &cols, &[]).is_empty());
     }
 
     /// The family branch of the first build read (PR S3b): the MySQL arm is `source_sql`
@@ -3421,12 +3528,13 @@ mod tests {
             col("n", "bigint", "bigint", None),
         ];
         let mut l = layout(cols, 3, vec![0], true);
-        l.epoch = epoch_exprs(&p, &l.cols, 3, &[]);
+        l.epoch = epoch_cols(&p, &l.cols, &[]);
+        l.finish(&p);
         assert!(!l.epoch.is_empty(), "the fixture carries epochs");
         assert_eq!(
             l.source_sql_family(crate::dialect::Family::Mysql, &p, Some("(g) IN (1)"))
                 .unwrap(),
-            l.source_sql(&p, Some("(g) IN (1)"))
+            l.source_sql(Some("(g) IN (1)"))
         );
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
@@ -3448,19 +3556,17 @@ mod tests {
         ];
         let l = layout(cols, 2, vec![0], true);
         assert!(
-            crate::dialect::source_select(
-                crate::dialect::Family::Postgres,
-                &p.select_sql(&[], None),
-                &[]
-            )
-            .is_err(),
+            crate::dialect::postgres::source_select(&p.select_sql(&[], None), &[]).is_err(),
             "the plan's text carries an item with no name of its own"
         );
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
         assert!(
-            pg.contains(&format!("({})::text AS \"expr\"", p.projection[1])),
+            pg.contains(&format!(
+                "({})::text AS \"expr\"",
+                p.clauses().projection[1]
+            )),
             "the layout names the item the plan left nameless: {pg}"
         );
     }
@@ -3706,7 +3812,7 @@ mod tests {
         assert!(l
             .create_sql(Kind::Mysql, "s", "t")
             .contains("PRIMARY KEY (`ts`)"));
-        l.epoch = vec![(0, "ts".into())];
+        l.epoch = vec![0];
         assert_eq!(l.row_key(), Some(&[0][..]));
         // No identity: no row key.
         let l = layout(vec![col("v", "int", "int", None)], 1, vec![], false);
@@ -5405,17 +5511,18 @@ mod tests {
             vec![0],
             true,
         );
-        let (sql, read) = units_sql(&p, &l).unwrap();
+        let (sql, read) = units_sql(&p, &finished(&l, &p)).unwrap();
         assert_eq!(read, vec![UnitRead::Raw]);
         assert!(
             sql.starts_with(&format!(
                 "SELECT DISTINCT {} FROM {}",
-                p.unit_exprs[0], p.from_sql
+                p.unit_exprs[0],
+                p.clauses().from_sql
             )),
             "{sql}"
         );
         assert!(
-            sql.contains(&format!("WHERE {}", p.where_sql.clone().unwrap())),
+            sql.contains(&format!("WHERE {}", p.clauses().where_sql.clone().unwrap())),
             "the plan's own filter: {sql}"
         );
         // (The order is the select list: `SELECT DISTINCT` rejects an ORDER BY item it lacks.)
@@ -5445,7 +5552,7 @@ mod tests {
             vec![0],
             true,
         );
-        let (sql, read) = units_sql(&p, &l).unwrap();
+        let (sql, read) = units_sql(&p, &finished(&l, &p)).unwrap();
         assert_eq!(read, vec![UnitRead::Raw]);
         // The unit columns lead — the cursor reads them by position — and the plan's own items ride
         // along, so a `GROUP BY` or `HAVING` that names one of their aliases still resolves. The
@@ -5453,7 +5560,9 @@ mod tests {
         assert!(
             sql.starts_with(&format!(
                 "SELECT {}, {}, {} FROM",
-                p.unit_exprs[0], p.projection[0], p.projection[1]
+                p.unit_exprs[0],
+                p.clauses().projection[0],
+                p.clauses().projection[1]
             )),
             "{sql}"
         );
@@ -5474,7 +5583,11 @@ mod tests {
     fn the_units_statement_defines_the_aliases_its_group_by_names() {
         let p = ev_plan("CREATE VIEW v AS SELECT g AS k, COUNT(*) AS n FROM ev GROUP BY k");
         assert!(p.is_incremental(), "{:?}", p.mode);
-        assert!(p.having_sql.is_none(), "{:?}", p.having_sql);
+        assert!(
+            p.clauses().having_sql.is_none(),
+            "{:?}",
+            p.clauses().having_sql
+        );
         let l = layout(
             vec![
                 col("k", "int", "int", None),
@@ -5484,11 +5597,11 @@ mod tests {
             vec![0],
             true,
         );
-        let (sql, read) = units_sql(&p, &l).unwrap();
+        let (sql, read) = units_sql(&p, &finished(&l, &p)).unwrap();
         assert_eq!(read, vec![UnitRead::Raw]);
         // (The definition's own `GROUP BY` is what the server sees: the alias, as written.)
         assert!(sql.contains("GROUP BY k"), "{sql}");
-        for item in &p.projection {
+        for item in &p.clauses().projection {
             assert!(
                 sql.contains(item),
                 "the alias `{item}` is undefined in {sql}"
@@ -5520,8 +5633,8 @@ mod tests {
             vec![0],
             true,
         );
-        l.epoch = vec![(0, p.unit_exprs[0].clone())];
-        let (sql, read) = units_sql(&p, &l).unwrap();
+        l.epoch = vec![0];
+        let (sql, read) = units_sql(&p, &finished(&l, &p)).unwrap();
         assert_eq!(read, vec![UnitRead::Epoch]);
         assert!(
             sql.contains(&format!("UNIX_TIMESTAMP({})", p.unit_exprs[0])),
@@ -5558,7 +5671,7 @@ mod tests {
             vec![0],
             true,
         );
-        let (sql, read) = units_sql(&p, &l).unwrap();
+        let (sql, read) = units_sql(&p, &finished(&l, &p)).unwrap();
         assert_eq!(read, vec![UnitRead::Json]);
         assert!(
             sql.contains(&format!("CAST({} AS CHAR)", p.unit_exprs[0])),
@@ -5579,7 +5692,11 @@ mod tests {
         // The GLOBAL view: one row, no unit.
         let p = ev_plan("CREATE VIEW v AS SELECT COUNT(*) AS n FROM ev");
         let l = layout(vec![col("n", "bigint", "bigint", None)], 1, vec![], true);
-        assert!(units_sql(&p, &l).is_err(), "no unit: {:?}", p.mode);
+        assert!(
+            units_sql(&p, &finished(&l, &p)).is_err(),
+            "no unit: {:?}",
+            p.mode
+        );
         // A top-N: its rows are the first N, not every unit; a chunk of a wider unit list would
         // delete the rows the view keeps.
         let p = ev_plan("CREATE VIEW v AS SELECT id, g FROM ev ORDER BY g LIMIT 5");
@@ -5589,7 +5706,11 @@ mod tests {
             vec![0],
             true,
         );
-        assert!(units_sql(&p, &l).is_err(), "top-N: {:?}", p.mode);
+        assert!(
+            units_sql(&p, &finished(&l, &p)).is_err(),
+            "top-N: {:?}",
+            p.mode
+        );
         // A layout that is not the plan's.
         let p = ev_plan("CREATE VIEW v AS SELECT id, g FROM ev");
         let l = layout(
@@ -5598,7 +5719,10 @@ mod tests {
             vec![0, 1],
             true,
         );
-        assert!(units_sql(&p, &l).is_err(), "two units for one expression");
+        assert!(
+            units_sql(&p, &finished(&l, &p)).is_err(),
+            "two units for one expression"
+        );
     }
 
     /// A chunk is a chunk filter: at least one key, at most what its parameters allow.
@@ -5661,7 +5785,7 @@ mod tests {
             vec![0],
             true,
         );
-        l.epoch = vec![(0, "`g`".to_string())];
+        l.epoch = vec![0];
         let (sql, read) = target_units_sql(&l, "db", "v_mv");
         assert_eq!(read, vec![UnitRead::Epoch]);
         assert!(
@@ -5685,9 +5809,6 @@ mod tests {
         );
     }
 
-    /// The vanished-unit read is the units cursor with the chunk's filter AND-ed onto the plan's
-    /// own `WHERE`: the plan's FROM clause and nothing else, its `GROUP BY` and `HAVING` kept (a
-    /// unit the grouped result drops has no rows in the view), the keys only.
     /// The `HAVING` bail in [`streamable`] is the only thing keeping a HAVING-ed window plan off the
     /// unit cursors, so it is tested rather than promised — and tested on BOTH sides, because a refusal
     /// that also refuses everything else would "protect" the sweep by quietly disabling it.
@@ -5705,12 +5826,12 @@ mod tests {
         // names a column the server never heard of).
         //
         // The window is the NAMED form (`WINDOW w AS (…)`) because that is the shape the sweep's window
-        // class is: `ViewPlan::window_sql` is filled from `select.named_window` alone
-        // (`analyze/build.rs`), and `window_sql.is_some()` is what the sweep's window rules read
-        // (`engine::sweep.rs`). An inline `OVER (…)` plan is `Mode::Grouped` as well but carries
-        // `window_sql = None`, so twins written that way would exercise a plan the sweep never
-        // classifies as windowed — the first draft of this test did exactly that. And `HAVING` is
-        // spelled BEFORE the `WINDOW` clause, which is SQL's clause order and sqlparser's: spelling it
+        // class is: the plan's `window_sql` (its `Clauses`, printed from `select.named_window` alone)
+        // is what the sweep's window rules read (`engine::sweep.rs`, through `named_windows`). An
+        // inline `OVER (…)` plan is `Mode::Grouped` as well but carries `window_sql = None`, so twins
+        // written that way would exercise a plan the sweep never classifies as windowed — the first
+        // draft of this test did exactly that. And `HAVING` is spelled BEFORE the `WINDOW` clause,
+        // which is SQL's clause order and sqlparser's: spelling it
         // `… WINDOW w AS (…) HAVING …` dies in the parser ("unexpected `HAVING` after the end of the
         // SELECT statement"), which would have tested the tokenizer instead of the bail.
         let without = ev_plan(
@@ -5739,21 +5860,21 @@ mod tests {
                 matches!(p.mode, Mode::Grouped),
                 "{name}: not the grouped-window class the bail guards: mode={:?} having={:?} window={:?}, unit_exprs={}",
                 p.mode,
-                p.having_sql,
-                p.window_sql,
+                p.clauses().having_sql,
+                p.clauses().window_sql,
                 p.unit_exprs.len()
             );
             assert!(
-                p.window_sql.is_some() && !p.unit_exprs.is_empty(),
+                p.named_windows() && !p.unit_exprs.is_empty(),
                 "{name}: a window plan with a unit was expected: window={:?} unit_exprs={}",
-                p.window_sql,
+                p.clauses().window_sql,
                 p.unit_exprs.len()
             );
         }
         assert!(
-            without.having_sql.is_none(),
+            without.clauses().having_sql.is_none(),
             "the accepted twin must carry no HAVING: {:?}",
-            without.having_sql
+            without.clauses().having_sql
         );
         let ok = streamable(&without, &lay(&without));
         assert!(
@@ -5774,8 +5895,8 @@ mod tests {
              a chunk does not contain, so a units statement its own HAVING narrows makes the target \
              LOSE the rows of the partitions it dropped. mode={:?} having={:?} window={:?}",
             with.mode,
-            with.having_sql,
-            with.window_sql
+            with.clauses().having_sql,
+            with.clauses().window_sql
         );
         assert!(
             why.contains("HAVING"),
@@ -5783,6 +5904,9 @@ mod tests {
         );
     }
 
+    /// The vanished-unit read is the units cursor with the chunk's filter AND-ed onto the plan's
+    /// own `WHERE`: the plan's FROM clause and nothing else, its `GROUP BY` and `HAVING` kept (a
+    /// unit the grouped result drops has no rows in the view), the keys only.
     #[test]
     fn the_vanished_read_is_the_units_cursor_plus_the_chunk_filter() {
         let p = ev_plan(
@@ -5799,19 +5923,12 @@ mod tests {
             vec![0],
             true,
         );
-        let (cols, read) = unit_cols(&p, &l);
-        assert_eq!(read, vec![UnitRead::Raw]);
+        let l = finished(&l, &p);
+        assert_eq!(l.reads.unit, vec![UnitRead::Raw]);
+        let cols = &p.unit_exprs;
         let build = |c: &UnitChunk| {
-            let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
-            let sql = distinct_units_sql(
-                &cols,
-                units_alias_items(&p),
-                &p.from_sql,
-                p.where_sql.as_deref(),
-                p.group_sql.as_deref(),
-                p.having_sql.as_deref(),
-                Some(&f),
-            );
+            let (f, _) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
+            let (sql, ps) = chunk_units_sql(&p, &l, c);
             (sql, f, ps)
         };
         // The integer fast path: literals, no parameters, and one bounded index lookup per unit.
@@ -5820,14 +5937,17 @@ mod tests {
         assert!(
             sql.starts_with(&format!(
                 "SELECT {}, {}, {} FROM {}",
-                cols[0], p.projection[0], p.projection[1], p.from_sql
+                cols[0],
+                p.clauses().projection[0],
+                p.clauses().projection[1],
+                p.clauses().from_sql
             )),
             "{sql}"
         );
         assert!(
             sql.contains(&format!(
                 "WHERE ({}) AND ({})",
-                p.where_sql.clone().unwrap(),
+                p.clauses().where_sql.clone().unwrap(),
                 f
             )),
             "the plan's filter and the chunk's, neither alone: {sql}"
@@ -5849,7 +5969,7 @@ mod tests {
         assert!(
             sql.contains(&format!(
                 "WHERE ({}) AND ({})",
-                p.where_sql.clone().unwrap(),
+                p.clauses().where_sql.clone().unwrap(),
                 f
             )),
             "{sql}"

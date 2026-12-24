@@ -1062,21 +1062,33 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" pxc-tests.log || { echo "::error::$t did not run and pass on pxc84-1"; exit 1; }
           done
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # `lose node 1 and resume the engine on node 2 (pxc84)` step. No engine can start against
-      # this family at all: PXC 8.4's default pxc_strict_mode=ENFORCING rejects the leadership
-      # lock's GET_LOCK (src/coord.rs) with ERROR 1105 (measured 2026-12-05T00:25Z, engine log
-      # tmp/out/test-logs/lvt_fail_pxc_mafohd/engineproc-pxc84-1.log) -- issue #569. The fix is
-      # twofold: the family needs --pxc-strict-mode=PERMISSIVE (a ready draft for lv-devops at
-      # tmp/out/lv-worker-gtid-f/docs-draft-compose-pxc-strict.md) and the product ruling on the
-      # lock backend for stock PXC follows in #569. This step returns together with that compose
-      # line; the scenario in tests/failover_source.rs stays and skips without the role's DSN.
-      # Restored below gated off with `if: false` (#569): the leg is blocked by that
-      # issue, not passing -- but the filter must stay visible in this job, because the
-      # manifest audit of 'build test binaries' reads the filters a job holds to decide
-      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
-      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
-      # those units selects them"). Uncommenting is one line when the issue lands.
+      # #569: PXC's default pxc_strict_mode=ENFORCING refuses GET_LOCK (ERROR 1105), and
+      # leadership is then a lease on the instance's _lazyview_status row (src/coord.rs). Two
+      # instances with one LAZYVIEW_INSTANCE_ID on pxc84-1: one leads, the other stands by
+      # without moving the epoch; a killed leader's lease runs out and a stopped one's is given
+      # back, and the standby takes over each time.
+      - name: one lease, two instances (pxc84)
+        timeout-minutes: 10
+        env:
+          LAZYVIEW_TEST_DSNS: pxc84=mysql://lv:lv@127.0.0.1:33611/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_pxc_lease_standby"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_pxc_lease_standby 2>&1 | tee lease-pxc-tests.log
+          grep -q "^test failover_pxc_lease_standby \.\.\." lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
+          grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
+      # The family runs PXC's default pxc_strict_mode=ENFORCING on purpose; do not relax it to
+      # PERMISSIVE. ENFORCING refuses the leadership lock's GET_LOCK with ERROR 1105, and since
+      # #569 the engine skips the named lock and holds leadership by the fencing epoch alone
+      # (src/coord.rs). This step still cannot pass, for a second reason: ENFORCING also sets
+      # sql_require_primary_key=ON, so the keyless view v_join cannot get a table (ERROR 3750,
+      # measured 2026-12-21, tmp/out/lv-worker-ha-pxc-lock/run1/live/pxc84-tests.log) -- issue
+      # #945. The step is gated off with `if: false` until that issue lands, not removed:
+      # the manifest audit of 'build test binaries' reads the filters a job holds to decide
+      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step hid
+      # the pairing (run 47493182175). Turning it back on is one line.
       - name: lose node 1 and resume the engine on node 2 (pxc84)
         if: false
         timeout-minutes: 15
@@ -1537,6 +1549,13 @@ jobs:
         # deltas, and that the below-bar ::warning:: guards the COMBINED figure alone (the owner's 90 % bar of
         # 2026-11-05 was measured on that shape). Fixtures only: no cargo, no llvm, no servers.
         run: scripts/coverage.sh --self-test
+      - name: coverage artifact download self-test
+        # scripts/ci-cov-artifact.sh downloads the cov-bins artifact every coverage.yml job needs, with a
+        # bounded retry loop (run 50786589354: both 5-minute actions/download-artifact steps timed out on
+        # the 1.34 GiB artifact). Its contract is the one nothing else tests: exactly three attempts, a
+        # growing pause between them, success on any attempt, and a loud ::error:: after the third failure.
+        # Fixtures only: no network, no GitHub.
+        run: scripts/ci-cov-artifact.sh --self-test
       - name: throughput-check.sh self-test
         # scripts/throughput-check.sh publishes the nightly throughput table (nightly.yml's `throughput`
         # job) that docs/performance.md cites, and its own contract is the one nothing else tests: the
@@ -1822,6 +1841,196 @@ jobs:
             exit 1
           fi
           echo "skip guard: $(echo "$logs" | wc -l) log(s), no SKIP line and no ignored test"
+
+  golden-plans:
+    # The golden plan-equivalence check (PR0): the plans are GENERATED, never committed (owner
+    # 2026-12-20: "if generated, can we commit generator instead?"). This job runs the corpus
+    # command — the golden_plan_corpus_dump test of the lib test binary, in dump mode
+    # (src/analyzer/tests/golden_plans.rs) — at the merge base with main and at this head, and
+    # diffs the two printings: same plans green; different plans RED with the first lines and the
+    # count in the job summary, unless the PR carries the `plans-change` label (owner: a planned
+    # change is a reviewed diff, and the label is how the author says so). Both sides render the
+    # HEAD's corpus: the corpus is extracted by scripts/extract-golden-corpus.py into the job's
+    # own output dir (gp/corpus/), never committed; the base side is the base's planner over the
+    # head's corpus, so the diff is pure planner drift. A push to main compares with NOTHING
+    # (the choice, since a push has no base to compare with): the pushed commit IS the base the
+    # next PR compares against, so the push generates its plans and writes them to the plans
+    # cache. Caching (owner 2026-12-20: "ci can keep caching"): the base's generated plans live
+    # in actions/cache under `golden-plans-<base sha>-<hash of the generator>`
+    # (gp/tool/scripts/golden-plans.sh key), so a pull request normally generates ONLY its own side — the
+    # head's binary is this run's `test-bins` artifact and the base's plans are a cache hit, no
+    # compile in the job at all; a cache miss builds the base tree's lib test binary, the one
+    # compile this job may ever do. The head-side generation prints its seconds per family (the
+    # owner asked for the cost to be measurable: it goes to the job log and the summary). Locally,
+    # scripts/golden-plans-local-diff.sh does the same against origin/main before a push.
+    name: golden plans
+    needs: [scope, build-tests]
+    # The shape of `unit tests`: not part of the #647 base group and no `base_covered` clause —
+    # this job downloads THIS run's `test-bins` artifact, so a run that builds must run it.
+    if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.covered != 'true' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
+    runs-on: ubuntu-24.04
+    # The script is loaded from gp/tool (the workflow commit), while its code-tree arguments stay
+    # rooted at the PR head checkout. This matters for PRs whose head predates #874.
+    env:
+      GOLDEN_PLANS_TREE: ${{ github.workspace }}
+    # The hit path is minutes (one artifact download + four dump runs). The 40-min bound is the
+    # miss path: one cargo test --lib build (rust-cache warm ~5-10 min, cold ~15-20). It is a
+    # hang guard, not an expected time.
+    timeout-minutes: 40
+    steps:
+      - name: docs-only run
+        if: needs.scope.outputs.code != 'true'
+        run: 'echo "docs-only pull request: no code, the plans cannot have moved, nothing to compare (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.scope.outputs.code == 'true'
+        with:
+          persist-credentials: false
+          # the PR's own head (not the merge ref): the head side must be the PR's code. Full
+          # history for a pull request / dispatch run, because the base is the MERGE BASE with
+          # main (git merge-base below); a push needs neither.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
+      - name: checkout the workflow's golden-plans tooling
+        # The code checkout above can be older than #874 and have none of these scripts. Load the
+        # tools from this workflow's own commit (the PR merge ref on pull_request), not from HEAD.
+        if: needs.scope.outputs.code == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: gp/tool
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: extract the corpus
+        # The corpus is GENERATED OUTPUT, never committed (owner 2026-12-20). The extractor
+        # scans the suites' own sources (VIEW_CORPUS plus every static case(...)/ViewSpec::new
+        # definition and CREATE TABLE literal) and writes corpus.tsv and catalog.tsv into the
+        # job's own output dir (gp/corpus/). The lib test binary reads them through
+        # LAZYVIEW_GOLDEN_CORPUS_DIR.
+        if: needs.scope.outputs.code == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p gp/corpus
+          gp/tool/scripts/golden-plans.sh extract . gp/corpus
+      - name: the plans-cache key
+        if: needs.scope.outputs.code == 'true'
+        id: keys
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            base=$GITHUB_SHA   # a push has no base to compare (job header): it CACHES its own plans
+          else
+            base=$(git merge-base origin/main HEAD)
+          fi
+          key=$(gp/tool/scripts/golden-plans.sh key "$base")
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "base commit \`$base\`, plans-cache key \`$key\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: the base's plans (cached)
+        # The base side of the diff, when a main run (or a re-run of this PR) already generated it.
+        if: needs.scope.outputs.code == 'true' && github.event_name != 'push'
+        id: base-plans
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: gp/base
+          key: ${{ steps.keys.outputs.key }}
+      - name: rust ${{ env.RUST_TOOLCHAIN }} (the base build, cache miss only)
+        if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
+        with:
+          shared-key: integration
+          workspaces: gp/build-tree
+          # build-tests stays the ONE writer of the shared cache (its step says so); this job only
+          # reads it, so the base build never tramples the integration one.
+          save-if: false
+      - name: "generate the base's plans (cache miss: the base's planner over the head's corpus)"
+        # `base-tree` = the base's whole tree (git archive) with the head's command overlaid
+        # (golden_plans.rs): the base's planner, the head's corpus, the head's command. The
+        # corpus was extracted by the `extract the corpus` step into gp/corpus/. When the command
+        # no longer compiles against the base the planner internals moved — a planned command
+        # change: with `plans-change` this step reports and passes (no comparison is possible),
+        # without it the job is red.
+        if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
+        env:
+          PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          drift() {
+            echo "::warning::the base's tree does not build the head's command: the planner internals moved, and with them what the command can compile against — no comparison is possible"
+            echo "- the base tree does not build the command (planner internals drifted): no comparison possible; the \`plans-change\` label was taken as saying this is planned" >> "$GITHUB_STEP_SUMMARY"
+          }
+          gp/tool/scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
+            || { [ "$PLANS_CHANGE" = 1 ] || exit 1; drift; exit 0; }
+          if ! exe=$(gp/tool/scripts/golden-plans.sh build gp/build-tree); then
+            # cargo's own error is already in the log (build writes it to build.err and the ::error::
+            # line). Without the label this is red: a command that does not compile against the base
+            # is exactly the drift an unlabelled PR must not carry.
+            [ "$PLANS_CHANGE" = 1 ] || exit 1
+            drift
+            exit 0
+          fi
+          chmod +x "$exe"
+          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
+            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: get the test binaries (built once by build-tests)
+        # The head side needs no compile: same artifact `unit tests` runs, same bounded-retry pair
+        # (the #532 rule: the download bound sits below the job timeout so a stall reaches the retry).
+        if: needs.scope.outputs.code == 'true'
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins
+          path: ci-bins-tar
+      - name: get the test binaries (built once by build-tests) (retry)
+        if: needs.scope.outputs.code == 'true' && steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins
+          path: ci-bins-tar
+      - name: generate the head's plans
+        if: needs.scope.outputs.code == 'true'
+        run: |
+          set -euo pipefail
+          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
+          chmod +x ci-bins/deps/* ci-bins/lazyview
+          exe=$(awk -F'\t' '$1 == "lib" { print $2 }' ci-bins/ci-manifest.tsv)
+          { [ -n "$exe" ] && [ -x "$exe" ]; } \
+            || { echo "::error::no lib test binary in ci-bins/ci-manifest.tsv (suite 'lib')" >&2; exit 1; }
+          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
+            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: same plans at the base and at the head
+        # The check. A push to main never lands here (job header: nothing to compare); a
+        # workflow_dispatch compares against its merge base, like a pull request.
+        if: needs.scope.outputs.code == 'true' && github.event_name != 'push'
+        env:
+          PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
+        run: gp/tool/scripts/golden-plans.sh compare gp/base gp/head
+      - name: cache the generated base plans (miss)
+        # Only re-runs of THIS PR read a pull-request-scoped entry — which is exactly the point:
+        # a retry after an unrelated failure does not pay for the base build twice.
+        if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: gp/base
+          key: ${{ steps.keys.outputs.key }}
+      - name: cache this commit's plans (the base every later PR reads)
+        # Written from main, so pull requests may restore it (cache restore crosses from the
+        # default branch; writes never cross into it).
+        if: needs.scope.outputs.code == 'true' && github.event_name == 'push'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: gp/head
+          key: ${{ steps.keys.outputs.key }}
 
   deny:
     name: "supply-chain (cargo-deny: advisories + licenses)"
@@ -2504,17 +2713,16 @@ jobs:
         #   m1_kill_with_a_mysql_and_a_postgresql_.. -> the postgres-target job, step "recovery
         #                                              kill on a PostgreSQL target" (pg17 next to
         #                                              mysql84, REQUIRE_PG=1)
-        # harness_selftest's selftest_multi_skip_probe is a child-only fixture (tests/harness-children.txt,
-        # #422): scripts/ci-run-binaries.sh passes it a `--skip selftest_multi_skip_probe` in EVERY tier,
-        # so the script below never names it -- its filter list comes from scripts/ci-cells.sh --skips,
-        # which leaves the child legs out by design. Its parent selftest_multi_skip_or_fail starts it
-        # with --ignored under a controlled environment and asserts on its output (bailing if it ever
-        # runs against servers), so it must stay #[ignore]d and outside this shard's subject.
-        # Filtering it out is a subject filter, not an allowlist: libtest counts a test as ignored only
+        # harness_selftest's child-only fixtures (tests/harness-children.txt, #422): scripts/ci-run-binaries.sh
+        # passes each one a `--skip` in EVERY tier, so the script below never names them -- its filter
+        # list comes from scripts/ci-cells.sh --skips, which leaves the child legs out by design. Their
+        # parents start them with --ignored under controlled environments and assert on their output,
+        # so they must stay #[ignore]d and outside this shard's subject.
+        # Filtering them out is a subject filter, not an allowlist: libtest counts a test as ignored only
         # when the run's filters select it, so the summary the job's skip guard reads says 0 ignored.
-        # It names that ONE test by full name on purpose: the other 22 selftest_* tests of
-        # harness_selftest (the harness's own schema/oracle/engineproc/percentile tests) run for real
-        # in this cell, and a broader `--skip selftest_` would quietly drop them with the probe.
+        # They are named by full name on purpose: the other selftest_* tests of harness_selftest (the
+        # harness's own schema/oracle/engineproc/percentile tests) run for real in this cell, and a
+        # broader `--skip selftest_` would quietly drop them with the probes.
         # (This paragraph sat above that command until #482: the script is one GitHub expression and
         # the A1+A3+C1 list below it needed room for the pgsrc_transport entry, so the prose about
         # this step's filters now sits where the m3/m1 prose already lives -- outside the script.)
@@ -3316,6 +3524,10 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_PG: "1"
           # No pgsrc_meta_ddl_ test may report SKIP here (the rule the targets_pg_ legs use).
           LAZYVIEW_TEST_STRICT: "pgsrc_meta_ddl_"
+          # The cross-family twin test (below) needs a MySQL server too, to run the SAME accessor
+          # sequence through the MySQL twins; mysql84 is this job's baseline source (the target step
+          # above already runs against it), so the comparison needs no server the job does not boot.
+          LAZYVIEW_TEST_DSNS: mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest
         run: |
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
@@ -3327,6 +3539,23 @@ jobs:
               | tee "$log"
             grep -q "^test pgsrc_meta_ddl_full_schema_migrations_and_position_converge \.\.\. ok$" "$log" \
               || { echo "::error::$name: pgsrc_meta_ddl_full_schema_migrations_and_position_converge did not run and pass"; exit 1; }
+            # Both cross-family twins need MySQL and PostgreSQL: the field-by-field sequence and
+            # the epoch-fence leg run the same accessor sequence through both families. The exact
+            # list and the count gate make a filtered-out or skipped case red instead of green.
+            local tlog="$LV_TEST_LOGS/pg-meta-twin-$1.log"
+            LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_meta_twin -- \
+              --test-threads=1 --color never --exact \
+              pgsrc_meta_twin_matches_mysql_field_by_field \
+              pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence 2>&1 \
+              | tee "$tlog"
+            grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored' "$tlog" \
+              || { echo "::error::$name: the PostgreSQL/MySQL twin tests did not both run and pass"; exit 1; }
+            for t in pgsrc_meta_twin_matches_mysql_field_by_field \
+                     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence; do
+              grep -q "^test $t \.\.\." "$tlog" \
+                || { echo "::error::$name: $t never started"; exit 1; }
+            done
           }
           if [ "$FULL" = true ]; then
             pgmeta pg17 35433
@@ -3687,7 +3916,7 @@ jobs:
           grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in " "$log" \
             || { echo "::error::exclusive (postgres target): this step must run exactly these ${#tests[@]} case(s) to green, none failing, ignored or filtered out — what the run said: [$(grep -E '^test result' "$log" | tail -1 | cut -c1-140)] (see $log)"; exit 1; }
           for t in "${tests[@]}"; do
-            grep -q "SKIP $t:\|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
+            grep -qE "SKIP ${t}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$t\\]:|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
               && { echo "::error::$t skipped instead of restarting the server: LAZYVIEW_TEST_PG_EXCLUSIVE / LAZYVIEW_TEST_STRICT must fail, not skip (see $log)"; exit 1; }
             grep -qE "^test ${t}( |\$)" "$log" \
               || { echo "::error::$t did not run (no 'test $t ...' line in the log, see $log)"; exit 1; }
@@ -3872,7 +4101,7 @@ jobs:
           t=xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep
           # Required by name, the gate of the TLS leg above: strict must have turned a missing server or a
           # missing opt-in into a failure, so a printed SKIP here means the leg did not run for real.
-          grep -qF "SKIP $t:" "$log" \
+          grep -qE "SKIP ${t}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$t\\]:" "$log" \
             && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=xa_ must fail, not skip (see $log)"; exit 1; }
           grep -q "^test $t \.\.\. ok\$" "$log" \
             || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
@@ -4093,10 +4322,11 @@ jobs:
       # target, pass T paging its units by keyset statement, src/target/postgres.rs TargetUnitsPg),
       # and the chunked form of that family's whole read is this job's XA leg, required by name.
       - name: supervisor (postgres target)
-        # eight cases, each over both families: the seeded corpus, the build of every view on both
+        # nine cases, each over both families: the seeded corpus, the build of every view on both
         # target kinds, the writers, the lock holder on the leg's own target, the monitor that fails
         # on a reordering, the fenced timeout, the two ways a dead target comes to owe a whole view
-        # (#789), the row only a target's own retry or build saw (#811), the changes a build for one target
+        # (#789), the row only a target's own retry or build saw (#811), the row
+        # a retry no longer finds (#910), the changes a build for one target
         # buffers (held at its swap, with and without a crash), the version that went live without a
         # target (#846), and the exact oracle compares at convergence. Above the indexes, XA and throughput
         # legs in cost, under the job's own bound.
@@ -4115,7 +4345,7 @@ jobs:
           # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_HEALTH_ADDR: "off"
-        # --color never: the greps below read these files as plain text. --exact with the eight names:
+        # --color never: the greps below read these files as plain text. --exact with the nine names:
         # only this suite's both-family cases run, so no other test of the binary can put a line into
         # the files the step reads. The run writes stdout and stderr to SEPARATE files, never a merged
         # 2>&1 tee — the reason is the one the throughput step above gives: libtest prints the
@@ -4141,6 +4371,7 @@ jobs:
             sup_a_target_dead_at_the_start_holds_no_build_slot \
             sup_a_row_only_a_retry_saw_is_taken_back \
             sup_a_row_only_a_build_saw_is_taken_back \
+            sup_a_row_a_retry_no_longer_saw_is_taken_back \
             sup_a_build_for_one_target_keeps_what_it_buffered \
             sup_a_version_that_misses_a_target_owes_it_the_view \
             >"$log" 2>"$sup" || rc=$?
@@ -4148,16 +4379,16 @@ jobs:
           # Required by name, the gate of the XA, indexes and throughput steps above. ALL names: a
           # step that ran one of them proves one. The two greps ask
           # BOTH files so no stream can hide a line: the libtest prefix is stdout's, and a SKIP of a
-          # case is the harness's — tests/common/mod.rs skip_scenario writes "SKIP <label>: ..." to the
-          # process stderr, keyed by the scenario LABEL (the name LAZYVIEW_TEST_STRICT matches,
-          # tests/common/mod.rs strict_spec), which is why the two lists below are the labels for one
-          # gate and the libtest names for the other. REQUIRE_PG plus STRICT must have turned a lost
-          # server or a lost opt-in into a failure, so a SKIP at all means a leg did not run for real.
-          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
-            grep -qF "SKIP $s:" "$log" "$sup" \
+          # case is the harness's — tests/common/mod.rs skip_scenario writes the real libtest name,
+          # with the scenario tag in brackets when it differs, to the process stderr. The gates below
+          # accept the real path/last segment or that bracketed tag; STRICT matches either name too.
+          # REQUIRE_PG plus STRICT must have turned a lost server or a lost opt-in into a failure, so
+          # a SKIP at all means a leg did not run for real.
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_row_a_retry_no_longer_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
+            grep -qE "SKIP ([^ ]*::)?${s}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$s\\]:" "$log" "$sup" \
               && { echo "::error::the $s case reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=sup_ must fail, not skip (see $log, $sup)"; exit 1; }
           done
-          # the same eight names as the --exact list above, one per line here too: this loop is what turns
+          # the same nine names as the --exact list above, one per line here too: this loop is what turns
           # a filtered-out or skipped case into a RED step, so the two lists have to read side by side, and
           # only lines with one name each make that a comparison of names rather than of paragraphs
           for t in sup_hot_units_converge_without_reordering \
@@ -4166,15 +4397,16 @@ jobs:
                    sup_a_target_dead_at_the_start_holds_no_build_slot \
                    sup_a_row_only_a_retry_saw_is_taken_back \
                    sup_a_row_only_a_build_saw_is_taken_back \
+                   sup_a_row_a_retry_no_longer_saw_is_taken_back \
                    sup_a_build_for_one_target_keeps_what_it_buffered \
                    sup_a_version_that_misses_a_target_owes_it_the_view; do
             grep -q "^test $t \.\.\. ok\$" "$log" \
               || { echo "::error::$t did not run and pass on the PostgreSQL target (see $log)"; exit 1; }
           done
-          # The libtest summary beside the by-name greps: eight passed and none failed, so no name
+          # The libtest summary beside the by-name greps: nine passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
-          grep -q 'test result: ok\. 8 passed; 0 failed; 0 ignored' "$log" \
-            || { echo "::error::the eight both-family cases did not all pass (no 'test result: ok. 8 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+          grep -q 'test result: ok\. 9 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the nine both-family cases did not all pass (no 'test result: ok. 9 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
           # server, keyed by the case's own scenario label (tests/common/mod.rs Ctx::test). Zero means
           # the target was never there; one means a case ran its MySQL leg alone.
@@ -4184,11 +4416,11 @@ jobs:
             printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$legs"
           echo "supervisor (postgres target): ${n} PostgreSQL leg(s) executed"
-          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_row_a_retry_no_longer_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
             printf '%s\n' "$legs" | grep -qE "^PG-LEG $s pg: ran on [a-z0-9]+$" \
               || { echo "::error::the $s case left no PG-LEG line: its PostgreSQL leg never reached a server, so the case proved its MySQL leg only (LAZYVIEW_TEST_PG_DSNS lost?) (see $sup)"; exit 1; }
           done
-          [ "$n" -eq 8 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the eight names (see $sup)"; exit 1; }
+          [ "$n" -eq 9 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the nine names (see $sup)"; exit 1; }
           exit "$rc"
       # pg-parity inventory row 8 (O2/P5, 2026-12-14): the lag gauge and the shipped behind-source
       # alert over a PostgreSQL target. The tests of the health binary that measure seconds
@@ -5230,6 +5462,33 @@ jobs:
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_source_pause 2>&1 | tee "$LV_TEST_LOGS/soak-pause.log"
           grep -q "^test result: ok\. 1 passed" "$LV_TEST_LOGS/soak-pause.log" \
             || { echo "::error::soak_source_pause did not run and pass"; exit 1; }
+      - name: soak XA writer legs (#575)
+        # The five XA writer tests of #575 (the retried collision, the collision under an id a live
+        # session still holds, the mid-XA crash, the writer-start sweep, and the privilege contract
+        # that provisions it) run NOWHERE else in CI: the two steps above filter to
+        # soak_smoke_30m and soak_source_pause, and no other job runs the soak binary. That is how
+        # the issue came back once already. This step is also where the XA privilege contract is
+        # pinned on the real server: the sweep and the probe both read what `XA RECOVER` answers
+        # (MySQL from 8.0.29 gates it on the dynamic XA_RECOVER_ADMIN, refusing with
+        # ERROR 1401/XAER_RMERR; MariaDB 10.11.20 gates it on neither RELOAD nor SUPER, and that
+        # leg says so instead of claiming a gate), and
+        # LAZYVIEW_TEST_STRICT=soak_xa_ (#407) refuses a skipped leg outright — so an account that
+        # loses what its grant carried is a red check here, never a green SKIP line.
+        # The five take seconds (no soak window: crafted branches, one KILL, one sweep).
+        if: ${{ !cancelled() && steps.servers-up.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_TEST_STRICT: soak_xa_
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_xa_ 2>&1 | tee "$LV_TEST_LOGS/soak-xa.log"
+          grep -q "^test result: ok\. 5 passed" "$LV_TEST_LOGS/soak-xa.log" \
+            || { echo "::error::the #575 XA writer legs did not run and pass (5 tests expected)"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
@@ -5284,7 +5543,9 @@ jobs:
     # the rest): demanding `unit` on it would fail the run for a job the cover skipped (#654).
     # Advisory matrix legs are continue-on-error and already report success; the known-red gate inside the
     # cells already turns declared reds into success; publish/release are not here (not part of a
-    # PR's verdict).
+    # PR's verdict). `golden plans` IS here: it reports on every pull request (docs-only says "nothing to
+    # move" and succeeds, a covered run skips it), and its red -- plans moved without the `plans-change`
+    # label -- must block the merge, not sit as a check nobody has to act on.
     # The bounded soak (`soak-pr`) IS here: a PR can run it, and skipped still passes on the tiers that
     # do not select it. The 30-minute smoke and the two advisory cluster legs are not: since #327 they
     # live in soak.yml, the graph nightly.yml calls, so they are not jobs of this run at all -- a PR
@@ -5294,7 +5555,7 @@ jobs:
     # the list could report a failure nobody has to act on, which is exactly what "blocking" must not
     # mean. Skipped still passes, so a PR that does not touch the resume-by-GTID path pays nothing.
     name: ci ok
-    needs: [scope, failover-async, galera114, pxc84, gr84, lint, helm, unit, deny, features, nodefault, build-tests, integration, integration-multi, integration-pg, integration-pg-multi, integration-pgsrc, e2e, scan-image, soak-pr]
+    needs: [scope, failover-async, galera114, pxc84, gr84, lint, helm, unit, golden-plans, deny, features, nodefault, build-tests, integration, integration-multi, integration-pg, integration-pg-multi, integration-pgsrc, e2e, scan-image, soak-pr]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

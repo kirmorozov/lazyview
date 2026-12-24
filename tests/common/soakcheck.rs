@@ -17,6 +17,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::soakengine::{FullViews, Life, SoakEngine, Standing};
 use super::soakwork::PacedWriters;
 use super::*;
 
@@ -176,18 +177,23 @@ pub struct ViewRow {
     pub cascade_cached_rows: u64,
 }
 
-/// One lag sample (§4): the source's binlog end, how long `applied()` took to reach it, and the
-/// binlog depth that was outstanding (`common::file_seq`).
+/// One lag sample (§4): the source's binlog end, how long the views took to have it
+/// ([`lag_sample`]), and the binlog depth the applied position stood behind it afterwards
+/// (`common::file_seq`).
 #[derive(Debug, Clone, Default)]
 pub struct Lag {
-    /// Seconds between reading the source's binlog end and `applied()` reaching it.
+    /// Seconds between reading the source's binlog end and the views having it.
     pub settle_s: f64,
     /// The position the sample waited for.
     pub target: String,
-    /// The applied position afterwards.
+    /// The applied position afterwards: below `target` while a full-mode view in `deferred` holds
+    /// it at that view's oldest change.
     pub applied: String,
     pub file_seq_diff: u64,
     pub pos_diff: u64,
+    /// The full-mode views the sample did not wait for: their refresh slot defers them, within the
+    /// bound ([`FullViews::Defer`]).
+    pub deferred: Vec<String>,
 }
 
 /// glibc's own account of this process's heap, in KiB. `VmRSS` mixes three things that mean different
@@ -239,7 +245,10 @@ impl Heap {
 /// One memory sample (§4): `VmRSS` plus the key-buffer gauges the checks watch.
 #[derive(Debug, Clone, Default)]
 pub struct MemRow {
+    /// Of the process the engine runs in.
     pub rss_kib: u64,
+    /// Of the test process, which is the same one unless the engine has its own.
+    pub harness_kib: u64,
     /// The heap behind `rss_kib`, read at the same moment.
     pub heap: Option<Heap>,
     /// Rows of the source's tables and of the views' tables: a heap that follows them holds rows.
@@ -299,7 +308,12 @@ pub struct Report {
     pub views: Vec<ViewRow>,
     /// Settle seconds of every check → p50/p95/max.
     pub lag_secs: Vec<f64>,
-    /// `(seconds since the run started, VmRSS KiB)`, for [`Report::mem_check`].
+    /// How long the run was meant to be.
+    pub minutes: u32,
+    /// Every engine the run started, in order, and when the last one was done with.
+    pub lives: Vec<Life>,
+    pub ended: Option<Instant>,
+    /// `(seconds since the run started, VmRSS KiB)` of the test process.
     pub rss: Vec<(f64, u64)>,
     /// The heap in use at the same moments, in KiB; empty where the C library is not glibc.
     pub heap: Vec<(f64, u64)>,
@@ -312,6 +326,9 @@ pub struct Report {
     pub xa_rolled_back_retries: u64,
     /// The source outages the run caused, each with what the checks put down to it.
     pub outages: Vec<Outage>,
+    /// Per engine start (its index in `lives`), the whole-view rebuilds of its views as the last
+    /// check on it read them: `(incremental, full mode)` ([`Report::observe_rebuilds`]).
+    pub rebuilds: BTreeMap<usize, (u64, u64)>,
 }
 
 impl Report {
@@ -338,6 +355,44 @@ impl Report {
             *sum.entry(*name).or_default() += *rise;
         }
         sum
+    }
+
+    /// The memory of each engine that was a process of its own.
+    fn engines(&self) -> Vec<EngineMem> {
+        self.lives
+            .iter()
+            .filter_map(|l| l.rss.as_ref())
+            .map(|series| {
+                let s = series.lock().expect("samples");
+                let points: Vec<(f64, u64)> = s
+                    .iter()
+                    .map(|x| (x.at.as_secs_f64(), x.stat.rss_kib))
+                    .collect();
+                EngineMem::of(&points)
+            })
+            .collect()
+    }
+
+    /// How often the run started an engine and how long the longest one lived, in words: a run says
+    /// nothing about growth over a time that no engine of it lived.
+    fn lives_line(&self) -> String {
+        let ends = self.lives.iter().skip(1).map(|l| l.began).chain(self.ended);
+        let longest = self
+            .lives
+            .iter()
+            .zip(ends)
+            .map(|(l, end)| end.saturating_duration_since(l.began).as_secs_f64())
+            .fold(0.0, f64::max);
+        let halves = if self.minutes >= ONE_LIFE_FROM_MIN {
+            "events restart it in the first half of the run only"
+        } else {
+            "events restart it at any time"
+        };
+        format!(
+            "{} engine starts, the longest life {}; {halves}",
+            self.lives.len(),
+            hours(longest)
+        )
     }
 
     /// What the leak check of a run judges, with its name. The engine runs inside the test process, and
@@ -380,6 +435,10 @@ impl Report {
     /// The leak check of a long run. The buffers the engine counts itself are in the row, so a reader
     /// sees at once whether one of them grew.
     pub fn mem_check(&self) -> Check {
+        let engines = self.engines();
+        if !engines.is_empty() {
+            return judge_engines(&engines, self.minutes);
+        }
         let held: Vec<String> = self
             .views
             .iter()
@@ -401,6 +460,50 @@ impl Report {
         } else {
             Check::failed("memory", detail)
         }
+    }
+
+    /// Takes the whole-view rebuilds of a check's views for the engine the run has now (the last of
+    /// `lives`). The `/stats` counts are per engine start and only grow, so a later check of the
+    /// same engine replaces what an earlier one read, and a new engine adds its own.
+    pub fn observe_rebuilds(&mut self, views: &[ViewRow]) {
+        let life = self.lives.len().saturating_sub(1);
+        self.rebuilds.insert(life, rebuilds_split(views));
+    }
+
+    /// The run's whole-view rebuilds, the ones of incremental views apart from the ones of the views
+    /// in `full` mode, which rebuild by design once per interval while their tables change: in
+    /// one sum they read as a storm (3 359 in one engine's life, with the test cadence of 0).
+    pub fn rebuilds_line(&self) -> String {
+        let (incremental, full) = self
+            .rebuilds
+            .values()
+            .fold((0, 0), |(i, f), (a, b)| (i + a, f + b));
+        let mut every: Vec<Duration> = self.lives.iter().map(|l| l.full_refresh).collect();
+        every.dedup();
+        let full_views = self
+            .views
+            .iter()
+            .filter(|v| v.mode.eq_ignore_ascii_case("full"))
+            .count();
+        let ran_min = self.lives.first().map(|l| {
+            self.ended
+                .unwrap_or_else(Instant::now)
+                .saturating_duration_since(l.began)
+                .as_secs_f64()
+                / 60.0
+        });
+        let rate = match ran_min {
+            Some(m) if m > 0.0 && full_views > 0 => format!(
+                " ({:.2} a minute for each of the {full_views} full-mode view(s), over {m:.0} min)",
+                full as f64 / full_views as f64 / m
+            ),
+            _ => String::new(),
+        };
+        format!(
+            "whole-view rebuilds, as `/stats` counted them at the checks of {} engine start(s): {}{rate}",
+            self.rebuilds.len(),
+            split_words(incremental, full, &every)
+        )
     }
 
     /// A report header for one run: the DSN goes in redacted, the version is the crate's.
@@ -471,12 +574,17 @@ impl Report {
             "- lag s over {} checks: p50={p50:.2} p95={p95:.2} max={max:.2}",
             self.lag_secs.len()
         );
-        let _ = writeln!(s, "- {}", self.mem_line());
+        let _ = writeln!(s, "- schedule: {}", self.lives_line());
+        let _ = match self.engines() {
+            e if e.is_empty() => writeln!(s, "- {}", self.mem_line()),
+            e => writeln!(s, "- {}", judge_engines(&e, self.minutes).detail),
+        };
         let _ = writeln!(
             s,
             "- counters: {}",
             fmt_counts(self.counters.iter().copied())
         );
+        let _ = writeln!(s, "- {}", self.rebuilds_line());
         let _ = writeln!(
             s,
             "- xa branch retries: {} · cascade-gap WARN lines: {} (issue #167; an oracle \
@@ -554,7 +662,22 @@ impl Report {
             "txns": self.txns,
             "ops": self.ops,
             "counters": self.counters.iter().cloned().collect::<BTreeMap<_, _>>(),
+            "whole_view_rebuilds": {
+                "incremental": self.rebuilds.values().map(|r| r.0).sum::<u64>(),
+                "full_mode": self.rebuilds.values().map(|r| r.1).sum::<u64>(),
+                "full_refresh_ms": self.lives.iter()
+                    .map(|l| l.full_refresh.as_millis() as u64).collect::<Vec<_>>(),
+                "line": self.rebuilds_line(),
+            },
             "lag": { "n": self.lag_secs.len(), "p50": p50, "p95": p95, "max": max },
+            "schedule": self.lives_line(),
+            "engines": self.engines().iter().map(|e| serde_json::json!({
+                "lived_s": e.lived_s, "peak_kib": e.peak_kib, "judged": e.judged(),
+                "first_half_mib_h": e.trend.first_mib_h,
+                "second_half_mib_h": e.trend.second_mib_h,
+                "second_half_growth_mib": e.trend.growth_mib,
+                "rss_each_minute": e.each_minute,
+            })).collect::<Vec<_>>(),
             "memory": {
                 "judged": judged,
                 "start_kib": points.first().map_or(0, |x| x.1),
@@ -588,6 +711,41 @@ impl Report {
                 "cascade_cached_rows": v.cascade_cached_rows,
             })).collect::<Vec<_>>(),
         })
+    }
+}
+
+/// The whole-view rebuilds of `views` (cumulative `/stats` counts), `(incremental, full mode)` by
+/// the engine's own `_lazyview_state.mode`.
+pub fn rebuilds_split(views: &[ViewRow]) -> (u64, u64) {
+    views.iter().fold((0, 0), |(i, f), v| {
+        if v.mode.eq_ignore_ascii_case("full") {
+            (i, f + v.whole_view_refreshes)
+        } else {
+            (i + v.whole_view_refreshes, f)
+        }
+    })
+}
+
+/// `incremental: N; full-mode, by design every <interval>: M`, the words of the report and of each
+/// check row.
+pub fn split_words(incremental: u64, full: u64, every: &[Duration]) -> String {
+    let cadence = if every.is_empty() {
+        "by design once per interval".to_string()
+    } else {
+        let each: Vec<String> = every.iter().map(|d| cadence_words(*d)).collect();
+        format!("by design {}", each.join(" / "))
+    };
+    format!("incremental: {incremental}; full-mode, {cadence}: {full}")
+}
+
+/// `every 1 min`, `every 90 s`, `on every flush` for a `LAZYVIEW_FULL_REFRESH_MS`.
+fn cadence_words(d: Duration) -> String {
+    let ms = d.as_millis();
+    match ms {
+        0 => "on every flush".to_string(),
+        _ if ms.is_multiple_of(60_000) => format!("every {} min", ms / 60_000),
+        _ if ms.is_multiple_of(1_000) => format!("every {} s", ms / 1_000),
+        _ => format!("every {ms} ms"),
     }
 }
 
@@ -1188,15 +1346,16 @@ impl Ledger {
 /// The counter table is measured against [`Snapshot::default()`], i.e. since the engine started;
 /// between two consecutive checks the caller keeps a [`Window`] and calls [`counters`].
 #[allow(clippy::too_many_arguments)] // the check's whole context, like `soak_run` (S3.4)
-pub async fn quiesce_and_check(
+pub async fn quiesce_and_check<E: SoakEngine>(
     ctx: &Ctx,
-    eng: &mut Engine,
+    eng: &mut E,
     src: &Db,
     targets: &HashMap<String, Db>,
     specs: &[ViewSpec],
     writers: &mut PacedWriters,
     ledger: &mut Ledger,
     attribution: &mut Attribution,
+    full: FullViews,
     what: &str,
 ) -> Result<CheckRow> {
     let running = writers.running();
@@ -1217,6 +1376,7 @@ pub async fn quiesce_and_check(
         attribution,
         txns,
         running,
+        full,
         what,
     )
     .await;
@@ -1227,9 +1387,9 @@ pub async fn quiesce_and_check(
 }
 
 #[allow(clippy::too_many_arguments)] // the check's whole context, like `quiesce_and_check`
-async fn check_once(
+async fn check_once<E: SoakEngine>(
     ctx: &Ctx,
-    eng: &mut Engine,
+    eng: &mut E,
     src: &Db,
     targets: &HashMap<String, Db>,
     specs: &[ViewSpec],
@@ -1237,35 +1397,60 @@ async fn check_once(
     attribution: &mut Attribution,
     txns: u64,
     writers_running: bool,
+    full: FullViews,
     what: &str,
 ) -> Result<CheckRow> {
     let t = Instant::now();
     // (1) quiesce: the writers are stopped; wait out the rows already in flight. Soft: a writer
     // inside a transaction finishes it, and `inflight_rows` is the engine's own gauge for that.
-    let _ = wait_until(
-        "in-flight rows to drain",
-        Duration::from_secs(30),
-        || async { Ok(eng.metrics.inflight_rows_value() == 0) },
-    )
-    .await;
+    let _ = eng
+        .wait_for("in-flight rows to drain", Duration::from_secs(30), |r| {
+            r.inflight_rows == 0
+        })
+        .await;
     let mut sc = src.conn().await?;
     // (2) catch-up: three rounds, one per chained level plus margin (`engine.rs:205`). The
     // progress-aware variant (#248): a soak runs on a shared host, and the one thing the fixed
     // 180 s could not tell apart was a catch-up behind a slow statement or a reconnect cycle from
     // one that had stopped — the case `supervisor_overload_errors` shows (#260). The floor stays
     // exactly where it was.
-    eng.wait_caught_up_rounds_progressive(&mut sc, t_catchup(), 3)
+    let caught = eng
+        .catch_up(&mut sc, t_catchup(), 3, full)
         .await
         .with_context(|| format!("'{what}': catch-up before the oracle sweep"))?;
     eng.check_alive()?;
     // (3) every (view, target) against its oracle, both reads in one consistent snapshot (F1).
     // verify's re-check idea (`mod.rs:1013`–`1040`): poll before failing, so "applied() reported
     // too early" is told apart from "wrong"; both are recorded, only the second one fails.
+    //
+    // A view the engine keeps in `full` mode is compared once a rebuild that covers the catch-up's
+    // position has gone live: with [`FullViews::Wait`] the catch-up waited for it, and its deferred
+    // changes held the reported position until then ([`SoakEngine::position_hold`] bounds that wait
+    // by the engine's own interval). With [`FullViews::Defer`] one its refresh slot still defers is
+    // not compared at this check: the check says how stale it is, and the catch-up failed it if that
+    // was past the bound. A full-mode view that differs once compared is an engine that reported a
+    // position its table does not have.
+    let interval = eng.full_refresh_interval();
+    let stale = Standing::lines(
+        &caught.deferred,
+        specs,
+        interval,
+        "not compared at this check",
+    );
+    for line in &stale {
+        ctx.log(format!("check '{what}': {line}"));
+    }
+    let compared: Vec<ViewSpec> = specs
+        .iter()
+        .filter(|s| !caught.deferred.iter().any(|d| d.view == s.name))
+        .cloned()
+        .collect();
+    let compared = compared.as_slice();
     let mut rechecks = 0usize;
-    if let Err(first) = check_views_targets(src, targets, specs).await {
+    if let Err(first) = check_views_targets(src, targets, compared).await {
         rechecks = 1;
         let again = wait_until("the oracle to match", Duration::from_secs(3), || async {
-            Ok(check_views_targets(src, targets, specs).await.is_ok())
+            Ok(check_views_targets(src, targets, compared).await.is_ok())
         })
         .await;
         if let Err(late) = again {
@@ -1307,9 +1492,16 @@ async fn check_once(
         }
     }
     let whole_view_refreshes: u64 = views.iter().map(|v| v.whole_view_refreshes).sum();
+    let (incremental_refreshes, full_mode_refreshes) = rebuilds_split(&views);
+    let split = split_words(
+        incremental_refreshes,
+        full_mode_refreshes,
+        &[eng.full_refresh_interval()],
+    );
     // (5) the counter budget (§4), with the chaos attribution of #266: a stop/crash event of this
     // run may own a `supervisor_zombie_kills` rise, and the row says which one.
-    let counters = counters(eng, &Snapshot::default());
+    let reading = eng.reading().await?;
+    let counters = counters_since(&reading.counters, &Snapshot::default());
     let budget = budget_problems(&counters, attribution, unix_now());
     // (5b) #357: the whole-view rebuild RATE of every `mode = full` view, over the window this
     // check closes. F5 asks whether an incremental view ever rebuilt; this asks the other question,
@@ -1321,10 +1513,12 @@ async fn check_once(
     // A window with an event, an outage or a restart in it is not judged, and neither is one too
     // quiet to carry a rate.
     //
-    // The flush count comes from the engine's own `Snapshot`, not from [`counters`]: that table is
-    // the seven budget counters the check gates on, and reading a name it does not carry through
-    // [`counter`] answers `0` — which here would have quietly unjudged every window of every run.
-    let flushes = eng.snapshot().flushes;
+    // The flush count comes from the engine's own `Snapshot` (of the same reading as the budget
+    // table), not from [`counters`]: that table is the seven budget counters the check gates on,
+    // and reading a name it does not carry through [`counter`] answers `0` — which here would
+    // have quietly unjudged every window of every run. An engine that runs as a process of its
+    // own reads it from `/metrics`, where it has to be there ([`soakengine::reading_of`]).
+    let flushes = reading.counters.flushes;
     let quiet = writers_running && attribution.outages.iter().all(|o| o.ended.is_some());
     let mut rate_notes: Vec<String> = Vec::new();
     let mut rate_problems: Vec<String> = Vec::new();
@@ -1370,16 +1564,9 @@ async fn check_once(
     // (6) lag, (7) memory, (8) the log scan (this engine's current log; the soak keeps every
     // start's path in a Vec and scans them all, S3.4).
     let lag = lag_sample(&mut sc, eng).await?;
-    // The address is the endpoint's own: the harness gives engines port `0` and reads back what the
-    // endpoint bound (`Engine::wait_health_addr`, issue #431), so `cfg.health_addr` says only whether
-    // this engine was started with an endpoint at all — `off` means no address and no fetch.
-    let addr = if eng.cfg.health_addr.is_some() {
-        eng.wait_health_addr().await?
-    } else {
-        String::new()
-    };
-    let mem = mem_sample(eng, src, specs, &addr).await?;
-    let warns = scan_warns(std::slice::from_ref(&eng.log_path), attribution.outages())?;
+    let mem = mem_sample(eng, src, specs).await?;
+    let log = eng.log_path().to_path_buf();
+    let warns = scan_warns(std::slice::from_ref(&log), attribution.outages())?;
     let unexpected_warns: Vec<String> = unexpected_warns(&warns).into_iter().cloned().collect();
     sc.disconnect().await.ok();
 
@@ -1421,6 +1608,20 @@ async fn check_once(
         ),
         None => String::new(),
     };
+    // The full-mode views this check did not compare, each with how stale it was (one line each).
+    let stale_note = if stale.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", stale.join("; "))
+    };
+    let lag_note = if lag.deferred.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (full-mode views left to their slot: {})",
+            lag.deferred.join(", ")
+        )
+    };
     let mut heap_note = mem.heap.map_or(String::new(), |h| {
         format!(" (heap: {} in use, {} kept)", h.used_kib, h.kept_kib)
     });
@@ -1428,8 +1629,8 @@ async fn check_once(
         heap_note += &format!(", rows {source} source {views} views");
     }
     let detail = format!(
-        "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {}{}, \
-         lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}, {} ms",
+        "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {} ({split}){}, \
+         lag {:.2}s{lag_note}, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}{stale_note}, {} ms",
         views.len(),
         rechecks,
         counter(&counters, "full_rebuilds"),
@@ -1486,7 +1687,11 @@ pub fn counter(counters: &[(&'static str, u64)], name: &str) -> u64 {
 /// the view's `/stats` numbers. A view that was flushed but is not listed in `/stats` is a STOP
 /// condition of the breakdown, so it is named together with `batches_dropped` — the number that
 /// makes `/stats` counters low (`docs/operations.md:181`).
-pub async fn view_rows(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<Vec<ViewRow>> {
+pub async fn view_rows<E: SoakEngine>(
+    eng: &E,
+    src: &Db,
+    specs: &[ViewSpec],
+) -> Result<Vec<ViewRow>> {
     let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
     let mut c = src.conn().await?;
     let state = rows(
@@ -1496,7 +1701,8 @@ pub async fn view_rows(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<Vec
     )
     .await?;
     c.disconnect().await.ok();
-    let dropped = eng.metrics.view_stats.snapshot().batches_dropped;
+    let now = eng.views().await?;
+    let dropped = now.batches_dropped;
     let mut out = Vec::new();
     for r in state {
         let (Some(name), Some(target)) = (r[0].clone(), r[1].clone()) else {
@@ -1505,7 +1711,7 @@ pub async fn view_rows(eng: &Engine, src: &Db, specs: &[ViewSpec]) -> Result<Vec
         if !names.contains(&name.as_str()) {
             continue;
         }
-        let Some(vs) = eng.view_stats(src, &name) else {
+        let Some(vs) = now.view(src, &name) else {
             bail!("view `{name}`@{target} was flushed but is not listed in /stats (batches_dropped {dropped})");
         };
         out.push(ViewRow {
@@ -1541,15 +1747,20 @@ impl Window {
         Window(eng.snapshot())
     }
 
-    /// The budget table since this window opened, and the same window reopened at today's values.
-    pub fn roll(&self, eng: &Engine) -> (Vec<(&'static str, u64)>, Window) {
-        (counters(eng, &self.0), Window::now(eng))
+    /// The budget table since this window opened, and the same window reopened at the values of `now`.
+    pub fn roll(&self, now: &Snapshot) -> (Vec<(&'static str, u64)>, Window) {
+        (counters_since(now, &self.0), Window(now.clone()))
     }
 }
 
-/// The counters of the budget table of §4 (`src/metrics.rs:51`–`90`), as `self - since` pairs.
+/// [`counters_since`] for an engine inside the test process, right now.
 pub fn counters(eng: &Engine, since: &Snapshot) -> Vec<(&'static str, u64)> {
-    let d = eng.snapshot().since(since);
+    counters_since(&eng.snapshot(), since)
+}
+
+/// The counters of the budget table of §4 (`src/metrics.rs:51`–`90`), as `now - since` pairs.
+pub fn counters_since(now: &Snapshot, since: &Snapshot) -> Vec<(&'static str, u64)> {
+    let d = now.since(since);
     vec![
         ("full_rebuilds", d.full_rebuilds),
         ("refresh_errors", d.refresh_errors),
@@ -1650,49 +1861,49 @@ pub struct SourceLoss {
 
 impl SourceLoss {
     /// Before the source goes away.
-    pub fn before(eng: &Engine) -> SourceLoss {
-        SourceLoss {
-            heals: eng.snapshot().src_heals,
-            log_at: std::fs::metadata(&eng.log_path).map_or(0, |m| m.len()),
-        }
+    pub async fn before<E: SoakEngine>(eng: &mut E) -> Result<SourceLoss> {
+        Ok(SourceLoss {
+            heals: eng.reading().await?.counters.src_heals,
+            log_at: std::fs::metadata(eng.log_path()).map_or(0, |m| m.len()),
+        })
     }
 
     /// Waits until the engine holds a new session in the place of each lost one, and returns what showed
     /// it and when, for the event's row. `back` is the unix second in which the source answered again;
     /// the load must be running, because the metadata connection is used by the next save of a position.
-    pub async fn noticed(self, eng: &mut Engine, back: u64) -> Result<String> {
+    pub async fn noticed<E: SoakEngine>(self, eng: &mut E, back: u64) -> Result<String> {
         const SESSIONS: [&str; 3] = ["lock", "query connection", "metadata connection"];
-        let (metrics, log) = (eng.metrics.clone(), eng.log_path.clone());
-        let (heals, mut log_at) = (self.heals, self.log_at);
+        let log = eng.log_path().to_path_buf();
+        let (mut lock_at, mut meta_at) = (self.log_at, self.log_at);
         // The sign of each session and the second it was seen in, once it was.
-        let found = Arc::new(Mutex::new([None::<(&str, u64)>; 3]));
-        let signs = found.clone();
-        let waited = wait_until("the engine to find its lost sessions", t_catchup(), || {
-            let now = unix_now();
-            let mut f = signs.lock().unwrap();
-            // A beat answered after the server came back was answered on a new session, and the WARN
-            // of the old one is written before it.
-            if f[0].is_none() && Metrics::get(&metrics.gauges.leader_last_beat_ok) > back {
-                f[0] = Some(("a beat answered", now));
-            }
-            // A build that replaced the connection did not count it, so the ping has the last word.
-            if f[1].is_none() && metrics.snapshot().src_heals > heals {
-                f[1] = Some(("replaced", now));
-            } else if f[1].is_none() && now > back + SRC_PING_S {
-                f[1] = Some(("one ping interval", now));
-            }
-            let line = "metadata connection re-established";
-            if f[2].is_none() && engineproc::first_line_with(&log, line, &mut log_at).is_some() {
-                f[2] = Some(("re-established", now));
-            }
-            let done = f.iter().all(Option::is_some);
-            async move { Ok(done) }
-        })
-        .await;
-        eng.check_alive()?;
+        let mut found = [None::<(&str, u64)>; 3];
+        let waited = eng
+            .wait_for("the engine to find its lost sessions", t_catchup(), |r| {
+                let now = unix_now();
+                let said = |line: &str, at: &mut u64| {
+                    engineproc::first_line_with(&log, line, at).is_some()
+                };
+                // The WARN of the lost session is written before this line.
+                let line = "leadership lock: session re-opened";
+                if found[0].is_none() && said(line, &mut lock_at) {
+                    found[0] = Some(("re-opened", now));
+                }
+                // A build that replaced the connection did not count it, so the ping has the last word.
+                if found[1].is_none() && r.counters.src_heals > self.heals {
+                    found[1] = Some(("replaced", now));
+                } else if found[1].is_none() && now > back + SRC_PING_S {
+                    found[1] = Some(("one ping interval", now));
+                }
+                let line = "metadata connection re-established";
+                if found[2].is_none() && said(line, &mut meta_at) {
+                    found[2] = Some(("re-established", now));
+                }
+                found.iter().all(Option::is_some)
+            })
+            .await;
         let shown = SESSIONS
             .iter()
-            .zip(*found.lock().unwrap())
+            .zip(found)
             .map(|(what, sign)| match sign {
                 Some((sign, at)) => format!("{what}: {sign} +{} s", at.saturating_sub(back)),
                 None => format!("{what}: no sign"),
@@ -1832,22 +2043,62 @@ pub fn budget_problems(
 // The lag sampler (S2.5)
 // ---------------------------------------------------------------------------------------------
 
-/// One lag sample (§4): `server_position` (`mod.rs:355`), then `wait_applied` (`engine.rs:181`),
-/// with the binlog depth of what was outstanding as the secondary number (`common::file_seq`).
-pub async fn lag_sample(src: &mut Conn, eng: &mut Engine) -> Result<Lag> {
+/// One lag sample (§4): `server_position` (`mod.rs:355`), then the wait until the views have it:
+/// the applied position passed it, or every view has
+/// ([`super::soakengine::ViewsNow::standing`] with [`FullViews::Defer`], whatever the check's own
+/// mode). A view in `full` mode its refresh slot defers holds the applied position at its oldest
+/// change for up to one `LAZYVIEW_FULL_REFRESH_MS` by design: that is its cadence, not lag, so the
+/// sample names it in [`Lag::deferred`] instead of waiting for it, and fails once one is deferred
+/// past [`SoakEngine::position_hold`]. The check's catch-up, before the sample, is where a long run
+/// waits for that view's rebuild and compares it. The binlog depth the applied position stood
+/// behind the target afterwards is the secondary number (`common::file_seq`).
+pub async fn lag_sample<E: SoakEngine>(src: &mut Conn, eng: &mut E) -> Result<Lag> {
     let target = server_position(src).await?;
+    let hold = eng.position_hold(
+        eng.target_timeout()
+            .max(engine_bounds::default_target_timeout()),
+    );
+    let timeout = t_catchup();
     let t = Instant::now();
-    eng.wait_applied(&target, t_catchup())
-        .await
-        .context("lag sample: engine did not apply the source's binlog end")?;
+    let (applied, deferred) = loop {
+        eng.check_alive()?;
+        let now = eng.reading().await;
+        let applied = now.as_ref().ok().and_then(|r| r.applied.clone());
+        if applied.as_ref().is_some_and(|p| *p >= target) {
+            break (applied, Vec::new());
+        }
+        // An engine that does not answer `/stats` for a moment only spends the time.
+        if let Ok(views) = eng.views().await {
+            let st = views.standing(&target, unix_now(), hold, FullViews::Defer);
+            let interval = eng.full_refresh_interval();
+            ensure!(
+                st.overdue.is_empty(),
+                "lag sample: a full-mode view was not rebuilt within its slot and the \
+                 stall bound ({hold:?}): {}, log {}",
+                Standing::lines(&st.overdue, &[], interval, "past the bound").join("; "),
+                eng.log_path().display()
+            );
+            if st.done() {
+                break (applied, st.deferred.into_iter().map(|d| d.view).collect());
+            }
+        }
+        ensure!(
+            t.elapsed() < timeout,
+            "lag sample: timed out after {timeout:?} waiting for the views to have the \
+             source's binlog end {target}: {now:?}, log {}",
+            eng.log_path().display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let settle_s = t.elapsed().as_secs_f64();
-    let applied = eng.applied().unwrap_or_else(|| target.clone());
+    let applied = applied.unwrap_or_else(|| target.clone());
     Ok(Lag {
         settle_s,
         target: target.to_string(),
         applied: applied.to_string(),
         file_seq_diff: file_seq(&target.file).saturating_sub(file_seq(&applied.file)),
         pos_diff: target.pos.saturating_sub(applied.pos),
+        deferred,
     })
 }
 
@@ -1882,13 +2133,21 @@ pub fn append_samples(dir: &Path, rows: &[Lag]) -> Result<()> {
         .with_context(|| format!("open {}", path.display()))?;
     let mut chunk = String::new();
     if fresh {
-        writeln!(chunk, "settle_s,target,applied,file_seq_diff,pos_diff")?;
+        writeln!(
+            chunk,
+            "settle_s,target,applied,file_seq_diff,pos_diff,deferred"
+        )?;
     }
     for l in rows {
         writeln!(
             chunk,
-            "{},{},{},{},{}",
-            l.settle_s, l.target, l.applied, l.file_seq_diff, l.pos_diff
+            "{},{},{},{},{},{}",
+            l.settle_s,
+            l.target,
+            l.applied,
+            l.file_seq_diff,
+            l.pos_diff,
+            l.deferred.join(" ")
         )?;
     }
     f.write_all(chunk.as_bytes())?;
@@ -1953,6 +2212,98 @@ impl RssTrend {
     }
 }
 
+/// An engine that lived shorter than this shows no slope worth judging: it is still filling its caches.
+const JUDGED_FROM_S: f64 = 2.0 * 3600.0;
+
+/// A run of this length or longer keeps one engine alive through its second half (`soakchaos::plan`),
+/// and then has to have judged one. With four events an hour over the whole run an engine lived 17
+/// minutes in the median, and no 48 hours would have shown that it grows.
+pub const ONE_LIFE_FROM_MIN: u32 = 24 * 60;
+
+/// The memory of one engine process over its life.
+#[derive(Debug, Clone)]
+pub struct EngineMem {
+    pub lived_s: f64,
+    pub peak_kib: u64,
+    pub trend: RssTrend,
+    /// For the reader of `report.json`.
+    each_minute: Vec<u64>,
+}
+
+impl EngineMem {
+    /// Over `(seconds since the process started, VmRSS KiB)`, in time order.
+    pub fn of(points: &[(f64, u64)]) -> EngineMem {
+        let mut each_minute = Vec::new();
+        for (at, kib) in points {
+            if *at >= each_minute.len() as f64 * 60.0 {
+                each_minute.push(*kib);
+            }
+        }
+        EngineMem {
+            lived_s: points.last().map_or(0.0, |x| x.0),
+            peak_kib: points.iter().map(|x| x.1).max().unwrap_or(0),
+            trend: RssTrend::of(points),
+            each_minute,
+        }
+    }
+
+    fn judged(&self) -> bool {
+        self.lived_s >= JUDGED_FROM_S
+    }
+}
+
+/// The leak check of a run whose engines were processes of their own: each is judged by how much it
+/// grew over the second half of its life. One that lived too short for that is named as such and never
+/// counts as passed, and a run that was made to judge one fails without.
+pub fn judge_engines(engines: &[EngineMem], minutes: u32) -> Check {
+    let (judged, short): (Vec<&EngineMem>, Vec<&EngineMem>) =
+        engines.iter().partition(|e| e.judged());
+    let longest = short.iter().map(|e| e.lived_s).fold(0.0, f64::max);
+    let peak = short.iter().map(|e| e.peak_kib).max().unwrap_or(0);
+    let mut said: Vec<String> = judged
+        .iter()
+        .map(|e| {
+            format!(
+                "one that lived {}: {:.1} MiB over the second half of its life, slope {:.1} MiB/h in \
+                 the first half and {:.1} in the second, peak {:.1} MiB",
+                hours(e.lived_s),
+                e.trend.growth_mib,
+                e.trend.first_mib_h,
+                e.trend.second_mib_h,
+                e.peak_kib as f64 / 1024.0
+            )
+        })
+        .collect();
+    if !short.is_empty() {
+        said.push(format!(
+            "{} NOT JUDGED, too short for a slope (under {}): the longest lived {}, the highest peak \
+             was {:.1} MiB",
+            short.len(),
+            hours(JUDGED_FROM_S),
+            hours(longest),
+            peak as f64 / 1024.0
+        ));
+    }
+    let detail = format!(
+        "RSS of the engine processes (one may grow {} MiB in the second half of its life): {}",
+        soak_rss_growth_mib(),
+        said.join("; ")
+    );
+    let steady = |e: &&EngineMem| e.trend.steady(soak_rss_growth_mib());
+    if !judged.iter().all(steady) || (judged.is_empty() && minutes >= ONE_LIFE_FROM_MIN) {
+        Check::failed("memory", detail)
+    } else if judged.is_empty() {
+        Check::reported("memory", detail)
+    } else {
+        Check::ok("memory", detail)
+    }
+}
+
+fn hours(secs: f64) -> String {
+    let min = (secs / 60.0) as u64;
+    format!("{} h {:02} min", min / 60, min % 60)
+}
+
 /// The least-squares slope of `(seconds, KiB)` samples, in KiB/hour. Fewer than two samples, or
 /// samples at one instant, cannot show a trend.
 pub fn slope_kib_per_hour(points: &[(f64, u64)]) -> f64 {
@@ -1972,19 +2323,21 @@ pub fn slope_kib_per_hour(points: &[(f64, u64)]) -> f64 {
 }
 
 /// One memory sample (§4): `VmRSS`, the `inflight_rows` gauge, the per-view `ids_pending` and
-/// `cascade_cached_rows` from `stats_of` (`engine.rs:242`), and the two `/metrics` ages when the
-/// engine was started with `LAZYVIEW_HEALTH_ADDR` (`addr` empty = it was not, so no fetch).
-pub async fn mem_sample(eng: &Engine, db: &Db, specs: &[ViewSpec], addr: &str) -> Result<MemRow> {
+/// `cascade_cached_rows` of `/stats`, and the two ages of `/metrics`.
+pub async fn mem_sample<E: SoakEngine>(eng: &mut E, db: &Db, specs: &[ViewSpec]) -> Result<MemRow> {
+    let (rss_kib, heap) = eng.memory()?;
     let mut row = MemRow {
-        rss_kib: vm_rss_kib()?,
-        heap: Heap::now(),
+        rss_kib,
+        heap,
+        harness_kib: vm_rss_kib()?,
         // A number for the reader, so a table that a rebuild swaps at this moment fails no check.
         rows: table_rows(db, specs).await.ok(),
-        inflight_rows: eng.metrics.inflight_rows_value(),
+        inflight_rows: eng.reading().await?.inflight_rows,
         ..Default::default()
     };
+    let now = eng.views().await?;
     for s in specs {
-        match eng.view_stats(db, &s.name) {
+        match now.view(db, &s.name) {
             Some(v) => {
                 row.ids_pending += v.ids_pending;
                 row.cascade_cached_rows += v.cascade_cached_rows;
@@ -1994,14 +2347,9 @@ pub async fn mem_sample(eng: &Engine, db: &Db, specs: &[ViewSpec], addr: &str) -
             None => row.unlisted.push(s.name.clone()),
         }
     }
-    if !addr.is_empty() {
-        let (status, body) = http_get(addr, "/metrics").await?;
-        if status == 200 {
-            row.applied_position_age_s =
-                metric_value(&body, "lazyview_applied_position_age_seconds");
-            row.binlog_disconnected_s = metric_value(&body, "lazyview_binlog_disconnected_seconds");
-        }
-    }
+    let body = eng.metrics_text().await?;
+    row.applied_position_age_s = metric_value(&body, "lazyview_applied_position_age_seconds");
+    row.binlog_disconnected_s = metric_value(&body, "lazyview_binlog_disconnected_seconds");
     Ok(row)
 }
 

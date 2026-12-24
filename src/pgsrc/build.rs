@@ -62,6 +62,8 @@
 //! the first build's slot or the whole first build is refused: an existing slot answers `already
 //! exists`, which is the *resume* path's answer ([`super::slot`], `super::ha`), not this one's.
 
+use std::num::NonZeroUsize;
+
 use anyhow::{Context, Result};
 use mysql_async::Value;
 
@@ -427,6 +429,42 @@ fn fetch_sql(cursor: &str, rows: usize) -> String {
     format!("FETCH FORWARD {rows} FROM {cursor}")
 }
 
+/// How many rows one [`BuildRead::next_chunk`] asks the cursor for: a count that cannot be zero.
+///
+/// `FETCH FORWARD 0` and a cursor that has run out answer with the same thing — no rows — and the
+/// read has no other way to tell the two apart. A caller whose chunk size came from a configuration
+/// that permitted `0` would therefore watch a build finish having read nothing, with no error
+/// anywhere: the rows are not missing, they were never asked for. Carrying the count as a
+/// [`NonZeroUsize`] makes that state unrepresentable, and [`Self::new`] is the one place a number
+/// becomes a request, where the refusal can say what `0` would have been mistaken for.
+///
+/// The engine's own chunk size cannot be `0` today either: `src/config.rs` refuses
+/// `LAZYVIEW_QUERY_CHUNK=0` when it reads the setting, so a service with that value never starts.
+/// That check is the operator's (one clear message at startup, long before a cursor is declared);
+/// this type is the caller's, and it is what keeps the rule true for the callers that never went
+/// through the configuration — a test, a tool, or the incremental path that asks for its own counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChunkRows(NonZeroUsize);
+
+impl ChunkRows {
+    /// A count as a request, or the reason it is not one.
+    pub fn new(rows: usize) -> Result<Self> {
+        NonZeroUsize::new(rows)
+            .with_context(|| {
+                format!(
+                    "{rows} is not a chunk: a cursor asked for {rows} rows answers with none, \
+                     which is what a read that is over answers with"
+                )
+            })
+            .map(Self)
+    }
+
+    /// The count, for [`fetch_sql`].
+    pub fn get(self) -> usize {
+        self.0.get()
+    }
+}
+
 /// The build's read itself: the snapshot transaction, the rendered plan as its server-side
 /// cursor, and rows in chunks — each cell arriving as the `text` the requote cast it to, read
 /// with `try_get` and turned into a row value by the target's own [`cell_value`].
@@ -514,14 +552,15 @@ impl<'c> BuildRead<'c> {
     /// the layout's names for the operator's benefit, never the key anything is looked up by
     /// (two projection items may share a label).
     ///
-    /// Empty means the read is over (and stays empty).
-    pub async fn next_chunk(&mut self, rows: usize) -> Result<Vec<Vec<Value>>> {
-        if self.exhausted || rows == 0 {
+    /// A read that has run out says so, and stays said; asking for nothing is not how that is
+    /// said, which is what [`ChunkRows`] is for.
+    pub async fn next_chunk(&mut self, rows: ChunkRows) -> Result<Vec<Vec<Value>>> {
+        if self.exhausted {
             return Ok(Vec::new());
         }
         let fetched = self
             .client
-            .query(&fetch_sql(&self.cursor, rows), &[])
+            .query(&fetch_sql(&self.cursor, rows.get()), &[])
             .await
             .with_context(|| {
                 format!(
@@ -585,6 +624,30 @@ mod tests {
         plugin: &'a str,
     ) -> [Option<&'a str>; 4] {
         [Some(name), Some(at), snap, Some(plugin)]
+    }
+
+    /// A chunk of `0` is refused where the count becomes a request, not where the cursor is asked.
+    /// The two answers a read gives — "nothing this time" and "there is nothing left" — are the same
+    /// bytes, so a caller that asked for 0 rows would have no way to tell that its build read
+    /// nothing; the type is what makes the question unaskable.
+    #[test]
+    fn a_chunk_of_zero_rows_is_refused_where_it_is_made() {
+        assert_eq!(
+            ChunkRows::new(1).expect("one row is a chunk").get(),
+            1,
+            "the smallest chunk that means something stays askable"
+        );
+        let text = ChunkRows::new(0)
+            .expect_err("0 rows asks for nothing, so it is not a chunk")
+            .to_string();
+        assert!(
+            text.contains("0 is not a chunk"),
+            "the refusal names the count it refused: {text}"
+        );
+        assert!(
+            text.contains("a read that is over"),
+            "and what the empty answer would have been taken for: {text}"
+        );
     }
 
     /// The cluster a scripted export session's `IDENTIFY_SYSTEM` answered. An `ExportedSnapshot`

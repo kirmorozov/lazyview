@@ -10,13 +10,15 @@ mod common;
 
 use std::sync::Arc;
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use common::engineproc::{self, EngineProc, KillPoint, KillPointPlan, ProcStat, Sample, Scraped};
 use common::oracle::{diff_tables, hand_materialize, Table};
 use common::soakcheck::{
-    percentiles, scan_warn_text, scan_warns, slope_kib_per_hour, unexpected_warns, unix_now,
-    Attribution, Check, Heap, Report, RssTrend, SourceLoss,
+    counters_since, judge_engines, percentiles, scan_warn_text, scan_warns, slope_kib_per_hour,
+    split_words, unexpected_warns, unix_now, Attribution, Check, EngineMem, Heap, Report, RssTrend,
+    SourceLoss, ViewRow,
 };
+use common::soakengine::{reading_of, FullViews, Life, Shipped, SoakEngine, ViewsNow};
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
     Txn, Workload,
@@ -26,6 +28,42 @@ use std::fmt::Write as _;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+/// tests/common/mod.rs `real_test_name` reads a test's libtest name off its thread. These two pin
+/// that on the toolchain in use: the default run and a `--test-threads=1` run both give every test
+/// a thread named with its full path (a module-qualified one here).
+mod libtest_thread_name_probe {
+    #[test]
+    fn full_path_is_the_thread_name() {
+        let actual = std::thread::current().name().map(str::to_owned);
+        assert_eq!(
+            actual.as_deref(),
+            Some("libtest_thread_name_probe::full_path_is_the_thread_name"),
+            "libtest must name each test thread with its full path"
+        );
+    }
+
+    #[test]
+    fn one_test_thread_names_it_too() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "libtest_thread_name_probe::full_path_is_the_thread_name",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("run the probe with one test thread");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("test result: ok. 1 passed;"),
+            "--test-threads=1 must keep the full-path thread name:\n{text}"
+        );
+    }
+}
 
 #[test]
 fn selftest_schema_and_position() {
@@ -261,17 +299,21 @@ fn selftest_diff_and_dsn() {
 /// and to see past the harness's output capture).
 #[test]
 fn selftest_multi_skip_or_fail() {
-    let run = |ci: Option<&str>, require: Option<&str>| {
+    let run_with = |ci: Option<&str>, require: Option<&str>, strict: Option<&str>| {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "--ignored", "selftest_multi_skip_probe"])
             .env_remove("LAZYVIEW_TEST_DSNS")
             .env_remove("CI")
-            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI");
+            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI")
+            .env_remove("LAZYVIEW_TEST_STRICT");
         if let Some(v) = ci {
             cmd.env("CI", v);
         }
         if let Some(v) = require {
             cmd.env("LAZYVIEW_TEST_REQUIRE_MULTI", v);
+        }
+        if let Some(v) = strict {
+            cmd.env("LAZYVIEW_TEST_STRICT", v);
         }
         let out = cmd.output().expect("run the probe");
         let text = format!(
@@ -281,7 +323,8 @@ fn selftest_multi_skip_or_fail() {
         );
         (out.status.success(), text)
     };
-    let skip_line = "SKIP selftest_multi: needs 3 servers in LAZYVIEW_TEST_DSNS, have 0";
+    let run = |ci: Option<&str>, require: Option<&str>| run_with(ci, require, None);
+    let skip_line = "SKIP selftest_multi_skip_probe [selftest_multi]: needs 3 servers in LAZYVIEW_TEST_DSNS, have 0";
     // Outside CI: skipped, and the SKIP line shows without --nocapture.
     let (ok, text) = run(None, None);
     assert!(ok, "skip outside CI should pass:\n{text}");
@@ -292,7 +335,7 @@ fn selftest_multi_skip_or_fail() {
     );
     // ...and once more after the harness's summary, which counts it as passed.
     let summary = "SKIPPED 1 multi-server scenario(s), counted as passed above: \
-                   selftest_multi (needs 3, have 0)";
+                   selftest_multi_skip_probe [selftest_multi] (needs 3, have 0)";
     assert!(
         text.find("test result: ok")
             .zip(text.find(summary))
@@ -313,12 +356,12 @@ fn selftest_multi_skip_or_fail() {
         let (ok, text) = run(ci, require);
         assert!(!ok, "CI={ci:?} REQUIRE={require:?} should fail:\n{text}");
         assert!(
-            text.contains("selftest_multi: needs 3 servers")
+            text.contains("selftest_multi_skip_probe [selftest_multi]: needs 3 servers")
                 && text.contains("multi-server scenarios must run here"),
             "CI={ci:?} REQUIRE={require:?}: wrong failure:\n{text}"
         );
         assert!(
-            !text.contains("SKIP selftest_multi") && !text.contains("SKIPPED"),
+            !text.contains("SKIP selftest_multi_skip_probe") && !text.contains("SKIPPED"),
             "failed AND skipped:\n{text}"
         );
     }
@@ -327,6 +370,32 @@ fn selftest_multi_skip_or_fail() {
     assert!(
         ok && text.contains(skip_line),
         "REQUIRE=0 should skip in CI:\n{text}"
+    );
+
+    // The real libtest name and its prefix refuse even though the scenario tag differs. The tag
+    // entry remains a valid strict rule too; the pure rules test above separates tag-only matches.
+    for strict in [
+        "selftest_multi_skip_probe",
+        "selftest_multi_skip",
+        "selftest_multi",
+    ] {
+        let (ok, text) = run_with(None, None, Some(strict));
+        assert!(!ok, "STRICT={strict} should refuse the skip:\n{text}");
+        assert!(
+            text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
+                && text.contains("selftest_multi_skip_probe [selftest_multi]"),
+            "STRICT={strict}: wrong refusal:\n{text}"
+        );
+        assert!(
+            !text.contains("SKIP selftest_multi_skip_probe ["),
+            "STRICT={strict} printed instead of refusing:\n{text}"
+        );
+    }
+    // A STRICT value that covers neither name leaves the visible skip in place.
+    let (ok, text) = run_with(None, None, Some("unrelated_"));
+    assert!(
+        ok && text.contains(skip_line),
+        "a nonmatching STRICT must still print:\n{text}"
     );
 }
 
@@ -340,6 +409,81 @@ fn selftest_multi_skip_or_fail() {
 fn selftest_multi_skip_probe() {
     scenario_multi("selftest_multi", 2, |_ctx| async move {
         bail!("the probe must not run against servers")
+    });
+}
+
+/// A scenario body runs on a Tokio worker, not on libtest's test thread. This parent runs an
+/// ignored child with a dummy DSN: the child skips before opening a connection, so the test proves
+/// the name captured at entry without needing a database. Both a direct skip and `Ctx::skip` must
+/// print the real libtest name, with the scenario tag in brackets, in a default run and in a
+/// `--test-threads=1` run; strict refuses by the exact real name, a prefix of it, or the tag.
+#[test]
+fn selftest_scenario_skip_names() {
+    let run = |strict: Option<&str>, threads: &[&str]| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "--ignored", "selftest_scenario_skip_probe"])
+            .args(threads)
+            .env(
+                "LAZYVIEW_TEST_DSNS",
+                "mysql84=mysql://lv:lv@127.0.0.1:1/lvtest",
+            )
+            .env_remove("CI")
+            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI")
+            .env_remove("LAZYVIEW_TEST_STRICT");
+        if let Some(v) = strict {
+            cmd.env("LAZYVIEW_TEST_STRICT", v);
+        }
+        let out = cmd.output().expect("run the scenario skip probe");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    for threads in [&[][..], &["--test-threads=1"][..]] {
+        let (ok, text) = run(None, threads);
+        assert!(
+            ok,
+            "{threads:?}: the two visible skips should pass:\n{text}"
+        );
+        for line in [
+            "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: direct body",
+            "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: on mysql84: ctx body",
+        ] {
+            assert!(
+                text.contains(line),
+                "{threads:?}: missing {line:?}:\n{text}"
+            );
+        }
+    }
+    for strict in [
+        "selftest_scenario_skip_probe",
+        "selftest_scenario_skip",
+        "selftest_scenario_tag",
+    ] {
+        let (ok, text) = run(Some(strict), &[]);
+        assert!(!ok, "STRICT={strict} must refuse the body skip:\n{text}");
+        assert!(
+            text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
+                && text.contains("selftest_scenario_skip_probe [selftest_scenario_tag]"),
+            "STRICT={strict}: wrong refusal:\n{text}"
+        );
+        assert!(
+            !text.contains("SKIP selftest_scenario_skip_probe ["),
+            "STRICT={strict}: the refused skip was printed instead:\n{text}"
+        );
+    }
+}
+
+/// Child of `selftest_scenario_skip_names`; see `tests/harness-children.txt`.
+#[test]
+#[ignore]
+fn selftest_scenario_skip_probe() {
+    scenario("selftest_scenario_tag", |ctx| async move {
+        skip_scenario("selftest_scenario_tag", "direct body");
+        ctx.skip("ctx body");
+        Ok(())
     });
 }
 
@@ -597,6 +741,361 @@ fn selftest_memory_is_judged_by_the_heap_in_use() {
     );
 }
 
+/// Engines that were processes of their own: each is judged over its own life. Too short a life is said
+/// and not passed, and a run of a day or more fails when it had nothing to judge.
+#[test]
+fn selftest_each_engine_process_is_judged_over_its_life() {
+    let life = |hours: f64, mib_per_hour: f64| {
+        let n = (hours * 360.0) as u32;
+        let points: Vec<(f64, u64)> = (0..=n)
+            .map(|i| {
+                let at = f64::from(i) * 10.0;
+                let grown = at / 3600.0 * mib_per_hour * 1024.0;
+                (at, (40_960.0 + grown) as u64)
+            })
+            .collect();
+        EngineMem::of(&points)
+    };
+    let verdict = |lives: &[EngineMem], minutes: u32| judge_engines(lives, minutes);
+    let day = 48 * 60;
+    let steady = verdict(&[life(0.3, 50.0), life(24.0, 1.0)], day);
+    assert_eq!(steady.pass, Some(true), "{steady:?}");
+    assert!(steady.detail.contains("1 NOT JUDGED"), "{steady:?}");
+    // The one that grows is found beside one that does not, though it was killed long before the end.
+    let killed = verdict(&[life(10.0, 20.0), life(24.0, 0.0)], day);
+    assert_eq!(killed.pass, Some(false), "{killed:?}");
+    let short = [life(0.3, 0.0), life(1.9, 0.0)];
+    assert_eq!(verdict(&short, 60).pass, None, "an hour judges nothing");
+    let blind = verdict(&short, day);
+    assert_eq!(blind.pass, Some(false), "{blind:?}");
+    assert!(
+        blind.detail.contains("the longest lived 1 h 5"),
+        "{blind:?}"
+    );
+}
+
+/// What the soak reads of an engine process has to be there: the exporter's own text gives every value,
+/// and a missing metric is an error, because a check on a 0 that nobody exported cannot fail.
+#[test]
+fn selftest_a_missing_metric_is_an_error() {
+    let mut text: String = lazyview::Metrics::default()
+        .counters()
+        .iter()
+        .map(|(name, _)| format!("lazyview_{name}_total 1\n"))
+        .collect();
+    text += "lazyview_inflight_rows 2\nlazyview_lag_bytes_held 3\nlazyview_streaming 1\n";
+    let read = |t: &str| reading_of(&Scraped::parse(Instant::now(), t).expect("a scrape"));
+    let r = read(&text).expect("every value is there");
+    assert_eq!(
+        (r.inflight_rows, r.lag_bytes_held, r.streaming),
+        (2, 3, true)
+    );
+    let table = counters_since(&r.counters, &Default::default());
+    assert!(table.iter().all(|(_, v)| *v == 1), "{table:?}");
+    assert_eq!(
+        (r.counters.src_heals, r.counters.definition_reloads),
+        (1, 1)
+    );
+    for gone in [
+        "lazyview_refresh_errors_total 1\n",
+        "lazyview_streaming 1\n",
+    ] {
+        assert!(read(&text.replace(gone, "")).is_err(), "without {gone}");
+    }
+    assert!(ViewsNow::of(&serde_json::json!({"views": {}})).is_err());
+}
+
+/// The soak's waits judge each view by its mode, from `/stats` alone (lv-super ruling on
+/// soak-proposal.md, option (a)): a view has the target once its oldest held-back change is past it,
+/// or, holding nothing back, once the engine had read past it when it said so. A full-mode view below
+/// the target is deferred within the bound and fails past it; an incremental one is waited for, and
+/// with `FullViews::Wait` every view is.
+#[test]
+fn selftest_soak_waits_judge_each_view_by_its_mode() {
+    let view = |mode: &str, since: serde_json::Value| {
+        serde_json::json!({
+            "mode": mode, "whole_view_refreshes": 0, "last_whole_view_refresh": null,
+            "ids_pending": 0, "cascade_cached_rows": 0, "since": since,
+        })
+    };
+    let doc = |read: &str, views: serde_json::Value| {
+        let mut d = serde_json::json!({ "batches_dropped": 0, "views": views });
+        d["read_position"] = serde_json::json!(read);
+        ViewsNow::of(&d).expect("a /stats document")
+    };
+    let target = lazyview::binlog::Position {
+        file: "binlog.000004".into(),
+        pos: 500,
+    };
+    let (now, hold) = (10_000, Duration::from_secs(600 + 393));
+    let held = |at: u64, unix: u64| serde_json::json!({ "position": format!("binlog.000004:{at}"), "unix": unix });
+    let st = |v: &ViewsNow, full| v.standing(&target, now, hold, full);
+    let caught = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null),
+                            "s.full": view("full", held(600, 9_000)) }),
+    );
+    assert!(
+        st(&caught, FullViews::Defer).done() && st(&caught, FullViews::Defer).deferred.is_empty()
+    );
+    // Nothing held back at a hand-over that had not read the target yet says nothing about it.
+    let early = doc(
+        "binlog.000004:450",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null) }),
+    );
+    assert_eq!(st(&early, FullViews::Defer).behind, ["inc"]);
+    let slot = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null),
+                            "s.full": view("full", held(400, now - 212)) }),
+    );
+    let d = st(&slot, FullViews::Defer);
+    assert!(d.done(), "{d:?}");
+    assert_eq!(
+        (d.deferred[0].view.as_str(), d.deferred[0].age),
+        ("full", Duration::from_secs(212))
+    );
+    assert_eq!(
+        common::soakengine::Standing::lines(
+            &d.deferred,
+            &[],
+            Duration::from_secs(600),
+            "not compared at this check"
+        ),
+        ["full: deferred 212 s of 600 s + stall, not compared at this check"]
+    );
+    assert_eq!(st(&slot, FullViews::Wait).behind, ["full"]);
+    let late = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.full": view("full", held(400, now - hold.as_secs() - 1)) }),
+    );
+    let o = st(&late, FullViews::Defer);
+    assert!(!o.done() && o.overdue.len() == 1, "past the bound: {o:?}");
+    let inc = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", held(400, now)) }),
+    );
+    assert_eq!(st(&inc, FullViews::Defer).behind, ["inc"]);
+}
+
+/// The report keeps the rebuilds of full-mode views apart from those of incremental views, in the
+/// words `incremental: N; full-mode, by design every <interval>: M`: a later check of the same engine
+/// replaces what an earlier one read (the `/stats` counts are cumulative per engine start), and a new
+/// engine adds its own.
+#[test]
+fn selftest_soak_report_shows_full_mode_rebuilds_apart() {
+    let view = |name: &str, mode: &str, n: u64| ViewRow {
+        name: name.into(),
+        target: "source".into(),
+        mode: mode.into(),
+        whole_view_refreshes: n,
+        ..Default::default()
+    };
+    let minute = Duration::from_secs(60);
+    let mut r = Report::new("smoke", 1, "mysql://u:p@127.0.0.1:1/d", "mysql84");
+    r.lives.push(Life {
+        began: Instant::now(),
+        rss: None,
+        full_refresh: minute,
+    });
+    r.observe_rebuilds(&[view("w_i", "incremental", 2), view("w_f", "full", 30)]);
+    r.observe_rebuilds(&[view("w_i", "incremental", 3), view("w_f", "full", 31)]);
+    r.lives.push(Life {
+        began: Instant::now(),
+        rss: None,
+        full_refresh: minute,
+    });
+    r.observe_rebuilds(&[view("w_i", "incremental", 0), view("w_f", "full", 4)]);
+    let line = r.rebuilds_line();
+    assert!(
+        line.contains("incremental: 3; full-mode, by design every 1 min: 35"),
+        "{line}"
+    );
+    assert!(line.contains("2 engine start(s)"), "{line}");
+    assert_eq!(
+        split_words(0, 7, &[Duration::ZERO]),
+        "incremental: 0; full-mode, by design on every flush: 7"
+    );
+    assert_eq!(
+        split_words(1, 2, &[Duration::from_millis(600_000)]),
+        "incremental: 1; full-mode, by design every 10 min: 2"
+    );
+}
+
+/// The soak's engines run what a deployment runs: the harness gives them no `LAZYVIEW_*` beyond
+/// [`SERVICE_KEYS`], and every setting the short suites change is the engine's own default there, so
+/// the soak's one full-mode view is rebuilt on the production cadence and not on every flush. The
+/// test defaults are read through the same parser and must differ, or the comparison proves nothing.
+#[test]
+fn selftest_soak_engines_run_production_defaults() {
+    let dsn = "mysql://lv:lv@127.0.0.1:3306/lvtest";
+    let parse = |env: &std::collections::BTreeMap<String, String>| {
+        lazyview::Config::from_lookup(|k| env.get(k).cloned()).expect("a configuration")
+    };
+    let stock = parse(&[("LAZYVIEW_DSN".to_string(), dsn.to_string())].into());
+    for env in [
+        engine_env(dsn, Defaults::Service),
+        in_process_env(dsn, Defaults::Service),
+    ] {
+        let stray: Vec<&String> = env
+            .keys()
+            .filter(|k| k.starts_with("LAZYVIEW_") && !SERVICE_KEYS.contains(&k.as_str()))
+            .collect();
+        assert!(stray.is_empty(), "set beyond SERVICE_KEYS: {stray:?}");
+        let c = parse(&env);
+        assert_eq!(c.full_refresh_interval, stock.full_refresh_interval);
+        assert_eq!(c.batch_window, stock.batch_window);
+        assert_eq!(c.heartbeat, stock.heartbeat);
+        assert_eq!(c.instance_id, stock.instance_id);
+        assert!(!c.server_id_fixed, "the engine draws its own server id");
+        assert!(
+            c.health_addr.is_some(),
+            "the soak reads /metrics and /stats"
+        );
+        assert!(c.health_token.is_none(), "a stock endpoint has no token");
+    }
+    let short = parse(&in_process_env(dsn, Defaults::Test));
+    assert_ne!(short.batch_window, stock.batch_window);
+    assert_ne!(short.heartbeat, stock.heartbeat);
+    assert_eq!(
+        short.full_refresh_interval,
+        Duration::from_millis(test_full_refresh_ms())
+    );
+}
+
+/// What the soak's check relies on for a view in `full` mode, against a real server and an engine
+/// with a full-refresh interval of its own (20 s, the test's short setting for the cadence): the
+/// view's deferred changes hold the reported position, so a catch-up returns only after the rebuild
+/// that has them went live, and the view is exact the moment it returns, with no wait of its own.
+/// The rebuild count shows the catch-up waited for one. The catch-up's stall bound is the engine's
+/// own and covers that hold ([`SoakEngine::position_hold`]).
+#[test]
+fn selftest_soak_full_mode_view_is_exact_after_the_catch_up() {
+    scenario(
+        "selftest_soak_full_mode_view_is_exact_after_the_catch_up",
+        |ctx| async move {
+            let db = ctx.new_db("self_soak_full").await?;
+            let mut c = db.conn().await?;
+            exec(&mut c, "CREATE TABLE fa (id INT PRIMARY KEY, v INT)").await?;
+            exec(&mut c, "CREATE TABLE fb (id INT PRIMARY KEY, v INT)").await?;
+            exec(&mut c, "INSERT INTO fa VALUES (1, 1)").await?;
+            let specs = [ViewSpec::new(
+                "sf_union",
+                Kind::Full,
+                "SELECT 'a' AS src, id, v FROM fa UNION SELECT 'b', id, v FROM fb",
+            )];
+            let interval = Duration::from_secs(20);
+            let every = interval.as_millis().to_string();
+            let (mut eng, _) = start_engine_with_views::<Engine>(
+                &ctx,
+                &db,
+                &specs,
+                &[("LAZYVIEW_FULL_REFRESH_MS", every.as_str())],
+            )
+            .await?;
+            let tt = SoakEngine::target_timeout(&eng);
+            ensure!(
+                eng.position_hold(tt) == engine_bounds::stall(tt) + interval,
+                "the hold bound is the engine's stall bound plus its own interval"
+            );
+            let mode = rows(
+                &mut c,
+                "SELECT CAST(mode AS CHAR) FROM _lazyview_state WHERE name = 'sf_union'",
+            )
+            .await?;
+            ensure!(
+                mode.iter().all(|r| r[0].as_deref() == Some("full")) && !mode.is_empty(),
+                "the premise: the engine keeps sf_union in full mode, not {mode:?}"
+            );
+            let refreshes = |v: &ViewsNow| {
+                v.view(&db, "sf_union")
+                    .map_or(0, |s| s.whole_view_refreshes)
+            };
+            for (i, stmt) in [
+                "INSERT INTO fb VALUES (1, 1)",
+                "INSERT INTO fa VALUES (2, 2)",
+                "UPDATE fb SET v = 3 WHERE id = 1",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let before = refreshes(&eng.views().await?);
+                let t = Instant::now();
+                exec(&mut c, stmt).await?;
+                eng.catch_up(&mut c, t_catchup(), 2, FullViews::Wait)
+                    .await?;
+                let took = t.elapsed();
+                check_views(&db, &specs)
+                    .await
+                    .with_context(|| format!("change {i} ({stmt}), {took:?} after it"))?;
+                let after = refreshes(&eng.views().await?);
+                ensure!(
+                    after > before,
+                    "change {i}: the catch-up returned without a rebuild of the full-mode view \
+                     ({before} -> {after} whole-view refreshes, {took:?})"
+                );
+                ctx.log(format!(
+                    "change {i}: exact after a catch-up of {took:?}, whole-view refreshes {before} -> {after}"
+                ));
+            }
+            eng.stop().await?;
+            Ok(())
+        },
+    );
+}
+
+/// A soak's engine as a process of its own, against a real server: what is read of it, its memory, a
+/// crash, a stop, and one that ends by itself, which has to be told with how it ended.
+#[test]
+fn selftest_soak_engine_as_a_process() {
+    scenario("self_soak_proc", |ctx| async move {
+        let db = ctx.new_db("self_soak_proc").await?;
+        let mut c = db.conn().await?;
+        exec(&mut c, "CREATE TABLE t (id INT PRIMARY KEY, n INT)").await?;
+        exec(&mut c, "INSERT INTO t VALUES (1, 1)").await?;
+        let specs = [ViewSpec::new(
+            "sp_rows",
+            Kind::Incremental,
+            "SELECT t.id, t.n FROM t",
+        )];
+        let (mut eng, _) = start_engine_with_views::<Shipped>(&ctx, &db, &specs, &[]).await?;
+        exec(&mut c, "INSERT INTO t VALUES (2, 2)").await?;
+        eng.catch_up(&mut c, t_catchup(), 2, FullViews::Wait)
+            .await?;
+        check_views(&db, &specs).await?;
+        wait_until("the flush in /stats", t_catchup(), || async {
+            Ok(eng.views().await?.view(&db, "sp_rows").is_some())
+        })
+        .await?;
+        let (rss, heap) = eng.memory()?;
+        ensure!(rss > 0 && heap.is_none(), "{rss} KiB, {heap:?}");
+        let life = eng.life().rss.context("a process has a series")?;
+        eng.crash().await?;
+        ensure!(!life.lock().unwrap().is_empty(), "no memory sample");
+
+        // Not before it streams: SIGTERM ends a process that has not set up its handler yet.
+        let mut eng = Shipped::start(&ctx, &db, &[]).await?;
+        eng.wait_for("streaming", t_ready(), |r| r.streaming)
+            .await?;
+        eng.stop().await?;
+
+        let mut eng = Shipped::start(&ctx, &db, &[]).await?;
+        eng.wait_for("streaming", t_ready(), |r| r.streaming)
+            .await?;
+        engineproc::signal(eng.pid(), engineproc::Signal::Kill)?;
+        let told = eng
+            .wait_for("nothing", t_catchup(), |_| false)
+            .await
+            .expect_err("the process is gone");
+        let told = format!("{told:#}");
+        ensure!(
+            told.contains("ended by itself") && told.contains("signal: 9"),
+            "{told}"
+        );
+        Ok(())
+    });
+}
+
 /// WARN accounting (§4): a synthetic 40-line log, two allowlisted buckets (a target behind and
 /// reconnecting, `EXPECTED_WARNS`) and one unexpected one; an `ERROR` line and a panic are hard
 /// failures, and a level word inside a message must not move the line's bucket.
@@ -765,7 +1264,7 @@ fn selftest_an_outage_ends_when_every_session_is_replaced() {
         })
         .await?;
 
-        let loss = SourceLoss::before(&eng);
+        let loss = SourceLoss::before(&mut eng).await?;
         let began = unix_now();
         let ids = session_ids(&mut c, &format!("DB = {}", q(&db.name))).await?;
         ensure!(ids.len() >= 3, "the engine's sessions: {ids:?}");
@@ -894,6 +1393,40 @@ fn selftest_strict_skip_rules() {
     // Strict off, or not covering the test: the skip stays a visible skip.
     assert!(skip_failure(None, "targets_pg_first_build", "no PostgreSQL DSN").is_none());
     assert!(skip_failure(Some("targets_"), "tg_fanout", "no DSN").is_none());
+
+    // A scenario tag is not necessarily the libtest name. Strict must judge either name, including
+    // the last segment of a module-qualified path, while the printed line keeps the tag as context.
+    const TAG: &str = "reg_xa_def";
+    const REAL: &str = "availability::reg_xa_view_defined_while_prepared";
+    assert!(strict_applies_to(REAL, TAG, REAL));
+    assert!(strict_applies_to(
+        "reg_xa_view_defined_while_prepared",
+        TAG,
+        REAL
+    ));
+    assert!(strict_applies_to("reg_xa_view_", TAG, REAL));
+    assert!(strict_applies_to(TAG, TAG, REAL));
+    assert!(!strict_applies_to("reg_other", TAG, REAL));
+    assert!(skip_failure_for(None, TAG, REAL, "no DSN").is_none());
+    let msg = skip_failure_for(Some(REAL), TAG, REAL, "no DSN")
+        .expect("the exact real name must refuse a skip with a different tag");
+    assert!(msg.contains(REAL) && msg.contains(TAG), "{msg}");
+    assert!(msg.contains("no DSN"), "{msg}");
+    assert_eq!(
+        skip_line(TAG, REAL, "no DSN"),
+        "SKIP availability::reg_xa_view_defined_while_prepared [reg_xa_def]: no DSN"
+    );
+    assert_eq!(
+        skip_line(REAL, REAL, "no DSN"),
+        "SKIP availability::reg_xa_view_defined_while_prepared: no DSN"
+    );
+    // A module prefix of the real path covers it too.
+    assert!(strict_applies_to("availability::", TAG, REAL));
+    // Only a libtest-shaped thread name stands for the test; other threads fall back to the tag.
+    assert!(is_test_path(REAL) && is_test_path("reg_xa_def"));
+    for other in ["main", "tokio-runtime-worker", "", "a::", "::a", "1st"] {
+        assert!(!is_test_path(other), "{other:?} is no libtest name");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -8,6 +8,8 @@
 mod common;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -65,6 +67,66 @@ async fn restart(db: &Db, container: &str) -> Result<()> {
     }
 }
 
+const RESTART_WRITES: usize = 200;
+
+/// Starts the writer used by both restart legs. The counter is the witness of the restart window:
+/// it counts committed inserts, rather than guessing from a sleep whether the writer got going.
+/// The first row is a rendezvous: a fast writer cannot finish all 200 rows before the polling task
+/// gets its first look. It resumes when the restart is invoked, so writes still race the shutdown.
+fn restart_writer(
+    db: &Db,
+    first: usize,
+) -> (
+    tokio::task::JoinHandle<()>,
+    Arc<AtomicUsize>,
+    Arc<tokio::sync::Notify>,
+) {
+    let written = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&written);
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let resume_writer = Arc::clone(&resume);
+    let db = db.clone();
+    let handle = tokio::spawn(async move {
+        let mut c = match db.conn().await {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let mut rendezvous = true;
+        for id in first..first + RESTART_WRITES {
+            let sql = format!("INSERT INTO entities VALUES ({id}, {}, 'new')", id % 7);
+            if c.query_drop(sql).await.is_err() {
+                return;
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            if rendezvous {
+                rendezvous = false;
+                resume_writer.notified().await;
+            }
+        }
+    });
+    (handle, written, resume)
+}
+
+/// Waits for committed writer progress, then returns the number written at the restart boundary.
+/// A writer that never connects or never commits cannot make this leg pass by sleeping.
+async fn wait_restart_window(written: &Arc<AtomicUsize>) -> Result<usize> {
+    wait_until(
+        "the restart writer to commit its first row",
+        Duration::from_secs(30),
+        || {
+            let written = Arc::clone(written);
+            async move { Ok(written.load(Ordering::SeqCst) >= 1) }
+        },
+    )
+    .await?;
+    let at_restart = written.load(Ordering::SeqCst);
+    ensure!(
+        at_restart < RESTART_WRITES,
+        "the writer finished all {RESTART_WRITES} rows before the restart; no mid-write window was observed"
+    );
+    Ok(at_restart)
+}
+
 const DDL: &[&str] = &[
     "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL, status VARCHAR(10) NOT NULL)",
     "INSERT INTO entities VALUES (10, 1, 'new'), (11, 1, 'paid'), (12, 2, 'new'), (13, 3, 'paid')",
@@ -100,23 +162,13 @@ fn exclusive_server_restarts_are_not_fatal() {
         let mut next = 100;
         for round in 1..=5 {
             // Writes right before and during the shutdown keep flushes and position saves going.
-            let writer = {
-                let db = db.clone();
-                let first = next;
-                tokio::spawn(async move {
-                    let mut c = match db.conn().await {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-                    for id in first..first + 200 {
-                        let sql = format!("INSERT INTO entities VALUES ({id}, {}, 'new')", id % 7);
-                        if c.query_drop(sql).await.is_err() {
-                            return;
-                        }
-                    }
-                })
-            };
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let (writer, written, resume) = restart_writer(&db, next);
+            let at_restart = wait_restart_window(&written).await?;
+            ctx.log(format!(
+                "restart {round}: {at_restart}/{RESTART_WRITES} rows committed before restart; \
+                 rows remain to write"
+            ));
+            resume.notify_one();
             restart(&db, &container).await?;
             let _ = writer.await;
             next += 200;
@@ -274,23 +326,13 @@ fn exclusive_tgt_pg_target_server_restart_is_not_fatal() {
             // Writes right before and during the shutdown keep flushes and position saves
             // going; the target's owed queue grows over the restart exactly as it does in the
             // field when an operator bounces a replica the views live on.
-            let writer = {
-                let db = db.clone();
-                let first = next;
-                tokio::spawn(async move {
-                    let mut c = match db.conn().await {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
-                    for id in first..first + 200 {
-                        let sql = format!("INSERT INTO entities VALUES ({id}, {}, 'new')", id % 7);
-                        if c.query_drop(sql).await.is_err() {
-                            return;
-                        }
-                    }
-                })
-            };
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            let (writer, written, resume) = restart_writer(&db, next);
+            let at_restart = wait_restart_window(&written).await?;
+            ctx.log(format!(
+                "pg target restart {round}: {at_restart}/{RESTART_WRITES} source rows committed \
+                 before restart; rows remain to write"
+            ));
+            resume.notify_one();
             restart_pg(&pgdb, &container).await?;
             let _ = writer.await;
             next += 200;
@@ -581,25 +623,41 @@ fn exclusive_mariadb_compressed_window_is_unreadable() {
             "the reported error lacks the documented fix hint — log {}",
             eng.log_path.display()
         );
-        // ...and it keeps retrying rather than dying. The GLOBAL is OFF again and the writer is
-        // idle, so anything that moved the position would have been the reader passing the events
-        // it cannot decode — that is what the position check below rules out.
-        eng.check_alive()?;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // ...and it keeps coming back to them rather than dying: two more rounds after the first,
+        // each refused at the window again. The GLOBAL is OFF again and the writer is idle, so a
+        // round that is not refused there has passed the events it cannot decode, and so has any
+        // saved position past the window. Both are asked on every poll, so a reader that passes
+        // the window fails here however the backoff happens to be timed (#925: a fixed two-second
+        // look saw the position pass on main with 0.1 s to spare, and missed it on the pull
+        // request that caused it).
         let mut mc = db.conn().await?;
-        let saved: (String, u64) = mc
-            .query_first("SELECT CAST(binlog_file AS CHAR), binlog_pos FROM _lazyview_status")
-            .await?
-            .context("no saved position after the window")?;
-        ensure!(
-            (saved.0.as_str(), saved.1) < (window_end.file.as_str(), window_end.pos),
-            "the reader passed the unreadable events: it saved {}:{} while the window's \
-             transaction ends at {}:{}",
-            saved.0,
-            saved.1,
-            window_end.file,
-            window_end.pos
-        );
+        let t = Instant::now();
+        loop {
+            eng.check_alive()?;
+            let saved: (String, u64) = mc
+                .query_first("SELECT CAST(binlog_file AS CHAR), binlog_pos FROM _lazyview_status")
+                .await?
+                .context("no saved position after the window")?;
+            ensure!(
+                (saved.0.as_str(), saved.1) < (window_end.file.as_str(), window_end.pos),
+                "the reader passed the unreadable events: it saved {}:{} while the window's \
+                 transaction ends at {}:{}",
+                saved.0,
+                saved.1,
+                window_end.file,
+                window_end.pos
+            );
+            let refused = counter(&eng, "stream_reconnect_undecodable");
+            if refused >= 3 {
+                break;
+            }
+            ensure!(
+                t.elapsed() < Duration::from_secs(60),
+                "the reader was refused at the window {refused} times in 60 s, want 3: a round that \
+                 is not refused there read past the unreadable events"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         ensure!(
             scalar_i64(&mut mc, "SELECT COUNT(*) FROM items WHERE id = 987654").await? == 1,
             "the compressed marker row was not written to items"

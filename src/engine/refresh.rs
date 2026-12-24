@@ -3,6 +3,7 @@ use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
+use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
     kept_after_no_target_round, lower_since, owe_excluded_target, since_after_round, stale_from,
@@ -11,7 +12,7 @@ use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::{self, SweepRound};
 use crate::engine::*;
 use crate::engine::{
-    BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, Refreshed, RoundDebt,
+    BuildKind, Down, Lag, LiveRefresh, Next, PendingRefresh, ReadDiffers, Refreshed, RoundDebt,
 };
 use crate::lookback::Lookback;
 use crate::meta;
@@ -21,7 +22,7 @@ use crate::otel;
 use crate::source::Cursor;
 use crate::supervisor::{self, Supervisor};
 use crate::target;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -339,6 +340,13 @@ impl Engine {
             .map(|l| l.frozen)
             .unwrap_or(false);
         self.rebuild_routes();
+        // A definition the server reads differently (the build's read check) does not heal on a
+        // backoff: its one ERROR, and nothing plans it again until the definition changes or a
+        // DDL on a table it reads re-plans it (the rule of the plan's own refusals, `plan_failed`).
+        if e.downcast_ref::<ReadDiffers>().is_some() {
+            self.slot_error(i, &e).await;
+            return;
+        }
         if self.retry_is_enough(i, &e) {
             // The retry is what this view is still waiting for, so the floor the failed build held
             // at its read stays where it was until a build started at or after it swaps in
@@ -382,6 +390,7 @@ impl Engine {
                 &st.name,
                 &mut st.recent,
                 st.since.as_ref(),
+                true,
             )
             .await;
         if let Some(s) = otel_refresh.as_mut() {
@@ -738,7 +747,7 @@ impl Engine {
         &mut self,
         i: usize,
         name: &str,
-        r: Refreshed,
+        mut r: Refreshed,
         lagging: &[String],
         floor: Position,
         targets: &[String],
@@ -773,17 +782,25 @@ impl Engine {
             for t in unread.drain(..) {
                 l.stands_alone(&t);
             }
+            l.left_unanswered(targets, lagging);
         }
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
-            note_target_write_err(&self.targets, &self.metrics, t, e);
-            if supervisor::is_target_lost(e) {
+            if is_leader_hold(e) {
+                // #580: this instance's own leadership gate refused the write, so the target failed
+                // nothing: it is owed the units ([`first_failure`] starts no failure for it), and
+                // neither the target's error counters nor its outage hear of it.
+                debug!(view = %name, target = %t,
+                       "write held by the leadership lock: {e:#}; the target is owed it");
+            } else if supervisor::is_target_lost(e) {
+                note_target_write_err(&self.targets, &self.metrics, t, e);
                 // Said once for the target when this flush ends ([`Engine::report_outages`]).
                 debug!(view = %name, target = %t, "write failed: {e:#}; retrying");
                 if let Some(x) = self.targets.get_mut(t) {
                     x.outage.lost(s.def_id, e);
                 }
             } else {
+                note_target_write_err(&self.targets, &self.metrics, t, e);
                 warn!(view = %name, target = %t, "write failed: {e:#}; retrying");
             }
             l.behind.remove(t.as_str());
@@ -804,6 +821,7 @@ impl Engine {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                fed: Default::default(),
             });
         }
         // Owed-set accounting (#214, lv-super ruling 2026-11-22): every target this refresh
@@ -864,6 +882,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    fed: Default::default(),
                 },
             );
         }
@@ -888,9 +907,12 @@ impl Engine {
         }
         // The kept keys change hands here, by the rule of [`hand_kept_keys`]: a target the bound
         // reported shed is handed nothing, and every other owed entry gets this refresh's sets both
-        // as its debt and as #214's re-fed marks.
-        hand_kept_keys(l, &r, lagging);
-        s.stats.refreshed(r.units, r.partial, r.all, &r.work);
+        // as its debt and as #214's re-fed marks. One whose looked-up keys pass its own share is owed
+        // the executor hook decides whether the whole view is owed instead, before this call returns.
+        // The refresh's sets move into one that all of them share, so the statistics count them first.
+        s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
+        let over = hand_kept_keys(l, &mut r, lagging, self.cfg.mem.lag_target_bytes);
+        self.lag_shed_kept(i, name, over);
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.
@@ -916,6 +938,17 @@ impl Engine {
             l.recent = recent;
         }
         match r {
+            Err(e) if is_leader_hold(&e) => {
+                // This instance's own gate refused the attempt. The refresh did not reach
+                // `note_refresh`, so no lag entry (and no whole-view debt) is created: put the
+                // complete batch back and let the next confirmed flush write it.
+                let s = &mut self.slots[i];
+                if let Some(l) = s.live.as_mut() {
+                    l.dirty.merge(dirty);
+                }
+                s.retry_at = Some(Instant::now() + connect_retry_delay(1));
+                debug!(view = %name, "write held by the leadership lock: {e:#}; the batch stays buffered");
+            }
             Err(e) => {
                 if binlog::is_transient(&e) {
                     self.heal_src().await;
@@ -939,7 +972,11 @@ impl Engine {
                 );
                 s.retry_at = Some(Instant::now() + delay);
                 Metrics::add(&self.metrics.refresh_errors, 1);
-                warn!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                if read::is_read_position_refused(&e) {
+                    debug!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                } else {
+                    warn!(view = %name, attempt = n, "refresh failed: {e:#}; retrying in {delay:?}");
+                }
                 if n == REFRESH_ERROR_SHOWN_AFTER {
                     let msg = format!(
                         "refresh failed {n} times in a row, retrying with backoff (the table is stale \
@@ -1155,6 +1192,10 @@ impl Engine {
     /// from then on and reported. `dirty` is cleared (except a pending rebuild) unless reading
     /// the sources failed. `i` is the view's slot: a whole-view refresh of a unit-based view is a
     /// sweep that lives across rounds, and its cursors are held on the slot.
+    /// `hold_is_error` is true for a live flush: this instance's own leadership refusal aborts the
+    /// attempt before `dirty` is cleared, so `live_end` can put the whole batch back and retry it
+    /// after the lock is confirmed. Lag retries and build-internal refreshes keep their existing
+    /// per-target failure accounting.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn refresh(
         &mut self,
@@ -1166,7 +1207,11 @@ impl Engine {
         table: &str,
         recent: &mut Lookback,
         since: Option<&Position>,
+        hold_is_error: bool,
     ) -> Result<Refreshed> {
+        // A swept round can clear `all` before its unit writes. Remember the ask so an early
+        // leadership hold puts it back with the rest of the batch.
+        let was_all = dirty.all;
         // The feed (accumulate) decided a gap window's vanished children could not be named and
         // reported the whole-view fallback on the buffer. It is not consumed here: the two
         // consumers that fold the view's facts — [`Self::live_end`] (which also charges the
@@ -1183,8 +1228,9 @@ impl Engine {
             self.note_sweep(i, &out);
             // The whole-view ask of this round answered (a unit-based view refreshed whole, or a
             // global aggregate's read): counted once per answered ask, beside the sweep's own
-            // record. A run that failed is not an answer — the retry counts it when it lands.
-            if out.is_ok() && !p.idle && (p.whole || p.global) {
+            // record. A run that failed is not an answer — the retry counts it when it lands — and
+            // neither is a live run this instance's own leadership gate held (it is retried whole).
+            if answered(&out, hold_is_error) && !p.idle && (p.whole || p.global) {
                 self.slots[i].stats.whole_read();
                 // The supervised whole read, priced by the run's own biggest op: a run that read
                 // the view whole held all of it in one statement, and a swept run's biggest op is a
@@ -1203,7 +1249,7 @@ impl Engine {
                     }
                 }
             }
-            return finish_refresh(dirty, p, out);
+            return finish_refresh(dirty, p, out, hold_is_error);
         }
         let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
         let mut work = crate::stats::Work::default();
@@ -1227,7 +1273,7 @@ impl Engine {
             self.read_barrier().await?;
             let rows = self
                 .src
-                .run(async |c| mv::read_source(c, plan, layout, None, &self.metrics, fresh).await)
+                .read_source(plan, layout, None, &self.metrics, fresh)
                 .await?;
             // The one whole read not bounded by the shape that asked for it: a global aggregate is
             // one row and says nothing, a window whose windows share no PARTITION BY is the size of
@@ -1247,7 +1293,13 @@ impl Engine {
             for t in targets {
                 match self.apply_target(t, table, layout, None, &new).await {
                     Ok(a) => work.rows.applied(&a),
-                    Err(e) => failed.push((t.clone(), e)),
+                    Err(e) => {
+                        if hold_is_error && is_leader_hold(&e) {
+                            dirty.all |= was_all;
+                            return Err(e);
+                        }
+                        failed.push((t.clone(), e));
+                    }
                 }
             }
             dirty.all = false;
@@ -1380,9 +1432,7 @@ impl Engine {
                 // the whole read is the sweep's fallback, so it pays the same liveness price.
                 let rows = self
                     .src
-                    .run(async |c| {
-                        mv::read_source(c, plan, layout, None, &self.metrics, fresh).await
-                    })
+                    .read_source(plan, layout, None, &self.metrics, fresh)
                     .await?;
                 work.source_queries += 1;
                 // Converted once for the chunk and shared by every target of it (`Prepared` is
@@ -1392,7 +1442,13 @@ impl Engine {
                 for t in targets {
                     match self.apply_target(t, table, layout, None, &new).await {
                         Ok(a) => work.rows.applied(&a),
-                        Err(e) => failed.push((t.clone(), e)),
+                        Err(e) => {
+                            if hold_is_error && is_leader_hold(&e) {
+                                dirty.all |= was_all;
+                                return Err(e);
+                            }
+                            failed.push((t.clone(), e));
+                        }
                     }
                 }
                 let n = dirty.images.len();
@@ -1492,9 +1548,7 @@ impl Engine {
             let fresh = self.caps.fresh_snapshot;
             let rows = self
                 .src
-                .run(async |c| {
-                    mv::read_source(c, plan, layout, Some(&chunk), &self.metrics, fresh).await
-                })
+                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
                 .await?;
             work.source_queries += 1;
             // One conversion per chunk, shared by the chunk's targets (see `mv::apply_prepared`).
@@ -1508,7 +1562,13 @@ impl Engine {
                     .await
                 {
                     Ok(a) => work.rows.applied(&a),
-                    Err(e) => failed.push((t.clone(), e)),
+                    Err(e) => {
+                        if hold_is_error && is_leader_hold(&e) {
+                            dirty.all |= was_all;
+                            return Err(e);
+                        }
+                        failed.push((t.clone(), e));
+                    }
                 }
             }
         }
@@ -1623,20 +1683,28 @@ impl Engine {
                 continue;
             }
             let known = &self.targets[t.as_str()];
-            if !detached && (known.write.is_none() || known.sql_mode.is_none()) {
+            if !detached && known.settings.is_none() {
                 if let Err(e) = self.target_conn(t).await {
                     p.failed.push((t.clone(), e.context(format!("target {t}"))));
                     continue;
                 }
             }
             let target = &self.targets[t.as_str()];
-            let (Some(write), Some(mode)) = (target.write, target.sql_mode.clone()) else {
+            let Some(s) = target.settings.clone() else {
+                // Only a detached round can get here with nothing read: it dials nothing, and the
+                // answers belong to a connect. Its target is one the flush already wrote to or
+                // read from (both need the connect that read these), so there is no job to build
+                // for it this round: it fails the target the way an unreachable one fails, and the
+                // target's own backoff tries it again.
                 p.failed.push((
                     t.clone(),
-                    anyhow!("internal: target {t} has no write settings"),
+                    anyhow!(
+                        "target {t} has no write settings: no connect of this run has read them"
+                    ),
                 ));
                 continue;
             };
+            let (write, mode) = (s.write, s.sql_mode);
             let (opts, schema) = (target.opts.clone(), target.schema.clone());
             let endpoint = self
                 .sup
@@ -1767,8 +1835,11 @@ impl Engine {
                     // flush actually takes, so without it the number that says "this view had to be
                     // read whole" lived only in the single-view path of [`Self::refresh`] and the
                     // unsupervised sweep, and stayed 0 where an operator reads it. A run that
-                    // failed is not an answer: the retry counts it when it lands.
-                    if out.is_ok() && p.as_ref().is_ok_and(|p| !p.idle && (p.whole || p.global)) {
+                    // failed is not an answer: the retry counts it when it lands. Nor is a run the
+                    // leadership gate held: `finish_refresh` hands it back whole for the retry.
+                    if answered(out, true)
+                        && p.as_ref().is_ok_and(|p| !p.idle && (p.whole || p.global))
+                    {
                         self.slots[i].stats.whole_read();
                         // The same pricing as the single-view path of [`Self::refresh`], on the
                         // dispatch a supervised flush really takes: the run that read the view whole
@@ -1791,7 +1862,7 @@ impl Engine {
                     }
                 }
                 let r = match (p, out) {
-                    (Ok(p), Some(out)) => finish_refresh(&mut st.dirty, p, out),
+                    (Ok(p), Some(out)) => finish_refresh(&mut st.dirty, p, out, true),
                     (Err(e), _) => Err(e),
                     (Ok(_), None) => unreachable!("every prepared refresh ran"),
                 };
@@ -1871,6 +1942,26 @@ impl Engine {
         } else {
             None
         };
+        // #580: the flush asked the leadership gate once before this write (`Engine::flush`); this
+        // write asks it again before it connects and reads the target's old rows, and every
+        // statement of it asks once more (`mv::Gate`), through the predicate the supervisor's write
+        // ops use, which reads the lease's deadline from the clock. The first ask is the supervised
+        // op's `admit_write`: a write the gate refuses issues no statement at all, read or write, and
+        // its refusal is a `LeaderHold`, never the target's failure (`lag::first_failure`). The others
+        // stop a flush frozen in its read of the view or between its statements, which wakes with
+        // the gate already closed, before the beat task has run. One receiver clone per chunk and
+        // target, then a `watch` borrow and a clock read per ask: no round trip.
+        let leader = super::LeaderWriteGate {
+            state: self.leader_state.clone(),
+        };
+        let check = || supervisor::LeaderGate::check(&leader, t);
+        if let Err(e) = check() {
+            if let Some(s) = otel_write.as_mut() {
+                s.fail("held");
+            }
+            return Err(e.context(format!("target {t}")));
+        }
+        let gate = mv::Gate::new(&check);
         if let Err(e) = self.target_conn(t).await.map(|_| ()) {
             if let Some(s) = otel_write.as_mut() {
                 s.fail("connect");
@@ -1878,15 +1969,15 @@ impl Engine {
             return Err(e).with_context(|| format!("target {t}"));
         }
         let target = self.targets.get_mut(t).unwrap();
-        let (Some(c), Some(w)) = (target.conn.as_mut(), target.write) else {
-            if let Some(s) = otel_write.as_mut() {
-                s.fail("target");
-            }
-            bail!("internal: target {t} has no connection");
-        };
+        // The connect just ran, and the one arm of it that hands out a connection hands out the
+        // server's answers with it ([`Target::writing`]): the inline apply's session and its
+        // statement limits are the same connect's, so nothing here asks for a second proof.
+        let (c, w) = target
+            .writing()
+            .expect("target_conn filled the write settings with the connection");
         let r = match tokio::time::timeout(
             timeout,
-            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics),
+            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics, gate),
         )
         .await
         {
@@ -1941,6 +2032,14 @@ impl Engine {
     }
 }
 
+/// Whether a supervised run answered its round: it ran, and (for a live flush, `hold_is_error`) no
+/// write of it was held by this instance's own leadership gate, which [`finish_refresh`] turns into
+/// a retry of the whole round. One pass over the run's failed targets, per round.
+fn answered(out: &Result<supervisor::Outcome>, hold_is_error: bool) -> bool {
+    out.as_ref()
+        .is_ok_and(|o| !(hold_is_error && o.failed.iter().any(|(_, e)| is_leader_hold(e))))
+}
+
 /// Runs the chunk ops of a prepared refresh on the supervisor's pools.
 pub(super) async fn run_pending(
     sup: &Supervisor,
@@ -1958,12 +2057,27 @@ pub(super) fn finish_refresh(
     dirty: &mut ViewDirty,
     p: PendingRefresh,
     out: Result<supervisor::Outcome>,
+    hold_is_error: bool,
 ) -> Result<Refreshed> {
     if p.idle {
         return Ok(Refreshed::default());
     }
     let mut failed = p.failed;
-    let out = out?;
+    let mut out = out?;
+    // A live flush must not clear its buffer when its own leadership gate refused a write. Keep
+    // the other target failures in their usual order for the non-live callers. The hold check is
+    // per view round, not per event: it walks only the two target-scoped failed lists, stopping at
+    // the first typed hold, and each error-chain downcast is bounded by that error's context chain.
+    // `remove` shifts at most one such list. The normal `extend` moves `out.failed` into the existing
+    // vector (with at most one vector growth), clones no item and issues no query.
+    if hold_is_error {
+        if let Some(at) = failed.iter().position(|(_, e)| is_leader_hold(e)) {
+            return Err(failed.remove(at).1);
+        }
+        if let Some(at) = out.failed.iter().position(|(_, e)| is_leader_hold(e)) {
+            return Err(out.failed.remove(at).1);
+        }
+    }
     failed.extend(out.failed);
     let mut work = p.work;
     work.source_queries += out.chunks as u64;

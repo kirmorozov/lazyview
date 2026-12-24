@@ -1,5 +1,6 @@
 //! slots: the definition rows the engine keeps, and what arrives, retires or is dropped from them.
 use crate::analyze;
+use crate::analyze::Mode;
 use crate::engine::fence::leader_holds;
 use crate::engine::indexes::index_decls;
 use crate::engine::*;
@@ -9,15 +10,32 @@ use crate::metrics::Metrics;
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// [`Engine::full_due`] over one slot and the configured `interval`, without the rest of the
+/// engine: the one formula of the refresh slot, which the flush waits for and the position
+/// watchdog excuses ([`crate::engine::lag::refresh_slot_coming_of_slot`], #920).
+pub(super) fn full_due_of(s: &Slot, interval: Duration) -> Option<Instant> {
+    s.last_full.map(|t| t + interval)
+}
+
+/// Whether the live version `l` waits for its next refresh slot, by the flush's own condition
+/// (#923 round 2): a full-mode view whose whole read is owed (`dirty.all`), or any view whose
+/// affected rows are unknown after a source DDL (`dirty.rebuild`). ONE predicate, read by the
+/// flush when it schedules the wake (`flush_due`) and by the position watchdog when it excuses
+/// the still position ([`crate::engine::lag::refresh_slot_coming_of_slot`]), so the two can never
+/// disagree about which views the slot defers.
+pub(super) fn waits_for_refresh_slot(l: &Version) -> bool {
+    l.dirty.rebuild || (l.dirty.all && matches!(l.plan.mode, Mode::Full(_)))
+}
 
 impl Engine {
     /// Earliest time a routine full rebuild of this slot may start (rebuilds of full-mode views,
     /// or of incremental views whose affected rows are unknown, run at most once per interval).
     /// `None`: right away (no rebuild in this run yet, e.g. a resumed view).
     pub(super) fn full_due(&self, s: &Slot) -> Option<Instant> {
-        s.last_full.map(|t| t + self.cfg.full_refresh_interval)
+        full_due_of(s, self.cfg.full_refresh_interval)
     }
 
     /// Re-reads `_lazyview` and reconciles slots: new, changed, renamed, retargeted, removed.
@@ -198,7 +216,7 @@ impl Engine {
             // ignores — their one WARN each, on the read that says something the slot has not
             // said yet.
             self.note_ignored(idx, ignored);
-            let Some(plan) = self.plan_slot(idx, d).await else {
+            let Some(plan) = self.plan_slot(idx, d).await? else {
                 continue;
             };
             let name = plan.name.clone();
@@ -323,6 +341,7 @@ pub(super) mod tests {
             primary: false,
             lineage: Vec::new(),
             epoch: Vec::new(),
+            reads: Default::default(),
             identity: Vec::new(),
             partial: Vec::new(),
             key_budget: 3072,
@@ -410,6 +429,7 @@ pub(super) mod tests {
             error: None,
             retired: Vec::new(),
             last_full: None,
+            shown_since: None,
             wanted: Vec::new(),
             stale_since: None,
             waiting: None,
@@ -430,6 +450,7 @@ pub(super) mod tests {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            read_check: None,
             stats: crate::stats::Flush::default(),
             applied_ts: 0,
             // #278: this view declares nothing, so the reconcile pass has nothing to converge
@@ -468,6 +489,30 @@ pub(super) mod tests {
             state: "HY000".into(),
         }))
         .context("saving the binlog position")
+    }
+
+    /// The definition read check is owed until a build has run it: the retry of a first build
+    /// that failed before the check carries it again; a routine rebuild or a catch-up never does.
+    #[test]
+    fn a_read_check_rides_new_versions_until_one_ran_it() {
+        let def = crate::analyze::parse_definition("CREATE VIEW v AS SELECT id FROM t").unwrap();
+        let mut s = slot(None, None);
+        s.read_check = Some(Arc::new(crate::engine::ReadCheck::new(def, HashMap::new())));
+        assert!(
+            s.read_check_for(false).is_none(),
+            "a routine rebuild or a catch-up"
+        );
+        let first = s.read_check_for(true).expect("the first build of the plan");
+        let retry = s
+            .read_check_for(true)
+            .expect("the retry of a build that did not run it");
+        assert!(Arc::ptr_eq(&first, &retry));
+        retry.ran.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            s.read_check_for(true).is_none(),
+            "a check that ran is owed by no build"
+        );
+        assert!(s.read_check.is_none());
     }
 
     /// A clean server restart answers 1053 to statements in its shutdown window: reconnect, do

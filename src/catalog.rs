@@ -221,6 +221,15 @@ impl Column {
         }
     }
 
+    /// [`Self::param`] without the collation a bound string carries ([`text_param`]).
+    pub(crate) fn param_without_collate(&self) -> &str {
+        let at = self.param.rfind(" COLLATE ");
+        match at.filter(|_| self.param.starts_with(TEXT_PARAM_PREFIX)) {
+            Some(i) => &self.param[..i],
+            None => &self.param,
+        }
+    }
+
     /// Drops the `COLLATE` of a string param when the column has `default`, the collation that
     /// `CAST(... AS CHAR CHARACTER SET charset)` yields on the server. The param then has the
     /// column's own IMPLICIT coercibility; an EXPLICIT one clashes with any `COLLATE` in the view
@@ -250,7 +259,7 @@ pub const HEX_PARAM: &str = "UNHEX(?)";
 /// The start of a bound string's placeholder ([`text_param`]'s shape). The collation probes of the
 /// flavors (`crate::source::mysql::default_collation`, `crate::source::maria::default_collation`)
 /// ask the server about this same expression, and the lookup that drops a `COLLATE`
-/// (`crate::engine::without_collate`) recognizes a bound string by this prefix: one text, four
+/// ([`Column::param_without_collate`]) recognizes a bound string by this prefix: one text, four
 /// places that have to change together.
 pub(crate) const TEXT_PARAM_PREFIX: &str = "CAST(UNHEX(?) AS CHAR CHARACTER SET ";
 
@@ -409,6 +418,25 @@ impl Catalog {
             return Ok(None);
         };
         let t = Arc::new(t);
+        self.tables.insert(key, t.clone());
+        Ok(Some(t))
+    }
+
+    /// The PostgreSQL source loader. A missing or unsupported shape is a named error, never an
+    /// empty catalog entry. Both the connection and the loader live behind `service`.
+    #[cfg(feature = "service")]
+    pub(crate) async fn get_postgres(
+        &mut self,
+        conn: &crate::target::postgres::PgConn,
+        schema: &str,
+        name: &str,
+    ) -> Result<Option<Arc<TableInfo>>> {
+        let key = (schema.to_string(), name.to_string());
+        if let Some(t) = self.tables.get(&key) {
+            return Ok(Some(t.clone()));
+        }
+        let loaded = crate::pgsrc::catalog::load_table_pg(&conn.client, schema, name).await?;
+        let t = Arc::new(loaded);
         self.tables.insert(key, t.clone());
         Ok(Some(t))
     }

@@ -281,6 +281,12 @@ pub(crate) enum CommitStep {
 /// ([`crate::source::FenceState`]) belong to the engine; the WARN texts name the caller's
 /// `fallback` wait. `Err` is a transient connection failure (the caller heals and retries); a
 /// ruled-out fence caches why and answers [`CommitStep::RuledOut`].
+///
+/// Cost (per fence attempt, i.e. per flush): one query (commit) with the probe cached, or four
+/// or five queries (probe / commit, including table creation when needed) on the first successful
+/// attempt; one Position clone (the binlog file name) on success; no allocation sized by rows or
+/// events. The probe is cached once per connection. The file-name clone can be avoided on later
+/// successes by using `Position::clone_from` to reuse an existing buffer; this change is comment-only.
 pub(crate) async fn commit_order(
     conn: &mut Conn,
     boundary: &crate::source::Position,
@@ -309,7 +315,7 @@ pub(crate) async fn commit_order(
                 }
                 state.commit_order = Some(false);
                 report.fence_warn = Some(format!(
-                    "commit fence unavailable ({e:#}); {fallback}, which is not exact under load"
+                    "commit fence unavailable ({e:#}); {fallback}, which is not exact under load. Fix: run `lazyview setup` with the setup account"
                 ));
             }
         }
@@ -329,7 +335,8 @@ pub(crate) async fn commit_order(
             }
             state.commit_order = Some(false);
             report.fence_warn = Some(format!(
-                "commit fence write to {} failed ({e:#}); {fallback}, which is not exact under load",
+                "commit fence write to {} failed ({e:#}); {fallback}, which is not exact under load. Fix: run `lazyview setup` with the setup account, or GRANT INSERT, UPDATE on `{}` to the service account",
+                table(),
                 table()
             ));
             Ok(CommitStep::RuledOut)
@@ -697,12 +704,6 @@ impl DecodeTwin {
 /// line up with `tme`, and what the twin is cut from.
 #[cfg(any(test, feature = "testkit"))]
 pub fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
-    twin_of(ev, tme, false)
-}
-
-/// The same call, internal-only in a build without `testkit` (see [`decode_twin`]).
-#[cfg(not(any(test, feature = "testkit")))]
-pub(crate) fn decode_twin(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Option<DecodeTwin>> {
     twin_of(ev, tme, false)
 }
 

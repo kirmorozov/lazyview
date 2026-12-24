@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crate::binlog::connect::product;
 use crate::otel;
 use crate::source::mysql::{
-    classify_query, decode_twin, decode_twin_bare, dump_sids, mysql_gtid, tme_name,
-    xa_prepare_event, DecodeTwin, Payload, QueryKind,
+    classify_query, decode_twin_bare, dump_sids, mysql_gtid, tme_name, xa_prepare_event,
+    DecodeTwin, Payload, QueryKind,
 };
 use crate::source::{
     is_duplicate_server_id_error, maria, missing_binlog_message, position_rule, server_identity,
@@ -596,12 +596,10 @@ pub struct DecodedRows {
 }
 
 /// One table map of [`Tracker::tables`]: the file generation it was last seen in, its columns
-/// and its two decode twins — names kept ([`BinlogReader::rows`]) and bare
-/// ([`BinlogReader::decoded_rows`]).
+/// and its bare decode twin ([`BinlogReader::decoded_rows`]).
 struct TableEntry {
     gen: u64,
     map: Arc<ColumnMap>,
-    twin: Option<DecodeTwin>,
     bare: Option<DecodeTwin>,
 }
 
@@ -845,25 +843,31 @@ impl Tracker {
     }
 
     /// The map for one layout: slot `i` names the i-th catalog column the image
-    /// keeps, so a skipped column has no entry at all.
+    /// keeps, so a skipped column has no entry at all. `Skip::omits` is the single
+    /// generated-column predicate; cascade's positional fallback uses the same
+    /// predicate through `Skip::NonVirtual` rather than a second catalog match.
+    /// Cost: at a TABLE_MAP shape reconciliation (never per row; an unchanged shape returns in
+    /// `set_image_maps` before this), each candidate layout walks `info.columns` O(catalog
+    /// columns) and collects a retained Vec; `ImageMap::new` then walks that Vec twice and
+    /// allocates its slot Arc and inverse Vec, all O(catalog columns). At most three candidates
+    /// are offered, and this function issues no query (the surrounding reconciliation's catalog
+    /// read is once per changed table shape).
     fn build_image_map(info: &crate::catalog::TableInfo, skip: Skip) -> ImageMap {
         let column_of_slot: Vec<u16> = info
             .columns
             .iter()
             .enumerate()
-            .filter_map(|(ordinal, c)| match skip {
-                Skip::None => Some(ordinal as u16),
-                Skip::NonVirtual
-                    if c.generated.is_some() && !c.generated.as_ref().unwrap().stored =>
-                {
-                    None
-                }
-                Skip::NonVirtual => Some(ordinal as u16),
-                Skip::Base if c.generated.is_some() => None,
-                Skip::Base => Some(ordinal as u16),
-            })
+            .filter_map(|(ordinal, c)| (!skip.omits(c)).then_some(ordinal as u16))
             .collect();
         ImageMap::new(column_of_slot)
+    }
+
+    #[cfg(test)]
+    pub(super) fn build_image_map_for_test(
+        info: &crate::catalog::TableInfo,
+        skip: Skip,
+    ) -> ImageMap {
+        Self::build_image_map(info, skip)
     }
 
     /// An entry whose images match no layout: every rows event of this table is
@@ -1282,8 +1286,7 @@ impl BinlogReader {
 
     /// The table map currently known for `table_id` (column types / metadata).
     ///
-    /// Embedder seam: lazyview decodes rows through [`BinlogReader::rows`]; an embedder that
-    /// builds its own column layout reads the TABLE_MAP here.
+    /// Embedder seam: an embedder that builds its own column layout reads the TABLE_MAP here.
     pub fn table_map(&self, table_id: u64) -> Option<&TableMapEvent<'static>> {
         self.t.table_map(table_id)
     }
@@ -1312,26 +1315,7 @@ impl BinlogReader {
         Ok(Some(item))
     }
 
-    /// Decodes the rows of a `Rows` item: `(before, after)` images.
-    ///
-    /// Uses the table map seen in the stream for `table_id` (kept for the current and the
-    /// previous binlog file). Value notes: without signedness metadata (MariaDB's default
-    /// `binlog_row_metadata=NO_LOG`) unsigned integers come back as signed values of the column
-    /// width; TIMESTAMP is `Bytes("<epoch>[.<usec>]")`, ENUM its index, SET its bitmap bytes;
-    /// `PARTIAL_UPDATE_ROWS` after images may hold `BinlogValue::JsonDiff`.
-    ///
-    /// Embedder seam: the name-carrying path — every value's `Column` carries its column's name —
-    /// kept for embedders until they move to [`BinlogReader::decoded_rows`], and removed only
-    /// after they confirm. New code calls `decoded_rows`.
-    pub fn rows(
-        &self,
-        table_id: u64,
-        event: &Event,
-    ) -> Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> {
-        self.t.rows(table_id, event)
-    }
-
-    /// Decodes the rows of a `Rows` item as [`BinlogReader::rows`] does, with the table columns
+    /// Decodes the rows of a `Rows` item, with the table columns
     /// each image carries and the table map they were decoded under ([`DecodedRows`]). The rows
     /// carry no names (no copy of a schema, table or column name per value): a value's column is
     /// its image's ordinal (`before` / `after`), from the event's own bitmap, and its name that
@@ -1577,19 +1561,7 @@ impl BinlogReader {
 }
 
 impl Tracker {
-    /// [`Tracker::rows_inner`] tagged for review A-02: a rows event this build cannot decode. The
-    /// label names the table when a TABLE_MAP was seen for the id and the bare id when it was
-    /// not — the second is the commonest failure, and "table id 42" alone tells an operator
-    /// nothing. Runs only where a decode failed, never on the hot path.
-    pub(super) fn rows(
-        &self,
-        table_id: u64,
-        event: &Event,
-    ) -> Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> {
-        self.decode(table_id, event, false).map(|d| d.rows)
-    }
-
-    /// [`Tracker::rows`] through the bare twin, with the images' columns: see
+    /// [`Tracker::rows_inner`] through the bare twin, with the images' columns: see
     /// [`BinlogReader::decoded_rows`].
     pub(super) fn decoded_rows(&self, table_id: u64, event: &Event) -> Result<DecodedRows> {
         self.decode(table_id, event, true)
@@ -1616,14 +1588,15 @@ impl Tracker {
         })
     }
 
+    // Cost (guard R3): rows_inner walks the event's rows and, when present, each image's TIME
+    // columns through DecodeTwin::fix; ImageColumns::new walks image width once per event. The
+    // decoded row vector is collected per event and optional image metadata is built once per event;
+    // the event row count, fixed table column count, and image width bound those walks.
     fn rows_inner(&self, table_id: u64, event: &Event, bare: bool) -> Result<DecodedRows> {
-        let TableEntry {
-            map, twin, bare: b, ..
-        } = self.tables.get(&table_id).ok_or_else(|| {
+        let TableEntry { map, bare: b, .. } = self.tables.get(&table_id).ok_or_else(|| {
             anyhow!("cannot decode rows event: no TABLE_MAP seen for table id {table_id}")
         })?;
         let tme = &map.tme;
-        let twin = if bare { b } else { twin };
         let data = event
             .read_data()
             .with_context(|| format!("parsing rows event for {}", tme_name(tme)))?;
@@ -1640,10 +1613,10 @@ impl Tracker {
             );
         }
         let mut rows = re
-            .rows(twin.as_ref().map_or(tme, |t| t.tme()))
+            .rows(b.as_ref().map_or(tme, |t| t.tme()))
             .collect::<std::io::Result<Vec<_>>>()
             .with_context(|| format!("decoding rows of {} (table id {table_id})", tme_name(tme)))?;
-        if let Some(t) = twin {
+        if let Some(t) = b {
             for (before, after) in rows.iter_mut() {
                 for row in [before, after].into_iter().flatten() {
                     t.fix(row);
@@ -1782,6 +1755,11 @@ impl Tracker {
     }
 
     /// The TABLE_MAP arm of [`Tracker::map_event`]: remember the layout behind a table id.
+    // Cost (guard R3): on_table_map runs once per changed TABLE_MAP (an identical body returns
+    // before the twin and map allocations). The work is O(body length + N*K), where N is the table
+    // column count and K is the number of TIME(1)/(2) columns kept for the fix (K <= N, usually
+    // 0-2), because cols.contains(&i) is inside the per-column loops in decode_twin_body. This is
+    // base code this PR does not change.
     fn on_table_map(&mut self, ev: &Event) -> Result<Item> {
         let tme: TableMapEvent<'_> = ev.read_event().context("parsing TABLE_MAP event")?;
         let item = Item::TableMap {
@@ -1799,7 +1777,6 @@ impl Tracker {
                 return Ok(item);
             }
         }
-        let twin = decode_twin(ev, &tme)?;
         let bare = decode_twin_bare(ev, &tme)?;
         let map = Arc::new(ColumnMap::new(tme.into_owned(), ev.data())?);
         let table_id = map.tme.table_id();
@@ -1808,7 +1785,6 @@ impl Tracker {
             TableEntry {
                 gen: self.generation,
                 map,
-                twin,
                 bare,
             },
         );
@@ -1853,7 +1829,7 @@ impl Tracker {
     pub(super) fn map_event(&mut self, ev: Event) -> Result<Item> {
         // Both are fields of the header the connection has already parsed. Nothing else is built
         // before the call: `Position` holds a `String`, so it is made in the closure below, where
-        // an event has already failed — as `Tracker::rows` does. Reading it there is still the
+        // an event has already failed. Reading it there is still the
         // event's own position: `advance` moves `pos` to this event's end and only `on_rotate`
         // replaces the file, which it does after its own error points have run.
         let et = ev.header().event_type_raw();
