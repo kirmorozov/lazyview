@@ -28,7 +28,8 @@
 //! position (a restart re-reads them); they are dropped once the binlog is read past their
 //! window, so they hold no more than the changes of that window.
 
-use std::collections::HashSet;
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashSet};
 
 use crate::accumulate::KeySet;
 use crate::binlog::Position;
@@ -36,7 +37,9 @@ use crate::binlog::Position;
 /// Remembered images of one view version.
 #[derive(Default)]
 pub struct Lookback {
-    held: Vec<Held>,
+    // `extend` merges independently produced sequences, so insertion order does not order
+    // `until`. The heap keeps the expiry frontier at the front without scanning retained entries.
+    held: BinaryHeap<Reverse<Held>>,
 }
 
 struct Held {
@@ -46,6 +49,29 @@ struct Held {
     from: Position,
     /// Per alias.
     images: Vec<KeySet>,
+}
+
+// The heap needs an ordering, but the images are sets and have no useful order. Entries with
+// the same `until` are equivalent for expiry; comparing by `cmp` also keeps `Eq` consistent
+// with `Position`'s ordering rather than its string equality.
+impl PartialEq for Held {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Held {}
+
+impl PartialOrd for Held {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Held {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.until.cmp(&other.until)
+    }
 }
 
 /// The lookups to run for one flush (see [`Lookback::combinations`]).
@@ -90,7 +116,7 @@ impl Lookback {
         for &a in aliases {
             all[a].extend(images[a].iter().cloned());
             for h in &self.held {
-                if let Some(s) = h.images.get(a) {
+                if let Some(s) = h.0.images.get(a) {
                     all[a].extend(s.iter().cloned());
                 }
             }
@@ -125,29 +151,40 @@ impl Lookback {
             kept[a] = images[a].clone();
         }
         if kept.iter().any(|s| !s.is_empty()) {
-            self.held.push(Held {
+            self.held.push(Reverse(Held {
                 until,
                 from,
                 images: kept,
-            });
+            }));
         }
     }
 
     /// Forgets the entries whose read-ahead window the binlog has been read past (`read`): every
-    /// change they could see has been combined with them.
+    /// change they could see has been combined with them. Only expired entries are removed; the
+    /// first retained entry (or the empty heap) is the one final frontier check.
     pub fn prune(&mut self, read: &Position) {
-        self.held.retain(|h| h.until > *read);
+        loop {
+            #[cfg(test)]
+            work::visit(1);
+            let Some(h) = self.held.peek() else {
+                break;
+            };
+            if h.0.until > *read {
+                break;
+            }
+            self.held.pop();
+        }
     }
 
     /// Replay position of the oldest remembered change (the saved position must not pass it).
     pub fn floor(&self) -> Option<&Position> {
-        self.held.iter().map(|h| &h.from).min()
+        self.held.iter().map(|h| &h.0.from).min()
     }
 
     pub fn key_count(&self) -> usize {
         self.held
             .iter()
-            .map(|h| h.images.iter().map(HashSet::len).sum::<usize>())
+            .map(|h| h.0.images.iter().map(HashSet::len).sum::<usize>())
             .sum()
     }
 
@@ -158,6 +195,25 @@ impl Lookback {
     /// Adds `other`'s entries (a new target joined the live version).
     pub fn extend(&mut self, other: Lookback) {
         self.held.extend(other.held);
+    }
+}
+
+/// Test-only count of the heap frontiers inspected by `prune`. The counter is per test thread,
+/// so the two sizes can be checked without timing or sharing a global counter.
+#[cfg(test)]
+pub(crate) mod work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn visit(n: usize) {
+        VISITED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    pub(crate) fn take() -> u64 {
+        VISITED.with(|v| v.replace(0))
     }
 }
 
@@ -204,6 +260,54 @@ mod tests {
         assert_eq!((lb.floor(), lb.key_count()), (Some(&pos(300)), 1));
         lb.prune(&pos(900));
         assert!(lb.is_empty() && lb.floor().is_none());
+    }
+
+    /// Pruning counts frontier visits, not the number of entries that happen to remain. Reverse
+    /// insertion also proves that the result does not depend on `remember` receiving sorted input.
+    #[test]
+    fn prune_visits_only_expired_entries_at_two_sizes() {
+        const EXPIRED: u64 = 32;
+        for n in [1_000usize, 10_000] {
+            let mut lb = Lookback::default();
+            for k in (0..n).rev() {
+                lb.remember(
+                    pos(k as u64 + 1),
+                    pos(k as u64),
+                    &[0],
+                    &imgs(&[&[k as i64]]),
+                );
+            }
+            work::take();
+            lb.prune(&pos(EXPIRED));
+            assert_eq!(
+                work::take(),
+                EXPIRED + 1,
+                "one visit per expired entry plus the final frontier check at {n}"
+            );
+            assert_eq!(lb.key_count(), n - EXPIRED as usize);
+            assert_eq!(lb.floor(), Some(&pos(EXPIRED)));
+        }
+    }
+
+    /// `extend` can interleave two independently ordered sequences; expiry must still find every
+    /// expired entry without relying on the concatenation order.
+    #[test]
+    fn prune_after_extend_handles_interleaved_windows() {
+        let mut lb = Lookback::default();
+        lb.remember(pos(100), pos(10), &[0], &imgs(&[&[1]]));
+        lb.remember(pos(900), pos(90), &[0], &imgs(&[&[2]]));
+        let mut incoming = Lookback::default();
+        incoming.remember(pos(200), pos(20), &[0], &imgs(&[&[3]]));
+        incoming.remember(pos(800), pos(80), &[0], &imgs(&[&[4]]));
+        lb.extend(incoming);
+
+        lb.prune(&pos(500));
+        assert_eq!(lb.key_count(), 2);
+        assert_eq!(lb.floor(), Some(&pos(80)));
+        let c = lb.combinations(&[0], &imgs(&[&[5]]));
+        assert_eq!(c.all[0].len(), 3);
+        lb.prune(&pos(900));
+        assert!(lb.is_empty());
     }
 
     /// Every combination holds a table with new images, smallest first; however many tables
