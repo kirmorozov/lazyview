@@ -1351,6 +1351,8 @@ mod render_cache_tests {
             .set_text_counted(flavor, large, false, &mut large_work)
             .expect("a non-empty proven set renders");
 
+        assert_eq!(small_work.entries_rendered, 4);
+        assert_eq!(large_work.entries_rendered, 40);
         assert_eq!(small_work.tokens_rendered, 4);
         assert_eq!(large_work.tokens_rendered, 40);
         assert_eq!(small_work.bytes_rendered, small_text.len());
@@ -1376,6 +1378,53 @@ mod render_cache_tests {
         assert_eq!(hit_work.tokens_rendered, 0);
         assert_eq!(hit_work.bytes_rendered, 0);
         assert_eq!(hit_work.bytes_cloned, small_text.len());
+    }
+
+    fn host_set_with_empty_attempts(
+        flavor: Flavor,
+        empty_count: usize,
+    ) -> crate::source::mysql::GtidSet {
+        let mut set = crate::source::mysql::GtidSet::new();
+        let real_key = match flavor {
+            Flavor::MySql => "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            Flavor::MariaDb => "9999-1",
+            _ => unreachable!("only the two binlog flavors render a set"),
+        };
+        set.insert(real_key.to_string(), vec![(1, 1)]);
+        for i in 0..empty_count {
+            let empty_key = match flavor {
+                Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}"),
+                Flavor::MariaDb => format!("{}-1", 1000 + i),
+                _ => unreachable!("only the two binlog flavors render a set"),
+            };
+            set.insert(empty_key, Vec::new());
+        }
+        set
+    }
+
+    #[test]
+    fn dirty_save_render_visits_ignore_refused_empty_host_entries() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let small = host_set_with_empty_attempts(flavor, 4);
+            let large = host_set_with_empty_attempts(flavor, 40);
+            let mut small_cache = ExecutedRenders::new();
+            let mut large_cache = ExecutedRenders::new();
+            let mut small_work = crate::source::RenderWork::default();
+            let mut large_work = crate::source::RenderWork::default();
+            let small_text = small_cache
+                .set_text_counted(flavor, &small, false, &mut small_work)
+                .expect("the real entry renders");
+            let large_text = large_cache
+                .set_text_counted(flavor, &large, false, &mut large_work)
+                .expect("the real entry renders");
+            assert_eq!(small_text, large_text);
+            assert_eq!(small_work.entries_rendered, 1);
+            assert_eq!(large_work.entries_rendered, small_work.entries_rendered);
+            assert_eq!(small_work.tokens_rendered, 1);
+            assert_eq!(large_work.tokens_rendered, small_work.tokens_rendered);
+            assert_eq!(small_work.bytes_rendered, small_text.len());
+            assert_eq!(large_work.bytes_rendered, large_text.len());
+        }
     }
 
     #[test]

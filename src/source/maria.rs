@@ -467,12 +467,14 @@ pub(crate) fn parse_gtid_set(text: &str) -> mysql::GtidSet {
 
 /// MariaDB's merge of one transaction's GTID (`domain-server-seq`, the text
 /// [`gtid`] renders from the stream's event) into the consumed set: the engine's call once per
-/// committed transaction. The key is the `domain-server` pair, the value one number. Cost per
-/// transaction: a known pair is an O(log K) borrowed lookup plus the O(1) in-place fast path of
-/// `mysql::merge_interval`, with no key `String` allocation; only a vacant pair allocates its key
-/// (and its first interval vector). The pair is formatted into a 21-byte stack buffer, whose
-/// capacity is two `u32` decimal strings and one dash. A token that is not a well-formed
-/// `digits-digits-digits` returns `false` and changes nothing (dropped, never guessed).
+/// committed transaction. The key is the `domain-server` pair, the value one number. For a known
+/// pair the cost is O(log K) borrowed lookup + O(log I) interval search + O(1) merge when one
+/// neighbour is touched. A new gap uses `Vec::insert` (O(I) shift, amortized no allocation);
+/// bridging two neighbours can also shift the tail when the vector shrinks. There is no
+/// general-path vector rebuild or allocation, and only a vacant pair allocates its key (and its
+/// first interval vector), apart from capacity growth. The pair is formatted into a 21-byte stack
+/// buffer, whose capacity is two `u32` decimal strings and one dash. A token that is not a
+/// well-formed `digits-digits-digits` returns `false` and changes nothing (dropped, never guessed).
 pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
     let mut f = gtid.trim().split('-');
     let (Some(dom), Some(server), Some(seq), None) = (f.next(), f.next(), f.next(), f.next())
@@ -518,14 +520,13 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
 /// (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before the next
 /// attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`. The session
 /// start renders once only when the set changed and clones once; the handler reuses that text.
-/// Never per event or row. Empty host-supplied interval vectors render no token; the stream's
-/// bounded-length caller has already charged those entries before this reporting render.
+/// Never per event or row. The `GtidSet` invariant makes every visited entry a real interval
+/// entry; there is no empty-entry skip or speculative charge in this render.
 pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (pair, ivals) in set {
-        if ivals.is_empty() {
-            continue;
-        }
+        debug_assert!(!ivals.is_empty(), "GtidSet values are non-empty");
+        work.entries_rendered += 1;
         for (lo, hi) in ivals {
             work.tokens_rendered += 1;
             if !out.is_empty() {
@@ -556,8 +557,8 @@ fn render_list_len_bounded_impl<'a>(
 }
 
 /// The byte length of [`render_list_counted`] without building its string. `None` means the
-/// rendered length or the per-entry walk charges exceed `limit`; the walk stops there and allocates
-/// nothing. Every entry, including an empty host-supplied vector, pays its key length plus one.
+/// rendered length exceeds `limit`; the walk stops there and allocates nothing. The shared
+/// `GtidSet` invariant means every visited entry has a real interval and pays only output bytes.
 pub(super) fn render_list_len_bounded(set: &mysql::GtidSet, limit: usize) -> Option<usize> {
     render_list_len_bounded_impl(set.iter(), limit, None)
 }

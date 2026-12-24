@@ -340,9 +340,11 @@ pub fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
 
 /// Merge one stream GTID (`uuid:gno` / `uuid:tag:gno`, or `domain-server-seq`) into the
 /// consumed set — the engine's per-committed-transaction call. The grammar is the flavor's;
-/// each merge costs O(log K) for a borrowed known-key lookup plus O(1) for the in-place interval
-/// merge, with no key `String` allocation. A vacant key allocates one `String` (and its first
-/// interval vector). `false` = not this flavor's grammar: the set is left untouched.
+/// each merge costs O(log K) for a borrowed known-key lookup plus O(log I) interval search and an
+/// O(1) neighbour update, with no key `String` allocation. A new gap uses an in-place `Vec::insert`
+/// (O(I) shift, amortized no allocation); coalescing several intervals can shift the tail too. A
+/// vacant key allocates one `String` (and its first interval vector). `false` = not this flavor's
+/// grammar: the set is left untouched.
 pub fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::merge_gtid(set, gtid),
@@ -438,6 +440,7 @@ impl<const N: usize> std::fmt::Write for StackKey<N> {
 /// point supplies a dummy counter; the counted inner functions are shared with the crate's tests.
 #[derive(Default)]
 pub(crate) struct RenderWork {
+    pub(crate) entries_rendered: usize,
     pub(crate) tokens_rendered: usize,
     pub(crate) bytes_rendered: usize,
     pub(crate) bytes_cloned: usize,
@@ -448,15 +451,16 @@ pub(crate) struct RenderWork {
 /// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
 /// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
 /// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
-/// clones once; the handler reuses that text. Empty host-supplied interval vectors render no
-/// tokens; the stream's pre-render bounded walk charges those entries too. Never per event or row.
+/// clones once; the handler reuses that text. `GtidSet` values are non-empty by construction, so
+/// the counted render visits only real entries. Never per event or row.
 pub fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
     let mut work = RenderWork::default();
     render_set_counted(flavor, set, &mut work)
 }
 
-/// The counted implementation behind [`render_set`]. Both flavor renderers account for their
-/// tokens and output bytes here; the engine's cache wrapper accounts for the returned `String` clone.
+/// The counted implementation behind [`render_set`]. Both flavor renderers account for their real
+/// map entries, tokens and output bytes here; the engine's cache wrapper accounts for the returned
+/// `String` clone. The dirty-save call uses this same bounded-by-real-entries walk.
 pub(crate) fn render_set_counted(
     flavor: Flavor,
     set: &mysql::GtidSet,
@@ -473,10 +477,9 @@ pub(crate) fn render_set_counted(
 }
 
 /// The byte length of [`render_set`] without building its string. `None` means the rendered length
-/// or the per-entry walk charges exceed `limit`; the walk stops there and allocates nothing, so an
-/// over-bound set is rejected before a render or a cache clone. Every map entry pays its key length
-/// plus one, including empty interval vectors; counted visits are bounded by `limit / shortest key`.
-/// The token spellings are the ones in `render_set_counted`.
+/// exceeds `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected
+/// before a render or a cache clone. The `GtidSet` invariant makes every visited entry real, so
+/// there is no empty-entry charge. The token spellings are the ones in `render_set_counted`.
 pub(crate) fn render_set_len_bounded(
     flavor: Flavor,
     set: &mysql::GtidSet,
@@ -2857,10 +2860,12 @@ mod tests {
         assert_eq!(maria.len(), 1);
         assert_eq!(maria.get("3-4").map(Vec::as_slice), Some(&[(5, 5)][..]));
 
-        // The difference and subset operations also tolerate an empty value left by a host:
-        // it names no transaction and must not be copied into the result.
+        // A host-built empty value is dropped by the type's public insert path, so it cannot
+        // reach either operation as a map entry.
         let mut empty = mysql::GtidSet::new();
         empty.insert("empty".into(), Vec::new());
+        assert!(empty.is_empty());
+        assert!(!empty.contains_key("empty"));
         assert!(mysql::gtid_missing(&empty, &mysql::GtidSet::new()).is_empty());
         assert!(mysql::gtid_subset(&empty, &mysql::GtidSet::new()));
     }
@@ -2914,56 +2919,85 @@ mod tests {
         }
     }
 
+    fn host_key(flavor: Flavor, i: usize) -> String {
+        match flavor {
+            Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}"),
+            Flavor::MariaDb => format!("{}-1", 1000 + i),
+            _ => unreachable!("only the two binlog flavors have interval sets"),
+        }
+    }
+
     fn host_empty_interval_set(flavor: Flavor, count: usize) -> mysql::GtidSet {
         let mut set = mysql::GtidSet::new();
         for i in 0..count {
-            let key = match flavor {
-                Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}"),
-                Flavor::MariaDb => format!("{}-1", 1000 + i),
-                _ => unreachable!("only the two binlog flavors have interval sets"),
-            };
-            // Deliberately bypass every parser and constructor: a host can build this public map.
-            set.insert(key, Vec::new());
+            // This is the public host construction path, not a parser bypass. The type drops the
+            // empty value instead of retaining a map entry for a later walk to visit.
+            set.insert(host_key(flavor, i), Vec::new());
+        }
+        set
+    }
+
+    fn host_set_with_empty_attempts(flavor: Flavor, count: usize) -> mysql::GtidSet {
+        let mut set = mysql::GtidSet::new();
+        let real_key = match flavor {
+            Flavor::MySql => "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            Flavor::MariaDb => "9999-1",
+            _ => unreachable!("only the two binlog flavors have interval sets"),
+        };
+        set.insert(real_key.to_string(), vec![(1, 1)]);
+        for i in 0..count {
+            set.insert(host_key(flavor, i), Vec::new());
         }
         set
     }
 
     #[test]
-    fn host_empty_interval_entries_stop_the_walk_and_render_nothing() {
+    fn host_empty_interval_entries_are_dropped_by_public_insert() {
         for flavor in [Flavor::MySql, Flavor::MariaDb] {
             let small = host_empty_interval_set(flavor, 4);
             let large = host_empty_interval_set(flavor, 40);
-            let shortest_key = match flavor {
-                Flavor::MySql => 36,
-                Flavor::MariaDb => 6,
-                _ => unreachable!("only the two binlog flavors have interval sets"),
-            };
-            // Both sizes exceed the same two-entry budget. The rejected third entry is peeked,
-            // not visited, so the counted work is identical at 1x and 10x.
-            let limit = 2 * (shortest_key + 1);
-            let (small_len, small_visits) = counted_length_visits(flavor, &small, limit);
-            let (large_len, large_visits) = counted_length_visits(flavor, &large, limit);
-            assert_eq!(small_len, None);
-            assert_eq!(large_len, None);
-            assert_eq!(small_visits, 2);
-            assert_eq!(large_visits, small_visits);
-            assert!(small_visits <= limit / shortest_key);
-
-            // With no small limit the walk may finish, but empty values still produce no output
-            // or token/byte work in either flavor's renderer.
-            let (small_len, small_visits) = counted_length_visits(flavor, &small, usize::MAX);
-            let (large_len, large_visits) = counted_length_visits(flavor, &large, usize::MAX);
-            assert_eq!(small_len, Some(0));
-            assert_eq!(large_len, Some(0));
-            assert_eq!(small_visits, 4);
-            assert_eq!(large_visits, 40);
+            assert!(small.is_empty() && large.is_empty());
             for set in [&small, &large] {
+                let (length, visits) = counted_length_visits(flavor, set, usize::MAX);
+                assert_eq!(length, Some(0));
+                assert_eq!(visits, 0);
                 let mut work = super::RenderWork::default();
                 assert_eq!(super::render_set_counted(flavor, set, &mut work), "");
+                assert_eq!(work.entries_rendered, 0);
                 assert_eq!(work.tokens_rendered, 0);
                 assert_eq!(work.bytes_rendered, 0);
-                assert_eq!(super::render_set(flavor, set), "");
             }
+        }
+    }
+
+    #[test]
+    fn host_empty_attempts_do_not_change_render_visits_at_1x_10x() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let small = host_set_with_empty_attempts(flavor, 4);
+            let large = host_set_with_empty_attempts(flavor, 40);
+            assert_eq!(small.len(), 1);
+            assert_eq!(large.len(), 1);
+            assert!(small.values().all(|ivals| !ivals.is_empty()));
+            assert!(large.values().all(|ivals| !ivals.is_empty()));
+
+            let mut small_work = super::RenderWork::default();
+            let mut large_work = super::RenderWork::default();
+            let small_text = super::render_set_counted(flavor, &small, &mut small_work);
+            let large_text = super::render_set_counted(flavor, &large, &mut large_work);
+            assert_eq!(small_text, large_text);
+            assert_eq!(small_work.entries_rendered, 1);
+            assert_eq!(large_work.entries_rendered, small_work.entries_rendered);
+            assert_eq!(small_work.tokens_rendered, 1);
+            assert_eq!(large_work.tokens_rendered, small_work.tokens_rendered);
+            assert_eq!(small_work.bytes_rendered, small_text.len());
+            assert_eq!(large_work.bytes_rendered, large_text.len());
+
+            let (small_len, small_visits) = counted_length_visits(flavor, &small, usize::MAX);
+            let (large_len, large_visits) = counted_length_visits(flavor, &large, usize::MAX);
+            assert_eq!(small_len, Some(small_text.len()));
+            assert_eq!(large_len, Some(large_text.len()));
+            assert_eq!(small_visits, 1);
+            assert_eq!(large_visits, small_visits);
         }
     }
 

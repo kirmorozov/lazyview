@@ -10,7 +10,7 @@
 
 use std::collections::btree_map::Entry as BtreeEntry;
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -1370,9 +1370,104 @@ pub(crate) fn parse(text: &str) -> Option<(crate::source::Position, Option<Strin
 /// mapped to the sorted, disjoint intervals of transaction numbers executed from it. The two
 /// flavors spell the text differently — each `parse_gtid_set` owns its grammar and fills this
 /// shared shape — but the subset question is the same intervals either way, so MariaDB reaches
-/// [`gtid_subset`] through here rather than copying it. Every value maintained by the parsers and
-/// mutation helpers is non-empty: removing the last interval removes the key as well.
-pub type GtidSet = std::collections::BTreeMap<String, Vec<(u64, u64)>>;
+/// [`gtid_subset`] through here rather than copying it.
+///
+/// **Type invariant:** every map value is non-empty. The map is private and there is deliberately
+/// no `DerefMut`: host code can build a set through `new`, `insert`, `FromIterator`, `Extend`, or
+/// `From<BTreeMap>`, but every one of those paths drops an empty interval list (an empty insertion
+/// removes the key). Mutable interval vectors and raw map entries are crate-private, so a host
+/// cannot clear a value after insertion and make a walk meet an empty entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GtidSet {
+    entries: BTreeMap<String, Vec<(u64, u64)>>,
+}
+
+impl GtidSet {
+    /// An empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a non-empty interval list. An empty list names no transaction, so it is dropped:
+    /// any previous value for `key` is removed and returned instead of storing an empty value.
+    pub fn insert(
+        &mut self,
+        key: String,
+        intervals: Vec<(u64, u64)>,
+    ) -> Option<Vec<(u64, u64)>> {
+        if intervals.is_empty() {
+            return self.entries.remove(&key);
+        }
+        self.entries.insert(key, intervals)
+    }
+
+    /// Removes a source id. Removal cannot violate the non-empty-value invariant.
+    pub fn remove(&mut self, key: &str) -> Option<Vec<(u64, u64)>> {
+        self.entries.remove(key)
+    }
+
+    /// Crate-internal mutation for the parsers and transaction merge. The caller removes the key
+    /// if it clears the last interval; no public mutable access to the map is exposed.
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Vec<(u64, u64)>> {
+        self.entries.get_mut(key)
+    }
+
+    /// Crate-internal parser entry. Both arms of the parsers remove or decline an empty result.
+    pub(crate) fn entry(
+        &mut self,
+        key: String,
+    ) -> BtreeEntry<'_, String, Vec<(u64, u64)>> {
+        self.entries.entry(key)
+    }
+}
+
+impl std::ops::Deref for GtidSet {
+    type Target = BTreeMap<String, Vec<(u64, u64)>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl IntoIterator for GtidSet {
+    type Item = (String, Vec<(u64, u64)>);
+    type IntoIter = std::collections::btree_map::IntoIter<String, Vec<(u64, u64)>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a GtidSet {
+    type Item = (&'a String, &'a Vec<(u64, u64)>);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Vec<(u64, u64)>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl Extend<(String, Vec<(u64, u64)>)> for GtidSet {
+    fn extend<T: IntoIterator<Item = (String, Vec<(u64, u64)>)>>(&mut self, iter: T) {
+        for (key, intervals) in iter {
+            self.insert(key, intervals);
+        }
+    }
+}
+
+impl FromIterator<(String, Vec<(u64, u64)>)> for GtidSet {
+    fn from_iter<T: IntoIterator<Item = (String, Vec<(u64, u64)>)>>(iter: T) -> Self {
+        let mut set = Self::new();
+        set.extend(iter);
+        set
+    }
+}
+
+impl From<BTreeMap<String, Vec<(u64, u64)>>> for GtidSet {
+    fn from(entries: BTreeMap<String, Vec<(u64, u64)>>) -> Self {
+        entries.into_iter().collect()
+    }
+}
 
 /// The MySQL/Percona set grammar: comma-separated `uuid:interval[:interval…]` groups (the same
 /// uuid may recur across groups, so its intervals merge), each `interval` a single `n` or a range
@@ -1438,42 +1533,78 @@ fn parse_interval(iv: &str) -> Option<(u64, u64)> {
 
 /// Inserts the inclusive range `[lo, hi]` into a sorted, disjoint interval list, coalescing with
 /// any range it overlaps or touches (so consecutive transactions stay one range).
+///
+/// The general path does not rebuild or walk the whole vector. Two binary searches locate the
+/// contiguous run of intervals touched by the new range; the merged bounds come from its first
+/// and last interval. A single touched interval is updated in place. A new gap uses `Vec::insert`
+/// (an O(I) shift and possible capacity growth); coalescing several intervals can also shift the
+/// tail when the vector gets shorter. There is no general-path `Vec` allocation or rebuild.
 pub(crate) fn merge_interval(v: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
+    merge_interval_impl(v, lo, hi, || {});
+}
+
+/// Counted entry point for the two-size non-sequential merge test. The callback counts binary
+/// search probes; the return value is the number of existing intervals coalesced (zero for a new
+/// gap), so the test can distinguish a constant neighbour merge from the old O(I) walk.
+#[cfg(test)]
+pub(crate) fn merge_interval_counted(
+    v: &mut Vec<(u64, u64)>,
+    lo: u64,
+    hi: u64,
+    search_steps: &mut usize,
+) -> usize {
+    merge_interval_impl(v, lo, hi, || *search_steps += 1)
+}
+
+fn merge_interval_impl(
+    v: &mut Vec<(u64, u64)>,
+    lo: u64,
+    hi: u64,
+    mut search_step: impl FnMut(),
+) -> usize {
     if lo > hi {
-        return;
+        return 0;
     }
-    // Hot path (the engine merges one transaction number per committed transaction, ruling 6):
-    // a number that lands in or is adjacent to the last range — the sequential case — extends
-    // it in place: no vector rebuild, no allocation. Everything else takes the general walk.
+    // Keep the sequential transaction fast path: it is the common hot path and needs no search.
     if let Some(last) = v.last_mut() {
         if lo >= last.0 && lo <= last.1.saturating_add(1) {
             if hi > last.1 {
                 last.1 = hi;
             }
-            return;
+            return 1;
         }
     }
-    let (mut lo, mut hi) = (lo, hi);
-    let mut res: Vec<(u64, u64)> = Vec::with_capacity(v.len() + 1);
-    let mut inserted = false;
-    for &(a, b) in v.iter() {
-        if b.saturating_add(1) < lo {
-            res.push((a, b)); // whole range is below and not adjacent
-        } else if a > hi.saturating_add(1) {
-            if !inserted {
-                res.push((lo, hi));
-                inserted = true;
-            }
-            res.push((a, b)); // whole range is above and not adjacent
+
+    // First interval not wholly below and non-adjacent to [lo, hi].
+    let start = v.partition_point(|&(_, end)| {
+        search_step();
+        end.saturating_add(1) < lo
+    });
+    if start == v.len() || v[start].0 > hi.saturating_add(1) {
+        // A new gap, before the first interval or after the last one.
+        v.insert(start, (lo, hi));
+        return 0;
+    }
+
+    // Last interval whose start is within the new range's adjacency bound. Since the existing
+    // intervals are disjoint and coalesced, the touched run is exactly start..end; its last end
+    // is the greatest end, so computing the merged bounds is O(1).
+    let end = v.partition_point(|&(start, _)| {
+        search_step();
+        start <= hi.saturating_add(1)
+    });
+    debug_assert!(start < end);
+    let merged = (lo.min(v[start].0), hi.max(v[end - 1].1));
+    v[start] = merged;
+    if end > start + 1 {
+        if end == v.len() {
+            v.truncate(start + 1);
         } else {
-            lo = lo.min(a); // overlaps or is adjacent: absorb
-            hi = hi.max(b);
+            // No replacement Vec: draining the absorbed run shifts only the existing tail.
+            drop(v.drain(start + 1..end));
         }
     }
-    if !inserted {
-        res.push((lo, hi));
-    }
-    *v = res;
+    end - start
 }
 
 /// Whether every transaction number in the inclusive range `[lo, hi]` lies in one of `src`'s
@@ -1554,11 +1685,14 @@ pub fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
 /// Merges one transaction's GTID (`uuid:gno`, or `uuid:tag:gno` for a tagged event) into the
 /// set the reader has **consumed**: the engine's call per `Item::Gtid`, once per committed
 /// transaction. The last `:` separates the number (the tag sits before it), the source id is
-/// everything up to the first `:`. Cost per transaction: a known, normalised source id is an
-/// O(log K) borrowed lookup plus the O(1) in-place fast path of [`merge_interval`], with no key
-/// `String` allocation; only a vacant id allocates its key (and its first interval vector). Text
-/// that is not a well-formed `sid:number` returns `false` and changes nothing — dropped, never
-/// guessed (the caller keeps its older set, which under-claims and so stays safe).
+/// everything up to the first `:`. For a known, normalised source id the cost is O(log K) borrowed
+/// lookup + O(log I) interval search + O(1) merge when one neighbour is touched. A new gap uses
+/// `Vec::insert` (O(I) shift, amortized no allocation); bridging two neighbours or absorbing a
+/// range can also shift the tail when the vector shrinks. There is no general-path vector rebuild
+/// or allocation, and only a vacant id allocates its key (and its first interval vector), apart
+/// from capacity growth. Text that is not a well-formed `sid:number` returns `false` and changes
+/// nothing — dropped, never guessed (the caller keeps its older set, which under-claims and so
+/// stays safe).
 pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
     let Some((head, gno)) = gtid.rsplit_once(':') else {
         return false;
@@ -1606,17 +1740,15 @@ pub(crate) fn render_set(set: &GtidSet) -> String {
     render_set_counted(set, &mut work)
 }
 
-/// The counted render behind [`render_set`]. One token is counted per rendered interval and the
-/// final string length is the byte count; the counter itself allocates nothing. A host-supplied
-/// empty interval vector renders no token. The stream's dirty-render caller has already charged
-/// every map entry, including these empty ones, in the bounded-length walk below; this function
-/// remains the unbounded reporting accessor for callers that must report an over-bound set.
+/// The counted render behind [`render_set`]. One token and one map-entry visit are counted per
+/// rendered interval and real entry respectively; the counter itself allocates nothing. The
+/// `GtidSet` invariant means there is no empty-entry skip or charge here: every visited entry has
+/// at least one real interval, including the dirty-save caller in `ExecutedRenders`.
 pub(super) fn render_set_counted(set: &GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (sid, ivals) in set {
-        if ivals.is_empty() {
-            continue;
-        }
+        debug_assert!(!ivals.is_empty(), "GtidSet values are non-empty");
+        work.entries_rendered += 1;
         for (lo, hi) in ivals {
             work.tokens_rendered += 1;
             if !out.is_empty() {
@@ -1644,52 +1776,34 @@ pub(crate) fn decimal_len(mut n: u64) -> usize {
     len
 }
 
-/// The shared bounded-length walk for both GTID render grammars. Every map entry pays
-/// `key.len() + 1` before its intervals are considered, including an empty interval vector. The
-/// key charge is the first interval's key/colon charge too; later intervals pay it again because
-/// the renderer repeats the key. Thus `work_len` is the rendered length plus the charges of empty
-/// entries, while `rendered_len` is the actual output length. Peeking before each entry means an
-/// entry whose key alone exceeds the remaining budget is never visited or counted.
+/// The shared bounded-length walk for both GTID render grammars. It charges exactly the bytes
+/// that the renderer will emit: key and separator for every real interval, plus the comma between
+/// tokens. `GtidSet` guarantees non-empty values, so there is no speculative charge for an empty
+/// entry and no separate work length to maintain. The walk allocates nothing and stops as soon as
+/// the next token would exceed `limit`.
 pub(super) fn render_len_bounded_impl<'a>(
     entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
     limit: usize,
     interval_numbers_len: impl Fn(u64, u64) -> usize,
     mut visits: Option<&mut usize>,
 ) -> Option<usize> {
-    let mut entries = entries.peekable();
-    let mut work_len = 0usize;
     let mut rendered_len = 0usize;
     let mut first = true;
-    while let Some((key, _)) = entries.peek() {
-        let key_len = key.len().checked_add(1)?;
-        let with_key = work_len.checked_add(key_len)?;
-        if with_key > limit {
-            return None;
-        }
-        let (_, ivals) = entries.next().expect("the peeked map entry exists");
+    for (key, ivals) in entries {
+        debug_assert!(!ivals.is_empty(), "GtidSet values are non-empty");
         if let Some(count) = visits.as_deref_mut() {
             *count += 1;
         }
-        work_len = with_key;
-        let mut first_interval = true;
+        let key_len = key.len().checked_add(1)?;
         for &(lo, hi) in ivals.iter() {
             let numbers_len = interval_numbers_len(lo, hi);
             let separator = usize::from(!first);
             let token_len = key_len.checked_add(numbers_len)?.checked_add(separator)?;
-            // The entry's key charge was already paid above. Only the first interval reuses it;
-            // each later interval renders another copy of the key and therefore pays it again.
-            let charge = if first_interval {
-                numbers_len.checked_add(separator)?
-            } else {
-                token_len
-            };
-            work_len = work_len.checked_add(charge)?;
             rendered_len = rendered_len.checked_add(token_len)?;
-            if work_len > limit || rendered_len > limit {
+            if rendered_len > limit {
                 return None;
             }
             first = false;
-            first_interval = false;
         }
     }
     Some(rendered_len)
@@ -1708,10 +1822,9 @@ fn render_set_len_bounded_impl<'a>(
     )
 }
 
-/// The byte length of [`render_set`] without building its string. `None` means either the rendered
-/// length or the per-entry walk charges exceed `limit`; the walk stops there and allocates nothing.
-/// Empty host-supplied entries therefore cannot make the walk unbounded: each one pays its key
-/// length plus one, and counted visits are at most `limit / shortest_key_len`.
+/// The byte length of [`render_set`] without building its string. `None` means the rendered length
+/// exceeds `limit`; the walk stops there and allocates nothing. Because `GtidSet` values are
+/// non-empty, every visited map entry is a real render entry and no empty-entry charge is needed.
 pub(super) fn render_set_len_bounded(set: &GtidSet, limit: usize) -> Option<usize> {
     render_set_len_bounded_impl(set.iter(), limit, None)
 }
