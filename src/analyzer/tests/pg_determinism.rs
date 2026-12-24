@@ -127,7 +127,7 @@ fn length_resolves_only_exact_known_types() {
         "SELECT id, length(label) AS n FROM sample",
         "SELECT id, length(raw) AS n FROM sample",
         "SELECT id, length('abc') AS n FROM sample",
-        "SELECT id, length(label || 'x') AS n FROM sample",
+        "SELECT id, length(lower(label)) AS n FROM sample",
         "SELECT id, public.length(CAST(label AS TEXT)) AS n FROM sample",
     ] {
         let r = reason(sql, Family::Postgres);
