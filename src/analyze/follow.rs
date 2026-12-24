@@ -5,13 +5,13 @@
 
 use sqlparser::ast::{
     DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
-    SelectItem, TableFactor, TableWithJoins,
+    SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableFactor, TableWithJoins, Value,
 };
 
 use super::*;
-use crate::analyzer::{binary, call, cast, exists, number, table_factor};
+use crate::analyzer::{binary, call, cast, exists, is_in, number, table_factor};
 use crate::dialect::text::{
-    keys_place, rows as changed_rows, select, template, Statement, Template,
+    keys_place, nth_place, rows as changed_rows, select, template, Statement, Template,
 };
 
 /// The finished statements of a plan that do not depend on the types of its columns (those are
@@ -22,6 +22,9 @@ pub struct Statements {
     pub(crate) keys: Template,
     /// The units a change of some tables touches.
     pub(crate) lookup: Lookup,
+    /// Per derivation site ([`ViewPlan::site`]) that reads a generated column: how its values are
+    /// computed, or why they cannot be.
+    pub(crate) derive: Vec<Option<Result<Derivation, String>>>,
 }
 
 impl Statements {
@@ -32,6 +35,13 @@ impl Statements {
         Statements {
             keys: keys(v).template(&[]),
             lookup: Lookup::of(v),
+            derive: (0..v.aliases.len() + v.cascades.len())
+                .map(|site| {
+                    let (t, cols) = v.site(site)?;
+                    let generated = cols.iter().any(|&c| t.columns[c].generated.is_some());
+                    generated.then(|| Derivation::of(t, cols, v.family))
+                })
+                .collect(),
         }
     }
 }
@@ -201,7 +211,7 @@ fn params(v: &ViewPlan) -> Vec<Vec<String>> {
     v.aliases.iter().map(of).collect()
 }
 
-/// The table of alias `a` of a semi-join.
+/// The table of alias `a` under its name.
 fn own_table(v: &ViewPlan, a: usize) -> TableFactor {
     let a = &v.aliases[a];
     let name = ObjectName(vec![
@@ -266,6 +276,179 @@ pub(crate) fn lookup(v: &ViewPlan, set: &[usize]) -> Statement {
         own.selection.as_ref()
     };
     units_of(v, from, both(w, exists))
+}
+
+/// `SELECT DISTINCT <partner>, <units> FROM <tables> WHERE <edges and filters> AND <keys>`: the
+/// units an occurrence reaches through the link tables `aliases`, by the `partner` columns its own
+/// link columns equal. `positions` are the units they reach.
+pub(crate) fn hop(
+    v: &ViewPlan,
+    aliases: &[usize],
+    partner: &[(usize, usize)],
+    positions: &[usize],
+    edges: impl Iterator<Item = ((usize, usize), (usize, usize))>,
+    keys: Expr,
+) -> Statement {
+    let col = |(a, c): (usize, usize)| alias_column(&v.aliases[a], c);
+    let mut items: Vec<Expr> = partner.iter().copied().map(col).collect();
+    items.extend(positions.iter().map(|&u| v.units[u].clone()));
+    let from = aliases.iter().map(|&a| TableWithJoins {
+        relation: own_table(v, a),
+        joins: vec![],
+    });
+    let edges = edges.map(|(a, b)| binary(col(a), BinaryOperator::Eq, col(b)));
+    let filters = aliases.iter().flat_map(|&a| {
+        let filters = v.filters_of(a).iter();
+        filters.map(move |f| is_in(col((a, f.col)), f.values.iter().map(|d| number(int_sql(d)))))
+    });
+    let and = |a, b| binary(a, BinaryOperator::And, b);
+    let own = edges.chain(filters).reduce(and);
+    let own = own.unwrap_or(Expr::value(Value::Boolean(true)));
+    let mut s = select(unaliased(&items), from.collect(), Some(and(own, keys)));
+    s.distinct = Some(Distinct::Distinct);
+    Statement::new(s)
+}
+
+/// Column `c` of the table of `a`, under its name.
+pub(crate) fn alias_column(a: &AliasPlan, c: usize) -> Expr {
+    Expr::CompoundIdentifier(vec![qident(&a.name), qident(&a.table.columns[c].name)])
+}
+
+/// `SELECT <n> AS __lnk, t<n>.* FROM (<hop>) AS t<n>`: one branch of a statement that asks several
+/// hops at once, its rows labelled with the branch.
+pub(crate) fn labelled(hop: Statement) -> Statement {
+    let name = || qident(&format!("t{}", nth_place()));
+    let all =
+        SelectItemQualifiedWildcardKind::ObjectName(ObjectName(vec![ObjectNamePart::Identifier(
+            name(),
+        )]));
+    let items = vec![
+        SelectItem::ExprWithAlias {
+            expr: nth_place(),
+            alias: qident("__lnk"),
+        },
+        SelectItem::QualifiedWildcard(all, Default::default()),
+    ];
+    let from = TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(hop.query),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: name(),
+                columns: vec![],
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: vec![],
+    };
+    Statement::new(select(items, vec![from], None))
+}
+
+/// The derived table's alias in a [`Derivation`].
+const DERIVE_ALIAS: &str = "_lv_d";
+
+/// The base columns, in catalog order, whose values give the values of `cols` of `t`: each
+/// column of `cols` that is not generated, and each column a generated one of `cols` reads. The
+/// feed buffers an image at these and the refresh binds them in the same order ([`Derivation`]).
+/// Duplicate-free by construction.
+///
+/// Cost (guard R3): the iterator walks T = `t.columns.len()` catalog entries and at most C =
+/// `cols.len()` targets for each; a generated target also probes its plan-time dependency list
+/// (maximum D entries). The `buffer_derived -> derive_cols` path therefore does O(T*C) target
+/// checks plus at most O(T*C*D) dependency probes per old/new buffered row, with no allocation in
+/// the iterator itself. Its caller collects one Key of at most T entries per buffered row;
+/// `Derivation::of` makes the corresponding Vec<usize> once per site at plan time. No query is
+/// issued, and T, C and D are fixed by the catalog/plan rather than by pending keys.
+pub(crate) fn derive_cols<'a>(
+    t: &'a TableInfo,
+    cols: &'a [usize],
+) -> impl Iterator<Item = usize> + 'a {
+    (0..t.columns.len()).filter(move |&k| {
+        cols.iter().any(|&c| match &t.columns[c].generated {
+            None => c == k,
+            Some(g) => g.deps.as_ref().is_some_and(|d| d.contains(&k)),
+        })
+    })
+}
+
+/// The statement that computes the values of some columns of a table (the targets) from rows of
+/// their base values ([`derive_cols`]): `SELECT <targets> FROM (<rows>) AS _lv_d`. A generated
+/// target is its expression over the base values, converted to the column's type as the server
+/// converts it when it stores the value ([`virtual_expansion`]); every other target is its bound
+/// value. No table is read: one round trip per chunk of rows. R2 repeats a one-row parameter
+/// table; `derive_pending` consumes the answers as sets, so that duplicate row does not change
+/// the result.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Derivation {
+    rows: Template,
+    /// The bound base columns, in order: what each buffered row holds.
+    pub(crate) cols: Vec<usize>,
+}
+
+impl Derivation {
+    /// The derivation of `targets` of `t`. `Err`: why a target cannot be computed exactly from
+    /// base values (its expression reads another generated column, or has no exact conversion).
+    pub(crate) fn of(
+        t: &TableInfo,
+        targets: &[usize],
+        family: Family,
+    ) -> Result<Derivation, String> {
+        let mut items = Vec::with_capacity(targets.len());
+        for &c in targets {
+            let col = &t.columns[c];
+            let Some(g) = &col.generated else {
+                let parts = vec![qident(DERIVE_ALIAS), qident(&col.name)];
+                items.push(Expr::CompoundIdentifier(parts));
+                continue;
+            };
+            let base = |k: usize| t.columns.get(k).is_some_and(|x| x.generated.is_none());
+            if let Some(&k) = g.deps.iter().flatten().find(|&&k| !base(k)) {
+                return Err(format!(
+                    "its expression reads the generated column `{}`, which the images leave out too",
+                    t.columns.get(k).map_or("?", |x| x.name.as_str())
+                ));
+            }
+            // The inliner words its reasons for the VIRTUAL columns it serves; the rule is the
+            // same for a STORED one.
+            let e = virtual_expansion(DERIVE_ALIAS, t, c, family)
+                .map_err(|r| r.replacen("VIRTUAL generated column", "generated column", 1))?;
+            items.push(e);
+        }
+        let cols: Vec<usize> = derive_cols(t, targets).collect();
+        let (mut names, mut params): (Vec<Ident>, Vec<String>) = cols
+            .iter()
+            .map(|&k| (qident(&t.columns[k].name), t.columns[k].param.clone()))
+            .unzip();
+        if cols.is_empty() {
+            // A constant expression reads no column: one literal stands for each row.
+            (names, params) = (vec![qident("_lv_r")], vec!["1".into()]);
+        }
+        let from = TableWithJoins {
+            relation: changed_rows(0, names, qident(DERIVE_ALIAS)),
+            joins: vec![],
+        };
+        let s = Statement::new(select(unaliased(&items), vec![from], None));
+        Ok(Derivation {
+            rows: s.template(&[params]),
+            cols,
+        })
+    }
+
+    /// The statement for `n` (>= 1) rows. A one-row chunk is emitted twice (R2), through
+    /// [`Template::write`]; the production consumer inserts each returned key into a set.
+    ///
+    /// Cost (guard R3): once per derive chunk in `derive_pending` (the statement recorder also
+    /// asks for its fixed 1/3-row samples), `sql` -> `Template::fill` grows one SQL String and
+    /// `write`/`branch` walks S fixed template pieces. `Piece::More` evaluates n once and emits
+    /// max(n, 2) - 1 further copies of its stored row, so the work and appended text are
+    /// O(S + max(n, 2) * row width), with n <= per bounded by query_chunk and
+    /// MAX_FILTER_PARAMS / the plan-time derivation column count. It allocates no parameter Vec
+    /// and issues no query; the caller binds the chunk separately and executes one source query.
+    pub(crate) fn sql(&self, n: usize) -> String {
+        self.rows.fill("", |_| n)
+    }
 }
 
 /// [`Lookup::fill`] the long way: the tree of the one set, printed.
