@@ -1671,18 +1671,10 @@ fn create_index(table: &str, table_ref: &str, suffix: &str, parts: &str, unique:
 }
 
 /// A PostgreSQL identifier: double quotes (the case of an identifier is preserved, unlike an
-/// unquoted MySQL one), a doubled `"` inside.
+/// unquoted MySQL one), a doubled `"` inside. The rule is the dialect's
+/// ([`crate::dialect::postgres::quote_ident`]), so target DDL and AST rendering quote alike.
 pub(crate) fn quote_ident(id: &str) -> String {
-    let mut s = String::with_capacity(id.len() + 2);
-    s.push('"');
-    for c in id.chars() {
-        if c == '"' {
-            s.push('"');
-        }
-        s.push(c);
-    }
-    s.push('"');
-    s
+    crate::dialect::postgres::quote_ident(id)
 }
 
 /// Characters of an unsized `text` / `bytea` column the planner may consider: no key is longer

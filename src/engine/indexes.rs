@@ -201,8 +201,9 @@ impl Engine {
     pub(super) fn index_definitions(&mut self, defs: &[meta::DefRow]) {
         self.def_names.clear();
         self.def_owners.clear();
+        let family = self.cfg.source_family;
         for d in defs.iter().filter(|d| d.enabled) {
-            let Ok(p) = analyze::parse_definition(&d.effective_definition()) else {
+            let Ok(p) = analyze::parse_definition_in(family, &d.effective_definition()) else {
                 continue;
             };
             self.def_names.insert(p.name.clone(), d.id);
@@ -1193,6 +1194,7 @@ pub(super) fn covered_keys(
 /// 2026-12-03: each is one `not implemented yet` WARN, nothing more). A script whose view statement
 /// does not parse declares nothing: the view itself is in error.
 pub(super) fn index_decls(
+    family: crate::dialect::Family,
     def: &str,
 ) -> (
     Vec<analyze::IndexDecl>,
@@ -1200,7 +1202,7 @@ pub(super) fn index_decls(
     Vec<analyze::RefusedDecl>,
     Vec<analyze::IgnoredClause>,
 ) {
-    match analyze::parse_definition(def) {
+    match analyze::parse_definition_in(family, def) {
         Ok(p) => (p.decls, p.pk, p.refused, p.ignored),
         Err(_) => (Vec::new(), None, Vec::new(), Vec::new()),
     }

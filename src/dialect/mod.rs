@@ -50,9 +50,32 @@ pub enum Family {
 /// connect until a PostgreSQL reader starts one (phase S5), so the analyzer has no PostgreSQL
 /// definitions yet.
 pub(crate) fn tokenize_view(family: Family, sql: &str) -> anyhow::Result<Vec<TokenWithSpan>> {
-    match family {
+    let mut tokens = match family {
         Family::Mysql => mysql::tokenize_view(sql),
         Family::Postgres => postgres::tokenize_view(sql),
+    }?;
+    fold_names(family, &mut tokens);
+    Ok(tokens)
+}
+
+/// The names of `tokens` as `family`'s server reads them, so that every name of a tree parsed from
+/// them is the server's real name: PostgreSQL folds an unquoted identifier to lower case as its
+/// lexer reads it (a double-quoted one is exactly what was written); the MySQL family's names stay
+/// as written. Done on the tokens, where the server does it, so no identifier of the tree is left
+/// out: every name the parser makes comes from a word token (an alias, a CTE, a function, a
+/// table-factor argument, a nested query's). A keyword keeps its meaning (the tokenizer has already
+/// classified it); only the text of an unquoted word is folded. Spans are untouched, so the
+/// source text of an item is still found.
+pub(crate) fn fold_names(family: Family, tokens: &mut [TokenWithSpan]) {
+    if family != Family::Postgres {
+        return;
+    }
+    for t in tokens {
+        if let sqlparser::tokenizer::Token::Word(w) = &mut t.token {
+            if w.quote_style.is_none() {
+                w.value = postgres::fold_name(std::mem::take(&mut w.value), false);
+            }
+        }
     }
 }
 
@@ -62,9 +85,47 @@ pub(crate) fn new_parser(
     family: Family,
     tokens: Vec<TokenWithSpan>,
 ) -> anyhow::Result<Parser<'static>> {
+    Ok(parser(family, tokens))
+}
+
+/// [`new_parser`], for a caller with nothing to propagate.
+pub(crate) fn parser(family: Family, tokens: Vec<TokenWithSpan>) -> Parser<'static> {
     match family {
-        Family::Mysql => Ok(mysql::new_parser(tokens)),
-        Family::Postgres => Ok(postgres::new_parser(tokens)),
+        Family::Mysql => mysql::new_parser(tokens),
+        Family::Postgres => postgres::new_parser(tokens),
+    }
+}
+
+/// Tokens of a text of `family` that is not a definition of its own (a part of one already read,
+/// a follow-up statement, a generated column's expression): `family`'s profile without the
+/// definition's refusals ([`tokenize_view`]), no unescaping. `None`: the text does not tokenize.
+pub(crate) fn tokenize(family: Family, sql: &str) -> Option<Vec<TokenWithSpan>> {
+    let mut tokens = match family {
+        Family::Mysql => mysql::tokenize(sql),
+        Family::Postgres => postgres::tokenize(sql),
+    }?;
+    fold_names(family, &mut tokens);
+    Some(tokens)
+}
+
+/// The quoted form of one identifier of `family`: `` `a``b` `` on the MySQL family
+/// ([`mysql::quote_ident`]), `"a""b"` on PostgreSQL ([`postgres::quote_ident`]). The one quoting
+/// rule of each family: the target's DDL (`crate::target::quote_ident`) and the AST constructors
+/// ([`qident`]) both ask it.
+pub(crate) fn quote_ident(family: Family, id: &str) -> String {
+    match family {
+        Family::Mysql => mysql::quote_ident(id),
+        Family::Postgres => postgres::quote_ident(id),
+    }
+}
+
+/// [`quote_ident`] as an AST identifier: the value keeps the doubled quote character a name needs
+/// inside quotes, as each family's tokenizer leaves it, so a constructed name and a parsed one
+/// hold the same value.
+pub(crate) fn qident(family: Family, id: &str) -> sqlparser::ast::Ident {
+    match family {
+        Family::Mysql => mysql::qident(id),
+        Family::Postgres => postgres::ast_ident(id),
     }
 }
 

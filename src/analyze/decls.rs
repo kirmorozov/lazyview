@@ -321,8 +321,8 @@ fn refusal(stmt: &str, what: &str) -> anyhow::Error {
 /// The text of `def` up to and including the top-level `;` that ends its first statement,
 /// trimmed (#471): what a one-statement definition written with its `;` was before a follow-up
 /// statement was appended to it. `None` when no top-level `;` ends the first statement.
-pub(crate) fn first_statement_terminated(def: &str) -> Option<String> {
-    let tokens = crate::analyze::parse::tokenize(def).ok()?;
+pub(crate) fn first_statement_terminated(family: Family, def: &str) -> Option<String> {
+    let tokens = crate::dialect::tokenize(family, def)?;
     let text = crate::analyzer::Text::new(def, tokens.clone());
     let first = tokens.first()?;
     let mut depth = 0i32;
@@ -341,9 +341,12 @@ pub(crate) fn first_statement_terminated(def: &str) -> Option<String> {
 
 /// The statements of a definition script: split at top-level `;` (a `;` inside parentheses or a
 /// string literal is not top-level: the tokenizer already knows both), with comments and blank
-/// statements dropped. The first is the view itself; the rest are the declarations.
-pub(crate) fn split_statements(def: &str) -> Result<Vec<String>> {
-    let tokens = crate::analyze::parse::tokenize(def)?;
+/// statements dropped. The first is the view itself; the rest are the declarations. `def` is a
+/// script of `family`, tokenized on its profile (a quote or a comment ends where that family's
+/// server ends it).
+pub(crate) fn split_statements_in(family: Family, def: &str) -> Result<Vec<String>> {
+    let tokens = crate::dialect::tokenize(family, def)
+        .ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))?;
     let text = crate::analyzer::Text::new(def, tokens.clone());
     let mut out = Vec::new();
     let mut start: Option<&TokenWithSpan> = None;
@@ -410,21 +413,29 @@ pub(crate) fn is_empty_statement(s: &str) -> bool {
 /// slot (the definition parser refuses it first), so a statement that fails to parse here
 /// carries no declaration and is skipped.
 pub fn parsed_decls(def: &str) -> Vec<IndexDecl> {
-    split_statements(def)
+    parsed_decls_in(Family::Mysql, def)
+}
+
+/// [`parsed_decls`] of a definition of `family`.
+pub fn parsed_decls_in(family: Family, def: &str) -> Vec<IndexDecl> {
+    split_statements_in(family, def)
         .unwrap_or_default()
         .into_iter()
         .skip(1)
         .filter(|s| !is_empty_statement(s))
-        .filter_map(|s| parse_decl(&s).ok())
+        .filter_map(|s| parse_decl(family, &s).ok())
         .flat_map(|p| p.decls)
         .collect()
 }
 
 /// One follow-up statement (without its trailing `;`) as the indexes it declares plus what it
 /// ignores and refuses, or the refusal of the statement itself: the text this parser cannot read
-/// at all.
-pub(crate) fn parse_decl(stmt: &str) -> Result<ParsedStmt> {
-    let tokens = crate::analyze::parse::tokenize(stmt)?;
+/// at all. `stmt` is a statement of `family`, tokenized on its profile: the declaration grammar is
+/// lazyview's own and the same on every family, the quoting and comments of its names are the
+/// family's.
+pub(crate) fn parse_decl(family: Family, stmt: &str) -> Result<ParsedStmt> {
+    let tokens = crate::dialect::tokenize(family, stmt)
+        .ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))?;
     let mut c = Cur { t: &tokens, i: 0 };
     c.ws();
     if c.kw("CREATE") {

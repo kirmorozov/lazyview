@@ -82,6 +82,8 @@ impl Engine {
         }
         let mut ids: Vec<u64> = enabled.keys().copied().collect();
         ids.sort();
+        // Every definition is SQL of the source's family.
+        let family = self.cfg.source_family;
         for id in ids {
             let d = &enabled[&id];
             let def = d.effective_definition();
@@ -89,8 +91,9 @@ impl Engine {
             // follow-up declarations changed and nothing else keeps its table, its rows and its
             // `ready` state, and is reconciled by the index pass below instead of being rebuilt
             // (H5 (c): the same table, no full_rebuilds movement).
-            let hash = analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def));
-            let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
+            let hash = analyze::body_hash_in(family, &def)
+                .unwrap_or_else(|_| analyze::definition_hash(&def));
+            let decl_hash = analyze::decls_hash_in(family, &def).unwrap_or_default();
             let idx = match self.slots.iter().position(|s| s.def_id == id) {
                 Some(idx) => {
                     // `plan`/`targets` are deliberately not taken here: the only consumer they had
@@ -104,7 +107,8 @@ impl Engine {
                         let s = &self.slots[idx];
                         (
                             s.targets == d.targets
-                                && (s.hash == hash || analyze::same_body(&s.definition, &def)),
+                                && (s.hash == hash
+                                    || analyze::same_body_in(family, &s.definition, &def)),
                             s.decl_hash != decl_hash,
                             s.name.clone(),
                         )
@@ -123,7 +127,7 @@ impl Engine {
                         // not — a reconcile, never a rebuild.
                         if declared {
                             info!(view = %name, "declared index statements changed; reconciling the view's indexes online (no rebuild)");
-                            let (decls, pk, refused, ignored) = index_decls(&def);
+                            let (decls, pk, refused, ignored) = index_decls(family, &def);
                             {
                                 let s = &mut self.slots[idx];
                                 s.definition = def.clone();
@@ -176,7 +180,7 @@ impl Engine {
                 None => self.new_slot(d),
             };
             let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
-            let (decls, pk, refused, ignored) = index_decls(&def);
+            let (decls, pk, refused, ignored) = index_decls(family, &def);
             let s = &mut self.slots[idx];
             if d.rebuild != s.rebuild_served && s.rebuild_asked.is_none() {
                 s.rebuild_asked = Some(self.boundary.to_position());
@@ -206,7 +210,7 @@ impl Engine {
             s.last_plan = None;
             s.last_plan_head = None;
             s.down.clear();
-            if let Ok(p) = analyze::parse_definition(&d.effective_definition()) {
+            if let Ok(p) = analyze::parse_definition_in(family, &d.effective_definition()) {
                 s.wanted = analyze::referenced_tables(&p.query, &self.schema);
                 if s.live.is_none() {
                     s.name = p.name;
