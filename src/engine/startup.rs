@@ -780,6 +780,10 @@ impl Engine {
             defs_schema,
             flavor: info.flavor,
             caps,
+            names: crate::dialect::NameCase::of(
+                info.lower_case_table_names,
+                caps.cte_names_fold_case,
+            ),
             server_version: info.version.clone(),
             image_layouts,
             refused_layout,
@@ -1796,6 +1800,7 @@ impl Engine {
             error: None,
             retired: Vec::new(),
             last_full: None,
+            shown_since: None,
             stale_since: None,
             waiting: None,
             blocked: None,

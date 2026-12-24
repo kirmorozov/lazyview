@@ -68,8 +68,8 @@ pub(crate) fn branches(
         return Ok(None);
     }
     let scope = match &query.with {
-        Some(w) => Scope::default().with_clause(w),
-        None => Scope::default(),
+        Some(w) => Scope::new(def.names).with_clause(w),
+        None => Scope::new(def.names),
     };
     let mut blocks: Vec<Block> = Vec::new();
     for (i, part) in parts.iter().enumerate() {

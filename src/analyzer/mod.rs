@@ -44,6 +44,7 @@ use ir::{Rel, Source};
 
 pub use internal::InternalView;
 pub use scope::referenced_tables;
+pub(crate) use scope::{tables_of, Ctes};
 pub use union::Branches;
 
 /// What the analyzer may ask of the engine.
@@ -156,7 +157,7 @@ fn analyze_block(
     };
     // Every CTE reference is inlined as a copy: bound the size of each flat join block before
     // building it (a chain of CTEs each referencing the previous one twice is 2^n copies).
-    let size = scope::inlined_size(&query, &scope::Scope::default());
+    let size = scope::inlined_size(&query, &scope::Scope::new(def.names));
     if size.refs > INLINE_BUDGET {
         let what = match (size.ctes, size.derived) {
             (true, true) => "the WITH clause and derived tables",
@@ -190,6 +191,7 @@ fn analyze_block(
         tables,
         text: &text,
         family: def.family,
+        names: def.names,
         next_semi: Cell::new(0),
         depth: Cell::new(0),
     };
@@ -200,7 +202,7 @@ fn analyze_block(
             None => {}
         }
     }
-    let mut b = match bld.query(&query, &scope::Scope::default())? {
+    let mut b = match bld.query(&query, &scope::Scope::new(def.names))? {
         // (UNION ALL is traceable per branch: the engine does not run branch plans yet.)
         Rel::Opaque { why } if why.starts_with("UNION ALL") && !opts.branch_plans => {
             return full(&format!("{why} (needs branch plans)"))
@@ -307,11 +309,49 @@ pub fn validate(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<bool> {
+    validate_with_names(def, canonical, default_schema, tables, def.names, def.names)
+}
+
+/// The read check with a deliberately different analyzer name rule, for its test-only misread
+/// hook. The server text still uses the source's actual rule: the hook must change only the
+/// analyzer's reading, not make both sides agree by changing the rule used for both texts.
+/// `Config` gates the hook to debug builds, so a release build never reaches this entry point.
+pub(crate) fn validate_with_analyzer_names(
+    def: &ParsedDef,
+    canonical: &str,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    analyzer_names: crate::dialect::NameCase,
+) -> Result<bool> {
+    validate_with_names(
+        def,
+        canonical,
+        default_schema,
+        tables,
+        analyzer_names,
+        def.names,
+    )
+}
+
+fn validate_with_names(
+    def: &ParsedDef,
+    canonical: &str,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    analyzer_names: crate::dialect::NameCase,
+    server_names: crate::dialect::NameCase,
+) -> Result<bool> {
     let Some(server) = source::parse_server_text(canonical) else {
         return Ok(false);
     };
-    let ours = referenced_tables(&def.query, default_schema);
-    let theirs = referenced_tables(&server, default_schema);
+    // Both texts by the source's name rule, and only the CTE bodies each one reads: MySQL drops
+    // an unreferenced CTE from the stored text, MariaDB keeps it. The test hook supplies a
+    // different analyzer rule while keeping the server's rule on the other side.
+    let read = |q: &Query, names: crate::dialect::NameCase| {
+        scope::tables_of(q, default_schema, names, scope::Ctes::Referenced)
+    };
+    let ours = read(&def.query, analyzer_names);
+    let theirs = read(&server, server_names);
     if ours != theirs {
         let names = |ts: &[TableRef]| {
             ts.iter()
@@ -325,7 +365,7 @@ pub fn validate(
             names(&ours)
         );
     }
-    let count = |q: &Query| -> Option<usize> {
+    let count = |q: &Query, names: crate::dialect::NameCase| -> Option<usize> {
         let SetExpr::Select(s) = q.body.as_ref() else {
             return None;
         };
@@ -340,7 +380,7 @@ pub fn validate(
                 .as_ref()
                 .map(|a| names::ident_name(&a.name))
                 .unwrap_or(t.1);
-            from.push((n.to_lowercase(), info));
+            from.push((n, info));
         }
         let visible = |t: &TableInfo| t.columns.iter().filter(|c| !c.invisible).count();
         s.projection.iter().try_fold(0usize, |n, item| {
@@ -354,21 +394,19 @@ pub fn validate(
                         from.iter().map(|(_, t)| visible(t)).sum()
                     }
                     sqlparser::ast::SelectItem::QualifiedWildcard(k, _) => {
-                        let q = k.to_string().to_lowercase();
-                        let q = q
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or("")
-                            .trim_matches('`')
-                            .to_string();
-                        visible(&from.iter().find(|(n, _)| *n == q)?.1)
+                        let q = k.to_string();
+                        let q = q.rsplit('.').next().unwrap_or("").trim_matches('`');
+                        visible(&from.iter().find(|(n, _)| names.alias_eq(n, q))?.1)
                     }
                     _ => 1,
                 },
             )
         })
     };
-    if let (Some(a), Some(b)) = (count(&def.query), count(&server)) {
+    if let (Some(a), Some(b)) = (
+        count(&def.query, analyzer_names),
+        count(&server, server_names),
+    ) {
         if a != b {
             anyhow::bail!(
                 "the server's view has {b} columns where lazyview reads {a}: the definition is not read the same way"
