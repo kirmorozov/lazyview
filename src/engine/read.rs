@@ -925,10 +925,18 @@ async fn hop_lookup<R: Reads + ?Sized>(
             missing.push(link.clone());
         }
     }
+    debug!(
+        view = %plan.name,
+        alias,
+        images = images.len(),
+        missing = missing.len(),
+        "host hop lookup"
+    );
     for chunk in missing.chunks(r.query_chunk().max(1)) {
         let (sql, params) = Dedup::hop_sql(&hop, chunk);
         let rows = r.source(sql, params).await?;
         let pairs = HopStatement::rows(chunk, hop.partner.len(), rows);
+        let pair_count = pairs.len();
         let mut answers: HashMap<Key, UnitSet> = chunk
             .iter()
             .cloned()
@@ -943,6 +951,13 @@ async fn hop_lookup<R: Reads + ?Sized>(
                 attributed = false;
             }
         }
+        debug!(
+            view = %plan.name,
+            alias,
+            pairs = pair_count,
+            attributed,
+            "host hop answers"
+        );
         if !attributed {
             // The established lookup remains the correct fallback for a driver row shape the
             // hop parser cannot attribute to the item's own link bytes.
