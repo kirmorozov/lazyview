@@ -32,6 +32,26 @@ use tracing::{debug, info, warn};
 /// retried with backoff all the same, never re-planned or rebuilt).
 pub(super) const REFRESH_ERROR_SHOWN_AFTER: u32 = 3;
 
+/// Feeds the resolved UNION branches to targets that were excluded from this refresh.
+///
+/// The chunk size stays at this boundary, but resolved sets are handed whole: none of them is
+/// split back into the live version's branch buffer for the healthy targets to refresh again.
+pub(super) fn feed_union_refresh(
+    l: &mut Version,
+    r: &mut Refreshed,
+    lagging: &[String],
+    _chunk_size: usize,
+) {
+    for t in lagging {
+        let Some(g) = l.lag.get_mut(t) else {
+            continue;
+        };
+        for (branch, resolved) in &r.branch_units {
+            g.feed_union_resolved(*branch, resolved);
+        }
+    }
+}
+
 impl Engine {
     /// Shows (`Some`) or clears (`None`) the error of a live view whose refreshes keep failing, in
     /// `last_error` of its `ready` state rows (state and `refreshed_at` stay as they are).
@@ -680,14 +700,7 @@ impl Engine {
             // shared sets are only read here. Nothing goes back to the live buffer, so the healthy
             // targets never refresh these keys again. A whole-branch read is owed as the branch's
             // `all` flag, which the target's own retry pays with a branch-scoped streamed read.
-            for t in lagging {
-                let Some(g) = l.lag.get_mut(t) else {
-                    continue;
-                };
-                for (branch, resolved) in &r.branch_units {
-                    g.feed_union_resolved(*branch, resolved);
-                }
-            }
+            feed_union_refresh(l, &mut r, lagging, chunk_size);
             if !r.failed.is_empty() {
                 s.retry_at = Some(Instant::now() + connect_retry_delay(1));
             }

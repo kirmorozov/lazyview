@@ -3994,6 +3994,61 @@ pub(super) mod tests {
         assert_eq!(work[0], work[1], "fan-out work grew with the owed total");
     }
 
+    /// A branch change fed while a whole-view fill is running stays a keyed debt of that target.
+    /// It must not turn into a whole-UNION rebuild for the targets that are healthy.
+    #[test]
+    fn union_regression_whole_view_fill_keeps_branch_change_target_local() {
+        let mut g = lag(("binlog.000001", 1), false);
+        g.owe_whole_view();
+        let mut changed = ViewDirty::for_aliases(1);
+        changed.insert_unit_int(7);
+
+        // The fill has covered the old whole-view debt; this feed arrived afterwards.
+        g.feed_union_branch(0, changed, true);
+        let handed_back = g.pay_whole_view(&Mode::Spj);
+        assert!(
+            handed_back.is_none(),
+            "a branch change during the fill became a whole-UNION rebuild"
+        );
+        assert!(!g.all && !g.posted_all);
+        assert_eq!(g.branch_dirty[&0].key_count(), 1);
+        assert!(g.branch_posted.is_empty());
+    }
+
+    /// One lagging target and one healthy target: the resolved branch set belongs to the lagging
+    /// target's debt and posted marks, not back to the live buffer used by the next healthy flush.
+    #[test]
+    fn union_regression_refresh_keeps_resolved_remainder_out_of_live_buffer() {
+        let p = Arc::new(plan(
+            "CREATE VIEW v AS SELECT id FROM items UNION ALL SELECT id FROM kinds",
+        ));
+        let mut l = live(&p, false, None);
+        l.targets = vec!["healthy".to_string(), "lagging".to_string()];
+        l.lag.insert(
+            "lagging".to_string(),
+            lag(("binlog.000001", 1), false),
+        );
+        let mut resolved = ViewDirty::for_aliases(1);
+        for i in 0..8 {
+            resolved.insert_unit_int(i);
+        }
+        let mut r = Refreshed {
+            branch_units: BTreeMap::from([(0, Arc::new(resolved))]),
+            ..Default::default()
+        };
+        let lagging = vec!["lagging".to_string()];
+
+        crate::engine::refresh::feed_union_refresh(&mut l, &mut r, &lagging, 2);
+
+        assert_eq!(
+            l.dirty.key_count(),
+            0,
+            "the healthy target's next flush must not find the resolved remainder"
+        );
+        assert_eq!(l.lag["lagging"].branch_dirty[&0].key_count(), 8);
+        assert_eq!(l.lag["lagging"].branch_posted[&0].key_count(), 8);
+    }
+
     /// A whole-branch read (a Full branch, or a branch-all cause) that a lagging target missed is
     /// owed as that branch's `all` flag: O(1), charged one key set's estimate on the gauge (never a
     /// debt that measures 0), claimed by the target's own retry as a read of that branch alone, and
