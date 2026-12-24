@@ -1517,6 +1517,7 @@ fn extend_set_counted<T: Eq + std::hash::Hash>(
     into: &mut HashSet<T, foldhash::fast::RandomState>,
     other: HashSet<T, foldhash::fast::RandomState>,
 ) -> usize {
+    #[cfg(test)]
     let visited = other.len();
     let before = into.len();
     into.extend(other);
@@ -4567,19 +4568,25 @@ mod tests {
         );
         assert_eq!(
             (d.marks.clone(), d.holds.clone()),
-            (vec![(0, Datum::Int(7))], vec![])
+            (
+                MarkSet::from([(0, Datum::Int(7))]),
+                MarkSet::default()
+            )
         );
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(50)), Some(&row(7)), None);
         assert_eq!(
             (d.marks.clone(), d.holds.clone()),
-            (vec![], vec![(0, Datum::Int(7))])
+            (
+                MarkSet::default(),
+                MarkSet::from([(0, Datum::Int(7))])
+            )
         );
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), Some(&row(51)), None);
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), None, None);
         assert_eq!(
             d.marks,
-            vec![(0, Datum::Int(7))],
+            MarkSet::from([(0, Datum::Int(7))]),
             "one lookup per key and flush"
         );
         assert!(!d.rebuild);
