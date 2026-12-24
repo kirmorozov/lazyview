@@ -50,6 +50,9 @@ impl SourceConnection {
                 Ok(ServerInfo {
                     flavor: Flavor::Postgres,
                     version: format!("PostgreSQL {}.{}", n / 10000, n % 10000),
+                    // PostgreSQL has no lower_case_table_names GUC. NameCase's default is zero;
+                    // its own fold_name rule handles unquoted identifiers separately.
+                    lower_case_table_names: 0,
                 })
             }
         }
