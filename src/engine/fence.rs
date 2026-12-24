@@ -912,16 +912,12 @@ impl Engine {
                 {
                     Ok(mysql::CommitStep::Written) => {
                         self.keep_fence_state(state);
-                        if let Some(w) = report.fence_warn {
-                            self.warn_fence(w);
-                        }
+                        self.log_fence_report(report, &fallback);
                         return Ok(true);
                     }
                     Ok(mysql::CommitStep::RuledOut) => {
                         self.keep_fence_state(state);
-                        if let Some(w) = report.fence_warn {
-                            self.warn_fence(w);
-                        }
+                        self.log_fence_report(report, &fallback);
                     }
                     Err(e) => {
                         self.keep_fence_state(state);
@@ -967,6 +963,17 @@ impl Engine {
         match self.cfg.visibility_delay.as_millis() {
             0 => "waits LAZYVIEW_VISIBILITY_DELAY_MS (0 ms: no wait) instead".to_string(),
             ms => format!("waits LAZYVIEW_VISIBILITY_DELAY_MS ({ms} ms) instead"),
+        }
+    }
+
+    /// Logs what the commit-order seam reported. A failed probe's error is the shared module's
+    /// host-neutral text; lazyview words it and adds its own fix here ([`meta::fence_unavailable`]).
+    fn log_fence_report(&mut self, report: crate::source::FenceReport, fallback: &str) {
+        if let Some(w) = report.fence_warn {
+            self.warn_fence(w);
+        }
+        if let Some(e) = report.probe_failed {
+            self.warn_fence(crate::meta::fence_unavailable(&e, fallback));
         }
     }
 
