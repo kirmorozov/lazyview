@@ -219,8 +219,9 @@ struct OwnRead {
     /// read past it ends the entry ([`Engine::end_own_reads`]). `None` until a flush has asked.
     until: Option<Position>,
     /// The keys flushes looked up while the target was behind, so without asking it. They are looked
-    /// up again when it is back ([`Engine::lag_end`]).
-    keys: ViewDirty,
+    /// up again when it is back ([`Engine::lag_end`]). Never more than the target's own share of the
+    /// lag budget ([`lag::hand_kept_keys`]).
+    keys: lag::KeptKeys,
 }
 
 struct Lag {
@@ -287,6 +288,10 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// The refreshes this entry was handed by reference since its sets were last read
+    /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
+    /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
+    fed: lag::Unfolded,
 }
 
 /// What a round of the engine owed to a target it did not write to, handed over by
@@ -1558,7 +1563,8 @@ struct Engine {
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,
     /// #853: the current transaction touched a table any view reads (a routed row, the core's
-    /// consumer, a chained view's upstream table) or is a statement/PostgreSQL change item.
+    /// consumer, a chained view's upstream table), is a statement whose re-plan reaches a view
+    /// (`on_tables_changed`, #982), or is a PostgreSQL change item.
     /// `txn_foreign` alone says only "not my own bookkeeping named in MY schema", and with
     /// several instances on one server that is the other instance's bookkeeping too: every save
     /// it wrote re-armed this engine's own save, and each save made the source busy for the
