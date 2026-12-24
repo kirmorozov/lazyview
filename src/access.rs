@@ -181,14 +181,9 @@ pub struct Planned {
     pub access: AccessPlan,
 }
 
-/// `sql` (a bare SELECT, or a CREATE VIEW) as a definition with `id`'s outputs, and the expression of
-/// the removed keys-marker conjunct.
-/// `sql` is SQL of `family`, parsed on its profile.
-fn parsed(
-    family: Family,
-    sql: &str,
-    id: IdSpec<'_>,
-) -> anyhow::Result<(ParsedDef, Option<Expr>)> {
+/// `sql` (a bare SELECT, or a CREATE VIEW, in `family`'s SQL) as a definition with `id`'s outputs,
+/// and the expression of the removed keys-marker conjunct.
+fn parsed(family: Family, sql: &str, id: IdSpec<'_>) -> anyhow::Result<(ParsedDef, Option<Expr>)> {
     let mut def = if is_create_statement_in(family, sql) {
         parse_definition_in(family, sql)?
     } else {

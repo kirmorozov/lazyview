@@ -34,8 +34,10 @@ pub(crate) use ast::{
     and_all, binary, call, cast, exists, function_name, has_subquery, is_in, number,
     object_table_ref, one_when, table_factor,
 };
+#[cfg(test)]
+pub(crate) use names::has_comment_in;
 pub(crate) use normalize::AGGREGATES;
-pub(crate) use source::{tokenize, Text};
+pub(crate) use source::Text;
 
 /// The block planner's reason for a group key on the NULL side of a LEFT JOIN.
 const NULL_SIDE_KEY: &str = "group key on the NULL side of a LEFT JOIN";

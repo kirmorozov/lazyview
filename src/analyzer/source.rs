@@ -150,7 +150,8 @@ impl<'a> Text<'a> {
                 .into_iter()
                 .zip(&select.projection)
                 .map(|(text, item)| {
-                    let mut p = crate::dialect::parser(self.family, tokenize_in(self.family, text)?);
+                    let mut p =
+                        crate::dialect::parser(self.family, tokenize_in(self.family, text)?);
                     let parsed = p.parse_select_item().ok()?;
                     (p.peek_token().token == Token::EOF && parsed.to_string() == item.to_string())
                         .then(|| text.to_string())

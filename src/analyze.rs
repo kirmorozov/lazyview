@@ -35,14 +35,15 @@ mod vocab;
 pub(crate) use self::build::{expand_star_over_using, plan_block_normalized, plan_block_or_full};
 pub use self::build::{plan, plan_block};
 pub(crate) use self::columns::virtual_expansion;
-pub use self::decls::{parsed_decls, parsed_decls_in, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
+pub use self::decls::{
+    parsed_decls, parsed_decls_in, IgnoredClause, IndexDecl, PkDecl, RefusedDecl,
+};
 pub(crate) use self::expr::{determinism_reason, null_propagating};
-use self::parse::tokenize;
 pub use self::parse::{
     body_hash, body_hash_in, body_hashes, body_hashes_in, decls_hash, decls_hash_in,
     definition_hash, definition_name, definition_name_in, function_calls, is_create_statement,
-    is_create_statement_in, parse_definition, parse_definition_in, parse_select, parse_select_in, referenced_tables,
-    same_body, same_body_in, select_tables, ParsedDef,
+    is_create_statement_in, parse_definition, parse_definition_in, parse_select, parse_select_in,
+    referenced_tables, same_body, same_body_in, select_tables, ParsedDef,
 };
 pub(crate) use self::plan::int_sql;
 pub use self::plan::{

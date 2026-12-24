@@ -118,9 +118,10 @@ pub fn body_hashes(def: &str) -> Vec<String> {
 /// [`body_hashes`] of a definition of `family`.
 pub fn body_hashes_in(family: Family, def: &str) -> Vec<String> {
     let mut out = vec![body_hash_in(family, def).unwrap_or_else(|_| definition_hash(def))];
-    let alone = script(family, def).ok().map(|(body, _)| definition_hash(&body));
-    let ended =
-        super::decls::first_statement_terminated(family, def).map(|t| definition_hash(&t));
+    let alone = script(family, def)
+        .ok()
+        .map(|(body, _)| definition_hash(&body));
+    let ended = super::decls::first_statement_terminated(family, def).map(|t| definition_hash(&t));
     for h in alone.into_iter().chain(ended) {
         if !out.contains(&h) {
             out.push(h);
@@ -445,12 +446,6 @@ pub fn parse_select_in(family: Family, sql: &str, name: &str) -> Result<ParsedDe
     let mut def = parse_definition_in(family, &format!("CREATE VIEW {view} AS {sql}"))?;
     def.hash = definition_hash(sql);
     Ok(def)
-}
-
-/// Tokens of `sql` with locations, without unescaping (the analyzer's tokenizer, see
-/// [`crate::analyzer::source`]).
-pub(crate) fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
-    crate::analyzer::tokenize(sql).ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))
 }
 
 /// Every table a statement reads, including inside subqueries (used for full-refresh views and

@@ -31,11 +31,19 @@ fn a_postgres_definition_has_the_servers_names() {
     assert_eq!(p.name, "totals");
     let got = names(&p.query);
     for (name, quoted) in &got {
-        assert!(*quoted || name.chars().all(|c| !c.is_uppercase()), "{got:?}");
+        assert!(
+            *quoted || name.chars().all(|c| !c.is_uppercase()),
+            "{got:?}"
+        );
     }
     assert!(got.contains(&("Owner".to_string(), true)), "{got:?}");
-    for folded in ["amount", "total", "max", "x", "id", "extra", "top", "orders", "o"] {
-        assert!(got.contains(&(folded.to_string(), false)), "{folded}: {got:?}");
+    for folded in [
+        "amount", "total", "max", "x", "id", "extra", "top", "orders", "o",
+    ] {
+        assert!(
+            got.contains(&(folded.to_string(), false)),
+            "{folded}: {got:?}"
+        );
     }
     assert_eq!(
         p.query.to_string(),
@@ -57,7 +65,10 @@ fn the_mysql_short_form_is_the_mysql_family() {
         parse_definition_in(Family::Mysql, def).unwrap(),
     );
     assert_eq!(a.family, Family::Mysql);
-    assert_eq!((&a.name, &a.query, &a.query_sql), (&b.name, &b.query, &b.query_sql));
+    assert_eq!(
+        (&a.name, &a.query, &a.query_sql),
+        (&b.name, &b.query, &b.query_sql)
+    );
     assert_eq!(a.item_sql, b.item_sql);
     assert_eq!(a.name, "Totals");
     assert_eq!(
@@ -73,8 +84,8 @@ fn the_mysql_short_form_is_the_mysql_family() {
 fn each_family_reads_its_own_syntax() {
     let backticks = "CREATE VIEW v AS SELECT `a` FROM t";
     assert!(parse_definition_in(Family::Postgres, backticks).is_err());
-    assert!(crate::analyzer::names::has_comment_in(Family::Mysql, "a # b"));
-    assert!(!crate::analyzer::names::has_comment_in(Family::Postgres, "a # b"));
+    assert!(crate::analyzer::has_comment_in(Family::Mysql, "a # b"));
+    assert!(!crate::analyzer::has_comment_in(Family::Postgres, "a # b"));
     let quoted = r#"CREATE VIEW v AS SELECT "a" FROM t"#;
     let pg = parse_definition_in(Family::Postgres, quoted).unwrap();
     assert_eq!(names(&pg.query)[0], ("a".to_string(), true));
@@ -104,7 +115,10 @@ fn a_postgres_script_splits_on_its_profile() {
         Some("v")
     );
     assert!(body_hashes_in(Family::Postgres, &def).contains(&definition_hash(body)));
-    assert_ne!(decls_hash_in(Family::Postgres, &def).unwrap(), decls_hash_in(Family::Postgres, body).unwrap());
+    assert_ne!(
+        decls_hash_in(Family::Postgres, &def).unwrap(),
+        decls_hash_in(Family::Postgres, body).unwrap()
+    );
 }
 
 /// A bare SELECT of PostgreSQL is named exactly as the caller names it: the view name is quoted in
