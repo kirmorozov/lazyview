@@ -2897,7 +2897,8 @@ mod tests {
                 mysql::merge_interval_counted(&mut intervals, n + 1, n + 1, &mut search_steps);
             assert_eq!(merged, 1, "one neighbour, not a walk of {count} intervals");
             assert_eq!(intervals[index], (n, n + 1));
-            let search_bound = 2 * (usize::BITS - count.leading_zeros()) as usize;
+            // Each of the two binary searches needs at most one probe more than the bit width.
+            let search_bound = 2 * ((usize::BITS - count.leading_zeros()) as usize + 1);
             assert!(
                 search_steps <= search_bound,
                 "binary searches used {search_steps} probes, bound {search_bound}"
