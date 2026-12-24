@@ -284,8 +284,9 @@ pub(crate) enum CommitStep {
 /// (Percona reaches it through here; per issue #57 it must never reach PostgreSQL). The caches
 /// ([`crate::source::FenceState`]) belong to the engine; the WARN texts name the caller's
 /// `fallback` wait, and a failed probe's error is handed back as it is (`probe_failed`) for the
-/// caller to word. `Err` is a transient connection failure (the caller heals and retries); a
-/// ruled-out fence caches why and answers [`CommitStep::RuledOut`].
+/// caller to word. `Err` is a transient connection failure (the caller heals and retries), or a
+/// lock conflict the server answered whose same-connection retries were spent (#1005: the caller
+/// retries without a reconnect); a ruled-out fence caches why and answers [`CommitStep::RuledOut`].
 ///
 /// Cost (per fence attempt, i.e. per flush): one query (commit) with the probe cached, or four
 /// or five queries (probe / commit, including table creation when needed) on the first successful
@@ -299,7 +300,7 @@ pub(crate) async fn commit_order(
     fallback: &str,
     state: &mut crate::source::FenceState,
     report: &mut crate::source::FenceReport,
-    beat: &mut dyn FnMut(),
+    metrics: &crate::metrics::Metrics,
 ) -> Result<CommitStep> {
     if state.committed.as_ref() == Some(boundary) {
         return Ok(CommitStep::Written);
@@ -326,10 +327,24 @@ pub(crate) async fn commit_order(
     if state.commit_order != Some(true) {
         return Ok(CommitStep::RuledOut);
     }
-    match commit(conn, instance_id).await {
+    // #1005: a lock conflict the server answered — a metadata lock held on the fence table answers
+    // the write with 1205 at `lock_wait_timeout` — ended the statement on a live connection, so it
+    // is repeated here on that connection (`Policy::STATEMENTS`, an INFO line when a retry wins it).
+    // What still comes back is the caller's: an answered conflict whose retries were spent is not
+    // a lost connection and is never healed by a reconnect (`supervisor::transient_conn`).
+    let mut on = (conn, instance_id);
+    let r = crate::supervisor::retrying_lock_conflicts(
+        metrics,
+        "writing the commit fence",
+        crate::supervisor::Policy::STATEMENTS,
+        &mut on,
+        |on| Box::pin(commit(on.0, on.1)),
+    )
+    .await;
+    match r {
         Ok(()) => {
             state.committed = Some(boundary.clone());
-            beat();
+            metrics.beat();
             Ok(CommitStep::Written)
         }
         Err(e) => {

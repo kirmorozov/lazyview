@@ -3,8 +3,10 @@
 //! A refresh of a view splits its dirty units into chunks (each unit in exactly one chunk: the
 //! units are de-duplicated and the lookups merged before chunking). Each chunk is one **read
 //! op** on the source's `read` pool, then one **write op** per target on that target's `write`
-//! pool (old rows, diff, one transaction), all of them running concurrently up to the pools'
-//! permits. An op never holds a read and a write permit at once. A refresh returns only after
+//! pool (old rows, diff, autocommit statements), all of them running concurrently up to the
+//! pools' permits. The partial unit keys of a refresh are chunked per set after the units, and
+//! each set's chunks start only once the chunks before them have finished: a partial key covers
+//! units of the same refresh, so their writes would cross on the same rows (#1005). An op never holds a read and a write permit at once. A refresh returns only after
 //! every op it started has finished, so the next refresh of the view never overtakes an older
 //! write (invariant I1). Tables without a unit index get one write op at a time per target:
 //! their DELETEs scan the table and would wait on each other's row locks.
@@ -12,7 +14,8 @@
 //! Limits are fixed (`LAZYVIEW_SUPERVISOR=fixed`; `adaptive` runs with the same fixed limits
 //! until the adaptive limiter of §4 exists). Overload errors (too many connections, lock wait
 //! timeouts, deadlocks, lost connections, timeouts) are retried with backoff inside the op
-//! that owns the chunk. A write op that times out or loses its connection after its
+//! that owns the chunk; a lock conflict the server answered is retried on the same connection
+//! (#1005, [`lock_conflict`]). A write op that times out or loses its connection after its
 //! first statement went out may still be applied by the server: its connection is killed, and the
 //! target takes no write of ours until the server no longer lists it (the zombie fence, §4.3).
 //! Who waits for that depends on the run ([`Job::detached`]): the binlog loop's flush waits for no
@@ -249,6 +252,16 @@ pub(crate) fn lock_conflict(e: &anyhow::Error) -> bool {
     crate::source::server_errors(e).any(|se| matches!(se.code, 1205 | 1213)) || pg_lock_conflict(e)
 }
 
+/// The "this connection, or the server, is going away" half of the one list
+/// ([`crate::binlog::is_transient`]): the list less the lock conflicts the server answered
+/// ([`lock_conflict`], #1005). This is what decides a reconnect — of a write op ([`is_conn_lost`])
+/// and of the engine's source session (`Engine::heal_src`'s callers): an answered 1205 / 1213 (a
+/// row lock, or a metadata lock held past `lock_wait_timeout`) ended one statement on a connection
+/// that is still there, so it is repeated on it and never redialled.
+pub(crate) fn transient_conn(e: &anyhow::Error) -> bool {
+    crate::binlog::is_transient(e) && !lock_conflict(e)
+}
+
 /// Errors that mean the server is overloaded or unreachable rather than that the statement is
 /// wrong (§4.2): retried with backoff, and never a reason to rebuild a view. The one list is
 /// [`crate::binlog::is_transient`] (the MySQL server codes and five `io::ErrorKind`s — an IO
@@ -280,7 +293,7 @@ pub fn is_overload(e: &anyhow::Error) -> bool {
 /// server closed is classified here, by TYPE, which is the property that makes the pool's
 /// "never reuse what you cannot vouch for" rule need no message matching.
 pub(crate) fn is_conn_lost(e: &anyhow::Error) -> bool {
-    (crate::binlog::is_transient(e) && !lock_conflict(e))
+    transient_conn(e)
         || e.chain().any(|c| {
             c.downcast_ref::<tokio_postgres::Error>()
                 .is_some_and(|e| e.is_closed())
@@ -1211,7 +1224,9 @@ impl Supervisor {
     /// reported in [`Outcome::failed`] and skipped from then on. Returns only once every op it
     /// started has finished.
     /// `partial`: per set of the plan's partial units, partial unit keys; their chunks constrain
-    /// only those unit positions (every unit matching a key is refreshed).
+    /// only those unit positions (every unit matching a key is refreshed), and they start only
+    /// after every op of the units (and of the sets before) has finished, since a key's rows can be
+    /// the units' rows (#1005).
     /// `whole`: the [`crate::engine`] flag of the same name — a unit-based view refreshed as a
     /// whole (the gap window, `accumulate::mark_all`). When the plan has a unit list a cursor can
     /// walk and the pools can hold the cursors, the run is fed by the two unit cursors of
@@ -1284,6 +1299,16 @@ impl Supervisor {
         let mut ops: JoinSet<Result<()>> = JoinSet::new();
         let mut read_err: Option<anyhow::Error> = None;
         let mut chunks = 0;
+        // The ops of one cursor never share a view row: each unit, and each partial key of one set,
+        // is in exactly one chunk. Two cursors can share rows: a partial key covers every unit under
+        // it, this refresh's own full units included, and two partial sets meet where a row carries
+        // both keys. So the first chunk of a cursor waits until every op of the cursors before it
+        // has finished (#1005): two writes of one view to one target never run at once on the same
+        // rows, where the later one would wait on the earlier one's row locks past the target's
+        // row-lock bound and would diff against old rows the earlier one is replacing. `opens` says
+        // the next chunk is another cursor's than the ops already spawned (after the single read).
+        // No statement and no allocation: a join per cursor, once per refresh.
+        let mut opens = false;
         loop {
             while let Some(r) = ops.try_join_next() {
                 reap_op(r, &mut read_err);
@@ -1293,11 +1318,23 @@ impl Supervisor {
             }
             let chunk = if single {
                 single = false;
-                Some(None)
+                opens = true;
+                None
             } else {
-                next_chunk(&mut cursors, size.unwrap_or(1)).map(Some)
+                let Some((chunk, crossed)) = next_chunk(&mut cursors, size.unwrap_or(1)) else {
+                    break;
+                };
+                if opens || crossed {
+                    while let Some(r) = ops.join_next().await {
+                        reap_op(r, &mut read_err);
+                    }
+                    if read_err.is_some() {
+                        break;
+                    }
+                }
+                opens = false;
+                Some(chunk)
             };
-            let Some(chunk) = chunk else { break };
             self.budget.admit().await;
             let permit = self.read.acquire().await;
             chunks += 1;
@@ -1799,6 +1836,10 @@ impl<'a> Tries<'a> {
     /// The op succeeded: the lock conflicts it met cleared on a retry ([`note_cleared`]). Returns
     /// how many it met.
     fn won(self) -> u32 {
+        Metrics::add(
+            &self.metrics.lock_conflicts_retried,
+            u64::from(self.conflicts),
+        );
         if let Some(cause) = self.cause.as_deref() {
             note_cleared(
                 self.metrics,
@@ -1870,6 +1911,42 @@ where
     }
 }
 
+/// [`retrying_mut`] for a statement whose only repeat here is a lock conflict the server answered
+/// ([`lock_conflict`], #1005): the statement ended on a live connection, so it is repeated on that
+/// same connection under `policy`, with the counters and lines of [`Tries`] (DEBUG per try, one
+/// INFO when a retry wins it, `lock_conflicts_retried`). Every other error returns at once, to the
+/// caller's own edge: a lost connection is the caller's to heal, never something to repeat on the
+/// dead connection. For the engine's own statements that a held lock can answer (the commit-order
+/// fence write, which a metadata lock on its table answers with 1205 at `lock_wait_timeout`).
+pub(crate) async fn retrying_lock_conflicts<T, S, F>(
+    metrics: &Metrics,
+    what: &str,
+    policy: Policy,
+    state: &mut S,
+    mut op: F,
+) -> Result<T>
+where
+    F: for<'a> FnMut(
+        &'a mut S,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>,
+{
+    let mut tries = Tries::new(metrics, what, policy);
+    loop {
+        match op(&mut *state).await {
+            Err(e) if lock_conflict(&e) => match tries.failed(&e) {
+                Some(wait) => tokio::time::sleep(wait).await,
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+            ok => {
+                tries.won();
+                return ok;
+            }
+        }
+    }
+}
+
 /// The non-empty sets of partial unit keys with their unit positions.
 fn run_sets<'a>(
     sets: &'a [Vec<usize>],
@@ -1879,18 +1956,26 @@ fn run_sets<'a>(
 }
 
 /// The next chunk of at most `n` keys from the first cursor that has one (a partial set's
-/// chunks constrain only its positions).
-fn next_chunk(cursors: &mut Vec<(Option<Vec<usize>>, ChunkCursor)>, n: usize) -> Option<UnitChunk> {
+/// chunks constrain only its positions), and whether a cursor before it was used up on the way:
+/// then it is the first chunk of a cursor whose rows may overlap the earlier ones' (#1005, see
+/// [`Supervisor::run`]).
+fn next_chunk(
+    cursors: &mut Vec<(Option<Vec<usize>>, ChunkCursor)>,
+    n: usize,
+) -> Option<(UnitChunk, bool)> {
+    let mut crossed = false;
     while let Some((at, c)) = cursors.first_mut() {
         match c.next_chunk(n) {
             Some(chunk) => {
-                return Some(match at {
+                let chunk = match at {
                     Some(at) => UnitChunk::Partial(at.clone(), Box::new(chunk)),
                     None => chunk,
-                })
+                };
+                return Some((chunk, crossed));
             }
             None => {
                 cursors.remove(0);
+                crossed = true;
             }
         }
     }
@@ -2798,25 +2883,85 @@ mod tests {
             !lost_backend(&server_error(1045)),
             "access denied is not lost"
         );
+        // #1005: a lock conflict the server answered ended a statement on a live connection.
+        for code in [1205, 1213] {
+            assert!(
+                !lost_backend(&server_error(code)) && is_overload(&server_error(code)),
+                "{code}: retried, never fenced"
+            );
+        }
+    }
+
+    /// #1005 (owner rule: one line per real problem): lock conflicts a retry wins are counted and
+    /// said once at INFO ([`note_cleared`]), and they never reach the overload WARN's gate — its
+    /// first line for the op is still due afterwards, with nothing folded into it. The retries are
+    /// counted as before.
+    #[test]
+    fn a_lock_conflict_a_retry_wins_is_info_not_the_overload_warn() {
+        let (m, what) = (Metrics::default(), "writing to target items");
+        let mut tries = Tries::new(&m, what, Policy::STATEMENTS);
+        assert!(tries.failed(&server_error(1205)).is_some());
+        assert!(tries.failed(&server_error(1213)).is_some());
+        assert_eq!(tries.won(), 2, "both conflicts were won by the last try");
+        assert_eq!(Metrics::get(&m.supervisor_retries), 2);
+        let timeout = anyhow::Error::new(Timeout(Duration::from_millis(1))).context("write op");
+        assert_eq!(
+            note_overload(&m, what, &Policy::STATEMENTS, 1, &timeout),
+            Some(1),
+            "the WARN's gate saw no lock conflict"
+        );
+        assert_eq!(
+            note_cleared(&m, what, &Policy::STATEMENTS, 1, 1, "again"),
+            None,
+            "the INFO for the op was said, so the next one within the interval folds"
+        );
+    }
+
+    /// #1005: the chunks of one cursor never share a view row, two cursors can, so `next_chunk`
+    /// says which chunk opens a later cursor: [`Supervisor::run`] lets it start only after the ops
+    /// of the cursors before it.
+    #[test]
+    fn next_chunk_says_where_a_later_cursor_starts() {
+        let set = |keys: &[i64]| {
+            let mut s = UnitSet::default();
+            for k in keys {
+                s.insert_int(*k);
+            }
+            s
+        };
+        let mut cursors = vec![
+            (None, ChunkCursor::new(set(&[1, 2]))),
+            (Some(vec![0]), ChunkCursor::new(set(&[7]))),
+        ];
+        let opens: Vec<bool> = std::iter::from_fn(|| next_chunk(&mut cursors, 1))
+            .map(|(_, opens)| opens)
+            .collect();
+        assert_eq!(
+            opens,
+            [false, false, true],
+            "two unit chunks, then the partial set"
+        );
     }
 
     /// #772: a target write the PostgreSQL server *answered* with a deadlock (40P01) or a
     /// serialization failure (40001) is the same class of failure as the MySQL family's 1213/1205 —
     /// the statement lost a lock race and repeating it is the answer — so [`is_overload`] says yes
     /// and [`next_try`] spends one of `Policy::STATEMENTS`' retries on it, exactly as it does for
-    /// `server_error(1213)`. Codes that say the statement itself is wrong (23505, 42P01) or that
-    /// belong to another classifier (55P03, contention under #763; 57014, a canceled query) stay
-    /// terminal, and an answered statement is never the connection class: no fence, no reconnect
-    /// rides on it. Without the arm, every retried code below reads `false` — the bug.
+    /// `server_error(1213)`. #1005 adds 55P03, the lock wait the write session's `lock_timeout`
+    /// ended (MySQL's 1205; what the retry cannot clear still reaches #763's contention). Codes that
+    /// say the statement itself is wrong (23505, 42P01) or that belong to another classifier
+    /// (57014, a canceled query) stay terminal, and an answered statement is never the connection
+    /// class: no fence, no reconnect rides on it. Without the arm, every retried code below reads
+    /// `false` — the bug.
     #[tokio::test]
     async fn a_pg_write_answered_40p01_or_40001_is_retried_like_mysql_1213() {
         let metrics = Metrics::default();
         for (code, retried) in [
             ("40P01", true),
             ("40001", true),
+            ("55P03", true),
             ("23505", false),
             ("42P01", false),
-            ("55P03", false),
             ("57014", false),
         ] {
             let e = crate::testutil::pg_answered(code, "the fake server answered").await;
@@ -2850,13 +2995,13 @@ mod tests {
         }
         assert_eq!(
             Metrics::get(&metrics.supervisor_overload_errors),
-            2,
-            "the two lock races counted, nothing else"
+            3,
+            "the three lock conflicts counted, nothing else"
         );
         assert_eq!(
             Metrics::get(&metrics.supervisor_retries),
-            2,
-            "the two lock races were handed a retry, nothing else"
+            3,
+            "the three lock conflicts were handed a retry, nothing else"
         );
         // MySQL's parity partner, on the same call: the arm did not replace the old list.
         assert!(is_overload(&server_error(1213)) && is_overload(&server_error(1205)));
@@ -3160,6 +3305,7 @@ mod tests {
             &AtomicBool::new(true),
             cut(),
             ends.clone(),
+            &mut None,
         )
         .now_or_never()
         .expect("the flush waited for the fence of its own lost write")
@@ -3191,6 +3337,7 @@ mod tests {
             &AtomicBool::new(false),
             cut(),
             ends.clone(),
+            &mut None,
         )
         .await
         .unwrap_err();
@@ -3228,6 +3375,7 @@ mod tests {
                     &AtomicBool::new(true),
                     cut(),
                     Ends::default(),
+                    &mut None,
                 )
                 .await
             },
@@ -3241,8 +3389,8 @@ mod tests {
 
     /// No write starts on a target before the lost one is fenced, whoever asks: the target's own
     /// retry runs the fence first and is refused when it cannot confirm (here no server answers).
-    /// And an error the server answered is no lost target: it is fenced and repeated where it
-    /// happened, as it always was.
+    /// And an error the server answered is no lost target: it is repeated where it happened, a
+    /// lock conflict on its own connection (#1005, see the next test).
     #[tokio::test]
     async fn the_targets_own_retry_fences_before_it_writes() {
         let (ep, m) = (write_endpoint(), Metrics::default());
@@ -3271,6 +3419,7 @@ mod tests {
         }));
         let flush = (false, Duration::from_secs(60));
         let ends = Ends::default();
+        let mut kept = None;
         let e = fenced(
             &ep,
             flush,
@@ -3279,17 +3428,95 @@ mod tests {
             &AtomicBool::new(false),
             Ok(Err(deadlock)),
             ends.clone(),
+            &mut kept,
         )
         .await
         .unwrap_err();
         assert!(!is_target_lost(&e) && is_overload(&e), "{e:#}");
         assert!(!ep.lost.load(Ordering::SeqCst), "the target answered");
-        assert_eq!(
-            *metrics::lock(&ends.0),
-            vec![false],
-            "an error the SERVER answered is no reason to reuse a backend either: only a write that \
-             finished (`Ok(Ok(_))`) earns a place in the pool (#786)"
+        assert!(
+            metrics::lock(&ends.0).is_empty() && kept.is_some(),
+            "a deadlock the SERVER answered leaves its connection to the op's retry (#1005), and \
+             to no other op: it is neither pooled nor closed here"
         );
+    }
+
+    /// #1005: a lock conflict the target ANSWERED — MySQL 1205 (the row-lock bound of a write
+    /// session) or 1213, after the write's first statement went out — is a statement that ended on
+    /// a live connection. Neither run may treat it as a lost backend: it is not parked, not fenced
+    /// (no `KILL` of our own session), `supervisor_zombie_kills` stays 0, the target is not lost,
+    /// and the connection is handed to the op's retry. Red before: `is_conn_lost` read the one list,
+    /// which carries 1205 and 1213, so `fenced` parked the id (the soak's `supervisor_zombie_kills=1`)
+    /// and ran the fence — here against no server, so the detached run even failed as unfenced. A
+    /// session the server itself ended (1927, `ER_CONNECTION_KILLED`) is still fenced: answered is
+    /// not the same as alive.
+    #[tokio::test]
+    async fn an_answered_lock_conflict_keeps_its_connection_and_is_never_fenced() {
+        let answered = |code: u16| {
+            anyhow::Error::new(mysql_async::Error::Server(mysql_async::ServerError {
+                code,
+                message: "answered".into(),
+                state: "HY000".into(),
+            }))
+        };
+        for code in [1205u16, 1213] {
+            assert!(lock_conflict(&answered(code)) && !is_conn_lost(&answered(code)));
+            for detached in [false, true] {
+                let (ep, m, ends) = (write_endpoint(), Metrics::default(), Ends::default());
+                let mut kept = None;
+                let e = fenced(
+                    &ep,
+                    (detached, Duration::from_secs(60)),
+                    &m,
+                    47,
+                    &AtomicBool::new(true),
+                    Ok(Err(answered(code))),
+                    ends.clone(),
+                    &mut kept,
+                )
+                .await
+                .unwrap_err();
+                let leg = format!("{code} detached={detached}");
+                assert!(
+                    !is_unfenced(&e) && !is_target_lost(&e) && is_overload(&e),
+                    "{leg}: the conflict itself comes back, to be retried: {e:#}"
+                );
+                assert!(parked(&ep).is_empty(), "{leg}: nothing parked");
+                assert_eq!(
+                    Metrics::get(&m.supervisor_zombie_kills),
+                    0,
+                    "{leg}: contention is no zombie"
+                );
+                assert!(
+                    !ep.lost.load(Ordering::SeqCst),
+                    "{leg}: the target answered"
+                );
+                assert!(
+                    kept.is_some() && metrics::lock(&ends.0).is_empty(),
+                    "{leg}: the live connection goes to the retry"
+                );
+            }
+        }
+        let (ep, m, ends) = (write_endpoint(), Metrics::default(), Ends::default());
+        let mut kept = None;
+        let e = fenced(
+            &ep,
+            (true, Duration::from_secs(60)),
+            &m,
+            48,
+            &AtomicBool::new(true),
+            Ok(Err(answered(1927))),
+            ends.clone(),
+            &mut kept,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            is_unfenced(&e),
+            "a session the server ended is fenced: {e:#}"
+        );
+        assert_eq!(Metrics::get(&m.supervisor_zombie_kills), 1);
+        assert!(kept.is_none() && *metrics::lock(&ends.0) == vec![false]);
     }
 
     /// The two callers that must leave no write of ours unfenced behind find the one the flush

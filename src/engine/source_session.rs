@@ -172,10 +172,7 @@ impl SourceConnection {
     ) -> Result<mysql::CommitStep> {
         match self {
             SourceConnection::Mysql(c) => {
-                mysql::commit_order(c, at, instance_id, fallback, state, report, &mut || {
-                    metrics.beat()
-                })
-                .await
+                mysql::commit_order(c, at, instance_id, fallback, state, report, metrics).await
             }
             SourceConnection::Postgres(_) => {
                 bail!("commit-order fence is not written for a PostgreSQL source connection")

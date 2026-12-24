@@ -950,7 +950,7 @@ impl Engine {
                 debug!(view = %name, "write held by the leadership lock: {e:#}; the batch stays buffered");
             }
             Err(e) => {
-                if binlog::is_transient(&e) {
+                if supervisor::transient_conn(&e) {
                     self.heal_src().await;
                 }
                 // Keep the changes for the next attempt, after a backoff, however often it fails: a

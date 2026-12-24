@@ -778,7 +778,7 @@ impl Engine {
             match self.read_wait_on(&g).await {
                 Ok(()) => return Ok(true),
                 Err(e) => {
-                    if binlog::is_transient(&e) {
+                    if supervisor::transient_conn(&e) {
                         self.heal_src().await;
                     }
                     // The wait site owns the streak's one WARN (#591). The flush still counts every
@@ -816,7 +816,10 @@ impl Engine {
                     Err(e) => {
                         debug!("gtid fence unavailable: {e}");
                         if binlog::is_transient(&e) {
-                            self.heal_src().await;
+                            // #1005: an answered lock conflict is retried later on the same connection.
+                            if supervisor::transient_conn(&e) {
+                                self.heal_src().await;
+                            }
                             return Ok(false);
                         }
                     }
@@ -858,7 +861,10 @@ impl Engine {
                     Err(e) => {
                         debug!("snapshot fence unavailable: {e:#}");
                         if binlog::is_transient(&e) {
-                            self.heal_src().await;
+                            // #1005: an answered lock conflict is retried later on the same connection.
+                            if supervisor::transient_conn(&e) {
+                                self.heal_src().await;
+                            }
                             return Ok(false);
                         }
                         break;
@@ -921,7 +927,7 @@ impl Engine {
                     }
                     Err(e) => {
                         self.keep_fence_state(state);
-                        if binlog::is_transient(&e) {
+                        if supervisor::transient_conn(&e) {
                             self.heal_src().await;
                         }
                         return Ok(false);

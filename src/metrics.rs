@@ -126,6 +126,13 @@ counters!(
     supervisor_retries,
     supervisor_zombie_kills,
     supervisor_cpu_offloads,
+    // #1005: lock conflicts the server ANSWERED (a lock wait at its bound, a deadlock; MySQL
+    // 1205 / 1213, PostgreSQL 55P03 / 40P01 / 40001) on any of the engine's retried statements —
+    // a target write, or its own commit-order fence write, which a held metadata lock answers too —
+    // that a retry on the same connection then won. Contention, not a fault: one INFO line per
+    // minute at most says it; the views' writes are also counted per view in `/stats`
+    // (`lock_conflicts_retried`). One add per op that won, never per row or event.
+    lock_conflicts_retried,
     // The PostgreSQL write pool of issue #786, per CHECKOUT (never per row): a write that took
     // back an idle backend instead of opening one (`supervisor_pg_reuses` — the number that was
     // impossible while every write connected, the 2461 connects for 2418 writes of the issue), and

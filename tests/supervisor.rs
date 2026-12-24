@@ -420,6 +420,19 @@ impl Run {
         ov: &[(&str, &str)],
         specs: &[ViewSpec],
     ) -> Result<Option<Run>> {
+        Self::start_with(ctx, tag, family, ov, specs, &[]).await
+    }
+
+    /// [`Run::start`] with `extra` statements run on the source after the case's fixtures and
+    /// before the engine starts (the tables and rows of a case's own views).
+    async fn start_with(
+        ctx: &Arc<Ctx>,
+        tag: &str,
+        family: Family,
+        ov: &[(&str, &str)],
+        specs: &[ViewSpec],
+        extra: &[&str],
+    ) -> Result<Option<Run>> {
         let (specs, env, pgdb) = match family {
             Family::Mysql => (specs.to_vec(), Vec::new(), None),
             Family::Pg => {
@@ -443,6 +456,11 @@ impl Run {
         };
         let src = ctx.new_db(&format!("{tag}_{}", family.label())).await?;
         setup(&src).await?;
+        if !extra.is_empty() {
+            let mut c = src.conn().await?;
+            exec_all(&mut c, extra).await?;
+            c.disconnect().await.ok();
+        }
         let mut ovv: Vec<(&str, &str)> = ov_refs(&env);
         ovv.extend_from_slice(ov);
         let (eng, _) = start_with_views(ctx, &src, &specs, &ovv).await?;
@@ -508,17 +526,28 @@ impl Run {
     /// it had reported would hand the locks back at once, the write would never time out, and the
     /// case would sit in its own `wait_until` for the kill that can no longer happen.
     async fn hold(&self, view: &str, upto: i64) -> Result<Guard> {
+        self.hold_where(view, &format!("id <= {upto}")).await
+    }
+
+    /// [`Run::hold`] of the rows of `view` that `filter` (an SQL condition both families read
+    /// alike) selects.
+    async fn hold_where(&self, view: &str, filter: &str) -> Result<Guard> {
         let (held_tx, held_rx) = tokio::sync::oneshot::channel::<Result<()>>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let what = format!("{} {view} id <= {upto}", self.leg);
+        let what = format!("{} {view} {filter}", self.leg);
+        let filter = filter.to_string();
         let held = match (&self.src, &self.pgdb) {
             (src, None) => {
                 let (src, view) = (src.clone(), view.to_string());
-                tokio::spawn(async move { mysql_hold(src, &view, upto, held_tx, release_rx).await })
+                tokio::spawn(
+                    async move { mysql_hold(src, &view, &filter, held_tx, release_rx).await },
+                )
             }
             (_, Some(pgdb)) => {
                 let (pgdb, view) = (pgdb.clone(), view.to_string());
-                tokio::spawn(async move { pg_hold(pgdb, &view, upto, held_tx, release_rx).await })
+                tokio::spawn(
+                    async move { pg_hold(pgdb, &view, &filter, held_tx, release_rx).await },
+                )
             }
         };
         held_rx.await.map_err(|e| {
@@ -529,6 +558,78 @@ impl Run {
             release: Some(release_tx),
             what,
         })
+    }
+
+    /// The sessions of the engine whose statement on `view` runs right now on this leg's target:
+    /// MySQL connection ids (the process list, by the view's quoted name), PostgreSQL backend pids
+    /// (`pg_stat_activity`, active). A write waiting for a held row lock is one of them for as long
+    /// as it waits; the test's own session, and a holder idle inside its transaction, are not.
+    async fn sessions_on(&self, view: &str) -> Result<Vec<u64>> {
+        match &self.pgdb {
+            // `Execute` for the engine's prepared statements, `Query` for the others.
+            None => {
+                self.sessions_where(&format!(
+                    "COMMAND <> 'Sleep' AND INFO LIKE '%`{}`.`{view}`%'",
+                    self.src.name
+                ))
+                .await
+            }
+            Some(pgdb) => {
+                let c = pgdb.client().await?;
+                let rows = c
+                    .query(
+                        "SELECT pid::bigint FROM pg_stat_activity WHERE state = 'active' \
+                         AND datname = current_database() AND pid <> pg_backend_pid() \
+                         AND query LIKE $1",
+                        &[&format!("%{view}%")],
+                    )
+                    .await?;
+                Ok(rows.iter().map(|r| r.get::<_, i64>(0) as u64).collect())
+            }
+        }
+    }
+
+    /// The sessions of the MySQL source server that `filter` (a condition on the process list)
+    /// selects, the test's own excluded.
+    async fn sessions_where(&self, filter: &str) -> Result<Vec<u64>> {
+        let mut c = self.src.conn().await?;
+        let ids = session_ids(&mut c, filter).await;
+        c.disconnect().await.ok();
+        ids
+    }
+
+    /// The one session of the engine that runs a statement on `view` ([`Run::sessions_on`]),
+    /// waited for at most `timeout`; two at once is an error of its own.
+    async fn one_session_on(&self, view: &str, what: &str, timeout: Duration) -> Result<u64> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.sessions_on(view).await?.as_slice() {
+                [id] => return Ok(*id),
+                [] if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                [] => bail!("{}: timed out after {timeout:?} waiting for {what}", self.leg),
+                more => bail!(
+                    "{}: {what}: {} sessions of the engine run statements on {view} at once: {more:?}",
+                    self.leg,
+                    more.len()
+                ),
+            }
+        }
+    }
+
+    /// The engine's log from byte `off` on.
+    fn log_since(&self, off: u64) -> Result<String> {
+        let bytes = std::fs::read(&self.eng.log_path)?;
+        let from = (off as usize).min(bytes.len());
+        Ok(String::from_utf8_lossy(&bytes[from..]).into_owned())
+    }
+
+    /// The length of the engine's log now, for [`Run::log_since`].
+    fn log_len(&self) -> u64 {
+        std::fs::metadata(&self.eng.log_path)
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     /// Ends the leg: the engine stops, and the leg's PostgreSQL schema goes with it
@@ -560,7 +661,7 @@ impl Run {
 async fn mysql_hold(
     db: Db,
     view: &str,
-    upto: i64,
+    filter: &str,
     held: tokio::sync::oneshot::Sender<Result<()>>,
     release: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
@@ -568,9 +669,7 @@ async fn mysql_hold(
     let r = async {
         exec(&mut c, "START TRANSACTION").await?;
         let _: Vec<mysql_async::Row> = c
-            .query(format!(
-                "SELECT id FROM {view} WHERE id <= {upto} FOR UPDATE"
-            ))
+            .query(format!("SELECT 1 FROM {view} WHERE {filter} FOR UPDATE"))
             .await?;
         Ok(())
     }
@@ -598,12 +697,12 @@ async fn mysql_hold(
 async fn pg_hold(
     pgdb: pg::PgDb,
     view: &str,
-    upto: i64,
+    filter: &str,
     held: tokio::sync::oneshot::Sender<Result<()>>,
     release: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let c = pgdb.client().await?;
-    let sql = format!("SELECT id FROM {view} WHERE id <= {upto} FOR UPDATE");
+    let sql = format!("SELECT 1 FROM {view} WHERE {filter} FOR UPDATE");
     let r = async {
         c.batch_execute("BEGIN").await?;
         c.query(sql.as_str(), &[]).await?;
@@ -931,6 +1030,379 @@ fn sup_timed_out_writes_are_fenced() {
             );
             // Nothing of the killed transactions remains: the oracle matched above, and the
             // engine's connections that timed out are gone.
+            c.disconnect().await.ok();
+            run.finish().await;
+        }
+        Ok(())
+    });
+}
+
+/// #1005 (release-soak red): a lock wait the target ANSWERED, at the row-lock bound of a write
+/// session (`LAZYVIEW_TARGET_LOCK_WAIT_MS`: MySQL 1205, PostgreSQL 55P03), is contention on a live
+/// connection. Placed, not raced (the gate-tests style): the test holds the view rows past the
+/// bound, sees the write wait on them, sees the server answer it, sees the retry wait on the SAME
+/// session, and releases. The write lands on that retry: no zombie kill, no fence, no WARN, one INFO
+/// line and the view's `lock_conflicts_retried` in `/stats`. Red before: the answered 1205 counted as
+/// a lost connection (`is_conn_lost` read the one transient list), so the session was parked and
+/// KILLed (`supervisor_zombie_kills` rose, the soak's FAIL) and the retry ran on another connection.
+#[test]
+fn sup_an_answered_lock_wait_is_retried_on_its_own_connection() {
+    scenario("sup_lockwait", |ctx| async move {
+        let specs: Vec<ViewSpec> = specs(None)
+            .into_iter()
+            .filter(|s| s.name == "s_ctr")
+            .collect();
+        for family in Family::ALL {
+            let Some(mut run) = Run::start(
+                &ctx,
+                "sup_lockwait",
+                family,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    // The bound's floor: the server answers a held write within a second, far
+                    // inside the client's own bound, so the answer is the server's, never a timeout.
+                    ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "1000"),
+                    ("LAZYVIEW_TARGET_TIMEOUT_MS", "60000"),
+                ],
+                &specs,
+            )
+            .await?
+            else {
+                continue;
+            };
+            const T: Duration = Duration::from_secs(60);
+            let leg = run.leg;
+            run.verify("initial").await?;
+            let before = run.eng.snapshot();
+            let cleared_before = run
+                .eng
+                .view_stats(&run.src, "s_ctr")
+                .map_or(0, |s| s.lock_conflicts_retried);
+            let off = run.log_len();
+            let guard = run.hold("s_ctr", 10).await?;
+            let mut c = run.src.conn().await?;
+            exec(
+                &mut c,
+                "UPDATE ctr SET seq = seq + 1, v = v + 7 WHERE id <= 10",
+            )
+            .await?;
+            let first = run
+                .one_session_on("s_ctr", "the write to wait on the held rows", T)
+                .await?;
+            let (m, retried) = (run.eng.metrics.clone(), before.supervisor_retries);
+            wait_until("the server to answer the held write", T, || {
+                let m = m.clone();
+                async move { Ok(m.snapshot().supervisor_retries > retried) }
+            })
+            .await?;
+            let again = run
+                .one_session_on("s_ctr", "the retry to wait on the held rows", T)
+                .await?;
+            guard.release().await?;
+            run.verify("after the lock").await?;
+            let d = run.eng.snapshot().since(&before);
+            let cleared =
+                run.eng.stats_of(&run.src, "s_ctr")?.lock_conflicts_retried - cleared_before;
+            let tail = run.log_since(off)?;
+            let warns: Vec<&str> = tail
+                .lines()
+                .filter(|l| {
+                    l.contains(" WARN ")
+                        && (l.contains("writing to target")
+                            || l.contains("write failed")
+                            || l.contains("lagged target refresh failed"))
+                })
+                .collect();
+            let infos = tail
+                .lines()
+                .filter(|l| l.contains(" INFO ") && l.contains("a lock conflict cleared on retry"))
+                .count();
+            ctx.log(format!(
+                "{leg} answered lock wait: session {first}, retry on session {again}; \
+                 lock_conflicts_retried +{cleared}; {infos} INFO line(s); {}",
+                fmt_snapshot(&d)
+            ));
+            ensure!(
+                again == first,
+                "{leg}: the answered write ran on session {first} and its retry on {again}: a lock \
+                 wait the server answered must keep its connection"
+            );
+            ensure!(
+                d.supervisor_zombie_kills == 0,
+                "{leg}: an answered lock wait parked {} session(s) of ours as zombies",
+                d.supervisor_zombie_kills
+            );
+            ensure!(d.supervisor_retries >= 1, "{leg}: no retry was counted");
+            ensure!(
+                cleared >= 1,
+                "{leg}: /stats lock_conflicts_retried did not count the lock wait the retry won"
+            );
+            ensure!(
+                warns.is_empty(),
+                "{leg}: a lock wait the retry won logged WARN: {warns:?}"
+            );
+            ensure!(
+                infos >= 1,
+                "{leg}: no INFO line for the lock wait the retry won"
+            );
+            c.disconnect().await.ok();
+            run.finish().await;
+        }
+        Ok(())
+    });
+}
+
+/// #1005, the integrator's shape (an embedding program saw rc.2 never become Ready while a fence
+/// statement waited on a held metadata lock): a METADATA lock held past `lock_wait_timeout` is
+/// answered with 1205 too, and it is the same contention on a live connection as a row lock. Two
+/// placed legs on the MySQL family, `LOCK TABLES … READ` from a session of the test and the lock
+/// bound at its floor (`LAZYVIEW_TEST_LOCK_WAIT_S=1`): (a) the view table, so the target write
+/// waits on it; (b) the commit-order fence table `_lazyview_fence`, so the flush's own fence write
+/// waits on it (only where the server uses that fence, the Oracle MySQL family without GTIDs: a
+/// server that fences by GTID or by a snapshot watermark never writes that table, and the leg
+/// says so). In both, the statement waits, the server answers it, the retry waits on the SAME
+/// session, the lock is released and the change lands: no zombie kill, no reconnect of the source
+/// session (`src_heals`), no WARN, `lock_conflicts_retried` and one INFO line. Red before: the
+/// answered 1205 was "transient", so the write's session was killed and the fence's healed (a
+/// reconnect), each retry on another connection.
+#[test]
+fn sup_a_held_metadata_lock_is_waited_out_on_the_same_connection() {
+    scenario("sup_mdl", |ctx| async move {
+        let specs: Vec<ViewSpec> = specs(None)
+            .into_iter()
+            .filter(|s| s.name == "s_ctr")
+            .collect();
+        let Some(mut run) = Run::start(
+            &ctx,
+            "sup_mdl",
+            Family::Mysql,
+            &[
+                ("LAZYVIEW_SUPERVISOR", "fixed"),
+                ("LAZYVIEW_TEST_LOCK_WAIT_S", "1"),
+                ("LAZYVIEW_TARGET_TIMEOUT_MS", "60000"),
+            ],
+            &specs,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        const T: Duration = Duration::from_secs(60);
+        run.verify("initial").await?;
+        let mut c = run.src.conn().await?;
+        let fence_rows = scalar_i64(
+            &mut c,
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() \
+             AND TABLE_NAME = '_lazyview_fence'",
+        )
+        .await?;
+        let fence_used = fence_rows > 0
+            && scalar_i64(&mut c, "SELECT COALESCE(SUM(n), 0) FROM _lazyview_fence").await? > 0;
+        let legs: &[(&str, &str, String)] = &[
+            (
+                "view table",
+                "s_ctr",
+                format!(
+                    "COMMAND <> 'Sleep' AND INFO LIKE '%`{}`.`s_ctr`%'",
+                    run.src.name
+                ),
+            ),
+            (
+                "fence table",
+                "_lazyview_fence",
+                format!(
+                    "COMMAND <> 'Sleep' AND DB = '{}' AND INFO LIKE '%lazyview_fence%'",
+                    run.src.name
+                ),
+            ),
+        ];
+        for (round, (leg, table, filter)) in legs.iter().enumerate() {
+            if *table == "_lazyview_fence" && !fence_used {
+                ctx.log(format!(
+                    "{leg}: this server fences by GTID or by a snapshot watermark, the engine \
+                     wrote no commit-order fence row: the leg has no statement to hold"
+                ));
+                continue;
+            }
+            let before = run.eng.snapshot();
+            let off = run.log_len();
+            let mut holder = run.src.conn().await?;
+            exec(&mut holder, &format!("LOCK TABLES `{table}` READ")).await?;
+            exec(
+                &mut c,
+                &format!(
+                    "UPDATE ctr SET seq = seq + 1, v = v + {} WHERE id <= 3",
+                    round + 1
+                ),
+            )
+            .await?;
+            let one = |what: &'static str| {
+                let (run, filter) = (&run, filter.clone());
+                async move {
+                    let deadline = std::time::Instant::now() + T;
+                    loop {
+                        match run.sessions_where(&filter).await?.as_slice() {
+                            [id] => return Ok::<u64, anyhow::Error>(*id),
+                            [] if std::time::Instant::now() < deadline => {
+                                tokio::time::sleep(Duration::from_millis(20)).await
+                            }
+                            [] => bail!("{leg}: timed out after {T:?} waiting for {what}"),
+                            more => bail!("{leg}: {what}: several sessions at once: {more:?}"),
+                        }
+                    }
+                }
+            };
+            let first = one("the statement to wait on the held table").await?;
+            let (m, retried) = (run.eng.metrics.clone(), before.supervisor_retries);
+            wait_until("the server to answer the held statement", T, || {
+                let m = m.clone();
+                async move { Ok(m.snapshot().supervisor_retries > retried) }
+            })
+            .await?;
+            let again = one("the retry to wait on the held table").await?;
+            exec(&mut holder, "UNLOCK TABLES").await?;
+            holder.disconnect().await.ok();
+            run.verify(&format!("after the {leg} lock")).await?;
+            let d = run.eng.snapshot().since(&before);
+            let tail = run.log_since(off)?;
+            let warns: Vec<&str> = tail
+                .lines()
+                .filter(|l| l.contains(" WARN ") && l.contains("Lock wait timeout"))
+                .collect();
+            let infos = tail
+                .lines()
+                .filter(|l| l.contains(" INFO ") && l.contains("a lock conflict cleared on retry"))
+                .count();
+            ctx.log(format!(
+                "{leg}: held statement on session {first}, retry on session {again}; {infos} INFO \
+                 line(s); {}",
+                fmt_snapshot(&d)
+            ));
+            ensure!(
+                again == first,
+                "{leg}: the answered statement ran on session {first} and its retry on {again}"
+            );
+            ensure!(
+                d.supervisor_zombie_kills == 0 && d.src_heals == 0,
+                "{leg}: an answered metadata-lock wait killed {} session(s) and reconnected the \
+                 source {} time(s)",
+                d.supervisor_zombie_kills,
+                d.src_heals
+            );
+            ensure!(
+                d.lock_conflicts_retried >= 1,
+                "{leg}: lock_conflicts_retried did not count the wait the retry won"
+            );
+            ensure!(warns.is_empty(), "{leg}: WARN for a wait the retry won: {warns:?}");
+            ensure!(infos >= 1, "{leg}: no INFO line for the wait the retry won");
+        }
+        c.disconnect().await.ok();
+        run.finish().await;
+        Ok(())
+    });
+}
+
+/// The tables of [`sup_overlapping_chunks_of_one_refresh_never_write_at_once`]: `pairs` keyed by
+/// two columns, joined to `heads` on the first, so a `heads` change is a PARTIAL unit key (every
+/// unit with that `a`), the shape of the soak's `w_item_tags` (`tags` keyed by item and tag,
+/// joined to `items`).
+const PAIRS_DDL: &[&str] = &[
+    "CREATE TABLE heads (id INT PRIMARY KEY, w BIGINT NOT NULL)",
+    "CREATE TABLE pairs (a INT NOT NULL, b INT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (a, b))",
+    "INSERT INTO heads VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0)",
+    "INSERT INTO pairs VALUES (1,1,0),(1,2,0),(2,1,0),(3,1,0),(4,1,0),(5,1,0),(5,2,0),(5,3,0),(6,1,0)",
+];
+
+/// #1005 (lv-super ruling 2): one refresh of a view never runs two writes to one target at once on
+/// the same rows. One source transaction changes `pairs` row (5,1) — a full unit — and `heads` row
+/// 5 — a partial key covering every unit with `a = 5`, (5,1) included — so one refresh holds a unit
+/// chunk and a partial chunk whose rows overlap. Placed, not raced: the test holds view row (5,1)
+/// past the row-lock bound and records every session of the engine that runs a statement on the
+/// view until the server has answered that hold once. Red before: the partial chunk's op ran beside
+/// the unit chunk's (one `JoinSet` in `Supervisor::run`) and waited on the same row from a second
+/// session, the self-contention behind the soak's 1205 on `w_item_tags`. Green: one session (its
+/// retries included), the partial chunk's write after it, and the view exact.
+#[test]
+fn sup_overlapping_chunks_of_one_refresh_never_write_at_once() {
+    scenario("sup_overlap", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "s_pairs",
+            Kind::Incremental,
+            "SELECT p.a, p.b, p.v, h.w FROM pairs p JOIN heads h ON h.id = p.a",
+        )];
+        for family in Family::ALL {
+            let Some(mut run) = Run::start_with(
+                &ctx,
+                "sup_overlap",
+                family,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "1000"),
+                    ("LAZYVIEW_TARGET_TIMEOUT_MS", "60000"),
+                ],
+                &specs,
+                PAIRS_DDL,
+            )
+            .await?
+            else {
+                continue;
+            };
+            const T: Duration = Duration::from_secs(60);
+            let leg = run.leg;
+            run.verify("initial").await?;
+            let before = run.eng.snapshot();
+            let marked_before = run
+                .eng
+                .view_stats(&run.src, "s_pairs")
+                .map_or(0, |s| s.entities_updated);
+            let guard = run.hold_where("s_pairs", "a = 5 AND b = 1").await?;
+            let mut c = run.src.conn().await?;
+            exec_all(
+                &mut c,
+                &[
+                    "START TRANSACTION".to_string(),
+                    "UPDATE pairs SET v = v + 1 WHERE a = 5 AND b = 1".to_string(),
+                    "UPDATE heads SET w = w + 1 WHERE id = 5".to_string(),
+                    "COMMIT".to_string(),
+                ],
+            )
+            .await?;
+            // Every session seen on the view until the server answered the held write once: the
+            // unit chunk's write has waited a whole bound by then, so a write of the partial chunk
+            // running beside it would have been waiting on the same row all that time.
+            let mut seen = std::collections::BTreeSet::new();
+            let deadline = std::time::Instant::now() + T;
+            loop {
+                seen.extend(run.sessions_on("s_pairs").await?);
+                if !seen.is_empty()
+                    && run.eng.snapshot().supervisor_retries > before.supervisor_retries
+                {
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "{leg}: timed out after {T:?} waiting for the held write to be answered \
+                     (sessions seen: {seen:?})"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            guard.release().await?;
+            run.verify("after the lock").await?;
+            let marked = run.eng.stats_of(&run.src, "s_pairs")?.entities_updated - marked_before;
+            ctx.log(format!(
+                "{leg} overlapping chunks: sessions on the view while (5,1) was held: {seen:?}; \
+                 ids refreshed {marked}"
+            ));
+            ensure!(
+                marked == 2,
+                "{leg}: the premise is one unit and one partial key in the refresh, it refreshed \
+                 {marked} id(s)"
+            );
+            ensure!(
+                seen.len() == 1,
+                "{leg}: {} sessions of one refresh wrote the same view rows at once: {seen:?}",
+                seen.len()
+            );
             c.disconnect().await.ok();
             run.finish().await;
         }

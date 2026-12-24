@@ -1060,7 +1060,7 @@ impl Engine {
             let rest = std::mem::take(&mut b.rest);
             let rest_since = if rest.is_empty() { None } else { handed };
             if let Some(e) = b.err.take() {
-                if binlog::is_transient(&e) {
+                if supervisor::transient_conn(&e) {
                     self.heal_src().await;
                 }
                 n.dirty.merge(rest);
@@ -1258,7 +1258,7 @@ impl Engine {
                     }
                 }
                 Err(e) => {
-                    if binlog::is_transient(&e) {
+                    if supervisor::transient_conn(&e) {
                         self.heal_src().await;
                     }
                     n.dirty.merge(dirty);
