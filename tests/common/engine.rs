@@ -162,8 +162,11 @@ impl Engine {
             .map(|(_, count)| count)
     }
 
+    /// The position every view reflects, full-mode views included (`Metrics::views_applied`): what
+    /// a test means by "caught up". The engine's own floor, which the resume point follows and a
+    /// full-mode view's deferred changes do not hold, is `metrics.applied()`.
     pub fn applied(&self) -> Option<Position> {
-        self.metrics.applied()
+        self.metrics.views_applied()
     }
 
     async fn wait_exit(&mut self, timeout: Duration) -> Result<std::result::Result<(), String>> {
@@ -281,7 +284,7 @@ impl Engine {
     pub async fn wait_applied(&mut self, target: &Position, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(a) = self.metrics.applied() {
+            if let Some(a) = self.applied() {
                 if &a >= target {
                     return Ok(());
                 }
@@ -297,7 +300,7 @@ impl Engine {
                 bail!(
                     "engine {} not caught up within {timeout:?}: applied={:?} target={target} metrics={:?} — log {}",
                     self.label,
-                    self.metrics.applied().map(|p| p.to_string()),
+                    self.applied().map(|p| p.to_string()),
                     self.metrics.snapshot(),
                     self.log_path.display()
                 );
@@ -352,7 +355,7 @@ impl Engine {
         let start = Instant::now();
         let mut rule = CatchUp::new(start, floor, engine_bounds::stall(timeout));
         loop {
-            let applied = self.metrics.applied();
+            let applied = self.applied();
             if let Some(a) = &applied {
                 if a >= target {
                     return Ok(());
@@ -369,7 +372,7 @@ impl Engine {
                 bail!(
                     "engine {} not caught up: applied={:?} target={target} metrics={:?} — log {}\n{why}",
                     self.label,
-                    self.metrics.applied().map(|p| p.to_string()),
+                    self.applied().map(|p| p.to_string()),
                     self.metrics.snapshot(),
                     self.log_path.display(),
                 );
@@ -850,7 +853,7 @@ impl ReattachReader {
                 + Metrics::get(&m.stream_reconnect_silence)
                 + Metrics::get(&m.stream_reconnect_undecodable),
             statements: self.lines(),
-            applied: m.applied(),
+            applied: m.views_applied(),
         }
     }
 

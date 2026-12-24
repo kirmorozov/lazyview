@@ -867,22 +867,13 @@ impl FloorPin<'_> {
     }
 }
 
-/// Whose floor [`floor_pins_of`] enumerates the pins of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FloorOf {
-    /// The engine's: the saved and the reported position, and the witness of a stalled one. A
-    /// maintained full-mode version's own buffer is not in it ([`engine_floor_skips`]).
-    Engine,
-    /// One view's own: `/stats`' `since` ([`view_floor_of`]), every pin of the view.
-    View,
-}
-
 /// Whether the live version's own buffer (`since`) stays out of the ENGINE's floor: a maintained
 /// (not frozen) full-mode version. No start resumes such a table, every start builds it from a
 /// whole read (`Engine::load_slots`), so a restart needs none of the changes the version defers to
 /// its refresh slot replayed; holding the saved position for them only made every restart replay
 /// up to one `LAZYVIEW_FULL_REFRESH_MS` of the binlog for the incremental views. The view's own
-/// `since` still shows them ([`FloorOf::View`]).
+/// `since` still shows them ([`view_floor_of`]), and so does the position every view reflects
+/// ([`pending_floors_of`]).
 ///
 /// Everything else of the view keeps holding the engine's floor: a frozen version (not maintained,
 /// its changes wait for a new version whose plan may resume), a stale table, a target's debt, the
@@ -892,21 +883,21 @@ pub(super) fn engine_floor_skips(l: &Version) -> bool {
     !l.frozen && matches!(l.plan.mode, Mode::Full(_))
 }
 
-/// Calls `visit` for every pin [`pending_floor_of` ]takes the minimum over, in the order the rule
-/// looks at them, without the rest of the engine. One enumeration on purpose: the reported floor,
-/// the saved floor and the witness of a stalled position can then never disagree about what holds
-/// the position back, and a view's own floor differs from the engine's in one pin alone
-/// ([`FloorOf`]).
+/// Calls `visit` for every pin of the views, in the order the rule looks at them, without the rest
+/// of the engine, and says with each whether the ENGINE's floor counts it: [`pending_floor_of`]
+/// takes the minimum over those. One enumeration on purpose: the reported floor, the saved floor,
+/// the witness of a stalled position and a view's own floor can then never disagree about what
+/// holds a position back, and the engine's differs from the views' in one pin alone, a maintained
+/// full-mode version's own buffer ([`engine_floor_skips`]).
 pub(super) fn floor_pins_of<'a>(
     slots: &'a [Slot],
     mut pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
-    of: FloorOf,
-    mut visit: impl FnMut(FloorPin<'a>, Cow<'a, Position>),
+    mut visit: impl FnMut(FloorPin<'a>, Cow<'a, Position>, bool),
 ) {
     for s in slots.iter().filter(|s| s.error.is_none()) {
         if let Some(p) = s.stale_since.as_ref() {
-            visit(FloorPin::Stale { def_id: s.def_id }, Cow::Borrowed(p));
+            visit(FloorPin::Stale { def_id: s.def_id }, Cow::Borrowed(p), true);
         }
         // A frozen live version holds the floor as a maintained one does. The freeze only says its
         // buffer is no longer being appended to and it is no longer refreshed: the table is still
@@ -918,15 +909,16 @@ pub(super) fn floor_pins_of<'a>(
         // such table, it builds it from a whole read. The frozen one stays in: its new version's
         // plan may be one a restart resumes.
         if let Some(l) = s.live.as_ref() {
-            if let Some(p) = l
-                .since
-                .as_ref()
-                .filter(|_| of == FloorOf::View || !engine_floor_skips(l))
-            {
-                visit(FloorPin::LiveSince { def_id: s.def_id }, Cow::Borrowed(p));
+            if let Some(p) = l.since.as_ref() {
+                let engine = !engine_floor_skips(l);
+                visit(
+                    FloorPin::LiveSince { def_id: s.def_id },
+                    Cow::Borrowed(p),
+                    engine,
+                );
             }
             if let Some(p) = pinned(s.def_id) {
-                visit(FloorPin::Dedup { def_id: s.def_id }, p);
+                visit(FloorPin::Dedup { def_id: s.def_id }, p, true);
             }
             // The images remembered for later lookups are held only for a version that will still
             // run them: a frozen one refreshes no more, and `after_boundary` stops pruning its
@@ -934,7 +926,11 @@ pub(super) fn floor_pins_of<'a>(
             // freeze instead of for the lookback window.
             if held && !l.frozen {
                 if let Some(p) = l.recent.floor() {
-                    visit(FloorPin::Lookback { def_id: s.def_id }, Cow::Borrowed(p));
+                    visit(
+                        FloorPin::Lookback { def_id: s.def_id },
+                        Cow::Borrowed(p),
+                        true,
+                    );
                 }
             }
             // The changes kept for targets that are behind, a target reported down included: they
@@ -956,12 +952,17 @@ pub(super) fn floor_pins_of<'a>(
                         all: g.all,
                     },
                     Cow::Borrowed(&g.since),
+                    true,
                 );
             }
         }
         if held {
             if let Some(p) = s.next.as_ref().and_then(Next::images_floor) {
-                visit(FloorPin::Lookback { def_id: s.def_id }, Cow::Borrowed(p));
+                visit(
+                    FloorPin::Lookback { def_id: s.def_id },
+                    Cow::Borrowed(p),
+                    true,
+                );
             }
         }
         if let Some(p) = building_floor(s) {
@@ -971,6 +972,7 @@ pub(super) fn floor_pins_of<'a>(
                     catch_up: s.next.as_ref().is_some_and(|n| n.catch_up),
                 },
                 Cow::Borrowed(p),
+                true,
             );
         }
     }
@@ -1043,8 +1045,8 @@ pub(super) fn floor_pin_of<'a>(
     held: bool,
 ) -> Option<(FloorPin<'a>, Position)> {
     let mut best: Option<(FloorPin<'a>, Cow<'a, Position>)> = None;
-    floor_pins_of(slots, pinned, held, FloorOf::Engine, |kind, p| {
-        if best.as_ref().is_none_or(|(_, at)| p.as_ref() < at.as_ref()) {
+    floor_pins_of(slots, pinned, held, |kind, p, engine| {
+        if engine && best.as_ref().is_none_or(|(_, at)| p.as_ref() < at.as_ref()) {
             best = Some((kind, p));
         }
     });
@@ -1052,9 +1054,17 @@ pub(super) fn floor_pin_of<'a>(
         .map(|(kind, at)| (kind, at.into_owned()))
 }
 
-/// [`Engine::pending_floor`] over `slots` at `boundary`, without the rest of the engine (the
-/// method says what it means). `pinned` answers the dedup core's oldest buffered id of a
-/// definition.
+/// The engine's floor over `slots` at `boundary`, without the rest of the engine: the oldest replay
+/// position of a change not yet applied to a maintained table, so a restart from here re-reads
+/// everything still pending, but for what a maintained full-mode version defers to its refresh
+/// slot, which a start answers with a whole read ([`engine_floor_skips`]). Views in error do not
+/// hold it back (they are rebuilt after a restart). A target that is behind does, whether or not
+/// it was reported down: the keys kept for it live only in memory, so the saved position waits for
+/// them and a restart replays the outage into them (see [`floor_pins_of`]). With `held`, also the
+/// oldest change whose images are remembered for later lookups (applied, but a restart must read
+/// them again to have them; see [`Lookback`]). A version being built does too, at the position its
+/// build started at (see [`building_floor`]). `pinned` answers the dedup core's oldest buffered id
+/// of a definition.
 pub(super) fn pending_floor_of<'a>(
     boundary: &Position,
     slots: &'a [Slot],
@@ -1062,10 +1072,35 @@ pub(super) fn pending_floor_of<'a>(
     held: bool,
 ) -> Position {
     let mut floor = boundary.clone();
-    floor_pins_of(slots, pinned, held, FloorOf::Engine, |_, p| {
-        lower_pos(&mut floor, Some(p.as_ref()))
+    floor_pins_of(slots, pinned, held, |_, p, engine| {
+        if engine {
+            lower_pos(&mut floor, Some(p.as_ref()))
+        }
     });
     floor
+}
+
+/// [`pending_floor_of`] (the engine's floor), and the oldest buffer that floor leaves out when it
+/// is older still ([`engine_floor_skips`]): the lowest of the two is the position EVERY view
+/// reflects, full-mode ones included. One walk; the second position is borrowed, so the caller
+/// pays a copy only when it keeps it.
+pub(super) fn pending_floors_of<'a>(
+    boundary: &Position,
+    slots: &'a [Slot],
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
+    held: bool,
+) -> (Position, Option<Cow<'a, Position>>) {
+    let mut floor = boundary.clone();
+    let mut left_out: Option<Cow<'a, Position>> = None;
+    floor_pins_of(slots, pinned, held, |_, p, engine| {
+        if engine {
+            lower_pos(&mut floor, Some(p.as_ref()));
+        } else if left_out.as_ref().is_none_or(|o| p.as_ref() < o.as_ref()) {
+            left_out = Some(p);
+        }
+    });
+    let left_out = left_out.filter(|o| o.as_ref() < &floor);
+    (floor, left_out)
 }
 
 /// The replay position of the oldest change the view of `s` does not have in its table yet: the
@@ -1084,7 +1119,7 @@ pub(super) fn view_floor_of<'a>(
     pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
 ) -> Option<Position> {
     let mut floor: Option<Cow<'a, Position>> = None;
-    floor_pins_of(std::slice::from_ref(s), pinned, false, FloorOf::View, |_, p| {
+    floor_pins_of(std::slice::from_ref(s), pinned, false, |_, p, _| {
         if !p.file.is_empty() && floor.as_ref().is_none_or(|f| p.as_ref() < f.as_ref()) {
             floor = Some(p);
         }
@@ -1684,24 +1719,6 @@ fn route_kept_overflow(
 }
 
 impl Engine {
-    /// Oldest replay position of a change not yet applied to a maintained table: a restart from
-    /// here re-reads everything still pending, but for what a maintained full-mode version defers
-    /// to its refresh slot, which a start answers with a whole read ([`engine_floor_skips`]). Views in error do not hold it back (they are
-    /// rebuilt after a restart). A target that is behind does, whether or not it was reported
-    /// down: the keys kept for it live only in memory, so the saved position waits for them and
-    /// a restart replays the outage into them (see [`floor_pins_of`]). With `held`, also the oldest
-    /// change whose images are remembered for later lookups (applied, but a restart must read
-    /// them again to have them; see [`Lookback`]). A version being built does too, at the
-    /// position its build started at (see [`building_floor`]).
-    pub(super) fn pending_floor(&self, held: bool) -> Position {
-        pending_floor_of(
-            &self.boundary.to_position(),
-            &self.slots,
-            |id| self.dedup.pinned_ref(id),
-            held,
-        )
-    }
-
     /// Reports the position the views reflect: everything up to it is applied to every live
     /// table, except views in error, new versions still building (those hold it at their start,
     /// as do pending definition changes) and a maintained full-mode version's own buffer, which
@@ -1720,8 +1737,13 @@ impl Engine {
             return;
         }
         // The same floor the save takes, the building version's `started` included: what the
-        // engine reports as applied and what a restart resumes from are the one claim.
-        let floor = self.pending_floor(false);
+        // engine reports as applied and what a restart resumes from are the one claim. Beside it,
+        // the position every view reflects: the same walk, lowered by a full-mode buffer the
+        // engine's floor leaves out; copied only when it moves.
+        let (floor, left_out) =
+            pending_floors_of(&read, &self.slots, |id| self.dedup.pinned_ref(id), false);
+        self.metrics
+            .raise_views_applied(left_out.as_deref().unwrap_or(&floor));
         if self.metrics.applied().is_none_or(|a| a < floor) {
             self.metrics.set_applied(floor);
         }
@@ -4650,7 +4672,11 @@ pub(super) mod tests {
             None,
             "a maintained full-mode buffer does not hold the reported position"
         );
-        assert_eq!(view_floor_of(&slots[0], |_| None), held_at(), "its own floor");
+        assert_eq!(
+            view_floor_of(&slots[0], |_| None),
+            held_at(),
+            "its own floor"
+        );
         let mut latches = (None, None);
         assert_eq!(
             looks(&slots, &mut latches, 1, 150),

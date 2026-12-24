@@ -542,9 +542,11 @@ fn reg_rename_via_definition() {
     });
 }
 
-/// E5: the saved position never passes a change a full-refresh view has not been rebuilt for
-/// (here: not due under a long LAZYVIEW_FULL_REFRESH_MS). After a crash the change is read
-/// again and the view rebuilt; it used to resume stale forever.
+/// E5: a crash while a full-refresh view still defers a change (not due under a long
+/// LAZYVIEW_FULL_REFRESH_MS) loses nothing. It used to resume stale forever; then the saved position
+/// was held at the deferred change so the restart read it again. Now the saved position passes it
+/// (the incremental view consumed it), and the start builds the full-mode view from a whole read
+/// instead of resuming it, which has the change.
 #[test]
 fn reg_crash_with_stale_full_view() {
     scenario("reg_crash_full", |ctx| async move {
@@ -582,10 +584,10 @@ fn reg_crash_with_stale_full_view() {
         .await?
         .context("no saved position")?;
         exec_all(&mut c, &["UPDATE orders SET status = 'void' WHERE id = 10"]).await?;
-        // Poll for the save instead of sleeping 2 s. The save can only move once the update
-        // is consumed (the floor pins it to the update's start: the stale full view holds
-        // everything beyond back), so this covers the refresh too — no wait_caught_up here,
-        // the stale full view would hold `applied()` back for its whole 600 s cadence.
+        // Poll for the save instead of sleeping 2 s. The save moves once the incremental view
+        // consumed the update; the full view's deferral does not hold it (a start rebuilds that
+        // view) — no wait_caught_up here, the harness's "every view" position would wait the full
+        // view's whole 600 s cadence.
         wait_until("the update's position saved to _lazyview_status", t_ready(), || {
             let dsn = db.dsn.clone();
             let saved = saved.clone();

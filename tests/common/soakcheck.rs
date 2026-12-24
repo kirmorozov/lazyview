@@ -1424,9 +1424,10 @@ async fn check_once<E: SoakEngine>(
     // too early" is told apart from "wrong"; both are recorded, only the second one fails.
     //
     // A view the engine keeps in `full` mode is compared once a rebuild that covers the catch-up's
-    // position has gone live: with [`FullViews::Wait`] the catch-up waited for it, and its deferred
-    // changes held the reported position until then ([`SoakEngine::position_hold`] bounds that wait
-    // by the engine's own interval). With [`FullViews::Defer`] one its refresh slot still defers is
+    // position has gone live: with [`FullViews::Wait`] the catch-up waited for it, reading the view's
+    // own `since` (the reported position does not wait for it; [`SoakEngine::position_hold`] bounds
+    // that wait by the engine's own interval), and the whole read a start builds it with counts the
+    // same. With [`FullViews::Defer`] one its refresh slot or that whole read still defers is
     // not compared at this check: the check says how stale it is, and the catch-up failed it if that
     // was past the bound. A full-mode view that differs once compared is an engine that reported a
     // position its table does not have.
@@ -2044,10 +2045,10 @@ pub fn budget_problems(
 // ---------------------------------------------------------------------------------------------
 
 /// One lag sample (§4): `server_position` (`mod.rs:355`), then the wait until the views have it:
-/// the applied position passed it, or every view has
+/// the applied position passed it (every incremental view has it), or every view has
 /// ([`super::soakengine::ViewsNow::standing`] with [`FullViews::Defer`], whatever the check's own
-/// mode). A view in `full` mode its refresh slot defers holds the applied position at its oldest
-/// change for up to one `LAZYVIEW_FULL_REFRESH_MS` by design: that is its cadence, not lag, so the
+/// mode). A view in `full` mode its refresh slot defers keeps its oldest change in its own `since`
+/// for up to one `LAZYVIEW_FULL_REFRESH_MS` by design: that is its cadence, not lag, so the
 /// sample names it in [`Lag::deferred`] instead of waiting for it, and fails once one is deferred
 /// past [`SoakEngine::position_hold`]. The check's catch-up, before the sample, is where a long run
 /// waits for that view's rebuild and compares it. The binlog depth the applied position stood
@@ -2064,10 +2065,10 @@ pub async fn lag_sample<E: SoakEngine>(src: &mut Conn, eng: &mut E) -> Result<La
         eng.check_alive()?;
         let now = eng.reading().await;
         let applied = now.as_ref().ok().and_then(|r| r.applied.clone());
-        if applied.as_ref().is_some_and(|p| *p >= target) {
-            break (applied, Vec::new());
-        }
-        // An engine that does not answer `/stats` for a moment only spends the time.
+        let passed = applied.as_ref().is_some_and(|p| *p >= target);
+        // An engine that does not answer `/stats` for a moment only spends the time. The applied
+        // position no longer waits for a full-mode view's deferred changes, so its passing the
+        // target proves the incremental views only: the deferred ones are still read off `/stats`.
         if let Ok(views) = eng.views().await {
             let st = views.standing(&target, unix_now(), hold, FullViews::Defer);
             let interval = eng.full_refresh_interval();
@@ -2078,9 +2079,11 @@ pub async fn lag_sample<E: SoakEngine>(src: &mut Conn, eng: &mut E) -> Result<La
                 Standing::lines(&st.overdue, &[], interval, "past the bound").join("; "),
                 eng.log_path().display()
             );
-            if st.done() {
+            if passed || st.done() {
                 break (applied, st.deferred.into_iter().map(|d| d.view).collect());
             }
+        } else if passed {
+            break (applied, Vec::new());
         }
         ensure!(
             t.elapsed() < timeout,

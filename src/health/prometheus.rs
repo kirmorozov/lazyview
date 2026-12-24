@@ -275,6 +275,14 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
             p.pos
         );
     }
+    if let Some(p) = m.views_applied() {
+        let _ = writeln!(
+            out,
+            "# HELP lazyview_views_applied_binlog_pos Binlog position every change before which is in every view, full-mode views included (their deferred changes hold it).\n# TYPE lazyview_views_applied_binlog_pos gauge\nlazyview_views_applied_binlog_pos{{file=\"{}\"}} {}",
+            escape_label(&p.file),
+            p.pos
+        );
+    }
     // Per view (label `view`, see src/stats.rs).
     m.view_stats
         .snapshot()

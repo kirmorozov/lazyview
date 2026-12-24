@@ -11,6 +11,8 @@ macro_rules! counters {
         pub struct Metrics {
             $(pub $name: AtomicU64,)*
             applied: Mutex<Option<Position>>,
+            /// [`Metrics::views_applied`].
+            views_applied: Mutex<Option<Position>>,
             pub gauges: Gauges,
             /// Per-pool supervisor gauges (one entry per connection pool).
             pub pools: Mutex<Vec<Arc<PoolGauges>>>,
@@ -1136,6 +1138,21 @@ impl Metrics {
 
     pub fn set_applied(&self, p: Position) {
         *lock(&self.applied) = Some(p);
+    }
+
+    /// Binlog position up to which every change has been applied to EVERY view, full-mode ones
+    /// included: [`Self::applied`] lowered by the changes a full-mode view still defers to its
+    /// refresh slot. What `applied` meant before those stopped holding it.
+    pub fn views_applied(&self) -> Option<Position> {
+        lock(&self.views_applied).clone()
+    }
+
+    /// Moves [`Self::views_applied`] up to `p`, never down; the copy is made only when it moves.
+    pub fn raise_views_applied(&self, p: &Position) {
+        let mut at = lock(&self.views_applied);
+        if at.as_ref().is_none_or(|a| a < p) {
+            *at = Some(p.clone());
+        }
     }
 }
 

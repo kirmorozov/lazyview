@@ -504,6 +504,368 @@ fn lifecycle_start_modes() {
     });
 }
 
+/// The views of the full-mode proofs: one kept incrementally, one in full mode with a row key
+/// (`UNION`), and one in full mode with no key at all (`UNION ALL` of bare names: duplicates are
+/// rows of their own, so the table has no unique index to upsert by).
+fn full_mode_proof_views() -> Vec<ViewSpec> {
+    vec![
+        spec_named("v_payment_days"),
+        spec_named("v_union_names"),
+        ViewSpec::new(
+            "v_name_list",
+            Kind::Full,
+            "SELECT name FROM customers WHERE tier = 'gold' UNION ALL SELECT name FROM products WHERE active = 1",
+        ),
+    ]
+}
+
+/// One controlled write window: a new gold customer and a renamed product (rows of both full-mode
+/// views) and paid payments moved (rows of the incremental view). The same statements whatever the
+/// engine's settings, so two windows of two runs are the same binlog work.
+async fn full_mode_window(c: &mut mysql_async::Conn, k: u64) -> Result<lazyview::binlog::Position> {
+    exec(
+        c,
+        &format!(
+            "INSERT INTO customers (id, name, tier, region_id) VALUES ({}, 'window {k}', 'gold', 1)",
+            9_000_000 + k
+        ),
+    )
+    .await?;
+    exec(
+        c,
+        &format!(
+            "UPDATE products SET name = CONCAT('w{k} ', id) WHERE active = 1 ORDER BY id LIMIT 3"
+        ),
+    )
+    .await?;
+    exec(
+        c,
+        "UPDATE payments SET amount = amount + 1 WHERE paid_at IS NOT NULL ORDER BY id LIMIT 5",
+    )
+    .await?;
+    server_position(c).await
+}
+
+/// The row events of `tables` (`schema.table`) in the binlog at or after `from` and before `to`,
+/// and the bytes they take: what a restart from `from` replays of those tables to reach `to`.
+/// Read from the server's own `SHOW BINLOG EVENTS`, every file between the two, a page at a time;
+/// a row event is matched to its table by the table map that precedes it in its transaction.
+async fn row_events_between(
+    db: &Db,
+    tables: &[String],
+    from: &lazyview::binlog::Position,
+    to: &lazyview::binlog::Position,
+) -> Result<(u64, u64)> {
+    const PAGE: usize = 500;
+    if from >= to {
+        return Ok((0, 0));
+    }
+    let mut c = db.conn().await?;
+    let at = |f: &str| lazyview::binlog::Position {
+        file: f.to_string(),
+        pos: 0,
+    };
+    let files: Vec<String> = rows(&mut c, "SHOW BINARY LOGS")
+        .await?
+        .into_iter()
+        .filter_map(|r| r.first().cloned().flatten())
+        .filter(|f| at(f) >= at(&from.file) && at(f) <= at(&to.file))
+        .collect();
+    let table_id = |info: &str| {
+        info.split("table_id: ")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .map(str::to_string)
+    };
+    let mut ids: std::collections::HashMap<String, String> = Default::default();
+    let (mut events, mut bytes) = (0u64, 0u64);
+    'files: for file in &files {
+        let mut cursor = if *file == from.file { from.pos } else { 4 };
+        loop {
+            let page = rows(
+                &mut c,
+                &format!("SHOW BINLOG EVENTS IN '{file}' FROM {cursor} LIMIT {PAGE}"),
+            )
+            .await?;
+            for e in &page {
+                let col = |i: usize| e.get(i).cloned().flatten().unwrap_or_default();
+                let (pos, kind, end, info) = (
+                    col(1).parse::<u64>().unwrap_or(0),
+                    col(2),
+                    col(4).parse::<u64>().unwrap_or(0),
+                    col(5),
+                );
+                if *file == to.file && pos >= to.pos {
+                    break 'files;
+                }
+                if kind == "Table_map" {
+                    if let (Some(id), Some(name)) = (
+                        table_id(&info),
+                        info.rsplit_once('(')
+                            .and_then(|(_, n)| n.strip_suffix(')'))
+                            .map(|n| n.replace('`', "")),
+                    ) {
+                        ids.insert(id, name);
+                    }
+                } else if kind.contains("_rows") {
+                    let named = table_id(&info).and_then(|id| ids.get(&id));
+                    if named.is_some_and(|n| tables.contains(n)) {
+                        events += 1;
+                        bytes += end.saturating_sub(pos);
+                    }
+                }
+                cursor = end.max(cursor);
+            }
+            if page.len() < PAGE {
+                break;
+            }
+        }
+    }
+    c.disconnect().await.ok();
+    Ok((events, bytes))
+}
+
+/// A full-mode view is never resumed: every start builds it from a whole read, so the saved
+/// position no longer waits for the changes it defers to its refresh slot, and no change is lost in
+/// either kind of view across a crash.
+///
+/// With the production cadence (600 s) the full-mode views defer a write window for the whole test.
+/// The reported position (`applied`, the engine's floor) and then the SAVED position pass the
+/// window's end while the position every view reflects (`views_applied`) stays below it: the save
+/// is not held back by the deferred `since`. More writes, a crash before they are applied, writes
+/// while the engine is down, and a new engine: the incremental view resumes its table and replays
+/// from the saved position, both full-mode views (the keyless one included) are built from a whole
+/// read instead of resumed (`builds` 1, no whole refresh yet), and every view equals its oracle
+/// from that read and that replay alone.
+#[test]
+fn lifecycle_full_mode_view_rebuilds_at_start_and_loses_no_change() {
+    scenario("lc_full_start", |ctx| async move {
+        let db = ctx.new_db("lc_full_start").await?;
+        setup_ecommerce(&db, ctx.sub_seed("seed"), Sizes::scaled()).await?;
+        let specs = full_mode_proof_views();
+        let full = ["v_union_names", "v_name_list"];
+        let mut c = db.conn().await?;
+        ensure_lazyview_table(&mut c).await?;
+        add_views(&mut c, &specs).await?;
+        let ov = [
+            ("LAZYVIEW_FULL_REFRESH_MS", "600000"),
+            ("LAZYVIEW_POSITION_PERSIST_MS", "300"),
+        ];
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let mode = rows(
+            &mut c,
+            "SELECT name, CAST(mode AS CHAR) FROM _lazyview_state ORDER BY name",
+        )
+        .await?;
+        for v in full {
+            ensure!(
+                mode.iter()
+                    .any(|r| r[0].as_deref() == Some(v) && r[1].as_deref() == Some("full")),
+                "the premise: {v} is kept in full mode: {mode:?}"
+            );
+        }
+        let keys: Vec<Vec<Option<String>>> = rows(
+            &mut c,
+            "SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() \
+             AND TABLE_NAME = 'v_name_list' AND NON_UNIQUE = 0",
+        )
+        .await?;
+        ensure!(
+            keys.is_empty(),
+            "the premise: v_name_list has no unique index: {keys:?}"
+        );
+
+        // (1) A window the full-mode views defer for the rest of this engine's life.
+        let end = full_mode_window(&mut c, 1).await?;
+        wait_until("the engine's floor past the window", t_catchup(), || {
+            let a = eng.metrics.applied();
+            let end = end.clone();
+            async move { Ok(a.is_some_and(|a| a >= end)) }
+        })
+        .await?;
+        wait_until("the saved position past the window", t_catchup(), || {
+            let (db, end) = (&db, end.clone());
+            async move {
+                Ok(recovery::saved_position(db)
+                    .await?
+                    .is_some_and(|p| p >= end))
+            }
+        })
+        .await?;
+        let views = eng.applied();
+        ensure!(
+            views.as_ref().is_some_and(|v| *v < end),
+            "the full-mode views must still defer the window (600 s cadence), yet every view \
+             reflects {views:?} >= {end}"
+        );
+        for v in full {
+            let since = eng.stats_of(&db, v)?.since;
+            let at = since.as_ref().and_then(|(p, _)| {
+                let (file, pos) = p.rsplit_once(':')?;
+                Some(lazyview::binlog::Position {
+                    file: file.to_string(),
+                    pos: pos.parse().ok()?,
+                })
+            });
+            ensure!(
+                at.is_some_and(|p| p < end),
+                "{v}: its own `since` must show the deferred change: {since:?}"
+            );
+        }
+        ctx.log(format!(
+            "deferred window: saved and applied passed {end}, every view reflects {views:?}"
+        ));
+
+        // (2) More writes and a crash before they are all applied; writes while it is down.
+        full_mode_window(&mut c, 2).await?;
+        eng.crash().await?;
+        let down = full_mode_window(&mut c, 3).await?;
+        let saved = recovery::saved_position(&db).await?;
+        ctx.log(format!(
+            "crashed: saved {saved:?}, down-time writes end at {down}"
+        ));
+
+        // (3) The new engine: the incremental view resumes, the full-mode views are built.
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        for v in full {
+            eng.wait_log_line(&format!("live view={v} "), t_ready())
+                .await
+                .with_context(|| format!("{v}: its whole read at the start"))?;
+        }
+        for _ in 0..3 {
+            let head = server_position(&mut c).await?;
+            wait_until("the engine's floor past the head", t_catchup(), || {
+                let a = eng.metrics.applied();
+                let head = head.clone();
+                async move { Ok(a.is_some_and(|a| a >= head)) }
+            })
+            .await?;
+        }
+        check_views(&db, &specs).await.context(
+            "after the start: the incremental view's replay and the full-mode views' whole read",
+        )?;
+        let log = std::fs::read_to_string(&eng.log_path)?;
+        let resumed = |v: &str| {
+            log.lines().any(|l| {
+                l.contains("resuming existing materialized table")
+                    && l.contains(&format!("view={v} "))
+            })
+        };
+        ensure!(
+            resumed("v_payment_days"),
+            "the incremental view resumes its table"
+        );
+        for v in full {
+            ensure!(
+                !resumed(v),
+                "{v}: a full-mode view is built at a start, never resumed"
+            );
+            let st = eng.stats_of(&db, v)?;
+            ensure!(
+                st.builds == 1 && st.whole_view_refreshes == 0,
+                "{v}: one build at the start and no whole refresh yet: builds {} whole {}",
+                st.builds,
+                st.whole_view_refreshes
+            );
+        }
+        ensure!(
+            eng.stats_of(&db, "v_payment_days")?.builds == 0,
+            "the incremental view is not built again"
+        );
+        ensure!(
+            eng.snapshot().full_rebuilds == full.len() as u64,
+            "one whole read per full-mode view at the start: {}",
+            fmt_snapshot(&eng.snapshot())
+        );
+        eng.stop().await?;
+        Ok(())
+    });
+}
+
+/// What a restart replays does not grow with the full-refresh interval: the same write window under
+/// a 2 s and a 600 s cadence, counted in the binlog itself. Once the views kept incrementally have
+/// the window (the engine's floor, `applied`), the next save is where a restart would start, and the
+/// row events of the views' tables between it and the window's end (`SHOW BINLOG EVENTS`) are what
+/// that restart replays: none, at both intervals. The full-mode views' own floor (`views_applied`,
+/// what the saved position followed before) is counted beside it: under the 600 s cadence it still
+/// stands before the window's rows, which is the replay a restart used to pay, growing with the
+/// interval.
+#[test]
+fn lifecycle_full_mode_replay_does_not_grow_with_its_interval() {
+    scenario("lc_full_replay", |ctx| async move {
+        let mut replays = Vec::new();
+        for (i, every) in ["2000", "600000"].into_iter().enumerate() {
+            let db = ctx.new_db(&format!("lc_full_replay_{i}")).await?;
+            setup_ecommerce(&db, ctx.sub_seed("seed"), Sizes::scaled()).await?;
+            let specs = full_mode_proof_views();
+            let read: Vec<String> = ["customers", "products", "payments"]
+                .iter()
+                .map(|t| format!("{}.{t}", db.name))
+                .collect();
+            let mut c = db.conn().await?;
+            ensure_lazyview_table(&mut c).await?;
+            add_views(&mut c, &specs).await?;
+            let ov = [
+                ("LAZYVIEW_FULL_REFRESH_MS", every),
+                ("LAZYVIEW_POSITION_PERSIST_MS", "300"),
+            ];
+            let mut eng = ctx.start_engine(&db, &ov)?;
+            wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+            let start = server_position(&mut c).await?;
+            let end = full_mode_window(&mut c, 1).await?;
+            let (window, _) = row_events_between(&db, &read, &start, &end).await?;
+            ensure!(
+                window > 0,
+                "the premise: the window wrote rows the views read"
+            );
+            wait_until("the engine's floor past the window", t_catchup(), || {
+                let a = eng.metrics.applied();
+                let end = end.clone();
+                async move { Ok(a.is_some_and(|a| a >= end)) }
+            })
+            .await?;
+            // The first save made once the incremental views have the window: whatever it wrote is
+            // where a restart would start, and the count below is what that restart replays.
+            let saves = eng.snapshot().position_saves;
+            wait_until(
+                "a save after the incremental views have the window",
+                t_catchup(),
+                || {
+                    let now = eng.snapshot().position_saves;
+                    async move { Ok(now > saves) }
+                },
+            )
+            .await?;
+            let saved = recovery::saved_position(&db)
+                .await?
+                .context("a saved position")?;
+            let views = eng.applied().context("a position every view reflects")?;
+            let replay = row_events_between(&db, &read, &saved, &end).await?;
+            let old_floor = row_events_between(&db, &read, &views, &end).await?;
+            ctx.log(format!(
+                "LAZYVIEW_FULL_REFRESH_MS={every}: window {window} row events; replay from the \
+                 saved position {saved}: {} events {} bytes; from the views' floor {views}: {} \
+                 events {} bytes",
+                replay.0, replay.1, old_floor.0, old_floor.1
+            ));
+            replays.push((every, replay, old_floor, window));
+            eng.stop().await?;
+        }
+        ensure!(
+            replays.iter().all(|(_, replay, _, _)| *replay == (0, 0)),
+            "a restart replays none of the window at either interval: {replays:?}"
+        );
+        let (_, _, long_floor, window) = replays[1];
+        ensure!(
+            long_floor.0 > 0 && long_floor.0 <= window,
+            "under the 600 s cadence the full-mode views still defer the window, so the old floor \
+             stood before its rows: {replays:?}"
+        );
+        Ok(())
+    });
+}
+
 /// A start whose saved position cannot be read while its binlog file still exists (a position
 /// past the end of the file, which the dump thread answers with 1236; a position saved on another
 /// server with no GTID set to vouch for it) stops lazyview but leaves the `ready` state rows

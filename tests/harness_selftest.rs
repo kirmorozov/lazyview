@@ -965,10 +965,18 @@ fn selftest_soak_engines_run_production_defaults() {
 
 /// What the soak's check relies on for a view in `full` mode, against a real server and an engine
 /// with a full-refresh interval of its own (20 s, the test's short setting for the cadence): the
-/// view's deferred changes hold the reported position, so a catch-up returns only after the rebuild
-/// that has them went live, and the view is exact the moment it returns, with no wait of its own.
-/// The rebuild count shows the catch-up waited for one. The catch-up's stall bound is the engine's
-/// own and covers that hold ([`SoakEngine::position_hold`]).
+/// reported position does not wait for the view's deferred changes, so the catch-up reads the view's
+/// own `since` in `/stats` and returns only after the rebuild that has them went live, and the view is
+/// exact the moment it returns, with no wait of its own. The rebuild count shows the catch-up waited
+/// for one. The catch-up's stall bound is the engine's own and covers that hold
+/// ([`SoakEngine::position_hold`]).
+///
+/// Then the start: the engine is stopped, the view's tables change while it is down, and a new
+/// engine builds the view from a whole read instead of resuming it. A catch-up that defers full-mode
+/// views ([`FullViews::Defer`]) right after that start must not call the views caught up on the
+/// reported position alone, nor on a `/stats` with no hand-over yet: it returns with the view named
+/// deferred (the changes replayed into its build are owed to its next slot), and the waiting
+/// catch-up then finds it exact.
 #[test]
 fn selftest_soak_full_mode_view_is_exact_after_the_catch_up() {
     scenario(
@@ -1038,6 +1046,41 @@ fn selftest_soak_full_mode_view_is_exact_after_the_catch_up() {
                     "change {i}: exact after a catch-up of {took:?}, whole-view refreshes {before} -> {after}"
                 ));
             }
+            eng.stop().await?;
+            exec(&mut c, "UPDATE fa SET v = v + 10").await?;
+            exec(&mut c, "INSERT INTO fb VALUES (2, 7)").await?;
+            // A slot of its own, longer than an idle `/stats` hand-over (15 s), so the deferral is
+            // still there when the hand-over that shows it comes.
+            let restarted = Duration::from_secs(60).as_millis().to_string();
+            let mut eng = <Engine as SoakEngine>::start(
+                &ctx,
+                &db,
+                &[("LAZYVIEW_FULL_REFRESH_MS", restarted.as_str())],
+            )
+            .await?;
+            let st = eng
+                .catch_up(&mut c, t_catchup(), 1, FullViews::Defer)
+                .await?;
+            ensure!(
+                st.deferred.iter().any(|d| d.view == "sf_union"),
+                "right after a start the full-mode view owes the changes replayed into its build: \
+                 the deferring catch-up must name it, not call it caught up ({st:?})"
+            );
+            eng.catch_up(&mut c, t_catchup(), 2, FullViews::Wait)
+                .await?;
+            check_views(&db, &specs)
+                .await
+                .context("after the start, once the waiting catch-up returned")?;
+            let log = std::fs::read_to_string(eng.log_path())?;
+            ensure!(
+                !log.lines()
+                    .any(|l| l.contains("resuming existing materialized table")),
+                "a full-mode view is built at a start, never resumed"
+            );
+            ctx.log(format!(
+                "after the start: deferred {:?}, then exact",
+                st.deferred
+            ));
             eng.stop().await?;
             Ok(())
         },
