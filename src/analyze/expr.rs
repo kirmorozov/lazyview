@@ -8,6 +8,8 @@ pub(crate) type ColRef = (usize, usize);
 
 pub(crate) struct Scope<'a> {
     pub(crate) aliases: &'a [(String, Arc<TableInfo>)],
+    /// How the source server matches a qualifier to an alias (#979).
+    pub(crate) names: crate::dialect::NameCase,
 }
 
 impl Scope<'_> {
@@ -23,10 +25,10 @@ impl Scope<'_> {
                     None
                 };
                 let a = self.aliases.iter().position(|(n, t)| {
-                    n.eq_ignore_ascii_case(&tbl)
+                    self.names.alias_eq(n, &tbl)
                         && schema
                             .as_ref()
-                            .map(|s| t.schema.eq_ignore_ascii_case(s))
+                            .map(|s| self.names.alias_eq(&t.schema, s))
                             .unwrap_or(true)
                 })?;
                 Some((a, self.aliases[a].1.col_index(&col)?))
@@ -121,6 +123,7 @@ pub(crate) fn order_subquery_tables(
     o: &OrderBy,
     schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
+    names: crate::dialect::NameCase,
 ) -> Vec<(Arc<TableInfo>, Vec<bool>)> {
     struct Names {
         names: BTreeSet<String>,
@@ -186,7 +189,7 @@ pub(crate) fn order_subquery_tables(
                 all: false,
             };
             let _ = q.visit(&mut n);
-            for t in referenced_tables(q, schema) {
+            for t in crate::analyzer::tables_of(q, schema, names, crate::analyzer::Ctes::All) {
                 // Caller contract (`plan_block`: `tables` holds metadata for every table the
                 // query reads): a gap is a bug, not a silently skipped table.
                 let info = &tables[&t];

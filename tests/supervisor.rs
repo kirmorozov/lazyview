@@ -3103,7 +3103,7 @@ impl FarLock {
                 );
                 let ids = session_ids(&mut c, &filter).await?;
                 for id in ids.iter().filter(|_| end) {
-                    exec(&mut c, &format!("KILL {id}")).await?;
+                    kill_session(&mut c, id).await?;
                 }
                 c.disconnect().await.ok();
                 Ok(ids.len())
