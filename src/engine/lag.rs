@@ -19,6 +19,7 @@ use crate::metrics::Metrics;
 use crate::supervisor;
 use crate::target;
 use anyhow::Result;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -872,13 +873,13 @@ impl FloorPin<'_> {
 /// the position back.
 pub(super) fn floor_pins_of<'a>(
     slots: &'a [Slot],
-    mut pinned: impl FnMut(u64) -> Option<Position>,
+    mut pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
-    mut visit: impl FnMut(FloorPin<'a>, &Position),
+    mut visit: impl FnMut(FloorPin<'a>, Cow<'a, Position>),
 ) {
     for s in slots.iter().filter(|s| s.error.is_none()) {
         if let Some(p) = s.stale_since.as_ref() {
-            visit(FloorPin::Stale { def_id: s.def_id }, p);
+            visit(FloorPin::Stale { def_id: s.def_id }, Cow::Borrowed(p));
         }
         // A frozen live version holds the floor as a maintained one does. The freeze only says its
         // buffer is no longer being appended to and it is no longer refreshed: the table is still
@@ -888,10 +889,10 @@ pub(super) fn floor_pins_of<'a>(
         // never asked whether the version was frozen.
         if let Some(l) = s.live.as_ref() {
             if let Some(p) = l.since.as_ref() {
-                visit(FloorPin::LiveSince { def_id: s.def_id }, p);
+                visit(FloorPin::LiveSince { def_id: s.def_id }, Cow::Borrowed(p));
             }
             if let Some(p) = pinned(s.def_id) {
-                visit(FloorPin::Dedup { def_id: s.def_id }, &p);
+                visit(FloorPin::Dedup { def_id: s.def_id }, p);
             }
             // The images remembered for later lookups are held only for a version that will still
             // run them: a frozen one refreshes no more, and `after_boundary` stops pruning its
@@ -899,7 +900,7 @@ pub(super) fn floor_pins_of<'a>(
             // freeze instead of for the lookback window.
             if held && !l.frozen {
                 if let Some(p) = l.recent.floor() {
-                    visit(FloorPin::Lookback { def_id: s.def_id }, p);
+                    visit(FloorPin::Lookback { def_id: s.def_id }, Cow::Borrowed(p));
                 }
             }
             // The changes kept for targets that are behind, a target reported down included: they
@@ -920,13 +921,13 @@ pub(super) fn floor_pins_of<'a>(
                         target: t,
                         all: g.all,
                     },
-                    &g.since,
+                    Cow::Borrowed(&g.since),
                 );
             }
         }
         if held {
             if let Some(p) = s.next.as_ref().and_then(Next::images_floor) {
-                visit(FloorPin::Lookback { def_id: s.def_id }, p);
+                visit(FloorPin::Lookback { def_id: s.def_id }, Cow::Borrowed(p));
             }
         }
         if let Some(p) = building_floor(s) {
@@ -935,7 +936,7 @@ pub(super) fn floor_pins_of<'a>(
                     def_id: s.def_id,
                     catch_up: s.next.as_ref().is_some_and(|n| n.catch_up),
                 },
-                p,
+                Cow::Borrowed(p),
             );
         }
     }
@@ -1004,30 +1005,78 @@ pub(super) fn kept_after_no_target_round(taken: ViewDirty, full_mode: bool) -> V
 pub(super) fn floor_pin_of<'a>(
     boundary: &Position,
     slots: &'a [Slot],
-    pinned: impl FnMut(u64) -> Option<Position>,
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
 ) -> Option<(FloorPin<'a>, Position)> {
-    let mut best: Option<(FloorPin<'_>, Position)> = None;
+    let mut best: Option<(FloorPin<'a>, Cow<'a, Position>)> = None;
     floor_pins_of(slots, pinned, held, |kind, p| {
-        if best.as_ref().is_none_or(|(_, at)| p < at) {
-            best = Some((kind, p.clone()));
+        if best.as_ref().is_none_or(|(_, at)| p.as_ref() < at.as_ref()) {
+            best = Some((kind, p));
         }
     });
-    best.filter(|(_, at)| *at < *boundary)
+    best.filter(|(_, at)| at.as_ref() < boundary)
+        .map(|(kind, at)| (kind, at.into_owned()))
 }
 
 /// [`Engine::pending_floor`] over `slots` at `boundary`, without the rest of the engine (the
 /// method says what it means). `pinned` answers the dedup core's oldest buffered id of a
 /// definition.
-pub(super) fn pending_floor_of(
+pub(super) fn pending_floor_of<'a>(
     boundary: &Position,
-    slots: &[Slot],
-    pinned: impl FnMut(u64) -> Option<Position>,
+    slots: &'a [Slot],
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
 ) -> Position {
     let mut floor = boundary.clone();
-    floor_pins_of(slots, pinned, held, |_, p| lower_pos(&mut floor, Some(p)));
+    floor_pins_of(slots, pinned, held, |_, p| {
+        lower_pos(&mut floor, Some(p.as_ref()))
+    });
     floor
+}
+
+/// The replay position of the oldest change the view of `s` does not have in its table yet: the
+/// lowest of ITS pins of [`floor_pins_of`], as the reported position takes them (`held == false`:
+/// images kept for a lookup are applied changes). `None` when nothing of the view holds the
+/// position, and for a view in error, which holds nothing. The reported position is the lowest of
+/// these over the views, or the read position when there is none ([`pending_floor_of`]).
+///
+/// More than `Version::since`: a build in flight, a stale table, a lagging target and the dedup
+/// core's buffer keep a change out of the view's table as well, and a reader of `/stats` who took
+/// a view with none of them as up to date would be told the truth only about the live buffer.
+pub(super) fn view_floor_of<'a>(
+    s: &'a Slot,
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
+) -> Option<Position> {
+    let mut floor: Option<Cow<'a, Position>> = None;
+    floor_pins_of(std::slice::from_ref(s), pinned, false, |_, p| {
+        if !p.file.is_empty() && floor.as_ref().is_none_or(|f| p.as_ref() < f.as_ref()) {
+            floor = Some(p);
+        }
+    });
+    floor.map(Cow::into_owned)
+}
+
+/// `/stats`' `since` of a view after one hand-over to the aggregator, `shown` being what the last
+/// one showed: the view's [`view_floor_of`] and the unix time it was FIRST shown, so the time stays
+/// put while the view waits on the same change and an operator reads how long it has waited (a
+/// full-mode view: up to one `LAZYVIEW_FULL_REFRESH_MS` and its rebuild, by design). A floor that
+/// moved is shown from `now_unix`; none clears it.
+///
+/// Cost: one compare per view per hand-over (each flush, and every `STATS_PUBLISH_INTERVAL` while
+/// idle). Pins are carried as borrowed `Cow` values while the minimum is selected, so the selected
+/// floor is cloned at most once per view per hand-over, when it is returned for publication. An
+/// `Arc` is allocated only when the floor moved, which the aggregator then shares by reference.
+/// Never per event.
+pub(super) fn published_since(
+    shown: &mut Option<Arc<(Position, u64)>>,
+    floor: Option<Position>,
+    now_unix: u64,
+) {
+    match floor {
+        None => *shown = None,
+        Some(f) if shown.as_ref().is_some_and(|s| s.0 == f) => {}
+        Some(f) => *shown = Some(Arc::new((f, now_unix))),
+    }
 }
 
 /// The position a build in flight holds the floor at: `Some(started)` unless the version being
@@ -1498,10 +1547,10 @@ pub(super) fn set_write_budget(
 /// cursor before an XA transaction that is still open or prepared (`held` is `true` for the save,
 /// see the method for why its rows must be re-read after a restart). Split from the method so the
 /// rule a restart depends on can be tested without a server.
-pub(super) fn save_floor_of(
+pub(super) fn save_floor_of<'a>(
     boundary: &Position,
-    slots: &[Slot],
-    pinned: impl FnMut(u64) -> Option<Position>,
+    slots: &'a [Slot],
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     unresolved: Option<&Position>,
 ) -> Position {
     let mut floor = pending_floor_of(boundary, slots, pinned, true);
@@ -1609,7 +1658,7 @@ impl Engine {
         pending_floor_of(
             &self.boundary.to_position(),
             &self.slots,
-            |id| self.dedup.pinned(id),
+            |id| self.dedup.pinned_ref(id),
             held,
         )
     }
@@ -1801,7 +1850,7 @@ impl Engine {
         // read position, so its `None` is exactly the `pending_floor(false) >= read` this used to
         // ask first — the floor still costs one pass over the slots per second.
         let Some((pin, floor)) =
-            floor_pin_of(&read, &self.slots, |id| self.dedup.pinned(id), false)
+            floor_pin_of(&read, &self.slots, |id| self.dedup.pinned_ref(id), false)
         else {
             // Nothing read is unapplied: the engine publishes everything it has, the one state in
             // which a still position means nothing is wrong (an idle engine over a quiet source).
@@ -4291,6 +4340,53 @@ pub(super) mod tests {
         );
     }
 
+    /// `/stats`' `since` of a view: while a change is deferred (a full-mode view's buffer waiting for
+    /// its refresh slot) it is that change's position, shown from the hand-over that first saw it and
+    /// with that time at every later one; once the rebuild that has it went live, `null`. It is the
+    /// view's share of the reported position, so the two never disagree, and a pin of the view other
+    /// than its live buffer (here the dedup core's) counts as well.
+    #[test]
+    fn a_view_shows_its_oldest_deferred_change_until_it_goes_live() {
+        let boundary = pos("binlog.000009", 500);
+        let held = pos("binlog.000004", 400);
+        let mut full = plan("CREATE VIEW v AS SELECT i.id FROM items i");
+        full.mode = Mode::Full("a test".into());
+        let full = Arc::new(full);
+        let mut slots = vec![slot(Some(live(&full, false, Some(held.clone()))), None)];
+        let mut shown = None;
+        published_since(&mut shown, view_floor_of(&slots[0], |_| None), 100);
+        assert_eq!(shown.as_deref(), Some(&(held.clone(), 100)), "deferred");
+        assert_eq!(
+            pending_floor_of(&boundary, &slots, |_| None, false),
+            held,
+            "the reported position is the view's"
+        );
+        published_since(&mut shown, view_floor_of(&slots[0], |_| None), 160);
+        assert_eq!(
+            shown.as_deref(),
+            Some(&(held.clone(), 100)),
+            "still the same change: the time it was first shown"
+        );
+        let older = pos("binlog.000003", 90);
+        published_since(
+            &mut shown,
+            view_floor_of(&slots[0], |_| Some(Cow::Owned(older.clone()))),
+            170,
+        );
+        assert_eq!(
+            shown.as_deref(),
+            Some(&(older, 170)),
+            "the dedup core's older change of the view"
+        );
+        slots[0].live.as_mut().expect("live").since = None;
+        published_since(&mut shown, view_floor_of(&slots[0], |_| None), 700);
+        assert_eq!(shown, None, "the rebuild went live: nothing owed");
+        assert_eq!(
+            pending_floor_of(&boundary, &slots, |_| None, false),
+            boundary
+        );
+    }
+
     /// #920: a full-mode view is rebuilt once per `LAZYVIEW_FULL_REFRESH_MS`, so until its slot
     /// opens its buffer holds the position by design and the watchdog stays silent; from the slot
     /// on, a position that does not move gets its 30 s and the line exactly as before. An
@@ -5650,7 +5746,12 @@ pub(super) mod tests {
         for (owed, idle) in [(0x0900_0000, 0x1000_0000), (0xF000_0000, 0x1_0000_0000)] {
             let floor = |since: Option<u64>, dedup: Option<u64>| {
                 let slots = [slot(Some(live(&p, false, since.map(lsn))), None)];
-                save_floor_of(&lsn(idle), &slots, |_| dedup.map(lsn), None)
+                save_floor_of(
+                    &lsn(idle),
+                    &slots,
+                    |_| dedup.map(|p| Cow::Owned(lsn(p))),
+                    None,
+                )
             };
             assert_eq!(floor(Some(owed), None), lsn(owed), "a pending row holds it");
             assert_eq!(floor(None, Some(owed)), lsn(owed), "so does a buffered key");

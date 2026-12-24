@@ -40,6 +40,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::accumulate::UnitSet;
+use crate::binlog::Position;
 use crate::metrics::{lock, unix_now};
 use crate::mv::Applied;
 
@@ -474,6 +475,11 @@ pub struct Fold {
     /// Seconds this view is behind the source, as the engine computed it when it sent this
     /// batch (see [`crate::engine`]'s `SourceClock`): a gauge, so the last batch wins.
     pub source_lag_seconds: u64,
+    /// The replay position of the oldest change the view's table does not have yet, and the unix
+    /// time the engine first handed it over; `None` when the view holds nothing back. Shared: a
+    /// flush hands it over with a reference count, and the engine makes a new one only when the
+    /// position moved. A gauge, so the last batch wins.
+    pub since: Option<Arc<(Position, u64)>>,
     /// The view's failed declared indexes as the engine holds them: shared, so a flush hands
     /// them over with a reference count, never a copy.
     pub failed_indexes: Arc<Vec<FailedIndex>>,
@@ -516,6 +522,7 @@ struct ViewStats {
     /// reports 0; see [`Fold::refresh_failures`]).
     refresh_failures: u64,
     source_lag_seconds: u64,
+    since: Option<Arc<(Position, u64)>>,
     failed_indexes: Arc<Vec<FailedIndex>>,
     /// The declared indexes the engine still owes the view's table (see [`PendingIndex`]).
     pending_indexes: Arc<Vec<PendingIndex>>,
@@ -536,6 +543,7 @@ impl ViewStats {
             cascade_cached_bytes,
             refresh_failures,
             source_lag_seconds,
+            since,
             failed_indexes,
             pending_indexes,
             built_indexes,
@@ -550,6 +558,8 @@ impl ViewStats {
         self.mode = mode;
         // A gauge, not a counter: the newest batch's value is the view's freshness.
         self.source_lag_seconds = source_lag_seconds;
+        // A gauge too: where the view stands now.
+        self.since = since;
         tally.ids_marked += flush.carried + flush.work.ids_resolved;
         tally.ids_absorbed += flush.carried_absorbed;
         self.tally.add(&tally);
@@ -614,6 +624,7 @@ impl ViewStats {
             last_flush_unix: self.last_refresh_unix,
             refresh_failures: self.refresh_failures,
             source_lag_seconds: self.source_lag_seconds,
+            since: self.since.as_ref().map(|s| (s.0.to_string(), s.1)),
             failed_indexes: self.failed_indexes.to_vec(),
             failed_index_count: self.failed_indexes.len() as u64,
             pending_indexes: self.pending_indexes.to_vec(),
@@ -738,6 +749,12 @@ macro_rules! view_snapshot_fields {
             /// Seconds this view is behind the source's clock (0 once it has applied every change read).
             source_lag_seconds: u64, json "source_lag_seconds",
                 series ("source_lag_seconds", "Seconds this view is behind the source's clock (0 when caught up).", false);
+            /// The replay position of the oldest change the view's table does not have yet, and the
+            /// unix time it was first shown here (it stays while the view waits on that change);
+            /// `null` when the view holds nothing back. The reported position is the lowest of these
+            /// over the views. A `full`-mode view shows one for up to one `LAZYVIEW_FULL_REFRESH_MS`
+            /// and its rebuild, by design; an incremental one for about a flush.
+            since: Option<(String, u64)>, json "since", object ("position", "unix");
             /// Declared indexes the view operates without, with their reasons ([`FailedIndex`]).
             failed_indexes: Vec<FailedIndex>, json "failed_indexes", list (FailedIndex::to_json);
             /// How many: the alert signal of a view running degraded (`/readyz` is not affected).
@@ -862,6 +879,10 @@ pub struct Snapshot {
     /// Flush batches dropped because the channel to the aggregator was full: the counters miss
     /// what they carried (`/stats` `batches_dropped`, `lazyview_stats_batches_dropped_total`).
     pub batches_dropped: u64,
+    /// The replay position the engine had read when it handed over the newest batch: the point a
+    /// view's `since` is measured against, so a view whose `since` is `null` had every change
+    /// before it in its table. `None` before the first batch.
+    pub read_position: Option<String>,
 }
 
 impl Snapshot {
@@ -876,6 +897,7 @@ impl Snapshot {
             "since_unix": self.since_unix,
             "now_unix": self.now_unix,
             "batches_dropped": self.batches_dropped,
+            "read_position": self.read_position,
             "views": views,
         })
     }
@@ -976,6 +998,8 @@ struct Aggregator {
     views: BTreeMap<String, ViewStats>,
     /// Batches applied.
     batches: u64,
+    /// The read position the newest batch was handed over at (see [`Snapshot::read_position`]).
+    read: Option<Position>,
 }
 
 impl Aggregator {
@@ -999,6 +1023,7 @@ impl Aggregator {
                 .map(|(k, v)| (k.clone(), v.snapshot()))
                 .collect(),
             batches: self.batches,
+            read_position: self.read.as_ref().map(ToString::to_string),
             ..Snapshot::default()
         }
     }
@@ -1006,16 +1031,17 @@ impl Aggregator {
 
 /// The engine's end of the channel to the aggregator task.
 pub struct FoldSender {
-    tx: mpsc::Sender<Vec<Fold>>,
+    tx: mpsc::Sender<(Position, Vec<Fold>)>,
     registry: Arc<Registry>,
 }
 
 impl FoldSender {
-    /// Hands one flush's views to the aggregator without waiting and without a lock. A full
-    /// channel (the task lags) drops the batch and counts it (`stats_batches_dropped`).
-    pub fn send(&self, views: Vec<Fold>) {
+    /// Hands one flush's views to the aggregator without waiting and without a lock, with the
+    /// replay position the engine had `read` when it took them. A full channel (the task lags)
+    /// drops the batch and counts it (`stats_batches_dropped`).
+    pub fn send(&self, read: Position, views: Vec<Fold>) {
         self.registry.sent.fetch_add(1, Ordering::Relaxed);
-        if self.tx.try_send(views).is_err() {
+        if self.tx.try_send((read, views)).is_err() {
             self.registry.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1026,13 +1052,15 @@ impl FoldSender {
 /// drained the channel; once the sender is dropped (the engine stopped) it ends, with every
 /// applied batch published.
 pub fn spawn_aggregator(registry: Arc<Registry>) -> (FoldSender, JoinHandle<()>) {
-    let (tx, mut rx) = mpsc::channel::<Vec<Fold>>(CHANNEL_BATCHES);
+    let (tx, mut rx) = mpsc::channel::<(Position, Vec<Fold>)>(CHANNEL_BATCHES);
     let published = registry.clone();
     let task = tokio::spawn(async move {
         let mut agg = Aggregator::default();
-        while let Some(views) = rx.recv().await {
+        while let Some((read, views)) = rx.recv().await {
+            agg.read = Some(read);
             agg.apply(views);
-            while let Ok(views) = rx.try_recv() {
+            while let Ok((read, views)) = rx.try_recv() {
+                agg.read = Some(read);
                 agg.apply(views);
             }
             published.publish(agg.snapshot());
