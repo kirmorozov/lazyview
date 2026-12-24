@@ -663,6 +663,12 @@ impl ViewDirty {
         out
     }
 
+    /// Clones every keyed entry and flag: O(the entries of `self`), never of a buffer the copy is
+    /// later merged into. A lagging UNION target's share of one refresh's resolved branch set.
+    pub(crate) fn clone_keys(&self) -> ViewDirty {
+        self.clone_keys_bounded(usize::MAX)
+    }
+
     fn clone_keys_bounded_into(&self, out: &mut ViewDirty, left: &mut usize) {
         for_each_bounded(self.units.ints.iter(), left, |v| {
             out.insert_unit_int(crate::intset::to_i64(v));
@@ -1362,9 +1368,9 @@ impl ViewDirty {
             mine.extend(theirs);
         }
         extend_partial(&mut self.partial, other.partial);
-        extend_set_once(&mut self.marks, other.marks);
-        extend_set_once(&mut self.holds, other.holds);
-        extend_set_once(&mut self.name_pending, other.name_pending);
+        extend_set(&mut self.marks, other.marks);
+        extend_set(&mut self.holds, other.holds);
+        extend_set(&mut self.name_pending, other.name_pending);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.tally.merge_round(&other.tally);
@@ -1526,38 +1532,16 @@ fn extend_set_counted<T: Eq + std::hash::Hash>(
     into.len() - before
 }
 
-/// General bulk merge of two sets, retaining the old counted linear passes. UNION debt uses
-/// `extend_set_counted` above instead; this helper is for the ordinary `merge` boundary, which
-/// still rebalances its cached totals once after the complete operation.
-fn extend_set_once<T: Eq + std::hash::Hash>(
+/// The ordinary `merge`'s set union: one expected O(1) insertion per incoming entry, so the
+/// destination is never walked here (`merge` still rebalances its cached totals once after the
+/// complete operation, at its refresh/retry boundary).
+fn extend_set<T: Eq + std::hash::Hash>(
     into: &mut HashSet<T, foldhash::fast::RandomState>,
     other: HashSet<T, foldhash::fast::RandomState>,
 ) {
-    if other.is_empty() {
-        return;
-    }
-    let mut existing: HashSet<&T, foldhash::fast::RandomState> = HashSet::default();
-    for x in into.iter() {
-        #[cfg(test)]
-        merge_work::visit(1);
-        existing.insert(x);
-    }
-    let mut seen: HashSet<&T, foldhash::fast::RandomState> = HashSet::default();
-    let mut keep = Vec::with_capacity(other.len());
-    for x in &other {
-        #[cfg(test)]
-        merge_work::visit(1);
-        keep.push(!existing.contains(x) && seen.insert(x));
-    }
-    drop(existing);
-    drop(seen);
-    for (x, keep) in other.into_iter().zip(keep) {
-        #[cfg(test)]
-        merge_work::visit(1);
-        if keep {
-            into.insert(x);
-        }
-    }
+    #[cfg(test)]
+    merge_work::visit(other.len());
+    into.extend(other);
 }
 
 /// Adds partial unit keys (per set of the plan's partial units) to `into`.
@@ -6532,51 +6516,9 @@ mod tests {
         }
     }
 
-    /// UNION lag fan-out records one bounded chunk per target and per debt/posted copy. The
-    /// resolved set may be N or 10N keys, but the snapshot, the subtraction and every per-target
-    /// visit count must not grow with N. The counter is started before the snapshot and is never
-    /// reset after the subtraction: the subtraction is part of the measured work.
-    #[test]
-    fn union_lag_fanout_work_is_independent_of_resolved_total() {
-        const TARGETS: usize = 3;
-        const CHUNK: usize = 32;
-
-        for size in [1_000usize, 10_000] {
-            let mut resolved = ViewDirty::for_aliases(0);
-            for i in 0..size {
-                resolved.insert_unit_int(i as i64);
-            }
-            dirty_work::take();
-            let chunk = resolved.clone_keys_bounded(CHUNK);
-            assert_eq!(chunk.key_count(), CHUNK);
-            resolved.subtract_keys(&chunk);
-            assert_eq!(resolved.key_count(), size - CHUNK);
-
-            // The one-owner remainder merge is a separate, once-per-refresh step and is covered
-            // by the split test below. This measurement includes the snapshot and subtraction,
-            // then the work repeated for every lagging target: two bounded snapshots and two
-            // incremental merges, each visiting CHUNK incoming keys.
-            let mut targets = Vec::new();
-            for _ in 0..TARGETS {
-                let mut dirty = ViewDirty::for_aliases(0);
-                let mut posted = ViewDirty::for_aliases(0);
-                dirty.merge_union_debt(chunk.clone_keys_bounded(CHUNK));
-                posted.merge_union_debt(chunk.clone_keys_bounded(CHUNK));
-                assert_eq!(dirty.key_count(), CHUNK);
-                assert_eq!(posted.key_count(), CHUNK);
-                targets.push((dirty, posted));
-            }
-            assert_eq!(targets.len(), TARGETS);
-            assert_eq!(
-                dirty_work::take(),
-                ((2 + TARGETS * 4) * CHUNK) as u64,
-                "lag fan-out or its subtraction visited resolved keys at size {size}"
-            );
-        }
-    }
-
     /// The incremental image/derive merge path visits the incoming chunk, not the destination's
-    /// existing N or 10N entries. This is the counted counterpart of the fan-out proof above.
+    /// existing N or 10N entries. The lag fan-out that uses this merge is counted in
+    /// `engine::lag::tests::union_lag_fanout_work_is_independent_of_owed_total`.
     #[test]
     fn union_image_derive_merge_work_is_independent_at_two_sizes() {
         const CHUNK: usize = 32;
@@ -6607,12 +6549,12 @@ mod tests {
         }
     }
 
-    /// The subtraction half of the one-owner split is counted with marks, holds and pending names
-    /// beside N and 10N destination entries. Only the fixed claimed keys are visited; the counter
-    /// is not reset after subtraction. The unclaimed remainder is merged once by the refresh, not
-    /// once per target, and is accounted for separately in the cost line.
+    /// A retry claim's subtraction (`subtract_keys`, called by `Engine::lag_subtract_branches`) is
+    /// counted with marks, holds and pending names beside N and 10N destination entries. Only the
+    /// fixed claimed keys are visited (one set lookup and removal each); the counter is not reset
+    /// after the subtraction.
     #[test]
-    fn union_one_owner_split_subtraction_is_independent_at_two_sizes() {
+    fn union_claim_subtraction_is_independent_at_two_sizes() {
         const CHUNK: usize = 32;
         let key = |i: usize| -> Key { vec![Datum::Int(i as i64)].into() };
 
@@ -6786,8 +6728,8 @@ mod tests {
         assert!(a.marks.contains(&(0, Datum::Int(6))));
     }
 
-    /// The held-round merge is counted, not timed: at 1k and 10k distinct marks, each destination
-    /// and incoming element is visited once per pass (3n visits), with no growing `contains` scan.
+    /// The held-round merge is counted, not timed: at 1k and 10k distinct marks on each side, only
+    /// the n incoming marks are visited (one set insertion each); the destination is never walked.
     #[test]
     fn merge_work_is_linear_at_two_sizes() {
         for n in [1_000usize, 10_000] {
@@ -6802,9 +6744,8 @@ mod tests {
             let visited = merge_work::take();
             assert_eq!(a.marks.len(), 2 * n, "both rounds survive at {n}");
             assert_eq!(
-                visited,
-                3 * n as u64,
-                "merge work per incoming mark must stay constant at {n}"
+                visited, n as u64,
+                "merge visited more than its incoming marks at {n}"
             );
         }
     }
