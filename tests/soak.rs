@@ -13,7 +13,7 @@ use common::soakcheck::{
     quiesce_and_check, run_dir, scan_warns, soak_check_s, Attribution, Check, CheckRow, Ledger,
     Outage, Report, Window,
 };
-use common::soakengine::{Shipped, SoakEngine};
+use common::soakengine::{FullViews, Shipped, SoakEngine};
 use common::soakwork::{
     run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters, SoakWorkload,
     SOAK_TABLES,
@@ -894,12 +894,23 @@ fn soak_mode(mode: &'static str) {
             events.len(),
             dir.display()
         ));
+        // A view in `full` mode is rebuilt once per `LAZYVIEW_FULL_REFRESH_MS` (600 s by default)
+        // and is behind meanwhile, by design (lv-super ruling on soak-proposal.md, option (a)). The
+        // long run waits for that rebuild at every check and compares the view there, at every slot
+        // it observes; the bounded runs of CI say how stale it is and fail it past the bound, and
+        // the suites compare such views at every flush (their cadence is 0).
+        let full = if mode == "long" {
+            FullViews::Wait
+        } else {
+            FullViews::Defer
+        };
         let run = SoakRun {
             ctx: &ctx,
             seed,
             minutes,
             events: &events,
             check_s,
+            full,
             sizes,
             report: &mut report,
             logs: &mut logs,
@@ -955,6 +966,8 @@ struct SoakRun<'a> {
     minutes: u32,
     events: &'a [(Duration, Chaos)],
     check_s: u64,
+    /// What the run's checks ask of the views in `full` mode.
+    full: FullViews,
     sizes: Sizes,
     report: &'a mut Report,
     logs: &'a mut Vec<PathBuf>,
@@ -971,6 +984,7 @@ async fn soak_run<E: SoakEngine>(run: SoakRun<'_>) -> Result<()> {
         minutes,
         events,
         check_s,
+        full,
         sizes,
         report,
         logs,
@@ -1052,6 +1066,7 @@ async fn soak_run<E: SoakEngine>(run: SoakRun<'_>) -> Result<()> {
                 // The soak keeps the plain kill-9 at the scheduled instant: its own coverage of the
                 // #167 window is the `EngineStop` event's seeded batch (`soakchaos.rs`).
                 crash_window: &[],
+                full,
             };
             // `break`, never `?`: an event that could not be performed (a restarted engine that
             // died, a statement the schema refused) still ends the run through the tail below, so
@@ -1125,6 +1140,7 @@ async fn soak_run<E: SoakEngine>(run: SoakRun<'_>) -> Result<()> {
             &mut writers,
             &mut approved,
             attribution,
+            full,
             &format!("scheduled @+{}s", began.elapsed().as_secs()),
         )
         .await

@@ -31,11 +31,20 @@ fn fold(view: &str, tally: Tally, flush: Flush, pending: u64) -> Fold {
         cascade_cached_bytes: 0,
         refresh_failures: 0,
         source_lag_seconds: 0,
+        since: None,
         // The tests below count rows and flushes, not the index records of the view.
         failed_indexes: Arc::default(),
         pending_indexes: Arc::default(),
         built_indexes: Arc::default(),
         covered_keys: Arc::default(),
+    }
+}
+
+/// The replay position a batch is handed over at.
+fn read(at: u64) -> Position {
+    Position {
+        file: "binlog.000004".into(),
+        pos: at,
     }
 }
 
@@ -278,6 +287,24 @@ fn builds_and_whole_view_refreshes() {
     assert_eq!(snap.views.keys().collect::<Vec<_>>(), ["s.w"]);
 }
 
+/// A view's `since` is the newest batch's, as `{position, unix}` (what the soak harness and an
+/// operator read), and `null` once a batch says the view holds nothing back.
+#[test]
+fn since_is_the_newest_batch_value() {
+    let mut agg = Aggregator::default();
+    let mut f = fold("s.v", Tally::default(), Flush::default(), 0);
+    f.since = Some(Arc::new((read(400), 1_766_000_000)));
+    agg.apply(vec![f]);
+    let j = agg.snapshot().to_json();
+    assert_eq!(j["views"]["s.v"]["since"]["position"], "binlog.000004:400");
+    assert_eq!(j["views"]["s.v"]["since"]["unix"], 1_766_000_000u64);
+    agg.apply(vec![fold("s.v", Tally::default(), Flush::default(), 0)]);
+    assert_eq!(
+        agg.snapshot().to_json()["views"]["s.v"]["since"],
+        Value::Null
+    );
+}
+
 /// The sweep's accounting (R-02): `Flush::swept` is called once per sweep, so two sweeps of one
 /// flush are two whole-view refreshes and five chunks, and `sweep_max_chunk_rows` is the PEAK of
 /// their chunks (12, not 17 and not 12+5) — the number an operator checks against the batch to
@@ -393,8 +420,8 @@ async fn aggregator_publishes_batches_and_ends_with_the_sender() {
     let mut t = Tally::default();
     t.id(true);
     t.id(false);
-    tx.send(vec![fold("s.v", t, Flush::default(), 1)]);
-    tx.send(vec![fold("s.v", t, Flush::default(), 2)]);
+    tx.send(read(400), vec![fold("s.v", t, Flush::default(), 1)]);
+    tx.send(read(410), vec![fold("s.v", t, Flush::default(), 2)]);
     let sent = reg.sent();
     assert_eq!(sent, 2);
     // The current-thread runtime has not run the task yet: nothing is published.
@@ -412,6 +439,8 @@ async fn aggregator_publishes_batches_and_ends_with_the_sender() {
     let j = snap.to_json();
     assert_eq!(j["views"]["s.v"]["ids_marked"], 4);
     assert_eq!(j["batches_dropped"], 0);
+    // The point the views' `since` is measured against: the newest batch's.
+    assert_eq!(j["read_position"], "binlog.000004:410");
     assert!(j.get("batches").is_none());
 }
 
@@ -423,7 +452,10 @@ async fn full_channel_drops_and_counts_the_batch() {
     let (tx, task) = spawn_aggregator(reg.clone());
     // The current-thread runtime runs the task only at an await: nothing is consumed here.
     for _ in 0..=CHANNEL_BATCHES {
-        tx.send(vec![fold("s.v", Tally::default(), Flush::default(), 0)]);
+        tx.send(
+            read(0),
+            vec![fold("s.v", Tally::default(), Flush::default(), 0)],
+        );
     }
     assert_eq!(reg.snapshot().batches_dropped, 1);
     drop(tx);

@@ -1796,6 +1796,7 @@ impl Engine {
             error: None,
             retired: Vec::new(),
             last_full: None,
+            shown_since: None,
             stale_since: None,
             waiting: None,
             blocked: None,
