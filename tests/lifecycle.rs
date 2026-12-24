@@ -802,8 +802,11 @@ const START_READ_LINE: &str = "kept in full mode: built from a whole read at the
 /// a table with no row key (a full-mode plan, `first table ... has no primary key`), its changes are
 /// deferred under the 600 s cadence and the saved position passes them, and while the engine is
 /// stopped the table gets a primary key, so the same definition plans incrementally. The new engine
-/// says why it builds (one INFO line, `/stats` `last_build`), builds once, and every change is in
-/// the table.
+/// decides once to build the table from a whole read (one INFO line), resumes nothing, and every
+/// change is in the table. The ALTER itself is after the saved position, so the new engine reads it
+/// as well and re-plans the view by the DDL's own rule; that build is the DDL's. The start's reason in
+/// `/stats` (`last_build`) is asserted where no DDL follows it, in
+/// `lifecycle_full_mode_view_rebuilds_at_start_and_loses_no_change`.
 #[test]
 fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incremental() {
     scenario("lc_full_flip", |ctx| async move {
@@ -909,23 +912,28 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
                 .all(|r| r[0].as_deref() == Some("incremental")),
             "the premise: the same definition plans incrementally now: {now_mode:?}"
         );
-        let st = eng.stats_of(&db, "v_readings")?;
-        ensure!(
-            st.builds == 1
-                && st
-                    .last_build
-                    .as_ref()
-                    .is_some_and(|(why, _)| why.starts_with(START_READ)),
-            "one build at the start, with the start's reason: builds {} last {:?}",
-            st.builds,
-            st.last_build
-        );
         let log = std::fs::read_to_string(&eng.log_path)?;
+        let started: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains(START_READ_LINE))
+            .collect();
+        ensure!(
+            started.len() == 1,
+            "the start decides once to build the view from a whole read: {started:?}"
+        );
         ensure!(
             !log.lines()
                 .any(|l| l.contains("resuming existing materialized table")),
             "a table saved in full mode is not resumed"
         );
+        // The ALTER is after the saved position, so the new engine reads it too and re-plans the
+        // view by the DDL's own rule (a build of the new version, `last_build` says which); that
+        // build is the DDL's, not the start's.
+        let st = eng.stats_of(&db, "v_readings")?;
+        ctx.log(format!(
+            "after the start: builds {} last {:?}",
+            st.builds, st.last_build
+        ));
         eng.stop().await?;
         Ok(())
     });
