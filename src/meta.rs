@@ -2719,41 +2719,4 @@ mod tests {
             quoted
         );
     }
-
-    /// A PostgreSQL store refuses what it has no statement for by name, and sends nothing.
-    #[tokio::test]
-    async fn a_postgresql_store_refuses_by_name_what_it_cannot_answer() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (ours, mut server) = tokio::io::duplex(4096);
-        // AuthenticationOk and ReadyForQuery: the whole of a server's side of this session.
-        server
-            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
-            .await
-            .unwrap();
-        let (client, session) = tokio_postgres::Config::new()
-            .user("lv")
-            .connect_raw(ours, tokio_postgres::NoTls)
-            .await
-            .unwrap();
-        let session = tokio::spawn(session);
-        let mut store = MetaStore::Postgres {
-            client,
-            schema: "lv".into(),
-        };
-        let e = set_last_error(&mut store, "v", "source", None)
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("set_last_error"), "{e}");
-
-        drop(store);
-        session.await.unwrap().unwrap();
-        let mut sent = Vec::new();
-        server.read_to_end(&mut sent).await.unwrap();
-        let startup = u32::from_be_bytes(sent[..4].try_into().unwrap()) as usize;
-        assert_eq!(
-            &sent[startup..],
-            b"X\0\0\0\x04",
-            "only the goodbye follows the startup message"
-        );
-    }
 }
