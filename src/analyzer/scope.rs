@@ -18,7 +18,9 @@ use sqlparser::ast::{
     TableWithJoins, With,
 };
 
-use super::ast::{exprs_of, join_constraint, object_table_ref, single_name, subqueries};
+use super::ast::{
+    exprs_of, join_constraint, object_table_ref, single_name, subqueries, subqueries_of,
+};
 use super::names::ident_name;
 use crate::catalog::TableRef;
 use crate::dialect::NameCase;
@@ -250,7 +252,14 @@ impl Walk<'_> {
             TableFactor::NestedJoin {
                 table_with_joins, ..
             } => self.from(std::slice::from_ref(table_with_joins), scope),
-            _ => {}
+            _ => {
+                // Table-valued factors can carry subqueries in their arguments (JSON_TABLE's
+                // json_expr, for example). Walk only the outermost queries here: self.query
+                // recursively handles everything nested inside each one.
+                for sq in subqueries_of(f) {
+                    self.query(&sq, scope);
+                }
+            }
         }
     }
 }
