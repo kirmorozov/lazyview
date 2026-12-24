@@ -657,6 +657,25 @@ pub fn server_code(e: &anyhow::Error) -> Option<u16> {
     None
 }
 
+/// Whether a KILL error proves that its session is already gone. The server's typed error code
+/// is the evidence: 1094 is `ER_NO_SUCH_THREAD`; message text is deliberately not inspected.
+fn kill_error_is_gone(e: &anyhow::Error) -> bool {
+    server_code(e) == Some(1094)
+}
+
+/// Kills session `id`, returning `false` when it had already ended before the KILL.
+///
+/// Reading a process list and killing its rows are separate server operations, so the session can
+/// end in between. Only 1094 (`ER_NO_SUCH_THREAD`) proves that desired end state; every other
+/// error is returned, including errors that mean the KILL never ran.
+pub async fn kill_session(conn: &mut Conn, id: impl std::fmt::Display) -> Result<bool> {
+    match exec(conn, &format!("KILL {id}")).await {
+        Ok(()) => Ok(true),
+        Err(e) if kill_error_is_gone(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether `text` carries the server error `code` the way the server reports it (#453).
 /// The bare-substring form this replaces (a `contains` of `"1061"` over the whole log)
 /// matched the microseconds of `2026-12-01T15:51:27.106177Z` and failed at random; the code
@@ -2282,6 +2301,30 @@ mod tests {
             "cannot drop i_total: 1061 without a state",
             "1061"
         ));
+    }
+
+    fn server_error(code: u16) -> anyhow::Error {
+        anyhow::Error::from(mysql_async::Error::Server(mysql_async::ServerError {
+            code,
+            message: "test error".into(),
+            state: "HY000".into(),
+        }))
+        .context("KILL test")
+    }
+
+    /// Only the server's `ER_NO_SUCH_THREAD` code makes a KILL a no-op for an ended session.
+    /// Other server errors, and transport errors, must remain failures.
+    #[test]
+    fn only_unknown_thread_means_a_kill_is_already_done() {
+        assert!(kill_error_is_gone(&server_error(1094)));
+        for code in [1045, 1290, 1142] {
+            assert!(
+                !kill_error_is_gone(&server_error(code)),
+                "{code} does not prove that the session is already gone"
+            );
+        }
+        let io = anyhow::Error::from(std::io::Error::other("net down"));
+        assert!(!kill_error_is_gone(&io));
     }
 
     /// A PostgreSQL SQLSTATE is carried as a whole token — and a longer run of characters
