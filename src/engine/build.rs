@@ -206,6 +206,13 @@ impl Engine {
             .as_ref()
             .filter(|(marker, _)| self.slots[idx].definition.contains(marker.as_str()))
             .map(|(_, d)| *d);
+        // LAZYVIEW_TEST_READ_CHECK_MISREAD: make only this build's analyzer reading differ, so
+        // the refusal path remains testable after #980 made the real CTE-case reading agree.
+        let test_read_check_misread = self
+            .cfg
+            .test_read_check_misread
+            .as_ref()
+            .is_some_and(|marker| self.slots[idx].definition.contains(marker.as_str()));
         // The read endpoint's build (PR G §3.3; Q-O2): one wait for the position the engine
         // had consumed at spawn, before the seed and the one big SELECT, on the read
         // connection; the probe DDL runs on a writer session of its own. `None` ⇒ today:
@@ -260,6 +267,7 @@ impl Engine {
             self.leader_state.clone(),
             self.cfg.source_family,
             read_check,
+            test_read_check_misread,
         ));
         if routine {
             debug!(view = %name, "rebuilding");
@@ -2673,6 +2681,7 @@ pub(super) fn check_reading(
     rc: &ReadCheck,
     schema: &str,
     reading: std::result::Result<String, String>,
+    test_misread: bool,
 ) -> Result<()> {
     let view = &rc.def.name;
     let text = match reading {
@@ -2682,7 +2691,23 @@ pub(super) fn check_reading(
             return Ok(());
         }
     };
-    match crate::analyzer::validate(&rc.def, &text, schema, &rc.tables) {
+    let check = if test_misread {
+        // Test hook only: reverse the CTE case rule for the analyzer alone. The server text keeps
+        // the source's actual rule, so this is a real table-reading difference for `validate` to
+        // reject, rather than a change to both sides that could make them agree.
+        let mut analyzer_names = rc.def.names;
+        analyzer_names.ctes_fold = !analyzer_names.ctes_fold;
+        crate::analyzer::validate_with_analyzer_names(
+            &rc.def,
+            &text,
+            schema,
+            &rc.tables,
+            analyzer_names,
+        )
+    } else {
+        crate::analyzer::validate(&rc.def, &text, schema, &rc.tables)
+    };
+    match check {
         Ok(true) => debug!(%view, "the definition read check found the same reading"),
         Ok(false) => {
             debug!(%view, server = %text, "the definition read check did not compare: the server's text is not one the parser reads")
@@ -2718,6 +2743,7 @@ pub(super) async fn build_task(
     leader: watch::Receiver<LeaderState>,
     source_family: crate::dialect::Family,
     read_check: Option<Arc<ReadCheck>>,
+    test_read_check_misread: bool,
 ) {
     // The build is one view's op, and this is its boundary: a `panic!` anywhere in the read, the
     // fill or the declared-index passes becomes THIS build's failure — the ordinary report of a
@@ -2796,7 +2822,7 @@ pub(super) async fn build_task(
                 }
             };
             rc.ran.store(true, std::sync::atomic::Ordering::Relaxed);
-            check_reading(rc, &src_schema, reading)?;
+            check_reading(rc, &src_schema, reading, test_read_check_misread)?;
         }
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.

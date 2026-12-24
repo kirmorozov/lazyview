@@ -82,6 +82,7 @@ pub(crate) fn plan_block(
     }
     let flat = ParsedDef {
         family: def.family,
+        names: def.names,
         schema: def.schema.clone(),
         name: def.name.clone(),
         columns: def.columns.clone(),
@@ -152,7 +153,7 @@ fn attach_semis(
     // The subquery's own aliases must not capture the outer expressions filled in (F3).
     let taken: HashSet<String> = b.items.iter().map(|i| i.alias.to_lowercase()).collect();
     for s in &b.semis {
-        let s = &semi_renamed(s, &taken);
+        let s = &semi_renamed(s, &taken, b.names);
         let args = marker_args(w, s.id).ok_or_else(missing)?;
         // (The marker is a conjunct of the WHERE: a filter context, where NOT IN has an exact NOT
         // EXISTS form.)
@@ -178,7 +179,9 @@ fn attach_semis(
         for (ti, t) in s.tables.iter().enumerate() {
             // Direct units where the correlation equals the unit, else forward lookups.
             let direct = match &plan.mode {
-                Mode::Spj | Mode::Grouped if !s.not_in => direct_columns(plan, s, ti, &args).ok(),
+                Mode::Spj | Mode::Grouped if !s.not_in => {
+                    direct_columns(plan, s, ti, &args, b.names).ok()
+                }
                 _ => None,
             };
             // A child of a cascading foreign key changes without binlog rows (C3): its parents'
@@ -260,6 +263,7 @@ fn direct_columns(
     s: &Semi,
     ti: usize,
     args: &[Expr],
+    names: crate::dialect::NameCase,
 ) -> std::result::Result<Vec<usize>, String> {
     let resolve = |mut e: &Expr| -> Option<(usize, usize)> {
         while let Expr::Nested(inner) = e {
@@ -274,10 +278,7 @@ fn direct_columns(
             _ => return None,
         };
         plan.aliases.iter().enumerate().find_map(|(a, ap)| {
-            if tbl
-                .as_ref()
-                .is_some_and(|t| !ap.name.eq_ignore_ascii_case(t))
-            {
+            if tbl.as_ref().is_some_and(|t| !names.alias_eq(&ap.name, t)) {
                 return None;
             }
             ap.table.col_index(&col).map(|c| (a, c))
@@ -341,7 +342,7 @@ pub(crate) fn full_plan(
         p = analyze::plan_block_or_full(def, schema, tables, Some(reason))?;
     }
     p.mode = Mode::Full(reason.to_string());
-    let scoped = super::referenced_tables(&def.query, schema);
+    let scoped = def.tables(schema);
     if p.tables != scoped {
         p.table_columns = vec![None; scoped.len()];
         p.tables = scoped;

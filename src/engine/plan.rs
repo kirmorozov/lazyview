@@ -113,7 +113,10 @@ impl Engine {
         own_def: Option<u64>,
         pinned: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> Result<(ViewPlan, ReadCheck)> {
-        let parsed = analyze::parse_definition(definition)?;
+        let mut parsed = analyze::parse_definition(definition)?;
+        // Names are matched as this source matches them (its `lower_case_table_names`, its CTE
+        // rule): the tables loaded below are the ones the analyzer then resolves (#979, #980).
+        parsed.names = self.names;
         if let Some(sch) = &parsed.schema {
             if *sch != self.schema {
                 bail!(
@@ -127,7 +130,7 @@ impl Engine {
                 bail!("unknown target `{t}` (configure LAZYVIEW_TARGETS / LAZYVIEW_TARGET_<NAME>_DSN)");
             }
         }
-        let tables = analyze::referenced_tables(&parsed.query, &self.schema);
+        let tables = parsed.tables(&self.schema);
         let mut infos = HashMap::new();
         for t in &tables {
             if t.0 == self.schema && t.1 == parsed.name {
