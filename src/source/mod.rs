@@ -987,7 +987,7 @@ pub(crate) struct FenceReport {
 
 /// Transient: this connection, or the server, is going away — repeat an idempotent call.
 /// Classification is by server error code and `io::ErrorKind` only. The one documented exception
-/// is the TLS pre-handshake case, which has no code and stays in `engine::is_tls_error`.
+/// is the TLS pre-handshake case, which has no code and stays in `engine::connect::is_tls_error`.
 pub fn is_transient(e: &anyhow::Error) -> bool {
     const TRANSIENT_CODES: [u16; 14] = [
         1040, 1053, 1203, 1205, 1213, 1290, 1317, 1927, 1969, 2006, 2013, 3024, 3169, 4031,

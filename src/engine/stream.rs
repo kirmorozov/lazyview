@@ -1558,6 +1558,7 @@ impl Engine {
     /// entry per row to save two refcount bumps. So: two `Arc` increments per row, both on data this
     /// transaction's rows reuse, which is what the binlog rows arm already paid before this PR — it
     /// cloned the entire entry, its two `String`s and its `Source`'s vectors included.
+    #[allow(clippy::type_complexity)] // cached_row_entry: the hit returns width plus shared route/source handles without cloning them.
     pub(crate) fn cached_row_entry(
         table_ids: &HashMap<u64, TableEntry>,
         id: u64,

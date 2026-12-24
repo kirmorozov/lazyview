@@ -1695,6 +1695,7 @@ fn feed_derived_cascade(
 /// CASCADE update, NULLs for SET NULL; none when they are deleted), for the next refresh to
 /// resolve. A parent row the view cannot read is handled as in [`feed_derived_cascade`]: one
 /// counted streamed rebuild.
+#[allow(clippy::too_many_arguments)] // feed_mapped_cascade: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 fn feed_mapped_cascade(
     plan: &ViewPlan,
     c: &CascadeRoute,
@@ -3212,6 +3213,7 @@ mod tests {
     /// failing is skipped, one with a side failing is recorded as the insert or delete of the
     /// other side, for unit, lineage and lookup aliases alike.
     #[test]
+    #[allow(clippy::type_complexity)] // constant_filters_prune_rows: each case pairs before/after images with the expected keys.
     fn constant_filters_prune_rows() {
         use std::sync::Arc;
 

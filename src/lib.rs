@@ -39,7 +39,6 @@
 //! under the `testkit` feature alone, so a shipping dependency never carries a fixture builder or an
 //! environment lock.
 #![deny(unsafe_code)]
-#![allow(clippy::too_many_arguments, clippy::type_complexity)]
 // No future awaited in line is larger than `clippy.toml` says (CI's lint job makes this an error).
 #![warn(clippy::large_futures)]
 // In the library shape the shared modules keep the crate-private items only the service calls: the

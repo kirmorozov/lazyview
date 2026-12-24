@@ -1865,6 +1865,7 @@ fn semi_shape<'a>(
 /// VIRTUAL generated columns of the subquery's tables have no value in the row images its
 /// lookups substitute: their expressions, converted to their types, stand in (B2). False when
 /// one cannot be expanded (`blockers` then holds why).
+#[allow(clippy::too_many_arguments)] // semi_expand_virtual: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 fn semi_expand_virtual(
     kind: &str,
     inner: &Resolver,
@@ -1975,6 +1976,7 @@ fn semi_localize(
 /// `outer_exprs`) and yield the correlation and the join and lookup conditions built from the
 /// projections; `not_in` flips when the comparison is safely its EXISTS form. `None` when the
 /// list and the projections differ in length.
+#[allow(clippy::type_complexity)] // semi_lhs_conditions: the five returned vectors and flag are one parser-result tuple.
 fn semi_lhs_conditions(
     inner: &Resolver,
     tables: &[SemiTable],

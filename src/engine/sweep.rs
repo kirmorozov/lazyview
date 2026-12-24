@@ -129,6 +129,7 @@ impl Sweep {
     /// Starts the cursors of one whole refresh: pass S over the source's units, then pass T over
     /// each target's. `chunk` is `cfg.query_chunk`, which [`crate::mv`] clamps to what a chunk
     /// filter binds.
+    #[allow(clippy::too_many_arguments)] // start: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     fn start(
         plan: Arc<ViewPlan>,
         layout: Arc<Layout>,
