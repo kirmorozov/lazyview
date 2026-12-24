@@ -621,6 +621,9 @@ pub async fn run_event<E: SoakEngine>(
                 .catch_up(&mut c, t_catchup(), 3, FullViews::Defer)
                 .await
                 .with_context(|| format!("{what}: the catch-up after the restart"))?;
+            // The old ready rows can precede this engine's first flush of every view. Wait for the
+            // actual hand-overs before the strict per-view table below reads them.
+            wait_flushed(&mut eng, run.src, run.specs).await?;
             let d = counters_since(&eng.reading().await?.counters, &Snapshot::default());
             extra.push(format!(
                 "2 statements while down, caught up in 3 rounds{}, full_rebuilds {} \
