@@ -1576,16 +1576,29 @@ impl Engine {
             // rebuild on every start (guard R1 of #320).
             self.slots[idx].rebuild_served = served_sofar(&states, d.id, &plan.name, &d.targets);
             let mut build = d.targets.clone();
+            // A table kept in full mode is never resumed: by this plan, or by the last run whatever
+            // the plan is now (its rows' `mode`, e.g. a source DDL while the engine was stopped made
+            // the definition incremental). The changes such a table deferred to its refresh slot
+            // are not in the saved position: the engine's floor leaves a maintained full-mode
+            // version's own buffer out (`lag::engine_floor_skips`), so no replay from that
+            // position has them and a resumed table would miss them for good. A whole read has
+            // them ([`BuildKind::Start`]).
+            let kept_full = matches!(plan.mode, Mode::Full(_))
+                || d.targets.iter().any(|t| {
+                    states
+                        .get(&(plan.name.clone(), t.clone()))
+                        .is_some_and(|r| r.mode == FULL_MODE)
+                });
+            let mut start_read = false;
             if d.rebuild != self.slots[idx].rebuild_served {
                 info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                 self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                 self.slots[idx].rebuild_ack = Some(d.rebuild);
-            } else if resume && !matches!(plan.mode, Mode::Full(_)) {
-                // A full-mode view is never resumed: every start builds its table from a whole
-                // read, below. The changes its last run deferred to the refresh slot are in no
-                // table, and the saved position does not wait for them (the engine's floor leaves
-                // a maintained full-mode version's own buffer out, `lag::floor_pins_of`): this
-                // read is what brings them in. Resuming is the other views' path.
+            } else if resume && kept_full {
+                info!(view = %plan.name, "kept in full mode: built from a whole read at the start, \
+                      not resumed (the changes it deferred are not in the saved position)");
+                start_read = true;
+            } else if resume {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
                     Err(e) if read::is_read_position_refused(&e) => {
@@ -1600,8 +1613,12 @@ impl Engine {
             let name = plan.name.clone();
             if self.slots[idx].live.is_none() {
                 // Nothing was resumed: the view's first build.
-                self.start_next(idx, plan, name, build, BuildKind::Replace)
-                    .await;
+                let kind = if start_read {
+                    BuildKind::Start
+                } else {
+                    BuildKind::Replace
+                };
+                self.start_next(idx, plan, name, build, kind).await;
                 continue;
             }
             // What resume did not find live is built onto the live version once it answers
@@ -1849,10 +1866,8 @@ impl Engine {
     /// table whose columns match the plan's layout. Returns the targets that still need a build
     /// (unreachable ones included: they are built once they answer).
     ///
-    /// Never for a full-mode plan (`load_slots` builds those), and never a table whose row says the
-    /// last run kept it in `full` mode: the changes that run deferred are in no table and the saved
-    /// position did not wait for them, so a plan that became incremental while the engine was
-    /// stopped (a source DDL) builds that table once instead of resuming it without them.
+    /// Never for a table kept in full mode, by the plan or by the last run's rows: `load_slots`
+    /// builds those from a whole read ([`BuildKind::Start`] says why).
     pub(super) async fn try_resume(
         &mut self,
         idx: usize,
@@ -1874,9 +1889,7 @@ impl Engine {
             .filter(|t| {
                 let key = (name.clone(), t.to_string());
                 self.owned.get(&key).is_some_and(|h| saved.contains(h))
-                    && state
-                        .get(&key)
-                        .is_some_and(|r| r.state == "ready" && r.mode != FULL_MODE)
+                    && state.get(&key).map(|r| r.state == "ready").unwrap_or(false)
             })
             .cloned()
             .collect();

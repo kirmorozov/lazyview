@@ -768,6 +768,13 @@ fn lifecycle_full_mode_view_rebuilds_at_start_and_loses_no_change() {
                 st.builds,
                 st.whole_view_refreshes
             );
+            ensure!(
+                st.last_build
+                    .as_ref()
+                    .is_some_and(|(why, _)| why.starts_with(START_READ)),
+                "{v}: the build says it is the start's whole read: {:?}",
+                st.last_build
+            );
         }
         ensure!(
             eng.stats_of(&db, "v_payment_days")?.builds == 0,
@@ -777,6 +784,131 @@ fn lifecycle_full_mode_view_rebuilds_at_start_and_loses_no_change() {
             eng.snapshot().full_rebuilds == full.len() as u64,
             "one whole read per full-mode view at the start: {}",
             fmt_snapshot(&eng.snapshot())
+        );
+        eng.stop().await?;
+        Ok(())
+    });
+}
+
+/// The `/stats` reason (`last_build`) and the log line of a start's whole read of a view kept in
+/// full mode (`BuildKind::Start`).
+const START_READ: &str = "start: kept in full mode, built from a whole read";
+const START_READ_LINE: &str = "kept in full mode: built from a whole read at the start";
+
+/// A table the last run kept in full mode is built from a whole read at the start even when its
+/// definition plans incrementally by then. The changes that run deferred are not in the saved
+/// position (the engine's floor does not wait for a full-mode buffer), so a resume and a replay
+/// from it could not bring them in. The plan turns here the way a deployment's does: the view reads
+/// a table with no row key (a full-mode plan, `first table ... has no primary key`), its changes are
+/// deferred under the 600 s cadence and the saved position passes them, and while the engine is
+/// stopped the table gets a primary key, so the same definition plans incrementally. The new engine
+/// says why it builds (one INFO line, `/stats` `last_build`), builds once, and every change is in
+/// the table.
+#[test]
+fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incremental() {
+    scenario("lc_full_flip", |ctx| async move {
+        let db = ctx.new_db("lc_full_flip").await?;
+        let mut c = db.conn().await?;
+        exec(
+            &mut c,
+            "CREATE TABLE readings (at TIMESTAMP(6) NOT NULL, v DOUBLE NOT NULL)",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "INSERT INTO readings VALUES ('2026-01-01 00:00:01', 1.5), ('2026-01-01 00:00:02', 2.5)",
+        )
+        .await?;
+        let specs = vec![ViewSpec::new(
+            "v_readings",
+            Kind::Full,
+            "SELECT at, v FROM readings",
+        )];
+        ensure_lazyview_table(&mut c).await?;
+        add_views(&mut c, &specs).await?;
+        let ov = [
+            ("LAZYVIEW_FULL_REFRESH_MS", "600000"),
+            ("LAZYVIEW_POSITION_PERSIST_MS", "300"),
+        ];
+        async fn mode(c: &mut mysql_async::Conn) -> Result<Vec<Vec<Option<String>>>> {
+            rows(
+                c,
+                "SELECT CAST(mode AS CHAR) FROM _lazyview_state WHERE name = 'v_readings'",
+            )
+            .await
+        }
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let saved_mode = mode(&mut c).await?;
+        ensure!(
+            !saved_mode.is_empty() && saved_mode.iter().all(|r| r[0].as_deref() == Some("full")),
+            "the premise: a view over a table with no row key is kept in full mode: {saved_mode:?}"
+        );
+        // Changes the 600 s cadence defers; the saved position passes them.
+        exec(
+            &mut c,
+            "INSERT INTO readings VALUES ('2026-01-01 00:00:03', 3.5)",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "UPDATE readings SET v = v + 10 WHERE at = '2026-01-01 00:00:01'",
+        )
+        .await?;
+        let end = server_position(&mut c).await?;
+        wait_until("the saved position past the deferred changes", t_catchup(), || {
+            let (db, end) = (&db, end.clone());
+            async move {
+                Ok(recovery::saved_position(db)
+                    .await?
+                    .is_some_and(|p| p >= end))
+            }
+        })
+        .await?;
+        ensure!(
+            eng.applied().as_ref().is_some_and(|v| *v < end),
+            "the premise: the full-mode view still defers the changes the saved position passed"
+        );
+        eng.stop().await?;
+
+        // While stopped: the table gets a row key, so the definition now plans incrementally, and
+        // one more change.
+        exec(&mut c, "ALTER TABLE readings ADD PRIMARY KEY (at)").await?;
+        exec(
+            &mut c,
+            "INSERT INTO readings VALUES ('2026-01-01 00:00:04', 4.5)",
+        )
+        .await?;
+
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        let line = eng
+            .wait_log_line(START_READ_LINE, t_ready())
+            .await
+            .context("the start's whole read of the view saved in full mode")?;
+        ensure!(line.contains("view=v_readings"), "the line names the view: {line}");
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the start: every change kept").await?;
+        let now_mode = mode(&mut c).await?;
+        ensure!(
+            now_mode.iter().all(|r| r[0].as_deref() == Some("incremental")),
+            "the premise: the same definition plans incrementally now: {now_mode:?}"
+        );
+        let st = eng.stats_of(&db, "v_readings")?;
+        ensure!(
+            st.builds == 1
+                && st
+                    .last_build
+                    .as_ref()
+                    .is_some_and(|(why, _)| why.starts_with(START_READ)),
+            "one build at the start, with the start's reason: builds {} last {:?}",
+            st.builds,
+            st.last_build
+        );
+        let log = std::fs::read_to_string(&eng.log_path)?;
+        ensure!(
+            !log.lines()
+                .any(|l| l.contains("resuming existing materialized table")),
+            "a table saved in full mode is not resumed"
         );
         eng.stop().await?;
         Ok(())

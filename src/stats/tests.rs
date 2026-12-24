@@ -266,6 +266,11 @@ fn builds_and_whole_view_refreshes() {
     let s = agg.view("s.v");
     assert_eq!((s.builds, s.whole_view_refreshes), (1, 0));
     assert_eq!(s.last_whole_view_refresh, None);
+    assert_eq!(
+        s.last_build.as_ref().map(|r| r.0.as_str()),
+        Some("first build"),
+        "a build says why it ran, as a whole refresh does"
+    );
     let mut f = Flush::default();
     f.built(true, "affected ids unknown");
     agg.apply(vec![fold("s.v", Tally::default(), f, 0)]);
@@ -280,6 +285,11 @@ fn builds_and_whole_view_refreshes() {
     assert_eq!(
         j["views"]["s.v"]["last_whole_view_refresh"]["reason"],
         "affected ids unknown"
+    );
+    assert_eq!(
+        j["views"]["s.v"]["last_build"]["reason"],
+        "first build",
+        "a whole refresh leaves the last build's reason as it was"
     );
     // A view no longer listed is forgotten.
     agg.apply(vec![fold("s.w", Tally::default(), Flush::default(), 0)]);

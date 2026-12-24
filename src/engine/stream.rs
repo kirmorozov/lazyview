@@ -2707,8 +2707,11 @@ impl Engine {
                 // the refreshes of the window. retain allocates nothing and issues no query;
                 // expired batches drop their owned image keys (each batch dropped once).
                 //
-                // Unless defs_dirty, pending_floor(false) (lag.rs:1222,697-705) clones the
-                // boundary and floor_pins_of walks the V slots (lag.rs:548-617). With held =
+                // Unless defs_dirty, pending_floors_of(.., false) clones the boundary and
+                // floor_pins_of walks the V slots, one flag per pin and one flag and one mode-tag
+                // compare per live version saying whether the engine's floor counts its buffer
+                // (engine_floor_skips; the views' floor is the same walk's other minimum, a
+                // borrowed Cow, no copy). With held =
                 // false the two lookback pins (lag.rs:575,602) are skipped, so no
                 // recent.floor walk runs. For each non-error live version, the l.lag loop
                 // (lag.rs:584-600) visits L_v = lag.len() entries; lag is a BTreeMap keyed by
@@ -2718,11 +2721,11 @@ impl Engine {
                 // and dedup.pinned: one map get, exec.rs:975-979, then an O(1) slot lookup,
                 // dedup/mod.rs:472-476,1142-1150). There is no SQL query. With P pin visits
                 // (P <= 4V + sum_v G_v), at most P+V+4 Position clones are made, each one
-                // file-name String: P in lower_pos, at most V in dedup.pinned, and four fixed
-                // copies (read, pending_floor's to_position, pending_floor_of's initial floor,
-                // applied(); source/mod.rs:164, lag.rs:231,697,1198, metrics.rs:1074-1079).
-                // No collection is allocated; the final bool take/OR has no query or
-                // allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
+                // file-name String: P in lower_pos, at most V in dedup.pinned, and three fixed
+                // copies (read, pending_floors_of's initial floor, applied()); views_applied's
+                // raise copies into the position it holds (Position::clone_from reuses the
+                // buffer: no allocation once it holds one). No collection is allocated; the
+                // final bool take/OR has no query or allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
                 // O(K*(1+A+sum_v(...))) scan, the optional lost-table scan and this boundary
                 // work; an affected DDL adds the nested product and the per-todo work above.
                 // Per transaction (COMMIT/XID) the boundary work is O(sum_v (A_v + G_v + 4))

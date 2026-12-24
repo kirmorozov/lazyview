@@ -1147,11 +1147,16 @@ impl Metrics {
         lock(&self.views_applied).clone()
     }
 
-    /// Moves [`Self::views_applied`] up to `p`, never down; the copy is made only when it moves.
+    /// Moves [`Self::views_applied`] up to `p`, never down. Called once per transaction boundary
+    /// (`Engine::after_boundary`): one lock and one compare; a move copies into the position it
+    /// already holds (`Position::clone_from` reuses the file name's buffer), so only the first value
+    /// and a longer file name allocate.
     pub fn raise_views_applied(&self, p: &Position) {
         let mut at = lock(&self.views_applied);
-        if at.as_ref().is_none_or(|a| a < p) {
-            *at = Some(p.clone());
+        match at.as_mut() {
+            Some(a) if *a >= *p => {}
+            Some(a) => a.clone_from(p),
+            None => *at = Some(p.clone()),
         }
     }
 }

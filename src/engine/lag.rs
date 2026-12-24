@@ -877,8 +877,16 @@ impl FloorPin<'_> {
 ///
 /// Everything else of the view keeps holding the engine's floor: a frozen version (not maintained,
 /// its changes wait for a new version whose plan may resume), a stale table, a target's debt, the
-/// dedup core's buffer, a lookback and a build in flight. Cost: one flag and one tag compare per
-/// live version per floor walk, never per event.
+/// dedup core's buffer, a lookback and a build in flight.
+///
+/// Cost: O(1), one flag and one mode-tag compare, once per live version per floor walk
+/// ([`floor_pins_of`]).
+/// The walk runs once per transaction boundary (`Engine::after_boundary`, from the stream's
+/// commit-class items in `src/engine/stream.rs`: `Item::Commit`, the XA prepare/commit/rollback
+/// items, a `Query` (DDL), an `Item::Incident` and `PgItem::Commit`), once per heartbeat
+/// (`on_heartbeat`) and once at the end of each flush (`src/engine/flush.rs`), once per position
+/// save (`save_floor_of`) and at most once a second for the stall witness: per transaction, never
+/// per row event.
 pub(super) fn engine_floor_skips(l: &Version) -> bool {
     !l.frozen && matches!(l.plan.mode, Mode::Full(_))
 }
@@ -889,6 +897,21 @@ pub(super) fn engine_floor_skips(l: &Version) -> bool {
 /// the witness of a stalled position and a view's own floor can then never disagree about what
 /// holds a position back, and the engine's differs from the views' in one pin alone, a maintained
 /// full-mode version's own buffer ([`engine_floor_skips`]).
+///
+/// Cost per walk: O(V + sum_v G_v) visits and no allocation (every pin is borrowed, `pinned` is one
+/// map get of the dedup core per live version). V is the slot list (one per definition, fixed when
+/// the definitions are loaded); per non-error slot at most four pins (`stale_since`, the live
+/// `since`, the dedup core's id, `building_floor`) plus one lag pin per entry of `Version::lag`, a
+/// `BTreeMap` keyed by target name, so G_v is at most the view's configured targets; no entry's key
+/// sets are walked. With `held` (the save's walk only) also the lookback floor of the live version
+/// and of the build, `Lookback::floor`, a min over its held batches. The flag per pin is one bool;
+/// [`engine_floor_skips`] adds O(1) per live version.
+/// The walk runs once per transaction boundary (`Engine::after_boundary`, from the stream's
+/// commit-class items in `src/engine/stream.rs`: `Item::Commit`, the XA prepare/commit/rollback
+/// items, a `Query` (DDL), an `Item::Incident` and `PgItem::Commit`), once per heartbeat
+/// (`on_heartbeat`) and once at the end of each flush (`src/engine/flush.rs`), once per position
+/// save (`save_floor_of`) and at most once a second for the stall witness: per transaction, never
+/// per row event.
 pub(super) fn floor_pins_of<'a>(
     slots: &'a [Slot],
     mut pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
@@ -1084,6 +1107,10 @@ pub(super) fn pending_floor_of<'a>(
 /// is older still ([`engine_floor_skips`]): the lowest of the two is the position EVERY view
 /// reflects, full-mode ones included. One walk; the second position is borrowed, so the caller
 /// pays a copy only when it keeps it.
+///
+/// Cost: one walk of [`floor_pins_of`] (its bound, `held == false` from `after_boundary`: no
+/// lookback), one boundary copy (the initial floor, as [`pending_floor_of`] makes), and per visited
+/// pin one compare: `lower_pos` for the engine's pins, a borrowed minimum for the ones it leaves out.
 pub(super) fn pending_floors_of<'a>(
     boundary: &Position,
     slots: &'a [Slot],
@@ -1724,6 +1751,16 @@ impl Engine {
     /// as do pending definition changes) and a maintained full-mode version's own buffer, which
     /// waits for the view's refresh slot and which a restart answers with a whole read
     /// ([`engine_floor_skips`]; the view's `/stats` `since` shows it).
+    ///
+    /// Runs once per transaction boundary (the stream's commit-class items in
+    /// `src/engine/stream.rs`: `Item::Commit`, the XA prepare/commit/rollback items, a `Query`, an
+    /// `Item::Incident`, `PgItem::Commit`), once per heartbeat and at the end of each flush; never per
+    /// row event. Per call: the lookback prune loop, per live version one `is_empty` per alias set of
+    /// `dirty.images` (A_v, the plan's aliases; never a set's keys) and, when those are all empty and
+    /// the version remembers images, `Lookback::prune` over its held batches (unchanged here, the
+    /// data-sized step the note at its `Item::Commit` call site records); then, unless `defs_dirty`,
+    /// one [`pending_floors_of`] walk, [`Metrics::raise_views_applied`] (one lock and compare, a copy
+    /// into its own buffer only when it moves) and the `applied` update.
     pub(super) fn after_boundary(&mut self) {
         // Remembered images are forgotten once the binlog is read past their window, unless
         // images still to be resolved need them.
