@@ -987,14 +987,14 @@ impl PgReader {
 
     /// The open transaction's id and where its changes end: what PR S3c's fence compares against the
     /// server's answer before the engine acks past a position it was never given.
-    #[allow(dead_code)] // the fence that reads it is PR S3c
+    #[allow(dead_code)] // PR S3c's fence is the wiring that reads this accessor
     pub(crate) fn open_txn(&self) -> Option<(u32, u64)> {
         self.open.map(|o| (o.xid, o.final_lsn))
     }
 
     /// Where this stream started: the slot's own position, which is the resume point until the engine
     /// can hold a PostgreSQL cursor (PR S3c).
-    #[allow(dead_code)] // the startup decision that reads it is PR S3c
+    #[allow(dead_code)] // PR S3c's startup decision is the wiring that reads this accessor
     pub(crate) fn start(&self) -> u64 {
         self.start
     }
