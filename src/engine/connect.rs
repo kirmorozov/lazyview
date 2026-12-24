@@ -144,7 +144,7 @@ pub(super) async fn connect_meta_wait(
     shutdown: &mut watch::Receiver<bool>,
     lock_wait_s: u64,
 ) -> Result<Option<MetaStore>> {
-    let dsn = match opts {
+    let endpoint = match opts {
         target::Opts::Mysql(o) => {
             return Ok(connect_wait(o, what, metrics, shutdown, lock_wait_s)
                 .await?
@@ -163,10 +163,10 @@ pub(super) async fn connect_meta_wait(
         {
             Ok(m) => return Ok(Some(m)),
             Err(e) if is_tls_error(&e) || pg_refused(&e) => {
-                return Err(e.context(format!("connecting to {what} at {dsn}")))
+                return Err(e.context(format!("connecting to {what} at {endpoint}")))
             }
             Err(e) => warn!(
-                "waiting for {what} at {dsn}: {}; retrying in {:?}",
+                "waiting for {what} at {endpoint}: {}; retrying in {:?}",
                 e.root_cause(),
                 supervisor::Policy::CONNECT.cap
             ),
