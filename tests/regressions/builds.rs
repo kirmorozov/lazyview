@@ -573,12 +573,9 @@ impl SwapGate {
                 let mut c = db.conn().await?;
                 let ids = session_ids(&mut c, filter).await?;
                 for id in &ids {
-                    if let Err(e) = exec(&mut c, &format!("KILL {id}")).await {
-                        // 1094 (unknown thread): the server dropped the session meanwhile.
-                        if server_code(&e) != Some(1094) {
-                            return Err(e);
-                        }
-                    }
+                    // A session can end between the listing and the KILL; only 1094 means it is
+                    // already gone, and every other error still fails the wait.
+                    kill_session(&mut c, id).await?;
                 }
                 c.disconnect().await.ok();
                 Ok(ids.is_empty())
