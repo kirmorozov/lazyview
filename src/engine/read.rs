@@ -15,7 +15,7 @@ use crate::source;
 use crate::target;
 use anyhow::{anyhow, bail, Result};
 use mysql_async::{Conn, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use tracing::{debug, info, warn};
 
 impl ReadRole {
@@ -749,6 +749,13 @@ pub(super) trait Reads {
     fn snapshot(&mut self) -> PosFut<'_>;
     /// The chunk bound of the lookup statements (`Config::query_chunk`).
     fn query_chunk(&self) -> usize;
+    /// Whether the lookbacks this reader is handed are the ones its versions' routes mark when a
+    /// hop's chain changes ([`Lookback::chain_changed`]): only then are hop answers kept and
+    /// served (#330). A catch-up task runs beside the loop that feeds those marks: it does
+    /// neither, and asks the source as before.
+    fn keeps_hop_answers(&self) -> bool {
+        false
+    }
 }
 
 impl Reads for Engine {
@@ -794,6 +801,12 @@ impl Reads for Engine {
     fn query_chunk(&self) -> usize {
         self.cfg.query_chunk
     }
+
+    /// The loop feeds every row event of a version's tables through `mark_any` before its next
+    /// lookups, so the answers its lookbacks keep are told of each chain change in time.
+    fn keeps_hop_answers(&self) -> bool {
+        true
+    }
 }
 
 /// The aliases whose changed rows are looked up by their images alone, joined with the other tables:
@@ -810,7 +823,9 @@ pub(super) fn plain_lookups(plan: &ViewPlan) -> impl Iterator<Item = usize> + '_
 /// The lookups of one refresh (see [`Engine::lookups`]: when each kind is asked, and why the
 /// materialized read is chunked and never a rebuild): the lineage lookups of the aliases that
 /// have them, then the combinations of the plain aliases' images over the lookback, then the
-/// bookkeeping that lets the next flush trust this one's snapshot.
+/// bookkeeping that lets the next flush trust this one's snapshot. Where the reader keeps hop
+/// answers ([`Reads::keeps_hop_answers`]), an alias whose units come through a hop takes them
+/// from the version's answers instead of a statement over its images ([`hop_lookup`], #330).
 pub(super) async fn lookups<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
@@ -824,9 +839,26 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
     boundary: &Position,
 ) -> Result<()> {
     let fresh = |a: usize| images.get(a).is_some_and(|s| !s.is_empty());
+    let keeps = r.keeps_hop_answers();
     for a in (0..plan.aliases.len()).filter(|&a| fresh(a)) {
         if plan.lineage_of(a).is_some() {
-            lineage_lookup(r, plan, layout, a, &images[a], targets, table, units).await?;
+            // The old rows always come from the materialized table; the current ones from the
+            // hop's answers when the alias has a hop, else from the source by the lineage key.
+            let served = keeps
+                && recent.hop_answers(plan).hop(a).is_some()
+                && hop_lookup(r, plan, recent, a, &images[a], units).await?;
+            let current = !served;
+            lineage_lookup(
+                r,
+                plan,
+                layout,
+                a,
+                &images[a],
+                (targets, table),
+                current,
+                units,
+            )
+            .await?;
         }
     }
     let plain: Vec<usize> = plain_lookups(plan).collect();
@@ -834,7 +866,12 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
         // One statement per fresh alias, and the single-alias path neither remembers nor prunes:
         // there is no combination whose visibility a snapshot would have to cover.
         for &a in plain.iter().filter(|&&a| fresh(a)) {
-            lookup(r, plan, &[(a, &images[a])], units).await?;
+            let served = keeps
+                && recent.hop_answers(plan).hop(a).is_some()
+                && hop_lookup(r, plan, recent, a, &images[a], units).await?;
+            if !served {
+                lookup(r, plan, &[(a, &images[a])], units).await?;
+            }
         }
         return Ok(());
     }
@@ -984,15 +1021,16 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
 }
 
 /// Lineage lookup of alias `alias` on any [`Reads`]: the materialized rows that hold the old keys
-/// and the current source rows that hold them (see [`Engine::lineage_lookup`]).
+/// and, with `current`, the current source rows that hold them (see [`Engine::lineage_lookup`];
+/// without it the hop answers give those, [`hop_lookup`]).
 pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
     layout: &Layout,
     alias: usize,
     keys: &KeySet,
-    targets: &[String],
-    table: &str,
+    (targets, table): (&[String], &str),
+    current: bool,
     units: &mut UnitSet,
 ) -> Result<()> {
     let k = plan
@@ -1020,12 +1058,59 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
             )
             .await?;
         units_add_rows(units, rows);
-        // New rows: the current rows that contain them.
-        let (f, p) = chunk.filter(&k.exprs);
-        let rows = r.source(plan.key_lookup_sql(&f), p).await?;
-        units_add_source_rows(units, rows);
+        if current {
+            // New rows: the current rows that contain them.
+            let (f, p) = chunk.filter(&k.exprs);
+            let rows = r.source(plan.key_lookup_sql(&f), p).await?;
+            units_add_source_rows(units, rows);
+        }
     }
     Ok(())
+}
+
+/// The units of `alias`'s changed rows from the version's hop answers (#330): each image's link
+/// value served from the answer kept for it, and the links no answer is kept for asked together,
+/// one statement per chunk of `query_chunk` links, over the hop's chain tables alone
+/// ([`crate::exec::Dedup::hop_sql`], the dedup core's statement). The answers to those are kept
+/// for the next change ([`crate::lookback::HopAnswers::answer`]). `false`: an image carries no
+/// such link (the plan says never) and nothing was asked; the caller's own statement answers.
+///
+/// Cost: per image, one projection of its link columns into a reused buffer and one hash lookup;
+/// a settled repeat change of the same link values runs no statement. Only the misses allocate
+/// (their link, once each).
+async fn hop_lookup<R: Reads + ?Sized>(
+    r: &mut R,
+    plan: &ViewPlan,
+    recent: &mut Lookback,
+    alias: usize,
+    images: &KeySet,
+    units: &mut UnitSet,
+) -> Result<bool> {
+    let answers = recent.hop_answers(plan);
+    let mut link: Vec<Datum> = Vec::new();
+    let mut missing: HashSet<Key> = HashSet::new();
+    for image in images {
+        match answers.serve(alias, image, &mut link, units) {
+            Some(true) => {}
+            Some(false) => {
+                missing.insert(link.as_slice().into());
+            }
+            None => return Ok(false),
+        }
+    }
+    let missing: Vec<Key> = missing.into_iter().collect();
+    for chunk in missing.chunks(r.query_chunk().max(1)) {
+        let answers = recent.hop_answers(plan);
+        let Some(hop) = answers.hop(alias) else {
+            bail!("internal: alias {alias} of `{}` lost its hop", plan.name);
+        };
+        let (sql, params) = crate::exec::Dedup::hop_sql(hop, chunk);
+        let partner = hop.partner.len();
+        let rows = r.source(sql, params).await?;
+        let pairs = crate::exec::HopStatement::rows(chunk, partner, rows);
+        recent.hop_answers(plan).answer(alias, chunk, pairs, units);
+    }
+    Ok(true)
 }
 
 /// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk

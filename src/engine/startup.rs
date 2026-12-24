@@ -691,6 +691,7 @@ impl Engine {
         // (R-01, budget PR M4): the counter and stop-keep at the put/child/parent call sites of
         // `crate::accumulate` read it as one relaxed load per keep, never resolve anything.
         crate::accumulate::set_cascade_budget(cfg.mem.cascade_hold_bytes as u64);
+        crate::lookback::set_hop_budget(cfg.mem.hop_hold_bytes as u64);
         // The XA pot's bound travels with them (review R-01 / R-7.2, PR #588): the shared `xa` kind
         // publishes the bound it enforces next to the bytes it holds, and the two are written from
         // this one call, so `/metrics` cannot show an operator a budget the engine does not apply.

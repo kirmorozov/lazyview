@@ -3236,10 +3236,20 @@ impl Engine {
         Ok(())
     }
 
-    /// Routes that need no row image: any row marks the version stale.
+    /// What a row event of the routed table means before any row is read: an `Any` route marks
+    /// its version stale, and a route of a table a kept hop answer depends on (`RouteT::hops`)
+    /// tells that version's answers they are stale (#330). Called once per rows event, ahead of
+    /// every way its rows may go (fed, staged for XA, refused as unreadable or short): a version
+    /// without hops pays one flag test per route.
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
-        for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
-            if let Some((plan, d, s)) = self.version_of(*r) {
+        for r in route.iter().filter(|r| r.hops || r.kind == RouteKind::Any) {
+            if let Some((plan, d, s, recent)) = self.version_parts(*r) {
+                if r.hops {
+                    recent.chain_changed();
+                }
+                if r.kind != RouteKind::Any {
+                    continue;
+                }
                 if plan.is_incremental() {
                     d.rebuild = true;
                 } else {
@@ -3624,6 +3634,7 @@ impl Engine {
                 slot,
                 next,
                 kind: RouteKind::Any,
+                hops: false,
             }) else {
                 continue;
             };

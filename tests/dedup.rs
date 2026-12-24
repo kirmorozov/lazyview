@@ -264,11 +264,7 @@ fn dedup_hop_cache_scale() {
         ctx.log(format!(
             "hop links {items}: lookup_queries through the world={} | repeat change \
              lookup_queries={} images_marked={} ids_marked={} entities_updated={}",
-            s0.lookup_queries,
-            d.lookup_queries,
-            d.images_marked,
-            d.ids_marked,
-            d.entities_updated
+            s0.lookup_queries, d.lookup_queries, d.images_marked, d.ids_marked, d.entities_updated
         ));
         ensure!(
             d.lookup_queries == 0,

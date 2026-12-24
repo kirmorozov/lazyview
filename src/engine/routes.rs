@@ -149,6 +149,18 @@ impl Engine {
         // and swap) needs the version's freshly built one moved in too. A cache that still
         // seeds keeps its target held (fed nothing) until its install/drain delivers it.
         self.move_core_caches(&synced);
+        // A version's hop answers are good only while its routes tell it of every change of a
+        // chain table (#330, `RouteT::hops`). A rebuild may change what feeds a version (a swap,
+        // a re-plan, the core taking its rows or giving them back), so they start over. Rebuilds
+        // follow DDL, swaps and target changes, never a row event.
+        for s in &mut self.slots {
+            if let Some(l) = s.live.as_mut() {
+                l.recent.drop_hops();
+            }
+            if let Some(n) = s.next.as_mut() {
+                n.recent.drop_hops();
+            }
+        }
         let mut routes: HashMap<TableRef, Vec<RouteT>> = HashMap::new();
         // Short-image guards (review C-02) built with the routes: `units` of a table's
         // accumulator is pushed exactly where its `routes` entry is, keeping them aligned.
@@ -190,16 +202,23 @@ impl Engine {
                     // and seeds the map afresh).
                     stolen_cache.push(si);
                 }
+                // The tables whose rows change what this version's kept hop answers name: each of
+                // their routes carries the mark (`mark_any` reads it per event).
+                let chain = if plan.is_incremental() {
+                    crate::lookback::hop_chain_tables(plan)
+                } else {
+                    std::collections::HashSet::new()
+                };
                 if plan.is_incremental() || matches!(plan.mode, Mode::Global) {
                     for (ai, a) in plan.aliases.iter().enumerate() {
-                        routes
-                            .entry((a.table.schema.clone(), a.table.name.clone()))
-                            .or_default()
-                            .push(RouteT {
-                                slot: si,
-                                next,
-                                kind: RouteKind::Alias(ai),
-                            });
+                        let t = (a.table.schema.clone(), a.table.name.clone());
+                        let hops = chain.contains(&t);
+                        routes.entry(t).or_default().push(RouteT {
+                            slot: si,
+                            next,
+                            kind: RouteKind::Alias(ai),
+                            hops,
+                        });
                         let nd = needs
                             .entry((a.table.schema.clone(), a.table.name.clone()))
                             .or_default();
@@ -233,6 +252,7 @@ impl Engine {
                             slot: si,
                             next,
                             kind,
+                            hops: chain.contains(t),
                         });
                         // A whole-view route reads no unit out of an image.
                         nd.units.push(None);
@@ -240,14 +260,14 @@ impl Engine {
                 }
                 // (A traced cascade is found through the parent's alias route.)
                 for (ci, c) in plan.cascades.iter().enumerate().filter(|(_, c)| !c.traced) {
-                    routes
-                        .entry((c.parent.schema.clone(), c.parent.name.clone()))
-                        .or_default()
-                        .push(RouteT {
-                            slot: si,
-                            next,
-                            kind: RouteKind::Cascade(ci),
-                        });
+                    let t = (c.parent.schema.clone(), c.parent.name.clone());
+                    let hops = chain.contains(&t);
+                    routes.entry(t).or_default().push(RouteT {
+                        slot: si,
+                        next,
+                        kind: RouteKind::Cascade(ci),
+                        hops,
+                    });
                     let nd = needs
                         .entry((c.parent.schema.clone(), c.parent.name.clone()))
                         .or_default();
@@ -268,6 +288,7 @@ impl Engine {
                         slot: si,
                         next,
                         kind: RouteKind::MapChild(ci),
+                        hops: chain.contains(&c.child),
                     });
                     let nd = needs.entry(c.child.clone()).or_default();
                     nd.read_shape(&c.child_table.columns);
