@@ -359,16 +359,10 @@ pub(crate) fn unescape_generation_expression(text: &str) -> String {
     text.to_string()
 }
 
-/// How a JSON value binds as a parameter on MariaDB: it has no JSON cast type, so the JSON
-/// text binds as a plain string (the MySQL family's answer, the cast, is in `mysql.rs`).
-pub(crate) fn json_param() -> String {
-    "?".to_string()
-}
-
 /// The collation `CAST(... AS CHAR CHARACTER SET charset)` yields on a MariaDB server: its
 /// `character_set_collations` variable (a charset -> collation map) overrides the charset
 /// default, and asking the server carries that override into the answer. None if unknown. Asked in
-/// the shape [`crate::catalog::TEXT_PARAM_PREFIX`] binds a string in, so the answer is the collation
+/// the shape [`crate::dialect::param::MYSQL_TEXT_PREFIX`] binds a string in, so the answer is the collation
 /// a bound value of this charset really carries.
 pub(crate) async fn default_collation(conn: &mut Conn, charset: &str) -> Result<Option<String>> {
     if charset.is_empty()

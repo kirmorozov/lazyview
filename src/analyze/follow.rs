@@ -198,17 +198,27 @@ fn changed(v: &ViewPlan, a: usize) -> TableFactor {
 /// How each alias's image columns are bound. Without the column's collation when the definition has
 /// a COLLATE of its own: two explicit ones are an error ("Illegal mix of collations", 1267). Then
 /// the view's decides, and the charset's default, its coarsest, can name a unit too many but never
-/// miss one.
+/// miss one. Each parameter is the column's semantic leaf ([`crate::catalog::Param`]) written in
+/// the statements' family, once, here at planning ([`statement_param`]).
 fn params(v: &ViewPlan) -> Vec<Vec<String>> {
     let bound = |c: &crate::catalog::Column| match v.has_explicit_collate {
-        true => c.param_without_collate().to_string(),
-        false => c.param.clone(),
+        true => statement_param(&c.param_without_collate()),
+        false => statement_param(&c.param),
     };
     let of = |a: &AliasPlan| {
         let cols = a.image_cols.iter();
         cols.map(|&c| bound(&a.table.columns[c])).collect()
     };
     v.aliases.iter().map(of).collect()
+}
+
+/// A column's parameter as the plan's statements hold it. The statements of a plan are the MySQL
+/// family's text today, the tree of each printed with that family's quoting: a PostgreSQL plan's
+/// statements are rewritten for its server ([`crate::dialect::rewrite`]) and numbered at fill by
+/// clean AST B2, and a PostgreSQL source refuses a build until then
+/// (`crate::engine::build`'s `refuse_postgres_at_build`).
+fn statement_param(p: &crate::catalog::Param) -> String {
+    p.mysql().into_owned()
 }
 
 /// The table of alias `a` under its name.
@@ -419,7 +429,12 @@ impl Derivation {
         let cols: Vec<usize> = derive_cols(t, targets).collect();
         let (mut names, mut params): (Vec<Ident>, Vec<String>) = cols
             .iter()
-            .map(|&k| (qident(&t.columns[k].name), t.columns[k].param.clone()))
+            .map(|&k| {
+                (
+                    qident(&t.columns[k].name),
+                    statement_param(&t.columns[k].param),
+                )
+            })
             .unzip();
         if cols.is_empty() {
             // A constant expression reads no column: one literal stands for each row.

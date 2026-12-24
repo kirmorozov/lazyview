@@ -182,6 +182,161 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
     out
 }
 
+/// Every placeholder of every statement a flush sends has its value: over the whole corpus, each
+/// statement holds exactly as many `?` as its production binder gives it values (counted as the
+/// MySQL family's tokenizer reads the text, so a `?` inside a string or a name is none), and a
+/// statement sent without values holds none. A template's place that reached the text unfilled
+/// (#989's hop: the key filter's `?` of the plan dump sent as SQL) fails here.
+#[test]
+fn every_placeholder_has_its_value() {
+    let mut tables = Tables::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for st in SCRIPT.lines().filter(|l| !l.starts_with("-- ")) {
+        if st.starts_with("CREATE TABLE") {
+            let t = table(st);
+            tables.insert((t.schema.clone(), t.name.clone()), Arc::new(t));
+        } else if st.starts_with("CREATE") {
+            let Ok(p) = planned(st, &tables) else {
+                continue;
+            };
+            for (kind, sql, values) in sends(&p) {
+                let tokens = crate::dialect::tokenize(crate::dialect::Family::Mysql, &sql)
+                    .unwrap_or_else(|| panic!("{kind} does not tokenize: {sql}"));
+                let marks = tokens
+                    .iter()
+                    .filter(|t| matches!(&t.token, sqlparser::tokenizer::Token::Placeholder(m) if m == "?"))
+                    .count();
+                assert_eq!(marks, values, "{kind} of `{st}`: {sql}");
+                *seen.entry(kind).or_default() += usize::from(values > 0);
+            }
+        }
+    }
+    for kind in [
+        "refresh",
+        "chunk-units",
+        "partial",
+        "keys",
+        "lookup",
+        "combination",
+        "derive",
+        "hop",
+    ] {
+        assert!(
+            seen.get(kind).is_some_and(|&n| n > 0),
+            "no {kind} with values: {seen:?}"
+        );
+    }
+}
+
+/// Every statement a flush sends for `p`, with the number of values its production binder gives
+/// it: the filters' parameters, a lookup run's, a derivation's (`Derivation::params`), a hop's.
+fn sends(p: &ViewPlan) -> Vec<(&'static str, String, usize)> {
+    let mut out = Vec::new();
+    if matches!(p.mode, Mode::Full(_)) {
+        out.extend(p.full_select.clone().map(|s| ("full", s, 0)));
+        return out;
+    }
+    for ty in ["int", "timestamp", "json"] {
+        let l = layout(p, ty);
+        out.push(("build", l.source_sql(None), 0));
+        for c in chunks(p.unit_exprs.len()) {
+            let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
+            out.push(("refresh", l.source_sql(Some(&f)), ps.len()));
+            if mv::streamable(p, &l).is_ok() {
+                let (sql, ps) = mv::chunk_units_sql(p, &l, &c);
+                out.push(("chunk-units", sql, ps.len()));
+            }
+        }
+        for set in &p.partial.sets {
+            for c in chunks(set.len()) {
+                let c = UnitChunk::Partial(set.clone(), Box::new(c));
+                let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
+                out.push(("partial", l.source_sql(Some(&f)), ps.len()));
+            }
+        }
+        if let Ok((sql, _)) = mv::units_sql(p, &l) {
+            out.push(("units", sql, 0));
+        }
+    }
+    for k in &p.lineage {
+        for c in chunks(k.exprs.len()) {
+            let (f, ps) = c.filter(&k.exprs);
+            out.push(("keys", p.key_lookup_sql(&f), ps.len()));
+        }
+    }
+    for x in &p.presence {
+        out.push(("presence", p.key_lookup_sql(&x.holds(&Datum::Int(7))), 0));
+    }
+    let plain: Vec<usize> = (0..p.aliases.len())
+        .filter(|&a| {
+            let t = &p.aliases[a];
+            t.direct_unit.is_none()
+                && p.lineage_of(a).is_none()
+                && p.partial_of(a).is_none()
+                && !t.image_cols.is_empty()
+                && (t.semi.is_some() || t.pos.0 != usize::MAX)
+        })
+        .collect();
+    for rows in [1i64, 3] {
+        let images: Vec<KeySet> = p
+            .aliases
+            .iter()
+            .map(|t| {
+                (0..rows)
+                    .map(|r| {
+                        (0..t.image_cols.len())
+                            .map(|c| Datum::Int(10 * r + c as i64))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        for m in 1u32..1 << plain.len().min(ALL_WAYS) {
+            let kind = if m.count_ones() == 1 {
+                "lookup"
+            } else {
+                "combination"
+            };
+            let parts: Vec<_> = (plain.iter().enumerate())
+                .filter(|(b, _)| m >> b & 1 == 1)
+                .map(|(_, &a)| (a, &images[a]))
+                .collect();
+            for (sql, ps) in LookupRun::new(p, &parts, usize::MAX).unwrap() {
+                out.push((kind, sql, ps.len()));
+            }
+        }
+    }
+    for (site, d) in p.sql.derive.iter().enumerate() {
+        let (Some(Ok(d)), Some((t, _))) = (d, p.site(site)) else {
+            continue;
+        };
+        for n in [1i64, 3] {
+            let keys: Vec<Key> = (0..n)
+                .map(|r| d.cols.iter().map(|_| Datum::Int(r)).collect())
+                .collect();
+            out.push(("derive", d.sql(n as usize), d.params(t, keys.iter()).len()));
+        }
+    }
+    for o in AccessPlan::of(p).occurrences {
+        if let Path::Hop(hop) = o.path {
+            for d in [
+                |i| Datum::Int(i),
+                |i: i64| Datum::Bytes(i.to_string().into()),
+            ] {
+                let links: Vec<Key> = (0..2)
+                    .map(|i| (0..hop.partner.len()).map(|j| d(i + j as i64)).collect())
+                    .collect();
+                let (sql, ps) = Dedup::hop_sql(&hop, &links);
+                out.push(("hop", sql, ps.len()));
+            }
+        }
+    }
+    for c in &p.cascades {
+        out.extend(crate::cascade::seed_sql(c).map(|s| ("seed", s, 0)));
+    }
+    out
+}
+
 /// The lookups of the tables that are neither unit, lineage nor partial, in every combination.
 fn lookups(p: &ViewPlan, out: &mut Vec<(&'static str, String)>) {
     let plain: Vec<usize> = (0..p.aliases.len())

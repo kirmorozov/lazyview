@@ -25,9 +25,12 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::TokenWithSpan;
 
 pub mod mysql;
+pub mod param;
 pub mod postgres;
-pub(crate) mod rewrite;
+pub mod rewrite;
 pub mod text;
+
+pub use rewrite::Unsupported;
 
 /// The family of one server, source or target. The target module (`src/target/mod.rs`)
 /// re-exports this enum as its `Kind` and owns the host-side answers about it (the DSN rules,

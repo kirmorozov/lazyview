@@ -253,13 +253,33 @@ impl UnitChunk {
         exprs: &[String],
         kinds: &[UnitKind],
     ) -> (String, Vec<mysql_async::Value>) {
+        match self.filter_in(crate::dialect::Family::Mysql, exprs, kinds, 1) {
+            Ok(filter) => filter,
+            Err(_) => unreachable!("the MySQL family spells every key filter"),
+        }
+    }
+
+    /// [`Self::filter_typed`] in `family`'s SQL. The shape of the filter (ranges, `IN` lists, the
+    /// NULL parts) is the same on every family; its leaves are the family's: the parameter of a key
+    /// part ([`crate::dialect::param::write_key`], numbered from `first` where the family numbers
+    /// them), the NULL-safe equality ([`crate::dialect::param::null_safe_eq`]) and the TIMESTAMP
+    /// window ([`crate::dialect::param::local_time_window`]). `Err`: a key the family has no
+    /// certain way to match, named. Writes text only: no tokenizing, parsing or tree walk.
+    pub(crate) fn filter_in(
+        &self,
+        family: crate::dialect::Family,
+        exprs: &[String],
+        kinds: &[UnitKind],
+        first: usize,
+    ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
+        use crate::dialect::param::{local_time_window, null_safe_eq, write_key};
         if let UnitChunk::Partial(at, c) = self {
             let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
             let kinds: Vec<UnitKind> = at
                 .iter()
                 .map(|&u| kinds.get(u).copied().unwrap_or_default())
                 .collect();
-            return c.filter_typed(&exprs, &kinds);
+            return c.filter_in(family, &exprs, &kinds, first);
         }
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
         let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
@@ -267,10 +287,11 @@ impl UnitChunk {
             kind(i) == UnitKind::Timestamp
                 && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
         };
-        // Parameter placeholder for a key of unit `i`.
-        let param = |i: usize| match kind(i) {
-            UnitKind::Json => "CAST(? AS JSON)",
-            _ => "?",
+        // The parameter of a key part of unit `i`, and the number of the next one.
+        let mut next = first;
+        let param = |out: &mut String, i: usize, next: &mut usize| {
+            write_key(family, kind(i) == UnitKind::Json, *next, out);
+            *next += 1;
         };
         match self {
             UnitChunk::Ints(v) => {
@@ -293,7 +314,7 @@ impl UnitChunk {
                 if !singles.is_empty() {
                     parts.push(format!("{e} IN ({})", singles.join(",")));
                 }
-                (or_join(parts), Vec::new())
+                Ok((or_join(parts), Vec::new()))
             }
             UnitChunk::Keys(keys) => {
                 let mut params = Vec::new();
@@ -306,19 +327,31 @@ impl UnitChunk {
                         .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
                 });
                 if !plain.is_empty() {
-                    let holders: Vec<&str> = (0..exprs.len()).map(param).collect();
-                    let tuple = if exprs.len() == 1 {
-                        holders[0].to_string()
-                    } else {
-                        format!("({})", holders.join(","))
-                    };
                     let lhs = if exprs.len() == 1 {
                         exprs[0].clone()
                     } else {
                         format!("({})", exprs.join(", "))
                     };
-                    let items: Vec<String> = plain.iter().map(|_| tuple.clone()).collect();
-                    parts.push(format!("{lhs} IN ({})", items.join(",")));
+                    // `?` / `(?,?)` per key, comma-separated.
+                    let mut items = String::with_capacity(plain.len() * (2 * exprs.len() + 2));
+                    for j in 0..plain.len() {
+                        if j > 0 {
+                            items.push(',');
+                        }
+                        if exprs.len() > 1 {
+                            items.push('(');
+                        }
+                        for i in 0..exprs.len() {
+                            if i > 0 {
+                                items.push(',');
+                            }
+                            param(&mut items, i, &mut next);
+                        }
+                        if exprs.len() > 1 {
+                            items.push(')');
+                        }
+                    }
+                    parts.push(format!("{lhs} IN ({items})"));
                     for k in &plain {
                         params.extend(k.iter().map(Datum::to_value));
                     }
@@ -332,23 +365,106 @@ impl UnitChunk {
                             // lookup and miss the other NULL rows.
                             conj.push(format!("{e} IS NULL"));
                         } else if local(i, d) {
+                            // The MySQL family's form: the window is refused on any other.
+                            local_time_window(family)?;
                             conj.push(format!(
                                 "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
                                  AND CAST({e} AS DATETIME(6)) = ?"
                             ));
+                            next += 3;
                             params.extend([d.to_value(), d.to_value(), d.to_value()]);
                         } else {
-                            conj.push(format!("{e} <=> {}", param(i)));
+                            let eq = null_safe_eq(family);
+                            let mut c = String::with_capacity(e.len() + eq.len() + 16);
+                            c.push_str(e);
+                            c.push_str(eq);
+                            param(&mut c, i, &mut next);
+                            conj.push(c);
                             params.push(d.to_value());
                         }
                     }
                     parts.push(format!("({})", conj.join(" AND ")));
                 }
-                (or_join(parts), params)
+                Ok((or_join(parts), params))
             }
             UnitChunk::Partial(..) => unreachable!("rendered above"),
         }
     }
+}
+
+/// The key filter as it was written before its leaves became the dialect's (main at d77618f1, the
+/// MySQL family only): what [`UnitChunk::filter_in`] must equal byte for byte, and allocate no more
+/// than, in `key_filter_allocates_no_more_than_before`.
+#[cfg(test)]
+fn filter_before(
+    c: &UnitChunk,
+    exprs: &[String],
+    kinds: &[UnitKind],
+) -> (String, Vec<mysql_async::Value>) {
+    if let UnitChunk::Partial(at, c) = c {
+        let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
+        let kinds: Vec<UnitKind> = at
+            .iter()
+            .map(|&u| kinds.get(u).copied().unwrap_or_default())
+            .collect();
+        return filter_before(c, &exprs, &kinds);
+    }
+    let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
+    let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
+    let local = |i: usize, d: &Datum| {
+        kind(i) == UnitKind::Timestamp && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+    };
+    let param = |i: usize| match kind(i) {
+        UnitKind::Json => "CAST(? AS JSON)",
+        _ => "?",
+    };
+    let UnitChunk::Keys(keys) = c else {
+        unreachable!("the counted scenarios are key chunks")
+    };
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    let (null_safe, plain): (Vec<&Key>, Vec<&Key>) = keys.iter().partition(|k| {
+        k.iter()
+            .enumerate()
+            .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
+    });
+    if !plain.is_empty() {
+        let holders: Vec<&str> = (0..exprs.len()).map(param).collect();
+        let tuple = if exprs.len() == 1 {
+            holders[0].to_string()
+        } else {
+            format!("({})", holders.join(","))
+        };
+        let lhs = if exprs.len() == 1 {
+            exprs[0].clone()
+        } else {
+            format!("({})", exprs.join(", "))
+        };
+        let items: Vec<String> = plain.iter().map(|_| tuple.clone()).collect();
+        parts.push(format!("{lhs} IN ({})", items.join(",")));
+        for k in &plain {
+            params.extend(k.iter().map(Datum::to_value));
+        }
+    }
+    for k in null_safe {
+        let mut conj = Vec::with_capacity(exprs.len());
+        for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
+            if matches!(d, Datum::Null) {
+                conj.push(format!("{e} IS NULL"));
+            } else if local(i, d) {
+                conj.push(format!(
+                    "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
+                     AND CAST({e} AS DATETIME(6)) = ?"
+                ));
+                params.extend([d.to_value(), d.to_value(), d.to_value()]);
+            } else {
+                conj.push(format!("{e} <=> {}", param(i)));
+                params.push(d.to_value());
+            }
+        }
+        parts.push(format!("({})", conj.join(" AND ")));
+    }
+    (or_join(parts), params)
 }
 
 fn or_join(parts: Vec<String>) -> String {
@@ -5200,6 +5316,51 @@ mod tests {
         }
     }
 
+    /// The key filter of a flush (once per chunk, never per event) writes the same text and
+    /// parameters as before its leaves became the dialect's, with no more allocations: counted on
+    /// this thread for plain, JSON, NULL, TIME and TIMESTAMP keys of one and of three columns.
+    #[test]
+    fn key_filter_allocates_no_more_than_before() {
+        let one = |i: i64| -> Key { vec![Datum::Int(i)].into() };
+        let three = |d: Datum| -> Key { vec![Datum::Int(1), d, Datum::Int(3)].into() };
+        let ts = Datum::Date(2024, 11, 3, 1, 30, 0, 0);
+        let cases: Vec<(UnitChunk, Vec<String>, Vec<UnitKind>)> = vec![
+            (
+                UnitChunk::Keys((0..40).map(one).collect()),
+                vec!["a".into()],
+                vec![],
+            ),
+            (
+                UnitChunk::Keys((0..40).map(one).collect()),
+                vec!["doc".into()],
+                vec![UnitKind::Json],
+            ),
+            (
+                UnitChunk::Keys(vec![
+                    three(Datum::Int(2)),
+                    three(Datum::Null),
+                    three(Datum::Time(false, 0, 1, 2, 3, 0)),
+                    three(ts.clone()),
+                    three(Datum::Int(5)),
+                ]),
+                vec!["a".into(), "t".into(), "c OR d".into()],
+                vec![UnitKind::Plain, UnitKind::Timestamp],
+            ),
+        ];
+        for (c, exprs, kinds) in &cases {
+            let _ = (c.filter_typed(exprs, kinds), filter_before(c, exprs, kinds));
+            let (now, after) = crate::alloc_measure::count(|| c.filter_typed(exprs, kinds));
+            let (was, before) = crate::alloc_measure::count(|| filter_before(c, exprs, kinds));
+            assert_eq!(now, was, "the same filter, byte for byte");
+            crate::alloc_measure::report("key filter", after, &format!("{before} before"));
+            assert!(
+                after <= before,
+                "{after} allocations, {before} before: {}",
+                now.0
+            );
+        }
+    }
+
     #[test]
     fn int_filters_use_ranges() {
         let (f, p) = ints(&[1, 2, 3, 4, 5, 9, 11, 12]).filter(&["u".into()]);
@@ -7151,7 +7312,7 @@ mod tests {
         let dv = Derivation::of(t, &[6], p.family).unwrap();
         assert_eq!(dv.cols, vec![0]);
         let sql = dv.sql(2);
-        let ph = &t.columns[0].param;
+        let ph = t.columns[0].param.mysql();
         assert!(
             sql.starts_with("SELECT ")
                 && sql.contains("`_lv_d`.`a` + 2")
@@ -7190,7 +7351,7 @@ mod tests {
         let p = shifted_plan("CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM t GROUP BY s");
         let t = &p.aliases[0].table;
         let dv = Derivation::of(t, &[6], p.family).unwrap();
-        let ph = &t.columns[0].param;
+        let ph = t.columns[0].param.mysql();
         let sql = dv.sql(1);
         assert!(
             sql.ends_with(&format!(
@@ -7254,7 +7415,8 @@ mod tests {
                 && sql.contains("`_lv_d`.`a` + 2")
                 && sql.ends_with(&format!(
                     "(SELECT {} AS `a` UNION ALL SELECT {}) AS `_lv_d`",
-                    a.table.columns[0].param, a.table.columns[0].param
+                    a.table.columns[0].param.mysql(),
+                    a.table.columns[0].param.mysql()
                 )),
             "the image over (a, s): {sql}"
         );
