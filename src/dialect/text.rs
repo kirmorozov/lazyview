@@ -19,6 +19,8 @@ const MARK: char = '\u{E000}';
 enum Place {
     /// The key filter.
     Keys,
+    /// The number of a branch, where one statement holds several.
+    Nth,
     /// The parameter of column `1` in a row of the rows `0`.
     Param(usize, usize),
     /// The second and every further row of the rows `0`.
@@ -29,6 +31,7 @@ impl Place {
     fn node(self) -> Expr {
         let name = match self {
             Place::Keys => "keys".to_string(),
+            Place::Nth => "nth".to_string(),
             Place::Param(at, col) => format!("param {at} {col}"),
             Place::More(at) => format!("more {at}"),
         };
@@ -41,6 +44,7 @@ impl Place {
         let mut number = || words.next()?.parse().ok();
         match kind {
             "keys" => Some(Place::Keys),
+            "nth" => Some(Place::Nth),
             "param" => Some(Place::Param(number()?, number()?)),
             "more" => Some(Place::More(number()?)),
             _ => None,
@@ -51,6 +55,11 @@ impl Place {
 /// Where the key filter of a flush goes.
 pub(crate) fn keys_place() -> Expr {
     Place::Keys.node()
+}
+
+/// Where the number of a branch goes, also inside a name.
+pub(crate) fn nth_place() -> Expr {
+    Place::Nth.node()
 }
 
 /// The changed rows `at` as a derived table: one row of parameters under the names `cols`, and the
@@ -187,6 +196,7 @@ pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) ->
                 continue;
             }
             Place::Keys => Piece::Keys,
+            Place::Nth => Piece::Nth,
             Place::More(at) => {
                 // (`rows` puts the place right behind it.)
                 sql.truncate(sql.len() - MORE.len());
@@ -205,6 +215,7 @@ pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) ->
 enum Piece {
     Sql(String),
     Keys,
+    Nth,
     /// One further row of the rows `0`.
     More(usize, String),
 }
@@ -233,11 +244,40 @@ impl Template {
     }
 
     /// [`Self::fill`], appended to `out`.
+    ///
+    /// Cost (guard R3), derivation path (`Derivation::sql` -> `fill`): once per derive chunk,
+    /// `fill` allocates/grows the SQL String and `write` -> `branch` walks the S fixed template
+    /// pieces. The derivation's `Piece::More` evaluates n once and emits N = max(n, 2) - 1 copies
+    /// of its row, so the work and appended text are O(S + N * row width), with n = r <= per
+    /// (query_chunk and MAX_FILTER_PARAMS / the plan-time derivation column count). It binds no
+    /// parameters and issues no query itself. The hop caller uses [`Self::branch`] directly; its
+    /// per-branch work, allocations and collection bounds are stated there.
     pub(crate) fn write(&self, out: &mut String, keys: &str, n: impl Fn(usize) -> usize) {
+        self.branch(out, 0, keys, n);
+    }
+
+    /// [`Self::write`] for branch `nth` of a statement that holds several.
+    ///
+    /// Cost (guard R3): once per labelled hop link in `Dedup::hop_sql` (and once per derive chunk
+    /// through `write`), this walks S fixed template pieces and copies the key-filter text F.
+    /// F is bounded by the current link chunk and the plan-time partner columns; each `Piece::Nth`
+    /// allocates its small branch-number String, and each `Piece::More` appends max(n, 2) - 1
+    /// stored rows. Work and appended text are O(S + F + B + N * row width), where B is the total
+    /// branch-number text and N is the emitted row count; derivations bind n <= per and the hop
+    /// labelled path uses n = 1. It allocates no parameter Vec and issues no query; its caller
+    /// executes one source query for the completed statement.
+    pub(crate) fn branch(
+        &self,
+        out: &mut String,
+        nth: usize,
+        keys: &str,
+        n: impl Fn(usize) -> usize,
+    ) {
         for p in &self.0 {
             match p {
                 Piece::Sql(s) => out.push_str(s),
                 Piece::Keys => out.push_str(keys),
+                Piece::Nth => out.push_str(&nth.to_string()),
                 Piece::More(at, row) => {
                     // A one-row derived table of parameters is refused by the measured server
                     // quirk. Emit the first row twice when there is only one changed row.
@@ -248,9 +288,17 @@ impl Template {
         }
     }
 
-    /// The text of a statement without rows, its key filter `keys`.
-    pub(crate) fn with_keys(&self, keys: &str) -> String {
+    /// The text of a statement without rows, its key filter `keys`: how a reader sends it.
+    pub fn with_keys(&self, keys: &str) -> String {
         self.fill(keys, |_| 1)
+    }
+}
+
+/// The statement for logs and plan dumps, `?` marking the place of its key filter. That `?` is
+/// not a bound parameter: a reader sends [`Template::with_keys`], never this text.
+impl std::fmt::Display for Template {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.with_keys("?"))
     }
 }
 

@@ -304,7 +304,8 @@ fn targets_one_target_down() {
             for _ in 0..20 {
                 let ids = session_ids(&mut admin, &format!("DB = {}", q(&killer_db.name))).await?;
                 for id in ids {
-                    if exec(&mut admin, &format!("KILL {id}")).await.is_ok() {
+                    // An already-ended session is cleared, but any other KILL error fails.
+                    if kill_session(&mut admin, id).await? {
                         killed += 1;
                     }
                 }
