@@ -1107,6 +1107,9 @@ pub struct StateRow {
     pub definition_id: u64,
     pub hash: String,
     pub state: String,
+    /// The mode the row was last written under (`full` or `incremental`, `unknown` without a
+    /// plan): a start resumes no table its last run kept in `full` mode (`Engine::try_resume`).
+    pub mode: String,
     /// The table was created by lazyview (and may be replaced or dropped by it).
     pub managed: bool,
     /// The access plan EXPLAIN text written with the state (NULL before the column existed).
@@ -1143,52 +1146,43 @@ pub async fn load_state<'a>(
     }
 }
 
-/// The MySQL arm of [`load_state`].
+/// The MySQL arm of [`load_state`]. Read by column (13 of them: one more than a row tuple takes).
 async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
-    #[allow(clippy::type_complexity)]
-    let rows: Vec<(
-        String,
-        String,
-        u64,
-        String,
-        String,
-        i64,
-        Option<String>,
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = conn
+    let rows: Vec<mysql_async::Row> = conn
         .query(
-            "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, \
-             `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
+            "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `mode`, \
+             `managed`, `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
              CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR), \
              CAST(`carry_indexes` AS CHAR) \
              FROM `_lazyview_state`",
         )
         .await?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(n, t, id, hash, state, managed, access, served, pending, failed, built, carried)| {
-                state_row(
-                    n,
-                    t,
-                    id,
-                    hash,
-                    state,
-                    managed != 0,
-                    access,
-                    served,
-                    pending,
-                    failed,
-                    built,
-                    carried,
-                )
-            },
-        )
-        .collect())
+    fn col<T: FromValue>(r: &mut mysql_async::Row, i: usize) -> Result<T> {
+        match r.take_opt::<T, usize>(i) {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => anyhow::bail!("_lazyview_state column {i}: unexpected value {:?}", e.0),
+            None => anyhow::bail!("_lazyview_state column {i} is missing"),
+        }
+    }
+    rows.into_iter()
+        .map(|mut r| {
+            Ok(state_row(
+                col(&mut r, 0)?,
+                col(&mut r, 1)?,
+                col(&mut r, 2)?,
+                col(&mut r, 3)?,
+                col(&mut r, 4)?,
+                col(&mut r, 5)?,
+                col::<i64>(&mut r, 6)? != 0,
+                col(&mut r, 7)?,
+                col(&mut r, 8)?,
+                col(&mut r, 9)?,
+                col(&mut r, 10)?,
+                col(&mut r, 11)?,
+                col(&mut r, 12)?,
+            ))
+        })
+        .collect()
 }
 
 /// One `_lazyview_state` row as the engine sees it — the one mapping both families'
@@ -1201,6 +1195,7 @@ pub(crate) fn state_row(
     id: u64,
     hash: String,
     state: String,
+    mode: String,
     managed: bool,
     access: Option<String>,
     served: i64,
@@ -1219,6 +1214,7 @@ pub(crate) fn state_row(
             definition_id: id,
             hash,
             state,
+            mode,
             managed,
             access,
             rebuild_served: served.max(0) as u64,

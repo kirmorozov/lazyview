@@ -420,6 +420,9 @@ impl Engine {
             //
             // The floor needs no pin here (#507): every arm returns before `live_end`, so the
             // version keeps its `since` while its table misses the changes the rebuild answers.
+            // That `since` is the view's own floor (`/stats`); the engine's floor, the saved and
+            // reported position, leaves a maintained full-mode version's out: a start builds this
+            // table from a whole read instead of replaying it (`lag::engine_floor_skips`).
             // Only the swap of a whole build replaces that version, and the build's read shows
             // those changes; what came after the read travels in `n.dirty` with `n.since` and
             // becomes the new version's buffer and position. A partial build's swap keeps this

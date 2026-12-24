@@ -1126,7 +1126,10 @@ impl Metrics {
         record();
     }
 
-    /// Binlog position up to which every change has been applied to the views.
+    /// Binlog position up to which every change has been applied to the views kept incrementally
+    /// (the engine's floor): a full-mode view may still defer changes before it to its next
+    /// refresh slot, which its own `/stats` `since` shows, and every start rebuilds such a view
+    /// from a whole read instead of replaying them.
     pub fn applied(&self) -> Option<Position> {
         lock(&self.applied).clone()
     }

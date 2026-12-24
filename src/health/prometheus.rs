@@ -270,7 +270,7 @@ pub(super) fn prometheus(m: &Metrics, o: &Observed, s: &Settings) -> String {
     if let Some(p) = m.applied() {
         let _ = writeln!(
             out,
-            "# TYPE lazyview_applied_binlog_pos gauge\nlazyview_applied_binlog_pos{{file=\"{}\"}} {}",
+            "# HELP lazyview_applied_binlog_pos Binlog position every change before which is in every incrementally kept view (and the resume point follows); a full-mode view may defer changes before it until its next refresh (its /stats since), and every start rebuilds it from a whole read.\n# TYPE lazyview_applied_binlog_pos gauge\nlazyview_applied_binlog_pos{{file=\"{}\"}} {}",
             escape_label(&p.file),
             p.pos
         );

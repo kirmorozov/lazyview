@@ -867,14 +867,41 @@ impl FloorPin<'_> {
     }
 }
 
+/// Whose floor [`floor_pins_of`] enumerates the pins of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FloorOf {
+    /// The engine's: the saved and the reported position, and the witness of a stalled one. A
+    /// maintained full-mode version's own buffer is not in it ([`engine_floor_skips`]).
+    Engine,
+    /// One view's own: `/stats`' `since` ([`view_floor_of`]), every pin of the view.
+    View,
+}
+
+/// Whether the live version's own buffer (`since`) stays out of the ENGINE's floor: a maintained
+/// (not frozen) full-mode version. No start resumes such a table, every start builds it from a
+/// whole read (`Engine::load_slots`), so a restart needs none of the changes the version defers to
+/// its refresh slot replayed; holding the saved position for them only made every restart replay
+/// up to one `LAZYVIEW_FULL_REFRESH_MS` of the binlog for the incremental views. The view's own
+/// `since` still shows them ([`FloorOf::View`]).
+///
+/// Everything else of the view keeps holding the engine's floor: a frozen version (not maintained,
+/// its changes wait for a new version whose plan may resume), a stale table, a target's debt, the
+/// dedup core's buffer, a lookback and a build in flight. Cost: one flag and one tag compare per
+/// live version per floor walk, never per event.
+pub(super) fn engine_floor_skips(l: &Version) -> bool {
+    !l.frozen && matches!(l.plan.mode, Mode::Full(_))
+}
+
 /// Calls `visit` for every pin [`pending_floor_of` ]takes the minimum over, in the order the rule
 /// looks at them, without the rest of the engine. One enumeration on purpose: the reported floor,
 /// the saved floor and the witness of a stalled position can then never disagree about what holds
-/// the position back.
+/// the position back, and a view's own floor differs from the engine's in one pin alone
+/// ([`FloorOf`]).
 pub(super) fn floor_pins_of<'a>(
     slots: &'a [Slot],
     mut pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
     held: bool,
+    of: FloorOf,
     mut visit: impl FnMut(FloorPin<'a>, Cow<'a, Position>),
 ) {
     for s in slots.iter().filter(|s| s.error.is_none()) {
@@ -886,9 +913,16 @@ pub(super) fn floor_pins_of<'a>(
         // what readers see and the one a restart resumes on, and the changes it owes until the new
         // version swaps are kept in memory alone, so the save waits for them too (C1, #345 #319).
         // `Version::since`'s own contract — "the saved and the reported position never pass it" —
-        // never asked whether the version was frozen.
+        // never asked whether the version was frozen. The one buffer the engine's floor leaves
+        // out is a maintained full-mode version's ([`engine_floor_skips`]): a restart resumes no
+        // such table, it builds it from a whole read. The frozen one stays in: its new version's
+        // plan may be one a restart resumes.
         if let Some(l) = s.live.as_ref() {
-            if let Some(p) = l.since.as_ref() {
+            if let Some(p) = l
+                .since
+                .as_ref()
+                .filter(|_| of == FloorOf::View || !engine_floor_skips(l))
+            {
                 visit(FloorPin::LiveSince { def_id: s.def_id }, Cow::Borrowed(p));
             }
             if let Some(p) = pinned(s.def_id) {
@@ -1009,7 +1043,7 @@ pub(super) fn floor_pin_of<'a>(
     held: bool,
 ) -> Option<(FloorPin<'a>, Position)> {
     let mut best: Option<(FloorPin<'a>, Cow<'a, Position>)> = None;
-    floor_pins_of(slots, pinned, held, |kind, p| {
+    floor_pins_of(slots, pinned, held, FloorOf::Engine, |kind, p| {
         if best.as_ref().is_none_or(|(_, at)| p.as_ref() < at.as_ref()) {
             best = Some((kind, p));
         }
@@ -1028,7 +1062,7 @@ pub(super) fn pending_floor_of<'a>(
     held: bool,
 ) -> Position {
     let mut floor = boundary.clone();
-    floor_pins_of(slots, pinned, held, |_, p| {
+    floor_pins_of(slots, pinned, held, FloorOf::Engine, |_, p| {
         lower_pos(&mut floor, Some(p.as_ref()))
     });
     floor
@@ -1038,7 +1072,9 @@ pub(super) fn pending_floor_of<'a>(
 /// lowest of ITS pins of [`floor_pins_of`], as the reported position takes them (`held == false`:
 /// images kept for a lookup are applied changes). `None` when nothing of the view holds the
 /// position, and for a view in error, which holds nothing. The reported position is the lowest of
-/// these over the views, or the read position when there is none ([`pending_floor_of`]).
+/// these over the views, or the read position when there is none ([`pending_floor_of`]), but for
+/// one pin: a maintained full-mode version's own buffer is in this floor and not in the engine's
+/// ([`engine_floor_skips`]), so `/stats` still shows how long such a view has deferred a change.
 ///
 /// More than `Version::since`: a build in flight, a stale table, a lagging target and the dedup
 /// core's buffer keep a change out of the view's table as well, and a reader of `/stats` who took
@@ -1048,7 +1084,7 @@ pub(super) fn view_floor_of<'a>(
     pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
 ) -> Option<Position> {
     let mut floor: Option<Cow<'a, Position>> = None;
-    floor_pins_of(std::slice::from_ref(s), pinned, false, |_, p| {
+    floor_pins_of(std::slice::from_ref(s), pinned, false, FloorOf::View, |_, p| {
         if !p.file.is_empty() && floor.as_ref().is_none_or(|f| p.as_ref() < f.as_ref()) {
             floor = Some(p);
         }
@@ -1145,10 +1181,12 @@ pub(super) fn a_build_is_coming(slots: &[Slot], def_id: u64) -> bool {
 /// or any view whose affected rows are unknown after a source DDL (`dirty.rebuild`), the one
 /// predicate [`waits_for_refresh_slot`] — is rebuilt at most once per
 /// `LAZYVIEW_FULL_REFRESH_MS`: until its slot opens ([`full_due_of`], the time `live_begin` and
-/// the flush deadline read), the live version keeps what it owes buffered and its `since` holds
-/// the reported and the saved position, by design. A still position there is a refresh that is
-/// coming, as a running build is (#511), so the 30 s clock starts when the slot opens; a view
-/// whose slot is open and whose position still does not move keeps the line.
+/// the flush deadline read), the live version keeps what it owes buffered, by design. An
+/// incremental view's `since` holds the reported and the saved position meanwhile (a maintained
+/// full-mode version's holds only its own floor, [`engine_floor_skips`], so it never reaches the
+/// watchdog). A still position there is a refresh that is coming, as a running build is (#511),
+/// so the 30 s clock starts when the slot opens; a view whose slot is open and whose position
+/// still does not move keeps the line.
 ///
 /// Only a maintained (not frozen) live version is excused: that buffer is the one the slot
 /// defers. A frozen version is refreshed no more and waits for its new version's build.
@@ -1647,7 +1685,8 @@ fn route_kept_overflow(
 
 impl Engine {
     /// Oldest replay position of a change not yet applied to a maintained table: a restart from
-    /// here re-reads everything still pending. Views in error do not hold it back (they are
+    /// here re-reads everything still pending, but for what a maintained full-mode version defers
+    /// to its refresh slot, which a start answers with a whole read ([`engine_floor_skips`]). Views in error do not hold it back (they are
     /// rebuilt after a restart). A target that is behind does, whether or not it was reported
     /// down: the keys kept for it live only in memory, so the saved position waits for them and
     /// a restart replays the outage into them (see [`floor_pins_of`]). With `held`, also the oldest
@@ -1664,8 +1703,10 @@ impl Engine {
     }
 
     /// Reports the position the views reflect: everything up to it is applied to every live
-    /// table, except views in error and new versions still building (those hold it at their
-    /// start, as do pending definition changes).
+    /// table, except views in error, new versions still building (those hold it at their start,
+    /// as do pending definition changes) and a maintained full-mode version's own buffer, which
+    /// waits for the view's refresh slot and which a restart answers with a whole read
+    /// ([`engine_floor_skips`]; the view's `/stats` `since` shows it).
     pub(super) fn after_boundary(&mut self) {
         // Remembered images are forgotten once the binlog is read past their window, unless
         // images still to be resolved need them.
@@ -4342,9 +4383,10 @@ pub(super) mod tests {
 
     /// `/stats`' `since` of a view: while a change is deferred (a full-mode view's buffer waiting for
     /// its refresh slot) it is that change's position, shown from the hand-over that first saw it and
-    /// with that time at every later one; once the rebuild that has it went live, `null`. It is the
-    /// view's share of the reported position, so the two never disagree, and a pin of the view other
-    /// than its live buffer (here the dedup core's) counts as well.
+    /// with that time at every later one; once the rebuild that has it went live, `null`. A pin of
+    /// the view other than its live buffer (here the dedup core's) counts as well. The reported
+    /// position does not wait for that maintained full-mode buffer (a start rebuilds the view from a
+    /// whole read, [`engine_floor_skips`]), so the view's own `since` is the one place it shows.
     #[test]
     fn a_view_shows_its_oldest_deferred_change_until_it_goes_live() {
         let boundary = pos("binlog.000009", 500);
@@ -4358,8 +4400,8 @@ pub(super) mod tests {
         assert_eq!(shown.as_deref(), Some(&(held.clone(), 100)), "deferred");
         assert_eq!(
             pending_floor_of(&boundary, &slots, |_| None, false),
-            held,
-            "the reported position is the view's"
+            boundary,
+            "the reported position does not wait for a maintained full-mode buffer"
         );
         published_since(&mut shown, view_floor_of(&slots[0], |_| None), 160);
         assert_eq!(
@@ -4387,12 +4429,176 @@ pub(super) mod tests {
         );
     }
 
-    /// #920: a full-mode view is rebuilt once per `LAZYVIEW_FULL_REFRESH_MS`, so until its slot
-    /// opens its buffer holds the position by design and the watchdog stays silent; from the slot
-    /// on, a position that does not move gets its 30 s and the line exactly as before. An
-    /// incremental view's buffer waits for no slot and keeps the line it had. Driven through the
-    /// watchdog's own two steps (`floor_stall_excused`, `floor_stall_due`) on the test's clock, one
-    /// look per second as the engine takes them, with the production bound.
+    /// The engine's floor (the saved and the reported position, and the stall witness) leaves out
+    /// one pin alone: a maintained full-mode version's own buffer, which a start answers with a
+    /// whole read instead of a replay ([`engine_floor_skips`], `Engine::load_slots`). Beside an
+    /// incremental view, both positions follow the incremental view's buffer while the full-mode
+    /// view's own floor (`/stats`' `since`) still shows its older deferred change. Every other pin
+    /// of the same full-mode view keeps holding the engine's floor: a frozen version's buffer, a
+    /// stale table, the dedup core's hold, a lookback, a target's debt, a build in flight (the
+    /// first build of a start among them, which holds the floor at its read). And a routine
+    /// rebuild that fails hands its buffer back without clearing the view's own `since`.
+    #[test]
+    pub(crate) fn the_engine_floor_leaves_out_a_maintained_full_mode_buffer_alone() {
+        let boundary = pos("binlog.000009", 900);
+        let deferred = pos("binlog.000002", 100);
+        let incremental_at = pos("binlog.000005", 500);
+        let other = pos("binlog.000003", 300);
+        let incremental = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut full = plan("CREATE VIEW v AS SELECT i.id FROM items i");
+        full.mode = Mode::Full("a test".into());
+        let full = Arc::new(full);
+        let maintained = || live(&full, false, Some(deferred.clone()));
+        // The full-mode view (def 7) and an incremental view (def 8) whose buffer is younger.
+        let views = |f: Slot| {
+            let mut inc = slot(
+                Some(live(&incremental, false, Some(incremental_at.clone()))),
+                None,
+            );
+            inc.def_id = 8;
+            [f, inc]
+        };
+        // The engine's witness with the save's holds (`held`), the dedup core holding `pinned` for
+        // the full-mode view.
+        fn pin_at<'a>(
+            boundary: &Position,
+            slots: &'a [Slot],
+            pinned: Option<&'a Position>,
+        ) -> Option<(FloorPin<'a>, Position)> {
+            floor_pin_of(
+                boundary,
+                slots,
+                |id| pinned.filter(|_| id == 7).map(Cow::Borrowed),
+                true,
+            )
+        }
+
+        let slots = views(slot(Some(maintained()), None));
+        assert_eq!(
+            pending_floor_of(&boundary, &slots, |_| None, false),
+            incremental_at,
+            "the reported position follows the incremental view"
+        );
+        assert_eq!(
+            save_floor_of(&boundary, &slots, |_| None, None),
+            incremental_at,
+            "and so does the saved one"
+        );
+        assert_eq!(
+            pin_at(&boundary, &slots, None),
+            Some((FloorPin::LiveSince { def_id: 8 }, incremental_at.clone())),
+            "the stall witness is the incremental view's buffer"
+        );
+        assert_eq!(
+            view_floor_of(&slots[0], |_| None),
+            Some(deferred.clone()),
+            "the full-mode view's own floor still shows its deferred change"
+        );
+        // An engine with the full-mode view alone saves at the reader's head.
+        let alone = [slot(Some(maintained()), None)];
+        assert_eq!(save_floor_of(&boundary, &alone, |_| None, None), boundary);
+
+        // Every other pin of the full-mode view holds the engine's floor, below the incremental one.
+        let frozen = views(slot(Some(live(&full, true, Some(deferred.clone()))), None));
+        assert_eq!(
+            pin_at(&boundary, &frozen, None),
+            Some((FloorPin::LiveSince { def_id: 7 }, deferred.clone())),
+            "a frozen full-mode version is not maintained: its buffer holds"
+        );
+        let mut stale = slot(Some(maintained()), None);
+        stale.stale_since = Some(other.clone());
+        assert_eq!(
+            pin_at(&boundary, &views(stale), None),
+            Some((FloorPin::Stale { def_id: 7 }, other.clone()))
+        );
+        let slots = views(slot(Some(maintained()), None));
+        assert_eq!(
+            pin_at(&boundary, &slots, Some(&other)),
+            Some((FloorPin::Dedup { def_id: 7 }, other.clone()))
+        );
+        let mut remembers = maintained();
+        let image = KeySet::from_iter([vec![Datum::Int(1)].into()]);
+        remembers.recent.remember(
+            boundary.clone(),
+            other.clone(),
+            &[0],
+            &vec![image; full.aliases.len()],
+        );
+        let slots = views(slot(Some(remembers), None));
+        assert_eq!(
+            pin_at(&boundary, &slots, None),
+            Some((FloorPin::Lookback { def_id: 7 }, other.clone()))
+        );
+        assert_eq!(save_floor_of(&boundary, &slots, |_| None, None), other);
+        let mut owes = maintained();
+        owes.lag
+            .insert("t1".to_string(), lag(("binlog.000003", 300), true));
+        assert_eq!(
+            pin_at(&boundary, &views(slot(Some(owes), None)), None),
+            Some((
+                FloorPin::Lag {
+                    def_id: 7,
+                    target: "t1",
+                    all: false
+                },
+                other.clone()
+            ))
+        );
+        // A first build (the start's whole read: no live version yet) holds at its read...
+        let building = views(slot(None, Some(next(&full, other.clone(), None))));
+        assert_eq!(
+            pin_at(&boundary, &building, None),
+            Some((
+                FloorPin::Building {
+                    def_id: 7,
+                    catch_up: false
+                },
+                other.clone()
+            )),
+            "the start's whole read holds the floor until it swaps"
+        );
+        // ... and so does a new version's build beside the live one (another plan).
+        let replanned = Arc::new((*full).clone());
+        let building = views(slot(
+            Some(maintained()),
+            Some(next(&replanned, other.clone(), None)),
+        ));
+        assert_eq!(
+            pin_at(&boundary, &building, None).map(|(k, _)| k),
+            Some(FloorPin::Building {
+                def_id: 7,
+                catch_up: false
+            })
+        );
+
+        // A routine rebuild (same plan) holds nothing at its read; when it fails, `next_failed`
+        // hands its buffer back (`take_back`, with the whole-view flag) and pins nothing
+        // (`holds_at_read` is false): the view's own `since` stays its oldest deferred change.
+        let mut s = slot(Some(maintained()), Some(next(&full, other.clone(), None)));
+        assert_eq!(building_floor(&s), None, "a routine rebuild holds nothing");
+        let n = s.next.take().expect("the routine build");
+        assert!(!holds_at_read(s.live.as_ref(), &n));
+        let mut incoming = n.dirty;
+        incoming.all = true;
+        s.live
+            .as_mut()
+            .expect("live")
+            .take_back(incoming, Some(pos("binlog.000006", 600)));
+        assert_eq!(view_floor_of(&s, |_| None), Some(deferred.clone()));
+        assert_eq!(
+            save_floor_of(&boundary, &[s], |_| None, None),
+            boundary,
+            "a start rebuilds the view, so the save does not wait for the failed rebuild either"
+        );
+    }
+
+    /// #920: a full-mode view is rebuilt once per `LAZYVIEW_FULL_REFRESH_MS`. A maintained one's
+    /// buffer is not in the engine's floor at all ([`engine_floor_skips`]), so the watchdog of the
+    /// reported position never names it, inside its slot or past it; its own wait is its `/stats`
+    /// `since`. A FROZEN full-mode version still holds the floor and waits for no slot, so it keeps
+    /// the line, as does an incremental view's buffer. Driven through the watchdog's own two steps
+    /// (`floor_stall_excused`, `floor_stall_due`) on the test's clock, one look per second as the
+    /// engine takes them, with the production bound.
     #[test]
     pub(crate) fn a_full_mode_view_waiting_for_its_refresh_slot_is_not_a_stall() {
         let interval = Duration::from_secs(60);
@@ -4408,14 +4614,17 @@ pub(super) mod tests {
             s.last_full = Some(t0);
             s
         };
-        // The seconds after `t0`, from `from` to `to`, at which the line is printed.
+        // The seconds after `t0`, from `from` to `to`, at which the line is printed. A look with no
+        // pin below the reader prints nothing and clears both latches, as the engine's does.
         type Latches = (Option<(Position, Instant)>, Option<Instant>);
         let looks = |slots: &[Slot], latches: &mut Latches, from: u64, to: u64| -> Vec<u64> {
             (from..=to)
                 .filter(|&sec| {
                     let now = t0 + Duration::from_secs(sec);
-                    let (pin, floor) = floor_pin_of(&boundary, slots, |_| None, false)
-                        .expect("the buffer holds the position below the reader");
+                    let Some((pin, floor)) = floor_pin_of(&boundary, slots, |_| None, false) else {
+                        *latches = (None, None);
+                        return false;
+                    };
                     let excused = floor_stall_excused(&pin, slots, now, interval);
                     floor_stall_due(
                         &mut latches.0,
@@ -4429,34 +4638,30 @@ pub(super) mod tests {
                 .collect()
         };
 
-        // (a) Inside its interval: the slot has not opened, nothing is wrong, nothing is printed.
-        // #923 round 2: the flush defers a full-mode view to its slot only when its whole read is
-        // owed (`dirty.all`), so the fixture sets it — the mode alone no longer excuses.
+        // (a) A maintained full-mode view owing its whole read (`dirty.all`, #923 round 2): its
+        // buffer is its own floor and not the engine's, inside its interval and past its slot.
         let all = |mut l: Version| {
             l.dirty.all = true;
             l
         };
         let slots = [at_t0(slot(Some(all(live(&full, false, held_at()))), None))];
         assert_eq!(
-            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
-            Some(FloorPin::LiveSince { def_id: 7 }),
-            "the full-mode view's own buffer holds the position"
+            floor_pin_of(&boundary, &slots, |_| None, false),
+            None,
+            "a maintained full-mode buffer does not hold the reported position"
         );
+        assert_eq!(view_floor_of(&slots[0], |_| None), held_at(), "its own floor");
         let mut latches = (None, None);
         assert_eq!(
-            looks(&slots, &mut latches, 1, 59),
+            looks(&slots, &mut latches, 1, 150),
             Vec::<u64>::new(),
-            "a full-mode view waiting for its refresh slot is not a stall"
+            "nothing of the engine's floor is waiting for the full-mode slot"
         );
-        // (b) The same view, its slot open at 60 s and the position still not moving: the clock
-        // starts at the slot, and the line comes 30 s later, then once a minute as before.
-        assert_eq!(
-            looks(&slots, &mut latches, 60, 150),
-            vec![90, 150],
-            "past its slot, a still position is the stall the line names"
-        );
+        // A full-mode view with no rebuild in this run yet: the same.
+        let slots = [slot(Some(live(&full, false, held_at())), None)];
+        assert_eq!(looks(&slots, &mut (None, None), 1, 59), Vec::<u64>::new());
 
-        // (c) An incremental view with the same buffer and the same `last_full`: no slot holds
+        // (b) An incremental view with the same buffer and the same `last_full`: no slot holds
         // it, so its 30 s run from the first look, unchanged.
         let slots = [at_t0(slot(
             Some(live(&incremental, false, held_at())),
@@ -4464,13 +4669,14 @@ pub(super) mod tests {
         ))];
         assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
 
-        // A full-mode view with no rebuild in this run yet (a resumed view): its slot is open,
-        // so it is not excused either.
-        let slots = [slot(Some(live(&full, false, held_at())), None)];
-        assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
-        // A frozen version is refreshed no more: what it waits for is its new version's build,
-        // never its slot.
-        let slots = [at_t0(slot(Some(live(&full, true, held_at())), None))];
+        // (c) A frozen version is refreshed no more: it holds the floor, what it waits for is its
+        // new version's build, never its slot.
+        let slots = [at_t0(slot(Some(all(live(&full, true, held_at()))), None))];
+        assert_eq!(
+            floor_pin_of(&boundary, &slots, |_| None, false).map(|(k, _)| k),
+            Some(FloorPin::LiveSince { def_id: 7 }),
+            "a frozen full-mode buffer holds the reported position"
+        );
         assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
         // The slot defers the version's own buffer and nothing else of the view: a target's debt
         // or a stale pin is not paid by it.
@@ -4534,7 +4740,8 @@ pub(super) mod tests {
             l
         };
 
-        // (a) A full-mode view with `dirty.all` inside its interval: no line.
+        // (a) A maintained full-mode view with `dirty.all`: not in the engine's floor at all
+        // ([`engine_floor_skips`]), so the watchdog has nothing of it to look at.
         let mut full = plan("CREATE VIEW v AS SELECT i.id FROM items i");
         full.mode = Mode::Full("a test".into());
         let full = Arc::new(full);
@@ -4543,12 +4750,9 @@ pub(super) mod tests {
             l
         };
         let slots = [at_t0(slot(Some(all(live(&full, false, held_at()))), None))];
-        assert_eq!(looks(&slots, &mut (None, None), 1, 59), Vec::<u64>::new());
+        assert_eq!(floor_pin_of(&boundary, &slots, |_| None, false), None);
 
-        // (b) The same view past its slot: the clock starts at the slot, the line 30 s later.
-        assert_eq!(looks(&slots, &mut (None, None), 60, 150), vec![90, 150]);
-
-        // (c) An incremental view with neither `all` nor `rebuild`: no slot holds it, its 30 s
+        // (b) An incremental view with neither `all` nor `rebuild`: no slot holds it, its 30 s
         // run from the first look, unchanged.
         let slots = [at_t0(slot(
             Some(live(&incremental, false, held_at())),
@@ -4556,7 +4760,7 @@ pub(super) mod tests {
         ))];
         assert_eq!(looks(&slots, &mut (None, None), 1, 59), vec![31]);
 
-        // (d) An incremental view with `dirty.rebuild` inside its interval: the flush waits for
+        // (c) An incremental view with `dirty.rebuild` inside its interval: the flush waits for
         // the slot, so the watchdog stays silent; past the slot + 30 s the line comes.
         let slots = [at_t0(slot(
             Some(rebuild(live(&incremental, false, held_at()))),

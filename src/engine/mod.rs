@@ -157,7 +157,10 @@ struct Version {
     /// Source schema changed under it: kept readable but no longer maintained.
     frozen: bool,
     /// Replay position of the oldest change not yet in this table (buffered in `dirty`, or a
-    /// rebuild pending or in flight). The saved and the reported position never pass it.
+    /// rebuild pending or in flight). The saved and the reported position never pass it, unless
+    /// the version is a maintained full-mode one: a start builds that table from a whole read
+    /// instead of replaying the changes it deferred, and only its view's own floor (`/stats`'
+    /// `since`) waits for them ([`lag::engine_floor_skips`]).
     since: Option<Position>,
     /// Targets whose writes failed: units still to apply there, retried with backoff while the
     /// other targets are maintained as usual.
@@ -360,7 +363,9 @@ enum FloorPin<'a> {
     /// yet). Held until a build started after it is swapped in.
     Stale { def_id: u64 },
     /// What the live version still owes its table: the replay position of its oldest buffered
-    /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]).
+    /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]). A maintained
+    /// full-mode version's is in its view's own floor and not in the engine's: a start builds that
+    /// table from a whole read instead of resuming it ([`lag::engine_floor_skips`]).
     LiveSince { def_id: u64 },
     /// The dedup core's oldest buffered id of the definition.
     Dedup { def_id: u64 },

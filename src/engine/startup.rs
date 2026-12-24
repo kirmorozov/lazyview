@@ -1,6 +1,6 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
 use crate::accumulate::{KeySet, ViewDirty};
-use crate::analyze::{self, ViewPlan};
+use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
@@ -10,7 +10,7 @@ use crate::engine::connect::{
     same_endpoint, server_identity, with_access_hint, HealBackoff, RoleConn, SourceConn,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
-use crate::engine::plan::mode_name;
+use crate::engine::plan::{mode_name, FULL_MODE};
 use crate::engine::*;
 use crate::engine::{
     BuildKind, CatalogFailures, Engine, ImageRefusals, LeaderState, LeaderWriteGate,
@@ -1580,7 +1580,12 @@ impl Engine {
                 info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                 self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                 self.slots[idx].rebuild_ack = Some(d.rebuild);
-            } else if resume {
+            } else if resume && !matches!(plan.mode, Mode::Full(_)) {
+                // A full-mode view is never resumed: every start builds its table from a whole
+                // read, below. The changes its last run deferred to the refresh slot are in no
+                // table, and the saved position does not wait for them (the engine's floor leaves
+                // a maintained full-mode version's own buffer out, `lag::floor_pins_of`): this
+                // read is what brings them in. Resuming is the other views' path.
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
                     Err(e) if read::is_read_position_refused(&e) => {
@@ -1843,11 +1848,20 @@ impl Engine {
     /// Existing tables are reused per target: a ready state with the same definition hash and a
     /// table whose columns match the plan's layout. Returns the targets that still need a build
     /// (unreachable ones included: they are built once they answer).
+    ///
+    /// Never for a full-mode plan (`load_slots` builds those), and never a table whose row says the
+    /// last run kept it in `full` mode: the changes that run deferred are in no table and the saved
+    /// position did not wait for them, so a plan that became incremental while the engine was
+    /// stopped (a source DDL) builds that table once instead of resuming it without them.
     pub(super) async fn try_resume(
         &mut self,
         idx: usize,
         plan: &Arc<ViewPlan>,
     ) -> Result<Vec<String>> {
+        debug_assert!(
+            !matches!(plan.mode, Mode::Full(_)),
+            "a full-mode view is built at a start, never resumed"
+        );
         let s = &self.slots[idx];
         let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
         // #471: the hashes this view's own statement may have been saved under (a one-statement
@@ -1860,7 +1874,9 @@ impl Engine {
             .filter(|t| {
                 let key = (name.clone(), t.to_string());
                 self.owned.get(&key).is_some_and(|h| saved.contains(h))
-                    && state.get(&key).map(|r| r.state == "ready").unwrap_or(false)
+                    && state
+                        .get(&key)
+                        .is_some_and(|r| r.state == "ready" && r.mode != FULL_MODE)
             })
             .cloned()
             .collect();
