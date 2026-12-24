@@ -68,6 +68,10 @@ pub(crate) fn caps() -> SourceCaps {
         // releases [`crate::source::MEASURED_BASE_ONLY`] measures leave them out, and the reader
         // reads such an image through its map.
         generated_in_image: false,
+        // A CTE name matches as a table alias does: exactly with lower_case_table_names=0
+        // (measured on 8.4 and 9.7, #980), whatever its case otherwise (that is the server's
+        // `lower_case_table_names`, read at connect, not this flag).
+        cte_names_fold_case: false,
         // Set by the connect probe, never here.
         gtid: false,
     }
