@@ -48,7 +48,8 @@ fn reason(sql: &str, family: Family) -> Option<String> {
     determinism_reason(&def.query, family, "db", &catalog())
 }
 
-const STABLE: &str = "non-deterministic function DATE: its overload for these argument types is STABLE";
+const STABLE: &str =
+    "non-deterministic function DATE: its overload for these argument types is STABLE";
 const UNKNOWN: &str = "unknown function DATE";
 
 #[test]
@@ -56,17 +57,35 @@ fn temporal_columns_casts_and_typed_literals_select_the_overload() {
     for (sql, want_full) in [
         ("SELECT id, date(ts) AS d FROM sample", false),
         ("SELECT id, date((ts)) AS d FROM sample", false),
-        ("SELECT id, pg_catalog.date(sample.ts) AS d FROM sample", false),
+        (
+            "SELECT id, pg_catalog.date(sample.ts) AS d FROM sample",
+            false,
+        ),
         ("SELECT id, date(tsz) AS d FROM sample", true),
-        ("SELECT id, date(CAST(label AS TIMESTAMP)) AS d FROM sample", false),
-        ("SELECT id, date(CAST(label AS TIMESTAMPTZ)) AS d FROM sample", true),
-        ("SELECT id, date(TIMESTAMP '2024-01-01') AS d FROM sample", false),
-        ("SELECT id, date(TIMESTAMPTZ '2024-01-01') AS d FROM sample", true),
+        (
+            "SELECT id, date(CAST(label AS TIMESTAMP)) AS d FROM sample",
+            false,
+        ),
+        (
+            "SELECT id, date(CAST(label AS TIMESTAMPTZ)) AS d FROM sample",
+            true,
+        ),
+        (
+            "SELECT id, date(TIMESTAMP '2024-01-01') AS d FROM sample",
+            false,
+        ),
+        (
+            "SELECT id, date(TIMESTAMPTZ '2024-01-01') AS d FROM sample",
+            true,
+        ),
     ] {
         assert_eq!(full(sql), want_full, "{sql}");
     }
     let stable = reason("SELECT id, date(tsz) AS d FROM sample", Family::Postgres);
-    assert!(stable.as_deref().is_some_and(|r| r.starts_with(STABLE)), "{stable:?}");
+    assert!(
+        stable.as_deref().is_some_and(|r| r.starts_with(STABLE)),
+        "{stable:?}"
+    );
     // No overload resolves: an uncast literal, a type no row takes, another schema's function.
     for sql in [
         "SELECT id, date('2024-01-01') AS d FROM sample",
@@ -74,13 +93,24 @@ fn temporal_columns_casts_and_typed_literals_select_the_overload() {
         "SELECT id, public.date(ts) AS d FROM sample",
     ] {
         let r = reason(sql, Family::Postgres);
-        assert!(r.as_deref().is_some_and(|r| r.starts_with(UNKNOWN)), "{sql}: {r:?}");
+        assert!(
+            r.as_deref().is_some_and(|r| r.starts_with(UNKNOWN)),
+            "{sql}: {r:?}"
+        );
     }
 }
 
 #[test]
 fn length_resolves_only_exact_known_types() {
-    for ty in ["TEXT", "BYTEA", "CHARACTER", "BIT", "LSEG", "PATH", "TSVECTOR"] {
+    for ty in [
+        "TEXT",
+        "BYTEA",
+        "CHARACTER",
+        "BIT",
+        "LSEG",
+        "PATH",
+        "TSVECTOR",
+    ] {
         let sql = format!("SELECT id, length(CAST(label AS {ty})) AS n FROM sample");
         assert!(!full(&sql), "{sql}");
     }
@@ -88,7 +118,10 @@ fn length_resolves_only_exact_known_types() {
         "SELECT id, length(CAST(raw AS BYTEA), CAST(label AS NAME)) AS n FROM sample",
         Family::Postgres,
     );
-    assert!(two.as_deref().is_some_and(|r| r.ends_with("is STABLE")), "{two:?}");
+    assert!(
+        two.as_deref().is_some_and(|r| r.ends_with("is STABLE")),
+        "{two:?}"
+    );
     // varchar and bytea load as the folded `varchar` / `varbinary`: not lossless, Unknown.
     for sql in [
         "SELECT id, length(label) AS n FROM sample",
@@ -98,7 +131,11 @@ fn length_resolves_only_exact_known_types() {
         "SELECT id, public.length(CAST(label AS TEXT)) AS n FROM sample",
     ] {
         let r = reason(sql, Family::Postgres);
-        assert!(r.as_deref().is_some_and(|r| r.starts_with("unknown function LENGTH")), "{sql}: {r:?}");
+        assert!(
+            r.as_deref()
+                .is_some_and(|r| r.starts_with("unknown function LENGTH")),
+            "{sql}: {r:?}"
+        );
     }
 }
 
@@ -147,7 +184,10 @@ fn name_level_answers_stay_where_no_overload_resolves() {
         reason("SELECT id, date(ts) AS d FROM sample", Family::Mysql),
         reason("SELECT id, date(tsz) AS d FROM sample", Family::Mysql)
     );
-    assert_eq!(reason("SELECT id, abs(id) AS a FROM sample", Family::Postgres), None);
+    assert_eq!(
+        reason("SELECT id, abs(id) AS a FROM sample", Family::Postgres),
+        None
+    );
     let random = reason("SELECT id, random() AS r FROM sample", Family::Postgres);
     assert!(
         random.as_deref() == Some("non-deterministic function RANDOM"),

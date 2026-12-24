@@ -307,7 +307,11 @@ impl Walk<'_> {
             aliases: Vec::new(),
             opaque: false,
         };
-        let ctes = self.queries.last().map(|q| q.ctes.as_slice()).unwrap_or(&[]);
+        let ctes = self
+            .queries
+            .last()
+            .map(|q| q.ctes.as_slice())
+            .unwrap_or(&[]);
         for item in &select.from {
             let joined = item.joins.iter().map(|j| &j.relation);
             for factor in std::iter::once(&item.relation).chain(joined) {

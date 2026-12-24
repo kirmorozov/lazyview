@@ -49,7 +49,10 @@ mod tests {
                 "{name}{types:?} twice"
             );
         }
-        assert_eq!(volatility("date", &["timestamp without time zone"]), Some('i'));
+        assert_eq!(
+            volatility("date", &["timestamp without time zone"]),
+            Some('i')
+        );
         assert_eq!(volatility("date", &["timestamp with time zone"]), Some('s'));
         assert_eq!(volatility("date", &["date"]), None);
     }
