@@ -31,7 +31,6 @@ pub mod liveness;
 use std::cmp::Ordering;
 
 use mysql_async::binlog::events::{BinlogEventHeader, Event};
-use mysql_async::binlog::row::BinlogRow;
 
 pub(crate) mod maria;
 pub(crate) mod percona;
@@ -1195,7 +1194,7 @@ pub struct ServerInfo {
 }
 
 /// One decoded stream item. Row data stays undecoded until
-/// [`BinlogReader::rows`](crate::binlog::BinlogReader::rows) is called, so
+/// [`BinlogReader::decoded_rows`](crate::binlog::BinlogReader::decoded_rows) is called, so
 /// events for unwatched tables cost nothing beyond framing.
 #[derive(Debug, Clone)]
 pub enum Item {
@@ -1460,31 +1459,10 @@ impl Reader {
         }
     }
 
-    /// Decodes the rows of a `Rows` item: the arm's own `(before, after)` images. The caller
-    /// holds the item, so a rows event that is routed nowhere decodes nothing (the laziness the
-    /// stream loop relies on). The core's own [`crate::datum::RowImage`] wrap stays where S1b put
-    /// it, at the places that read a value, so this adds no per-row work.
-    pub fn rows(
-        &self,
-        table_id: u64,
-        event: &Event,
-    ) -> anyhow::Result<Vec<(Option<BinlogRow>, Option<BinlogRow>)>> {
-        match self {
-            Self::Mysql(r) => r.rows(table_id, event),
-            #[cfg(feature = "service")]
-            Self::Postgres(_) => Err(anyhow::anyhow!(
-                "this is the binlog row decoder: it takes mysql_async's Event. A PostgreSQL row \
-                 is the pgoutput record a `SourceItem::Postgres` row item carries, and reading its \
-                 cells is `PgReader::decoded_row`'s (PR S2h's `from_pg_text` / `RowImage::Pg` \
-                 pair), not this call"
-            )),
-        }
-    }
-
-    /// Decodes the rows of a `Rows` item as [`Self::rows`] does, plus the table ordinal of every
+    /// Decodes the rows of a `Rows` item, plus the table ordinal of every
     /// image value and the rows' own column map, and without column names (the arm's
-    /// [`crate::binlog::BinlogReader::decoded_rows`]). This is the path the engine reads;
-    /// [`Self::rows`] stays the name-carrying path for embedders. Cost: one tag read on top of
+    /// [`crate::binlog::BinlogReader::decoded_rows`]). This is the path the engine reads.
+    /// Cost: one tag read on top of
     /// the arm's call. A family added later answers this on its own arm.
     pub fn decoded_rows(
         &self,

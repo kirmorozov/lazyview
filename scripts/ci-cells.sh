@@ -399,6 +399,9 @@ tests/efficiency.rs                      base lts slow pg
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/health.rs                          base lts slow pg
 tests/view_stats.rs                      base lts slow pg
+# JSON_TABLE accepts a subquery argument on MariaDB only; the suite is filtered by
+# family in skips() rather than making the test print SKIP on MySQL.
+tests/json_table.rs                      base groups
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -910,6 +913,7 @@ failover_source     *                                               cells cluste
 read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 public_surface      *                                               base
+json_table          json_table_subquery_tracks_its_argument_table     cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
 indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
@@ -930,6 +934,14 @@ health                lag_grows_while_the_reader_is_held                        
 health                lag_reports_the_gap_after_a_restart                           cells pg
 health                alert_rules_behind_source_and_paused_reader                   cells pg
 view_stats            view_stats_balance_follows_a_postgres_target                  pg
+'
+
+# Tests whose SQL is accepted only by MariaDB. ci-shard-d.sh calls skips() with
+# LV_MATRIX_GROUP set: filter these out of MySQL-only and mixed-family cells instead of
+# making the test print SKIP. The mariadb, advisory and supervisor-off groups contain
+# only MariaDB servers and keep the test.
+MARIADB_ONLY='
+json_table json_table_subquery_tracks_its_argument_table
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
@@ -1240,7 +1252,7 @@ binaries() { # run -> suites
   esac
 }
 cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl) $(binaries own) $(binaries d)"; }
-skips() { # the filters of the cells' suites that another job runs
+skips() { # the filters of the cells' suites that another job or family cannot run
   local cs; cs=" $(cell_suites) "
   legs | while read -r b t u; do
     [ "$t" != "*" ] || continue
@@ -1248,6 +1260,19 @@ skips() { # the filters of the cells' suites that another job runs
     case " $u " in *" cells "*|" child ") continue;; esac
     printf -- '--skip %s ' "$t"
   done
+  # The group is present in the shard-D environment. Do not silently turn an unsupported
+  # definition into a passing test on a MySQL or mixed-family cell; libtest filters it out.
+  if [ -n "${LV_MATRIX_GROUP:-}" ]; then
+    case "$LV_MATRIX_GROUP" in
+      mariadb|advisory|supervisor-off) ;;
+      *)
+        while read -r b t; do
+          [ -n "$b" ] || continue
+          case $cs in *" $b "*) printf -- '--skip %s ' "$t";; esac
+        done <<< "$MARIADB_ONLY"
+        ;;
+    esac
+  fi
   echo
 }
 
