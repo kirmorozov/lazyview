@@ -489,6 +489,7 @@ pub async fn probe(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<
 
 /// The server round trip of [`probe`]: create the temporary probe view, read its columns back
 /// from `information_schema`, drop the view.
+#[allow(clippy::type_complexity)] // probe_columns: the probe row has six fixed columns, including nullable charset and collation.
 async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Vec<MvCol>> {
     let hidden: Vec<usize> = (0..plan.unit_exprs.len())
         .filter(|&u| plan.unit_in_projection[u].is_none())
@@ -879,6 +880,7 @@ async fn exec_write<C: Queryable>(
 
 /// Multi-row parameterized INSERTs (upserts with `upsert`, see [`Layout::row_key`]), at most
 /// `w.batch_rows` rows and about `w.batch_bytes` bytes each.
+#[allow(clippy::too_many_arguments)] // insert_rows: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn insert_rows<C: Queryable>(
     conn: &mut C,
     schema: &str,
@@ -970,6 +972,7 @@ fn insert_batches<'a>(
 }
 
 /// One multi-row INSERT (an upsert with `upsert`) of [`insert_rows`].
+#[allow(clippy::too_many_arguments)] // insert_batch: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn insert_batch<C: Queryable>(
     conn: &mut C,
     schema: &str,
@@ -1017,6 +1020,7 @@ async fn insert_batch<C: Queryable>(
 /// key first (`PRIMARY` is the clustered index; `_lv_row` is created with the table, the
 /// declared ones after it), so a row whose old spelling also holds the same declared values is
 /// still reported on its own key.
+#[allow(clippy::too_many_arguments)] // insert_new_rows: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn insert_new_rows<C: Queryable>(
     conn: &mut C,
     schema: &str,
@@ -1090,6 +1094,7 @@ async fn insert_new_rows<C: Queryable>(
 
 /// Deletes the rows whose row key (see [`Layout::row_key`]) is one of `keys`, in statements of
 /// at most the placeholder limit and about `w.batch_bytes` bytes.
+#[allow(clippy::too_many_arguments)] // delete_keys: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn delete_keys<C: Queryable>(
     conn: &mut C,
     schema: &str,
@@ -1186,6 +1191,7 @@ fn exact_conj(layout: &Layout, positions: &[usize], datums: &[Datum]) -> (String
 /// is what uses the `_lv_row` index and takes the row locks in the one sorted key order of #331 —
 /// and adds the byte-exact disjunction of [`exact_conj`]: the collation match alone could take a
 /// row the chunk has just upserted, whose key the server deems equal to the vanished one.
+#[allow(clippy::too_many_arguments)] // delete_vanished_keys: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn delete_vanished_keys<C: Queryable>(
     conn: &mut C,
     schema: &str,
@@ -1359,6 +1365,7 @@ pub struct Filled {
 /// as each target's write of it pays, and a probe only for a chunk that takes longer than `bound`.
 ///
 /// [`leader_holds`]: crate::engine::leader_holds
+#[allow(clippy::too_many_arguments)] // fill: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn fill(
     src: &mut Conn,
     src_opts: &crate::target::Opts,
@@ -2682,6 +2689,7 @@ fn diff_ops<'a>(
 /// Writes a diff as autocommit statements (see [`Diff`], [`write_tx_mysql`]). `began` is set
 /// before the first statement (from then on a lost connection may still have applied some: see
 /// the supervisor's zombie fence).
+#[allow(clippy::too_many_arguments)] // write_diff: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn write_diff(
     conn: &mut Conn,
     schema: &str,
@@ -2728,6 +2736,7 @@ pub async fn write_diff(
 
 /// The MySQL statements of [`write_diff`] (the family's own arm; the PostgreSQL arm is
 /// `PgConn::write_tx`).
+#[allow(clippy::too_many_arguments)] // write_tx_mysql: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn write_tx_mysql(
     conn: &mut Conn,
     schema: &str,
@@ -2867,6 +2876,7 @@ async fn write_rows_mysql(
 ///
 /// #661: a move the target refuses for a value another row holds waits ([`defer`]) and is counted
 /// as not written; the count is what a pass of the flush runs again to know whether it progressed.
+#[allow(clippy::too_many_arguments)] // move_rows_exact: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn move_rows_exact(
     tx: &mut Conn,
     schema: &str,
@@ -3120,6 +3130,7 @@ async fn move_rows(
 /// the row was refused. A pass that writes nothing means nothing left in the chunk frees these
 /// values: the target's own refusal answers, as it did before #661, and the engine retires the
 /// index with the one ERROR ([`Diff::explain`]).
+#[allow(clippy::too_many_arguments)] // flush_parked_mysql: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn flush_parked_mysql(
     tx: &mut Conn,
     schema: &str,
@@ -3237,6 +3248,7 @@ async fn flush_parked_mysql(
 /// `chunk` (all rows when `None`), writing only units whose rows differ. `new` comes from
 /// [`prepare`] and is immutable ([`diff`] only reads it), so one chunk prepares once and every
 /// target of the chunk shares it (see [`apply`] for rows that are not converted yet).
+#[allow(clippy::too_many_arguments)] // apply_prepared: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn apply_prepared(
     conn: &mut Conn,
     schema: &str,
@@ -3267,6 +3279,7 @@ pub async fn apply_prepared(
 /// [`apply_prepared`] for new rows that still need converting: one copy of `new_rows` for
 /// [`prepare`]. A caller with several targets of the same chunk prepares once and calls
 /// [`apply_prepared`] per target instead.
+#[allow(clippy::too_many_arguments)] // apply: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn apply(
     conn: &mut Conn,
     schema: &str,
@@ -3288,6 +3301,7 @@ pub async fn apply(
 /// [`crate::target::postgres::PgConn::write_tx`] - the shape `supervisor::write_once` already
 /// uses for one op. One dispatch per chunk, never per row; the diff and the batches are the same
 /// allocations the MySQL arm makes, so a PostgreSQL chunk costs what a MySQL one does.
+#[allow(clippy::too_many_arguments)] // apply_prepared_on: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn apply_prepared_on(
     conn: &mut crate::target::Conn,
     schema: &str,
