@@ -209,7 +209,7 @@ impl Snapshot {
                         running_overflow = true;
                         break;
                     }
-                    running.push(id(value)?);
+                    running.push(id(value).ok()?);
                 }
             }
             running.sort_unstable();
