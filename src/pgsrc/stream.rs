@@ -83,11 +83,12 @@ use crate::catalog::TableInfo;
 use crate::datum::{PgRowImage, RowImage};
 use crate::pgoutput;
 
-/// How long the catalog session lets a read block: it only ever reads `pg_catalog`, and the stream
-/// must not wait forever behind a lock someone holds on the source. The same setting the target's
-/// sessions get ([`crate::target::postgres::session_setup`]), chosen for a reader rather than a
-/// writer.
-const CATALOG_LOCK_WAIT_S: u64 = 5;
+/// How long the catalog session lets a read block or a statement run: it only ever reads
+/// `pg_catalog`, and the stream must not wait forever behind a lock or an unanswered statement on
+/// the source. The lock setting is the same one the target's sessions get
+/// ([`crate::target::postgres::session_setup`]); the statement setting is applied once on this
+/// session below, so the snapshot fence has a server-side bound rather than relying on the DSN.
+const CATALOG_WAIT_S: u64 = 5;
 
 /// One pgoutput row record's operation, as [`PgItem::Row`] reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -655,16 +656,24 @@ impl PgReader {
     /// never became the slot's active session, so dropping the answer leaves the slot as it was.
     pub async fn admit(cfg: &Config<'_>) -> Result<Admitted> {
         // The target's own connect: one definition of what a PostgreSQL session's TLS means in this
-        // crate (`crate::tls` is the one client-config builder), and the same session settings,
-        // which for a read-only catalog session cost five no-op `SET`s.
+        // crate (`crate::tls` is the one client-config builder), and the same session settings;
+        // the read-only catalog session pays for its `SET`s once at connect.
         let conn = crate::target::postgres::PgConn::connect(
             cfg.dsn,
-            CATALOG_LOCK_WAIT_S,
+            CATALOG_WAIT_S,
             None,
             cfg.connect_timeout,
         )
         .await
         .context("opening the catalog session of the PostgreSQL source")?;
+        // Bound the snapshot fence by the server, not by a client-side future drop: a statement
+        // timeout cancels the statement and leaves this ordinary session reusable. This is one SET
+        // per catalog connect, not another round trip in each flush.
+        let statement_timeout = format!("SET statement_timeout = '{CATALOG_WAIT_S}s'");
+        conn.client
+            .execute(&statement_timeout, &[])
+            .await
+            .context("bounding the PostgreSQL source catalog statements")?;
         let slot = Slot::for_instance(conn.client, cfg.instance_id);
         // 1. What the server has under this instance's name. The two arms differ in exactly one
         //    thing: [`ResumeFrom::FirstStream`] may make the slot, [`ResumeFrom::Saved`] may not.

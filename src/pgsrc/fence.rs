@@ -26,16 +26,20 @@
 //! # The cost, stated (owner's rule: no hidden cost)
 //!
 //! - **Per flush**: one statement, one round trip, whatever the batch holds; none for an empty batch.
+//!   The ordinary catalog session has a server-side statement timeout. The batch and the snapshot's
+//!   retained running-id list are each capped at [`MAX_UNPROVEN`] (8192) ids; an oversized running
+//!   list is marked and fails closed rather than being truncated.
 //! - **Per event**: none. The xids are the ones the reader already recorded per `Begin` (S2g);
 //!   this module reads a finished [`Batch`] and never touches the stream.
 //!
 //! # What this layer deliberately does not do
 //!
-//! - **It never delays.** `LAZYVIEW_VISIBILITY_DELAY_MS` is a MySQL-family fallback for a server
-//!   that could not answer exactly; a PostgreSQL server answers exactly, so the delay flag stays
-//!   unset for this arm (#57). `Unknown` is a query failure, never a wait, and the engine's entry
-//!   to the MySQL mechanisms refuses a PostgreSQL source outright (the `fence()` guard of
-//!   `src/engine/fence.rs`, a real `Err` a release build keeps, pinned by this module's structural test).
+//! - **It never adds a visibility delay.** `LAZYVIEW_VISIBILITY_DELAY_MS` is a MySQL-family fallback
+//!   for a server that could not answer exactly; a PostgreSQL server answers exactly, so the delay
+//!   flag stays unset for this arm (#57). `Unknown` is a query failure (including the catalog
+//!   session's bounded statement timeout), and the engine's entry to the MySQL mechanisms refuses
+//!   a PostgreSQL source outright (the `fence()` guard of `src/engine/fence.rs`, a real `Err` a
+//!   release build keeps, pinned by this module's structural test).
 //! - **It never retries.** [`Outcome::transient`] classifies the failure behind an `Unknown` the
 //!   way [`super::transport::is_transient`] classifies the walsender's — the one retry policy is
 //!   the supervisor's at the network edge, run by whoever drives the stream loop.
@@ -148,6 +152,16 @@ fn precedes(a: u32, b: u32) -> bool {
     a != b && b.wrapping_sub(a) < (1 << 31)
 }
 
+/// The largest running-id list retained from one server snapshot. It is the same bound as the
+/// reader's batch: a snapshot with more running transactions is not truncated into an answer, but
+/// is marked and fails closed for every id between `xmin` and `xmax`.
+const MAX_SNAPSHOT_RUNNING: usize = MAX_UNPROVEN;
+
+/// An upper bound on the text form: two u64 decimal ids and colons, plus at most
+/// [`MAX_SNAPSHOT_RUNNING`] u64 ids and commas, with room for a trailing newline. Rejecting a
+/// longer input before `trim`/`split` keeps the whole parse, not just the Vec, bounded.
+const MAX_SNAPSHOT_TEXT: usize = 2 * 20 + 2 + MAX_SNAPSHOT_RUNNING * 21 + 1;
+
 /// A server snapshot, as `pg_snapshot` prints it (`xmin:xmax:xid,xid,...`), in the 32-bit ids pgoutput
 /// names a transaction by. The server never lets two ids it still compares lie more than half the ring
 /// apart, so the low halves order them as the full ids do.
@@ -157,43 +171,78 @@ pub struct Snapshot {
     xmin: u32,
     /// The first id not handed out yet: nothing from here on is over.
     xmax: u32,
-    /// Those between the two that were still running, ordered for the lookup.
+    /// Those between the two that were still running, ordered for the lookup. At most
+    /// [`MAX_SNAPSHOT_RUNNING`] entries are retained.
     running: Vec<u32>,
+    /// The server listed more running ids than [`MAX_SNAPSHOT_RUNNING`]. Keeping only a prefix could
+    /// hide a running xid and wrongly prove it visible, so this instead withholds every verdict in
+    /// the ambiguous interval.
+    running_overflow: bool,
 }
 
 impl Snapshot {
     /// Reads the server's text. A text of another shape is an error: a snapshot that was not
-    /// understood sees nothing.
+    /// understood sees nothing. The running-id walk and its Vec are both capped at
+    /// [`MAX_SNAPSHOT_RUNNING`]; overflow is represented by `running_overflow`, never by dropping
+    /// the unseen suffix and treating the prefix as complete.
     pub fn parse(text: &str) -> Result<Self> {
+        if text.len() > MAX_SNAPSHOT_TEXT {
+            return Err(anyhow!(
+                "the server snapshot text exceeds {MAX_SNAPSHOT_TEXT} bytes"
+            ));
+        }
         // The full ids are 64-bit; the low half is the one the stream knows.
         let id = |s: &str| s.parse::<u64>().map(|v| v as u32);
         let parsed = || -> Option<Self> {
             let mut parts = text.trim().splitn(3, ':');
             let xmin = id(parts.next()?).ok()?;
             let xmax = id(parts.next()?).ok()?;
-            let running = parts.next()?;
-            let mut running = running
-                .split(',')
-                .filter(|_| !running.is_empty())
-                .map(id)
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?;
+            let running_text = parts.next()?;
+            // A valid list of N non-empty ids has at least 2*N-1 bytes. This capacity therefore
+            // needs no growth for an accepted list, while remaining capped at the explicit bound.
+            let capacity = (running_text.len().saturating_add(1) / 2).min(MAX_SNAPSHOT_RUNNING);
+            let mut running = Vec::with_capacity(capacity);
+            let mut running_overflow = false;
+            if !running_text.is_empty() {
+                for value in running_text.split(',') {
+                    if running.len() == MAX_SNAPSHOT_RUNNING {
+                        running_overflow = true;
+                        break;
+                    }
+                    running.push(id(value)?);
+                }
+            }
             running.sort_unstable();
             Some(Self {
                 xmin,
                 xmax,
                 running,
+                running_overflow,
             })
         };
-        parsed().ok_or_else(|| anyhow!("`{text}` is not a snapshot (xmin:xmax:xid,xid,...)"))
+        match parsed() {
+            Some(snapshot) => Ok(snapshot),
+            None => {
+                // Keep the established error wording for ordinary malformed input, but never
+                // format an unbounded server string into a second allocation.
+                let end = text.char_indices().nth(80).map_or(text.len(), |(at, _)| at);
+                Err(anyhow!(
+                    "`{}` is not a snapshot (xmin:xmax:xid,xid,...)",
+                    &text[..end]
+                ))
+            }
+        }
     }
 
     /// Whether this snapshot sees what the transaction `xid` committed — the rule of the server's own
     /// `pg_visible_in_snapshot`, for an id given by its low 32 bits. pgoutput delivers no transaction
-    /// that aborted, so "over" means committed here.
+    /// that aborted, so "over" means committed here. If the running list overflowed its bound, only
+    /// ids before `xmin` are proven; every id in the ambiguous interval stays unproven.
     pub fn sees(&self, xid: u32) -> bool {
         precedes(xid, self.xmin)
-            || (precedes(xid, self.xmax) && self.running.binary_search(&xid).is_err())
+            || (precedes(xid, self.xmax)
+                && !self.running_overflow
+                && self.running.binary_search(&xid).is_err())
     }
 }
 
@@ -275,8 +324,9 @@ impl<C: GenericClient + Sync> FenceServer for PgSession<'_, C> {
 /// snapshot taken now, so the flush may read the sources, persist the cursor and ack the slot;
 /// `NotYet` means one of them is not (hold everything, fence again next flush); `Unknown` means
 /// the server could not be asked — the only source of that verdict is a failed statement, and
-/// [`Outcome::error`] carries why. It never delays, it never retries, and it issues no query when
-/// the batch owes no verdict: a stream that delivered nothing costs this module nothing (that
+/// [`Outcome::error`] carries why. It adds no visibility delay and never retries; the catalog
+/// session's statement timeout bounds the one wait, and it issues no query when the batch owes no
+/// verdict: a stream that delivered nothing costs this module nothing (that
 /// `Exact` is vacuous and cannot advance an ack past anything — [`super::slot::FlushPoint`] moves
 /// only on boundaries the caller passes with it).
 ///
@@ -288,7 +338,7 @@ pub async fn visibility<C: GenericClient + Sync>(client: &C, batch: &mut Batch) 
 
 /// The only place a verdict is made, and unit-testable without a server because the statement it needs
 /// arrives through the [`FenceServer`] seam. Every failure becomes an `Unknown` carrying its error — no
-/// panic, no retry, no delay.
+/// panic, no retry, and no added visibility delay.
 pub(crate) async fn verdict_from<S: FenceServer + ?Sized>(
     server: &mut S,
     batch: &mut Batch,
@@ -376,6 +426,43 @@ mod tests {
         let mut b = Batch::default();
         xids.iter().for_each(|x| b.record(*x));
         b
+    }
+
+    fn snapshot_text(n: usize) -> String {
+        let running = (100..100 + n as u32)
+            .map(|x| x.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("100:{}:{running}", 100 + n as u32 + 1)
+    }
+
+    /// Count the parser at a small list and at one past its bound: both pay one Vec allocation,
+    /// never one allocation per id, and overflow fails closed instead of truncating the answer.
+    #[test]
+    fn snapshot_running_ids_have_a_bounded_allocation_at_two_sizes() {
+        for n in [16, MAX_SNAPSHOT_RUNNING + 1] {
+            let text = snapshot_text(n);
+            let (snapshot, allocations) =
+                crate::alloc_measure::count(|| Snapshot::parse(&text).expect("a bounded snapshot"));
+            assert_eq!(allocations, 1, "one Vec at {n} running ids");
+            assert!(snapshot.running.capacity() <= MAX_SNAPSHOT_RUNNING);
+            assert_eq!(snapshot.running.len(), n.min(MAX_SNAPSHOT_RUNNING));
+            assert_eq!(snapshot.running_overflow, n > MAX_SNAPSHOT_RUNNING);
+            assert!(!snapshot.sees(100), "a running/ambiguous id is not seen");
+            assert!(snapshot.sees(99), "ids before xmin remain visible");
+            assert!(!snapshot.sees(100 + n as u32 + 1), "xmax is not seen");
+            if n <= MAX_SNAPSHOT_RUNNING {
+                assert!(
+                    snapshot.sees(100 + n as u32),
+                    "a non-running id in range is seen"
+                );
+            }
+        }
+        let oversized = "x".repeat(MAX_SNAPSHOT_TEXT + 1);
+        assert!(
+            Snapshot::parse(&oversized).is_err(),
+            "the input bound is enforced"
+        );
     }
 
     #[test]
