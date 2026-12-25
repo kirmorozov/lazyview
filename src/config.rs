@@ -6,6 +6,188 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
+/// One externally visible environment setting. `name` may contain `<NAME>` for the target-name
+/// portion of `LAZYVIEW_TARGET_<NAME>_...`; the matcher below is the same convention the config
+/// uses when it discovers targets. `default` is the value used when the variable is absent (or the
+/// dynamic rule that supplies it), in the fixture's `type=value` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvSetting {
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub default: &'static str,
+}
+
+macro_rules! setting {
+    ($name:literal, $kind:literal, $default:literal) => {
+        EnvSetting {
+            name: $name,
+            kind: $kind,
+            default: $default,
+        }
+    };
+}
+
+/// The connection fields shared by the source, targets and the role-specific endpoints. Keeping
+/// these entries next to `connection` makes the environment registry describe the names that
+/// function actually reads, including the `_FILE` twins handled by `secrets::resolve_var`.
+macro_rules! connection_settings {
+    ($prefix:literal, $dsn_default:literal) => {
+        setting!(concat!($prefix, "_DSN"), "string", $dsn_default),
+        setting!(concat!($prefix, "_HOST"), "string", "string=unset"),
+        setting!(concat!($prefix, "_PORT"), "number", "number=3306"),
+        setting!(concat!($prefix, "_USER"), "string", "string=root"),
+        setting!(concat!($prefix, "_PASSWORD"), "string", "string=unset"),
+        setting!(concat!($prefix, "_PASSWORD_FILE"), "string", "string=unset"),
+        setting!(concat!($prefix, "_DATABASE"), "string", "string=unset"),
+        setting!(concat!($prefix, "_TLS"), "string", "string=disabled"),
+        setting!(concat!($prefix, "_TLS_CA"), "string", "string=unset"),
+    };
+}
+
+/// The `LAZYVIEW_*` names read by configuration, the entrypoint and the health settings.
+/// Test-only server-harness variables are deliberately not part of this operator interface.
+pub const ENVIRONMENT: &[EnvSetting] = &[
+    connection_settings!("LAZYVIEW", "string=unset"),
+    connection_settings!("LAZYVIEW_TARGET_<NAME>", "string=unset"),
+    connection_settings!("LAZYVIEW_TEST_BINLOG", "fallback=source-dsn"),
+    connection_settings!("LAZYVIEW_TEST_QUERY", "string=unset"),
+    connection_settings!("LAZYVIEW_TEST_META", "fallback=metadata-dsn"),
+    connection_settings!("LAZYVIEW_TEST_LOCK", "fallback=metadata-dsn"),
+    connection_settings!("LAZYVIEW_READ", "string=unset"),
+    setting!("LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY", "number", "number=1"),
+    setting!("LAZYVIEW_INSTANCE_ID", "string", "string=default"),
+    setting!("LAZYVIEW_START_MODE", "enum", "enum=resume"),
+    setting!("LAZYVIEW_ON_MISSING_BINLOG", "enum", "enum=fail"),
+    setting!("LAZYVIEW_LAG_OVER_BUDGET", "enum", "enum=pause"),
+    setting!("LAZYVIEW_LAG_HOLD_MAX_MS", "number", "number=3600000"),
+    setting!("LAZYVIEW_LOCK_HEARTBEAT_MS", "number", "number=5000"),
+    setting!("LAZYVIEW_LOCK_LEASE_MS", "number", "number=20000"),
+    setting!("LAZYVIEW_SERVER_ID", "number", "dynamic=random-server-id"),
+    setting!("LAZYVIEW_QUERY_CHUNK", "number", "number=1000"),
+    setting!("LAZYVIEW_SUPERVISOR", "enum", "enum=adaptive"),
+    setting!("LAZYVIEW_TARGETS", "list", "dynamic=discovered-targets"),
+    setting!("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "number", "number=4"),
+    setting!("LAZYVIEW_MAX_TARGET_CONCURRENCY", "number", "number=2"),
+    setting!("LAZYVIEW_MAX_INFLIGHT_ROWS", "number", "number=200000"),
+    setting!("LAZYVIEW_CPU_WORKERS", "number", "dynamic=cpu-workers"),
+    setting!("LAZYVIEW_TEST_CATCHUP_PARK", "string", "string=unset"),
+    setting!("LAZYVIEW_MEMORY_BUDGET_BYTES", "bytes", "dynamic=cgroup-or-fallback"),
+    setting!("LAZYVIEW_XA_HOLD_WAIT_MS", "number", "number=60000"),
+    setting!("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_LAG_HOLD_BYTES", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_LAG_TARGET_BYTES", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_XA_HOLD_BYTES", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_PLAN_DELAY", "string", "string=unset"),
+    setting!("LAZYVIEW_TEST_BUILD_DELAY", "string", "string=unset"),
+    setting!("LAZYVIEW_TEST_READ_CHECK_MISREAD", "string", "string=unset"),
+    setting!("LAZYVIEW_TEST_PANIC_VIEW", "string", "string=unset"),
+    setting!("LAZYVIEW_TEST_FLOOR_STALL_MS", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_FAIL_IDENTITY", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_FAIL_SNAPSHOT", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_FAIL_STATE_READ", "number", "number=0"),
+    setting!("LAZYVIEW_TEST_CATCHUP_STALE_REPORT", "string", "string=unset"),
+    setting!("LAZYVIEW_TEST_CATCHUP_FAIL_TARGET", "string", "string=unset"),
+    setting!("LAZYVIEW_TEST_CATCHUP_TRANSIENT", "string", "string=unset"),
+    setting!("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW", "string", "string=unset"),
+    setting!("LAZYVIEW_TEST_UNDECODABLE_ROWS", "number", "number=0"),
+    setting!("LAZYVIEW_READ_MAX_LAG_MS", "number", "number=5000"),
+    setting!("LAZYVIEW_TEST_LOCK_WAIT_S", "number", "number=60"),
+    setting!("LAZYVIEW_SYNC", "bool", "bool=true"),
+    setting!("LAZYVIEW_DEFINITIONS_DATABASE", "string", "string=unset"),
+    setting!("LAZYVIEW_BATCH_WINDOW_MS", "number", "number=200"),
+    setting!("LAZYVIEW_BATCH_MAX_KEYS", "number", "number=50000"),
+    setting!("LAZYVIEW_WRITE_BATCH_ROWS", "number", "number=500"),
+    setting!("LAZYVIEW_WRITE_BATCH_BYTES", "number", "dynamic=write-batch-bytes"),
+    setting!("LAZYVIEW_DROP_REMOVED", "bool", "bool=true"),
+    setting!("LAZYVIEW_BUILD_CONCURRENCY", "number", "number=2"),
+    setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=60000"),
+    setting!("LAZYVIEW_TARGET_TIMEOUT_MS", "number", "number=60000"),
+    setting!("LAZYVIEW_TARGET_LOCK_WAIT_MS", "number", "number=5000"),
+    setting!("LAZYVIEW_PLAN_TIMEOUT_MS", "number", "number=10000"),
+    setting!("LAZYVIEW_SWAP_LOCK_WAIT_S", "number", "number=5"),
+    setting!("LAZYVIEW_HEARTBEAT_MS", "number", "number=5000"),
+    setting!("LAZYVIEW_NET_WRITE_TIMEOUT_MS", "number", "number=0"),
+    setting!("LAZYVIEW_VISIBILITY_DELAY_MS", "number", "number=20"),
+    setting!("LAZYVIEW_POSITION_PERSIST_MS", "number", "number=5000"),
+    setting!("LAZYVIEW_HEALTH_ADDR", "string", "string=127.0.0.1:8080"),
+    setting!("LAZYVIEW_HEALTH_TOKEN", "string", "string=unset"),
+    setting!("LAZYVIEW_HEALTH_TOKEN_FILE", "string", "string=unset"),
+    setting!("LAZYVIEW_LOG_FORMAT", "string", "string=text"),
+    setting!("LAZYVIEW_LIVENESS_STALL_SECS", "seconds", "dynamic=health-stall"),
+    setting!("LAZYVIEW_LIVENESS_BOOT_STALL_SECS", "seconds", "dynamic=health-boot-stall"),
+    setting!("LAZYVIEW_READY_DISCONNECT_GRACE_SECS", "seconds", "dynamic=health-disconnect-grace"),
+    setting!("LAZYVIEW_READY_REQUIRE_ALL", "bool", "bool=false"),
+];
+
+/// Find a registry entry for a concrete name, including the target-name pattern.
+pub fn env_setting(name: &str) -> Option<&'static EnvSetting> {
+    ENVIRONMENT.iter().find(|setting| {
+        if setting.name == name {
+            return true;
+        }
+        let Some((prefix, suffix)) = setting.name.split_once("<NAME>") else {
+            return false;
+        };
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|middle| !middle.is_empty())
+    })
+}
+
+fn note_default(name: &str, expected: &str) {
+    let setting = env_setting(name);
+    debug_assert!(
+        setting.is_some_and(|setting| setting.default == expected),
+        "{name} default {expected:?} does not match the ENVIRONMENT registry ({:?})",
+        setting.map(|setting| setting.default)
+    );
+}
+
+fn note_number_default(name: &str, value: u64) {
+    if let Some(setting) = env_setting(name) {
+        if let Some(expected) = setting.default.strip_prefix("number=") {
+            debug_assert!(
+                expected.parse::<u64>().ok() == Some(value),
+                "{name} default {value} does not match the ENVIRONMENT registry ({})",
+                setting.default
+            );
+        }
+    }
+}
+
+fn note_bool_default(name: &str, value: bool) {
+    if let Some(setting) = env_setting(name) {
+        if let Some(expected) = setting.default.strip_prefix("bool=") {
+            debug_assert!(
+                (expected == "true") == value,
+                "{name} default {value} does not match the ENVIRONMENT registry ({})",
+                setting.default
+            );
+        }
+    }
+}
+
+/// The entrypoint's logging variable, shared with the environment registry.
+pub const LOG_FORMAT_ENV: &str = "LAZYVIEW_LOG_FORMAT";
+
+/// The default log format, rather than a second copy of the text default in `main`.
+pub fn default_log_format() -> &'static str {
+    env_setting(LOG_FORMAT_ENV)
+        .and_then(|setting| setting.default.strip_prefix("string="))
+        .unwrap_or("text")
+}
+
+/// The loopback health address used when `LAZYVIEW_HEALTH_ADDR` is absent.
+pub fn default_health_addr() -> std::net::SocketAddr {
+    env_setting("LAZYVIEW_HEALTH_ADDR")
+        .and_then(|setting| setting.default.strip_prefix("string="))
+        .unwrap_or("127.0.0.1:8080")
+        .parse()
+        .expect("the registered health address is a socket address")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMode {
     /// Continue from the saved binlog position; build only views without valid state.
@@ -893,7 +1075,15 @@ impl Config {
         // byte budgets, the role DSNs, the lock wait — goes through the gate, which leaves a
         // build without hooks (a release build: readiness S-04) with the defaults those
         // variables have when unset. The name is the rule, so no hook can be missed here.
-        let get = |k: &str| test_hook_get(TEST_HOOKS_ON, &get, k);
+        let get = |k: &str| {
+            if k.starts_with("LAZYVIEW_") {
+                debug_assert!(
+                    env_setting(k).is_some(),
+                    "unregistered environment variable {k}; add it to ENVIRONMENT"
+                );
+            }
+            test_hook_get(TEST_HOOKS_ON, &get, k)
+        };
         // Endpoints reached without TLS, named in a WARN at startup (see CleartextEndpoint).
         let mut cleartext: Vec<CleartextEndpoint> = Vec::new();
         let dsn = connection(&get, "LAZYVIEW", false, Some(("source", &mut cleartext)))?.ok_or_else(|| {
@@ -903,7 +1093,10 @@ impl Config {
         // refused here with the "not supported yet" message; binlog::replica_opts stays
         // the MySQL-only DSN parser).
         let source_family = crate::dialect::Family::from_source_dsn(&dsn)?;
-        let instance_id = get("LAZYVIEW_INSTANCE_ID").unwrap_or_else(|| "default".into());
+        let instance_id = get("LAZYVIEW_INSTANCE_ID").unwrap_or_else(|| {
+            note_default("LAZYVIEW_INSTANCE_ID", "string=default");
+            "default".into()
+        });
         // The telemetry gate, read once and here only: `crate::otel` is host-neutral code (H2) and
         // takes the resolved file as a parameter of `init`, so the same module serves lazy-wire-fire's
         // own value too. The gate opens the file and parses it, so anything that is not an existing
@@ -926,6 +1119,7 @@ impl Config {
             None
         };
         let num = |k: &str, d: u64| -> Result<u64> {
+            note_number_default(k, d);
             match get(k) {
                 Some(v) => v
                     .trim()
@@ -935,6 +1129,7 @@ impl Config {
             }
         };
         let flag = |k: &str, d: bool| -> Result<bool> {
+            note_bool_default(k, d);
             match get(k).map(|v| v.trim().to_ascii_lowercase()) {
                 None => Ok(d),
                 Some(v) if ["1", "true", "yes", "on"].contains(&v.as_str()) => Ok(true),
@@ -943,7 +1138,10 @@ impl Config {
             }
         };
         let start_mode = match get("LAZYVIEW_START_MODE").map(|v| v.to_ascii_lowercase()) {
-            None => StartMode::Resume,
+            None => {
+                note_default("LAZYVIEW_START_MODE", "enum=resume");
+                StartMode::Resume
+            }
             Some(v) => match v.as_str() {
                 "resume" => StartMode::Resume,
                 "rebuild" => StartMode::Rebuild,
@@ -953,7 +1151,10 @@ impl Config {
         };
         let on_missing_binlog =
             match get("LAZYVIEW_ON_MISSING_BINLOG").map(|v| v.to_ascii_lowercase()) {
-                None => MissingBinlog::Fail,
+                None => {
+                    note_default("LAZYVIEW_ON_MISSING_BINLOG", "enum=fail");
+                    MissingBinlog::Fail
+                }
                 Some(v) => match v.as_str() {
                     "fail" => MissingBinlog::Fail,
                     "rebuild" => MissingBinlog::Rebuild,
@@ -971,7 +1172,10 @@ impl Config {
         // repair arm, with `pause` (ruling 4's memory-safe interim default) the other arm.
         let lag_over_budget =
             match get("LAZYVIEW_LAG_OVER_BUDGET").map(|v| v.trim().to_ascii_lowercase()) {
-                None => LagOverBudget::default(),
+                None => {
+                    note_default("LAZYVIEW_LAG_OVER_BUDGET", "enum=pause");
+                    LagOverBudget::default()
+                }
                 Some(v) => match v.as_str() {
                     "" | "pause" => LagOverBudget::Pause,
                     "drop_refresh" => LagOverBudget::DropRefresh,
@@ -997,7 +1201,10 @@ impl Config {
                 .trim()
                 .parse()
                 .context("LAZYVIEW_SERVER_ID must be a number")?,
-            None => random_server_id(),
+            None => {
+                note_default("LAZYVIEW_SERVER_ID", "dynamic=random-server-id");
+                random_server_id()
+            }
         };
         if server_id == 0 {
             bail!("LAZYVIEW_SERVER_ID must not be 0");
@@ -1008,7 +1215,10 @@ impl Config {
         }
         let supervisor_mode =
             match get("LAZYVIEW_SUPERVISOR").map(|v| v.trim().to_ascii_lowercase()) {
-                None => SupervisorMode::Adaptive,
+                None => {
+                    note_default("LAZYVIEW_SUPERVISOR", "enum=adaptive");
+                    SupervisorMode::Adaptive
+                }
                 Some(v) => match v.as_str() {
                     "" | "adaptive" => SupervisorMode::Adaptive,
                     "fixed" => SupervisorMode::Fixed,
@@ -1264,7 +1474,10 @@ impl Config {
             // (LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080); the container health check still works, it
             // probes its own loopback.
             health_addr: match get("LAZYVIEW_HEALTH_ADDR").map(|v| v.trim().to_string()) {
-                None => Some(([127, 0, 0, 1], 8080).into()),
+                None => {
+                    note_default("LAZYVIEW_HEALTH_ADDR", "string=127.0.0.1:8080");
+                    Some(default_health_addr())
+                }
                 Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => None,
                 Some(v) => Some(v.parse().with_context(|| {
                     format!("LAZYVIEW_HEALTH_ADDR must be host:port or off, got {v}")
@@ -1653,13 +1866,19 @@ fn assemble(
     };
     let db = part("DATABASE")
         .ok_or_else(|| anyhow!("{prefix}_DATABASE is required (the schema lazyview works in)"))?;
-    let user = part("USER").unwrap_or_else(|| "root".into());
+    let user = part("USER").unwrap_or_else(|| {
+        note_default(&format!("{prefix}_USER"), "string=root");
+        "root".into()
+    });
     let port: u16 = match part("PORT") {
         Some(p) => p
             .trim()
             .parse()
             .with_context(|| format!("{prefix}_PORT must be a port number"))?,
-        None => 3306,
+        None => {
+            note_default(&format!("{prefix}_PORT"), "number=3306");
+            3306
+        }
     };
     let auth = match password {
         Some(pw) => format!("{}:{}", encode(&user), encode(pw.expose())),
