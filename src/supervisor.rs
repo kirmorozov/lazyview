@@ -981,6 +981,9 @@ struct FailedWrite {
     batch: Arc<Option<UnitChunk>>,
 }
 
+type FailedErrors = Vec<(String, anyhow::Error)>;
+type FailedBatches = BTreeMap<String, Arc<Option<UnitChunk>>>;
+
 /// State shared by the ops of one run.
 struct Run {
     job: Job,
@@ -1042,12 +1045,7 @@ impl Run {
 
 /// Splits the run's failure map into the scheduling list and the shared batch list without
 /// cloning any keys.
-fn split_failed(
-    failed: BTreeMap<String, FailedWrite>,
-) -> (
-    Vec<(String, anyhow::Error)>,
-    BTreeMap<String, Arc<Option<UnitChunk>>>,
-) {
+fn split_failed(failed: BTreeMap<String, FailedWrite>) -> (FailedErrors, FailedBatches) {
     let mut errors = Vec::with_capacity(failed.len());
     let mut batches = BTreeMap::new();
     for (name, failure) in failed {

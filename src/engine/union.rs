@@ -18,6 +18,7 @@ impl Engine {
     /// ordinary single-plan refresh with a branch-scoped chunk; no branch's keys are ever handed
     /// to another branch's plan or to the ordinary lag key sets. A branch that owes a fresh read
     /// uses the streaming shadow path below, so target debt never becomes a whole-UNION rebuild.
+    #[allow(clippy::too_many_arguments)] // refresh_union: mirrors refresh's per-view inputs; grouping them would hide the branch recursion contract.
     pub(super) async fn refresh_union(
         &mut self,
         i: usize,

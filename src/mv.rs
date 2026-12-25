@@ -1918,6 +1918,7 @@ pub struct BranchFilled {
     pub source_queries: u64,
 }
 
+#[allow(clippy::too_many_arguments)] // branch_sql_count: the target, statement bound and metrics are explicit call-site inputs.
 async fn branch_sql_count(
     conn: &mut crate::target::Conn,
     kind: Kind,
