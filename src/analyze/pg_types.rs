@@ -171,23 +171,51 @@ fn resolved_column_type(
     names: NameCase,
     e: &Expr,
 ) -> Option<&'static str> {
+    fn unique(
+        aliases: &[(String, Arc<TableInfo>)],
+        mut matches: impl Iterator<Item = (usize, usize)>,
+    ) -> Option<&'static str> {
+        let (alias, column) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        column_type(&aliases[alias].1.columns[column])
+    }
+
     match e {
         Expr::Nested(inner) => resolved_column_type(aliases, names, inner),
         Expr::Identifier(id) => {
             let name = ident_name(id);
-            let mut matches = aliases.iter().enumerate().filter_map(|(i, (_, table))| {
-                table.col_index(&name).map(|column| (i, column))
-            });
-            let (alias, column) = matches.next()?;
-            if matches.next().is_some() {
-                return None;
-            }
-            column_type(&aliases[alias].1.columns[column])
+            unique(
+                aliases,
+                aliases.iter().enumerate().filter_map(|(i, (_, table))| {
+                    table.col_index(&name).map(|column| (i, column))
+                }),
+            )
         }
-        _ => {
-            let (alias, column) = Scope { aliases, names }.resolve(e)?;
-            column_type(&aliases[alias].1.columns[column])
+        Expr::CompoundIdentifier(parts) => {
+            let column = ident_name(parts.last()?);
+            let table = ident_name(parts.get(parts.len().checked_sub(2)?)?);
+            let schema = if parts.len() >= 3 {
+                Some(ident_name(&parts[parts.len() - 3]))
+            } else {
+                None
+            };
+            unique(
+                aliases,
+                aliases.iter().enumerate().filter_map(|(i, (alias, info))| {
+                    if !names.alias_eq(alias, &table)
+                        || schema
+                            .as_ref()
+                            .is_some_and(|s| !names.alias_eq(&info.schema, s))
+                    {
+                        return None;
+                    }
+                    info.col_index(&column).map(|column| (i, column))
+                }),
+            )
         }
+        _ => None,
     }
 }
 
