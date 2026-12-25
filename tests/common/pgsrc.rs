@@ -229,9 +229,7 @@ pub async fn servers_or_skip(test: &str) -> Option<Vec<Source>> {
     if let Some((var, _)) = list_text() {
         static PROVENANCE: OnceLock<()> = OnceLock::new();
         if PROVENANCE.set(()).is_ok() {
-            use std::io::Write as _;
-            let _ = writeln!(
-                std::io::stderr(),
+            eprintln!(
                 "PGSRC-SOURCE: the PostgreSQL-source list came from {var} (tried: {}; the \
                  PostgreSQL-target list shares that name when nothing more specific is set)",
                 SOURCE_VARS.join(", ")
