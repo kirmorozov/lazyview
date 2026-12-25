@@ -2862,7 +2862,8 @@ mod tests {
 
     #[test]
     fn merge_interval_binary_search_handles_gaps_and_coalescing() {
-        let cases: &[(&[(u64, u64)], u64, u64, &[(u64, u64)])] = &[
+        type Case<'a> = (&'a [(u64, u64)], u64, u64, &'a [(u64, u64)]);
+        let cases: &[Case<'_>] = &[
             (&[], 5, 5, &[(5, 5)]),
             (&[(1, 1), (5, 5)], 3, 3, &[(1, 1), (3, 3), (5, 5)]),
             (&[(1, 1), (5, 5)], 2, 2, &[(1, 2), (5, 5)]),
