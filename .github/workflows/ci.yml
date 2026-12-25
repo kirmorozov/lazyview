@@ -1798,7 +1798,9 @@ jobs:
         # tests/public_surface.rs, BY NAME (the C4 rule again: a suite no step names can go green
         # while running nothing). It is the compile-and-call pin on the items lazy-wire-fire
         # reaches and the trait impls it builds on — its header lists them and what the host does
-        # with each, the tenth (`binlog::gtid_state`, lv-super's ruling of 2026-12-08) among them
+        # with each, the eleventh (`host_built_gtid_sets_drop_empty_interval_lists`: a host-built
+        # `GtidSet` drops empty interval lists, the invariant lazy-wire-fire meets when it builds a
+        # set) among them
         # — and it is a separate crate on purpose: inside `src/` a `pub(crate)` item
         # compiles exactly as a `pub` one does, so only a `tests/` file can fail when an item stops
         # being public. The same suite runs again in `nodefault`, in the shape lazy-wire-fire really
@@ -1813,6 +1815,7 @@ jobs:
             | tee "$log"
           tests=(the_hex_marker_is_the_text_the_host_compares_against
                  the_resumed_gtid_set_round_trips_through_the_three_calls
+                 host_built_gtid_sets_drop_empty_interval_lists
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
@@ -2205,6 +2208,7 @@ jobs:
             | tee "$log"
           tests=(the_hex_marker_is_the_text_the_host_compares_against
                  the_resumed_gtid_set_round_trips_through_the_three_calls
+                 host_built_gtid_sets_drop_empty_interval_lists
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls

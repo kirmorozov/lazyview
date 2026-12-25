@@ -343,8 +343,11 @@ pub fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
 /// a known key costs O(log K) borrowed lookup + O(log I) search + O(1) merge, with no key `String`
 /// allocation (I = that key's intervals). The tail moves in place, O(I), only when the interval
 /// count changes: a new gap (`Vec::insert`, no allocation apart from capacity growth) or a closed
-/// gap. A vacant key allocates one `String` (and its first interval vector). `false` = not this
-/// flavor's grammar: the set is left untouched.
+/// gap. A vacant key explicitly allocates one owned `String` and its first interval `Vec` buffer
+/// (capacity 1); `BTreeMap` insertion can additionally allocate a node on growth. Its ONE-interval
+/// normalization is O(1) and allocation-free. That vacant arm runs only for a new source id, not
+/// for each later transaction once the key exists.
+/// `false` = not this flavor's grammar: the set is left untouched.
 pub fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::merge_gtid(set, gtid),
@@ -2991,6 +2994,60 @@ mod tests {
         // Only the O(log I) probe counts differ between the sizes; the merge work (intervals
         // touched) and the allocations are identical.
         assert_eq!(observations[0], observations[1]);
+    }
+
+    #[test]
+    fn vacant_key_insert_work_and_allocations_are_constant_at_two_sizes() {
+        use std::hint::black_box;
+
+        const MYSQL_KEY: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+        const MARIA_KEY: &str = "9999-9999";
+        for (flavor, new_key) in [(Flavor::MySql, MYSQL_KEY), (Flavor::MariaDb, MARIA_KEY)] {
+            // This is the insertion called by the vacant arm of both `merge_gtid` functions. Measure
+            // that insertion itself, not merge_interval after the setup inserts.
+            let mut warm = mysql::GtidSet::new();
+            let mut warm_work = mysql::NormalizationWork::default();
+            warm.insert_counted(new_key.to_string(), vec![(1, 1)], &mut warm_work);
+
+            let mut observations = Vec::new();
+            for existing in [10usize, 100] {
+                let mut set = mysql::GtidSet::new();
+                for i in 0..existing {
+                    let key = match flavor {
+                        Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}"),
+                        Flavor::MariaDb => format!("{}-1", 1000 + i),
+                        _ => unreachable!(),
+                    };
+                    set.insert(key, vec![(1, 1)]);
+                }
+                assert_eq!(set.len(), existing);
+                assert!(!set.contains_key(new_key));
+
+                let mut work = mysql::NormalizationWork::default();
+                let (previous, allocations) = crate::alloc_measure::count(|| {
+                    set.insert_counted(
+                        black_box(new_key.to_string()),
+                        black_box(vec![(1, 1)]),
+                        &mut work,
+                    )
+                });
+                assert!(previous.is_none(), "the probe key must be vacant");
+                assert_eq!(set.len(), existing + 1);
+                assert_eq!(set.get(new_key).map(Vec::as_slice), Some(&[(1, 1)][..]));
+                assert!(work.visits > 0 && work.comparisons > 0);
+                println!(
+                    "{flavor:?}, K={existing}: normalization_visits={}, normalization_comparisons={}, allocations={allocations}",
+                    work.visits, work.comparisons
+                );
+                observations.push((work.visits, work.comparisons, allocations));
+            }
+            // K changes only the BTreeMap's O(log K) key search. The one-interval normalization
+            // walk, its comparisons, and the measured allocations are identical at the two sizes.
+            assert_eq!(
+                observations[0], observations[1],
+                "vacant-key one-interval insertion must not walk the existing keys"
+            );
+        }
     }
 
     #[test]

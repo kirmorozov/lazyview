@@ -471,11 +471,13 @@ pub(crate) fn parse_gtid_set(text: &str) -> mysql::GtidSet {
 /// known pair with I intervals: O(log K) borrowed lookup + O(log I) search + O(1) merge
 /// (`mysql::merge_interval`; the sequential case skips the search). The tail moves in place, O(I),
 /// only when the interval count changes: a new gap (`Vec::insert`, no allocation apart from
-/// capacity growth) or a closed gap (the number bridges its two neighbours). No key `String`
-/// allocation; only a vacant pair allocates its key and first interval vector. The pair is
-/// formatted into a 21-byte stack buffer, whose capacity is two `u32` decimal strings and one
-/// dash. A token that is not a well-formed `digits-digits-digits` returns `false` and changes
-/// nothing (dropped, never guessed).
+/// capacity growth) or a closed gap (the number bridges its two neighbours). A known pair allocates
+/// no key `String`. A vacant pair explicitly allocates one owned key `String` and its first interval
+/// `Vec` buffer (capacity 1); `BTreeMap` insertion can additionally allocate a node on growth. Its
+/// ONE-interval normalization is O(1) and allocation-free. That vacant arm runs only for a new pair,
+/// not for each later transaction once the pair exists. The pair is formatted into a 21-byte stack
+/// buffer, whose capacity is two `u32` decimal strings and one dash. A token that is not a
+/// well-formed `digits-digits-digits` returns `false` and changes nothing (dropped, never guessed).
 pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
     let mut f = gtid.trim().split('-');
     let (Some(dom), Some(server), Some(seq), None) = (f.next(), f.next(), f.next(), f.next())

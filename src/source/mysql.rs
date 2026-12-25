@@ -1392,12 +1392,47 @@ impl GtidSet {
     /// adjacency in place. An empty list (or one containing only reversed ranges) names no
     /// transaction, so it is dropped: any previous value for `key` is removed and returned instead
     /// of storing an empty value.
+    ///
+    /// Cost, with n supplied intervals and K existing keys: normalization is O(n log n)
+    /// (`retain` O(n), unstable sort O(n log n), coalescing O(n)), and the map insertion is
+    /// O(log K). Normalization reuses the supplied Vec and allocates nothing. The vacant-key
+    /// per-transaction callers `mysql::merge_gtid` and `maria::merge_gtid` supply ONE interval, so
+    /// that normalization is O(1); it runs only for a new source id (normally once per new server
+    /// UUID), not for each later transaction on an existing key. That vacant merge explicitly
+    /// allocates one owned key `String` and one first-interval `Vec` buffer
+    /// (`Vec::with_capacity(1)`); `BTreeMap` insertion can additionally allocate a node when its
+    /// leaf grows. The multi-interval public routes are `Extend::extend`,
+    /// `FromIterator::from_iter` (including `From<BTreeMap>` via `collect`), and `gtid_missing`;
+    /// they are host/startup/status paths, not the per-transaction known-key merge.
     pub fn insert(&mut self, key: String, intervals: Vec<(u64, u64)>) -> Option<Vec<(u64, u64)>> {
-        let intervals = normalize_intervals(intervals);
+        self.insert_impl(key, intervals, normalize_intervals)
+    }
+
+    fn insert_impl(
+        &mut self,
+        key: String,
+        intervals: Vec<(u64, u64)>,
+        normalize: impl FnOnce(Vec<(u64, u64)>) -> Vec<(u64, u64)>,
+    ) -> Option<Vec<(u64, u64)>> {
+        let intervals = normalize(intervals);
         if intervals.is_empty() {
             return self.entries.remove(&key);
         }
         self.entries.insert(key, intervals)
+    }
+
+    /// The counted form of `insert`, sharing the production normalization and map-insertion code.
+    /// `NormalizationWork` counts interval visits and comparisons, not BTreeMap key probes.
+    #[cfg(test)]
+    pub(crate) fn insert_counted(
+        &mut self,
+        key: String,
+        intervals: Vec<(u64, u64)>,
+        work: &mut NormalizationWork,
+    ) -> Option<Vec<(u64, u64)>> {
+        self.insert_impl(key, intervals, |intervals| {
+            normalize_intervals_counted(intervals, work)
+        })
     }
 
     /// Removes a source id. Removal cannot violate the non-empty-value invariant.
@@ -1420,16 +1455,65 @@ impl GtidSet {
 /// Canonicalizes a host-supplied interval vector in place. Public insertion therefore preserves
 /// the sorted, disjoint, coalesced precondition used by the binary-search merge, not just the
 /// non-empty-value invariant. Reversed ranges name no transaction and are dropped.
-fn normalize_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    intervals.retain(|(lo, hi)| lo <= hi);
-    intervals.sort_unstable();
+///
+/// For n intervals this is O(n log n), dominated by the unstable sort, and allocates no new Vec.
+/// The vacant-key merge callers pass one interval, making the retain, sort and coalescing passes
+/// O(1); the caller allocates the owned key and first interval Vec, while map-node growth is a
+/// separate `BTreeMap` concern. Normalization itself allocates nothing.
+fn normalize_intervals(intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    normalize_intervals_impl(intervals, |_| {})
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NormalizationWork {
+    pub(crate) visits: usize,
+    pub(crate) comparisons: usize,
+}
+
+#[derive(Clone, Copy)]
+enum NormalizationEvent {
+    Visit,
+    Compare,
+}
+
+#[cfg(test)]
+fn normalize_intervals_counted(
+    intervals: Vec<(u64, u64)>,
+    work: &mut NormalizationWork,
+) -> Vec<(u64, u64)> {
+    normalize_intervals_impl(intervals, |event| match event {
+        NormalizationEvent::Visit => work.visits += 1,
+        NormalizationEvent::Compare => work.comparisons += 1,
+    })
+}
+
+fn normalize_intervals_impl(
+    mut intervals: Vec<(u64, u64)>,
+    mut step: impl FnMut(NormalizationEvent),
+) -> Vec<(u64, u64)> {
+    intervals.retain(|(lo, hi)| {
+        step(NormalizationEvent::Visit);
+        step(NormalizationEvent::Compare);
+        lo <= hi
+    });
+    intervals.sort_unstable_by(|a, b| {
+        step(NormalizationEvent::Compare);
+        a.cmp(b)
+    });
     let mut read = 0;
     let mut write = 0;
     while read < intervals.len() {
+        step(NormalizationEvent::Visit);
         let (mut lo, mut hi) = intervals[read];
         read += 1;
-        while read < intervals.len() && intervals[read].0 <= hi.saturating_add(1) {
+        while read < intervals.len() {
+            step(NormalizationEvent::Visit);
+            step(NormalizationEvent::Compare);
             let (next_lo, next_hi) = intervals[read];
+            if next_lo > hi.saturating_add(1) {
+                break;
+            }
             read += 1;
             lo = lo.min(next_lo);
             hi = hi.max(next_hi);
@@ -1707,9 +1791,12 @@ pub fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
 /// O(log K) borrowed lookup + O(log I) search + O(1) merge ([`merge_interval`]; the sequential
 /// case skips the search). The tail moves in place, O(I), only when the interval count changes:
 /// a new gap (`Vec::insert`, no allocation apart from capacity growth) or a closed gap (the
-/// number bridges its two neighbours). No key `String` allocation; only a vacant id allocates its
-/// key and first interval vector. Text that is not a well-formed `sid:number` returns `false` and
-/// changes nothing — dropped, never guessed (the caller keeps its older set, which under-claims
+/// number bridges its two neighbours). A known key allocates no key `String`. A vacant id
+/// explicitly allocates one owned key `String` and its first interval `Vec` buffer (capacity 1);
+/// `BTreeMap` insertion can additionally allocate a node on growth. Its ONE-interval normalization
+/// is O(1) and allocation-free. That vacant arm runs only for a new source id, not for each later
+/// transaction once the key exists. Text that is not a well-formed `sid:number` returns `false`
+/// and changes nothing — dropped, never guessed (the caller keeps its older set, which under-claims
 /// and so stays safe).
 pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
     let Some((head, gno)) = gtid.rsplit_once(':') else {
