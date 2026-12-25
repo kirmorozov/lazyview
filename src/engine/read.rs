@@ -433,6 +433,7 @@ impl Engine {
     /// Units of pinned cascade children whose parent key changed (see `ViewDirty::marks`):
     /// the materialized units a presence column marks for the parent's old key, and the current
     /// units holding rows with a new key (a key update into a pinned value).
+    #[allow(clippy::type_complexity)] // presence_lookups: marks and holds are ordinal/Datum slices; keep both sides explicit.
     pub(super) async fn presence_lookups(
         &mut self,
         plan: &ViewPlan,
@@ -826,6 +827,7 @@ pub(super) fn plain_lookups(plan: &ViewPlan) -> impl Iterator<Item = usize> + '_
 /// bookkeeping that lets the next flush trust this one's snapshot. Where the reader keeps hop
 /// answers ([`Reads::keeps_hop_answers`]), an alias whose units come through a hop takes them
 /// from the version's answers instead of a statement over its images ([`hop_lookup`], #330).
+#[allow(clippy::too_many_arguments)] // lookups: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn lookups<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
@@ -985,6 +987,7 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
 
 /// Units of pinned cascade children whose parent key changed, on any [`Reads`] (see
 /// [`Engine::presence_lookups`]).
+#[allow(clippy::type_complexity)] // presence_lookups: marks and holds are ordinal/Datum slices; keep both sides explicit.
 pub(super) async fn presence_lookups<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
@@ -1048,6 +1051,7 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
 /// Lineage lookup of alias `alias` on any [`Reads`]: the materialized rows that hold the old keys
 /// and, with `current`, the current source rows that hold them (see [`Engine::lineage_lookup`];
 /// without it the hop answers give those, [`hop_lookup`]).
+#[allow(clippy::too_many_arguments)] // lineage_lookup: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,

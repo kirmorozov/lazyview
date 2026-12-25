@@ -329,6 +329,7 @@ pub(crate) type KeyPartRow = (String, Option<i64>, Option<String>, String);
 ///   part) or for a column dropped since the index was built. That part keeps its `None` and is
 ///   `keys_from`'s to answer: its unique index goes, its primary key is refused by the name the
 ///   catalog did not give.
+#[allow(clippy::type_complexity)] // key_part_rows: the adapter returns the five-column key row consumed by keys_from.
 pub(crate) fn key_part_rows(
     rows: &[KeyPartRow],
 ) -> Result<Vec<(String, u64, Option<String>, Option<u64>, String)>> {

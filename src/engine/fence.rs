@@ -567,6 +567,7 @@ impl Engine {
     }
 
     /// XA COMMIT of a transaction read in this run: its rows become visible now.
+    #[allow(clippy::type_complexity)] // xa_committed: each entry pairs a table/kind with its before-and-after binlog rows.
     pub(super) fn xa_committed(&mut self, reader: &Reader, xid: &str, xa: XaTxn) -> Result<()> {
         let mut by_table: Vec<(
             TableRef,

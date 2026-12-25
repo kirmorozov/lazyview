@@ -1159,6 +1159,7 @@ async fn load_view_bases(
 /// (a nullable unique column admits several NULL rows). Rows come ordered by index name and
 /// sequence. An index column the table does not have is broken metadata: a loud error naming
 /// table and column, never a silently shorter key (`TableInfo::row_key` feeds the dedup key).
+#[allow(clippy::type_complexity)] // keys_from: the five fields mirror the statistics row consumed by the key adapter.
 pub(crate) fn keys_from(
     table: &str,
     rows: &[(String, u64, Option<String>, Option<u64>, String)],

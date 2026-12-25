@@ -4938,7 +4938,9 @@ jobs:
     timeout-minutes: 45
     env:
       COMPOSE_FILE: docker-compose.test.yml
-      SERVICES: pg17 pg18 pg19 pg17-tls
+      # mysql84 holds lazyview's metadata tables for the E2 engine-stream leg; the PostgreSQL
+      # services remain the source matrix used by every other leg in this job.
+      SERVICES: mysql84 pg17 pg18 pg19 pg17-tls
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-pg, on the source side: start servers, download the
             # build-tests artifact (this job compiles nothing), wait, print versions
@@ -5038,7 +5040,11 @@ jobs:
       - name: server versions
         run: |
           for s in $SERVICES; do
-            echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
+            if [ "$s" = mysql84 ]; then
+              echo "mysql84: $(docker compose exec -T mysql84 sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')"
+            else
+              echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
+            fi
           done
       # What this job runs is scripts/pgsrc-legs.d/, ONE FILE PER LEG: the step below runs every
       # file of that directory in order, and each file carries its own name, its servers and the

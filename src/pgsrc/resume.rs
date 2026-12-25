@@ -108,10 +108,6 @@ pub struct Saved {
 /// typo in some other field), and the trailing `timeline=<digits>` part counts as a timeline only
 /// spelled exactly that way — a `timeline=three` stays part of the database name, because
 /// inventing a timeline is exactly the guessing this module exists to refuse.
-#[allow(dead_code)] // the caller that turns a stored `Cursor` into `ResumeFrom::Saved` is the
-                    // engine's stream wiring (the same place that calls `verdict`); until it lands,
-                    // the lib test `what_a_stream_saves_its_own_check_reads` and the live legs are
-                    // its callers, and they read the cursor the reader writes.
 pub fn saved(cursor: &Cursor) -> Option<Saved> {
     if !cursor.is_some() {
         return None;
@@ -183,9 +179,6 @@ pub struct HistoryLine {
 /// guard that guesses is the thing the whole failover plan is written against. The LSN half goes
 /// through the crate's one LSN codec ([`super::slot::parse_cursor`]), the same refusal
 /// `pg_lsn` itself makes.
-#[allow(dead_code)] // the live leg reaches it only on a server above timeline 1, and CI's three
-                    // majors are all on timeline 1: the multi-entry path is pinned by the recorded
-                    // bytes and by the fixtures until a pg-ha flavor promotes a pair in CI.
 pub fn parse_history(text: &str) -> Result<Vec<HistoryLine>> {
     let mut lines = Vec::new();
     for (no, raw) in text.lines().enumerate() {
@@ -346,10 +339,6 @@ impl ClusterIdentity {
 /// A stream that already holds its session does NOT call this: [`transport::ReplicationStream`]
 /// read the same facts on the session it opened ([`facts_of`]), and a second session would be a
 /// second answer of the same question.
-#[allow(dead_code)] // its caller is the live leg (tests/pgsrc_resume.rs), which dials its OWN
-                    // session to read the facts and check them against the catalog's answers —
-                    // that second, independent reading is the leg's point. A stream that already
-                    // holds a session reads the same facts on it with [`facts_of`].
 pub async fn server_facts(
     dsn: &str,
     slot: &str,

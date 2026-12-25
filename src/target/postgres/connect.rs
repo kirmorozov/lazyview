@@ -82,7 +82,8 @@ impl PgConn {
             .query_one("SELECT pg_backend_pid()", &[])
             .await
             .context("reading pg_backend_pid()")?
-            .get(0);
+            .try_get::<_, i32>(0)
+            .context("reading pg_backend_pid() result")?;
         for stmt in session_setup(lock_wait_s, row_lock_wait) {
             client
                 .execute(&stmt, &[])
@@ -97,7 +98,8 @@ impl PgConn {
             .query_one("SELECT current_setting('server_version_num')::int8", &[])
             .await
             .context("reading server_version_num on the new connection")?
-            .get(0);
+            .try_get::<_, i64>(0)
+            .context("reading server_version_num column")?;
         let server_version_num = u32::try_from(version)
             .with_context(|| format!("server_version_num `{version}` is not a version number"))?;
         Ok(PgConn {

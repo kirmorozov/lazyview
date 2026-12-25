@@ -152,6 +152,7 @@ PGSRC_LEGS_PINNED=(
   build-truncate-vs-swap
   cursor
   ddl-check
+  engine-stream
   export-snapshot
   failover-promote
   failover-resume-gate

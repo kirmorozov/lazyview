@@ -1563,6 +1563,7 @@ fn derived_cascades() {
 }
 
 /// A catalog of `[(name, columns, pk, cascades)]` over the neutral column types of [`table`].
+#[allow(clippy::type_complexity)] // catalog_with: each catalog entry names its columns, key ordinals and cascades.
 fn catalog_with(
     entries: &[(&str, &[(&str, &str)], &[usize], Vec<ForeignKey>)],
 ) -> HashMap<TableRef, Arc<TableInfo>> {

@@ -1324,10 +1324,9 @@ impl BinlogReader {
         self.t.decoded_rows(table_id, event)
     }
 
-    // The image-map hooks below answer a caller that lives in `engine.rs`, outside
-    // this copy-set file: lazy-wire-fire copies this file byte for byte and has no such
-    // call site yet, so each carries the allow that keeps the copy unedited (the
-    // arrangement `lib.rs` records for the `dialect` and `source` seams).
+    // The image-map hooks below are called through `source::Reader` by the engine at the
+    // TABLE_MAP and DDL boundaries and per rows event. lazy-wire-fire uses the lazyview crate
+    // directly, so no copy-specific exemption is needed.
     //
     // #492 splits them by receiver, and the split is the whole design: the three that answer an
     // event (`image_map`, `image_maps_reconciled`, `image_map_shape`) take `&self` and only read
@@ -1339,13 +1338,11 @@ impl BinlogReader {
     // traits are pinned by the assertion next to `Tracker`.
 
     /// C-01 (#7): see [`Tracker::image_map`].
-    #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn image_map(&self, table: &crate::catalog::TableRef, width: usize) -> ImageRead {
         self.t.image_map(table, width)
     }
 
     /// C-01 (#7): see [`Tracker::set_image_maps`].
-    #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn set_image_maps(
         &mut self,
         table: crate::catalog::TableRef,
@@ -1357,19 +1354,16 @@ impl BinlogReader {
     }
 
     /// C-01 (#7): see [`Tracker::poison_image_maps`].
-    #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn poison_image_maps(&mut self, table: crate::catalog::TableRef) {
         self.t.poison_image_maps(table);
     }
 
     /// C-01 (#7): see [`Tracker::forget_image_maps`].
-    #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn forget_image_maps(&mut self, table: &crate::catalog::TableRef) {
         self.t.forget_image_maps(table);
     }
 
     /// C-01 (#7), R3: see [`Tracker::image_maps_reconciled`].
-    #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn image_maps_reconciled(
         &self,
         table: &crate::catalog::TableRef,
@@ -1379,13 +1373,11 @@ impl BinlogReader {
     }
 
     /// C-01 (#7): see [`Tracker::forget_all_image_maps`].
-    #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn forget_all_image_maps(&mut self) {
         self.t.forget_all_image_maps();
     }
 
     /// C-01 (#7), R1: see [`Tracker::image_map_shape`].
-    #[allow(dead_code)] // engine-only hook: see the note above
     pub(crate) fn image_map_shape(&self, table: &crate::catalog::TableRef) -> (u64, u64) {
         self.t.image_map_shape(table)
     }

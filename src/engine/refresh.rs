@@ -1599,6 +1599,7 @@ impl Engine {
     /// yet. Every later round has them in hand, and its writes ride the supervisor's own pool, so a
     /// control connection that went away is no reason for a round to wait for a connect to a target
     /// that may be dead (#214, #785): whoever needs the connection itself dials it.
+    #[allow(clippy::too_many_arguments)] // prepare_refresh: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub(super) async fn prepare_refresh(
         &mut self,
         plan: &Arc<ViewPlan>,

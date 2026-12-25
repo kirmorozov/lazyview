@@ -566,6 +566,7 @@ impl Tables {
 }
 
 /// What the action answers when a job's hop items ask: per hop and link value, the ids it reaches.
+#[allow(clippy::type_complexity)] // Answers: the callback returns the keys reached for one hop and link value.
 struct Answers(Box<dyn Fn(HopId, &[Datum]) -> Vec<Key>>);
 
 impl Answers {
@@ -577,6 +578,7 @@ impl Answers {
 
 /// Runs due jobs until none is due, as `drain` does, resolving the hop items through `answers`:
 /// per job, its facts (empty for a target that declares none) and the ids its items resolved.
+#[allow(clippy::type_complexity)] // run: each job contributes its facts and resolved keys as one result pair.
 fn run(
     core: &mut Core<u64>,
     answers: &Answers,
@@ -637,6 +639,7 @@ fn target(core: &mut Core<u64>, p: Arc<ViewPlan>) -> TargetId {
 }
 
 /// `rows` of each named table (`cols` columns) as ONE transaction ending at `end`.
+#[allow(clippy::type_complexity)] // tx: each table entry carries its column count and before/after row images.
 fn tx(
     core: &mut Core<u64>,
     tables: &[(&str, usize, Vec<(Option<BinlogRow>, Option<BinlogRow>)>)],
@@ -660,6 +663,7 @@ fn tx(
 
 /// The facts `out` took, per job, as (id, op, cascaded) ascending. `due` gives one job per target
 /// in the order the targets were added, so a job is the next target that had work.
+#[allow(clippy::type_complexity)] // facts: each job's facts are flattened to sortable id/op/cascade triples.
 fn facts(out: &[(Vec<(SpaceId, Key, Fact)>, Vec<Key>)]) -> Vec<Vec<(i64, Op, bool)>> {
     out.iter()
         .map(|(fs, _)| {
@@ -680,6 +684,7 @@ fn facts(out: &[(Vec<(SpaceId, Key, Fact)>, Vec<Key>)]) -> Vec<Vec<(i64, Op, boo
 }
 
 /// The ids `out` resolved from its items, per job, as i64 ascending.
+#[allow(clippy::type_complexity)] // resolved: each job's resolved keys are flattened to sortable ids.
 fn resolved(out: &[(Vec<(SpaceId, Key, Fact)>, Vec<Key>)]) -> Vec<Vec<i64>> {
     out.iter()
         .map(|(_, ks)| {
