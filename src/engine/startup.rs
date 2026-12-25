@@ -1798,6 +1798,7 @@ impl Engine {
             live: None,
             next: None,
             error: None,
+            panic_streak: None,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,

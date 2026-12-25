@@ -171,6 +171,9 @@ impl Engine {
                         }
                         continue;
                     }
+                    // A changed definition is a new episode, even though the slot id stays the
+                    // same; a terminally panicking old definition must not block its replacement.
+                    self.slots[idx].panic_streak = None;
                     idx
                 }
                 None => self.new_slot(d),
@@ -427,6 +430,7 @@ pub(super) mod tests {
             live,
             next,
             error: None,
+            panic_streak: None,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,

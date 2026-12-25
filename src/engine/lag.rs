@@ -1943,7 +1943,7 @@ impl Engine {
     /// view goes to [`Self::lag_build`] (the streamed build) instead, in either maintenance mode
     /// — a lag catch-up is never the whole-view read of `prepare_refresh` (guard R1).
     pub(super) async fn retry_lag(&mut self, i: usize) {
-        if self.lag_retries_held(i) {
+        if self.panic_halted(i) || self.lag_retries_held(i) {
             return;
         }
         for g in self.lag_due(i, true) {
@@ -1967,6 +1967,9 @@ impl Engine {
             // TAKEN the group out of the lag map: a panic that unwound the retry unwound the debt
             // with it, so the arm below re-arms it rather than let the target answer for rows no
             // one wrote.
+            // Cost: one catch_unwind and one on_heap Box per due target group, at most one group
+            // per target per pass; the group's units and the configured chunk/target bounds bound
+            // the work, and supervised detached retries are bounded by their claims instead.
             let (t, name, plan) = (g.t.clone(), g.name.clone(), g.plan.clone());
             if let Err(e) = view_op("lag catch-up", on_heap(|| self.retry_lag_one(g))).await {
                 error!(view = %name, target = %t, "lag catch-up panicked: {e:#}");
@@ -2866,6 +2869,9 @@ impl Engine {
             None => return,
         };
         for i in 0..self.slots.len() {
+            if self.panic_halted(i) {
+                continue;
+            }
             if self.lag_retries_held(i) {
                 continue;
             }

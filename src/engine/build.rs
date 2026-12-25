@@ -105,6 +105,11 @@ impl Engine {
         targets: Vec<String>,
         kind: BuildKind,
     ) {
+        // A terminally panicking view has no automatic build to start. Non-retry definition and
+        // rebuild requests clear the episode before they reach this function.
+        if self.panic_halted(idx) {
+            return;
+        }
         let partial = !matches!(kind, BuildKind::Replace);
         // A build rewrites this view's table from a fresh read of the source, so a whole-view
         // sweep in flight over the old one is nothing's future any more: end it and its cursors.
@@ -443,7 +448,8 @@ impl Engine {
         // replaces the target in place instead of holding it: a held equal-shape replace leaves
         // `on_core` false and executor (b) takes the view over with a rebuild.
         if !self.in_txn && self.on_core(id) {
-            self.flush_dedup().await;
+            // One heap future for the whole due-job loop, not one Box per job.
+            on_heap(|| self.flush_dedup()).await;
         }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
@@ -2380,6 +2386,8 @@ pub(super) async fn swap_task(
         // engine", which the next rebuild tries again — and the report this task owes still goes
         // out for the rest. A panic that unwound the task instead would leave the version waiting
         // for a report that never comes.
+        // Cost: one catch_unwind and one Box::pin per target rename, bounded by this build's target
+        // list and the target connect/answer and lock-wait bounds, never by binlog events.
         let r = view_op(
             "swap",
             Box::pin(async {
@@ -2751,8 +2759,11 @@ pub(super) async fn build_task(
     // the existing backoff. Without it the panic only kills the task: the version is left without a
     // report, and the round that finds its task over without one has to notice it twice
     // ([`Engine::lost_build_report`]) before the view is rebuilt, with no message anywhere to say
-    // what died. The box is what makes the future `Unpin` for `catch_unwind`; the frame this task
+    // what died. The box keeps this large task future off the caller's stack; the frame this task
     // has of its own is already the reason the op is off the binlog loop.
+    // Cost: one catch_unwind and one Box::pin per build task, never per source/target chunk. The
+    // build semaphore bounds concurrent builds; the configured chunk and target-list bounds bound
+    // the work inside this one invocation.
     let result = view_op(
         "build",
         Box::pin(async {

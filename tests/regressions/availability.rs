@@ -1220,6 +1220,15 @@ fn view_builds(eng: &Engine, view: &str) -> usize {
         .count()
 }
 
+/// The ERROR reports of the re-plan panic hook, one per caught panic.
+fn replan_panics(eng: &Engine) -> usize {
+    std::fs::read_to_string(&eng.log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("hook panicked the replan of"))
+        .count()
+}
+
 /// Whether any build of `view` in this run read the table in full mode: the mode a view that is
 /// maintained incrementally is never supposed to fall into.
 fn built_in_full_mode(eng: &Engine, view: &str) -> bool {
@@ -1395,6 +1404,94 @@ fn reg_panic_in_one_view_leaves_the_other_running() {
             "a view's panic restarted the binlog loop across the whole run: log {}",
             eng.log_path.display()
         );
+        eng.stop().await
+    });
+}
+
+/// P-01b: a deterministic panic in the re-plan itself is bounded. The hook fires three times and
+/// then lets a later call through, so an unbounded panic -> re-plan -> rebuild cycle would recover
+/// on the fourth call. The bounded engine must instead leave `r_boom` in `error` after exactly
+/// three ERROR reports, with no fourth build; `r_quiet` keeps applying changes throughout.
+#[test]
+fn reg_panic_repeated_replan_is_bounded() {
+    scenario("reg_panic_repeated", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "r_boom",
+                Kind::Incremental,
+                "SELECT id, grp, status FROM entities /*boom*/",
+            ),
+            ViewSpec::new(
+                "r_quiet",
+                Kind::Incremental,
+                "SELECT id, grp FROM entities WHERE status = 'paid'",
+            ),
+        ];
+        let ov = [("LAZYVIEW_TEST_PANIC_VIEW", "/*boom*/:replan:0:3")];
+        let (db, mut eng) = setup(&ctx, "reg_panic_repeated", ENTITIES, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let opened = binlog_opens(&eng);
+
+        // A rebuild request reaches replan_slot without a build of its own. Each of the first three
+        // calls panics before planning; the fourth would be the unbounded cycle's recovery build.
+        request_rebuild(&mut c, "r_boom").await?;
+        wait_until("three identical re-plan panics", t_catchup(), || {
+            async { Ok(replan_panics(&eng) == 3) }
+        })
+        .await?;
+        eng.check_alive()?;
+
+        // The old backoff would make the fourth re-plan after 1 + 2 + 4 seconds. Wait on the
+        // condition 'another build appeared', with a bound that covers that ladder; a timeout is
+        // the expected proof that the bounded engine stopped, not a fixed sleep assumption.
+        let builds_at_bound = view_builds(&eng, "r_boom");
+        let extra_build = wait_until(
+            "a fourth re-plan build after the bounded panic",
+            Duration::from_secs(15),
+            || {
+                async {
+                    Ok(view_builds(&eng, "r_boom") > builds_at_bound)
+                }
+            },
+        )
+        .await
+        .is_ok();
+        eng.check_alive()?;
+        ensure!(
+            !extra_build,
+            "the deterministic panic started another rebuild: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            view_builds(&eng, "r_boom") == builds_at_bound,
+            "the rebuild counter moved after the bound: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            replan_panics(&eng) == 3,
+            "the panic counter is {} instead of 3: log {}",
+            replan_panics(&eng),
+            eng.log_path.display()
+        );
+        let row = wait_state(&mut c, &mut eng, "r_boom", "error", t_ready()).await?;
+        ensure!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("hook panicked the replan of")),
+            "the bounded view's error row does not name the panic: {row:?}"
+        );
+        // The neighbour is independent of the terminal view, and the binlog loop was not restarted.
+        exec(&mut c, "INSERT INTO entities VALUES (200, 5, 'paid')").await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &[specs[1].clone()],
+            "while the repeated panic is bounded",
+        )
+        .await?;
+        ensure!(binlog_opens(&eng) == opened, "the binlog loop restarted");
         eng.stop().await
     });
 }

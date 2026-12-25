@@ -81,6 +81,37 @@ fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
     Box::pin(make())
 }
 
+/// The error of a panic caught by [`refresh::view_op`]. Keeping the panic as a typed error, rather
+/// than only its formatted text, lets the build and catch-up report paths recognise the same
+/// failure after adding context and send it through the view's panic funnel.
+#[derive(Debug)]
+pub(super) struct ViewPanic {
+    op: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for ViewPanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} panicked: {}", self.op, self.message)
+    }
+}
+
+impl std::error::Error for ViewPanic {}
+
+pub(super) fn panic_error(op: &'static str, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ViewPanic {
+        op,
+        message: message.into(),
+    })
+}
+
+/// The operation and payload of a caught panic, including through anyhow context added by a build
+/// or catch-up report. `None` means an ordinary engine error, not a panic boundary result.
+pub(super) fn panic_parts(e: &anyhow::Error) -> Option<(&'static str, &str)> {
+    e.downcast_ref::<ViewPanic>()
+        .map(|p| (p.op, p.message.as_str()))
+}
+
 /// What one successful connect read from a target's server besides the connection itself: the
 /// statement limits and upsert syntax of the server, and the session sql_mode of the write
 /// session. The two are one value because they were never filled or read apart:
@@ -552,6 +583,10 @@ struct Slot {
     /// owes this view a whole read. It is engine memory only — a restart sweeps from the start.
     sweep: Option<Box<sweep::Sweep>>,
     error: Option<String>,
+    /// The consecutive identical caught-panic signature and its count. A successful rebuild does
+    /// not clear it: the operation that panicked has not yet answered successfully. A healthy live
+    /// refresh, or a non-retry definition/rebuild request, starts a new episode.
+    panic_streak: Option<(String, u32)>,
     /// (name, target) tables to drop once `next` is swapped in.
     retired: Vec<(String, String)>,
     /// When the last full rebuild of this view started (LAZYVIEW_FULL_REFRESH_MS cadence).

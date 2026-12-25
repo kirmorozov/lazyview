@@ -831,9 +831,13 @@ impl Engine {
                     // one with its backoff in its place, so the view is neither retried hot nor left
                     // without a retry. The inner `Result` keeps main's ordinary error propagation;
                     // only the outer `Err` is a caught panic.
+                    // Cost: one catch_unwind and one on_heap Box per due re-plan, bounded by the
+                    // due re-plan list (at most one entry per definition), never per binlog event.
                     match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze))).await {
                         Ok(result) => result?,
-                        Err(e) => self.view_panic(i, &e).await,
+                        Err(e) => {
+                            self.view_panic(i, &e).await;
+                        }
                     }
                 }
             }
@@ -869,6 +873,8 @@ impl Engine {
                     // (see [`Next`]'s `Drop`), so nothing of an abandoned version reaches a target.
                     // What the version had buffered is covered by the rebuild `view_panic` arms, the
                     // way `next_failed` covers a version whose apply task held its buffer.
+                    // Cost: one catch_unwind and one on_heap Box per finished version, bounded by
+                    // the slot loop, not by the number of binlog events in the flush.
                     if let Err(e) = view_op("swap", on_heap(|| self.finish_next(i))).await {
                         self.view_panic(i, &e).await;
                     }
@@ -878,6 +884,8 @@ impl Engine {
                 // the view's next regular rebuild can take the slot (#789): one panic in the answer
                 // of one target must not end the flush of all the others (it reaches the view's own
                 // error path, and the target's entry is what the next flush retries).
+                // Cost: one catch_unwind and one on_heap Box per slot's answer fold, bounded by the
+                // slot list and its asked-target map, never per binlog event.
                 if let Err(e) = view_op("swap", on_heap(|| self.take_answers(i))).await {
                     self.view_panic(i, &e).await;
                 }
@@ -888,6 +896,8 @@ impl Engine {
                     // panic inside it unwinds with its round, and the rebuild `view_panic` arms
                     // re-derives the view from the source (the same argument its first bullet
                     // makes for a supervised round nobody can hand back).
+                    // Cost: one catch_unwind and one on_heap Box per sequential view refresh, bounded
+                    // by the slot list and that view's chunk/target work, never per binlog event.
                     if let Err(e) = view_op("refresh", on_heap(|| self.refresh_live(i))).await {
                         self.view_panic(i, &e).await;
                     }
@@ -903,7 +913,8 @@ impl Engine {
                 slow.push((t1.elapsed(), "refresh (all views, from)", 0));
             }
             let t1 = Instant::now();
-            self.flush_dedup().await;
+            // One heap future for the whole due-job loop, not one Box per job.
+            on_heap(|| self.flush_dedup()).await;
             self.dedup.drained();
             // The jobs just ran: drain their reports too (`feed_core` drains the rest on the
             // next event; a gap noted by the last queued job would else wait for a row that
@@ -999,6 +1010,9 @@ impl Engine {
     /// The caller has fenced ([`Self::fence`] answered `true`) since the last row was fed: these are
     /// the jobs of every view on the core, each reads its sources once and its marks are gone after
     /// it, so a read that comes before its transaction is visible is never repeated.
+    // Every caller boxes this whole loop once per flush; keeping the job future inline avoids a
+    // second allocation per due job without putting the large future on the caller's stack.
+    #[allow(clippy::large_futures)]
     pub(super) async fn flush_dedup(&mut self) {
         loop {
             let jobs = self.dedup.core.due(Instant::now());
@@ -1066,16 +1080,25 @@ impl Engine {
     /// executor (b) refreshes units.
     ///
     /// One panic boundary for the whole job, because the job IS one view's op: its hop lookups, its
-    /// chunked writes, the fold that reports them. A `panic!` anywhere in it is answered twice, in
-    /// this order: the core gets the job's failure (its chunk back, retried after the lane's
-    /// backoff — the executor stopped between two of the chunk's statements, and #399's write order
-    /// is what makes that redo safe), and the view gets the one funnel every other per-view op
-    /// reports through ([`Engine::view_panic`]: one ERROR, the `error` rows, the re-plan). The
+    /// chunked writes, the fold that reports them. A `panic!` anywhere in it is answered twice:
+    /// the view gets the one funnel every other per-view op reports through ([`Engine::view_panic`]:
+    /// one ERROR, the `error` rows, the bounded re-plan), and the core gets the matching answer. A
+    /// retry puts the chunk back after the lane's backoff — the executor stopped between two of the
+    /// chunk's statements, and #399's write order is what makes that redo safe; at the terminal
+    /// bound the chunk is retired for an explicit rebuild. The
     /// rebuild is not the rule "a change the engine can trace is never rebuilt" broken: that rule
     /// answers a target that refused a write, and here the op itself unwound partway through, so
     /// the shape of the chunk it left is unknown. Without the boundary the panic ends the process,
     /// the core waits forever for a job whose executor died, and the view serves rows it never
     /// applied.
+    ///
+    /// Cost (guard R3): one `catch_unwind` per due job and no per-job Box here; every caller boxes
+    /// the whole `flush_dedup` loop once per flush. `due` is at most one job per target, and
+    /// `flush_dedup` repeats only while core work is due, so the job count is bounded by pending
+    /// core chunks rather than by a constant or by binlog events.
+    // The enclosing `flush_dedup` is heap-backed at every caller, so this large future stays off
+    // the stack without allocating a Box for each job.
+    #[allow(clippy::large_futures)]
     pub(super) async fn run_dedup_job(
         &mut self,
         job: crate::dedup::Job<Position, crate::dedup::NoItem, crate::dedup::NoJob>,
@@ -1083,29 +1106,43 @@ impl Engine {
         let id = job.id;
         let def_id = self.dedup.def_of(job.target);
         let i = def_id.and_then(|d| self.idx_of(d));
-        if let Err(e) = view_op("refresh", on_heap(|| self.run_dedup_job_work(job))).await {
-            // The core's answer first, because the core is waiting for it: the job failed, its
-            // chunk goes back to pending and is tried again after the lane's backoff. The executor
-            // stopped between two of the chunk's statements, which is the state #399's write order
-            // is for: a unit is its old rows or its new ones, so the redo is safe.
-            let delay = match def_id {
-                Some(d) => self.dedup.backoff(d, true),
-                None => Duration::from_millis(100),
-            };
-            self.dedup.core.complete(
-                id,
-                crate::dedup::JobResult::failed(Some(Instant::now() + delay)),
-            );
-            // Then the view's, at the one funnel every per-view op reports through: one ERROR
-            // naming the panic, the `error` rows on its targets, and the re-plan that rebuilds it.
-            // A rebuild is what the unknown shape of a half-run chunk costs — the rule
-            // "a change the engine can trace is never rebuilt" answers a server that refused a
-            // write, not an op that unwound partway through one.
+        if i.is_some_and(|i| self.panic_halted(i)) {
+            // The view is already terminally in `error`. Do not run its op again: its explicit
+            // rebuild reads the source, so this chunk is retired rather than retried forever.
+            self.dedup.core.complete(id, crate::dedup::JobResult::ok());
+            return;
+        }
+        if let Err(e) = view_op("refresh", self.run_dedup_job_work(job)).await {
+            // The view's funnel decides whether this is a retry or the terminal panic. A retry
+            // returns the chunk to pending after the lane's backoff; a terminal view is left in
+            // `error` and its chunk is retired for the explicit rebuild to re-read.
             match i {
-                Some(i) => self.view_panic(i, &e).await,
+                Some(i) => {
+                    let halted = self.view_panic(i, &e).await;
+                    if halted {
+                        self.dedup.core.complete(id, crate::dedup::JobResult::ok());
+                    } else {
+                        let delay = match def_id {
+                            Some(d) => self.dedup.backoff(d, true),
+                            None => Duration::from_millis(100),
+                        };
+                        self.dedup.core.complete(
+                            id,
+                            crate::dedup::JobResult::failed(Some(Instant::now() + delay)),
+                        );
+                    }
+                }
                 // The view is gone — dropped while its job ran, so its lane goes with it and there
-                // is no slot to record an error on. The job above is what the core needed.
-                None => warn!("the refresh of one view's job panicked: {e:#}"),
+                // is no slot to record an error on. The job still needs its failure answer.
+                None => {
+                    self.dedup.core.complete(
+                        id,
+                        crate::dedup::JobResult::failed(Some(
+                            Instant::now() + Duration::from_millis(100),
+                        )),
+                    );
+                    warn!("the refresh of one view's job panicked: {e:#}");
+                }
             }
         }
     }

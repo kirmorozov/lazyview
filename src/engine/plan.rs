@@ -473,11 +473,38 @@ impl Engine {
         } else {
             Duration::ZERO
         };
+        self.queue_replan(def_id, freeze, retry, delay, since);
+    }
+
+    /// Queue the retry of a caught panic without consuming the ordinary build-failure counter.
+    /// A successful rebuild clears that counter, but it does not clear the panic streak; using the
+    /// streak here keeps both the bound and the exponential backoff across those rebuilds.
+    pub(super) fn schedule_panic_replan(&mut self, def_id: u64, freeze: bool, attempt: u32) {
+        let delay = supervisor::backoff(
+            attempt,
+            Duration::from_secs(1),
+            Duration::from_secs(300),
+            false,
+        );
+        let since = self.boundary.to_position();
+        self.queue_replan(def_id, freeze, true, delay, &since);
+    }
+
+    /// The common queue operation for ordinary and panic retries.
+    fn queue_replan(
+        &mut self,
+        def_id: u64,
+        freeze: bool,
+        retry: bool,
+        delay: Duration,
+        since: &Position,
+    ) {
         let due = Instant::now() + delay;
         let e = self.replan.entry(def_id).or_insert((due, freeze));
         e.0 = e.0.min(due);
         e.1 |= freeze;
         if !retry {
+            self.clear_panic_halt(def_id);
             if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
                 if s.live.is_some() || s.next.is_some() {
                     s.stale_since.get_or_insert_with(|| since.clone());
