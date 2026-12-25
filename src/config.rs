@@ -18,7 +18,7 @@ pub struct EnvSetting {
 }
 
 macro_rules! setting {
-    ($name:literal, $kind:literal, $default:literal) => {
+    ($name:expr, $kind:literal, $default:literal) => {
         EnvSetting {
             name: $name,
             kind: $kind,
@@ -27,103 +27,111 @@ macro_rules! setting {
     };
 }
 
-/// The connection fields shared by the source, targets and the role-specific endpoints. Keeping
-/// these entries next to `connection` makes the environment registry describe the names that
-/// function actually reads, including the `_FILE` twins handled by `secrets::resolve_var`.
-macro_rules! connection_settings {
-    ($prefix:literal, $dsn_default:literal) => {
-        setting!(concat!($prefix, "_DSN"), "string", $dsn_default),
-        setting!(concat!($prefix, "_HOST"), "string", "string=unset"),
-        setting!(concat!($prefix, "_PORT"), "number", "number=3306"),
-        setting!(concat!($prefix, "_USER"), "string", "string=root"),
-        setting!(concat!($prefix, "_PASSWORD"), "string", "string=unset"),
-        setting!(concat!($prefix, "_PASSWORD_FILE"), "string", "string=unset"),
-        setting!(concat!($prefix, "_DATABASE"), "string", "string=unset"),
-        setting!(concat!($prefix, "_TLS"), "string", "string=disabled"),
-        setting!(concat!($prefix, "_TLS_CA"), "string", "string=unset"),
-    };
+fn environment_settings() -> Vec<EnvSetting> {
+    let mut settings = Vec::new();
+    /// The connection fields shared by the source, targets and role-specific endpoints.
+    macro_rules! connection_settings {
+        ($prefix:literal, $dsn_default:literal) => {
+            settings.push(setting!(concat!($prefix, "_DSN"), "string", $dsn_default));
+            settings.push(setting!(concat!($prefix, "_HOST"), "string", "string=unset"));
+            settings.push(setting!(concat!($prefix, "_PORT"), "number", "number=3306"));
+            settings.push(setting!(concat!($prefix, "_USER"), "string", "string=root"));
+            settings.push(setting!(concat!($prefix, "_PASSWORD"), "string", "string=unset"));
+            settings.push(setting!(concat!($prefix, "_PASSWORD_FILE"), "string", "string=unset"));
+            settings.push(setting!(concat!($prefix, "_DATABASE"), "string", "string=unset"));
+            settings.push(setting!(concat!($prefix, "_TLS"), "string", "string=disabled"));
+            settings.push(setting!(concat!($prefix, "_TLS_CA"), "string", "string=unset"));
+        };
+    }
+
+    // The `LAZYVIEW_*` names read by configuration, the entrypoint and health settings.
+    // Test-only server-harness variables are deliberately not part of this operator interface.
+    connection_settings!("LAZYVIEW", "string=unset");
+    connection_settings!("LAZYVIEW_TARGET_<NAME>", "string=unset");
+    connection_settings!("LAZYVIEW_TEST_BINLOG", "fallback=source-dsn");
+    connection_settings!("LAZYVIEW_TEST_QUERY", "string=unset");
+    connection_settings!("LAZYVIEW_TEST_META", "fallback=metadata-dsn");
+    connection_settings!("LAZYVIEW_TEST_LOCK", "fallback=metadata-dsn");
+    connection_settings!("LAZYVIEW_READ", "string=unset");
+    settings.extend([
+        setting!("LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY", "number", "number=1"),
+        setting!("LAZYVIEW_INSTANCE_ID", "string", "string=default"),
+        setting!("LAZYVIEW_START_MODE", "enum", "enum=resume"),
+        setting!("LAZYVIEW_ON_MISSING_BINLOG", "enum", "enum=fail"),
+        setting!("LAZYVIEW_LAG_OVER_BUDGET", "enum", "enum=pause"),
+        setting!("LAZYVIEW_LAG_HOLD_MAX_MS", "number", "number=3600000"),
+        setting!("LAZYVIEW_LOCK_HEARTBEAT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_LOCK_LEASE_MS", "number", "number=20000"),
+        setting!("LAZYVIEW_SERVER_ID", "number", "dynamic=random-server-id"),
+        setting!("LAZYVIEW_QUERY_CHUNK", "number", "number=1000"),
+        setting!("LAZYVIEW_SUPERVISOR", "enum", "enum=adaptive"),
+        setting!("LAZYVIEW_TARGETS", "list", "dynamic=discovered-targets"),
+        setting!("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "number", "number=4"),
+        setting!("LAZYVIEW_MAX_TARGET_CONCURRENCY", "number", "number=2"),
+        setting!("LAZYVIEW_MAX_INFLIGHT_ROWS", "number", "number=200000"),
+        setting!("LAZYVIEW_CPU_WORKERS", "number", "dynamic=cpu-workers"),
+        setting!("LAZYVIEW_TEST_CATCHUP_PARK", "string", "string=unset"),
+        setting!("LAZYVIEW_MEMORY_BUDGET_BYTES", "bytes", "dynamic=cgroup-or-fallback"),
+        setting!("LAZYVIEW_XA_HOLD_WAIT_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_TARGET_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_XA_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_PLAN_DELAY", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_BUILD_DELAY", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_READ_CHECK_MISREAD", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_PANIC_VIEW", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_FLOOR_STALL_MS", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_IDENTITY", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_SNAPSHOT", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_STATE_READ", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_CATCHUP_STALE_REPORT", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_CATCHUP_FAIL_TARGET", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_CATCHUP_TRANSIENT", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_UNDECODABLE_ROWS", "number", "number=0"),
+        setting!("LAZYVIEW_READ_MAX_LAG_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_TEST_LOCK_WAIT_S", "number", "number=60"),
+        setting!("LAZYVIEW_SYNC", "bool", "bool=true"),
+        setting!("LAZYVIEW_DEFINITIONS_DATABASE", "string", "string=unset"),
+        setting!("LAZYVIEW_BATCH_WINDOW_MS", "number", "number=200"),
+        setting!("LAZYVIEW_BATCH_MAX_KEYS", "number", "number=50000"),
+        setting!("LAZYVIEW_WRITE_BATCH_ROWS", "number", "number=500"),
+        setting!("LAZYVIEW_WRITE_BATCH_BYTES", "number", "dynamic=write-batch-bytes"),
+        setting!("LAZYVIEW_DROP_REMOVED", "bool", "bool=true"),
+        setting!("LAZYVIEW_BUILD_CONCURRENCY", "number", "number=2"),
+        setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TARGET_TIMEOUT_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TARGET_LOCK_WAIT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_PLAN_TIMEOUT_MS", "number", "number=10000"),
+        setting!("LAZYVIEW_SWAP_LOCK_WAIT_S", "number", "number=5"),
+        setting!("LAZYVIEW_HEARTBEAT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_NET_WRITE_TIMEOUT_MS", "number", "number=0"),
+        setting!("LAZYVIEW_VISIBILITY_DELAY_MS", "number", "number=20"),
+        setting!("LAZYVIEW_POSITION_PERSIST_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_HEALTH_ADDR", "string", "string=127.0.0.1:8080"),
+        setting!("LAZYVIEW_HEALTH_TOKEN", "string", "string=unset"),
+        setting!("LAZYVIEW_HEALTH_TOKEN_FILE", "string", "string=unset"),
+        setting!("LAZYVIEW_LOG_FORMAT", "string", "string=text"),
+        setting!("LAZYVIEW_LIVENESS_STALL_SECS", "seconds", "dynamic=health-stall"),
+        setting!("LAZYVIEW_LIVENESS_BOOT_STALL_SECS", "seconds", "dynamic=health-boot-stall"),
+        setting!("LAZYVIEW_READY_DISCONNECT_GRACE_SECS", "seconds", "dynamic=health-disconnect-grace"),
+        setting!("LAZYVIEW_READY_REQUIRE_ALL", "bool", "bool=false"),
+    ]);
+    settings
 }
 
-/// The `LAZYVIEW_*` names read by configuration, the entrypoint and the health settings.
-/// Test-only server-harness variables are deliberately not part of this operator interface.
-pub const ENVIRONMENT: &[EnvSetting] = &[
-    connection_settings!("LAZYVIEW", "string=unset"),
-    connection_settings!("LAZYVIEW_TARGET_<NAME>", "string=unset"),
-    connection_settings!("LAZYVIEW_TEST_BINLOG", "fallback=source-dsn"),
-    connection_settings!("LAZYVIEW_TEST_QUERY", "string=unset"),
-    connection_settings!("LAZYVIEW_TEST_META", "fallback=metadata-dsn"),
-    connection_settings!("LAZYVIEW_TEST_LOCK", "fallback=metadata-dsn"),
-    connection_settings!("LAZYVIEW_READ", "string=unset"),
-    setting!("LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY", "number", "number=1"),
-    setting!("LAZYVIEW_INSTANCE_ID", "string", "string=default"),
-    setting!("LAZYVIEW_START_MODE", "enum", "enum=resume"),
-    setting!("LAZYVIEW_ON_MISSING_BINLOG", "enum", "enum=fail"),
-    setting!("LAZYVIEW_LAG_OVER_BUDGET", "enum", "enum=pause"),
-    setting!("LAZYVIEW_LAG_HOLD_MAX_MS", "number", "number=3600000"),
-    setting!("LAZYVIEW_LOCK_HEARTBEAT_MS", "number", "number=5000"),
-    setting!("LAZYVIEW_LOCK_LEASE_MS", "number", "number=20000"),
-    setting!("LAZYVIEW_SERVER_ID", "number", "dynamic=random-server-id"),
-    setting!("LAZYVIEW_QUERY_CHUNK", "number", "number=1000"),
-    setting!("LAZYVIEW_SUPERVISOR", "enum", "enum=adaptive"),
-    setting!("LAZYVIEW_TARGETS", "list", "dynamic=discovered-targets"),
-    setting!("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "number", "number=4"),
-    setting!("LAZYVIEW_MAX_TARGET_CONCURRENCY", "number", "number=2"),
-    setting!("LAZYVIEW_MAX_INFLIGHT_ROWS", "number", "number=200000"),
-    setting!("LAZYVIEW_CPU_WORKERS", "number", "dynamic=cpu-workers"),
-    setting!("LAZYVIEW_TEST_CATCHUP_PARK", "string", "string=unset"),
-    setting!("LAZYVIEW_MEMORY_BUDGET_BYTES", "bytes", "dynamic=cgroup-or-fallback"),
-    setting!("LAZYVIEW_XA_HOLD_WAIT_MS", "number", "number=60000"),
-    setting!("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_LAG_HOLD_BYTES", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_LAG_TARGET_BYTES", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_XA_HOLD_BYTES", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_PLAN_DELAY", "string", "string=unset"),
-    setting!("LAZYVIEW_TEST_BUILD_DELAY", "string", "string=unset"),
-    setting!("LAZYVIEW_TEST_READ_CHECK_MISREAD", "string", "string=unset"),
-    setting!("LAZYVIEW_TEST_PANIC_VIEW", "string", "string=unset"),
-    setting!("LAZYVIEW_TEST_FLOOR_STALL_MS", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_FAIL_IDENTITY", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_FAIL_SNAPSHOT", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_FAIL_STATE_READ", "number", "number=0"),
-    setting!("LAZYVIEW_TEST_CATCHUP_STALE_REPORT", "string", "string=unset"),
-    setting!("LAZYVIEW_TEST_CATCHUP_FAIL_TARGET", "string", "string=unset"),
-    setting!("LAZYVIEW_TEST_CATCHUP_TRANSIENT", "string", "string=unset"),
-    setting!("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW", "string", "string=unset"),
-    setting!("LAZYVIEW_TEST_UNDECODABLE_ROWS", "number", "number=0"),
-    setting!("LAZYVIEW_READ_MAX_LAG_MS", "number", "number=5000"),
-    setting!("LAZYVIEW_TEST_LOCK_WAIT_S", "number", "number=60"),
-    setting!("LAZYVIEW_SYNC", "bool", "bool=true"),
-    setting!("LAZYVIEW_DEFINITIONS_DATABASE", "string", "string=unset"),
-    setting!("LAZYVIEW_BATCH_WINDOW_MS", "number", "number=200"),
-    setting!("LAZYVIEW_BATCH_MAX_KEYS", "number", "number=50000"),
-    setting!("LAZYVIEW_WRITE_BATCH_ROWS", "number", "number=500"),
-    setting!("LAZYVIEW_WRITE_BATCH_BYTES", "number", "dynamic=write-batch-bytes"),
-    setting!("LAZYVIEW_DROP_REMOVED", "bool", "bool=true"),
-    setting!("LAZYVIEW_BUILD_CONCURRENCY", "number", "number=2"),
-    setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=60000"),
-    setting!("LAZYVIEW_TARGET_TIMEOUT_MS", "number", "number=60000"),
-    setting!("LAZYVIEW_TARGET_LOCK_WAIT_MS", "number", "number=5000"),
-    setting!("LAZYVIEW_PLAN_TIMEOUT_MS", "number", "number=10000"),
-    setting!("LAZYVIEW_SWAP_LOCK_WAIT_S", "number", "number=5"),
-    setting!("LAZYVIEW_HEARTBEAT_MS", "number", "number=5000"),
-    setting!("LAZYVIEW_NET_WRITE_TIMEOUT_MS", "number", "number=0"),
-    setting!("LAZYVIEW_VISIBILITY_DELAY_MS", "number", "number=20"),
-    setting!("LAZYVIEW_POSITION_PERSIST_MS", "number", "number=5000"),
-    setting!("LAZYVIEW_HEALTH_ADDR", "string", "string=127.0.0.1:8080"),
-    setting!("LAZYVIEW_HEALTH_TOKEN", "string", "string=unset"),
-    setting!("LAZYVIEW_HEALTH_TOKEN_FILE", "string", "string=unset"),
-    setting!("LAZYVIEW_LOG_FORMAT", "string", "string=text"),
-    setting!("LAZYVIEW_LIVENESS_STALL_SECS", "seconds", "dynamic=health-stall"),
-    setting!("LAZYVIEW_LIVENESS_BOOT_STALL_SECS", "seconds", "dynamic=health-boot-stall"),
-    setting!("LAZYVIEW_READY_DISCONNECT_GRACE_SECS", "seconds", "dynamic=health-disconnect-grace"),
-    setting!("LAZYVIEW_READY_REQUIRE_ALL", "bool", "bool=false"),
-];
+/// The environment registry, initialized once rather than allocated on each config lookup.
+pub fn environment() -> &'static [EnvSetting] {
+    static SETTINGS: std::sync::OnceLock<Vec<EnvSetting>> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(environment_settings)
+}
 
 /// Find a registry entry for a concrete name, including the target-name pattern.
 pub fn env_setting(name: &str) -> Option<&'static EnvSetting> {
-    ENVIRONMENT.iter().find(|setting| {
+    environment().iter().find(|setting| {
         if setting.name == name {
             return true;
         }

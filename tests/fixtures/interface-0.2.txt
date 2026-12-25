@@ -1,0 +1,494 @@
+cli|--help|flag=print-help
+cli|--version|flag=print-version
+cli|-V|flag=alias-of:--version
+cli|-h|flag=alias-of:--help
+cli|healthcheck|command=probe-healthz
+cli|help|flag=alias-of:--help
+cli|run|command=default
+cli|setup|command=setup-and-migrate
+cli|version|flag=alias-of:--version
+column|mysql._lazyview.created_at|type=TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+column|mysql._lazyview.definition|type=MEDIUMTEXT NOT NULL
+column|mysql._lazyview.enabled|type=TINYINT(1) NOT NULL DEFAULT 1
+column|mysql._lazyview.id|type=BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY
+column|mysql._lazyview.name|type=VARCHAR(64) NULL DEFAULT NULL
+column|mysql._lazyview.rebuild|type=BIGINT UNSIGNED NOT NULL DEFAULT 0
+column|mysql._lazyview.statements|type=MEDIUMTEXT NULL DEFAULT NULL
+column|mysql._lazyview.targets|type=VARCHAR(255) NULL DEFAULT NULL
+column|mysql._lazyview.updated_at|type=TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+column|mysql._lazyview_fence.id|type=VARCHAR(64) NOT NULL PRIMARY KEY
+column|mysql._lazyview_fence.n|type=BIGINT UNSIGNED NOT NULL
+column|mysql._lazyview_state.access|type=MEDIUMTEXT NULL
+column|mysql._lazyview_state.built_indexes|type=MEDIUMTEXT NULL
+column|mysql._lazyview_state.carry_indexes|type=MEDIUMTEXT NULL
+column|mysql._lazyview_state.definition_hash|type=CHAR(16) NOT NULL
+column|mysql._lazyview_state.definition_id|type=BIGINT UNSIGNED NOT NULL
+column|mysql._lazyview_state.detail|type=VARCHAR(255) NULL
+column|mysql._lazyview_state.failed_indexes|type=MEDIUMTEXT NULL
+column|mysql._lazyview_state.last_error|type=MEDIUMTEXT NULL
+column|mysql._lazyview_state.managed|type=TINYINT(1) NOT NULL DEFAULT 0
+column|mysql._lazyview_state.mode|type=VARCHAR(16) NOT NULL
+column|mysql._lazyview_state.name|type=VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL
+column|mysql._lazyview_state.pending_indexes|type=MEDIUMTEXT NULL
+column|mysql._lazyview_state.rebuild_served|type=BIGINT UNSIGNED NOT NULL DEFAULT 0
+column|mysql._lazyview_state.refreshed_at|type=TIMESTAMP(3) NULL
+column|mysql._lazyview_state.route|type=VARCHAR(16) NULL
+column|mysql._lazyview_state.state|type=VARCHAR(16) NOT NULL
+column|mysql._lazyview_state.target|type=VARCHAR(64) NOT NULL
+column|mysql._lazyview_state.updated_at|type=TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+column|mysql._lazyview_status.binlog_cursor|type=MEDIUMTEXT NULL
+column|mysql._lazyview_status.binlog_file|type=VARCHAR(255) NOT NULL
+column|mysql._lazyview_status.binlog_pos|type=BIGINT UNSIGNED NOT NULL
+column|mysql._lazyview_status.epoch|type=BIGINT UNSIGNED NOT NULL DEFAULT 0
+column|mysql._lazyview_status.instance_id|type=VARCHAR(64) NOT NULL PRIMARY KEY
+column|mysql._lazyview_status.server_identity|type=VARCHAR(255) NULL
+column|mysql._lazyview_status.updated_at|type=TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+column|postgres._lazyview.created_at|type=TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
+column|postgres._lazyview.definition|type=TEXT NOT NULL
+column|postgres._lazyview.enabled|type=BOOLEAN NOT NULL DEFAULT TRUE
+column|postgres._lazyview.id|type=BIGSERIAL PRIMARY KEY
+column|postgres._lazyview.name|type=VARCHAR(64)
+column|postgres._lazyview.rebuild|type=BIGINT NOT NULL DEFAULT 0
+column|postgres._lazyview.statements|type=TEXT
+column|postgres._lazyview.targets|type=VARCHAR(255)
+column|postgres._lazyview.updated_at|type=TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
+column|postgres._lazyview_state.access|type=TEXT
+column|postgres._lazyview_state.built_indexes|type=TEXT
+column|postgres._lazyview_state.carry_indexes|type=TEXT
+column|postgres._lazyview_state.definition_hash|type=CHAR(16) NOT NULL
+column|postgres._lazyview_state.definition_id|type=BIGINT NOT NULL
+column|postgres._lazyview_state.detail|type=VARCHAR(255)
+column|postgres._lazyview_state.failed_indexes|type=TEXT
+column|postgres._lazyview_state.last_error|type=TEXT
+column|postgres._lazyview_state.managed|type=BOOLEAN NOT NULL DEFAULT FALSE
+column|postgres._lazyview_state.mode|type=VARCHAR(16) NOT NULL
+column|postgres._lazyview_state.name|type=VARCHAR(64) COLLATE "C" NOT NULL
+column|postgres._lazyview_state.pending_indexes|type=TEXT
+column|postgres._lazyview_state.rebuild_served|type=BIGINT NOT NULL DEFAULT 0
+column|postgres._lazyview_state.refreshed_at|type=TIMESTAMPTZ
+column|postgres._lazyview_state.route|type=VARCHAR(16)
+column|postgres._lazyview_state.state|type=VARCHAR(16) NOT NULL
+column|postgres._lazyview_state.target|type=VARCHAR(64) COLLATE "C" NOT NULL
+column|postgres._lazyview_state.updated_at|type=TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
+column|postgres._lazyview_status.binlog_cursor|type=TEXT
+column|postgres._lazyview_status.epoch|type=BIGINT NOT NULL DEFAULT 0
+column|postgres._lazyview_status.instance_id|type=VARCHAR(64) PRIMARY KEY
+column|postgres._lazyview_status.server_identity|type=TEXT
+column|postgres._lazyview_status.updated_at|type=TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
+env|LAZYVIEW_BATCH_MAX_KEYS|number=50000
+env|LAZYVIEW_BATCH_WINDOW_MS|number=200
+env|LAZYVIEW_BUILD_CONCURRENCY|number=2
+env|LAZYVIEW_CPU_WORKERS|number=4
+env|LAZYVIEW_DATABASE|string=unset
+env|LAZYVIEW_DEFINITIONS_DATABASE|string=unset
+env|LAZYVIEW_DROP_REMOVED|bool=true
+env|LAZYVIEW_DSN|string=unset
+env|LAZYVIEW_FULL_REFRESH_MS|number=60000
+env|LAZYVIEW_HEALTH_ADDR|string=127.0.0.1:8080
+env|LAZYVIEW_HEALTH_TOKEN_FILE|string=unset
+env|LAZYVIEW_HEALTH_TOKEN|string=unset
+env|LAZYVIEW_HEARTBEAT_MS|number=5000
+env|LAZYVIEW_HOST|string=unset
+env|LAZYVIEW_INSTANCE_ID|string=default
+env|LAZYVIEW_LAG_HOLD_MAX_MS|number=3600000
+env|LAZYVIEW_LAG_OVER_BUDGET|enum=pause
+env|LAZYVIEW_LIVENESS_BOOT_STALL_SECS|seconds=900
+env|LAZYVIEW_LIVENESS_STALL_SECS|seconds=120
+env|LAZYVIEW_LOCK_HEARTBEAT_MS|number=5000
+env|LAZYVIEW_LOCK_LEASE_MS|number=20000
+env|LAZYVIEW_LOG_FORMAT|string=text
+env|LAZYVIEW_MAX_INFLIGHT_ROWS|number=200000
+env|LAZYVIEW_MAX_SOURCE_CONCURRENCY|number=4
+env|LAZYVIEW_MAX_TARGET_CONCURRENCY|number=2
+env|LAZYVIEW_MEMORY_BUDGET_BYTES|dynamic=cgroup-or-fallback
+env|LAZYVIEW_NET_WRITE_TIMEOUT_MS|number=0
+env|LAZYVIEW_ON_MISSING_BINLOG|enum=fail
+env|LAZYVIEW_PASSWORD_FILE|string=unset
+env|LAZYVIEW_PASSWORD|string=unset
+env|LAZYVIEW_PLAN_TIMEOUT_MS|number=10000
+env|LAZYVIEW_PORT|number=3306
+env|LAZYVIEW_POSITION_PERSIST_MS|number=5000
+env|LAZYVIEW_QUERY_CHUNK|number=1000
+env|LAZYVIEW_READY_DISCONNECT_GRACE_SECS|seconds=30
+env|LAZYVIEW_READY_REQUIRE_ALL|bool=false
+env|LAZYVIEW_READ_DATABASE|string=unset
+env|LAZYVIEW_READ_DSN|string=unset
+env|LAZYVIEW_READ_HOST|string=unset
+env|LAZYVIEW_READ_MAX_LAG_MS|number=5000
+env|LAZYVIEW_READ_PASSWORD_FILE|string=unset
+env|LAZYVIEW_READ_PASSWORD|string=unset
+env|LAZYVIEW_READ_PORT|number=3306
+env|LAZYVIEW_READ_TLS_CA|string=unset
+env|LAZYVIEW_READ_TLS|string=disabled
+env|LAZYVIEW_READ_USER|string=root
+env|LAZYVIEW_SERVER_ID|dynamic=random-server-id
+env|LAZYVIEW_START_MODE|enum=resume
+env|LAZYVIEW_SUPERVISOR|enum=adaptive
+env|LAZYVIEW_SWAP_LOCK_WAIT_S|number=5
+env|LAZYVIEW_SYNC|bool=true
+env|LAZYVIEW_TARGETS|dynamic=discovered-targets
+env|LAZYVIEW_TARGET_<NAME>_DATABASE|string=unset
+env|LAZYVIEW_TARGET_<NAME>_DSN|string=unset
+env|LAZYVIEW_TARGET_<NAME>_HOST|string=unset
+env|LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY|number=1
+env|LAZYVIEW_TARGET_<NAME>_PASSWORD_FILE|string=unset
+env|LAZYVIEW_TARGET_<NAME>_PASSWORD|string=unset
+env|LAZYVIEW_TARGET_<NAME>_PORT|number=3306
+env|LAZYVIEW_TARGET_<NAME>_TLS_CA|string=unset
+env|LAZYVIEW_TARGET_<NAME>_TLS|string=disabled
+env|LAZYVIEW_TARGET_<NAME>_USER|string=root
+env|LAZYVIEW_TARGET_LOCK_WAIT_MS|number=5000
+env|LAZYVIEW_TARGET_TIMEOUT_MS|number=60000
+env|LAZYVIEW_TEST_BINLOG_DATABASE|string=unset
+env|LAZYVIEW_TEST_BINLOG_DSN|fallback=source-dsn
+env|LAZYVIEW_TEST_BINLOG_HOST|string=unset
+env|LAZYVIEW_TEST_BINLOG_PASSWORD_FILE|string=unset
+env|LAZYVIEW_TEST_BINLOG_PASSWORD|string=unset
+env|LAZYVIEW_TEST_BINLOG_PORT|number=3306
+env|LAZYVIEW_TEST_BINLOG_TLS_CA|string=unset
+env|LAZYVIEW_TEST_BINLOG_TLS|string=disabled
+env|LAZYVIEW_TEST_BINLOG_USER|string=root
+env|LAZYVIEW_TEST_BUILD_DELAY|string=unset
+env|LAZYVIEW_TEST_BUILD_HOLD_BYTES|number=0
+env|LAZYVIEW_TEST_CASCADE_HOLD_BYTES|number=0
+env|LAZYVIEW_TEST_CATCHUP_FAIL_TARGET|string=unset
+env|LAZYVIEW_TEST_CATCHUP_PARK|string=unset
+env|LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW|string=unset
+env|LAZYVIEW_TEST_CATCHUP_STALE_REPORT|string=unset
+env|LAZYVIEW_TEST_CATCHUP_TRANSIENT|string=unset
+env|LAZYVIEW_TEST_FAIL_IDENTITY|number=0
+env|LAZYVIEW_TEST_FAIL_SNAPSHOT|number=0
+env|LAZYVIEW_TEST_FAIL_STATE_READ|number=0
+env|LAZYVIEW_TEST_FLOOR_STALL_MS|number=0
+env|LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES|number=0
+env|LAZYVIEW_TEST_LAG_HOLD_BYTES|number=0
+env|LAZYVIEW_TEST_LAG_TARGET_BYTES|number=0
+env|LAZYVIEW_TEST_LOCK_DATABASE|string=unset
+env|LAZYVIEW_TEST_LOCK_DSN|fallback=metadata-dsn
+env|LAZYVIEW_TEST_LOCK_HOST|string=unset
+env|LAZYVIEW_TEST_LOCK_PASSWORD_FILE|string=unset
+env|LAZYVIEW_TEST_LOCK_PASSWORD|string=unset
+env|LAZYVIEW_TEST_LOCK_PORT|number=3306
+env|LAZYVIEW_TEST_LOCK_TLS_CA|string=unset
+env|LAZYVIEW_TEST_LOCK_TLS|string=disabled
+env|LAZYVIEW_TEST_LOCK_USER|string=root
+env|LAZYVIEW_TEST_LOCK_WAIT_S|number=60
+env|LAZYVIEW_TEST_META_DATABASE|string=unset
+env|LAZYVIEW_TEST_META_DSN|fallback=metadata-dsn
+env|LAZYVIEW_TEST_META_HOST|string=unset
+env|LAZYVIEW_TEST_META_PASSWORD_FILE|string=unset
+env|LAZYVIEW_TEST_META_PASSWORD|string=unset
+env|LAZYVIEW_TEST_META_PORT|number=3306
+env|LAZYVIEW_TEST_META_TLS_CA|string=unset
+env|LAZYVIEW_TEST_META_TLS|string=disabled
+env|LAZYVIEW_TEST_META_USER|string=root
+env|LAZYVIEW_TEST_PANIC_VIEW|string=unset
+env|LAZYVIEW_TEST_PLAN_DELAY|string=unset
+env|LAZYVIEW_TEST_QUERY_DATABASE|string=unset
+env|LAZYVIEW_TEST_QUERY_DSN|string=unset
+env|LAZYVIEW_TEST_QUERY_HOST|string=unset
+env|LAZYVIEW_TEST_QUERY_PASSWORD_FILE|string=unset
+env|LAZYVIEW_TEST_QUERY_PASSWORD|string=unset
+env|LAZYVIEW_TEST_QUERY_PORT|number=3306
+env|LAZYVIEW_TEST_QUERY_TLS_CA|string=unset
+env|LAZYVIEW_TEST_QUERY_TLS|string=disabled
+env|LAZYVIEW_TEST_QUERY_USER|string=root
+env|LAZYVIEW_TEST_READ_CHECK_MISREAD|string=unset
+env|LAZYVIEW_TEST_UNDECODABLE_ROWS|number=0
+env|LAZYVIEW_TEST_XA_HOLD_BYTES|number=0
+env|LAZYVIEW_TLS_CA|string=unset
+env|LAZYVIEW_TLS|string=disabled
+env|LAZYVIEW_USER|string=root
+env|LAZYVIEW_VISIBILITY_DELAY_MS|number=20
+env|LAZYVIEW_WRITE_BATCH_BYTES|number=4194304
+env|LAZYVIEW_WRITE_BATCH_ROWS|number=500
+env|LAZYVIEW_XA_HOLD_WAIT_MS|number=60000
+http|/healthz|GET,HEAD;probe
+http|/livez|GET,HEAD;probe
+http|/metrics|GET,HEAD;prometheus
+http|/readyz|GET,HEAD;probe
+http|/startupz|GET,HEAD;probe
+http|/stats|GET,HEAD;json
+http|/|GET,HEAD;text
+json|/livez.checks[].detail|string
+json|/livez.checks[].name|string
+json|/livez.checks[].ok|boolean
+json|/livez.checks[]|object
+json|/livez.checks|array
+json|/livez.engine.binlog_disconnected_seconds|number
+json|/livez.engine.booting|boolean
+json|/livez.engine.heartbeat_age_seconds|number
+json|/livez.engine.liveness_limit_seconds|number
+json|/livez.engine.standby|boolean
+json|/livez.engine.starting|boolean
+json|/livez.engine.streaming|boolean
+json|/livez.engine|object
+json|/livez.message|string
+json|/livez.probe|string
+json|/livez.role|string
+json|/livez.settings.liveness_boot_stall_secs|number
+json|/livez.settings.liveness_stall_secs|number
+json|/livez.settings.ready_disconnect_grace_secs|number
+json|/livez.settings.ready_require_all|boolean
+json|/livez.settings|object
+json|/livez.status|string
+json|/livez.views.building|number
+json|/livez.views.error|number
+json|/livez.views.pending|number
+json|/livez.views.ready|number
+json|/livez.views.total|number
+json|/livez.views|object
+json|/readyz.checks[].detail|string
+json|/readyz.checks[].name|string
+json|/readyz.checks[].ok|boolean
+json|/readyz.checks[]|object
+json|/readyz.checks|array
+json|/readyz.engine.binlog_disconnected_seconds|number
+json|/readyz.engine.booting|boolean
+json|/readyz.engine.heartbeat_age_seconds|number
+json|/readyz.engine.liveness_limit_seconds|number
+json|/readyz.engine.standby|boolean
+json|/readyz.engine.starting|boolean
+json|/readyz.engine.streaming|boolean
+json|/readyz.engine|object
+json|/readyz.message|string
+json|/readyz.probe|string
+json|/readyz.role|string
+json|/readyz.settings.liveness_boot_stall_secs|number
+json|/readyz.settings.liveness_stall_secs|number
+json|/readyz.settings.ready_disconnect_grace_secs|number
+json|/readyz.settings.ready_require_all|boolean
+json|/readyz.settings|object
+json|/readyz.status|string
+json|/readyz.views.building|number
+json|/readyz.views.error|number
+json|/readyz.views.pending|number
+json|/readyz.views.ready|number
+json|/readyz.views.total|number
+json|/readyz.views|object
+json|/startupz.checks[].detail|string
+json|/startupz.checks[].name|string
+json|/startupz.checks[].ok|boolean
+json|/startupz.checks[]|object
+json|/startupz.checks|array
+json|/startupz.engine.binlog_disconnected_seconds|number
+json|/startupz.engine.booting|boolean
+json|/startupz.engine.heartbeat_age_seconds|number
+json|/startupz.engine.liveness_limit_seconds|number
+json|/startupz.engine.standby|boolean
+json|/startupz.engine.starting|boolean
+json|/startupz.engine.streaming|boolean
+json|/startupz.engine|object
+json|/startupz.message|string
+json|/startupz.probe|string
+json|/startupz.role|string
+json|/startupz.settings.liveness_boot_stall_secs|number
+json|/startupz.settings.liveness_stall_secs|number
+json|/startupz.settings.ready_disconnect_grace_secs|number
+json|/startupz.settings.ready_require_all|boolean
+json|/startupz.settings|object
+json|/startupz.status|string
+json|/startupz.views.building|number
+json|/startupz.views.error|number
+json|/startupz.views.pending|number
+json|/startupz.views.ready|number
+json|/startupz.views.total|number
+json|/startupz.views|object
+json|/stats.batches_dropped|number
+json|/stats.now_unix|number
+json|/stats.read_position|string
+json|/stats.since_unix|number
+json|/stats.views.<view>.balanced|boolean
+json|/stats.views.<view>.builds|number
+json|/stats.views.<view>.built_index_count|number
+json|/stats.views.<view>.built_indexes[].index|string
+json|/stats.views.<view>.built_indexes[].target|string
+json|/stats.views.<view>.built_indexes[]|object
+json|/stats.views.<view>.built_indexes|array
+json|/stats.views.<view>.cascade_budget_decisions|number
+json|/stats.views.<view>.cascade_cached_bytes|number
+json|/stats.views.<view>.cascade_cached_rows|number
+json|/stats.views.<view>.cascade_gap_mark_all|number
+json|/stats.views.<view>.cascade_gaps|number
+json|/stats.views.<view>.cascade_rows|number
+json|/stats.views.<view>.cascade_short_images|number
+json|/stats.views.<view>.covered_key_count|number
+json|/stats.views.<view>.covered_keys[].columns|array
+json|/stats.views.<view>.covered_keys[].name|string
+json|/stats.views.<view>.covered_keys[].primary|boolean
+json|/stats.views.<view>.covered_keys[].target|string
+json|/stats.views.<view>.covered_keys[]|object
+json|/stats.views.<view>.covered_keys|array
+json|/stats.views.<view>.entities_updated|number
+json|/stats.views.<view>.failed_index_count|number
+json|/stats.views.<view>.failed_indexes[].index|string
+json|/stats.views.<view>.failed_indexes[].reason|string
+json|/stats.views.<view>.failed_indexes[].since_unix|number
+json|/stats.views.<view>.failed_indexes[].target|string
+json|/stats.views.<view>.failed_indexes[]|object
+json|/stats.views.<view>.failed_indexes|array
+json|/stats.views.<view>.flushes|number
+json|/stats.views.<view>.ids_absorbed|number
+json|/stats.views.<view>.ids_marked|number
+json|/stats.views.<view>.ids_pending|number
+json|/stats.views.<view>.images_absorbed|number
+json|/stats.views.<view>.images_marked|number
+json|/stats.views.<view>.last_flush_unix|number
+json|/stats.views.<view>.last_whole_view_refresh.reason|string
+json|/stats.views.<view>.last_whole_view_refresh.unix|number
+json|/stats.views.<view>.last_whole_view_refresh|object
+json|/stats.views.<view>.lookup_queries|number
+json|/stats.views.<view>.mode|string
+json|/stats.views.<view>.pending_index_count|number
+json|/stats.views.<view>.pending_indexes[].index|string
+json|/stats.views.<view>.pending_indexes[].since_unix|number
+json|/stats.views.<view>.pending_indexes[].target|string
+json|/stats.views.<view>.pending_indexes[]|object
+json|/stats.views.<view>.pending_indexes|array
+json|/stats.views.<view>.refresh_failures|number
+json|/stats.views.<view>.rows_deleted|number
+json|/stats.views.<view>.rows_inserted|number
+json|/stats.views.<view>.rows_unchanged|number
+json|/stats.views.<view>.rows_updated|number
+json|/stats.views.<view>.since.position|string
+json|/stats.views.<view>.since.unix|number
+json|/stats.views.<view>.since|object
+json|/stats.views.<view>.source_lag_seconds|number
+json|/stats.views.<view>.source_queries|number
+json|/stats.views.<view>.source_rows_skipped|number
+json|/stats.views.<view>.source_rows|number
+json|/stats.views.<view>.sweep_chunks|number
+json|/stats.views.<view>.sweep_max_chunk_rows|number
+json|/stats.views.<view>.whole_view_reads|number
+json|/stats.views.<view>.whole_view_refreshes|number
+json|/stats.views.<view>.whole_view_sweeps|number
+json|/stats.views.<view>.xa_unknown_commits|number
+json|/stats.views|object
+metric|lazyview_alive|type=gauge;labels=
+metric|lazyview_applied_binlog_pos|type=gauge;labels=file
+metric|lazyview_applied_position_age_seconds|type=gauge;labels=
+metric|lazyview_binlog_backpressure_total|type=counter;labels=
+metric|lazyview_binlog_disconnected_seconds|type=gauge;labels=
+metric|lazyview_binlog_incidents_total|type=counter;labels=
+metric|lazyview_budget_decisions_total|type=counter;labels=kind
+metric|lazyview_build_info|type=gauge;labels=version
+metric|lazyview_build_writes_in_flight|type=gauge;labels=
+metric|lazyview_bytes_budget_bytes|type=gauge;labels=kind
+metric|lazyview_bytes_held|type=gauge;labels=kind
+metric|lazyview_cascade_children_named_total|type=counter;labels=
+metric|lazyview_cascade_gap_mark_all_total|type=counter;labels=
+metric|lazyview_cascade_rows_total|type=counter;labels=
+metric|lazyview_definition_reloads_total|type=counter;labels=
+metric|lazyview_events_total|type=counter;labels=
+metric|lazyview_events_undecodable_total|type=counter;labels=
+metric|lazyview_flushes_overlapped_total|type=counter;labels=
+metric|lazyview_flushes_total|type=counter;labels=
+metric|lazyview_full_rebuilds_total|type=counter;labels=
+metric|lazyview_heartbeat_age_seconds|type=gauge;labels=
+metric|lazyview_image_refusals_total|type=counter;labels=
+metric|lazyview_index_catalog_reads_total|type=counter;labels=
+metric|lazyview_inflight_rows|type=gauge;labels=
+metric|lazyview_lag_bytes_held|type=gauge;labels=
+metric|lazyview_lag_keys_dropped_total|type=counter;labels=
+metric|lazyview_lag_over_budget_total|type=counter;labels=
+metric|lazyview_lag_targets_released_total|type=counter;labels=
+metric|lazyview_late_build_reports_total|type=counter;labels=
+metric|lazyview_leader_beat_failures_total|type=counter;labels=
+metric|lazyview_leader_fenced_total|type=counter;labels=
+metric|lazyview_leader_uncertain_total|type=counter;labels=
+metric|lazyview_liveness_limit_seconds|type=gauge;labels=
+metric|lazyview_lookup_queries_total|type=counter;labels=
+metric|lazyview_mv_queries_total|type=counter;labels=
+metric|lazyview_mv_rows_deleted_total|type=counter;labels=
+metric|lazyview_mv_rows_inserted_total|type=counter;labels=
+metric|lazyview_mv_rows_upserted_total|type=counter;labels=
+metric|lazyview_mv_writes_deferred_total|type=counter;labels=
+metric|lazyview_pg_flush_lsn|type=gauge;labels=
+metric|lazyview_pg_slot_lag_bytes|type=gauge;labels=
+metric|lazyview_plans_timed_out_total|type=counter;labels=
+metric|lazyview_position_saves_total|type=counter;labels=
+metric|lazyview_read_refused|type=gauge;labels=endpoint
+metric|lazyview_ready|type=gauge;labels=
+metric|lazyview_refresh_errors_total|type=counter;labels=
+metric|lazyview_rows_seen_total|type=counter;labels=
+metric|lazyview_rows_skipped_total|type=counter;labels=
+metric|lazyview_shadow_reads_in_window_total|type=counter;labels=
+metric|lazyview_short_row_images_total|type=counter;labels=
+metric|lazyview_source_queries_total|type=counter;labels=
+metric|lazyview_src_heals_total|type=counter;labels=
+metric|lazyview_standby|type=gauge;labels=
+metric|lazyview_starting|type=gauge;labels=
+metric|lazyview_statement_events_ignored_total|type=counter;labels=
+metric|lazyview_stats_batches_dropped_total|type=counter;labels=
+metric|lazyview_stream_reconnect_closed_total|type=counter;labels=
+metric|lazyview_stream_reconnect_silence_total|type=counter;labels=
+metric|lazyview_stream_reconnect_transient_total|type=counter;labels=
+metric|lazyview_stream_reconnect_undecodable_total|type=counter;labels=
+metric|lazyview_streaming|type=gauge;labels=
+metric|lazyview_supervisor_connections|type=gauge;labels=endpoint,pool
+metric|lazyview_supervisor_cpu_offloads_total|type=counter;labels=
+metric|lazyview_supervisor_decreases_total|type=counter;labels=
+metric|lazyview_supervisor_idle|type=gauge;labels=endpoint,pool
+metric|lazyview_supervisor_increases_total|type=counter;labels=
+metric|lazyview_supervisor_inflight|type=gauge;labels=endpoint,pool
+metric|lazyview_supervisor_limit|type=gauge;labels=endpoint,pool
+metric|lazyview_supervisor_max|type=gauge;labels=endpoint,pool
+metric|lazyview_supervisor_overload_errors_total|type=counter;labels=
+metric|lazyview_supervisor_peak_inflight|type=gauge;labels=endpoint,pool
+metric|lazyview_supervisor_pg_reconnects_total|type=counter;labels=
+metric|lazyview_supervisor_pg_reuses_total|type=counter;labels=
+metric|lazyview_supervisor_queued|type=gauge;labels=endpoint,pool
+metric|lazyview_supervisor_retries_total|type=counter;labels=
+metric|lazyview_supervisor_zombie_kills_total|type=counter;labels=
+metric|lazyview_target_catchups_total|type=counter;labels=
+metric|lazyview_target_down|type=gauge;labels=target
+metric|lazyview_target_write_err_closed_total|type=counter;labels=
+metric|lazyview_target_write_err_connect_total|type=counter;labels=
+metric|lazyview_target_write_err_other_total|type=counter;labels=
+metric|lazyview_target_write_err_reset_total|type=counter;labels=
+metric|lazyview_target_write_err_server_total|type=counter;labels=
+metric|lazyview_target_write_err_terminated_total|type=counter;labels=
+metric|lazyview_units_changed_total|type=counter;labels=
+metric|lazyview_units_refreshed_total|type=counter;labels=
+metric|lazyview_view_builds_total|type=counter;labels=view
+metric|lazyview_view_built_indexes|type=gauge;labels=view
+metric|lazyview_view_cascade_budget_decisions_total|type=counter;labels=view
+metric|lazyview_view_cascade_cached_bytes|type=gauge;labels=view
+metric|lazyview_view_cascade_cached_rows|type=gauge;labels=view
+metric|lazyview_view_cascade_gap_mark_all_total|type=counter;labels=view
+metric|lazyview_view_cascade_gaps_total|type=counter;labels=view
+metric|lazyview_view_cascade_rows_total|type=counter;labels=view
+metric|lazyview_view_cascade_short_images_total|type=counter;labels=view
+metric|lazyview_view_covered_keys|type=gauge;labels=view
+metric|lazyview_view_entities_updated_total|type=counter;labels=view
+metric|lazyview_view_failed_indexes|type=gauge;labels=view
+metric|lazyview_view_flushes_total|type=counter;labels=view
+metric|lazyview_view_ids_absorbed_total|type=counter;labels=view
+metric|lazyview_view_ids_marked_total|type=counter;labels=view
+metric|lazyview_view_ids_pending|type=gauge;labels=view
+metric|lazyview_view_images_absorbed_total|type=counter;labels=view
+metric|lazyview_view_images_marked_total|type=counter;labels=view
+metric|lazyview_view_last_flush_timestamp_seconds|type=gauge;labels=view
+metric|lazyview_view_lookup_queries_total|type=counter;labels=view
+metric|lazyview_view_pending_indexes|type=gauge;labels=view
+metric|lazyview_view_refresh_failures|type=gauge;labels=view
+metric|lazyview_view_rows_deleted_total|type=counter;labels=view
+metric|lazyview_view_rows_inserted_total|type=counter;labels=view
+metric|lazyview_view_rows_unchanged_total|type=counter;labels=view
+metric|lazyview_view_rows_updated_total|type=counter;labels=view
+metric|lazyview_view_source_lag_seconds|type=gauge;labels=view
+metric|lazyview_view_source_queries_total|type=counter;labels=view
+metric|lazyview_view_source_rows_skipped_total|type=counter;labels=view
+metric|lazyview_view_source_rows_total|type=counter;labels=view
+metric|lazyview_view_sweep_chunks_total|type=counter;labels=view
+metric|lazyview_view_sweep_max_chunk_rows|type=gauge;labels=view
+metric|lazyview_view_whole_view_reads_total|type=counter;labels=view
+metric|lazyview_view_whole_view_refreshes_total|type=counter;labels=view
+metric|lazyview_view_whole_view_sweeps_total|type=counter;labels=view
+metric|lazyview_view_xa_unknown_commits_total|type=counter;labels=view
+metric|lazyview_views_building|type=gauge;labels=
+metric|lazyview_views_error|type=gauge;labels=
+metric|lazyview_views_ready|type=gauge;labels=
+metric|lazyview_views|type=gauge;labels=
+metric|lazyview_xa_rows_dropped_total|type=counter;labels=
+metric|lazyview_xa_txn_shed_total|type=counter;labels=

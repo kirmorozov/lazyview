@@ -26,9 +26,9 @@ fn push(lines: &mut BTreeSet<String>, kind: &str, name: impl AsRef<str>, detail:
 
 fn environment_lines(lines: &mut BTreeSet<String>) {
     let (health, _) = health::Settings::from_lookup_lenient(|_| None);
-    for setting in config::ENVIRONMENT {
+    for setting in config::environment() {
         let default = match setting.default {
-            "dynamic=cpu-workers" => format!("number={}", config::default_cpu_workers()),
+            "dynamic=cpu-workers" => "dynamic=cpu-workers".to_string(),
             "dynamic=write-batch-bytes" => {
                 format!("number={}", crate::mv::DEFAULT_WRITE_BATCH_BYTES)
             }
@@ -241,7 +241,7 @@ fn emit_overview(
     let Some(select) = sql.find("SELECT") else {
         return;
     };
-    let Some(from) = sql[select + 6..].find(" FROM ") else {
+    let Some(from) = sql[select + 6..].find("FROM ") else {
         return;
     };
     let select_list = &sql[select + 6..select + 6 + from];
@@ -255,13 +255,13 @@ fn emit_overview(
         } else {
             alias.trim_matches(quote).to_string()
         };
-        let Some(column) = quoted_identifier(source, quote) else {
+        let Some(column) = first_quoted_identifier(source, quote) else {
             continue;
         };
-        let source_table = if source.find("s.") < source.find("d.") {
-            state
-        } else {
-            defs
+        let source_table = match (source.find("s."), source.find("d.")) {
+            (Some(s), Some(d)) if s < d => state,
+            (Some(_), None) => state,
+            _ => defs,
         };
         let definition = columns
             .get(&(source_table.to_string(), column.clone()))
@@ -288,6 +288,13 @@ fn quoted_identifier(text: &str, quote: char) -> Option<String> {
         rest = &rest[end + quote.len_utf8()..];
     }
     found
+}
+
+fn first_quoted_identifier(text: &str, quote: char) -> Option<String> {
+    let start = text.find(quote)?;
+    let rest = &text[start + quote.len_utf8()..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_string())
 }
 
 fn http_lines(lines: &mut BTreeSet<String>) {
