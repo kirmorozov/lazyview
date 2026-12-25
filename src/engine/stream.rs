@@ -12,7 +12,7 @@ use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::{lag_retry_due, source_was_away};
 use crate::engine::plan::columns_changed;
-use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
+use crate::engine::routes::{agree, answer_refusal, plan_reads_table, route_scan};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
 use crate::engine::*;
 use crate::engine::{
@@ -1704,8 +1704,9 @@ impl Engine {
     ///   [`Engine::feed_rows`]' per-route match. `mark_any` is per row because **a pgoutput event is
     ///   one row**: the MySQL arm calls it once per rows event, which may hold a thousand rows, so one
     ///   walk of this table's route list per event is the same call at the same granularity for both
-    ///   families — a filter over the plan-time route list with one `version_of` read per element,
-    ///   bounded by the plans of one table, allocating nothing. Hoisting it to once per transaction
+    ///   families — a filter over this table's route list with one `version_of` read per element,
+    ///   bounded by the views reading that table and rebuilt with the routes on definition/plan
+    ///   changes, allocating nothing. Hoisting it to once per transaction
     ///   would be a rule the binlog family does not have, so it stays where the events are.
     /// - Once per **transaction**, at its first row of a relation (the cache miss): one
     ///   `Reader::relation` lookup — a `HashMap` probe in the reader's relation cache — and the two
@@ -3344,12 +3345,17 @@ impl Engine {
 
     /// Routes that need no row image: any row marks the version stale.
     ///
-    /// Cost (guard R3): one scan of `route` per non-row event, bounded by the plan-time route list;
-    /// each `Any` route does one version lookup and, for a UNION, at most one branch-buffer grow per
-    /// analyzer branch. No row collection is walked or allocated here; `first_dirty` reads the clock
-    /// only while it is unset.
+    /// Cost (guard R3): one scan of this table's `route` slice per non-row event, bounded by the
+    /// views reading that table (O(routes of this table)). The slice is the `TableRef` entry of
+    /// `Engine::routes`, rebuilt in `routes.rs` when definitions or plans change; it contains no
+    /// views on other tables. Each `Any` route does one version lookup and, for a UNION, at most one
+    /// branch-buffer grow per analyzer branch. No row collection is walked or allocated here;
+    /// `first_dirty` reads the clock only while it is unset.
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
-        for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
+        for (_, r) in route_scan(route) {
+            if r.kind != RouteKind::Any {
+                continue;
+            }
             if let Some((plan, d, s)) = self.version_of(*r) {
                 if let Some(branches) = &plan.branches {
                     // UNION routes are branch-scoped at construction. This defensive arm is only
@@ -3372,12 +3378,13 @@ impl Engine {
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
     /// where a replay re-reads the row (the start of its transaction).
     ///
-    /// Cost (guard R3): one scan of `route` per rows event to classify the blind routes (two map
-    /// lookups per cascade/map route) into a reused scratch vector, so no allocation once the
-    /// longest route was seen, then O(rows × route) feed work: one version lookup and one feed per
-    /// (row, route). The route list is fixed at plan time; no source-row-sized vector is built.
-    /// Dirty-set growth is limited to the branches actually fed, and each feed's key insertion is
-    /// counted at its mutation site.
+    /// Cost (guard R3): one scan of this table's `route` slice per rows event to classify the blind
+    /// routes (two map lookups per cascade/map route) into a reused scratch vector, so no allocation
+    /// once the longest route was seen, then O(rows × routes of this table) feed work: one version
+    /// lookup and one feed per (row, route). The slice is the `TableRef` entry of `Engine::routes`,
+    /// rebuilt in `routes.rs` when definitions or plans change; views on other tables are not in it.
+    /// No source-row-sized vector is built. Dirty-set growth is limited to the branches actually
+    /// fed, and each feed's key insertion is counted at its mutation site.
     pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         route: &[RouteT],
@@ -3393,7 +3400,7 @@ impl Engine {
         // seeds the map afresh) rather than being applied blind.
         let mut blind = std::mem::take(&mut self.feed_blind);
         blind.clear();
-        blind.extend(route.iter().map(|r| {
+        blind.extend(route_scan(route).map(|(_, r)| {
             matches!(
                 r.kind,
                 RouteKind::Cascade(_)
@@ -3407,7 +3414,7 @@ impl Engine {
             // core's image, whichever family it came from (`crate::accumulate::FeedRow`).
             let (before, after) = (before.map(|r| r.image()), after.map(|r| r.image()));
             seen += 1;
-            for (ri, r) in route.iter().enumerate() {
+            for (ri, r) in route_scan(route) {
                 let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
                     continue;
                 };
@@ -3668,8 +3675,8 @@ impl Engine {
     ) -> Result<()> {
         Self::count_short_image(&self.metrics, key, kind, since);
         if let Some(route) = route {
-            // The route list is fixed when routes are rebuilt. Short images are rare, but even
-            // that rare path gets an explicit bound: no unbounded walk over routed views.
+            // This table's route slice is fixed when routes are rebuilt. Short images are rare, but
+            // even that rare path gets an explicit bound: no unbounded walk over routed views.
             const MAX_SHORT_IMAGE_ROUTES: usize = 4096;
             if route.len() > MAX_SHORT_IMAGE_ROUTES {
                 bail!(

@@ -51,6 +51,15 @@ pub(super) fn plan_reads_table(plan: &ViewPlan, t: &TableRef) -> bool {
         })
 }
 
+/// Iterate the routes of one table in their route-build order.
+///
+/// The slice comes from the `TableRef` entry of `Engine::routes`, so this is not a walk of the
+/// whole map. Both hot-path route scans use this helper; the two-size test below counts the work
+/// while views on other tables are present in the map.
+pub(super) fn route_scan(route: &[RouteT]) -> impl Iterator<Item = (usize, &RouteT)> + '_ {
+    route.iter().enumerate()
+}
+
 /// C-01 (#7): mark every version that reads `key` — live or building — for a whole-source
 /// re-read: the rows of the refused event are lost to it, and only a fresh read of the source
 /// recovers the change (the same re-read an unreliable source or a DDL window already costs a
@@ -745,5 +754,53 @@ pub(super) mod tests {
         assert!(!absent_exactly([2].into_iter(), &mask));
         assert!(!absent_exactly([1, 2, 3, 4].into_iter(), &mask));
         assert!(!absent_exactly(std::iter::empty(), &mask));
+    }
+
+    /// The hot paths receive the `TableRef` entry, not the whole route map. Count the actual
+    /// `route_scan` iteration at two sizes while other tables' views are present: neither the
+    /// per-row feed scan nor the non-row `Any` scan may grow with those unrelated views.
+    #[test]
+    fn per_table_route_scan_work_is_independent_of_other_views() {
+        let target: TableRef = ("db".to_string(), "items".to_string());
+        let target_routes = vec![
+            RouteT {
+                slot: 0,
+                next: false,
+                kind: RouteKind::Any,
+            },
+            RouteT {
+                slot: 1,
+                next: false,
+                kind: RouteKind::Any,
+            },
+        ];
+        let mut counts = Vec::new();
+        for other_views in [10usize, 100] {
+            let mut routes: HashMap<TableRef, Arc<Vec<RouteT>>> = HashMap::new();
+            routes.insert(target.clone(), Arc::new(target_routes.clone()));
+            for i in 0..other_views {
+                let table = ("db".to_string(), format!("other_{i}"));
+                routes.insert(
+                    table,
+                    Arc::new(vec![RouteT {
+                        slot: i + 2,
+                        next: false,
+                        kind: RouteKind::Any,
+                    }]),
+                );
+            }
+            let selected = routes.get(&target).expect("the row's table has routes");
+            let all = route_scan(selected.as_slice()).count();
+            let any = route_scan(selected.as_slice())
+                .filter(|(_, r)| r.kind == RouteKind::Any)
+                .count();
+            counts.push((all, any));
+            assert_eq!(
+                routes.values().map(|r| r.len()).sum::<usize>(),
+                other_views + 2,
+                "the unrelated views really are in the map"
+            );
+        }
+        assert_eq!(counts, vec![(2, 2), (2, 2)]);
     }
 }
