@@ -1193,7 +1193,10 @@ impl Chunk<'_> {
 pub(super) struct LookupRun<'a> {
     plan: &'a ViewPlan,
     parts: Vec<LookupPart<'a>>,
-    /// The part on a chunk of new images with every part before it on a remembered chunk.
+    /// The parts that can lead, in order: those with new chunks, up to and including the first
+    /// part without remembered ones (no later part can have remembered chunks before it all).
+    leads: Vec<usize>,
+    /// The index in `leads` of the current lead.
     lead: usize,
     /// The odometer: the chunk index of each part, within its `range` for the lead.
     at: Vec<usize>,
@@ -1207,11 +1210,12 @@ impl<'a> LookupRun<'a> {
     ///
     /// Cost (guard R3): once per lookup run, this walks P parts, their F new images and C
     /// plan-time image columns, allocating the subs/key-reference/column-reference vectors and
-    /// the at vector (O(P + F + C) entries); a part's remembered images are a borrowed slice,
-    /// neither visited nor copied, and their chunk count is arithmetic. Finding the first lead
-    /// checks P ranges per lead, O(P^2). It issues no query. P and C are plan-time (the plan's
-    /// aliases and columns), F is this flush's new images, and per is computed from query_chunk
-    /// and MAX_FILTER_PARAMS/(P*C_i).
+    /// the at and leads vectors (O(P + F + C) entries); a part's remembered images are a borrowed
+    /// slice, neither visited nor copied, and their chunk count is arithmetic. The leads are one
+    /// O(P) pass over the parts. It issues no query. P is the parts of the run, an alias set of
+    /// `Combinations::sets` and so at most the plan's plain lookup aliases (`plain_lookups`); P
+    /// and C are fixed by the plan, F is this flush's new images, and per is computed from
+    /// query_chunk and MAX_FILTER_PARAMS/(P*C_i).
     pub(super) fn new(
         plan: &'a ViewPlan,
         parts: &[LookupInput<'a>],
@@ -1241,10 +1245,23 @@ impl<'a> LookupRun<'a> {
                 cols,
             });
         }
+        let mut leads = Vec::new();
+        // A part with no chunk at all has none for any lead: then the run has no statement.
+        if subs.iter().all(|p| p.fresh_chunks() + p.held_chunks() > 0) {
+            for (j, p) in subs.iter().enumerate() {
+                if p.fresh_chunks() > 0 {
+                    leads.push(j);
+                }
+                if p.held_chunks() == 0 {
+                    break;
+                }
+            }
+        }
         let mut run = Self {
             plan,
             at: vec![0; subs.len()],
             parts: subs,
+            leads,
             lead: 0,
             done: false,
         };
@@ -1264,20 +1281,17 @@ impl<'a> LookupRun<'a> {
         }
     }
 
-    /// Moves to the first lead from `lead` on with a chunk for every part, the odometer at the
-    /// start of each range; `false` when there is none. O(P^2) per lead tried.
-    fn start(&mut self, mut lead: usize) -> bool {
-        while lead < self.parts.len() {
-            if (0..self.parts.len()).all(|p| !self.range(lead, p).is_empty()) {
-                self.lead = lead;
-                for p in 0..self.parts.len() {
-                    self.at[p] = self.range(lead, p).start;
-                }
-                return true;
-            }
-            lead += 1;
+    /// Moves to lead `k` of `leads`, the odometer at the start of each range; `false` past the
+    /// last lead. O(P): every range of a lead in `leads` is non-empty, so nothing is searched.
+    fn start(&mut self, k: usize) -> bool {
+        let Some(&lead) = self.leads.get(k) else {
+            return false;
+        };
+        self.lead = k;
+        for p in 0..self.parts.len() {
+            self.at[p] = self.range(lead, p).start;
         }
-        false
+        true
     }
 
     /// The chunk part `p` is on: a slice, nothing copied.
@@ -1326,8 +1340,9 @@ impl<'a> LookupRun<'a> {
     /// Moves the odometer on, to the next lead when it wrapped; `false` after the last lead, which
     /// ends the run.
     fn advance(&mut self) -> bool {
+        let lead = self.leads[self.lead];
         for d in 0..self.at.len() {
-            let range = self.range(self.lead, d);
+            let range = self.range(lead, d);
             self.at[d] += 1;
             if self.at[d] < range.end {
                 return true;
@@ -1342,10 +1357,11 @@ impl Iterator for LookupRun<'_> {
     type Item = (String, Vec<Value>);
 
     /// Cost (guard R3): once per chunk/statement, `next` calls `statement` once (cost above) and
-    /// advances the odometer through at most P plan-alias entries. It adds no allocation beyond
-    /// `statement`'s vectors and strings and issues no query itself; the caller executes one source
-    /// query per returned item. P is plan-time, and each chunk is bounded by query_chunk and
-    /// MAX_FILTER_PARAMS.
+    /// advances the odometer through at most P parts, plus, when it wrapped, the O(P) `start` of
+    /// the next lead (an index into `leads`, not a search): O(P) at worst. It adds no allocation
+    /// beyond `statement`'s vectors and strings and issues no query itself; the caller executes
+    /// one source query per returned item. P is fixed by the plan (`LookupRun::new`), and each
+    /// chunk is bounded by query_chunk and MAX_FILTER_PARAMS.
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
@@ -1526,7 +1542,7 @@ pub(super) mod tests {
     /// New and remembered images on both aliases, one image a chunk: the run hands out every
     /// chunk pair with a new chunk in it once, and none of remembered chunks only -
     /// (2 + 3) * (1 + 2) - 3 * 2 = 9 statements. With nothing remembered it runs every pair, in
-    /// the odometer's order, as before.
+    /// the odometer's order, as before. The leads are found once, when the run is made.
     #[test]
     fn lookup_run_pairs_every_new_chunk_and_no_remembered_only_one() {
         let (p, a, b) = two_plain_aliases();
@@ -1539,8 +1555,9 @@ pub(super) mod tests {
         fresh[a].extend([1, 2].map(|i| image(&p, a, i)));
         fresh[b].insert(image(&p, b, 3));
 
-        let walk = |parts: &[LookupInput<'_>]| {
+        let walk = |parts: &[LookupInput<'_>], leads: &[usize]| {
             let mut run = LookupRun::new(&p, parts, 1).unwrap();
+            assert_eq!(run.leads, leads);
             let mut seen = Vec::new();
             while !run.done {
                 seen.push((run.at[0], run.at[1]));
@@ -1549,7 +1566,10 @@ pub(super) mod tests {
             assert!(run.next().is_none());
             seen
         };
-        let mut seen = walk(&[(a, &fresh[a], lb.held(a)), (b, &fresh[b], lb.held(b))]);
+        let mut seen = walk(
+            &[(a, &fresh[a], lb.held(a)), (b, &fresh[b], lb.held(b))],
+            &[0, 1],
+        );
         // a: chunks 0..2 new, 2..5 remembered; b: chunk 0 new, 1..3 remembered.
         let mut expected: Vec<(usize, usize)> = (0..5)
             .flat_map(|x| (0..3).map(move |y| (x, y)))
@@ -1560,10 +1580,17 @@ pub(super) mod tests {
         assert_eq!(seen, expected);
 
         let nothing = Lookback::default();
-        let seen = walk(&[
-            (a, &fresh[a], nothing.held(a)),
-            (b, &fresh[b], nothing.held(b)),
-        ]);
+        let seen = walk(
+            &[
+                (a, &fresh[a], nothing.held(a)),
+                (b, &fresh[b], nothing.held(b)),
+            ],
+            &[0],
+        );
         assert_eq!(seen, [(0, 0), (1, 0)]);
+        // b with nothing new and nothing remembered: no lead has a chunk of it, no statement.
+        let none = KeySet::default();
+        let seen = walk(&[(a, &fresh[a], lb.held(a)), (b, &none, &[][..])], &[]);
+        assert!(seen.is_empty());
     }
 }
