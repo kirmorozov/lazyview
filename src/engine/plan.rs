@@ -583,15 +583,29 @@ impl Engine {
         &mut self,
         r: RouteT,
     ) -> Option<(&ViewPlan, &mut ViewDirty, &mut Option<Position>)> {
+        self.version_parts(r)
+            .map(|(plan, dirty, since, _)| (plan, dirty, since))
+    }
+
+    /// [`Self::version_of`] and the version's lookback.
+    pub(super) fn version_parts(
+        &mut self,
+        r: RouteT,
+    ) -> Option<(
+        &ViewPlan,
+        &mut ViewDirty,
+        &mut Option<Position>,
+        &mut crate::lookback::Lookback,
+    )> {
         let s = self.slots.get_mut(r.slot)?;
         if r.next {
             s.next
                 .as_mut()
-                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since))
+                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since, &mut n.recent))
         } else {
             s.live
                 .as_mut()
-                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since))
+                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since, &mut l.recent))
         }
     }
 

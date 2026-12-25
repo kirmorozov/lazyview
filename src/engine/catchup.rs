@@ -229,10 +229,13 @@ impl Engine {
         layout: &Layout,
         dirty: ViewDirty,
         since: Option<Position>,
-        recent: Lookback,
+        mut recent: Lookback,
         pending: Vec<String>,
         shadow: String,
     ) -> tokio::task::JoinHandle<()> {
+        // The task runs beside the loop whose routes mark hop answers stale: it takes none along
+        // (`Reads::keeps_hop_answers`), and the version keeps none it did not see invalidated.
+        recent.drop_hops();
         let def_id = self.slots[i].def_id;
         let mut targets = Vec::with_capacity(pending.len());
         let mut dial_failed: Vec<(String, anyhow::Error)> = Vec::new();
