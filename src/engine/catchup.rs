@@ -59,7 +59,7 @@ use crate::engine::connect::{connect_source, connect_target, no_answer, SourceCo
 use crate::engine::read::{
     derive_pending, lookups, name_lookups, presence_lookups, MvFut, PosFut, Reads, RowsFut,
 };
-use crate::engine::refresh::{finish_refresh, run_pending};
+use crate::engine::refresh::{finish_refresh, run_pending, view_op};
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::{
     Buffered, BuildDone, BuildReport, Built, Engine, PendingRefresh, Refreshed, ServerSettings,
@@ -361,9 +361,16 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildRepo
         }
         std::future::pending::<()>().await;
     }
-    let report = match ctx.run().await {
-        Ok(r) => r,
-        Err(e) => Buffered {
+    // The catch-up is one view's op, and this is its boundary: a `panic!` inside the lookups or the
+    // chunked writes becomes this catch-up's failure, reported with the buffer it did not apply so
+    // `finish_next` merges it back and rebuilds the version — the two arms a failed catch-up already
+    // has. Without it the panic would only end the task, and the version would wait for a report
+    // that never comes until the round that owns it notices twice (`Engine::lost_build_report`),
+    // with no message to say what died.
+    let ran = view_op("catch-up", Box::pin(ctx.run())).await;
+    let report = match ran {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) | Err(e) => Buffered {
             failed: Vec::new(),
             rest: std::mem::take(&mut ctx.dirty),
             recent: std::mem::take(&mut ctx.recent),

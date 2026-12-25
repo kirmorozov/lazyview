@@ -416,6 +416,17 @@ FROM {} d LEFT JOIN `_lazyview_state` s ON s.`definition_id` = d.`id`",
     )
 }
 
+/// lazyview's ERROR line for a commit-fence probe that failed, so the fence is ruled out: the
+/// shared probe's error (`fence::probe`, host-neutral: the cause, the GRANT and the server's own
+/// refusal, which names the account) and lazyview's own fix, the setup run that creates the fence
+/// table. `fallback` is the wait taken instead (`Engine::fallback_wait`).
+pub fn fence_unavailable(e: &anyhow::Error, fallback: &str) -> String {
+    format!(
+        "commit fence unavailable ({e:#}); {fallback}, which is not exact under load. Fix: run \
+         `lazyview setup` with the setup account"
+    )
+}
+
 /// The commit-fence table (`src/fence.rs`) is lazyview's own table too: `setup` creates it and
 /// the operations run only checks for it (`verify` below). The DDL text mirrors the private
 /// `create_sql` in `src/fence.rs`; that file owns the fence table's DDL, so the copy `setup`

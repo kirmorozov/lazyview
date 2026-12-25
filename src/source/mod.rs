@@ -991,6 +991,9 @@ pub(crate) struct FenceState {
 pub(crate) struct FenceReport {
     /// A WARN to log once per process (the fence ruled out; the engine's `warn_fence`).
     pub(crate) fence_warn: Option<String>,
+    /// The fence probe's own error (the fence ruled out): host-neutral, so the engine words it and
+    /// adds its own fix before it logs it.
+    pub(crate) probe_failed: Option<anyhow::Error>,
 }
 
 /// Transient: this connection, or the server, is going away — repeat an idempotent call.
