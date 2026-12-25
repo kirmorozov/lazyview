@@ -840,11 +840,14 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
     }
     let combos = recent.combinations(&plain, images);
     for set in combos.sets() {
-        let parts: Vec<(usize, &KeySet)> = match set.as_slice() {
-            [a] => vec![(*a, &images[*a])],
-            _ => set.iter().map(|&a| (a, &combos.all[a])).collect(),
-        };
-        lookup(r, plan, &parts, units).await?;
+        match set.as_slice() {
+            [a] => lookup(r, plan, &[(*a, &images[*a])], units).await?,
+            _ => {
+                let parts: Vec<(usize, &crate::lookback::AllImages<'_>)> =
+                    set.iter().map(|&a| (a, &combos.all[a])).collect();
+                lookup(r, plan, &parts, units).await?;
+            }
+        }
     }
     if plain.iter().any(|&a| fresh(a)) {
         // Every change visible to the lookups above is in the binlog before this position.
@@ -1053,6 +1056,25 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     Ok(())
 }
 
+/// The key source accepted by a combination lookup. Both an ordinary fresh `KeySet` and the
+/// borrowed fresh-plus-remembered view from `Lookback` provide the same key references; collecting
+/// them is the existing `LookupRun` setup allocation, not a copy of the remembered window.
+pub(super) trait LookupImages {
+    fn keys(&self) -> Vec<&Key>;
+}
+
+impl LookupImages for KeySet {
+    fn keys(&self) -> Vec<&Key> {
+        self.iter().collect()
+    }
+}
+
+impl LookupImages for crate::lookback::AllImages<'_> {
+    fn keys(&self) -> Vec<&Key> {
+        self.iter().collect()
+    }
+}
+
 /// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk
 /// of images per alias, from the shared [`LookupRun`] (see [`Engine::lookup`]).
 ///
@@ -1063,10 +1085,10 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
 /// setup; each statement count is the product of ceil(K_i/per_i), with per_i clamped by
 /// query_chunk and MAX_FILTER_PARAMS/(P*columns_i), and each walk is bounded by those input-key
 /// counts and chunk/plan-time sizes.
-pub(super) async fn lookup<R: Reads + ?Sized>(
+pub(super) async fn lookup<R: Reads + ?Sized, I: LookupImages>(
     r: &mut R,
     plan: &ViewPlan,
-    parts: &[(usize, &KeySet)],
+    parts: &[(usize, &I)],
     units: &mut UnitSet,
 ) -> Result<()> {
     let run = LookupRun::new(plan, parts, r.query_chunk())?;
@@ -1158,9 +1180,9 @@ impl<'a> LookupRun<'a> {
     /// and at vectors (O(P + K + C) entries); it issues no query. P, K and C are bounded by the
     /// plan aliases, changed KeySets and plan columns; per is computed from query_chunk and
     /// MAX_FILTER_PARAMS/(P*C_i), so the subsequent walks are bounded by those sizes and chunks.
-    pub(super) fn new(
+    pub(super) fn new<I: LookupImages>(
         plan: &'a ViewPlan,
-        parts: &[(usize, &'a KeySet)],
+        parts: &[(usize, &'a I)],
         query_chunk: usize,
     ) -> Result<Self> {
         let mut subs = Vec::new();
@@ -1178,7 +1200,7 @@ impl<'a> LookupRun<'a> {
             }
             subs.push(LookupPart {
                 alias,
-                keys: images.iter().collect(),
+                keys: images.keys(),
                 per: (MAX_FILTER_PARAMS / (parts.len() * cols.len())).clamp(1, query_chunk),
                 cols,
             });
