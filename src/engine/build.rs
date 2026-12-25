@@ -2460,6 +2460,12 @@ pub(super) async fn swap_task(
                 ));
                 failed.push((t, e));
             }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // Keep the typed panic in the report so a wholly failed swap reaches the bounded
+                // view funnel instead of becoming a generic 'no target to swap in' error.
+                warn!(view = %name, target = %t, "swap panicked: {e:#}");
+                failed.push((t, e));
+            }
             Err(e) => debug!(view = %name, target = %t, "swap left to the engine: {e:#}"),
         }
     }

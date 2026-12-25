@@ -408,7 +408,7 @@ impl Engine {
                 self.refuse_for_source(&plan)?;
                 Ok(plan)
             }
-            Ok(Err(_)) => Err(anyhow!("planning failed: the planner panicked")),
+            Ok(Err(_)) => Err(crate::engine::planner_panic_error()),
             Err(_) => {
                 Metrics::add(&self.metrics.plans_timed_out, 1);
                 Err(PlanTimedOut(self.cfg.plan_timeout).into())
@@ -504,7 +504,6 @@ impl Engine {
         e.0 = e.0.min(due);
         e.1 |= freeze;
         if !retry {
-            self.clear_panic_halt(def_id);
             if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
                 if s.live.is_some() || s.next.is_some() {
                     s.stale_since.get_or_insert_with(|| since.clone());
@@ -774,6 +773,12 @@ impl Engine {
                 }
                 self.start_next(i, plan, name, targets, BuildKind::Replace)
                     .await;
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // A planner-thread panic is the same untrusted view state as a panic caught by
+                // view_op. Route it through the bounded funnel instead of the ordinary infinite
+                // re-plan retry; initial planning still uses plan_failed and keeps its old text.
+                self.view_panic(i, &e).await;
             }
             Err(e)
                 if e.downcast_ref::<WaitingFor>().is_some()

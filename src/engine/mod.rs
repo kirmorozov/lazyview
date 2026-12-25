@@ -88,11 +88,17 @@ fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
 pub(super) struct ViewPanic {
     op: &'static str,
     message: String,
+    /// A planner thread panics outside `view_op`; keep its established operator-facing text while
+    /// still allowing the re-plan failure path to recognise the typed panic.
+    report: Option<String>,
 }
 
 impl std::fmt::Display for ViewPanic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} panicked: {}", self.op, self.message)
+        match &self.report {
+            Some(report) => f.write_str(report),
+            None => write!(f, "{} panicked: {}", self.op, self.message),
+        }
     }
 }
 
@@ -102,6 +108,18 @@ pub(super) fn panic_error(op: &'static str, message: impl Into<String>) -> anyho
     anyhow::Error::new(ViewPanic {
         op,
         message: message.into(),
+        report: None,
+    })
+}
+
+/// The planner runs on its own thread, so its panic arrives as a channel error rather than through
+/// [`refresh::view_op`]. Keep the old message for initial planning, but mark it for the re-plan
+/// funnel when that planning was a retry.
+pub(super) fn planner_panic_error() -> anyhow::Error {
+    anyhow::Error::new(ViewPanic {
+        op: "re-plan",
+        message: "the planner panicked".to_string(),
+        report: Some("planning failed: the planner panicked".to_string()),
     })
 }
 
