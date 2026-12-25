@@ -931,7 +931,7 @@ mod tests {
             );
             assert_aggregate_invariants(&lb);
         }
-        lb.prune(&pos(15));
+        lb.prune(&pos(16));
         assert_aggregate_invariants(&lb);
         assert_eq!(lb.key_count(), 9);
         let c = lb.combinations(&[0], &fresh);
