@@ -567,7 +567,7 @@ async fn pgsrc_meta_twin_matches_mysql_field_by_field() {
         return;
     };
     let Some((mut mysql_conn, mysql_db, mysql_base)) = mysql_fam().await else {
-        eprintln!("SKIP {TEST}: no MySQL server (LAZYVIEW_TEST_DSNS unset)");
+        common::skip_scenario(TEST, "no MySQL server (LAZYVIEW_TEST_DSNS unset)");
         return;
     };
     let server = &servers[0];
@@ -656,7 +656,7 @@ async fn pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence() {
         return;
     };
     let Some((mut mysql_conn, mysql_db, mysql_base)) = mysql_fam().await else {
-        eprintln!("SKIP {TEST}: no MySQL server (LAZYVIEW_TEST_DSNS unset)");
+        common::skip_scenario(TEST, "no MySQL server (LAZYVIEW_TEST_DSNS unset)");
         return;
     };
     let server = &servers[0];
@@ -1156,7 +1156,7 @@ async fn pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres() {
         return;
     };
     let Some((mysql_conn, mysql_db, mysql_base)) = mysql_fam().await else {
-        eprintln!("SKIP {TEST}: no MySQL server (LAZYVIEW_TEST_DSNS unset)");
+        common::skip_scenario(TEST, "no MySQL server (LAZYVIEW_TEST_DSNS unset)");
         return;
     };
     drop(mysql_conn);
