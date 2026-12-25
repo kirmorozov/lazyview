@@ -258,7 +258,7 @@ fn dump(
 ) -> (String, Option<(ViewPlan, Vec<String>)>) {
     match parse_definition(def) {
         Err(e) => (format!("parse-error: {e:#}\n"), None),
-        Ok(d) => match plan_for(&d, "db", cat, family) {
+        Ok(d) => match plan_parsed(&d, "db", cat, family) {
             Err(e) => (format!("plan-error: {e:#}\n"), None),
             Ok(p) => {
                 let mut s = String::new();
