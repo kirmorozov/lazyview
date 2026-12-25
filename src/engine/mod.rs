@@ -2081,12 +2081,17 @@ struct LagRetry {
     plan: Arc<ViewPlan>,
     layout: Layout,
     dirty: ViewDirty,
-    /// The units the group owed when the retry claimed it (a snapshot of its `dirty`): the
-    /// retry writes exactly these, and a success clears only these from the group — a flush
-    /// may have added more to it while a detached retry ran (`note_refresh`, #214).
+    /// The units the group owed when the retry claimed it (a bounded snapshot of its `dirty`, at
+    /// most one `query_chunk`): the retry writes exactly these, and a success clears only these
+    /// from the group — a flush may have added more to it while a detached retry ran
+    /// (`note_refresh`, #214). There is no second full copy of the pending debt.
     claimed_units: UnitSet,
     claimed_partial: Vec<UnitSet>,
     claimed_all: bool,
+    /// Whether an ordinary claim left entries beyond this retry chunk. Such a claim must be
+    /// followed by another target-local retry; the unclaimed remainder is not handed to the live
+    /// buffer by the hot-source hand-back rule.
+    claim_capped: bool,
     /// Branch-scoped claim snapshot for a UNION retry; empty for an ordinary plan.
     claimed_branches: BTreeMap<usize, ViewDirty>,
     look: Lookback,

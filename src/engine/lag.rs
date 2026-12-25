@@ -830,6 +830,34 @@ pub(super) fn claim_union_branches(
     claimed_branches
 }
 
+/// The two bounded buffers of an ordinary (non-UNION) lag retry. `dirty` is what the retry writes;
+/// `claimed` is the snapshot its successful fold subtracts. `capped` records that the entry owed
+/// more than this one chunk, so an unclaimed remainder must stay with the target for the next
+/// retry rather than being handed to the live buffer.
+struct OrdinaryClaim {
+    dirty: ViewDirty,
+    claimed: ViewDirty,
+    capped: bool,
+}
+
+/// Claims at most `chunk` whole/partial unit entries from an ordinary lag entry. The original debt
+/// stays in `g`; neither the retry buffer nor its fold snapshot is a copy of the whole pending set.
+/// Cost: two bounded copies, O(chunk), plus plan-fixed alias/partial vector sizing. The fold's
+/// claim subtraction is also O(chunk), never a walk of the destination's remaining entries; the
+/// separate posted-mark return is proportional to the marks fed during that retry.
+fn claim_ordinary(g: &Lag, aliases: usize, chunk: usize) -> OrdinaryClaim {
+    let chunk = chunk.max(1);
+    let pending = g.units.len() + g.partial.iter().map(UnitSet::len).sum::<usize>();
+    let mut dirty = ViewDirty::from_units_bounded(&g.units, &g.partial, aliases, chunk);
+    dirty.all = g.all;
+    let claimed = dirty.clone_keys_bounded(chunk);
+    OrdinaryClaim {
+        dirty,
+        claimed,
+        capped: pending > chunk,
+    }
+}
+
 /// What ONE behind target's entry keeps, in the engine's own estimate, and the single measure every
 /// part of the bound reads: the key sets it is owed, the units #214 re-fed it since its claim (the
 /// larger of those two, never the sum — they overlap by construction), and the whole-view debt.
@@ -2253,21 +2281,21 @@ impl Engine {
                 continue;
             };
             let union = plan.branches.is_some();
-            let mut claimed_branches = BTreeMap::new();
-            let mut dirty = if union {
+            // Cost (guard R3), per lag retry: `claim_ordinary` makes two copies of at most
+            // `chunk_size` whole/partial entries, and the UNION arm makes the same bounded copies
+            // per owed branch. Neither arm clones or walks the target's whole pending debt; the
+            // fold below is bounded by its claim snapshot as well.
+            let OrdinaryClaim {
+                dirty: ordinary_dirty,
+                claimed: ordinary_claimed,
+                capped: ordinary_capped,
+            } = claim_ordinary(g, plan.aliases.len(), chunk_size);
+            let (mut dirty, claim_capped, claimed_branches) = if union {
                 let mut root = ViewDirty::for_plan(&plan);
-                claimed_branches = claim_union_branches(&mut root, g, chunk_size);
-                root
+                let claimed = claim_union_branches(&mut root, g, chunk_size);
+                (root, false, claimed)
             } else {
-                let mut dirty = ViewDirty {
-                    units: g.units.clone(),
-                    partial: g.partial.clone(),
-                    images: vec![KeySet::default(); plan.aliases.len()],
-                    all: g.all,
-                    ..Default::default()
-                };
-                dirty.rebalance();
-                dirty
+                (ordinary_dirty, ordinary_capped, BTreeMap::new())
             };
             if union {
                 dirty.rebalance();
@@ -2282,9 +2310,10 @@ impl Engine {
                 plan,
                 layout,
                 dirty,
-                claimed_units: g.units.clone(),
-                claimed_partial: g.partial.clone(),
+                claimed_units: ordinary_claimed.units,
+                claimed_partial: ordinary_claimed.partial,
                 claimed_all: g.all,
+                claim_capped,
                 claimed_branches,
                 look: Lookback::default(),
                 kept,
@@ -2449,12 +2478,18 @@ impl Engine {
             && !g.all
     }
 
-    /// Subtracts what a retry carried (the claim-time snapshot) from the group: while the
+    /// Subtracts what a retry carried (the bounded claim-time snapshot) from the group: while the
     /// retry ran detached, the flushes of the intervening ticks added their units to the
     /// same group (`note_refresh`) — those stay owed to the target until a later retry
     /// writes them (#214). Whether the group is empty afterwards: the target caught up.
     /// On the sequential path nothing writes to the group while its retry runs, so this
     /// subtracts exactly what it holds and is a no-op check.
+    ///
+    /// `lag_due` bounds both snapshots by one retry chunk. The claim subtraction is therefore
+    /// O(chunk): one removal attempt per claimed whole/partial key, never a `retain` over the
+    /// destination's remaining debt. The posted marks are returned after the subtraction, as
+    /// before, so changes fed while the retry ran remain owed; that separate return is proportional
+    /// to those posted marks, not to the destination's earlier debt.
     ///
     /// `claimed_all` is always false: a group that owes the whole view gets a build, not a claim
     /// ([`Self::lag_due`]). So a whole-view debt recorded while a retry is under way outlives its fold,
@@ -2466,15 +2501,23 @@ impl Engine {
         claimed_all: bool,
     ) -> bool {
         g.settle();
-        for v in claimed_units.ints.to_sorted_vec() {
+        #[cfg(test)]
+        crate::accumulate::dirty_work::visit(claimed_units.len());
+        for v in claimed_units.ints.iter() {
             g.units.ints.remove(v);
         }
-        g.units.keys.retain(|k| !claimed_units.keys.contains(k));
+        for key in &claimed_units.keys {
+            g.units.keys.remove(key);
+        }
         for (set, c) in g.partial.iter_mut().zip(claimed_partial) {
-            for v in c.ints.to_sorted_vec() {
+            #[cfg(test)]
+            crate::accumulate::dirty_work::visit(c.len());
+            for v in c.ints.iter() {
                 set.ints.remove(v);
             }
-            set.keys.retain(|k| !c.keys.contains(k));
+            for key in &c.keys {
+                set.keys.remove(key);
+            }
         }
         g.all &= !claimed_all;
         // #214: units re-fed since the claim stay owed even though the claim also held them:
@@ -2655,7 +2698,12 @@ impl Engine {
                         }
                         return;
                     }
-                    if g.wants_a_retry_after(&retry.claimed_units, &retry.claimed_partial) {
+                    // A capped claim still has an unclaimed remainder from before this retry;
+                    // keep it target-local for the next chunk. Only a complete claim may use the
+                    // hot-source hand-back rule for changes fed while the retry ran.
+                    if retry.claim_capped
+                        || g.wants_a_retry_after(&retry.claimed_units, &retry.claimed_partial)
+                    {
                         debug!(view = %name, target = %t,
                                left = g.units.ints.len() as usize + g.units.keys.len(),
                                claimed = retry.claimed_units.ints.len() as usize + retry.claimed_units.keys.len(),
@@ -4073,6 +4121,65 @@ pub(super) mod tests {
         g.clear_posted();
         assert!(Engine::lag_subtract_branches(&mut g, &claimed));
         assert_eq!(lag_entry_held(&g), 0);
+    }
+
+    /// An ordinary retry's bounded claim and its fold are counted together, with no reset between
+    /// them. Beside 1 000 and 10 000 pending keys, one CHUNK-entry claim copies the same entries
+    /// twice and subtracts the same snapshot once; the unclaimed remainder stays in `g`. The fixed
+    /// whole/partial key shapes beside the large set also exercise both integer and non-integer
+    /// keys without making the measured work depend on the pending total.
+    #[test]
+    fn ordinary_retry_claim_and_fold_work_is_independent_of_pending_total() {
+        const CHUNK: usize = 32;
+        let mut work = Vec::new();
+        for size in [1_000usize, 10_000] {
+            let mut g = lag(("binlog.000001", 1), false);
+            g.units.insert_int(-1);
+            g.units.insert(Key::from([Datum::UInt(1)]));
+            let mut partial = UnitSet::default();
+            partial.insert_int(-2);
+            for i in 0..size {
+                partial.insert(Key::from([Datum::UInt(i as u64 + 2)]));
+            }
+            g.partial = vec![partial];
+            let pending = g.units.len() + g.partial.iter().map(UnitSet::len).sum::<usize>();
+
+            dirty_work::take();
+            let ordinary = claim_ordinary(&g, 1, CHUNK);
+            let claimed = ordinary.claimed.units.len()
+                + ordinary
+                    .claimed
+                    .partial
+                    .iter()
+                    .map(UnitSet::len)
+                    .sum::<usize>();
+            assert_eq!(claimed, CHUNK, "the claim exceeded one retry chunk");
+            assert!(
+                ordinary.capped,
+                "the pending debt was not larger than the chunk"
+            );
+            assert_eq!(ordinary.dirty.key_count(), CHUNK);
+            assert!(!Engine::lag_subtract(
+                &mut g,
+                &ordinary.claimed.units,
+                &ordinary.claimed.partial,
+                false,
+            ));
+            let visited = dirty_work::take();
+
+            assert_eq!(
+                visited,
+                (3 * CHUNK) as u64,
+                "claim or fold visited the pending total at size {size}"
+            );
+            let left = g.units.len() + g.partial.iter().map(UnitSet::len).sum::<usize>();
+            assert_eq!(left, pending - CHUNK, "the fold paid more than its claim");
+            work.push(visited);
+        }
+        assert_eq!(
+            work[0], work[1],
+            "ordinary claim and fold work grew with the pending total"
+        );
     }
 
     /// A UNION retry's claim (`claim_union_branches`, as `Engine::lag_due` calls it) and its fold

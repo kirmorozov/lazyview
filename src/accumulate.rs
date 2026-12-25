@@ -674,6 +674,36 @@ impl ViewDirty {
         out
     }
 
+    /// Builds an ordinary lag retry buffer from at most `limit` entries of its whole and partial
+    /// unit sets. The source sets stay untouched, and one shared bound covers both shapes, so a
+    /// retry never copies the target's whole pending debt. The insertion helpers maintain the new
+    /// buffer's totals and supply the test-only work count.
+    pub(crate) fn from_units_bounded(
+        units: &UnitSet,
+        partial: &[UnitSet],
+        aliases: usize,
+        limit: usize,
+    ) -> ViewDirty {
+        let mut out = ViewDirty::for_aliases(aliases);
+        let mut left = limit.max(1);
+        for_each_bounded(units.ints.iter(), &mut left, |v| {
+            out.insert_unit_int(crate::intset::to_i64(v));
+        });
+        for_each_bounded(units.keys.iter(), &mut left, |key| {
+            out.insert_unit((*key).clone());
+        });
+        for (set, partial) in partial.iter().enumerate() {
+            for_each_bounded(partial.ints.iter(), &mut left, |v| {
+                out.insert_partial_int(set, crate::intset::to_i64(v));
+            });
+            for_each_bounded(partial.keys.iter(), &mut left, |key| {
+                out.insert_partial(set, (*key).clone());
+            });
+        }
+        out.rebalance();
+        out
+    }
+
     /// Clones every keyed entry and flag: O(the entries of `self`), never of a buffer the copy is
     /// later merged into. A lagging UNION target's share of one refresh's resolved branch set.
     pub(crate) fn clone_keys(&self) -> ViewDirty {
