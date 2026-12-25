@@ -385,3 +385,92 @@ fn reg_full_swap_lock_wait_gives_up_warns_and_next_rebuild_swaps() {
         eng.stop().await
     });
 }
+
+/// A full-mode view whose rebuild cannot swap past its refresh slot remains visible per view:
+/// `/stats` keeps that view's own `since`, its unsettled `source_lag_seconds` gauge grows, and the
+/// swap's per-view WARN names the view while its current table is kept.
+/// The reader holds the swap's metadata lock; the proof waits for the condition with a deadline,
+/// rather than sleeping through a fixed window.
+#[test]
+fn reg_stuck_full_mode_view_reports_its_own_staleness() {
+    scenario("reg_stuck_full_staleness", |ctx| async move {
+        use std::time::Instant;
+
+        let specs = vec![ViewSpec::new(
+            "r_stuck_full",
+            Kind::Full,
+            "SELECT DISTINCT sku FROM products WHERE active = 1 AND NOW() > '2000-01-01'",
+        )];
+        let (db, mut eng) = setup(
+            &ctx,
+            "reg_stuck_full_staleness",
+            &[],
+            &specs,
+            &[
+                ("LAZYVIEW_FULL_REFRESH_MS", "1000"),
+                ("LAZYVIEW_SWAP_LOCK_WAIT_S", "1"),
+            ],
+        )
+        .await?;
+        let initial = eng.stats_of(&db, "r_stuck_full")?;
+        ensure!(
+            initial.mode == "full",
+            "the proof premise is a full-mode view: {:?}",
+            initial
+        );
+
+        let mut c = db.conn().await?;
+        let mut reader = db.conn().await?;
+        exec(&mut reader, "START TRANSACTION").await?;
+        let _: Option<i64> = typed_first(&mut reader, "SELECT COUNT(*) FROM r_stuck_full").await?;
+        exec(&mut c, "INSERT INTO products VALUES (7, 'stuck', 1.00, 1)").await?;
+
+        // The open reader transaction makes every swap wait for its metadata lock. Keep it until
+        // the view has been deferred past the one-second slot and its own freshness gauge is on.
+        let observed = async {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                eng.check_alive()?;
+                let st = eng
+                    .metrics
+                    .view_stats
+                    .view(&format!("{}.r_stuck_full", db.name))
+                    .context("the full-mode view is not published in /stats")?;
+                let past_slot = st
+                    .since
+                    .as_ref()
+                    .is_some_and(|(_, at)| common::soakcheck::unix_now().saturating_sub(*at) >= 2);
+                let stale = st.mode == "full" && past_slot && st.source_lag_seconds >= 1;
+                let warned = stale
+                    && std::fs::read_to_string(&eng.log_path).is_ok_and(|log| {
+                        log.lines().any(|line| {
+                            line.contains("the swap could not get the table lock")
+                                && line.contains("r_stuck_full")
+                        })
+                    });
+                if stale && warned {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "the stuck full-mode view did not report its own since, staleness and WARN: {st:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        .await;
+        exec(&mut reader, "COMMIT").await?;
+        observed?;
+
+        eng.wait_caught_up(&mut c, t_catchup()).await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after the stuck rebuild was released",
+        )
+        .await?;
+        eng.stop().await
+    });
+}
