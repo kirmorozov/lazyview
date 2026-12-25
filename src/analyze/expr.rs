@@ -773,8 +773,11 @@ fn scan_functions(
 /// nodes, the body, WITH, and optional top-N ORDER BY scans are at most three O(A) walks. Each of
 /// the F visited calls (F <= A) allocates a temporary uppercase name; a refusal allocates its reason
 /// String. No source-row or event collection is visited. The engine's routine query and set cost is
-/// documented at its call site in `engine/plan.rs`. A PostgreSQL definition adds one more O(A) walk
-/// that resolves argument types against `tables` and the static signature table: no catalog query.
+/// documented at its call site in `engine/plan.rs`. A PostgreSQL definition adds one more walk over
+/// the AST that resolves argument types against `tables` and the static signature table: no catalog
+/// query. The walk is O(A) apart from CTE-name lookup: with C CTE names and T FROM items, the
+/// borrowed scope chain makes that part O(C*T), which is bounded by O(A^2) for a definition-sized
+/// AST. This runs only while classifying a definition at planning time, never per row or event.
 pub(crate) fn determinism_reason(
     def: &ParsedDef,
     default_schema: &str,

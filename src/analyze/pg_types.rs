@@ -220,7 +220,8 @@ impl FromScope {
 }
 
 struct QueryFrame {
-    /// The CTE names in scope: a one-part table name among them is the CTE, not a base table.
+    /// The CTE names declared by this query's WITH. Ancestor frames provide the names inherited by
+    /// a nested query, so entering a query does not clone the parent's CTE list.
     ctes: Vec<String>,
     /// `selects.len()` when the query started: a deeper SELECT is one of its own.
     select_base: usize,
@@ -244,15 +245,17 @@ impl Visitor for Walk<'_> {
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
         // Every CTE of the WITH is in scope everywhere in it: one that is not (yet) visible only
-        // makes a column Unknown.
-        let mut ctes = self
-            .queries
-            .last()
-            .map(|q| q.ctes.clone())
+        // makes a column Unknown. Parent frames remain borrowed through the query stack.
+        let ctes = query
+            .with
+            .as_ref()
+            .map(|with| {
+                with.cte_tables
+                    .iter()
+                    .map(|c| ident_name(&c.alias.name))
+                    .collect()
+            })
             .unwrap_or_default();
-        if let Some(with) = &query.with {
-            ctes.extend(with.cte_tables.iter().map(|c| ident_name(&c.alias.name)));
-        }
         self.queries.push(QueryFrame {
             ctes,
             select_base: self.selects.len(),
@@ -314,15 +317,10 @@ impl Walk<'_> {
             names: self.names,
             opaque: false,
         };
-        let ctes = self
-            .queries
-            .last()
-            .map(|q| q.ctes.as_slice())
-            .unwrap_or(&[]);
         for item in &select.from {
             let joined = item.joins.iter().map(|j| &j.relation);
             for factor in std::iter::once(&item.relation).chain(joined) {
-                match self.base_table(factor, ctes) {
+                match self.base_table(factor) {
                     Some(alias) => from.aliases.push(alias),
                     None => from.opaque = true,
                 }
@@ -333,11 +331,7 @@ impl Walk<'_> {
 
     /// A FROM item that is a base table of the catalog under its alias, as the block planner names
     /// it; None for anything else.
-    fn base_table(
-        &self,
-        factor: &TableFactor,
-        ctes: &[String],
-    ) -> Option<(String, Arc<TableInfo>)> {
+    fn base_table(&self, factor: &TableFactor) -> Option<(String, Arc<TableInfo>)> {
         let TableFactor::Table {
             name,
             alias,
@@ -352,7 +346,7 @@ impl Walk<'_> {
         }
         if let [ObjectNamePart::Identifier(one)] = name.0.as_slice() {
             let one = ident_name(one);
-            if ctes.iter().any(|cte| self.names.cte_eq(cte, &one)) {
+            if self.cte_in_scope(&one) {
                 return None;
             }
         }
@@ -363,5 +357,15 @@ impl Walk<'_> {
             .map(|a| ident_name(&a.name))
             .unwrap_or(table.1);
         Some((alias, info))
+    }
+
+    /// Whether a one-part FROM name is a CTE in the current query or an ancestor query. Looking up
+    /// the borrowed frames avoids the old per-query clone; a definition with C frames and T FROM
+    /// items still has an O(C*T) worst case for CTE-name comparisons, bounded by its AST size.
+    fn cte_in_scope(&self, name: &str) -> bool {
+        self.queries
+            .iter()
+            .rev()
+            .any(|q| q.ctes.iter().any(|cte| self.names.cte_eq(cte, name)))
     }
 }

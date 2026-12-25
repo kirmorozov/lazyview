@@ -166,6 +166,11 @@ fn each_call_resolves_in_its_own_lexical_scope() {
             "WITH sample AS (SELECT id, tsz AS ts FROM sample) SELECT id, date(ts) AS d FROM sample",
             Some(UNKNOWN),
         ),
+        // A nested CTE query inherits the outer CTE names instead of seeing the base table.
+        (
+            "WITH sample AS (SELECT id, ts FROM other), c AS (SELECT id, date(ts) AS d FROM sample) SELECT id, d FROM c",
+            Some(UNKNOWN),
+        ),
         ("SELECT id, date(ts) AS d FROM sample AS s(id, tsz, ts)", Some(UNKNOWN)),
     ] {
         let r = reason(sql, Family::Postgres);
