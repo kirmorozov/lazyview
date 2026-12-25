@@ -49,7 +49,8 @@
 //! item stays `pub(crate)`
 // whether or not this build happens to contain its caller — so here it has none, and the dead-code
 // pass would report the *shape*, not the code. Silenced for this shape alone: the `service` shape,
-// where a caller exists or something really is dead, is the one CI's lint job lints.
+// where a caller exists or something really is dead, is the one CI's lint job lints. Removing this
+// exemption makes `check --no-default-features --lib` report 49 dead-code warnings, so it is needed.
 #![cfg_attr(not(feature = "service"), allow(dead_code))]
 
 // ---- the shared modules: the library shape, and the host-neutral modules --------------------------

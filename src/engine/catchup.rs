@@ -72,7 +72,7 @@ use crate::source::SourceCaps;
 use crate::supervisor::{self, Supervisor};
 use crate::target::{self, MvFilter};
 use anyhow::{anyhow, bail, Result};
-use mysql_async::{Opts, Row, Value};
+use mysql_async::{Row, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -132,7 +132,7 @@ pub(super) struct BufferedCtx {
     /// prune their remembered combinations at it (the engine prunes at the live boundary,
     /// which is this position at spawn; pruning less is always safe).
     boundary: Position,
-    src_opts: Opts,
+    src_opts: target::Opts,
     /// The run's own session on the query role, dialled by [`Self::run`]. A [`SourceConn`] like
     /// the engine's, so its round trips run while the source answers (#639); probed on
     /// `src_opts` every `target_timeout`, as the engine's own session is.
@@ -409,7 +409,8 @@ impl BufferedCtx {
         // The source session first: every lookup read runs on it, as the build's one big
         // SELECT runs on its own.
         let metrics = self.metrics.clone();
-        let (opts, wait) = (self.src_opts.clone(), self.lock_wait_s);
+        let wait = self.lock_wait_s;
+        let opts = super::connect::mysql_opts(&self.src_opts, "the catch-up read")?.clone();
         let conn = connect_source(&opts, wait, &metrics).await?;
         let peer = target::Opts::Mysql(opts);
         self.src = Some(SourceConn::from_mysql(
