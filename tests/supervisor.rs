@@ -1066,7 +1066,7 @@ fn sup_timed_out_writes_are_fenced() {
 /// session (`LAZYVIEW_TARGET_LOCK_WAIT_MS`: MySQL 1205, PostgreSQL 55P03), is contention on a live
 /// connection. Placed, not raced (the gate-tests style): the test holds the view rows past the
 /// bound, sees the write wait on them, sees the server answer it, sees the retry wait on the SAME
-/// session, and releases. The write lands on that retry: no zombie kill, no fence, no WARN, one INFO
+/// session, and releases. The write lands on that retry: no zombie kill, no fence, no WARN, an INFO
 /// line and the view's `lock_conflicts_retried` in `/stats`. Red before: the answered 1205 counted as
 /// a lost connection (`is_conn_lost` read the one transient list), so the session was parked and
 /// KILLed (`supervisor_zombie_kills` rose, the soak's FAIL) and the retry ran on another connection.
@@ -1187,7 +1187,7 @@ fn sup_an_answered_lock_wait_is_retried_on_its_own_connection() {
 /// server that fences by GTID or by a snapshot watermark never writes that table, and the leg
 /// says so). In both, the statement waits, the server answers it, the retry waits on the SAME
 /// session, the lock is released and the change lands: no zombie kill, no reconnect of the source
-/// session (`src_heals`), no WARN, `lock_conflicts_retried` and one INFO line. Red before: the
+/// session (`src_heals`), no WARN, `lock_conflicts_retried` and an INFO line. Red before: the
 /// answered 1205 was "transient", so the write's session was killed and the fence's healed (a
 /// reconnect), each retry on another connection.
 #[test]
