@@ -1977,7 +1977,7 @@ fn chaos_tgt_lost_write_catch_up_is_not_a_rebuild() {
             };
             /// The view of one row: a write of it that is lost owes the target the whole view.
             const ONE_ROW: &str = "w_total_amount";
-            let tag = "chaos_lostw";
+            let tag = "chaos_lwpaid";
             let mut f = setup(&ctx, tag, &toxi, &[]).await?;
             let t1 = f.targets.get("t1").context("setup builds t1")?.clone();
             let log = f.eng.log_path.clone();
