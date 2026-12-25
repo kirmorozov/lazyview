@@ -2578,6 +2578,7 @@ impl WriteConnEnd for crate::target::postgres::Pooled {
 /// fence runs, so our own socket is gone before the server is asked to end the backend. A parked
 /// (`lost`) write's backend therefore never reaches the pool: the same `clean` flag that decides
 /// reuse says it is not fit to hand out.
+#[allow(clippy::too_many_arguments)] // fenced: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn fenced<T: WriteConnEnd>(
     ep: &Endpoint,
     (detached, timeout): (bool, Duration),
