@@ -398,7 +398,7 @@ struct Next {
     targets: Vec<String>,
     dirty: ViewDirty,
     generation: u64,
-    task: JoinHandle<()>,
+    task: VersionTask,
     done: Option<Result<Built>>,
     /// Only adds these targets to the unchanged live version.
     partial: bool,
@@ -483,6 +483,52 @@ impl Next {
     }
 }
 
+/// The off-loop task that owns a version's shadow table — its build, its catch-up, or its swap —
+/// as the version holds it. The task goes with the version, in every direction.
+///
+/// A version lives in a slot while that task writes the table it will become. So a version that
+/// leaves the slot without being applied — retired, replaced, abandoned for its missing report, or
+/// unwound out of by the flush's panic boundary ([`super::refresh::view_op`]) — must not leave a
+/// task behind that goes on renaming its shadow into the live table under a version no slot answers
+/// for. Every path that tears a version down already called `abort` for exactly this reason
+/// (`retire_slot`, `Engine::next_failed`, the slot's teardown); this is the same rule with nothing
+/// left to forget, so the one case no call site can be blamed for — a panic that unwound
+/// `finish_next` after it had taken the version out of the slot — cannot reach a target either.
+///
+/// A completed task ignores the request (`abort` on a finished task is a no-op), which is the
+/// ordinary case: the report is what ends a version, and by the time the version is applied its
+/// task has sent it and returned. What the request can interrupt is a task still at work, which is
+/// precisely the case the rule is about; its connections go with its own unwinding, and a statement
+/// already on the wire is answered by the server and the fence's rules as for any write this
+/// instance stopped mid-flight.
+struct VersionTask(JoinHandle<()>);
+
+impl VersionTask {
+    /// As [`JoinHandle::abort`], on the task the version is carrying: a request, not a wait, so a
+    /// task that already finished (the ordinary case) ignores it.
+    fn abort(&self) {
+        self.0.abort();
+    }
+
+    /// As [`JoinHandle::is_finished`]: whether the version's task is over (and so, with no report
+    /// either, whether the report is not coming — [`Engine::lost_build_report`]).
+    fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
+impl From<JoinHandle<()>> for VersionTask {
+    fn from(h: JoinHandle<()>) -> Self {
+        VersionTask(h)
+    }
+}
+
+impl Drop for VersionTask {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 /// What the engine leaves behind while the catch-up task of a new version runs (N-03), so the
 /// round that reads its report can go on with the swap: the layout the shadow table was built
 /// with (the rename is described by it, and the report of the apply does not carry it), the
@@ -549,6 +595,12 @@ struct Slot {
     /// `lazyview_view_refresh_failures` (see [`Self::publish_stats`] and src/stats.rs): a view
     /// whose refresh fails on every attempt stays `ready`, so this is its alert signal (O-02).
     refresh_failures: u32,
+    /// The `LAZYVIEW_TEST_PANIC_VIEW` hook's counters for this view: how many times each op (indexed
+    /// by [`crate::config::TestPanicOp::index`]) has been asked, and how many of those calls the
+    /// hook panicked in. Only [`Engine::test_panic_take`] reads them, and only when the hook is
+    /// armed: an op runs once per flush per view, never per binlog event, and a run without the hook
+    /// leaves the array at zeroes it never touches.
+    test_panics: [(u32, u32); 5],
     /// Times this slot's whole-view read was refused by the XA pot in a row (review R-2'1 of the
     /// 2026-12-05 reconciliation, PR #588): the attempt number of the refusal's backoff, reset by the
     /// round whose read the pot admitted. It is NOT [`Self::refresh_failures`] and must not share that
@@ -1387,13 +1439,13 @@ struct Engine {
     metrics: Arc<Metrics>,
     /// The source-read role: `Engine::src`, the supervised source reads, the per-build reads.
     /// With `LAZYVIEW_READ_DSN` set this is the **read endpoint** (PR G); otherwise the writer.
-    query_opts: Opts,
+    query_opts: target::Opts,
     /// The read endpoint in effect; `None` = today (see [`ReadRole`]).
     read_role: Option<ReadRole>,
     /// The metadata role: the catalog writes, the fencing epoch, the leadership lock.
     meta_opts: target::Opts,
-    /// The binlog dump role: the one connection that reads the stream.
-    binlog_opts: Opts,
+    /// The stream role: the one connection that reads the stream.
+    binlog_opts: target::Opts,
     schema: String,
     /// The schema that holds `_lazyview` (the definitions): `LAZYVIEW_DEFINITIONS_DATABASE`, or
     /// `schema` when unset (the simple setup). In the advanced setup the service account has SELECT
@@ -1407,6 +1459,9 @@ struct Engine {
     flavor: Flavor,
     /// Source capabilities, detected from the flavor once at connect.
     caps: SourceCaps,
+    /// How the source matches FROM names, case included (its `lower_case_table_names` and
+    /// `caps.cte_names_fold_case`, read once at connect): every definition is analyzed with it.
+    names: crate::dialect::NameCase,
     /// The server's `VERSION()` (the source's planning rules read it, see `refuse_for_source`).
     server_version: String,
     /// C-01 (#7): the layouts this server logs a row image in (`source::image_layouts` of
@@ -1675,6 +1730,14 @@ struct Engine {
     /// start (#576). Empty when the start could not read it (a fresh start, nothing to check
     /// against): the first connection's answer is then taken as the run's.
     stream_server: String,
+    /// A PostgreSQL source's cluster identity as its `[g=…]` text: what every saved cursor
+    /// carries, so a resume can check which cluster wrote it. Set by the start's admission and by
+    /// every stream connect, from the walsender session's own answer. `None` for the MySQL family.
+    pg_identity: Option<String>,
+    /// The last position the PostgreSQL slot was told it may release WAL up to.
+    pg_acked: u64,
+    /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
+    pg_reopen: bool,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog
     /// end, read once at the start. The run before this one saved its position only after a
     /// flush had written every target, so it may have left the targets of one view at different

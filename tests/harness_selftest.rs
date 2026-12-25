@@ -590,6 +590,27 @@ fn selftest_writer_replaces_a_dead_session() {
     });
 }
 
+/// A KILL for a session that ended after its id was read is already the desired outcome. The
+/// close is observed through the process list first, so this exercises the server's 1094 path,
+/// rather than relying on a timing window or on an error-message substring.
+#[test]
+fn selftest_kill_of_an_ended_session_is_cleared() {
+    scenario("selftest_kill_ended", |ctx| async move {
+        let db = ctx.new_db("selftest_kill_ended").await?;
+        let mut admin = db.conn().await?;
+        let session = db.conn().await?;
+        let id = u64::from(session.id());
+        close_session(session, &mut admin).await?;
+        let killed = kill_session(&mut admin, id).await?;
+        ensure!(
+            !killed,
+            "KILL {id} killed a session that was already ended before the KILL"
+        );
+        admin.disconnect().await.ok();
+        Ok(())
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The soak checks' pure parts (S2.8 of `tmp/out/lvs-soak/breakdown.md`): no server, no engine.
 // ---------------------------------------------------------------------------------------------
@@ -1312,8 +1333,9 @@ fn selftest_an_outage_ends_when_every_session_is_replaced() {
         let ids = session_ids(&mut c, &format!("DB = {}", q(&db.name))).await?;
         ensure!(ids.len() >= 3, "the engine's sessions: {ids:?}");
         for id in ids {
-            // A session can end on its own between the listing and the KILL.
-            exec(&mut c, &format!("KILL {id}")).await.ok();
+            // A session can end on its own between the listing and the KILL. Only 1094 means it
+            // was already gone; any other error still fails the scenario.
+            kill_session(&mut c, id).await?;
         }
         let back = unix_now();
         exec(&mut c, "UPDATE t SET n = n + 1").await?;
