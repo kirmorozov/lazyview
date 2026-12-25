@@ -310,14 +310,14 @@ impl RelationMaps {
     /// The answer is borrowed: a mapped layout is two `Arc<[u16]>`s, and the per-row path must not
     /// pay a refcount pair per row to ask this ([`RelationMaps::row`] is that path, and the reason
     /// [`PgReader::decoded_row`]'s per-row allocation count is zero).
-    #[allow(dead_code)] // asked per item by the engine's feed, PR S2j; the tests here are its callers now
+    #[allow(dead_code)] // S2j's engine feed uses RelationMaps::row (S2h), not this standalone test seam
     pub(crate) fn image(&self, rel_id: u32, width: usize) -> Result<&ImageRead> {
         Ok(Self::read_for(self.known(rel_id)?, width))
     }
 
     /// The old-image rule of a `U` or a `D` message: only a whole old row is usable, everything
     /// else is fenced with a reason (see [`OldImage`]).
-    #[allow(dead_code)] // the per-row path answers it through `row`, which is the same rule once
+    #[allow(dead_code)] // S2h's RelationMaps::row applies this rule through old_for; this seam is test-only
     pub(crate) fn old_image(
         &self,
         rel_id: u32,

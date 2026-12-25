@@ -892,6 +892,7 @@ pub(super) struct RoleConn<C> {
 /// this type never choose it again.
 pub(super) enum SourceConnection {
     Mysql(Conn),
+    // S5d-2's PostgreSQL source wiring constructs this arm; E1b added the dispatch seam.
     Postgres(PgSource),
 }
 
