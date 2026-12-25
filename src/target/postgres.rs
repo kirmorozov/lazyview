@@ -823,7 +823,14 @@ impl IndexServer for PgConn {
                 &[&schema.to_string(), &table.to_string(), &create],
             )
             .await?;
-        row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
+        row.map(|r| {
+            Ok((
+                r.try_get(0).context("reading pg_stat_activity.pid")?,
+                r.try_get(1)
+                    .context("reading pg_stat_activity.xact_start")?,
+            ))
+        })
+        .transpose()
     }
 
     /// The same read the periodic pass makes of this table ([`PgConn::index_set`]), for the one
@@ -1861,7 +1868,8 @@ impl PgConn {
                 Ok((
                     r.try_get::<_, String>(0)
                         .context("reading pg_attribute.attname")?,
-                    r.try_get::<_, String>(1).context("reading format_type")?,
+                    r.try_get::<_, String>(1)
+                        .context("reading format_type(a.atttypid, a.atttypmod)")?,
                 ))
             })
             .collect::<Result<Vec<_>>>()
@@ -1967,12 +1975,17 @@ impl PgConn {
         rows.into_iter()
             .map(|r| {
                 Ok(IndexRow {
-                    table: r.try_get(0)?,
-                    name: r.try_get(1)?,
-                    unique: r.try_get(2)?,
-                    invalid: !r.try_get::<_, bool>(3)?,
-                    primary: r.try_get(6)?,
-                    cols: r.try_get::<_, Option<Vec<String>>>(5)?.unwrap_or_default(),
+                    table: r.try_get(0).context("reading pg_class.relname (table)")?,
+                    name: r.try_get(1).context("reading pg_class.relname (index)")?,
+                    unique: r.try_get(2).context("reading pg_index.indisunique")?,
+                    invalid: !r
+                        .try_get::<_, bool>(3)
+                        .context("reading pg_index.indisvalid")?,
+                    primary: r.try_get(6).context("reading pg_index.indisprimary")?,
+                    cols: r
+                        .try_get::<_, Option<Vec<String>>>(5)
+                        .context("reading pg_attribute.attname")?
+                        .unwrap_or_default(),
                 })
             })
             .collect::<Result<Vec<_>>>()
@@ -2016,19 +2029,25 @@ impl PgConn {
             .with_context(|| format!("reading the indexes of {schema}.{table}"))?;
         let mut rows: Vec<crate::target::decls::CarryRow> = Vec::new();
         for r in stats {
-            let name: String = r.try_get(0)?;
+            let name: String = r.try_get(0).context("reading pg_class.relname")?;
             if crate::target::decls::is_engine_key(table, &name)
                 || owned.iter().any(|b| b.eq_ignore_ascii_case(&name))
             {
                 continue;
             }
-            let valid: bool = r.try_get(2)?;
-            let am: String = r.try_get(3)?;
-            let partial: bool = r.try_get(4)?;
-            let primary: bool = r.try_get(5)?;
-            let key: String = r.try_get::<_, Option<String>>(6)?.unwrap_or_default();
-            let cols_of: Vec<String> = r.try_get::<_, Option<Vec<String>>>(7)?.unwrap_or_default();
-            let unique: bool = r.try_get(1)?;
+            let valid: bool = r.try_get(2).context("reading pg_index.indisvalid")?;
+            let am: String = r.try_get(3).context("reading pg_am.amname")?;
+            let partial: bool = r.try_get(4).context("reading pg_index.indpred")?;
+            let primary: bool = r.try_get(5).context("reading pg_index.indisprimary")?;
+            let key: String = r
+                .try_get::<_, Option<String>>(6)
+                .context("reading pg_index.indkey")?
+                .unwrap_or_default();
+            let cols_of: Vec<String> = r
+                .try_get::<_, Option<Vec<String>>>(7)
+                .context("reading pg_attribute.attname")?
+                .unwrap_or_default();
+            let unique: bool = r.try_get(1).context("reading pg_index.indisunique")?;
             if primary {
                 // A key the catalog calls primary is the table's own key whatever name it carries
                 // (after a swap it may hold the renamed engine name): never carried, never an error.
