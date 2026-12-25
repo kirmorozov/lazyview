@@ -2499,6 +2499,7 @@ fn feed_derived_cascade(
 /// CASCADE update, NULLs for SET NULL; none when they are deleted), for the next refresh to
 /// resolve. A parent row the view cannot read is handled as in [`feed_derived_cascade`]: one
 /// counted streamed rebuild.
+#[allow(clippy::too_many_arguments)] // feed_mapped_cascade: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 fn feed_mapped_cascade(
     plan: &ViewPlan,
     c: &CascadeRoute,
@@ -2523,6 +2524,10 @@ fn feed_mapped_cascade(
     // is issued here; the naming read and whole-view work are deferred to flush.
     // The route reads the parent's key, and nothing else of it — on the layout the image is in
     // ([`cascade::readable`]): a compacted parent image whose key has a slot is read, not charged.
+    // The transitive `expand` -> `replay_with_image` walk is bounded by the plan's alias/cascade
+    // lists and, at each visited route, the old/new FK buckets; it allocates only for returned
+    // kept rows and issues no SQL itself. Each route's bucket bounds its row work, rather than a
+    // whole-cache scan.
     let read =
         |r: RowImage<'_>| cascade::readable(&c.parent, r, image, c.parent_cols.iter().copied());
     let worst = read(b).max(after.map_or(Readable::Yes, read));
@@ -4016,6 +4021,7 @@ mod tests {
     /// failing is skipped, one with a side failing is recorded as the insert or delete of the
     /// other side, for unit, lineage and lookup aliases alike.
     #[test]
+    #[allow(clippy::type_complexity)] // constant_filters_prune_rows: each case pairs before/after images with the expected keys.
     fn constant_filters_prune_rows() {
         use std::sync::Arc;
 

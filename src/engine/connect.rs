@@ -59,47 +59,96 @@ pub(super) async fn connect_wait(
     shutdown: &mut watch::Receiver<bool>,
     lock_wait_s: u64,
 ) -> Result<Option<Conn>> {
+    let endpoint = format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port());
+    wait_for(
+        what,
+        &endpoint,
+        metrics,
+        shutdown,
+        |e| matches!(server_code(e), Some(1044 | 1045 | 1049 | 1227)),
+        || connect_source(opts, lock_wait_s, metrics),
+    )
+    .await
+}
+
+/// [`connect_wait`] for a source role of either family. A PostgreSQL server that answers the
+/// connect with an error of its own (a refused login, a missing database, a missing grant) is
+/// fatal; one that is starting or shutting down is waited for, as an unreachable one is.
+pub(super) async fn connect_source_wait(
+    opts: &target::Opts,
+    what: &str,
+    metrics: &Metrics,
+    shutdown: &mut watch::Receiver<bool>,
+    lock_wait_s: u64,
+) -> Result<Option<SourceConnection>> {
+    match opts {
+        target::Opts::Mysql(o) => Ok(connect_wait(o, what, metrics, shutdown, lock_wait_s)
+            .await?
+            .map(SourceConnection::Mysql)),
+        target::Opts::Postgres(dsn) => {
+            let endpoint = crate::config::safe_dsn(dsn);
+            wait_for(
+                what,
+                &endpoint,
+                metrics,
+                shutdown,
+                |e| {
+                    e.chain()
+                        .find_map(|c| c.downcast_ref::<tokio_postgres::Error>())
+                        .and_then(|e| e.code())
+                        .is_some_and(|code| !server_gone_code(code))
+                },
+                || connect_pg_source(dsn, lock_wait_s),
+            )
+            .await
+            .map(|c| c.map(SourceConnection::Postgres))
+        }
+    }
+}
+
+/// The wait of [`connect_wait`] and [`connect_source_wait`]: `dial` under the connect policy until
+/// it answers, `fatal` errors end it, anything else is waited out one policy cap at a time.
+async fn wait_for<T, D, F>(
+    what: &str,
+    endpoint: &str,
+    metrics: &Metrics,
+    shutdown: &mut watch::Receiver<bool>,
+    fatal: impl Fn(&anyhow::Error) -> bool,
+    dial: F,
+) -> Result<Option<T>>
+where
+    D: Future<Output = Result<T>>,
+    F: Fn() -> D,
+{
     let mut waited = false;
     loop {
-        // A source connection: a source is always MySQL-family (`postgres://` is rejected for
-        // `LAZYVIEW_DSN` in `crate::config`). The one helper retries transient connect failures
-        // with Policy::CONNECT (jittered, `metrics.beat()` between tries); errors it does not
-        // classify as transient come back here, where the fatal set
-        // (`!is_transient && !is_tls_error`) still ends the wait.
+        // The one helper retries transient connect failures with Policy::CONNECT (jittered,
+        // `metrics.beat()` between tries); errors it does not classify as transient come back
+        // here, where the fatal set still ends the wait.
         match supervisor::retrying(
             metrics,
             &format!("waiting for {what}"),
             supervisor::Policy::CONNECT,
-            || connect_source(opts, lock_wait_s, metrics),
+            &dial,
         )
         .await
         {
             Ok(c) => {
                 if waited {
-                    info!(
-                        "{what} at {}:{} is reachable",
-                        opts.ip_or_hostname(),
-                        opts.tcp_port()
-                    );
+                    info!("{what} at {endpoint} is reachable");
                 }
                 return Ok(Some(c));
             }
             Err(e) if is_tls_error(&e) => {
                 return Err(e.context(format!(
-                    "TLS to {what} at {}:{} failed; for a private/managed CA set LAZYVIEW_TLS_CA=/path/to/ca.pem \
-                     (the certificate must name this host), or LAZYVIEW_TLS=required to encrypt without verifying it",
-                    opts.ip_or_hostname(),
-                    opts.tcp_port()
+                    "TLS to {what} at {endpoint} failed; for a private/managed CA set LAZYVIEW_TLS_CA=/path/to/ca.pem \
+                     (the certificate must name this host), or LAZYVIEW_TLS=required to encrypt without verifying it"
                 )))
             }
-            Err(e) if matches!(server_code(&e), Some(1044 | 1045 | 1049 | 1227)) => {
-                return Err(e.context(format!("connecting to {what}")))
-            }
+            Err(e) if fatal(&e) => return Err(e.context(format!("connecting to {what}"))),
             Err(e) => {
                 warn!(
-                    "waiting for {what} at {}:{}: {}; retrying in {:?}",
-                    opts.ip_or_hostname(),
-                    opts.tcp_port(),
+                    "waiting for {what} at {endpoint}: {}; retrying in {:?}",
                     e.root_cause(),
                     supervisor::Policy::CONNECT.cap
                 );
@@ -440,6 +489,47 @@ pub(super) fn role_opts(role: Option<&str>, dsn: &str) -> Result<Opts> {
     binlog::replica_opts(role.unwrap_or(dsn))
 }
 
+/// A source role's endpoint in the source's family: the MySQL family's parsed options, or the
+/// PostgreSQL DSN as given (its driver parses it at connect).
+pub(super) fn source_opts(
+    role: Option<&str>,
+    dsn: &str,
+    family: crate::dialect::Family,
+) -> Result<target::Opts> {
+    match family {
+        crate::dialect::Family::Mysql => Ok(target::Opts::Mysql(role_opts(role, dsn)?)),
+        crate::dialect::Family::Postgres => {
+            Ok(target::Opts::Postgres(role.unwrap_or(dsn).to_string()))
+        }
+    }
+}
+
+/// How a log line names a source endpoint: `host:port`, or the printable DSN.
+pub(super) fn endpoint_of(opts: &target::Opts) -> String {
+    match opts {
+        target::Opts::Mysql(o) => format!("{}:{}", o.ip_or_hostname(), o.tcp_port()),
+        target::Opts::Postgres(dsn) => crate::config::safe_dsn(dsn),
+    }
+}
+
+/// The MySQL family's options of a source endpoint, for code written for that family alone.
+pub(super) fn mysql_opts<'a>(opts: &'a target::Opts, what: &str) -> Result<&'a Opts> {
+    match opts {
+        target::Opts::Mysql(o) => Ok(o),
+        target::Opts::Postgres(_) => {
+            bail!("{what} is not written for a PostgreSQL source")
+        }
+    }
+}
+
+/// A PostgreSQL source session: the bare session (no target floor; the source's own floor is
+/// asked by [`SourceConnection::server_info`]) under the engine's connect bound.
+pub(super) async fn connect_pg_source(dsn: &str, lock_wait_s: u64) -> Result<PgSource> {
+    PgSource::connect(dsn, lock_wait_s, None, supervisor::CONNECT_TIMEOUT)
+        .await
+        .context("connecting to the PostgreSQL source")
+}
+
 /// Opens a *source* connection (always MySQL-family, §0.2) with the service's
 /// session settings of the MySQL target family. The engine's connect bound
 /// ([`supervisor::CONNECT_TIMEOUT`]) covers the handshake and the session setup together, as it
@@ -467,16 +557,20 @@ pub(super) async fn connect_source(
     }
 }
 
-/// A source role's connection, with its family attached. Production currently opens the MySQL
-/// arm; the stream wiring will open the other one at this same seam.
+/// A source role's connection, in the family of its endpoint.
 pub(super) async fn connect_source_role(
-    opts: &Opts,
+    opts: &target::Opts,
     lock_wait_s: u64,
     metrics: &Metrics,
 ) -> Result<SourceConnection> {
-    connect_source(opts, lock_wait_s, metrics)
-        .await
-        .map(SourceConnection::Mysql)
+    match opts {
+        target::Opts::Mysql(o) => connect_source(o, lock_wait_s, metrics)
+            .await
+            .map(SourceConnection::Mysql),
+        target::Opts::Postgres(dsn) => connect_pg_source(dsn, lock_wait_s)
+            .await
+            .map(SourceConnection::Postgres),
+    }
 }
 
 /// Opens the metadata role's connection, in the family of its endpoint.
@@ -710,7 +804,7 @@ pub(super) struct RoleConn<C> {
 /// this type never choose it again.
 pub(super) enum SourceConnection {
     Mysql(Conn),
-    #[allow(dead_code)] // the stream wiring constructs this arm
+    // S5d-2's PostgreSQL source wiring constructs this arm; E1b added the dispatch seam.
     Postgres(PgSource),
 }
 
@@ -763,15 +857,8 @@ pub(super) fn no_answer(what: String) -> anyhow::Error {
 /// ([`NoAnswer`]), or a [`SourceLost`].
 pub(super) fn server_gone(e: &anyhow::Error) -> bool {
     const SESSION_ENDED: [u16; 6] = [1053, 1927, 2006, 2013, 3169, 4031];
-    // The PostgreSQL family's own "the session ended" answers: `admin_shutdown`, `crash_shutdown`
-    // and `cannot_connect_now`. A deadlocked or serialized statement (40P01 / 40001) is NOT here —
-    // it is the server answering a live connection, so #772's retry arm of `is_overload` repeats it
-    // and a rebuild must not read it as a gone server.
-    const PG_SESSION_ENDED: [tokio_postgres::error::SqlState; 3] = [
-        tokio_postgres::error::SqlState::ADMIN_SHUTDOWN,
-        tokio_postgres::error::SqlState::CRASH_SHUTDOWN,
-        tokio_postgres::error::SqlState::CANNOT_CONNECT_NOW,
-    ];
+    // The PostgreSQL family's own answers are [`server_gone_code`]: #772's retry arm of
+    // `is_overload` repeats a deadlock, and a rebuild must not read it as a gone server.
     // A PostgreSQL error's code answers only for the error it is on: one answered statement per
     // chain, and a closed or io failure carries no code (its `code()` is None), which is what
     // leaves it to the None arm below — the same arm a silence, a [`NoAnswer`] or a closed
@@ -782,13 +869,26 @@ pub(super) fn server_gone(e: &anyhow::Error) -> bool {
         .and_then(|e| e.code());
     match (crate::source::server_errors(e).next(), pg_answer) {
         (Some(answer), _) => SESSION_ENDED.contains(&answer.code),
-        (None, Some(code)) => PG_SESSION_ENDED.contains(code),
+        (None, Some(code)) => server_gone_code(code),
         (None, None) => {
             supervisor::is_overload(e)
                 || e.chain()
                     .any(|c| c.is::<SourceLost>() || c.is::<NoAnswer>())
         }
     }
+}
+
+/// The PostgreSQL family's own "the session ended" answers: `admin_shutdown`, `crash_shutdown`
+/// and `cannot_connect_now`. A deadlocked or serialized statement (40P01 / 40001) is NOT here: it
+/// is the server answering a live connection.
+fn server_gone_code(code: &tokio_postgres::error::SqlState) -> bool {
+    use tokio_postgres::error::SqlState;
+    [
+        SqlState::ADMIN_SHUTDOWN,
+        SqlState::CRASH_SHUTDOWN,
+        SqlState::CANNOT_CONNECT_NOW,
+    ]
+    .contains(code)
 }
 
 impl<C> RoleConn<C> {

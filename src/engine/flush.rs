@@ -263,6 +263,11 @@ impl Engine {
                 Err(_) => s.fail("flush"),
             }
         }
+        // A durable flush lets the PostgreSQL slot release WAL up to the saved position (E2); the
+        // gauges below then measure the slot after that ack.
+        if r.is_ok() {
+            self.ack_saved(reader).await?;
+        }
         // The PostgreSQL slot's two gauges (PR S2i), measured here and nowhere else: this is the pass
         // that decides what is durable, so this is the pass that knows how far that leaves the slot.
         // Both numbers are two relaxed loads of positions the walsender session already holds — no
@@ -302,6 +307,29 @@ impl Engine {
         }
         reader.end_read_batch();
         r
+    }
+
+    /// The PostgreSQL slot's half of a flush: once the fence has answered for what the stream
+    /// delivered, the server may release WAL up to the position the meta store holds, and no
+    /// further. The save is this flush's `persist_position`, already done, so the reader's save
+    /// step has nothing left to write. A MySQL stream has no slot: one tag read per flush, no
+    /// allocation and no query.
+    async fn ack_saved(&mut self, reader: &mut Reader) -> Result<()> {
+        let Reader::Postgres(r) = reader else {
+            return Ok(());
+        };
+        let saved = self.persisted_at.pos;
+        if saved <= self.pg_acked {
+            return Ok(());
+        }
+        let flushed = r
+            .flush_and_ack(saved, |_| std::future::ready(Ok(())))
+            .await?;
+        if let Some(at) = flushed.acked {
+            self.pg_acked = at;
+        }
+        self.pg_reopen |= flushed.restart;
+        Ok(())
     }
 
     /// Whether an event read while a flush ran is a change the targets owe: rows of a table

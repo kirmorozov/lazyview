@@ -1698,6 +1698,7 @@ pub(super) fn save_floor_of<'a>(
 /// decision and its action can be tested without a running engine. `live` is the version whose
 /// `own_reads` entry belongs to the target; a missing live version only means there is no such
 /// entry to remove.
+#[allow(clippy::too_many_arguments)] // shed_to_build_in: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 fn shed_to_build_in(
     live: Option<&mut Version>,
     g: &mut Lag,
@@ -1728,6 +1729,7 @@ fn shed_to_build_in(
 /// Ask the executor about one target whose looked-up keys did not fit, and execute only the
 /// returned action. The map entry is taken out while the hook and the shed run, just as it is for
 /// the other overflow decisions, so no slot borrow aliases the entry being changed.
+#[allow(clippy::too_many_arguments)] // route_kept_overflow: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 fn route_kept_overflow(
     slots: &mut [Slot],
     dedup: &crate::exec::Dedup,

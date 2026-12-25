@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use mysql_async::{Conn, Opts, OptsBuilder, PoolConstraints, PoolOpts, Value};
+use mysql_async::{Conn, OptsBuilder, PoolConstraints, PoolOpts, Value};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -557,6 +557,7 @@ impl Endpoint {
     /// `PoolConstraints::new(0, max)` with `reset_connection(false)` and the
     /// [`INACTIVE_TTL`] sweep, and for PostgreSQL the write pool's own `max` slots and
     /// `idle_ttl` (#786 — it owns its backends, so it also maintains the two gauges that say so).
+    #[allow(clippy::too_many_arguments)] // new: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub fn new(
         metric_kind: &str,
         name: &str,
@@ -1095,7 +1096,7 @@ impl Supervisor {
     /// [`crate::engine::connect::ReadBound`] the engine's flush rides (see [`Run`]'s field).
     pub(crate) fn new(
         cfg: &SupervisorConfig,
-        src_opts: &Opts,
+        src_opts: &crate::target::Opts,
         src_sql_mode: &str,
         lock_wait_s: u64,
         metrics: Arc<Metrics>,
@@ -1107,8 +1108,8 @@ impl Supervisor {
         let read = Endpoint::new(
             "read",
             "source",
-            crate::target::Kind::Mysql,
-            &crate::target::Opts::Mysql(src_opts.clone()),
+            src_opts.kind(),
+            src_opts,
             cfg.max_source,
             src_sql_mode,
             lock_wait_s,
@@ -1633,6 +1634,7 @@ const OVERLOAD_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// touched only in the overload-error arm of the retry helpers — never on a per-row or
 /// per-binlog-event path — and a key is allocated once per (`what`, engine), never per try.
 const OVERLOAD_LOG_MAX: usize = 64;
+#[allow(clippy::type_complexity)] // OVERLOAD_LOG: the map pairs rate-limit identity with the registry and last-log/count slot.
 static OVERLOAD_LOG: Mutex<
     BTreeMap<(usize, String), (Arc<crate::stats::Registry>, (Option<Instant>, u64))>,
 > = Mutex::new(BTreeMap::new());

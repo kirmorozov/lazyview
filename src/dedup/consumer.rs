@@ -204,6 +204,7 @@ impl Consumer {
     /// loops over them run zero times). Every other route of the plan compiles as before, and a
     /// source that does not log its cascades compiles exactly what it compiled before this flag
     /// existed: that is the regression the same plan under `false` pins.
+    #[allow(clippy::too_many_arguments)] // add: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub fn add(
         &mut self,
         t: usize,

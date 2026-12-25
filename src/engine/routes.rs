@@ -95,6 +95,7 @@ pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Posit
 /// readers for their one re-read. Free over the four things it touches so the unit test drives
 /// N refused events through the same code [`Engine::drop_unreadable`] runs. Returns whether
 /// this event asked a question that had not been asked yet.
+#[allow(clippy::too_many_arguments)] // answer_refusal: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) fn answer_refusal(
     refusals: &mut ImageRefusals,
     slots: &mut [Slot],

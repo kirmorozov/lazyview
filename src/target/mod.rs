@@ -586,9 +586,9 @@ fn side_name(name: &str, suffix: &str) -> String {
 /// The quoted form of one identifier of one family. The MySQL family answers through the
 /// copyable dialect ([`mysql::quote_ident`](crate::dialect::mysql::quote_ident)), PostgreSQL
 /// through this module's own [`postgres::quote_ident`]. One dispatch per plan / per connect,
-/// never per row. The family-local renderers (this module, `crate::fence`,
-/// `crate::analyzer::rename`) fold into this seam when `dialect-call-sites` (#57) closes.
-#[allow(dead_code)] // only its own test calls it today; #57's fold-in is the planned first non-test caller
+/// never per row. `HandMade::wanted` calls this seam for carried index declarations; the
+/// family-local renderers (this module, `crate::fence`, `crate::analyzer::rename`) fold into it as
+/// their callers land.
 pub(crate) fn quote_ident(kind: Kind, id: &str) -> String {
     match kind {
         Kind::Mysql => crate::dialect::mysql::quote_ident(id),
@@ -695,6 +695,7 @@ pub(crate) async fn create_shadow_marked(
 /// after the swap (the connection is shared with the engine's other statements). `single_try`
 /// runs the block once, without the retry policy: the binlog loop's tail uses it, so the shared
 /// reader never waits for a lock (N-02); the swap task off the loop does not.
+#[allow(clippy::too_many_arguments)] // swap: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(crate) async fn swap(
     conn: &mut Conn,
     kind: Kind,
