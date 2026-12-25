@@ -5,6 +5,7 @@ use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::idle_save_interval;
+use crate::engine::refresh::view_op;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::slots::waits_for_refresh_slot;
 use crate::engine::state::OTEL_CORE;
@@ -817,7 +818,17 @@ impl Engine {
             for (id, freeze) in ready {
                 self.replan.remove(&id);
                 if let Some(i) = self.idx_of(id) {
-                    self.replan_slot(i, freeze).await?;
+                    // The re-plan is one view's op behind the panic boundary (see
+                    // [`Engine::view_panic`]): a panic while the view is planned, or while its new
+                    // version is started, is this view's error and its next re-plan, not the end of
+                    // the run. The entry is already out of `replan`, and `view_panic` puts a fresh
+                    // one with its backoff in its place, so the view is neither retried hot nor left
+                    // without a retry. The inner `Result` keeps main's ordinary error propagation;
+                    // only the outer `Err` is a caught panic.
+                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze))).await {
+                        Ok(result) => result?,
+                        Err(e) => self.view_panic(i, &e).await,
+                    }
                 }
             }
             self.retry_down();
@@ -846,19 +857,42 @@ impl Engine {
                     .map(|n| n.done.is_some())
                     .unwrap_or(false)
                 {
-                    on_heap(|| self.finish_next(i)).await;
+                    // The apply of a built version and its swap are this view's op, behind the same
+                    // boundary. A panic here unwinds with the version out of the slot: the version
+                    // is gone, and the task that was writing its shadow or renaming it goes with it
+                    // (see [`Next`]'s `Drop`), so nothing of an abandoned version reaches a target.
+                    // What the version had buffered is covered by the rebuild `view_panic` arms, the
+                    // way `next_failed` covers a version whose apply task held its buffer.
+                    if let Err(e) = view_op("swap", on_heap(|| self.finish_next(i))).await {
+                        self.view_panic(i, &e).await;
+                    }
                     slow.push((t0.elapsed(), "swap", i));
                 }
-                // Before the view's next regular rebuild can take the slot (#789).
-                self.take_answers(i).await;
+                // What the asked targets answered is this view's bookkeeping too, and belongs before
+                // the view's next regular rebuild can take the slot (#789): one panic in the answer
+                // of one target must not end the flush of all the others (it reaches the view's own
+                // error path, and the target's entry is what the next flush retries).
+                if let Err(e) = view_op("swap", on_heap(|| self.take_answers(i))).await {
+                    self.view_panic(i, &e).await;
+                }
                 if !together {
                     let t1 = Instant::now();
-                    Box::pin(self.refresh_live(i)).await;
+                    // The sequential path (`LAZYVIEW_SUPERVISOR=off`) has no `refresh_all_live` to
+                    // hold the round, so the whole of one view's refresh is the guarded unit: a
+                    // panic inside it unwinds with its round, and the rebuild `view_panic` arms
+                    // re-derives the view from the source (the same argument its first bullet
+                    // makes for a supervised round nobody can hand back).
+                    if let Err(e) = view_op("refresh", on_heap(|| self.refresh_live(i))).await {
+                        self.view_panic(i, &e).await;
+                    }
                     slow.push((t1.elapsed(), "refresh", i));
                 }
             }
             if together && !self.slots.is_empty() {
                 let t1 = Instant::now();
+                // Once per flush, so the heap (`engine::on_heap`, `clippy.toml`'s `future-size-
+                // threshold`): the merged boundary and the sweep's whole-read pricing grew this
+                // future past the limit, and boxing changes nothing but where the frame lives.
                 on_heap(|| self.refresh_all_live()).await;
                 slow.push((t1.elapsed(), "refresh (all views, from)", 0));
             }
@@ -1024,7 +1058,54 @@ impl Engine {
     /// One job: its hop items answered on the source (the caller's fence covers `Chunk::high`),
     /// then its ids refreshed on every target database of the version through `refresh`, as
     /// executor (b) refreshes units.
+    ///
+    /// One panic boundary for the whole job, because the job IS one view's op: its hop lookups, its
+    /// chunked writes, the fold that reports them. A `panic!` anywhere in it is answered twice, in
+    /// this order: the core gets the job's failure (its chunk back, retried after the lane's
+    /// backoff — the executor stopped between two of the chunk's statements, and #399's write order
+    /// is what makes that redo safe), and the view gets the one funnel every other per-view op
+    /// reports through ([`Engine::view_panic`]: one ERROR, the `error` rows, the re-plan). The
+    /// rebuild is not the rule "a change the engine can trace is never rebuilt" broken: that rule
+    /// answers a target that refused a write, and here the op itself unwound partway through, so
+    /// the shape of the chunk it left is unknown. Without the boundary the panic ends the process,
+    /// the core waits forever for a job whose executor died, and the view serves rows it never
+    /// applied.
     pub(super) async fn run_dedup_job(
+        &mut self,
+        job: crate::dedup::Job<Position, crate::dedup::NoItem, crate::dedup::NoJob>,
+    ) {
+        let id = job.id;
+        let def_id = self.dedup.def_of(job.target);
+        let i = def_id.and_then(|d| self.idx_of(d));
+        if let Err(e) = view_op("refresh", on_heap(|| self.run_dedup_job_work(job))).await {
+            // The core's answer first, because the core is waiting for it: the job failed, its
+            // chunk goes back to pending and is tried again after the lane's backoff. The executor
+            // stopped between two of the chunk's statements, which is the state #399's write order
+            // is for: a unit is its old rows or its new ones, so the redo is safe.
+            let delay = match def_id {
+                Some(d) => self.dedup.backoff(d, true),
+                None => Duration::from_millis(100),
+            };
+            self.dedup.core.complete(
+                id,
+                crate::dedup::JobResult::failed(Some(Instant::now() + delay)),
+            );
+            // Then the view's, at the one funnel every per-view op reports through: one ERROR
+            // naming the panic, the `error` rows on its targets, and the re-plan that rebuilds it.
+            // A rebuild is what the unknown shape of a half-run chunk costs — the rule
+            // "a change the engine can trace is never rebuilt" answers a server that refused a
+            // write, not an op that unwound partway through one.
+            match i {
+                Some(i) => self.view_panic(i, &e).await,
+                // The view is gone — dropped while its job ran, so its lane goes with it and there
+                // is no slot to record an error on. The job above is what the core needed.
+                None => warn!("the refresh of one view's job panicked: {e:#}"),
+            }
+        }
+    }
+
+    /// The body of [`Self::run_dedup_job`], behind that boundary.
+    async fn run_dedup_job_work(
         &mut self,
         job: crate::dedup::Job<Position, crate::dedup::NoItem, crate::dedup::NoJob>,
     ) {
@@ -1077,6 +1158,13 @@ impl Engine {
             let l = self.slots[i].live.as_ref().expect("live, checked above");
             (l.plan.clone(), l.layout.clone(), self.slots[i].name.clone())
         };
+        // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:refresh` hook, at the head of the work of the op the
+        // boundary above wraps — the route this view's changes take, so it is where `refresh` arms
+        // for it (the supervisor's route has the same hook in [`Engine::prepare_round`] and the
+        // sequential path in [`Engine::refresh_live`], and the counters are the view's per-op ones).
+        // Here nothing of the chunk has been read or written yet: the panic leaves the core holding
+        // its own in-flight chunk, which is the state the failure path is for.
+        self.test_panic(i, crate::config::TestPanicOp::Refresh);
         let floor = chunk.origin.clone();
         // The chunk's items name the plan the core registered (a held re-plan keeps the old
         // one): `to_dirty` and the hop lookups use it; the refresh uses the live version.
