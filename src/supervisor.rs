@@ -1966,22 +1966,50 @@ fn run_sets<'a>(
     sets.iter().zip(partial).filter(|(_, s)| !s.is_empty())
 }
 
+/// Test-only work counter for `next_chunk`: one visit per cursor iteration, one per chunk-cursor
+/// call, and one per shared position handle. It deliberately has no per-position-element visit.
+#[cfg(test)]
+mod next_chunk_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn visit() {
+        VISITED.with(|v| v.set(v.get() + 1));
+    }
+
+    pub(super) fn take() -> u64 {
+        VISITED.with(|v| v.replace(0))
+    }
+}
+
 /// The next chunk of at most `n` keys from the first cursor that has one (a partial set's
 /// chunks constrain only its positions), and whether a cursor before it was used up on the way:
 /// then it is the first chunk of a cursor whose rows may overlap the earlier ones' (#1005, see
 /// [`Supervisor::run`]). Cost per call: the cursor walk is bounded by the plan-time cursor list;
-/// the inner key vector is the chunk's own allocation, and a partial chunk clones one `Arc`
-/// pointer, never the position vector. The inner keys move by value, with no `Box` allocation.
+/// a partial chunk clones one `Arc` pointer, never the position vector. `ChunkCursor::next_chunk`
+/// returns at most `n` keys; its key vectors are chunk-owned, and a stale integer cache may sort
+/// that cursor's full key set once. The inner keys move by value, with no `Box` allocation.
 fn next_chunk(
     cursors: &mut Vec<(Option<Arc<Vec<usize>>>, ChunkCursor)>,
     n: usize,
 ) -> Option<(UnitChunk, bool)> {
     let mut crossed = false;
     while let Some((at, c)) = cursors.first_mut() {
+        #[cfg(test)]
+        next_chunk_work::visit(); // one cursor iteration
+        #[cfg(test)]
+        next_chunk_work::visit(); // one chunk-cursor call
         match c.next_chunk(n) {
             Some(chunk) => {
                 let chunk = match at {
-                    Some(at) => UnitChunk::Partial(Arc::clone(at), chunk.into()),
+                    Some(at) => {
+                        #[cfg(test)]
+                        next_chunk_work::visit(); // one shared handle, never its positions
+                        UnitChunk::Partial(Arc::clone(at), chunk.into())
+                    }
                     None => chunk,
                 };
                 return Some((chunk, crossed));
@@ -2974,12 +3002,14 @@ mod tests {
 
     /// #1005 / guard R3: the cost of one partial chunk does not depend on the number of positions
     /// in its set. The warm-up consumes the first key on the same cursor, so the measured call has
-    /// no first-use cache allocation. `count_bytes` resets both counters immediately before that
-    /// call; equal allocation bytes are the deterministic work check (the old `at.clone()` would
-    /// request `positions * size_of::<usize>()` additional bytes on every chunk).
+    /// no first-use cache allocation. `count_bytes` and `next_chunk_work::take` reset their
+    /// counters immediately before that call. The work counter visits the cursor, the chunk-cursor
+    /// call and the shared position handle, never a position element; equal work and allocation
+    /// bytes at 1k/10k are the deterministic checks (the old `at.clone()` would additionally
+    /// request `positions * size_of::<usize>()` bytes on every chunk).
     #[test]
     fn next_chunk_partial_position_count_does_not_change_chunk_cost() {
-        fn measure(positions: usize) -> (usize, usize) {
+        fn measure(positions: usize) -> (usize, usize, u64) {
             let at = Arc::new((0..positions).collect::<Vec<_>>());
             let mut set = UnitSet::default();
             set.insert_int(6);
@@ -2987,12 +3017,14 @@ mod tests {
             let mut cursors = vec![(Some(Arc::clone(&at)), ChunkCursor::new(set))];
             // Warm the cursor's integer cache outside the measured window, then leave one key.
             assert!(next_chunk(&mut cursors, 1).is_some());
+            super::next_chunk_work::take();
             let (chunk, allocations, bytes) =
                 crate::alloc_measure::count_bytes(|| next_chunk(&mut cursors, 1));
+            let work = super::next_chunk_work::take();
             let (chunk, crossed) = chunk.expect("the warm cursor still has a key");
             assert!(!crossed && chunk.len() == 1);
             assert!(allocations > 0, "the chunk key allocation was measured");
-            (allocations, bytes)
+            (allocations, bytes, work)
         }
 
         let small = measure(1_000);
@@ -3000,7 +3032,12 @@ mod tests {
         assert_eq!(small.0, large.0, "allocations per partial chunk");
         assert_eq!(
             small.1, large.1,
-            "allocation bytes / copy work per partial chunk"
+            "allocation bytes per partial chunk"
+        );
+        assert!(small.2 > 0, "the measured path was counted");
+        assert_eq!(
+            small.2, large.2,
+            "cursor/chunk/position-handle visits per partial chunk"
         );
     }
 
