@@ -1264,7 +1264,7 @@ impl<'a> LookupRun<'a> {
                         .filter(|key| {
                             #[cfg(test)]
                             crate::lookback::work::visit(1);
-                            held.is_none_or(|held| !held.contains(*key))
+                            held.is_none_or(|held| !held.contains(key))
                         })
                         .collect()
                 })
@@ -1461,7 +1461,10 @@ pub(super) mod tests {
         let plain: Vec<usize> = plain_lookups(&p)
             .filter(|&a| !p.aliases[a].image_cols.is_empty())
             .collect();
-        assert!(plain.len() >= 2, "the fixture needs two plain lookup aliases");
+        assert!(
+            plain.len() >= 2,
+            "the fixture needs two plain lookup aliases"
+        );
         let (a, b) = (plain[0], plain[1]);
         let key = |i: i64| Key::from([Datum::Int(i)]);
         let pos = |at: u64| Position {
@@ -1477,12 +1480,7 @@ pub(super) mod tests {
             for k in (0..n).rev() {
                 let mut images = vec![KeySet::default(); p.aliases.len()];
                 images[b].insert(key(k as i64));
-                lb.remember(
-                    pos(k as u64 + 1),
-                    pos(k as u64),
-                    &[b],
-                    &images,
-                );
+                lb.remember(pos(k as u64 + 1), pos(k as u64), &[b], &images);
             }
             let mut fresh_images = vec![KeySet::default(); p.aliases.len()];
             fresh_images[a].insert(key(n as i64));
@@ -1505,9 +1503,7 @@ pub(super) mod tests {
             assert!(run.counts[1] > 0, "the held side must remain in the run");
             println!(
                 "H={n}: setup fresh visits={} held visits={} allocations={allocs} held chunks={}",
-                fresh_visits[i],
-                held_visits[i],
-                run.counts[1]
+                fresh_visits[i], held_visits[i], run.counts[1]
             );
             drop(run);
         }

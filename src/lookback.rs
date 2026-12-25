@@ -151,19 +151,17 @@ impl HeldImages {
             .expect("the new chunk exists")
             .nodes
             .len();
-        self.nodes[node].as_mut().expect("the new node exists").index = index;
+        self.nodes[node]
+            .as_mut()
+            .expect("the new node exists")
+            .index = index;
         self.chunks[chunk]
             .as_mut()
             .expect("the new chunk exists")
             .nodes
             .push(node);
-        self.counts.insert(
-            key.clone(),
-            KeyLocation {
-                count: 1,
-                node,
-            },
-        );
+        self.counts
+            .insert(key.clone(), KeyLocation { count: 1, node });
         key
     }
 
@@ -225,14 +223,21 @@ impl HeldImages {
             debug_assert_eq!(removed, node);
             if index < nodes.len() {
                 let moved = nodes[index];
-                self.nodes[moved].as_mut().expect("the moved node exists").index = index;
+                self.nodes[moved]
+                    .as_mut()
+                    .expect("the moved node exists")
+                    .index = index;
             }
         }
 
         if !is_last {
             // The source was full and is now one short. Move the last node of the last chunk into
             // that vacancy; the last chunk remains the only possibly under-full chunk.
-            let last = self.active.last().copied().expect("a non-last chunk has a successor");
+            let last = self
+                .active
+                .last()
+                .copied()
+                .expect("a non-last chunk has a successor");
             let moved = self.chunks[last]
                 .as_mut()
                 .expect("the last chunk exists")
@@ -481,11 +486,7 @@ impl Lookback {
     /// Cost: O(A + F) work and O(A) allocations for A aliases and F fresh keys. The held
     /// aggregates are read by reference; no held entry, held chunk, or remembered key is walked
     /// or cloned here. `A` is capped at 63 by the existing bit-mask representation.
-    pub fn combinations<'a>(
-        &'a self,
-        aliases: &[usize],
-        images: &'a [KeySet],
-    ) -> Combinations<'a> {
+    pub fn combinations<'a>(&'a self, aliases: &[usize], images: &'a [KeySet]) -> Combinations<'a> {
         // Same-plan alias validity is the caller's invariant: every alias indexes `images`.
         debug_assert!(aliases.iter().all(|&a| a < images.len()));
         let n = images.len();
@@ -836,7 +837,10 @@ mod tests {
             pruned[i] = work::take_visits();
             assert_eq!(pruned[i], 32 * 3 + 32, "K*I + E at H={n}");
             assert_eq!(lb.key_count(), n - 32);
-            println!("H={n}: remember visits={}; prune visits={}", remembered[i], pruned[i]);
+            println!(
+                "H={n}: remember visits={}; prune visits={}",
+                remembered[i], pruned[i]
+            );
         }
         assert_eq!(remembered[0], remembered[1]);
         assert_eq!(pruned[0], pruned[1]);
@@ -857,7 +861,8 @@ mod tests {
         lb.prune(&pos(500));
         assert_eq!(lb.key_count(), 2);
         assert_eq!(lb.floor(), Some(&pos(80)));
-        let c = lb.combinations(&[0], &imgs(&[&[5]]));
+        let fresh = imgs(&[&[5]]);
+        let c = lb.combinations(&[0], &fresh);
         assert_eq!(c.all[0].len(), 3);
         lb.prune(&pos(900));
         assert!(lb.is_empty());
@@ -901,12 +906,7 @@ mod tests {
         // A small test chunk size exercises compaction and free-list reuse without a large fixture.
         lb.aggregates.push(HeldImages::new(4));
         for k in (0..20).rev() {
-            lb.remember(
-                pos(k as u64 + 1),
-                pos(k as u64),
-                &[0],
-                &imgs(&[&[k]]),
-            );
+            lb.remember(pos(k as u64 + 1), pos(k as u64), &[0], &imgs(&[&[k]]));
         }
         assert_aggregate_invariants(&lb);
         lb.prune(&pos(7));
@@ -939,7 +939,11 @@ mod tests {
         for k in 0..25 {
             let key = Key::from([Datum::Int(k)]);
             let retained = (16..20).contains(&k) || (20..25).contains(&k);
-            assert_eq!(c.all[0].contains(&key), retained, "key {k} after second prune");
+            assert_eq!(
+                c.all[0].contains(&key),
+                retained,
+                "key {k} after second prune"
+            );
         }
     }
 
@@ -987,7 +991,8 @@ mod tests {
         // Remembered images only: combined with a new one, never alone.
         let mut lb = Lookback::default();
         lb.remember(pos(900), pos(100), &[0, 1], &imgs(&[&[1], &[2]]));
-        let c = lb.combinations(&[0, 1, 2], &imgs(&[&[], &[], &[3]]));
+        let fresh = imgs(&[&[], &[], &[3]]);
+        let c = lb.combinations(&[0, 1, 2], &fresh);
         assert_eq!(
             c.sets().collect::<Vec<_>>(),
             vec![vec![2], vec![0, 2], vec![1, 2], vec![0, 1, 2]]
