@@ -726,6 +726,12 @@ impl Engine {
     }
 
     pub(super) async fn replan_slot(&mut self, i: usize, freeze: bool) -> Result<()> {
+        // A terminal panic episode has no automatic re-plan left. An explicit operator rebuild
+        // clears the episode before scheduling this call; an automatic non-retry re-plan must not
+        // keep planning (or panic again) behind the error row.
+        if self.panic_halted(i) {
+            return Ok(());
+        }
         // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:replan` hook: the view's re-plan is the op that
         // retries it after a caught panic, so a panic inside the planner or the build it starts is
         // the case that must not end the run — and must not leave the view without a next try

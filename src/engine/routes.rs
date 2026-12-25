@@ -115,13 +115,16 @@ pub(super) fn answer_refusal(
 impl Engine {
     pub(super) fn rebuild_routes(&mut self) {
         // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
+        // A terminally panicking view is omitted until an explicit rebuild clears that episode;
+        // otherwise its error row would keep receiving events and due jobs without a rebuild.
         let live: Vec<(u64, Arc<ViewPlan>)> = self
             .slots
             .iter()
-            .filter_map(|s| {
+            .enumerate()
+            .filter_map(|(i, s)| {
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen)
+                    .filter(|l| !l.frozen && !self.panic_halted(i))
                     .map(|l| (s.def_id, l.plan.clone()))
             })
             .collect();
@@ -159,7 +162,7 @@ impl Engine {
             let versions = [
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen)
+                    .filter(|l| !l.frozen && !self.panic_halted(si))
                     .map(|l| (false, &l.plan)),
                 s.next.as_ref().map(|n| (true, &n.plan)),
             ];

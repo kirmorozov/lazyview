@@ -1909,6 +1909,9 @@ impl Engine {
     ///
     /// Cost (guard R3): one call per due whole-view entry per backoff period, nothing per event.
     pub(super) async fn lag_build(&mut self, i: usize, t: &str) {
+        if self.panic_halted(i) {
+            return;
+        }
         let (name, plan) = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
             Some(l) => (l.name.clone(), l.plan.clone()),
             None => return,

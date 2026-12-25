@@ -167,6 +167,7 @@ impl Engine {
         self.replan.remove(&def_id);
         self.failures.remove(&def_id);
         let Some(mut n) = self.slots[i].next.take() else {
+            self.rebuild_routes();
             return;
         };
         n.task.abort();

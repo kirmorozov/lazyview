@@ -1488,6 +1488,23 @@ fn reg_panic_repeated_replan_is_bounded() {
         )
         .await?;
         ensure!(binlog_opens(&eng) == opened, "the binlog loop restarted");
+        // New source work must not wake the terminal episode either: the neighbour's verification
+        // above is the event that would otherwise feed the halted view's old routes.
+        let states = view_state(&mut c, "r_boom").await?;
+        ensure!(
+            states.iter().any(|r| r.state == "error"),
+            "the bounded view left its error state after new work: {states:?}"
+        );
+        ensure!(
+            replan_panics(&eng) == 3,
+            "the panic counter moved after the bound: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            view_builds(&eng, "r_boom") == builds_at_bound,
+            "new source work rebuilt the bounded view: log {}",
+            eng.log_path.display()
+        );
         eng.stop().await
     });
 }
