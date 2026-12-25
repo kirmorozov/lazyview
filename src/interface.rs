@@ -80,6 +80,8 @@ fn environment_lines(lines: &mut BTreeSet<String>) {
     for name in reads
         .into_iter()
         .filter(|name| name.starts_with("LAZYVIEW_"))
+        // LAZYVIEW_TEST_* names are test hooks, not the operator-facing contract.
+        .filter(|name| !name.starts_with("LAZYVIEW_TEST_"))
     {
         if let Some(setting) = config::env_setting(&name) {
             if !emitted.insert(setting.name) {
@@ -194,15 +196,7 @@ fn metadata_lines(lines: &mut BTreeSet<String>) {
     }
     mysql_columns(&meta::create_fence(), crate::fence::table(), &mut mysql);
     emit_columns(lines, "mysql", &mysql);
-    emit_overview(
-        lines,
-        "mysql",
-        &meta::create_overview("app"),
-        meta::DEFS,
-        meta::STATE,
-        &mysql,
-        '`',
-    );
+    emit_overview(lines, "mysql", &mysql);
 
     let mut postgres = Columns::new();
     for (table, ddl) in [
@@ -219,15 +213,7 @@ fn metadata_lines(lines: &mut BTreeSet<String>) {
         );
     }
     emit_columns(lines, "postgres", &postgres);
-    emit_overview(
-        lines,
-        "postgres",
-        &meta::postgres::create_overview("app", "app"),
-        meta::DEFS,
-        meta::STATE,
-        &postgres,
-        '"',
-    );
+    emit_overview(lines, "postgres", &postgres);
 }
 
 fn emit_columns(lines: &mut BTreeSet<String>, family: &str, columns: &Columns) {
@@ -353,72 +339,20 @@ fn postgres_columns(sql: &str, table: &str, columns: &mut Columns) {
     }
 }
 
-fn emit_overview(
-    lines: &mut BTreeSet<String>,
-    family: &str,
-    sql: &str,
-    defs: &str,
-    state: &str,
-    columns: &Columns,
-    quote: char,
-) {
-    let Some(select) = sql.find("SELECT") else {
-        return;
-    };
-    let Some(from) = sql[select + 6..].find("FROM ") else {
-        return;
-    };
-    let select_list = &sql[select + 6..select + 6 + from];
-    for expression in split_top_level(select_list) {
-        let (source, alias) = match expression.rfind(" AS ") {
-            Some(at) => (&expression[..at], expression[at + 4..].trim().to_string()),
-            None => (expression.as_str(), String::new()),
-        };
-        let alias = if alias.is_empty() {
-            quoted_identifier(source, quote).unwrap_or_default()
-        } else {
-            alias.trim_matches(quote).to_string()
-        };
-        let Some(column) = first_quoted_identifier(source, quote) else {
-            continue;
-        };
-        let source_table = match (source.find("s."), source.find("d.")) {
-            (Some(s), Some(d)) if s < d => state,
-            (Some(_), None) => state,
-            _ => defs,
-        };
+fn emit_overview(lines: &mut BTreeSet<String>, family: &str, columns: &Columns) {
+    for column in meta::OVERVIEW_COLUMNS {
+        let source_table = column.source.table();
         let definition = columns
-            .get(&(source_table.to_string(), column.clone()))
+            .get(&(source_table.to_string(), column.source_column.to_string()))
             .cloned()
             .unwrap_or_else(|| "unknown".into());
         push(
             lines,
             "overview-column",
-            format!("{family}._lazyview_overview.{alias}"),
+            format!("{family}._lazyview_overview.{}", column.output),
             format!("type={definition}"),
         );
     }
-}
-
-fn quoted_identifier(text: &str, quote: char) -> Option<String> {
-    let mut rest = text;
-    let mut found = None;
-    while let Some(start) = rest.find(quote) {
-        rest = &rest[start + quote.len_utf8()..];
-        let Some(end) = rest.find(quote) else {
-            break;
-        };
-        found = Some(rest[..end].to_string());
-        rest = &rest[end + quote.len_utf8()..];
-    }
-    found
-}
-
-fn first_quoted_identifier(text: &str, quote: char) -> Option<String> {
-    let start = text.find(quote)?;
-    let rest = &text[start + quote.len_utf8()..];
-    let end = rest.find(quote)?;
-    Some(rest[..end].to_string())
 }
 
 fn http_lines(lines: &mut BTreeSet<String>) {

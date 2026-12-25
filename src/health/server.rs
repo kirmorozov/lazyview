@@ -37,7 +37,9 @@ pub const REBIND_EVERY: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The router's complete path table. The contract test reads this same table, so a route cannot
-/// disappear or be added without appearing in the outer-interface fixture.
+/// disappear or be added without appearing in the outer-interface fixture. `Ctx::respond`'s
+/// lookup walks at most these seven entries: at most seven `&str` comparisons, no allocation in
+/// the lookup, and no query.
 pub(crate) const ENDPOINTS: &[(&str, Option<Probe>)] = &[
     ("/", None),
     ("/livez", Some(Probe::Live)),
