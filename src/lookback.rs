@@ -27,323 +27,86 @@
 //! other (never a rebuild instead, however many). The remembered sets pin the saved binlog
 //! position (a restart re-reads them); they are dropped once the binlog is read past their
 //! window, so they hold no more than the changes of that window.
+//!
+//! The argument only ever needs a combination with a new image in it: one of remembered images
+//! alone was looked up in the flush where the newest of them was new (the others were held then,
+//! as an entry is only dropped once). So the remembered images are kept per alias as one
+//! maintained set ([`HeldImages`], #1002), updated as entries are remembered and dropped, and a
+//! flush borrows it in place: it neither walks nor copies the window, and its statements pair a
+//! chunk of new images with chunks of new or remembered ones, never remembered chunks alone.
+//! The remembered images still have to be bound in those statements: which of them join a new
+//! image is decided by the view's join condition, which only the server evaluates.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
+
+use foldhash::fast::RandomState;
 
 use crate::accumulate::KeySet;
 use crate::binlog::Position;
 use crate::datum::Key;
-use foldhash::fast::RandomState;
 
-type SharedKey = Arc<Key>;
-type SharedKeySet = HashSet<SharedKey, RandomState>;
-type NodeId = usize;
-type ChunkId = usize;
+/// A remembered image, stored once: the alias's [`HeldImages`] and every entry that holds it
+/// share it.
+pub type HeldKey = Arc<Key>;
 
-#[derive(Clone, Copy)]
-struct KeyLocation {
-    /// The number of held entries containing this key.
-    count: usize,
-    /// The stable node in the held chunk list. Chunk compaction moves nodes, not key payloads.
-    node: NodeId,
-}
-type KeyCounts = HashMap<SharedKey, KeyLocation, RandomState>;
-
-struct KeyNode {
-    key: SharedKey,
-    chunk: ChunkId,
-    index: usize,
-}
-
-#[derive(Default)]
-struct KeyChunk {
-    nodes: Vec<NodeId>,
-}
-
-/// The distinct held keys of one alias, partitioned into reusable bounded chunks.
+/// The distinct remembered images of one alias.
 ///
-/// Every chunk except the last is full. Removing a key from a full non-last chunk moves one node
-/// from the last chunk into its vacancy, so this invariant is maintained without rescanning the
-/// alias. A lookup can therefore ask for a chunk count or slice arithmetically, without visiting
-/// any held key. The count map and the nodes share one `Arc` payload with the heap's image sets.
+/// `keys` is dense (a removal moves the last key into the gap), so any run of `per` keys of it is
+/// a lookup chunk, borrowed as a slice.
+#[derive(Default)]
 pub struct HeldImages {
-    counts: KeyCounts,
-    nodes: Vec<Option<KeyNode>>,
-    free_nodes: Vec<NodeId>,
-    chunks: Vec<Option<KeyChunk>>,
-    free_chunks: Vec<ChunkId>,
-    /// Active chunk ids, in insertion order. The last active chunk may be under-full.
-    active: Vec<ChunkId>,
-    chunk_size: usize,
+    keys: Vec<HeldKey>,
+    /// Per key: its index in `keys`, and how many held entries hold it; it is removed when the
+    /// last of them is dropped.
+    slots: HashMap<HeldKey, Slot, RandomState>,
 }
 
-impl Default for HeldImages {
-    fn default() -> Self {
-        Self::new(1024)
-    }
+struct Slot {
+    index: usize,
+    entries: usize,
 }
 
 impl HeldImages {
-    fn new(chunk_size: usize) -> Self {
-        Self {
-            counts: KeyCounts::default(),
-            nodes: Vec::new(),
-            free_nodes: Vec::new(),
-            chunks: Vec::new(),
-            free_chunks: Vec::new(),
-            active: Vec::new(),
-            chunk_size: chunk_size.max(1),
+    /// Counts one more entry holding `key`; `new` makes its shared copy when no entry held it.
+    /// Expected O(1), plus the copy for a new key.
+    fn add(&mut self, key: &Key, new: impl FnOnce() -> HeldKey) -> HeldKey {
+        #[cfg(test)]
+        work::visit(1);
+        if let Some(slot) = self.slots.get_mut(key) {
+            slot.entries += 1;
+            return self.keys[slot.index].clone();
         }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.counts.len()
-    }
-
-    pub(crate) fn contains(&self, key: &Key) -> bool {
-        self.counts.contains_key(key)
-    }
-
-    /// Insert a fresh key, reusing an existing `Arc` when this alias already holds it.
-    fn insert_key(&mut self, key: &Key) -> SharedKey {
-        if let Some((existing, _)) = self.counts.get_key_value(key) {
-            let existing = existing.clone();
-            self.counts
-                .get_mut(&existing)
-                .expect("the existing key has a location")
-                .count += 1;
-            return existing;
-        }
-        let shared = Arc::new(key.clone());
-        self.insert_shared(shared.clone());
+        let shared = new();
+        let slot = Slot {
+            index: self.keys.len(),
+            entries: 1,
+        };
+        self.slots.insert(shared.clone(), slot);
+        self.keys.push(shared.clone());
         shared
     }
 
-    /// Insert a key owned by another held entry, canonicalizing it to this aggregate's node.
-    fn insert_shared(&mut self, key: SharedKey) -> SharedKey {
-        if let Some((existing, _)) = self.counts.get_key_value(&key) {
-            let existing = existing.clone();
-            self.counts
-                .get_mut(&existing)
-                .expect("the existing key has a location")
-                .count += 1;
-            return existing;
+    /// Counts one entry holding `key` fewer, and removes the key with its last one. Expected O(1):
+    /// the last key moves into the gap and only its index changes.
+    fn remove(&mut self, key: &Key) {
+        #[cfg(test)]
+        work::visit(1);
+        let Some(slot) = self.slots.get_mut(key) else {
+            unreachable!("every image of a held entry is counted")
+        };
+        slot.entries -= 1;
+        if slot.entries > 0 {
+            return;
         }
-
-        let chunk = match self.active.last().copied() {
-            Some(chunk)
-                if self.chunks[chunk]
-                    .as_ref()
-                    .expect("an active chunk exists")
-                    .nodes
-                    .len()
-                    < self.chunk_size =>
-            {
-                chunk
+        let index = slot.index;
+        self.slots.remove(key);
+        self.keys.swap_remove(index);
+        if let Some(moved) = self.keys.get(index) {
+            if let Some(slot) = self.slots.get_mut(moved) {
+                slot.index = index;
             }
-            _ => self.new_chunk(),
-        };
-        let node = self.new_node(key.clone(), chunk);
-        let index = self.chunks[chunk]
-            .as_ref()
-            .expect("the new chunk exists")
-            .nodes
-            .len();
-        self.nodes[node]
-            .as_mut()
-            .expect("the new node exists")
-            .index = index;
-        self.chunks[chunk]
-            .as_mut()
-            .expect("the new chunk exists")
-            .nodes
-            .push(node);
-        self.counts
-            .insert(key.clone(), KeyLocation { count: 1, node });
-        key
-    }
-
-    fn new_chunk(&mut self) -> ChunkId {
-        let chunk = if let Some(chunk) = self.free_chunks.pop() {
-            self.chunks[chunk] = Some(KeyChunk::default());
-            chunk
-        } else {
-            let chunk = self.chunks.len();
-            self.chunks.push(Some(KeyChunk::default()));
-            chunk
-        };
-        self.active.push(chunk);
-        chunk
-    }
-
-    fn new_node(&mut self, key: SharedKey, chunk: ChunkId) -> NodeId {
-        let node = KeyNode {
-            key,
-            chunk,
-            index: 0,
-        };
-        if let Some(node_id) = self.free_nodes.pop() {
-            self.nodes[node_id] = Some(node);
-            node_id
-        } else {
-            let node_id = self.nodes.len();
-            self.nodes.push(Some(node));
-            node_id
-        }
-    }
-
-    /// Remove one containing entry's reference to `key`. The key remains in the chunks until its
-    /// last containing entry expires. Expected work is O(1), including the one-node compaction.
-    fn remove(&mut self, key: &SharedKey) {
-        let node = {
-            let location = self
-                .counts
-                .get_mut(key)
-                .expect("a held entry key has a count");
-            location.count -= 1;
-            if location.count != 0 {
-                return;
-            }
-            location.node
-        };
-        let (chunk, index) = {
-            let node_ref = self.nodes[node].as_ref().expect("the counted node exists");
-            (node_ref.chunk, node_ref.index)
-        };
-        let is_last = self.active.last().copied() == Some(chunk);
-
-        {
-            let nodes = &mut self.chunks[chunk]
-                .as_mut()
-                .expect("the counted chunk exists")
-                .nodes;
-            let removed = nodes.swap_remove(index);
-            debug_assert_eq!(removed, node);
-            if index < nodes.len() {
-                let moved = nodes[index];
-                self.nodes[moved]
-                    .as_mut()
-                    .expect("the moved node exists")
-                    .index = index;
-            }
-        }
-
-        if !is_last {
-            // The source was full and is now one short. Move the last node of the last chunk into
-            // that vacancy; the last chunk remains the only possibly under-full chunk.
-            let last = self
-                .active
-                .last()
-                .copied()
-                .expect("a non-last chunk has a successor");
-            let moved = self.chunks[last]
-                .as_mut()
-                .expect("the last chunk exists")
-                .nodes
-                .pop()
-                .expect("the last chunk is non-empty");
-            let source_len = self.chunks[chunk]
-                .as_ref()
-                .expect("the source chunk exists")
-                .nodes
-                .len();
-            {
-                let moved_ref = self.nodes[moved].as_mut().expect("the moved node exists");
-                moved_ref.chunk = chunk;
-                moved_ref.index = source_len;
-            }
-            self.chunks[chunk]
-                .as_mut()
-                .expect("the source chunk exists")
-                .nodes
-                .push(moved);
-            if self.chunks[last]
-                .as_ref()
-                .expect("the last chunk exists")
-                .nodes
-                .is_empty()
-            {
-                debug_assert_eq!(self.active.pop(), Some(last));
-                self.chunks[last] = None;
-                self.free_chunks.push(last);
-            }
-        } else if self.chunks[chunk]
-            .as_ref()
-            .expect("the last chunk exists")
-            .nodes
-            .is_empty()
-        {
-            debug_assert_eq!(self.active.pop(), Some(chunk));
-            self.chunks[chunk] = None;
-            self.free_chunks.push(chunk);
-        }
-
-        self.nodes[node] = None;
-        self.free_nodes.push(node);
-        self.counts.remove(key);
-    }
-
-    /// Number of lookup chunks needed for this held aggregate at `per` keys per statement.
-    /// All non-last chunks have `chunk_size` nodes; the last length is read in O(1).
-    pub(crate) fn chunk_count(&self, per: usize) -> usize {
-        let per = per.max(1);
-        let Some(&last) = self.active.last() else {
-            return 0;
-        };
-        let full_chunks = self.active.len() - 1;
-        let per_full = self.chunk_size.div_ceil(per);
-        full_chunks * per_full
-            + self.chunks[last]
-                .as_ref()
-                .expect("the last chunk exists")
-                .nodes
-                .len()
-                .div_ceil(per)
-    }
-
-    /// Borrow one held lookup chunk. This is indexing and slicing, never a walk of the aggregate.
-    pub(crate) fn chunk(&self, per: usize, index: usize) -> HeldChunk<'_> {
-        let per = per.max(1);
-        let full_chunks = self.active.len() - 1;
-        let per_full = self.chunk_size.div_ceil(per);
-        let full_total = full_chunks * per_full;
-        let (position, start) = if index < full_total {
-            (index / per_full, (index % per_full) * per)
-        } else {
-            (full_chunks, (index - full_total) * per)
-        };
-        let chunk = self.active[position];
-        let nodes = &self.chunks[chunk]
-            .as_ref()
-            .expect("the selected chunk exists")
-            .nodes;
-        let end = (start + per).min(nodes.len());
-        HeldChunk {
-            nodes: &nodes[start..end],
-            all_nodes: &self.nodes,
-        }
-    }
-}
-
-/// A bounded slice of a precomputed held chunk, borrowed by a lookup run.
-pub struct HeldChunk<'a> {
-    nodes: &'a [NodeId],
-    all_nodes: &'a [Option<KeyNode>],
-}
-
-impl HeldChunk<'_> {
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub(crate) fn for_each(&self, mut f: impl FnMut(&Key)) {
-        for &node in self.nodes {
-            #[cfg(test)]
-            work::held_visit(1);
-            let node = self.all_nodes[node].as_ref().expect("a chunk node exists");
-            f(node.key.as_ref());
         }
     }
 }
@@ -354,8 +117,8 @@ pub struct Lookback {
     // `extend` merges independently produced sequences, so insertion order does not order
     // `until`. The heap keeps the expiry frontier at the front without scanning retained entries.
     held: BinaryHeap<Reverse<Held>>,
-    /// Distinct held keys and their reusable chunks, per alias.
-    aggregates: Vec<HeldImages>,
+    /// Per alias: the images of all held entries ([`HeldImages`]).
+    images: Vec<HeldImages>,
 }
 
 struct Held {
@@ -363,8 +126,8 @@ struct Held {
     until: Position,
     /// Replay position of the oldest change among the images.
     from: Position,
-    /// Per alias. These sets share their keys with the aggregate nodes and count map.
-    images: Vec<SharedKeySet>,
+    /// Its images: alias and key, the key shared with that alias's [`HeldImages`].
+    images: Vec<(usize, HeldKey)>,
 }
 
 // The heap needs an ordering, but the images are sets and have no useful order. Entries with
@@ -392,78 +155,20 @@ impl Ord for Held {
     }
 }
 
-/// The fresh and remembered images of one alias, borrowed without copying either side. The fresh
-/// set is present only for an alias in this refresh's `aliases`; the held side is the maintained
-/// chunk aggregate, not a per-refresh union.
-pub struct AllImages<'a> {
-    fresh: Option<&'a KeySet>,
-    remembered: Option<&'a HeldImages>,
-}
-
-impl<'a> AllImages<'a> {
-    fn empty() -> Self {
-        Self {
-            fresh: None,
-            remembered: None,
-        }
-    }
-
-    fn new(fresh: &'a KeySet, remembered: Option<&'a HeldImages>) -> Self {
-        Self {
-            fresh: Some(fresh),
-            remembered,
-        }
-    }
-
-    pub(crate) fn fresh(&self) -> Option<&KeySet> {
-        self.fresh
-    }
-
-    pub(crate) fn held(&self) -> Option<&HeldImages> {
-        self.remembered
-    }
-
-    /// The number of distinct keys in the union. Only the fresh set is walked: a remembered key
-    /// already present in the aggregate needs no per-refresh visit or clone.
-    pub fn len(&self) -> usize {
-        let mut len = self.remembered.map_or(0, HeldImages::len);
-        if let Some(fresh) = self.fresh {
-            for key in fresh {
-                #[cfg(test)]
-                work::visit(1);
-                if self.remembered.is_none_or(|held| !held.contains(key)) {
-                    len += 1;
-                }
-            }
-        }
-        len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn contains(&self, key: &Key) -> bool {
-        self.fresh.is_some_and(|fresh| fresh.contains(key))
-            || self.remembered.is_some_and(|held| held.contains(key))
-    }
-}
-
 /// The lookups to run for one flush (see [`Lookback::combinations`]).
-pub struct Combinations<'a> {
-    /// Per alias: its new images plus the remembered ones, as a borrowed union.
-    pub all: Vec<AllImages<'a>>,
+pub struct Combinations {
     /// The aliases with images, new or remembered.
     with: Vec<usize>,
     /// Bit `b`: `with[b]` has new images.
     fresh: u64,
 }
 
-impl Combinations<'_> {
+impl Combinations {
     /// Alias sets to replace together, smallest first, each with at least one alias with new
     /// images (the others were looked up before), generated one at a time. A single alias is
     /// looked up with its new images only (remembered ones were looked up on their own when they
-    /// were new); a set of several with `all` of each.
+    /// were new); a set of several with the new and the remembered images of each
+    /// ([`Lookback::held`]).
     pub fn sets(&self) -> impl Iterator<Item = Vec<usize>> + '_ {
         let n = self.with.len() as u32;
         (1..=n).flat_map(move |k| {
@@ -483,41 +188,43 @@ impl Lookback {
     /// The combinations to look up for the new `images` (per alias) of the lookup tables
     /// `aliases`. Only those with at least one new image: the others were looked up before.
     ///
-    /// Cost: O(A + F) work and O(A) allocations for A aliases and F fresh keys. The held
-    /// aggregates are read by reference; no held entry, held chunk, or remembered key is walked
-    /// or cloned here. `A` is capped at 63 by the existing bit-mask representation.
-    pub fn combinations<'a>(&'a self, aliases: &[usize], images: &'a [KeySet]) -> Combinations<'a> {
+    /// Cost: O(P) work and one allocation of at most P entries, for the P = `aliases.len()` plain
+    /// lookup aliases of the plan (fixed with it, at most 63 used by the bit mask); whether an
+    /// alias has images is the length of its new set and of its [`HeldImages`]. No new or held
+    /// image is visited or copied here.
+    pub fn combinations(&self, aliases: &[usize], images: &[KeySet]) -> Combinations {
         // Same-plan alias validity is the caller's invariant: every alias indexes `images`.
         debug_assert!(aliases.iter().all(|&a| a < images.len()));
-        let n = images.len();
-        let fresh = |a: usize| !images[a].is_empty();
-        let mut all: Vec<AllImages<'a>> = (0..n).map(|_| AllImages::empty()).collect();
-        for &a in aliases {
-            all[a] = AllImages::new(&images[a], self.aggregates.get(a));
-        }
         let with: Vec<usize> = aliases
             .iter()
             .copied()
-            // `is_empty` walks only this refresh's fresh keys to compute the union cardinality.
-            .filter(|&a| !all[a].is_empty())
+            .filter(|&a| !images[a].is_empty() || !self.held(a).is_empty())
             .take(63)
             .collect();
         let fresh = with
             .iter()
             .enumerate()
-            .filter(|(_, &a)| fresh(a))
+            .filter(|(_, &a)| !images[a].is_empty())
             .fold(0u64, |m, (b, _)| m | 1 << b);
-        Combinations { all, with, fresh }
+        Combinations { with, fresh }
+    }
+
+    /// The remembered images of `alias`, distinct, borrowed in place: O(1).
+    pub fn held(&self, alias: usize) -> &[HeldKey] {
+        match self.images.get(alias) {
+            Some(h) => &h.keys,
+            None => &[],
+        }
     }
 
     /// Remembers the new `images` of `aliases`, looked up against a state in which every visible
     /// change is before `until`; `from` is the replay position of the oldest change among them.
-    /// Cost: `I = images.len()` is the plan's alias count, fixed by `ViewPlan::aliases` and the
-    /// per-alias image vector supplied by `Engine::lookups`. A non-empty remember is expected
-    /// O(I + K + log H) work and O(I + K) amortized allocations: I alias slots are initialized,
-    /// K keys are counted and inserted into the maintained chunks, and the heap push sifts up in
-    /// O(log H), where H is the number of held entries before the push. Keys already held by
-    /// another entry reuse the same `Arc`, so no second key payload is stored.
+    ///
+    /// Cost: expected O(I + P + K + log H) work and O(K) allocations, for K new images (each
+    /// counted into its alias's [`HeldImages`], and copied once when no entry holds it yet), P =
+    /// `aliases.len()`, and H held entries (the heap push). I = `images.len()` is the plan's
+    /// alias count (`ViewPlan::aliases`, fixed when the plan is built); the per-alias sets are
+    /// sized to it once per version, so the I term is paid by the first remember only.
     pub fn remember(
         &mut self,
         until: Position,
@@ -527,31 +234,24 @@ impl Lookback {
     ) {
         // Same-plan alias validity is the caller's invariant: every alias indexes `images`.
         debug_assert!(aliases.iter().all(|&a| a < images.len()));
-        let mut kept = vec![KeySet::default(); images.len()];
-        let mut non_empty = false;
+        if self.images.len() < images.len() {
+            self.images.resize_with(images.len(), HeldImages::default);
+        }
+        let mut kept = Vec::new();
         for &a in aliases {
             #[cfg(test)]
             work::visit(1);
-            kept[a] = images[a].clone();
-            non_empty |= !kept[a].is_empty();
-        }
-        if non_empty {
-            self.aggregates.resize_with(kept.len(), HeldImages::default);
-            let mut shared = vec![SharedKeySet::default(); kept.len()];
-            for (a, set) in kept.iter().enumerate() {
-                #[cfg(test)]
-                work::visit(1);
-                for key in set {
-                    #[cfg(test)]
-                    work::visit(1);
-                    let shared_key = self.aggregates[a].insert_key(key);
-                    shared[a].insert(shared_key);
-                }
+            kept.reserve(images[a].len());
+            let held = &mut self.images[a];
+            for key in &images[a] {
+                kept.push((a, held.add(key, || Arc::new(key.clone()))));
             }
+        }
+        if !kept.is_empty() {
             self.held.push(Reverse(Held {
                 until,
                 from,
-                images: shared,
+                images: kept,
             }));
         }
     }
@@ -560,31 +260,22 @@ impl Lookback {
     /// change they could see has been combined with them. Only expired entries are removed; the
     /// first retained entry (or the empty heap) is the one final frontier check.
     ///
-    /// Cost: `I = self.aggregates.len()` is the plan's alias count, fixed by `ViewPlan::aliases`
-    /// for this version. With H held entries, K expired entries and E keys in those entries, the
-    /// initial `peek` is O(1). Each of the K pops sifts down in O(log H), each expired entry scans
-    /// its I alias slots, and each of the E keys gets an expected-O(1) aggregate update. Thus the
-    /// expected work is O(K log H + K*I + E), with O(E) amortized allocations for the reusable
-    /// free lists; an unexpired prune has only the O(1) frontier check.
+    /// Cost: with H held entries, D expired entries and E images in them, expected
+    /// O(D log H + E) work: the frontier `peek` is O(1), each of the D pops sifts down in
+    /// O(log H), and each of the E images is uncounted from its alias's [`HeldImages`] in
+    /// expected O(1). An entry lists its images with their aliases, so no alias slot is scanned;
+    /// nothing is allocated. An unexpired prune is the O(1) frontier check alone.
     pub fn prune(&mut self, read: &Position) {
         while let Some(h) = self.held.peek() {
             if h.0.until > *read {
                 break;
             }
-            let Some(expired) = self.held.pop() else {
+            let Some(Reverse(expired)) = self.held.pop() else {
                 unreachable!("the frontier was just present")
             };
-            for (a, set) in expired.0.images.iter().enumerate() {
-                #[cfg(test)]
-                work::visit(1);
-                let aggregate = &mut self.aggregates[a];
-                for key in set {
-                    #[cfg(test)]
-                    work::visit(1);
-                    // A key can occur in several held entries. Its aggregate node is removed only
-                    // when the last containing entry expires, not when the first one does.
-                    aggregate.remove(key);
-                }
+            for (a, key) in &expired.images {
+                // An image several held entries hold stays until the last of them is dropped.
+                self.images[*a].remove(key);
             }
         }
     }
@@ -595,46 +286,32 @@ impl Lookback {
     }
 
     pub fn key_count(&self) -> usize {
-        self.held
-            .iter()
-            .map(|h| h.0.images.iter().map(HashSet::len).sum::<usize>())
-            .sum()
+        self.held.iter().map(|h| h.0.images.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
     }
 
-    /// Adds `other`'s entries (a new target joined the live version). This runs once per build
-    /// swap: incoming entries are counted into this aggregate and their keys are canonicalized
-    /// to the destination's existing `Arc`s where possible. The chunk invariants are maintained
-    /// by the same insertion path as `remember`.
+    /// Adds `other`'s entries (a new target joined the live version): each image is counted
+    /// into this version's [`HeldImages`] and shares its copy where one is held already. Once per
+    /// target join, O(E) for `other`'s E images plus a heap push per entry.
     pub fn extend(&mut self, other: Lookback) {
-        let aliases = self.aggregates.len().max(other.aggregates.len());
-        self.aggregates.resize_with(aliases, HeldImages::default);
-        for Reverse(Held {
-            until,
-            from,
-            images,
-        }) in other.held
-        {
-            let mut shared = vec![SharedKeySet::default(); images.len()];
-            for (a, set) in images.into_iter().enumerate() {
-                for key in set {
-                    let shared_key = self.aggregates[a].insert_shared(key);
-                    shared[a].insert(shared_key);
-                }
+        if self.images.len() < other.images.len() {
+            self.images
+                .resize_with(other.images.len(), HeldImages::default);
+        }
+        for Reverse(mut entry) in other.held {
+            for (a, key) in &mut entry.images {
+                let shared = key.clone();
+                *key = self.images[*a].add(key, || shared);
             }
-            self.held.push(Reverse(Held {
-                until,
-                from,
-                images: shared,
-            }));
+            self.held.push(Reverse(entry));
         }
     }
 }
 
-/// Test-only counts of heap comparisons and key visits on the measured paths. Each counter is
+/// Test-only counts of heap comparisons and image visits on the measured paths. Each counter is
 /// per test thread, so the two sizes can be checked without timing or sharing a global counter.
 #[cfg(test)]
 pub(crate) mod work {
@@ -643,19 +320,15 @@ pub(crate) mod work {
     thread_local! {
         static COMPARISONS: Cell<u64> = const { Cell::new(0) };
         static VISITS: Cell<u64> = const { Cell::new(0) };
-        static HELD_VISITS: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn compare() {
         COMPARISONS.with(|v| v.set(v.get() + 1));
     }
 
+    /// One alias slot or one image visited.
     pub(crate) fn visit(n: u64) {
         VISITS.with(|v| v.set(v.get() + n));
-    }
-
-    pub(crate) fn held_visit(n: u64) {
-        HELD_VISITS.with(|v| v.set(v.get() + n));
     }
 
     pub(crate) fn take() -> u64 {
@@ -664,10 +337,6 @@ pub(crate) mod work {
 
     pub(crate) fn take_visits() -> u64 {
         VISITS.with(|v| v.replace(0))
-    }
-
-    pub(crate) fn take_held_visits() -> u64 {
-        HELD_VISITS.with(|v| v.replace(0))
     }
 }
 
@@ -693,23 +362,33 @@ mod tests {
             .collect()
     }
 
-    fn assert_aggregate_invariants(lb: &Lookback) {
-        for aggregate in &lb.aggregates {
-            let mut total = 0;
-            for (position, &chunk_id) in aggregate.active.iter().enumerate() {
-                let chunk = aggregate.chunks[chunk_id].as_ref().unwrap();
-                if position + 1 < aggregate.active.len() {
-                    assert_eq!(chunk.nodes.len(), aggregate.chunk_size);
-                }
-                assert!(chunk.nodes.len() <= aggregate.chunk_size);
-                for (index, &node_id) in chunk.nodes.iter().enumerate() {
-                    let node = aggregate.nodes[node_id].as_ref().unwrap();
-                    assert_eq!(node.chunk, chunk_id);
-                    assert_eq!(node.index, index);
-                }
-                total += chunk.nodes.len();
+    /// The remembered images of `alias` as integers, sorted.
+    fn held_ints(lb: &Lookback, alias: usize) -> Vec<i64> {
+        let mut v: Vec<i64> = lb
+            .held(alias)
+            .iter()
+            .map(|k| match k[0] {
+                Datum::Int(i) => i,
+                _ => unreachable!("the tests remember integers"),
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Every alias's dense keys and slots describe the same set, each key once at its index,
+    /// counted by exactly the held entries that hold it.
+    fn assert_consistent(lb: &Lookback) {
+        for (a, h) in lb.images.iter().enumerate() {
+            assert_eq!(h.keys.len(), h.slots.len());
+            for (i, k) in h.keys.iter().enumerate() {
+                let holders = lb
+                    .held
+                    .iter()
+                    .filter(|e| e.0.images.iter().any(|(b, x)| *b == a && x == k))
+                    .count();
+                assert_eq!((h.slots[k].index, h.slots[k].entries), (i, holders));
             }
-            assert_eq!(total, aggregate.counts.len());
         }
     }
 
@@ -727,13 +406,15 @@ mod tests {
         let m = imgs(&[&[], &[], &[20]]);
         let c = lb.combinations(&[1, 2], &m);
         assert_eq!(c.sets().collect::<Vec<_>>(), vec![vec![2], vec![1, 2]]);
-        assert_eq!(c.all[1].len(), 1);
+        assert_eq!(held_ints(&lb, 1), [10]);
         lb.remember(pos(900), pos(300), &[1, 2], &m);
         // Read past flush k's window: its entry is dropped, flush m's kept.
         lb.prune(&pos(500));
         assert_eq!((lb.floor(), lb.key_count()), (Some(&pos(300)), 1));
+        assert_eq!((held_ints(&lb, 1), held_ints(&lb, 2)), (vec![], vec![20]));
         lb.prune(&pos(900));
         assert!(lb.is_empty() && lb.floor().is_none());
+        assert!(lb.held(2).is_empty());
     }
 
     fn heap_with(n: usize) -> Lookback {
@@ -747,8 +428,9 @@ mod tests {
                 &imgs(&[&[k as i64]]),
             );
         }
-        // Setup comparisons are not part of the operation being measured.
+        // Setup work is not part of the operation being measured.
         work::take();
+        work::take_visits();
         lb
     }
 
@@ -797,49 +479,53 @@ mod tests {
         );
     }
 
-    fn alias_heap_with(n: usize) -> Lookback {
-        let mut lb = Lookback::default();
-        for k in (0..n).rev() {
-            lb.remember(
-                pos(k as u64 + 1),
-                pos(k as u64),
-                &[0, 2],
-                &imgs(&[&[k as i64], &[], &[]]),
-            );
-        }
-        work::take();
-        work::take_visits();
-        work::take_held_visits();
-        lb
-    }
-
-    /// The alias-sized part of remember/prune is counted as well as the key work. I=3, A=2,
-    /// K=2 for remember and K=32 expired entries with E=32 keys for prune at both heap sizes.
+    /// The alias and image work of remember and prune, besides the heap's: a remember visits
+    /// its P aliases and K images, a prune the E images of its expired entries, and neither
+    /// visits held images or alias slots beyond those (the plan here has I = 3 aliases), at
+    /// H = 1 000 and 10 000 held entries. Allocations are counted too: a remember allocates for
+    /// its own images and the heap only, a prune nothing.
     #[test]
-    fn remember_and_prune_count_alias_and_key_work_at_two_sizes() {
-        let mut remembered = [0; 2];
-        let mut pruned = [0; 2];
+    fn remember_and_prune_work_does_not_grow_with_held_window() {
+        const EXPIRED: usize = 32;
+        let mut remembered = [(0, 0); 2];
+        let mut pruned = [(0, 0); 2];
         for (i, n) in [1_000usize, 10_000].into_iter().enumerate() {
-            let mut lb = alias_heap_with(n);
-            work::take_visits();
-            lb.remember(
-                pos(0),
-                pos(0),
-                &[0, 2],
-                &imgs(&[&[n as i64], &[], &[(n + 1) as i64]]),
-            );
-            remembered[i] = work::take_visits();
-            assert_eq!(remembered[i], 2 + 3 + 2, "A + I + K at H={n}");
+            let window = |lb: &mut Lookback| {
+                for k in (0..n).rev() {
+                    let img = imgs(&[&[k as i64], &[], &[k as i64]]);
+                    lb.remember(pos(k as u64 + 1), pos(k as u64), &[0, 2], &img);
+                }
+                work::take_visits();
+            };
+            // P = 2 aliases, K = 2 images. The containers' amortized growth is reserved ahead,
+            // so what is counted is the call's own allocations: its entry and the new copies.
+            let mut lb = Lookback::default();
+            window(&mut lb);
+            lb.held.reserve(1);
+            for h in &mut lb.images {
+                h.keys.reserve(1);
+                h.slots.reserve(1);
+            }
+            let img = imgs(&[&[n as i64], &[], &[n as i64 + 1]]);
+            let ((), allocs) = crate::alloc_measure::count(|| {
+                lb.remember(pos(n as u64 + 1), pos(n as u64), &[0, 2], &img)
+            });
+            remembered[i] = (work::take_visits(), allocs);
+            assert_eq!(remembered[i].0, 2 + 2, "P + K at H={n}");
+            assert_consistent(&lb);
 
-            let mut lb = alias_heap_with(n);
-            work::take_visits();
-            lb.prune(&pos(32));
-            pruned[i] = work::take_visits();
-            assert_eq!(pruned[i], 32 * 3 + 32, "K*I + E at H={n}");
-            assert_eq!(lb.key_count(), n - 32);
+            // D = 32 expired entries with E = 64 images.
+            let mut lb = Lookback::default();
+            window(&mut lb);
+            let ((), allocs) =
+                crate::alloc_measure::count(|| lb.prune(&pos(EXPIRED as u64)));
+            pruned[i] = (work::take_visits(), allocs);
+            assert_eq!(pruned[i], (2 * EXPIRED as u64, 0), "E at H={n}, no allocation");
+            assert_eq!(lb.key_count(), 2 * (n - EXPIRED));
+            assert_eq!(lb.held(0).len(), n - EXPIRED);
             println!(
-                "H={n}: remember visits={}; prune visits={}",
-                remembered[i], pruned[i]
+                "H={n}: remember visits={} allocations={}; prune visits={} allocations={}",
+                remembered[i].0, remembered[i].1, pruned[i].0, pruned[i].1
             );
         }
         assert_eq!(remembered[0], remembered[1]);
@@ -855,122 +541,95 @@ mod tests {
         lb.remember(pos(900), pos(90), &[0], &imgs(&[&[2]]));
         let mut incoming = Lookback::default();
         incoming.remember(pos(200), pos(20), &[0], &imgs(&[&[3]]));
-        incoming.remember(pos(800), pos(80), &[0], &imgs(&[&[4]]));
+        incoming.remember(pos(800), pos(80), &[0, 1], &imgs(&[&[4], &[2]]));
+        incoming.remember(pos(850), pos(85), &[0], &imgs(&[&[2]]));
         lb.extend(incoming);
+        assert_consistent(&lb);
 
         lb.prune(&pos(500));
-        assert_eq!(lb.key_count(), 2);
+        assert_eq!(lb.key_count(), 4);
         assert_eq!(lb.floor(), Some(&pos(80)));
-        let fresh = imgs(&[&[5]]);
-        let c = lb.combinations(&[0], &fresh);
-        assert_eq!(c.all[0].len(), 3);
+        assert_eq!((held_ints(&lb, 0), held_ints(&lb, 1)), (vec![2, 4], vec![2]));
+        assert_consistent(&lb);
         lb.prune(&pos(900));
         assert!(lb.is_empty());
+        assert!(lb.held(0).is_empty() && lb.held(1).is_empty());
+        assert_consistent(&lb);
     }
 
+    /// Two held entries share an image: the first one's expiry leaves it held (and combined with
+    /// the next new image), the second one's drops it.
     #[test]
-    fn shared_held_key_survives_until_the_last_entry_expires() {
+    fn shared_held_image_survives_until_the_last_entry_expires() {
         let mut lb = Lookback::default();
-        lb.remember(pos(100), pos(10), &[0], &imgs(&[&[7]]));
-        lb.remember(pos(200), pos(20), &[0], &imgs(&[&[7]]));
+        lb.remember(pos(100), pos(10), &[0, 1], &imgs(&[&[7], &[]]));
+        lb.remember(pos(200), pos(20), &[0, 1], &imgs(&[&[7, 8], &[]]));
+        assert_eq!(held_ints(&lb, 0), [7, 8]);
         lb.prune(&pos(100));
-        assert_eq!(lb.key_count(), 1);
-        assert_aggregate_invariants(&lb);
+        assert_eq!((lb.key_count(), held_ints(&lb, 0)), (2, vec![7, 8]));
+        assert_consistent(&lb);
 
-        let empty = imgs(&[&[]]);
-        assert_eq!(lb.combinations(&[0], &empty).sets().count(), 0);
-        let fresh = imgs(&[&[8]]);
-        {
-            let c = lb.combinations(&[0], &fresh);
-            assert_eq!(c.all[0].len(), 2);
-            let seven = Key::from([Datum::Int(7)]);
-            let eight = Key::from([Datum::Int(8)]);
-            assert!(
-                c.all[0].contains(&seven),
-                "the shared key must survive while one entry remains"
-            );
-            assert!(c.all[0].contains(&eight));
-        }
+        let new = imgs(&[&[], &[30]]);
+        let c = lb.combinations(&[0, 1], &new);
+        assert_eq!(c.sets().collect::<Vec<_>>(), vec![vec![1], vec![0, 1]]);
 
         lb.prune(&pos(200));
-        assert!(lb.is_empty());
-        let c = lb.combinations(&[0], &fresh);
-        assert_eq!(c.all[0].len(), 1);
-        let seven = Key::from([Datum::Int(7)]);
-        assert!(!c.all[0].contains(&seven));
+        assert!(lb.is_empty() && lb.held(0).is_empty());
+        assert_consistent(&lb);
+        let c = lb.combinations(&[0, 1], &new);
+        assert_eq!(c.sets().collect::<Vec<_>>(), vec![vec![1]]);
     }
 
+    /// Removals keep the held images dense and the slots right, whichever key goes: the last
+    /// one, one in the middle (the last moves into its gap), and every one.
     #[test]
-    fn held_chunks_stay_packed_across_expiry_and_reuse() {
+    fn held_images_stay_dense_across_expiry_and_reuse() {
         let mut lb = Lookback::default();
-        // A small test chunk size exercises compaction and free-list reuse without a large fixture.
-        lb.aggregates.push(HeldImages::new(4));
         for k in (0..20).rev() {
             lb.remember(pos(k as u64 + 1), pos(k as u64), &[0], &imgs(&[&[k]]));
         }
-        assert_aggregate_invariants(&lb);
+        lb.remember(pos(30), pos(30), &[0], &imgs(&[&[3, 11]]));
         lb.prune(&pos(7));
-        assert_aggregate_invariants(&lb);
-        assert_eq!(lb.key_count(), 13);
-
-        let fresh = imgs(&[&[100]]);
-        let c = lb.combinations(&[0], &fresh);
-        assert_eq!(c.all[0].len(), 14);
-        for k in 0..20 {
-            let key = Key::from([Datum::Int(k)]);
-            assert_eq!(c.all[0].contains(&key), k >= 7, "key {k} after first prune");
-        }
-        drop(c);
-
+        assert_consistent(&lb);
+        let mut expected: Vec<i64> = (7..20).collect();
+        expected.push(3);
+        expected.sort_unstable();
+        assert_eq!(held_ints(&lb, 0), expected);
         for k in 20..25 {
-            lb.remember(
-                pos(100 + k as u64),
-                pos(100 + k as u64),
-                &[0],
-                &imgs(&[&[k]]),
-            );
-            assert_aggregate_invariants(&lb);
+            lb.remember(pos(100 + k as u64), pos(100), &[0], &imgs(&[&[k]]));
         }
         lb.prune(&pos(16));
-        assert_aggregate_invariants(&lb);
-        assert_eq!(lb.key_count(), 9);
-        let c = lb.combinations(&[0], &fresh);
-        assert_eq!(c.all[0].len(), 10);
-        for k in 0..25 {
-            let key = Key::from([Datum::Int(k)]);
-            let retained = (16..20).contains(&k) || (20..25).contains(&k);
-            assert_eq!(
-                c.all[0].contains(&key),
-                retained,
-                "key {k} after second prune"
-            );
-        }
+        assert_consistent(&lb);
+        assert_eq!(held_ints(&lb, 0), [3, 11, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
+        lb.prune(&pos(200));
+        assert!(lb.held(0).is_empty() && lb.images[0].slots.is_empty());
     }
 
-    /// The measured call sees the same fresh input at both window sizes. Setup, including the
-    /// warm-up, is outside the allocation window; only the visit counter is reset immediately
-    /// before that call.
+    /// The measured call sees the same new images at both window sizes, and its work and
+    /// allocations are the same: the held images are only measured, never walked. The counters
+    /// are reset right before the call.
     #[test]
     fn combinations_work_and_allocations_do_not_grow_with_held_window() {
-        let mut visits = [0; 2];
-        let mut allocations = [0; 2];
+        let mut measured = [(0, 0); 2];
         for (i, n) in [1_000usize, 10_000].into_iter().enumerate() {
-            let lb = heap_with(n);
-            let fresh = imgs(&[&[n as i64, n as i64 + 1, n as i64 + 2]]);
-            drop(lb.combinations(&[0], &fresh));
+            let mut lb = Lookback::default();
+            for k in (0..n).rev() {
+                let img = imgs(&[&[], &[k as i64]]);
+                lb.remember(pos(k as u64 + 1), pos(k as u64), &[0, 1], &img);
+            }
+            let fresh = imgs(&[&[n as i64, n as i64 + 1, n as i64 + 2], &[]]);
             work::take_visits();
-            let (c, allocs) =
-                crate::alloc_measure::count(|| std::hint::black_box(lb.combinations(&[0], &fresh)));
-            visits[i] = work::take_visits();
-            allocations[i] = allocs;
-            assert_eq!(c.sets().count(), 1);
-            drop(c);
-            println!("H={n}: fresh visits={} allocations={allocs}", visits[i]);
+            let (c, allocs) = crate::alloc_measure::count(|| {
+                std::hint::black_box(lb.combinations(&[0, 1], &fresh))
+            });
+            measured[i] = (work::take_visits(), allocs);
+            assert_eq!(c.sets().collect::<Vec<_>>(), vec![vec![0], vec![0, 1]]);
+            assert_eq!(lb.held(1).len(), n);
+            println!("H={n}: visits={} allocations={allocs}", measured[i].0);
         }
-        assert_eq!(visits[0], 3, "the fresh input must be walked");
-        assert_eq!(visits[0], visits[1]);
-        assert!(allocations[0] > 0, "the measurement must include setup");
-        assert_eq!(allocations[0], allocations[1]);
+        assert_eq!(measured[0].0, 0, "no image is visited");
+        assert!(measured[0].1 > 0, "the measurement must include the call");
+        assert_eq!(measured[0], measured[1]);
     }
 
     /// Every combination holds a table with new images, smallest first; however many tables
@@ -991,8 +650,7 @@ mod tests {
         // Remembered images only: combined with a new one, never alone.
         let mut lb = Lookback::default();
         lb.remember(pos(900), pos(100), &[0, 1], &imgs(&[&[1], &[2]]));
-        let fresh = imgs(&[&[], &[], &[3]]);
-        let c = lb.combinations(&[0, 1, 2], &fresh);
+        let c = lb.combinations(&[0, 1, 2], &imgs(&[&[], &[], &[3]]));
         assert_eq!(
             c.sets().collect::<Vec<_>>(),
             vec![vec![2], vec![0, 2], vec![1, 2], vec![0, 1, 2]]
