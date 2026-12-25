@@ -2567,11 +2567,16 @@ pub(super) async fn prepare_target(
 /// cascade after this read is in the binlog this version replays, so none falls between the
 /// two reads. Plain reads, no transaction: the caller reads the binlog position AFTER the seed,
 /// so the gap window covers every change the seed may have seen (replay re-derives the rest).
-pub(super) async fn seed_cache(
+pub async fn seed_cache(
     conn: &mut Conn,
     plan: &ViewPlan,
     skipped: &mut Vec<bool>,
 ) -> Result<cascade::Cache> {
+    if plan.branches.is_some() {
+        // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+        // cache shared by differently shaped branch plans.
+        return Ok(cascade::Cache::default());
+    }
     let mut cache = cascade::Cache::default();
     // The byte budget (R-01, budget PR M4): the seed read keeps rows only while they fit it,
     // cumulatively over the routes, so a build of a view over a huge child table cannot fill

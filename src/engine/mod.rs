@@ -37,6 +37,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 mod build;
+#[doc(hidden)]
+pub use build::seed_cache as seed_cache_for_test;
 mod catchup;
 pub(crate) mod connect;
 mod fence;

@@ -3282,54 +3282,46 @@ fn reg_union_skips_supervised_catch_up() {
 fn reg_union_build_skips_cascade_seed() {
     scenario("reg_union_cache", |ctx| async move {
         let ddl = [
-            "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL)",
             "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
             "CREATE TABLE links (item_id INT NOT NULL, entity_id INT NOT NULL, val INT NOT NULL, \
              PRIMARY KEY (item_id, entity_id), \
              FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE ON UPDATE CASCADE)",
-            "INSERT INTO items VALUES (1, 1), (2, 2)",
             "INSERT INTO entities VALUES (1, 'one'), (2, 'two')",
             "INSERT INTO links VALUES (1, 1, 10), (2, 2, 20)",
         ];
-        let specs = vec![
-            ViewSpec::new(
-                "r_cache_control",
-                Kind::Incremental,
-                "SELECT l.item_id, l.entity_id, l.val FROM links l",
-            ),
-            ViewSpec::new(
-                "r_union_cache",
-                Kind::Incremental,
-                "SELECT l.item_id, l.entity_id, l.val FROM links l \
-                 UNION ALL SELECT l.item_id, l.entity_id, l.val FROM links l",
-            ),
-        ];
-        let (db, eng) = setup(
-            &ctx,
-            "reg_union_cache",
-            &ddl,
-            &specs,
-            &[
-                ("LAZYVIEW_SUPERVISOR", "off"),
-                ("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "1"),
-            ],
-        )
-        .await?;
-        wait_until("the UNION view statistics are published", t_ready(), || {
-            let s = eng.view_stats(&db, "r_union_cache");
-            async move { Ok(s.is_some()) }
-        })
-        .await?;
-        let control = eng.stats_of(&db, "r_cache_control")?;
-        let union = eng.stats_of(&db, "r_union_cache")?;
+        let db = ctx.new_db("reg_union_cache").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, &ddl).await?;
+        let mut catalog = lazyview::catalog::Catalog::default();
+        let mut tables = std::collections::HashMap::new();
+        for name in ["entities", "links"] {
+            let t = catalog
+                .get(&mut c, &db.name, name, ctx.server().is_mariadb())
+                .await?
+                .with_context(|| format!("table {name}"))?;
+            tables.insert((db.name.clone(), name.to_string()), t);
+        }
+        let def = lazyview::analyze::parse_definition(
+            "CREATE VIEW r_union_cache AS SELECT l.item_id, l.entity_id, l.val FROM links l",
+        )?;
+        let mut plan = lazyview::analyzer::plan(&def, &db.name, &tables)?;
         ensure!(
-            control.cascade_budget_decisions > 0,
-            "the tiny cascade budget did not exercise the ordinary seed path: {control:?}"
+            plan.cascades.iter().any(|c| c.map.is_some()),
+            "the fixture did not produce a mapped cascade route"
         );
+        let branch = plan.clone();
+        plan.branches = Some(lazyview::analyze::UnionBranches {
+            probe_sql: String::new(),
+            plans: vec![branch],
+        });
+        let mut skipped = Vec::new();
+        let cache = lazyview::engine::seed_cache_for_test(&mut c, &plan, &mut skipped).await?;
+        c.disconnect().await.ok();
         ensure!(
-            union.cascade_budget_decisions == 0 && union.cascade_gaps == 0,
-            "a UNION plan seeded the cascade cache: control={control:?} union={union:?}"
+            cache.routes.is_empty() && skipped.is_empty(),
+            "a UNION plan seeded the cascade cache: routes={} skipped={skipped:?}",
+            cache.routes.len()
         );
-        eng.stop().await
+        Ok(())
     });
 }
