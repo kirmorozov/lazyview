@@ -865,6 +865,10 @@ impl Engine {
             defs_schema,
             flavor: info.flavor,
             caps,
+            names: crate::dialect::NameCase::of(
+                info.lower_case_table_names,
+                caps.cte_names_fold_case,
+            ),
             server_version: info.version.clone(),
             image_layouts,
             refused_layout,
@@ -1881,6 +1885,7 @@ impl Engine {
             error: None,
             retired: Vec::new(),
             last_full: None,
+            shown_since: None,
             stale_since: None,
             waiting: None,
             blocked: None,
@@ -1890,6 +1895,9 @@ impl Engine {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            // The `LAZYVIEW_TEST_PANIC_VIEW` hook's per-op counters ([`Slot::test_panics`]): no view
+            // has failed yet, and a run without the hook never reads them.
+            test_panics: Default::default(),
             whole_refusals: 0,
             loud_global_read: false,
             replan_after: false,

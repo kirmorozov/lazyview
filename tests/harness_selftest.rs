@@ -18,7 +18,7 @@ use common::soakcheck::{
     split_words, unexpected_warns, unix_now, Attribution, Check, EngineMem, Heap, Report, RssTrend,
     SourceLoss, ViewRow,
 };
-use common::soakengine::{reading_of, Life, Shipped, SoakEngine, ViewsNow};
+use common::soakengine::{reading_of, FullViews, Life, Shipped, SoakEngine, ViewsNow};
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
     Txn, Workload,
@@ -590,6 +590,27 @@ fn selftest_writer_replaces_a_dead_session() {
     });
 }
 
+/// A KILL for a session that ended after its id was read is already the desired outcome. The
+/// close is observed through the process list first, so this exercises the server's 1094 path,
+/// rather than relying on a timing window or on an error-message substring.
+#[test]
+fn selftest_kill_of_an_ended_session_is_cleared() {
+    scenario("selftest_kill_ended", |ctx| async move {
+        let db = ctx.new_db("selftest_kill_ended").await?;
+        let mut admin = db.conn().await?;
+        let session = db.conn().await?;
+        let id = u64::from(session.id());
+        close_session(session, &mut admin).await?;
+        let killed = kill_session(&mut admin, id).await?;
+        ensure!(
+            !killed,
+            "KILL {id} killed a session that was already ended before the KILL"
+        );
+        admin.disconnect().await.ok();
+        Ok(())
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The soak checks' pure parts (S2.8 of `tmp/out/lvs-soak/breakdown.md`): no server, no engine.
 // ---------------------------------------------------------------------------------------------
@@ -805,6 +826,79 @@ fn selftest_a_missing_metric_is_an_error() {
     assert!(ViewsNow::of(&serde_json::json!({"views": {}})).is_err());
 }
 
+/// The soak's waits judge each view by its mode, from `/stats` alone (lv-super ruling on
+/// soak-proposal.md, option (a)): a view has the target once its oldest held-back change is past it,
+/// or, holding nothing back, once the engine had read past it when it said so. A full-mode view below
+/// the target is deferred within the bound and fails past it; an incremental one is waited for, and
+/// with `FullViews::Wait` every view is.
+#[test]
+fn selftest_soak_waits_judge_each_view_by_its_mode() {
+    let view = |mode: &str, since: serde_json::Value| {
+        serde_json::json!({
+            "mode": mode, "whole_view_refreshes": 0, "last_whole_view_refresh": null,
+            "ids_pending": 0, "cascade_cached_rows": 0, "since": since,
+        })
+    };
+    let doc = |read: &str, views: serde_json::Value| {
+        let mut d = serde_json::json!({ "batches_dropped": 0, "views": views });
+        d["read_position"] = serde_json::json!(read);
+        ViewsNow::of(&d).expect("a /stats document")
+    };
+    let target = lazyview::binlog::Position {
+        file: "binlog.000004".into(),
+        pos: 500,
+    };
+    let (now, hold) = (10_000, Duration::from_secs(600 + 393));
+    let held = |at: u64, unix: u64| serde_json::json!({ "position": format!("binlog.000004:{at}"), "unix": unix });
+    let st = |v: &ViewsNow, full| v.standing(&target, now, hold, full);
+    let caught = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null),
+                            "s.full": view("full", held(600, 9_000)) }),
+    );
+    assert!(
+        st(&caught, FullViews::Defer).done() && st(&caught, FullViews::Defer).deferred.is_empty()
+    );
+    // Nothing held back at a hand-over that had not read the target yet says nothing about it.
+    let early = doc(
+        "binlog.000004:450",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null) }),
+    );
+    assert_eq!(st(&early, FullViews::Defer).behind, ["inc"]);
+    let slot = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null),
+                            "s.full": view("full", held(400, now - 212)) }),
+    );
+    let d = st(&slot, FullViews::Defer);
+    assert!(d.done(), "{d:?}");
+    assert_eq!(
+        (d.deferred[0].view.as_str(), d.deferred[0].age),
+        ("full", Duration::from_secs(212))
+    );
+    assert_eq!(
+        common::soakengine::Standing::lines(
+            &d.deferred,
+            &[],
+            Duration::from_secs(600),
+            "not compared at this check"
+        ),
+        ["full: deferred 212 s of 600 s + stall, not compared at this check"]
+    );
+    assert_eq!(st(&slot, FullViews::Wait).behind, ["full"]);
+    let late = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.full": view("full", held(400, now - hold.as_secs() - 1)) }),
+    );
+    let o = st(&late, FullViews::Defer);
+    assert!(!o.done() && o.overdue.len() == 1, "past the bound: {o:?}");
+    let inc = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", held(400, now)) }),
+    );
+    assert_eq!(st(&inc, FullViews::Defer).behind, ["inc"]);
+}
+
 /// The report keeps the rebuilds of full-mode views apart from those of incremental views, in the
 /// words `incremental: N; full-mode, by design every <interval>: M`: a later check of the same engine
 /// replaces what an earlier one read (the `/stats` counts are cumulative per engine start), and a new
@@ -949,7 +1043,8 @@ fn selftest_soak_full_mode_view_is_exact_after_the_catch_up() {
                 let before = refreshes(&eng.views().await?);
                 let t = Instant::now();
                 exec(&mut c, stmt).await?;
-                eng.catch_up(&mut c, t_catchup(), 2).await?;
+                eng.catch_up(&mut c, t_catchup(), 2, FullViews::Wait)
+                    .await?;
                 let took = t.elapsed();
                 check_views(&db, &specs)
                     .await
@@ -986,7 +1081,8 @@ fn selftest_soak_engine_as_a_process() {
         )];
         let (mut eng, _) = start_engine_with_views::<Shipped>(&ctx, &db, &specs, &[]).await?;
         exec(&mut c, "INSERT INTO t VALUES (2, 2)").await?;
-        eng.catch_up(&mut c, t_catchup(), 2).await?;
+        eng.catch_up(&mut c, t_catchup(), 2, FullViews::Wait)
+            .await?;
         check_views(&db, &specs).await?;
         wait_until("the flush in /stats", t_catchup(), || async {
             Ok(eng.views().await?.view(&db, "sp_rows").is_some())
@@ -1194,8 +1290,9 @@ fn selftest_an_outage_ends_when_every_session_is_replaced() {
         let ids = session_ids(&mut c, &format!("DB = {}", q(&db.name))).await?;
         ensure!(ids.len() >= 3, "the engine's sessions: {ids:?}");
         for id in ids {
-            // A session can end on its own between the listing and the KILL.
-            exec(&mut c, &format!("KILL {id}")).await.ok();
+            // A session can end on its own between the listing and the KILL. Only 1094 means it
+            // was already gone; any other error still fails the scenario.
+            kill_session(&mut c, id).await?;
         }
         let back = unix_now();
         exec(&mut c, "UPDATE t SET n = n + 1").await?;

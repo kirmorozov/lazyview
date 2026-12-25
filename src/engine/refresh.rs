@@ -23,6 +23,8 @@ use crate::source::Cursor;
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{anyhow, Context, Result};
+use futures_util::FutureExt;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -31,7 +33,152 @@ use tracing::{debug, info, warn};
 /// retried with backoff all the same, never re-planned or rebuilt).
 pub(super) const REFRESH_ERROR_SHOWN_AFTER: u32 = 3;
 
+/// One view's op, run behind the engine's panic boundary: what it returned, or `Err` with what its
+/// panic said. The callers are the per-view ops of the flush ([`Engine::view_panic`]) — one view's
+/// refresh, the apply of what it built, the re-plan that retries it — and each hands the `Err` to
+/// the funnel that view's failures already use.
+///
+/// `catch_unwind` on a future is the whole cost: one per view per flush, never per binlog event
+/// (the same shape the leadership beat, [`crate::engine::fence::run_lock_beat`], and an asked
+/// target's connect, [`Engine::ask_target`], already take). Callers hand the op through
+/// [`super::on_heap`], so the flush's own frame stays the size of a pointer rather than the size of
+/// the op's future — these ops are the engine's largest.
+///
+/// `AssertUnwindSafe` is honest here, and the reason is the reason the boundary can exist at all: a
+/// panic unwinds in the middle of this view's bookkeeping, so what its state means is exactly what
+/// [`Engine::view_panic`] goes on to decide. Each op is written so that the decision is the one its
+/// existing failure path already made, and nothing a panic can leave behind is read as though it
+/// had completed.
+pub(super) async fn view_op<T>(
+    op: &'static str,
+    fut: impl std::future::Future<Output = T> + std::marker::Unpin,
+) -> Result<T> {
+    AssertUnwindSafe(fut).catch_unwind().await.map_err(|p| {
+        anyhow!(
+            "{op} panicked: {}",
+            crate::engine::fence::panic_text(p.as_ref())
+        )
+    })
+}
+
 impl Engine {
+    /// The `LAZYVIEW_TEST_PANIC_VIEW` hook, asked for one call of one op of slot `i`: `Some` with the
+    /// message the first `fire` matching calls panic with, `None` for every call after them — and
+    /// always `None` in a build with the hooks off, which is the shipping binary (`TEST_HOOKS_ON`:
+    /// readiness S-04, test functionality must not ride in the release build). The counters are the
+    /// view's own, so one engine can fail one view once and let that same view recover; the rule the
+    /// tests' bounds are built from is [`crate::config::TestPanic::fires`], tested where the hook is
+    /// parsed.
+    ///
+    /// The ops that run in the engine task call [`Self::test_panic`], which panics with the message.
+    /// A build decides at its dispatch and hands the message to its task, because the build's op runs
+    /// there and not here.
+    pub(super) fn test_panic_take(
+        &mut self,
+        i: usize,
+        op: crate::config::TestPanicOp,
+    ) -> Option<String> {
+        let h = self.cfg.test_panic_view.as_ref()?;
+        if op != h.op || !self.slots[i].definition.contains(h.marker.as_str()) {
+            return None;
+        }
+        let (calls, fired) = &mut self.slots[i].test_panics[op.index()];
+        let fires = h.fires(*calls, *fired);
+        *calls = calls.saturating_add(1);
+        if !fires {
+            return None;
+        }
+        *fired = fired.saturating_add(1);
+        Some(format!(
+            "the LAZYVIEW_TEST_PANIC_VIEW hook panicked the {} of {}",
+            op.as_str(),
+            self.slots[i].name
+        ))
+    }
+
+    /// The hook's `panic!`, at the place a real defect would reach one: inside one view's op, under
+    /// the boundary that turns it into that view's error ([`view_op`], [`Engine::view_panic`]). The
+    /// hook is the only way a test puts a panic into production code: the production paths of these
+    /// ops have none (`tmp/lvs-hygiene-scan.py` keeps it that way), so what the tests prove is the
+    /// boundary, not a panic the engine chose to raise.
+    pub(super) fn test_panic(&mut self, i: usize, op: crate::config::TestPanicOp) {
+        if let Some(msg) = self.test_panic_take(i, op) {
+            panic!("{msg}");
+        }
+    }
+
+    /// A panic inside one view's op was caught ([`view_op`]): this is what it becomes. The same three
+    /// things a per-view failure already costs, and nothing else in the run is disturbed.
+    ///
+    /// * one ERROR with what the panic said — [`Self::slot_error`]'s `error!` line, which is also how
+    ///   a build that panicked in its task reaches it (its report carries the error, and the
+    ///   version's failure path is the same `slot_error`);
+    /// * the existing error row: state `error` with `last_error` on every target of the view, so
+    ///   `_lazyview_state` shows an operator a stale view and the stall alerts see a view to act on.
+    ///   Deliberately not the `ready` row with `last_error` that a *failed refresh* keeps after
+    ///   [`REFRESH_ERROR_SHOWN_AFTER`] tries: that path waits out a backoff and retries the SAME
+    ///   round from the SAME buffer, which is right for a server that was briefly unreachable and
+    ///   wrong for a round a panic unwound partway through (see the first bullet below);
+    /// * the existing re-plan backoff ([`Self::schedule_replan`] with `retry`): the same capped
+    ///   [`crate::supervisor::backoff`] a failed build or re-plan waits out, and the re-plan that
+    ///   follows rebuilds the view from the source — which is what makes a round the panic left
+    ///   unfinished safe to abandon.
+    ///
+    /// Every other view keeps running: this writes slot `i` and nothing else, and the flush that
+    /// caught the panic goes on with the slots after it. The binlog loop is not restarted, the
+    /// leadership lock is not touched, and no saved position moves.
+    ///
+    /// What a panic leaves in an unknown state, and where each of them is answered:
+    ///
+    /// * **The round's buffered changes.** [`Engine::live_begin`] takes them out of the live version,
+    ///   and a round that unwinds never reaches the fold that gives them back. The caller that still
+    ///   holds them merges them back first (the supervised flush keeps each view's round in its own
+    ///   frame, and `refresh_all_live` does that before calling this); a caller that unwound *with*
+    ///   them — a panic inside `live_begin`, before any round existed to hold them — leaves them to
+    ///   the rebuild this arms, which re-derives the whole view from the source at a position at or
+    ///   after every change the buffer held. That is the argument [`Engine::apply_build_report`]
+    ///   already makes for an abandoned build's buffer, and the reason a caught panic re-plans where
+    ///   a failed refresh only backs off: the re-read is what pays for a buffer nobody can hand back.
+    ///   No change is simply dropped either way, which is the rule those two sites name.
+    /// * **A half-written chunk.** The #399 write order means no statement that commits on its own
+    ///   can remove the last materialized row of a unit before the rows that replace it are written
+    ///   (see [`crate::mv::Diff`]: the upserts, then the vanished keys deleted last), so a round that
+    ///   stopped between statements leaves each unit with its old rows or with its new ones, never
+    ///   with neither. The redo writes the same units with the same idempotent statements, which is
+    ///   what makes it a redo and not a second copy of the world; the leg that puts the panic between
+    ///   two committed chunks is `reg_panic_half_way_through_the_writes_is_written_again`.
+    /// * **A chunk the refresh core was holding in flight.** The core's executor answers every job it
+    ///   took, so a job whose frame unwound is answered by the boundary that caught it
+    ///   ([`Engine::run_dedup_job`]): `JobResult::failed`, which puts the chunk back to pending for
+    ///   the lane's own backoff. Its items were never the unwound frame's to lose, so the chunk is
+    ///   neither dropped nor applied twice — and the rebuild this funnels to re-derives the rows the
+    ///   half-run chunk may have written.
+    /// * **A version mid-swap.** A build still in the slot goes to [`Self::next_failed`] (the swap
+    ///   arm's caller), which aborts its task, hands its changes back to the live version and drops
+    ///   the shadow it was writing. A version a task owns rather than the loop is answered by the rule
+    ///   that already holds there: the report is what ends a version, and the round that finds the
+    ///   task over without one abandons it as a failed build ([`Engine::lost_build_report`]) — with
+    ///   the panic's own message now, because the task's boundary puts it in the report.
+    /// * **The leadership lock.** No per-view op holds it: the lock belongs to the beat task, which
+    ///   has its own boundary ([`crate::engine::fence::run_lock_beat`]) that closes the write gates
+    ///   and ends the writes in flight before the session goes. A view op that unwinds after a write
+    ///   the fence released leaves that write to the fence's rules, exactly as a failed statement
+    ///   does; the gates stay as the beat left them, and the next beat is the one that speaks.
+    /// * **The view's holds.** [`Self::slot_error`] clears `stale_since` and sets `blocked` to 0,
+    ///   which is the rule an errored view has always had: it stops holding back the instance's saved
+    ///   position, because its rows are stale by the state the operator is being told about. The
+    ///   rebuild the third bullet arms re-derives the table from the source rather than from the
+    ///   round that was lost, so nothing resumes *from* the half-round.
+    pub(super) async fn view_panic(&mut self, i: usize, e: &anyhow::Error) {
+        let def_id = self.slots[i].def_id;
+        let frozen = self.slots[i].live.as_ref().is_some_and(|l| l.frozen);
+        self.slot_error(i, e).await;
+        // The retry the view is left waiting for. Nothing else re-plans an errored view until its
+        // definition changes, so without this the caught panic would have traded an outage for a view
+        // frozen in `error` for the rest of the run.
+        self.schedule_replan(def_id, frozen, true);
+    }
+
     /// Shows (`Some`) or clears (`None`) the error of a live view whose refreshes keep failing, in
     /// `last_error` of its `ready` state rows (state and `refreshed_at` stay as they are).
     pub(super) async fn show_refresh_error(&mut self, i: usize, err: Option<&str>) {
@@ -228,6 +375,10 @@ impl Engine {
         let Some(mut st) = self.live_begin(i).await else {
             return;
         };
+        // The same hook, same op, same place as in the supervised flush's [`Self::prepare_round`]:
+        // this path is the one `LAZYVIEW_SUPERVISOR=off` runs, and a test of a panicking view has
+        // to be able to arm it whichever maintenance mode the run is in.
+        self.test_panic(i, crate::config::TestPanicOp::Refresh);
         let mut otel_refresh = self.otel_refresh_span(i, &st);
         let r = self
             .refresh(
@@ -596,7 +747,7 @@ impl Engine {
         &mut self,
         i: usize,
         name: &str,
-        r: Refreshed,
+        mut r: Refreshed,
         lagging: &[String],
         floor: Position,
         targets: &[String],
@@ -631,6 +782,7 @@ impl Engine {
             for t in unread.drain(..) {
                 l.stands_alone(&t);
             }
+            l.left_unanswered(targets, lagging);
         }
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
@@ -669,6 +821,7 @@ impl Engine {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                fed: Default::default(),
             });
         }
         // Owed-set accounting (#214, lv-super ruling 2026-11-22): every target this refresh
@@ -729,6 +882,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    fed: Default::default(),
                 },
             );
         }
@@ -753,9 +907,12 @@ impl Engine {
         }
         // The kept keys change hands here, by the rule of [`hand_kept_keys`]: a target the bound
         // reported shed is handed nothing, and every other owed entry gets this refresh's sets both
-        // as its debt and as #214's re-fed marks.
-        hand_kept_keys(l, &r, lagging);
-        s.stats.refreshed(r.units, r.partial, r.all, &r.work);
+        // as its debt and as #214's re-fed marks. One whose looked-up keys pass its own share is owed
+        // the executor hook decides whether the whole view is owed instead, before this call returns.
+        // The refresh's sets move into one that all of them share, so the statistics count them first.
+        s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
+        let over = hand_kept_keys(l, &mut r, lagging, self.cfg.mem.lag_target_bytes);
+        self.lag_shed_kept(i, name, over);
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.
@@ -1377,6 +1534,14 @@ impl Engine {
         }
         for chunk in chunks {
             self.metrics.beat();
+            // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:write` hook: one chunk of this view's rows, on
+            // the inline (unsupervised) write loop. Its `skip` is what makes the round half-written
+            // — the chunks before this one are committed on the target, this one is not — and the
+            // #399 write order is what makes the redo safe: a unit stopped between its statements
+            // keeps its old rows or gets its new ones, never neither (see [`crate::mv::Diff`]).
+            // The supervised flush writes the same chunks in the supervisor's chunk tasks; a test of
+            // this leg runs with `LAZYVIEW_SUPERVISOR=off`, which is the path that writes them here.
+            self.test_panic(i, crate::config::TestPanicOp::Write);
             // One wait per chunk (PR G §3.2): the chunking is `cfg.query_chunk`, the wait is
             // the chunk's one statement on the read connection.
             self.read_barrier().await?;
@@ -1604,37 +1769,61 @@ impl Engine {
         // is a child of the flush span, not of another view's.
         let mut spans: Vec<Option<otel::Span>> = Vec::new();
         for i in 0..self.slots.len() {
-            let Some(mut st) = self.live_begin(i).await else {
-                continue;
-            };
-            let p = self
-                .prepare_refresh(
-                    &st.plan,
-                    &st.layout,
-                    &mut st.dirty,
-                    &st.targets,
-                    &st.name,
-                    &mut st.recent,
-                    st.since.as_ref(),
-                    false,
-                )
-                .await;
-            let span = self.otel_refresh_span(i, &st);
-            started.push((i, st, p));
-            spans.push(span);
+            // One panic boundary per view, around this view's prepare. A panic inside
+            // [`Engine::live_begin`] or [`Engine::prepare_refresh`] is THIS view's error: the round is
+            // not started for it, every other view of this flush is prepared and run as if it had
+            // never been ill, and the binlog loop is none the wiser. If the panic came after
+            // `live_begin` had taken the round's buffer, the buffer unwound with the round and the
+            // rebuild `view_panic` arms pays for it (its first bullet names the rule).
+            let prepared = view_op("refresh", on_heap(|| self.prepare_round(i))).await;
+            match prepared {
+                Err(e) => {
+                    self.view_panic(i, &e).await;
+                    continue;
+                }
+                Ok(None) => continue,
+                Ok(Some((st, p))) => {
+                    let span = self.otel_refresh_span(i, &st);
+                    started.push((i, st, p));
+                    spans.push(span);
+                }
+            }
         }
         if !started.is_empty() {
             let sup = self.sup.as_ref().expect("supervised refresh");
+            // `Some(Ok(..))`: the run answered. `Some(Err(..))`: it unwound, with what it said.
+            // `None`: nothing to run (its prepare had answered with an error, which `live_end` below
+            // folds as the round's failure, as it always did).
             let outs =
                 futures_util::future::join_all(started.iter_mut().map(|(_, _, p)| async move {
                     match p {
-                        Ok(p) => Some(run_pending(sup, p).await),
+                        Ok(p) => Some(view_op("refresh", on_heap(|| run_pending(sup, p))).await),
                         Err(_) => None,
                     }
                 }))
                 .await;
             self.metrics.beat();
             for (n, ((i, mut st, p), out)) in started.into_iter().zip(outs).enumerate() {
+                let out = match out {
+                    Some(Ok(out)) => Some(out),
+                    Some(Err(e)) => {
+                        // This view's run unwound. Its round is still held here, in this frame and
+                        // not in the future that died, so the changes it had taken from the live
+                        // version go back to it before anything else: a buffered change is never
+                        // simply dropped, and this is the same hand-back `live_end` does for a round
+                        // that answered with an error. Then the view's own error path: one ERROR, the
+                        // error row, the re-plan that rebuilds it.
+                        if let Some(l) = self.slots[i].live.as_mut() {
+                            l.dirty.merge(std::mem::take(&mut st.dirty));
+                        }
+                        if let Some(Some(s)) = spans.get_mut(n) {
+                            s.fail("panic");
+                        }
+                        self.view_panic(i, &e).await;
+                        continue;
+                    }
+                    None => None,
+                };
                 // The run that walked the two unit cursors accounts for itself here as well: this
                 // is the dispatch a supervised flush actually takes (see [`Self::note_sweep`]), so
                 // without it the sweep's chunks and peak stay in its completion line and never
@@ -1684,10 +1873,43 @@ impl Engine {
                         Err(_) => s.fail("refresh"),
                     }
                 }
-                self.live_end(i, st, r).await;
+                // The fold of the round, behind the same boundary: it is per-view work too (the state
+                // rows it writes, the rebuild it may arm, the lag entries it feeds). What the round's
+                // buffer holds is already settled by `finish_refresh` above — a round that answered
+                // cleared it, one that failed is merged back here — so a panic in the fold has only
+                // the view's row and its rebuild left to answer, which is `view_panic`.
+                if let Err(e) = view_op("refresh", on_heap(|| self.live_end(i, st, r))).await {
+                    self.view_panic(i, &e).await;
+                }
             }
         }
         self.lag_service().await;
+    }
+
+    /// One view's part of a supervised flush round up to the point its run is dispatched: what
+    /// [`Engine::live_begin`] and [`Engine::prepare_refresh`] do, as the one future the flush's panic
+    /// boundary wraps (see [`Engine::refresh_all_live`]). `None`: this view owes no refresh now.
+    async fn prepare_round(&mut self, i: usize) -> Option<(LiveRefresh, Result<PendingRefresh>)> {
+        let mut st = self.live_begin(i).await?;
+        // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:refresh` hook, at the op the boundary wraps: this
+        // view's lookups and read plan, with the round's buffer already taken out of the live
+        // version. The supervised flush catches it here; the sequential path has the same hook at
+        // the same place in [`Engine::refresh_live`], and the counters are the view's per-op ones,
+        // so a run arms one of the two.
+        self.test_panic(i, crate::config::TestPanicOp::Refresh);
+        let p = self
+            .prepare_refresh(
+                &st.plan,
+                &st.layout,
+                &mut st.dirty,
+                &st.targets,
+                &st.name,
+                &mut st.recent,
+                st.since.as_ref(),
+                false,
+            )
+            .await;
+        Some((st, p))
     }
 
     /// Writes the new rows of a chunk (all rows: `None`) to `table` on target `t`. `new` is the

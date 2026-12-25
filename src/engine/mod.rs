@@ -221,8 +221,9 @@ struct OwnRead {
     /// read past it ends the entry ([`Engine::end_own_reads`]). `None` until a flush has asked.
     until: Option<Position>,
     /// The keys flushes looked up while the target was behind, so without asking it. They are looked
-    /// up again when it is back ([`Engine::lag_end`]).
-    keys: ViewDirty,
+    /// up again when it is back ([`Engine::lag_end`]). Never more than the target's own share of the
+    /// lag budget ([`lag::hand_kept_keys`]).
+    keys: lag::KeptKeys,
 }
 
 struct Lag {
@@ -289,6 +290,10 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// The refreshes this entry was handed by reference since its sets were last read
+    /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
+    /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
+    fed: lag::Unfolded,
 }
 
 /// What a round of the engine owed to a target it did not write to, handed over by
@@ -390,7 +395,7 @@ struct Next {
     targets: Vec<String>,
     dirty: ViewDirty,
     generation: u64,
-    task: JoinHandle<()>,
+    task: VersionTask,
     done: Option<Result<Built>>,
     /// Only adds these targets to the unchanged live version.
     partial: bool,
@@ -475,6 +480,52 @@ impl Next {
     }
 }
 
+/// The off-loop task that owns a version's shadow table — its build, its catch-up, or its swap —
+/// as the version holds it. The task goes with the version, in every direction.
+///
+/// A version lives in a slot while that task writes the table it will become. So a version that
+/// leaves the slot without being applied — retired, replaced, abandoned for its missing report, or
+/// unwound out of by the flush's panic boundary ([`super::refresh::view_op`]) — must not leave a
+/// task behind that goes on renaming its shadow into the live table under a version no slot answers
+/// for. Every path that tears a version down already called `abort` for exactly this reason
+/// (`retire_slot`, `Engine::next_failed`, the slot's teardown); this is the same rule with nothing
+/// left to forget, so the one case no call site can be blamed for — a panic that unwound
+/// `finish_next` after it had taken the version out of the slot — cannot reach a target either.
+///
+/// A completed task ignores the request (`abort` on a finished task is a no-op), which is the
+/// ordinary case: the report is what ends a version, and by the time the version is applied its
+/// task has sent it and returned. What the request can interrupt is a task still at work, which is
+/// precisely the case the rule is about; its connections go with its own unwinding, and a statement
+/// already on the wire is answered by the server and the fence's rules as for any write this
+/// instance stopped mid-flight.
+struct VersionTask(JoinHandle<()>);
+
+impl VersionTask {
+    /// As [`JoinHandle::abort`], on the task the version is carrying: a request, not a wait, so a
+    /// task that already finished (the ordinary case) ignores it.
+    fn abort(&self) {
+        self.0.abort();
+    }
+
+    /// As [`JoinHandle::is_finished`]: whether the version's task is over (and so, with no report
+    /// either, whether the report is not coming — [`Engine::lost_build_report`]).
+    fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+}
+
+impl From<JoinHandle<()>> for VersionTask {
+    fn from(h: JoinHandle<()>) -> Self {
+        VersionTask(h)
+    }
+}
+
+impl Drop for VersionTask {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 /// What the engine leaves behind while the catch-up task of a new version runs (N-03), so the
 /// round that reads its report can go on with the swap: the layout the shadow table was built
 /// with (the rename is described by it, and the report of the apply does not carry it), the
@@ -507,6 +558,10 @@ struct Slot {
     retired: Vec<(String, String)>,
     /// When the last full rebuild of this view started (LAZYVIEW_FULL_REFRESH_MS cadence).
     last_full: Option<Instant>,
+    /// The view's `since` as `/stats` last showed it: the oldest change its table does not have
+    /// yet ([`lag::view_floor_of`]) and the unix time it was first shown, kept by
+    /// [`lag::published_since`] at each hand-over to the aggregator. `None`: the view holds nothing.
+    shown_since: Option<Arc<(Position, u64)>>,
     /// Tables the definition reads (to retry a failed definition when they change/appear).
     wanted: Vec<TableRef>,
     /// Readers see a table that misses changes no dirty set covers (source DDL, upstream view
@@ -537,6 +592,12 @@ struct Slot {
     /// `lazyview_view_refresh_failures` (see [`Self::publish_stats`] and src/stats.rs): a view
     /// whose refresh fails on every attempt stays `ready`, so this is its alert signal (O-02).
     refresh_failures: u32,
+    /// The `LAZYVIEW_TEST_PANIC_VIEW` hook's counters for this view: how many times each op (indexed
+    /// by [`crate::config::TestPanicOp::index`]) has been asked, and how many of those calls the
+    /// hook panicked in. Only [`Engine::test_panic_take`] reads them, and only when the hook is
+    /// armed: an op runs once per flush per view, never per binlog event, and a run without the hook
+    /// leaves the array at zeroes it never touches.
+    test_panics: [(u32, u32); 5],
     /// Times this slot's whole-view read was refused by the XA pot in a row (review R-2'1 of the
     /// 2026-12-05 reconciliation, PR #588): the attempt number of the refusal's backoff, reset by the
     /// round whose read the pot admitted. It is NOT [`Self::refresh_failures`] and must not share that
@@ -1383,6 +1444,9 @@ struct Engine {
     flavor: Flavor,
     /// Source capabilities, detected from the flavor once at connect.
     caps: SourceCaps,
+    /// How the source matches FROM names, case included (its `lower_case_table_names` and
+    /// `caps.cte_names_fold_case`, read once at connect): every definition is analyzed with it.
+    names: crate::dialect::NameCase,
     /// The server's `VERSION()` (the source's planning rules read it, see `refuse_for_source`).
     server_version: String,
     /// C-01 (#7): the layouts this server logs a row image in (`source::image_layouts` of
@@ -1560,7 +1624,8 @@ struct Engine {
     /// The current transaction touched something besides our own metadata tables.
     txn_foreign: bool,
     /// #853: the current transaction touched a table any view reads (a routed row, the core's
-    /// consumer, a chained view's upstream table) or is a statement/PostgreSQL change item.
+    /// consumer, a chained view's upstream table), is a statement whose re-plan reaches a view
+    /// (`on_tables_changed`, #982), or is a PostgreSQL change item.
     /// `txn_foreign` alone says only "not my own bookkeeping named in MY schema", and with
     /// several instances on one server that is the other instance's bookkeeping too: every save
     /// it wrote re-armed this engine's own save, and each save made the source busy for the

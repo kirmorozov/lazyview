@@ -757,8 +757,9 @@ async fn kill_abandoned(base: &str, db: &str, needle: &str) -> Result<usize> {
             continue;
         };
         // `KILL`, not `KILL QUERY`: the client half of that session is already gone, so closing the
-        // whole session is the case's to do.
-        exec(&mut c, &format!("KILL {id}")).await?;
+        // whole session is the case's to do. If the server already ended it, 1094 still counts as
+        // cleared; every other KILL error remains a failure.
+        kill_session(&mut c, id).await?;
         ended += 1;
     }
     c.disconnect().await.ok();
@@ -2561,32 +2562,20 @@ async fn run_dumps(db: &Db, family: &[u64], family_hosts: &[String]) -> Result<V
         .collect())
 }
 
-/// Ends the run's own `Binlog Dump` sessions on the writer ([`run_dumps`]) and says what it did. A
-/// KILL the writer answers with "no such thread" is what this wants rather than a failure (the
-/// session can end on its own between the listing and the KILL) — what is refused is a KILL that
-/// failed on a session still listed.
+/// Ends the run's own `Binlog Dump` sessions on the writer ([`run_dumps`]) and says what it did.
+/// A session can end on its own between the listing and the KILL: [`kill_session`] treats only the
+/// server's 1094 (`ER_NO_SUCH_THREAD`) as that already-gone outcome and returns every other error.
 async fn end_engine_dumps(db: &Db, family: &[u64], family_hosts: &[String]) -> Result<Vec<String>> {
     let live = run_dumps(db, family, family_hosts).await?;
     let mut c = db.conn().await?;
     let mut notes = Vec::new();
     for (id, host) in live {
-        let r = exec(&mut c, &format!("KILL {id}")).await;
-        match r {
-            Ok(()) => notes.push(format!("ended the run's dump session {id} ({host})")),
-            Err(e) => {
-                let still = dump_sessions(db)
-                    .await?
-                    .into_iter()
-                    .any(|(other, _)| other == id);
-                ensure!(
-                    !still,
-                    "ending the engine's dump session {id} ({host}) failed and the writer still \
-                     lists it: {e:#}"
-                );
-                notes.push(format!(
-                    "the run's dump session {id} was already gone ({e:#})"
-                ));
-            }
+        if kill_session(&mut c, id).await? {
+            notes.push(format!("ended the run's dump session {id} ({host})"));
+        } else {
+            notes.push(format!(
+                "the run's dump session {id} was already gone (ER_NO_SUCH_THREAD)"
+            ));
         }
     }
     c.disconnect().await.ok();

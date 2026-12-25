@@ -113,7 +113,8 @@ impl SaveQuiet {
                 climbed < SAVE_STORM,
                 "engine {} keeps saving with nothing to apply: position_saves climbed \
                  {last}->{n} ({climbed} since the run settled) with no real work on the source — \
-                 each instance is answering the other's saves with a save of its own (#853)",
+                 something no view reads keeps arming its save: another instance's saves (#853) \
+                 or a neighbor's DDL (#982)",
                 self.labels[i],
             );
         }
@@ -129,11 +130,44 @@ impl SaveQuiet {
     }
 }
 
+/// A neighbor on the same server changing its own schema (#982): one DDL statement per poll of
+/// the shared wait, a table no view reads created and dropped in turn — what a neighbor
+/// deployment's setup and view builds (CREATE, RENAME, DROP) put in every engine's stream on a
+/// shared server.
+struct NeighborDdl {
+    conn: mysql_async::Conn,
+    created: bool,
+    statements: u64,
+}
+
+impl NeighborDdl {
+    async fn step(&mut self) -> Result<()> {
+        let stmt = if self.created {
+            "DROP TABLE aside"
+        } else {
+            "CREATE TABLE aside (id INT PRIMARY KEY)"
+        };
+        exec(&mut self.conn, stmt).await?;
+        self.created = !self.created;
+        self.statements += 1;
+        Ok(())
+    }
+}
+
 /// The wait of #853: every engine's `position_saves` stays flat for three whole persist periods
 /// of its own `LAZYVIEW_POSITION_PERSIST_MS` configuration. The shared bounded condition wait
 /// does the polling; a save storm fails fast with the original #853 message once an engine gains
 /// [`SAVE_STORM`] saves since the measured idle window began.
 async fn wait_saves_quiet(engines: &[&Engine]) -> Result<()> {
+    wait_saves_quiet_beside(engines, None).await.map(drop)
+}
+
+/// [`wait_saves_quiet`] while `neighbor` changes its schema once per poll, from the first poll of
+/// the lead-in to the last of the quiet window (#982). Returns how many statements it ran.
+async fn wait_saves_quiet_beside(
+    engines: &[&Engine],
+    neighbor: Option<NeighborDdl>,
+) -> Result<u64> {
     let period = engines
         .iter()
         .map(|e| e.cfg.position_persist_interval)
@@ -145,15 +179,23 @@ async fn wait_saves_quiet(engines: &[&Engine]) -> Result<()> {
     );
     let bound = period * QUIET_BOUND_PERIODS;
     let state = Arc::new(Mutex::new(SaveQuiet::new(engines)));
+    let neighbor = Arc::new(tokio::sync::Mutex::new(neighbor));
     wait_until(
         &format!("position_saves to stay flat for {QUIET_PERIODS} whole engine persist periods"),
         bound,
         || {
-            let state = Arc::clone(&state);
-            async move { state.lock().unwrap().poll() }
+            let (state, neighbor) = (Arc::clone(&state), Arc::clone(&neighbor));
+            async move {
+                if let Some(n) = neighbor.lock().await.as_mut() {
+                    n.step().await?;
+                }
+                state.lock().unwrap().poll()
+            }
         },
     )
-    .await
+    .await?;
+    let statements = neighbor.lock().await.as_ref().map_or(0, |n| n.statements);
+    Ok(statements)
 }
 
 /// One schema, two instances of one lazyview deployment (different `LAZYVIEW_INSTANCE_ID`s).
@@ -309,4 +351,175 @@ fn reg_two_deployments_one_server_quiet_when_idle() {
             Ok(())
         },
     )
+}
+
+/// #982: an idle engine beside a neighbor that changes its own schema. Every statement on the
+/// server is in this engine's stream. #901's design (#853) arms the save from a statement only
+/// when its re-plan reaches a view, and leaves a position that moved over anything else to the
+/// idle cadence; the merged arm stayed unconditional, so a neighbor's DDL made an idle engine save
+/// once per persist interval for as long as it ran. The two shapes above went red that way
+/// whenever they shared a server and one's idle window met the other's setup or view builds. Here
+/// the neighbor's DDL runs through the whole idle window, one statement per poll, on a table no
+/// view reads, in a schema of its own.
+#[test]
+fn reg_idle_engine_quiet_beside_neighbor_ddl() {
+    scenario(
+        "reg_idle_engine_quiet_beside_neighbor_ddl",
+        |ctx| async move {
+            let specs = [ViewSpec::new(
+                "r_idle",
+                Kind::Incremental,
+                "SELECT id, grp FROM entities",
+            )];
+            let (db, mut a) = setup_views(
+                &ctx,
+                "reg_982_idle",
+                IDLE_DDL,
+                &specs,
+                &[("LAZYVIEW_POSITION_PERSIST_MS", PERSIST_MS)],
+            )
+            .await?;
+            let side = ctx.new_db("reg_982_side").await?;
+            let mut src = db.conn().await?;
+            let mut neighbor = NeighborDdl {
+                conn: side.conn().await?,
+                created: false,
+                statements: 0,
+            };
+            // The engine reads the neighbor's statements: it applies past one before the window
+            // opens, and past every one after it closes.
+            neighbor.step().await?;
+            a.wait_caught_up(&mut src, t_catchup()).await?;
+            let n = wait_saves_quiet_beside(&[&a], Some(neighbor)).await?;
+            a.wait_caught_up(&mut src, t_catchup()).await?;
+            ctx.log(format!(
+                "the neighbor changed its schema {n} times in the idle window; the engine applied \
+                 every statement and saved for none"
+            ));
+            a.stop().await?;
+            Ok(())
+        },
+    )
+}
+
+/// An unread neighbor DDL is replayed after a crash without arming a save or changing a view.
+/// The view-read UPDATE before it establishes a known saved position and resets the idle cadence;
+/// the two neighbor statements then prove both the first read and the restart's re-read are quiet.
+#[test]
+fn reg_idle_neighbor_ddl_resume_is_idempotent() {
+    scenario("reg_idle_neighbor_ddl_resume", |ctx| async move {
+        let specs = [ViewSpec::new(
+            "r_idle",
+            Kind::Incremental,
+            "SELECT id, grp FROM entities",
+        )];
+        let ov = [("LAZYVIEW_POSITION_PERSIST_MS", "1000")];
+        let (db, mut a) = setup_views(&ctx, "reg_idle_resume", IDLE_DDL, &specs, &ov).await?;
+        let side = ctx.new_db("reg_idle_resume_side").await?;
+        let mut src = db.conn().await?;
+        let mut side_c = side.conn().await?;
+
+        // A real view-read write makes the next save due now. Wait for that save, not for a
+        // fixed window, and let its tail drain before measuring the unread DDL.
+        exec(&mut src, "UPDATE entities SET grp = grp + 1 WHERE id = 10").await?;
+        a.wait_caught_up(&mut src, t_catchup()).await?;
+        let saved_mark = server_position(&mut src).await?;
+        wait_until(
+            "the view-read save before the neighbor DDL",
+            t_catchup(),
+            || {
+                let (db, mark) = (&db, saved_mark.clone());
+                async move { Ok(soakchaos::saved_position(db).await? >= mark) }
+            },
+        )
+        .await?;
+        wait_saves_quiet(&[&a]).await?;
+        let before_rows: Vec<(i64, i64)> =
+            typed_rows(&mut src, "SELECT id, grp FROM r_idle ORDER BY id").await?;
+        let saves0 = a.snapshot().position_saves;
+        let saved0 = soakchaos::saved_position(&db).await?;
+
+        exec(&mut side_c, "CREATE TABLE aside (id INT PRIMARY KEY)").await?;
+        let ddl_at = server_position(&mut side_c).await?;
+        // Applied is the condition for the first read; it is deliberately not a saved-position
+        // wait. The unread DDL must leave both the row and the save counter where they were.
+        a.wait_applied(&ddl_at, t_catchup()).await?;
+        let saves1 = a.snapshot().position_saves;
+        let saved1 = soakchaos::saved_position(&db).await?;
+        ensure!(
+            saved1 < ddl_at,
+            "the unread DDL was saved before the crash: saved {saved1}, DDL {ddl_at}"
+        );
+        ensure!(
+            saves1 == saves0,
+            "the unread DDL armed a position save: {saves0} -> {saves1}"
+        );
+        a.crash().await?;
+        let saved_crash = soakchaos::saved_position(&db).await?;
+        ensure!(
+            saved_crash < ddl_at,
+            "the crash saved past the unread DDL: saved {saved_crash}, DDL {ddl_at}"
+        );
+
+        // The restart resumes from saved_crash, so reaching ddl_at proves that it re-read the
+        // neighbor's CREATE. A second unread DROP checks the same rule in the new process.
+        let mut b = ctx.start_engine(&db, &ov)?;
+        b.wait_applied(&ddl_at, t_catchup()).await?;
+        let saves_restart = b.snapshot().position_saves;
+        let saved_restart = soakchaos::saved_position(&db).await?;
+        ensure!(
+            saved_restart < ddl_at,
+            "the restarted read of the unread DDL armed a save: saved {saved_restart}, \
+             DDL {ddl_at}"
+        );
+        exec(&mut side_c, "DROP TABLE aside").await?;
+        let ddl2_at = server_position(&mut side_c).await?;
+        b.wait_applied(&ddl2_at, t_catchup()).await?;
+        let saves2 = b.snapshot().position_saves;
+        let saved2 = soakchaos::saved_position(&db).await?;
+        ensure!(
+            saves2 == saves_restart,
+            "the restarted unread DDL armed a position save: {saves_restart} -> {saves2}"
+        );
+        ensure!(
+            saved2 < ddl2_at,
+            "the restarted unread DROP was saved: saved {saved2}, DDL {ddl2_at}"
+        );
+
+        wait_ready(&mut src, &mut b, &["r_idle"], t_ready()).await?;
+        verify(&ctx, &mut b, &db, &specs, "after unread DDL replay").await?;
+        let after_rows: Vec<(i64, i64)> =
+            typed_rows(&mut src, "SELECT id, grp FROM r_idle ORDER BY id").await?;
+        ensure!(
+            after_rows == before_rows,
+            "the neighbor DDL changed the view: before {before_rows:?}, after {after_rows:?}"
+        );
+        ensure!(
+            b.snapshot().full_rebuilds == 0,
+            "the unread DDL replay rebuilt a view: {}",
+            b.snapshot().full_rebuilds
+        );
+        let log = std::fs::read_to_string(&b.log_path)?;
+        ensure!(
+            log.contains("resuming existing materialized table"),
+            "the restart did not resume the existing view; log:\n{log}"
+        );
+        let bad: Vec<&str> = log
+            .lines()
+            .filter(|line| {
+                line.split_whitespace()
+                    .any(|field| field == "WARN" || field == "ERROR")
+            })
+            .collect();
+        ensure!(
+            bad.is_empty(),
+            "WARN/ERROR after the restart: {bad:?}\n{log}"
+        );
+        ctx.log(format!(
+            "unread DDL replay: saves {saves0}->{saves1} before crash, {saves_restart}->{saves2} \
+             after restart; saved {saved0} < {ddl_at}; view rows unchanged"
+        ));
+        b.stop().await?;
+        Ok(())
+    })
 }

@@ -7,6 +7,7 @@
 //! Cost: nothing per binlog row here (the engine calls the core itself); per flush, one hop query per hop
 //! and chunk of missed link values, then the refresh their ids need.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -293,6 +294,8 @@ impl Dedup {
     /// report; its whole-view debt keeps the two bounds above, since the fill is what pays it and
     /// only a fill that has not landed by the deadline ends the wait.
     pub fn lag_overflow(&self, kept: usize, behind_for: Duration, debt: LagDebt) -> LagAction {
+        #[cfg(test)]
+        crate::metrics::work::lag_overflow_ask();
         let over = kept > self.lag.target_bytes || behind_for >= self.lag.hold_max;
         match (self.lag.arm, debt, over) {
             // The drop arm answers a KEY debt with the refresh at once: waiting for the byte
@@ -972,10 +975,16 @@ impl Dedup {
         self.core.commit(at, true, now);
     }
 
-    pub fn pinned(&self, def_id: u64) -> Option<Position> {
+    /// The oldest position this definition pins, borrowed from the core for stats hand-overs.
+    pub fn pinned_ref(&self, def_id: u64) -> Option<Cow<'_, Position>> {
         self.entries
             .get(&def_id)
-            .and_then(|e| self.core.pinned(e.target))
+            .and_then(|e| self.core.pinned_ref(e.target))
+            .map(Cow::Borrowed)
+    }
+
+    pub fn pinned(&self, def_id: u64) -> Option<Position> {
+        self.pinned_ref(def_id).map(Cow::into_owned)
     }
 
     pub fn pending(&self, def_id: u64) -> u64 {
@@ -1049,6 +1058,19 @@ impl Dedup {
     /// may answer with a different spelling than the item queried (`= 'ABC'` finds 'abc '),
     /// while `complete` groups the pairs by the item's link with Rust equality — an unlabeled
     /// row would name the answered spelling, leaving the item's entry cached empty.
+    ///
+    /// Cost (guard R3): once per link chunk passed by `hop_statements` (one per hop/chunk in a
+    /// dedup flush, never per binlog event), L = `links.len()` is bounded by that chunk in the
+    /// production caller. The numeric checks walk L tuples and their plan-time partner width P.
+    /// The single-column integer arm collects, sorts and deduplicates a Vec<i64> of at most L
+    /// entries (O(L log L) sorting); the other numeric arm clones at most L tuples. Then
+    /// `UnitChunk::filter` walks those keys and allocates filter text and parameter/value vectors
+    /// bounded by L*P and their datum widths (integer runs may inline literals and bind none).
+    /// `with_keys`/`branch` grows SQL text bounded by the fixed hop template plus that filter.
+    /// The non-numeric arm instead visits L links, cloning one tuple and building one filter per
+    /// link, so its SQL/params are O(L*(S+P)) with S the fixed labelled template. It issues no
+    /// query; `hop_statements` returns one statement per chunk and the engine executes one source
+    /// query per returned statement.
     pub fn hop_sql(hop: &Hop, links: &[Tuple]) -> (String, Vec<mysql_async::Value>) {
         if links
             .iter()
@@ -1069,7 +1091,7 @@ impl Dedup {
                 UnitChunk::Keys(links.to_vec())
             };
             let (f, params) = chunk.filter(&hop.partner);
-            return (format!("{} AND {f}", hop.select), params);
+            return (hop.select.with_keys(&f), params);
         }
         let mut sql = String::new();
         let mut params = Vec::new();
@@ -1078,10 +1100,7 @@ impl Dedup {
                 sql.push_str(" UNION ALL ");
             }
             let (f, p) = UnitChunk::Keys(vec![l.clone()]).filter(&hop.partner);
-            sql.push_str(&format!(
-                "SELECT {i} AS `__lnk`, `t{i}`.* FROM ({} AND ({f})) AS `t{i}`",
-                hop.select
-            ));
+            hop.labelled.branch(&mut sql, i, &f, |_| 1);
             params.extend(p);
         }
         (sql, params)
@@ -1089,6 +1108,14 @@ impl Dedup {
 
     /// The statements that resolve `links`: at most `chunk` links per statement, one statement per
     /// chunk of one hop, in hop order.
+    ///
+    /// Cost (guard R3): once per dedup flush job, this groups the job's hop links by hop and
+    /// clones each tuple into `by_hop`, then walks each hop's list in chunks of at most
+    /// `chunk.max(1)`. In the engine caller the input batch and `chunk` are bounded by
+    /// query_chunk (the core schedule sets chunk_items = query_chunk.max(1)); the map and all
+    /// emitted links/SQL/params vectors are therefore bounded by that batch and plan-time tuple
+    /// width, with each statement additionally bounded by `chunk`. It issues no query;
+    /// `hop_lookups` executes one source query per returned statement.
     ///
     /// Building them here and running them in the engine (rather than running them here, on a
     /// connection the caller hands in) is what lets a hop lookup carry the read endpoint's cancel:
@@ -2285,8 +2312,14 @@ mod tests {
         assert!(dirty.holds.is_empty() && hops.is_empty());
     }
 
+    /// Every hop statement is sent with exactly its own parameters: a parameter-free one (integer
+    /// links, inlined) has no placeholder, and each `?` of the others is bound. The hop tree adds
+    /// no slot of its own, so the count is the key filter's.
     #[test]
     fn hop_sql_appends_the_partner_filter() {
+        let bound = |sql: &str, params: &[mysql_async::Value]| {
+            assert_eq!(sql.matches('?').count(), params.len(), "{sql} {params:?}");
+        };
         let p = plan(ONE_HOP);
         let hop = match &AccessPlan::of(&p).occurrences[1].path {
             Path::Hop(h) => h.clone(),
@@ -2295,7 +2328,8 @@ mod tests {
         let links: Vec<Tuple> = [1i64, 2, 3, 4, 9].into_iter().map(link).collect();
         let (sql, params) = Dedup::hop_sql(&hop, &links);
         let (f, fp) = UnitChunk::Ints(vec![1, 2, 3, 4, 9]).filter(&hop.partner);
-        assert_eq!(sql, format!("{} AND {f}", hop.select));
+        assert_eq!(sql, hop.select.with_keys(&f));
+        bound(&sql, &params);
         assert!(f.contains("BETWEEN 1 AND 4"), "{f}");
         assert!(params.is_empty() && fp.is_empty(), "{params:?} {fp:?}");
         // A two-part link renders `IN ((?,?))` with 2 parameters.
@@ -2307,6 +2341,7 @@ mod tests {
         let (sql2, params2) = Dedup::hop_sql(&hop2, &two);
         assert!(sql2.ends_with("IN ((?,?))"), "{sql2}");
         assert_eq!(params2.len(), 2);
+        bound(&sql2, &params2);
         // A text link is answered per branch, labeled with the link's index: the column's
         // collation may answer a different spelling, and `complete` groups by the item's bytes.
         let hop3 = Hop {
@@ -2324,7 +2359,8 @@ mod tests {
             "{sql3}"
         );
         assert_eq!(params3.len(), 2, "{params3:?}"); // one bound parameter per branch
-                                                     // An all-numeric multi-column link keeps the single unlabeled statement.
+        bound(&sql3, &params3);
+        // An all-numeric multi-column link keeps the single unlabeled statement.
         assert!(!sql2.contains("__lnk"), "{sql2}");
     }
 
