@@ -69,6 +69,10 @@ pub(crate) fn caps() -> SourceCaps {
         // releases [`crate::source::MEASURED_BASE_ONLY`] measures leave them out, and the reader
         // reads such an image through its map.
         generated_in_image: false,
+        // A CTE name matches as a table alias does: exactly with lower_case_table_names=0
+        // (measured on 8.4 and 9.7, #980), whatever its case otherwise (that is the server's
+        // `lower_case_table_names`, read at connect, not this flag).
+        cte_names_fold_case: false,
         // Set by the connect probe, never here.
         gtid: false,
     }
@@ -280,7 +284,8 @@ pub(crate) enum CommitStep {
 /// own ([`commit`]), both through `src/fence.rs` — this file is that file's only caller
 /// (Percona reaches it through here; per issue #57 it must never reach PostgreSQL). The caches
 /// ([`crate::source::FenceState`]) belong to the engine; the WARN texts name the caller's
-/// `fallback` wait. `Err` is a transient connection failure (the caller heals and retries); a
+/// `fallback` wait, and a failed probe's error is handed back as it is (`probe_failed`) for the
+/// caller to word. `Err` is a transient connection failure (the caller heals and retries); a
 /// ruled-out fence caches why and answers [`CommitStep::RuledOut`].
 ///
 /// Cost (per fence attempt, i.e. per flush): one query (commit) with the probe cached, or four
@@ -315,9 +320,7 @@ pub(crate) async fn commit_order(
                     return Err(e);
                 }
                 state.commit_order = Some(false);
-                report.fence_warn = Some(format!(
-                    "commit fence unavailable ({e:#}); {fallback}, which is not exact under load. Fix: run `lazyview setup` with the setup account"
-                ));
+                report.probe_failed = Some(e);
             }
         }
     }

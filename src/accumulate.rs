@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+use crate::analyze::follow::{derive_cols, Derivation};
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
 use crate::binlog::ImageMap;
 use crate::cascade::{self, Readable};
@@ -61,6 +62,16 @@ impl UnitSet {
     pub fn extend(&mut self, other: UnitSet) {
         self.ints.union_with(other.ints);
         self.keys.extend(other.keys);
+    }
+
+    /// [`Self::extend`] from a set that stays where it is: a key is copied only if it is new here.
+    pub fn extend_from(&mut self, other: &UnitSet) {
+        self.ints.union_from(&other.ints);
+        for k in &other.keys {
+            if !self.keys.contains(k) {
+                self.keys.insert(k.clone());
+            }
+        }
     }
 
     pub fn contains(&self, key: &[Datum]) -> bool {
@@ -642,6 +653,16 @@ pub fn extend_partial(into: &mut Vec<UnitSet>, from: Vec<UnitSet>) {
     }
 }
 
+/// [`extend_partial`] from sets that stay where they are ([`UnitSet::extend_from`]).
+pub fn extend_partial_from(into: &mut Vec<UnitSet>, from: &[UnitSet]) {
+    if into.len() < from.len() {
+        into.resize_with(from.len(), UnitSet::default);
+    }
+    for (mine, theirs) in into.iter_mut().zip(from) {
+        mine.extend_from(theirs);
+    }
+}
+
 /// Outcome of feeding one row change into one view.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Fed {
@@ -933,22 +954,6 @@ fn derivable(t: &crate::catalog::TableInfo, c: usize, m: &ImageMap) -> bool {
     })
 }
 
-/// The base columns, in catalog order, whose values give the values of `cols` of `t`: each
-/// column of `cols` that is not generated, and each column a generated one of `cols` reads. The
-/// feed buffers an image at these ([`buffer_derived`]) and the refresh binds them in the same
-/// order ([`Derivation`]). Duplicate-free by construction; no allocation.
-pub(crate) fn derive_cols<'a>(
-    t: &'a crate::catalog::TableInfo,
-    cols: &'a [usize],
-) -> impl Iterator<Item = usize> + 'a {
-    (0..t.columns.len()).filter(move |&k| {
-        cols.iter().any(|&c| match &t.columns[c].generated {
-            None => c == k,
-            Some(g) => g.deps.as_ref().is_some_and(|d| d.contains(&k)),
-        })
-    })
-}
-
 /// Where the rows a derivation site buffers go once the refresh has computed them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeriveSink {
@@ -958,145 +963,30 @@ pub(crate) enum DeriveSink {
     Images(usize),
 }
 
-/// Derivation site `site` of `plan` (see [`ViewDirty::derive`]): the table, the columns whose
-/// values the site computes, and where they go. Alias `a` is site `a`: its unit columns or,
-/// without them, its image columns. Cascade `ci` is site `aliases.len() + ci`: the parent's
-/// unit columns (`CascadeRoute::unit_from_parent`). `None`: no such site.
+/// Derivation site `site` of `plan` (see [`ViewDirty::derive`], [`ViewPlan::site`]) and where its
+/// values go. `None`: no such site.
 pub(crate) fn derive_site(
     plan: &ViewPlan,
     site: usize,
 ) -> Option<(&crate::catalog::TableInfo, &[usize], DeriveSink)> {
-    match plan.aliases.get(site) {
-        Some(a) => Some(match &a.direct_unit {
-            Some(cols) => (&*a.table, cols.as_slice(), DeriveSink::Units),
-            None => (&*a.table, a.image_cols.as_slice(), DeriveSink::Images(site)),
-        }),
-        None => {
-            let c = plan.cascades.get(site - plan.aliases.len())?;
-            Some((
-                &*c.parent,
-                c.unit_from_parent.as_deref()?,
-                DeriveSink::Units,
-            ))
-        }
-    }
-}
-
-/// The derived table's alias in a [`Derivation`] statement.
-const DERIVE_ALIAS: &str = "_lv_d";
-
-/// The statement that computes the values of some columns of a table (the targets) from rows
-/// of their base values ([`derive_cols`]): `SELECT <targets> FROM (SELECT ? AS b1, ... UNION ALL
-/// SELECT ?, ...) AS _lv_d`. A generated target is its expression over the bound base values,
-/// converted to the column's type by the inliner's exactness rule
-/// ([`crate::analyze::virtual_expansion`]: the conversion the server applies when it stores the
-/// value); every other target is its bound value. No table is read: one round trip per chunk of
-/// rows, on the source, which evaluates the expression as it did when it stored the column. R2
-/// repeats a one-row parameter table; `derive_pending` consumes the answers as sets, so that
-/// duplicate row does not change the result.
-#[derive(Debug)]
-pub(crate) struct Derivation {
-    /// `SELECT <targets> FROM (SELECT `
-    head: String,
-    /// The first row's placeholders, named after the base columns.
-    first: String,
-    /// The placeholders of every further row.
-    rest: String,
-    /// The bound base columns, in order: what each buffered row holds.
-    pub(crate) cols: Vec<usize>,
+    let (t, cols) = plan.site(site)?;
+    let sink = match plan.aliases.get(site) {
+        Some(a) if a.direct_unit.is_none() => DeriveSink::Images(site),
+        _ => DeriveSink::Units,
+    };
+    Some((t, cols, sink))
 }
 
 impl Derivation {
-    /// The derivation of `targets` of `t`. `Err`: why a target cannot be computed exactly from
-    /// base values (its expression reads another generated column, or the inliner has no exact
-    /// conversion for it) — setup refuses such a plan ([`derive_refusal`]).
-    pub(crate) fn of(
-        t: &crate::catalog::TableInfo,
-        targets: &[usize],
-        family: crate::dialect::Family,
-    ) -> std::result::Result<Derivation, String> {
-        use crate::analyze::quote_ident;
-        let alias = quote_ident(DERIVE_ALIAS);
-        let mut exprs = Vec::with_capacity(targets.len());
-        for &c in targets {
-            let col = &t.columns[c];
-            let Some(g) = &col.generated else {
-                exprs.push(format!("{alias}.{}", quote_ident(&col.name)));
-                continue;
-            };
-            if let Some(&k) = g
-                .deps
-                .iter()
-                .flatten()
-                .find(|&&k| t.columns.get(k).is_none_or(|x| x.generated.is_some()))
-            {
-                return Err(format!(
-                    "its expression reads the generated column `{}`, which the images leave out too",
-                    t.columns.get(k).map_or("?", |x| x.name.as_str())
-                ));
-            }
-            // The inliner words its reasons for the VIRTUAL columns it serves; the rule is the
-            // same for a STORED one.
-            let e = crate::analyze::virtual_expansion(DERIVE_ALIAS, t, c, family)
-                .map_err(|r| r.replacen("VIRTUAL generated column", "generated column", 1))?;
-            exprs.push(e.to_string());
-        }
-        let cols: Vec<usize> = derive_cols(t, targets).collect();
-        // A constant expression reads no column: one literal stands for each row.
-        let (first, rest) = if cols.is_empty() {
-            ("1 AS `_lv_r`".to_string(), "1".to_string())
-        } else {
-            (
-                cols.iter()
-                    .map(|&k| {
-                        let c = &t.columns[k];
-                        format!("{} AS {}", c.param, quote_ident(&c.name))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                cols.iter()
-                    .map(|&k| t.columns[k].param.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-        };
-        Ok(Derivation {
-            head: format!("SELECT {} FROM (SELECT ", exprs.join(", ")),
-            first,
-            rest,
-            cols,
-        })
-    }
-
-    /// The statement for `n` (>= 1) rows. A one-row chunk is emitted twice (R2). The outer
-    /// SELECT does not deduplicate, but its production consumer inserts each returned key into
-    /// a set, so the duplicate is harmless; this statement has no COUNT/SUM that could count it.
-    ///
-    /// Cost: once per derive chunk, not per row event. This allocates the SQL string and appends
-    /// one row per requested row (at least two); it issues no query.
-    pub(crate) fn sql(&self, n: usize) -> String {
-        let rows = n.max(2);
-        let mut s = String::with_capacity(
-            self.head.len() + self.first.len() + rows * (self.rest.len() + 18) + 16,
-        );
-        s.push_str(&self.head);
-        s.push_str(&self.first);
-        for _ in 1..rows {
-            s.push_str(" UNION ALL SELECT ");
-            s.push_str(&self.rest);
-        }
-        s.push_str(") AS ");
-        s.push_str(&crate::analyze::quote_ident(DERIVE_ALIAS));
-        s
-    }
-
     /// The parameters of `rows` (each the values at [`Self::cols`]), as each column's
     /// placeholder takes them ([`crate::catalog::Column::bind`]). A one-row chunk is bound twice,
     /// matching [`Self::sql`].
     ///
-    /// Cost: once per derive chunk, not per row event. This builds the parameter Vec and binds
-    /// each key/column once, except that a one-key chunk is bound twice; value conversion keeps
-    /// its existing allocation cost, and no query is issued here.
+    /// Cost (guard R3): once per derive chunk, the iterator walks r rows and C = `self.cols.len()`
+    /// plan-time columns, binding each key/column once, except that a one-key chunk is bound twice
+    /// into the collected parameter Vec. `Column::bind` allocates once per value, so work and
+    /// allocations are O(r*C); the caller bounds r by per = (MAX_FILTER_PARAMS / C.max(1)).clamp(1,
+    /// query_chunk), and no query is issued here.
     pub(crate) fn params<'k>(
         &self,
         t: &crate::catalog::TableInfo,
@@ -7309,10 +7199,13 @@ mod tests {
             "{sql}"
         );
         let row: Key = vec![Datum::Int(3)].into();
-        assert_eq!(
-            dv.params(t, std::iter::once(&row)),
-            vec![Value::Int(3), Value::Int(3)]
-        );
+        let params = dv.params(t, std::iter::once(&row));
+        assert_eq!(params, vec![Value::Int(3), Value::Int(3)]);
+        // Every placeholder of the statement is bound, at one row and at several.
+        assert_eq!(sql.matches('?').count(), params.len(), "{sql}");
+        let rows: Vec<Key> = (1..=3).map(|i| vec![Datum::Int(i)].into()).collect();
+        let (sql3, params3) = (dv.sql(rows.len()), dv.params(t, rows.iter()));
+        assert_eq!(sql3.matches('?').count(), params3.len(), "{sql3}");
     }
 
     /// C-01 (#7), option 2 for a lookup alias: a STORED membership column (`ON t.s = u.id`) no

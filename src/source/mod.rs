@@ -869,6 +869,14 @@ pub struct SourceCaps {
     /// generated column before 18, and after 18 (which made `VIRTUAL` the default) only `STORED`
     /// ones on request, so its images carry none (`crate::pgsrc::preflight`).
     pub generated_in_image: bool,
+    /// A single-part FROM name matches a CTE name whatever its case, even on a server whose table
+    /// names and aliases are case-sensitive (`lower_case_table_names=0`): measured on MariaDB
+    /// 10.6 / 10.11 / 11.4, where `WITH Orders AS (…) SELECT id FROM orders` reads the CTE. The
+    /// MySQL family answers `false` (MySQL 8.4 / 9.7 read the base table `orders` there: CTE
+    /// names follow the aliases' rule), and so does PostgreSQL, which compares names after
+    /// folding. The analyzer's name rule ([`crate::dialect::NameCase`]) is built from this and
+    /// the server's `lower_case_table_names` once at connect.
+    pub cte_names_fold_case: bool,
 }
 
 impl From<bool> for SourceCaps {
@@ -1074,6 +1082,9 @@ pub(crate) struct FenceState {
 pub(crate) struct FenceReport {
     /// A WARN to log once per process (the fence ruled out; the engine's `warn_fence`).
     pub(crate) fence_warn: Option<String>,
+    /// The fence probe's own error (the fence ruled out): host-neutral, so the engine words it and
+    /// adds its own fix before it logs it.
+    pub(crate) probe_failed: Option<anyhow::Error>,
 }
 
 /// Transient: this connection, or the server, is going away — repeat an idempotent call.
@@ -1197,6 +1208,9 @@ pub fn is_undecodable(e: &anyhow::Error) -> bool {
 pub struct ServerInfo {
     pub flavor: Flavor,
     pub version: String,
+    /// `@@lower_case_table_names` (0: table names and aliases are case-sensitive), which decides
+    /// with the flavor's caps how the analyzer matches FROM names ([`crate::dialect::NameCase`]).
+    pub lower_case_table_names: u32,
 }
 
 /// One decoded stream item. Row data stays undecoded until

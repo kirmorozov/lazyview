@@ -878,6 +878,19 @@ src/lib.rs                               base lts
 # `cells` is one a shard rebalance or a filter has to move deliberately rather than drop by accident —
 # the difference between a regression that outlives its author's shard table and one that quietly
 # stops running.
+#
+# The five XA writer tests of #575 (soak_xa_: the retried XAER_DUPID collision, the same collision
+# under an id a live session still holds, the mid-XA crash, the writer-start sweep, and the privilege
+# contract that provisions it) are a `soak` leg, not the binary's `* cells` default: no cell runs the
+# soak binary (the two bounded soaks are the soak-pr job's steps by name), and the third step of that
+# job — ci.yml "soak XA writer legs (#575)" — is where the XA privilege contract is pinned on the
+# live server. Measured on the grid's own images (`tmp/lv-worker-fix-575-gate-probe.sh`): MySQL from
+# 8.0.29 gates `XA RECOVER` on the dynamic XA_RECOVER_ADMIN and refuses with `ERROR 1401 (XAE03):
+# XAER_RMERR`, while MariaDB 10.11.20 answers it even with RELOAD *and* SUPER revoked — so the
+# privilege leg claims no gate for MariaDB instead of implying one. There the sweep test SKIPS and
+# the privilege test FAILS by name when the account lacks it, and the step's
+# LAZYVIEW_TEST_STRICT=soak_xa_ (#407) turns that skip red, so a provisioning change that drops the
+# privilege can never read green.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -898,6 +911,7 @@ chaos_recovery      m3_connection_crash_mid_flush                   chaos
 chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
 soak                soak_source_pause                               soak
+soak                soak_xa_                                        soak
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
