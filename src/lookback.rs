@@ -511,9 +511,12 @@ impl Lookback {
 
     /// Remembers the new `images` of `aliases`, looked up against a state in which every visible
     /// change is before `until`; `from` is the replay position of the oldest change among them.
-    /// A non-empty remember is O(K + log H): K keys are counted once, and the heap push sifts up
-    /// in O(log H), where H is the number of held entries before the push. Keys already held by
-    /// another entry reuse the same `Arc`, so the aggregate stores no second key payload.
+    /// Cost: `I = images.len()` is the plan's alias count, fixed by `ViewPlan::aliases` and the
+    /// per-alias image vector supplied by `Engine::lookups`. A non-empty remember is expected
+    /// O(I + K + log H) work and O(I + K) amortized allocations: I alias slots are initialized,
+    /// K keys are counted and inserted into the maintained chunks, and the heap push sifts up in
+    /// O(log H), where H is the number of held entries before the push. Keys already held by
+    /// another entry reuse the same `Arc`, so no second key payload is stored.
     pub fn remember(
         &mut self,
         until: Position,
@@ -524,27 +527,24 @@ impl Lookback {
         // Same-plan alias validity is the caller's invariant: every alias indexes `images`.
         debug_assert!(aliases.iter().all(|&a| a < images.len()));
         let mut kept = vec![KeySet::default(); images.len()];
+        let mut non_empty = false;
         for &a in aliases {
+            #[cfg(test)]
+            work::visit(1);
             kept[a] = images[a].clone();
+            non_empty |= !kept[a].is_empty();
         }
-        if kept.iter().any(|s| !s.is_empty()) {
-            self.counts.resize_with(kept.len(), KeyCounts::default);
+        if non_empty {
+            self.aggregates.resize_with(kept.len(), HeldImages::default);
             let mut shared = vec![SharedKeySet::default(); kept.len()];
             for (a, set) in kept.iter().enumerate() {
+                #[cfg(test)]
+                work::visit(1);
                 for key in set {
-                    if let Some(existing) = self.counts[a]
-                        .get_key_value(key)
-                        .map(|(existing, _)| existing.clone())
-                    {
-                        *self.counts[a]
-                            .get_mut(&existing)
-                            .expect("the existing key has a count") += 1;
-                        shared[a].insert(existing);
-                    } else {
-                        let shared_key = Arc::new(key.clone());
-                        self.counts[a].insert(shared_key.clone(), 1);
-                        shared[a].insert(shared_key);
-                    }
+                    #[cfg(test)]
+                    work::visit(1);
+                    let shared_key = self.aggregates[a].insert_key(key);
+                    shared[a].insert(shared_key);
                 }
             }
             self.held.push(Reverse(Held {
@@ -559,9 +559,12 @@ impl Lookback {
     /// change they could see has been combined with them. Only expired entries are removed; the
     /// first retained entry (or the empty heap) is the one final frontier check.
     ///
-    /// Cost: with H held entries, K expired entries and E keys in those entries, the initial
-    /// `peek` is O(1). If K = 0, that is the whole prune; otherwise each of the K pops sifts down
-    /// in O(log H), and the E count updates are O(E), plus the O(1) final frontier check.
+    /// Cost: `I = self.aggregates.len()` is the plan's alias count, fixed by `ViewPlan::aliases`
+    /// for this version. With H held entries, K expired entries and E keys in those entries, the
+    /// initial `peek` is O(1). Each of the K pops sifts down in O(log H), each expired entry scans
+    /// its I alias slots, and each of the E keys gets an expected-O(1) aggregate update. Thus the
+    /// expected work is O(K log H + K*I + E), with O(E) amortized allocations for the reusable
+    /// free lists; an unexpired prune has only the O(1) frontier check.
     pub fn prune(&mut self, read: &Position) {
         while let Some(h) = self.held.peek() {
             if h.0.until > *read {
@@ -571,20 +574,15 @@ impl Lookback {
                 unreachable!("the frontier was just present")
             };
             for (a, set) in expired.0.images.iter().enumerate() {
-                let counts = &mut self.counts[a];
+                #[cfg(test)]
+                work::visit(1);
+                let aggregate = &mut self.aggregates[a];
                 for key in set {
-                    // A key can occur in several held entries. Remove its map entry only when
-                    // the last containing entry expires, not when the first one does.
-                    let remove = counts
-                        .get_mut(key)
-                        .map(|count| {
-                            *count -= 1;
-                            *count == 0
-                        })
-                        .unwrap_or(false);
-                    if remove {
-                        counts.remove(key);
-                    }
+                    #[cfg(test)]
+                    work::visit(1);
+                    // A key can occur in several held entries. Its aggregate node is removed only
+                    // when the last containing entry expires, not when the first one does.
+                    aggregate.remove(key);
                 }
             }
         }
@@ -608,10 +606,11 @@ impl Lookback {
 
     /// Adds `other`'s entries (a new target joined the live version). This runs once per build
     /// swap: incoming entries are counted into this aggregate and their keys are canonicalized
-    /// to the destination's existing `Arc`s where possible.
+    /// to the destination's existing `Arc`s where possible. The chunk invariants are maintained
+    /// by the same insertion path as `remember`.
     pub fn extend(&mut self, other: Lookback) {
-        let aliases = self.counts.len().max(other.counts.len());
-        self.counts.resize_with(aliases, KeyCounts::default);
+        let aliases = self.aggregates.len().max(other.aggregates.len());
+        self.aggregates.resize_with(aliases, HeldImages::default);
         for Reverse(Held {
             until,
             from,
@@ -621,14 +620,7 @@ impl Lookback {
             let mut shared = vec![SharedKeySet::default(); images.len()];
             for (a, set) in images.into_iter().enumerate() {
                 for key in set {
-                    let existing = self.counts[a]
-                        .get_key_value(&key)
-                        .map(|(existing, _)| existing.clone());
-                    let shared_key = existing.unwrap_or(key);
-                    self.counts[a]
-                        .entry(shared_key.clone())
-                        .and_modify(|count| *count += 1)
-                        .or_insert(1);
+                    let shared_key = self.aggregates[a].insert_shared(key);
                     shared[a].insert(shared_key);
                 }
             }
@@ -641,9 +633,8 @@ impl Lookback {
     }
 }
 
-/// Test-only counts of heap ordering comparisons and fresh-key visits in `combinations`.
-/// Each counter is per test thread, so the two sizes can be checked without timing or sharing a
-/// global counter.
+/// Test-only counts of heap comparisons and key visits on the measured paths. Each counter is
+/// per test thread, so the two sizes can be checked without timing or sharing a global counter.
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
@@ -651,6 +642,7 @@ pub(crate) mod work {
     thread_local! {
         static COMPARISONS: Cell<u64> = const { Cell::new(0) };
         static VISITS: Cell<u64> = const { Cell::new(0) };
+        static HELD_VISITS: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn compare() {
@@ -661,12 +653,20 @@ pub(crate) mod work {
         VISITS.with(|v| v.set(v.get() + n));
     }
 
+    pub(crate) fn held_visit(n: u64) {
+        HELD_VISITS.with(|v| v.set(v.get() + n));
+    }
+
     pub(crate) fn take() -> u64 {
         COMPARISONS.with(|v| v.replace(0))
     }
 
     pub(crate) fn take_visits() -> u64 {
         VISITS.with(|v| v.replace(0))
+    }
+
+    pub(crate) fn take_held_visits() -> u64 {
+        HELD_VISITS.with(|v| v.replace(0))
     }
 }
 
@@ -690,6 +690,26 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    fn assert_aggregate_invariants(lb: &Lookback) {
+        for aggregate in &lb.aggregates {
+            let mut total = 0;
+            for (position, &chunk_id) in aggregate.active.iter().enumerate() {
+                let chunk = aggregate.chunks[chunk_id].as_ref().unwrap();
+                if position + 1 < aggregate.active.len() {
+                    assert_eq!(chunk.nodes.len(), aggregate.chunk_size);
+                }
+                assert!(chunk.nodes.len() <= aggregate.chunk_size);
+                for (index, &node_id) in chunk.nodes.iter().enumerate() {
+                    let node = aggregate.nodes[node_id].as_ref().unwrap();
+                    assert_eq!(node.chunk, chunk_id);
+                    assert_eq!(node.index, index);
+                }
+                total += chunk.nodes.len();
+            }
+            assert_eq!(total, aggregate.counts.len());
+        }
     }
 
     #[test]
@@ -776,6 +796,52 @@ mod tests {
         );
     }
 
+    fn alias_heap_with(n: usize) -> Lookback {
+        let mut lb = Lookback::default();
+        for k in (0..n).rev() {
+            lb.remember(
+                pos(k as u64 + 1),
+                pos(k as u64),
+                &[0, 2],
+                &imgs(&[&[k as i64], &[], &[]]),
+            );
+        }
+        work::take();
+        work::take_visits();
+        work::take_held_visits();
+        lb
+    }
+
+    /// The alias-sized part of remember/prune is counted as well as the key work. I=3, A=2,
+    /// K=2 for remember and K=32 expired entries with E=32 keys for prune at both heap sizes.
+    #[test]
+    fn remember_and_prune_count_alias_and_key_work_at_two_sizes() {
+        let mut remembered = [0; 2];
+        let mut pruned = [0; 2];
+        for (i, n) in [1_000usize, 10_000].into_iter().enumerate() {
+            let mut lb = alias_heap_with(n);
+            work::take_visits();
+            lb.remember(
+                pos(0),
+                pos(0),
+                &[0, 2],
+                &imgs(&[&[n as i64], &[], &[(n + 1) as i64]]),
+            );
+            remembered[i] = work::take_visits();
+            assert_eq!(remembered[i], 2 + 3 + 2, "A + I + K at H={n}");
+
+            let mut lb = alias_heap_with(n);
+            work::take_visits();
+            lb.prune(&pos(32));
+            pruned[i] = work::take_visits();
+            assert_eq!(pruned[i], 32 * 3 + 32, "K*I + E at H={n}");
+            assert_eq!(lb.key_count(), n - 32);
+            println!("H={n}: remember visits={}; prune visits={}", remembered[i], pruned[i]);
+        }
+        assert_eq!(remembered[0], remembered[1]);
+        assert_eq!(pruned[0], pruned[1]);
+    }
+
     /// `extend` can interleave two independently ordered sequences; expiry must still find every
     /// expired entry without relying on the concatenation order.
     #[test]
@@ -804,6 +870,7 @@ mod tests {
         lb.remember(pos(200), pos(20), &[0], &imgs(&[&[7]]));
         lb.prune(&pos(100));
         assert_eq!(lb.key_count(), 1);
+        assert_aggregate_invariants(&lb);
 
         let empty = imgs(&[&[]]);
         assert_eq!(lb.combinations(&[0], &empty).sets().count(), 0);
@@ -813,12 +880,11 @@ mod tests {
             assert_eq!(c.all[0].len(), 2);
             let seven = Key::from([Datum::Int(7)]);
             let eight = Key::from([Datum::Int(8)]);
-            assert_eq!(
-                c.all[0].iter().filter(|key| *key == &seven).count(),
-                1,
-                "the shared key must occur once while one entry remains"
+            assert!(
+                c.all[0].contains(&seven),
+                "the shared key must survive while one entry remains"
             );
-            assert_eq!(c.all[0].iter().filter(|key| *key == &eight).count(), 1);
+            assert!(c.all[0].contains(&eight));
         }
 
         lb.prune(&pos(200));
@@ -826,7 +892,55 @@ mod tests {
         let c = lb.combinations(&[0], &fresh);
         assert_eq!(c.all[0].len(), 1);
         let seven = Key::from([Datum::Int(7)]);
-        assert_eq!(c.all[0].iter().filter(|key| *key == &seven).count(), 0);
+        assert!(!c.all[0].contains(&seven));
+    }
+
+    #[test]
+    fn held_chunks_stay_packed_across_expiry_and_reuse() {
+        let mut lb = Lookback::default();
+        // A small test chunk size exercises compaction and free-list reuse without a large fixture.
+        lb.aggregates.push(HeldImages::new(4));
+        for k in (0..20).rev() {
+            lb.remember(
+                pos(k as u64 + 1),
+                pos(k as u64),
+                &[0],
+                &imgs(&[&[k]]),
+            );
+        }
+        assert_aggregate_invariants(&lb);
+        lb.prune(&pos(7));
+        assert_aggregate_invariants(&lb);
+        assert_eq!(lb.key_count(), 13);
+
+        let fresh = imgs(&[&[100]]);
+        let c = lb.combinations(&[0], &fresh);
+        assert_eq!(c.all[0].len(), 14);
+        for k in 0..20 {
+            let key = Key::from([Datum::Int(k)]);
+            assert_eq!(c.all[0].contains(&key), k >= 7, "key {k} after first prune");
+        }
+        drop(c);
+
+        for k in 20..25 {
+            lb.remember(
+                pos(100 + k as u64),
+                pos(100 + k as u64),
+                &[0],
+                &imgs(&[&[k]]),
+            );
+            assert_aggregate_invariants(&lb);
+        }
+        lb.prune(&pos(15));
+        assert_aggregate_invariants(&lb);
+        assert_eq!(lb.key_count(), 9);
+        let c = lb.combinations(&[0], &fresh);
+        assert_eq!(c.all[0].len(), 10);
+        for k in 0..25 {
+            let key = Key::from([Datum::Int(k)]);
+            let retained = (16..20).contains(&k) || (20..25).contains(&k);
+            assert_eq!(c.all[0].contains(&key), retained, "key {k} after second prune");
+        }
     }
 
     /// The measured call sees the same fresh input at both window sizes. Setup, including the

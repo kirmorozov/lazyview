@@ -7,7 +7,7 @@ use crate::engine::connect::{server_code, server_gone, ReadTimedOut, SourceConne
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
-use crate::lookback::Lookback;
+use crate::lookback::{HeldImages, Lookback};
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
 use crate::mv::Layout;
@@ -1056,35 +1056,45 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     Ok(())
 }
 
-/// The key source accepted by a combination lookup. Both an ordinary fresh `KeySet` and the
-/// borrowed fresh-plus-remembered view from `Lookback` provide the same key references; collecting
-/// them is the existing `LookupRun` setup allocation, not a copy of the remembered window.
+/// The key source accepted by a combination lookup. A fresh `KeySet` has no held side; an
+/// `AllImages` borrows this refresh's fresh set and the lookback's maintained held chunks. No
+/// implementation collects the fresh-plus-remembered union.
 pub(super) trait LookupImages {
-    fn keys(&self) -> Vec<&Key>;
+    fn fresh_keys(&self) -> Option<&KeySet>;
+    fn held_images(&self) -> Option<&crate::lookback::HeldImages>;
 }
 
 impl LookupImages for KeySet {
-    fn keys(&self) -> Vec<&Key> {
-        self.iter().collect()
+    fn fresh_keys(&self) -> Option<&KeySet> {
+        Some(self)
+    }
+
+    fn held_images(&self) -> Option<&crate::lookback::HeldImages> {
+        None
     }
 }
 
 impl LookupImages for crate::lookback::AllImages<'_> {
-    fn keys(&self) -> Vec<&Key> {
-        self.iter().collect()
+    fn fresh_keys(&self) -> Option<&KeySet> {
+        crate::lookback::AllImages::fresh(self)
+    }
+
+    fn held_images(&self) -> Option<&crate::lookback::HeldImages> {
+        crate::lookback::AllImages::held(self)
     }
 }
 
 /// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk
 /// of images per alias, from the shared [`LookupRun`] (see [`Engine::lookup`]).
 ///
-/// Cost (guard R3): per flush/lookup run, setup walks P parts and their K input keys and the
-/// iterator emits one statement per combination of chunk indexes. It allocates the run's part,
-/// key and column vectors plus each statement's SQL/parameter vectors and each returned row key;
-/// it issues one source query per returned statement. P and the plan-time column counts bound the
-/// setup; each statement count is the product of ceil(K_i/per_i), with per_i clamped by
-/// query_chunk and MAX_FILTER_PARAMS/(P*columns_i), and each walk is bounded by those input-key
-/// counts and chunk/plan-time sizes.
+/// Cost (guard R3): per flush/lookup run, setup walks P parts, K fresh-only keys and C plan-time
+/// columns; held chunk counts are O(1) arithmetic and no held window is copied. It allocates the
+/// run's part, fresh-key and column vectors plus each statement's SQL/parameter vectors and each
+/// returned row key, and issues one source query per returned statement. The statement count is
+/// the product of the part chunk counts, with per_i clamped by query_chunk and
+/// MAX_FILTER_PARAMS/(P*columns_i). If correctness requires a fresh alias to be paired with every
+/// held image of another alias, that necessary O(U/per) statement work is proved in PR #1001's
+/// body; it is not a per-refresh union walk or allocation.
 pub(super) async fn lookup<R: Reads + ?Sized, I: LookupImages>(
     r: &mut R,
     plan: &ViewPlan,
@@ -1143,13 +1153,59 @@ pub(super) fn name_lookup_chunks<'a>(
     out
 }
 
-/// One alias of a combination lookup: its keys and the chunk bound of its statement.
+/// One alias of a combination lookup. Only fresh-only keys are collected; held keys stay in the
+/// lookback's precomputed chunks and are borrowed by reference.
 struct LookupPart<'a> {
     alias: usize,
-    keys: Vec<&'a Key>,
+    fresh: Vec<&'a Key>,
+    held: Option<&'a HeldImages>,
+    fresh_chunks: usize,
+    held_chunks: usize,
     per: usize,
     /// The image columns, which bind the keys' values ([`crate::catalog::Column::bind`]).
     cols: Vec<&'a crate::catalog::Column>,
+}
+
+enum LookupChunk<'a> {
+    Fresh(&'a [&'a Key]),
+    Held(crate::lookback::HeldChunk<'a>),
+}
+
+impl LookupChunk<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Fresh(keys) => keys.len(),
+            Self::Held(chunk) => chunk.len(),
+        }
+    }
+
+    fn for_each_key(&self, mut f: impl FnMut(&Key)) {
+        match self {
+            Self::Fresh(keys) => {
+                for key in keys.iter() {
+                    f(key);
+                }
+            }
+            Self::Held(chunk) => chunk.for_each(f),
+        }
+    }
+}
+
+impl LookupPart<'_> {
+    fn len(&self) -> usize {
+        self.fresh_chunks + self.held_chunks
+    }
+
+    fn chunk(&self, index: usize) -> LookupChunk<'_> {
+        if index < self.fresh_chunks {
+            let start = index * self.per;
+            let end = (start + self.per).min(self.fresh.len());
+            LookupChunk::Fresh(&self.fresh[start..end])
+        } else {
+            let held = self.held.expect("a held chunk index has a held aggregate");
+            LookupChunk::Held(held.chunk(self.per, index - self.fresh_chunks))
+        }
+    }
 }
 
 /// The combination lookup of [`Engine::lookup`]: the statements of a run, one per combination of
@@ -1175,11 +1231,12 @@ impl<'a> LookupRun<'a> {
     /// One part per alias of `parts`. An alias whose image columns name no membership column
     /// cannot be looked up at all, which is the refusal both readers made identically.
     ///
-    /// Cost (guard R3): once per lookup run, this walks P parts, K input keys and C plan-time
-    /// image columns, allocating the subs/key-reference/column-reference vectors and the counts
-    /// and at vectors (O(P + K + C) entries); it issues no query. P, K and C are bounded by the
-    /// plan aliases, changed KeySets and plan columns; per is computed from query_chunk and
-    /// MAX_FILTER_PARAMS/(P*C_i), so the subsequent walks are bounded by those sizes and chunks.
+    /// Cost (guard R3): once per lookup run, this walks P parts, only the K fresh-only input
+    /// keys, and C plan-time image columns. Held chunk counts are O(1) arithmetic on the
+    /// maintained aggregate; neither the held window nor a whole-union Vec is walked or allocated.
+    /// Setup is expected O(P + K + C) work and O(P + K + C) allocations. P and C are plan-fixed,
+    /// K is this refresh's fresh work, and `per` is bounded by query_chunk and
+    /// MAX_FILTER_PARAMS/(P*C_i). The run issues no query.
     pub(super) fn new<I: LookupImages>(
         plan: &'a ViewPlan,
         parts: &[(usize, &'a I)],
@@ -1198,14 +1255,33 @@ impl<'a> LookupRun<'a> {
                     a.table.name
                 );
             }
+            let per = (MAX_FILTER_PARAMS / (parts.len() * cols.len())).clamp(1, query_chunk);
+            let held = images.held_images();
+            let fresh: Vec<&Key> = images
+                .fresh_keys()
+                .map(|set| {
+                    set.iter()
+                        .filter(|key| {
+                            #[cfg(test)]
+                            crate::lookback::work::visit(1);
+                            held.is_none_or(|held| !held.contains(*key))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let fresh_chunks = fresh.len().div_ceil(per);
+            let held_chunks = held.map_or(0, |held| held.chunk_count(per));
             subs.push(LookupPart {
                 alias,
-                keys: images.keys(),
-                per: (MAX_FILTER_PARAMS / (parts.len() * cols.len())).clamp(1, query_chunk),
+                fresh,
+                held,
+                fresh_chunks,
+                held_chunks,
+                per,
                 cols,
             });
         }
-        let counts: Vec<usize> = subs.iter().map(|p| p.keys.len().div_ceil(p.per)).collect();
+        let counts: Vec<usize> = subs.iter().map(|p| p.len()).collect();
         let at = vec![0usize; subs.len()];
         Ok(Self {
             plan,
@@ -1219,19 +1295,22 @@ impl<'a> LookupRun<'a> {
     /// The statement of the odometer's current position and its parameters. Each value as its
     /// column's placeholder takes it (bytes as hex text, #394).
     ///
-    /// Cost (guard R3): once per emitted chunk, this builds P slice/set entries and then does
-    /// `Lookup::fill`'s O(P*Q + S) work; P is the plan alias count, Q the changed set, and S the
-    /// fixed printed statement. Parameter binding visits each key/column in the chunk, repeating a
-    /// one-row chunk when `fill` repeated its derived row. The chunks/set/order vectors, SQL string
-    /// and params vector are bounded by P, the plan-time column count, query_chunk and
-    /// MAX_FILTER_PARAMS. It issues no query itself; the iterator caller executes one source query
-    /// for this statement.
+    /// Cost (guard R3): once per emitted statement, this builds P borrowed chunk/set entries and
+    /// then does `Lookup::fill`'s O(P*Q + S) work; P is the plan alias count, Q the chunk sizes,
+    /// and S the fixed printed statement. Parameter binding visits only the keys in those P
+    /// bounded chunks, repeating a one-row chunk when `fill` repeated its derived row. The
+    /// chunks/set/order vectors, SQL string and params vector are bounded by P, the plan-time
+    /// column count, query_chunk and MAX_FILTER_PARAMS. Held chunks are sliced by reference, not
+    /// copied. It issues no query itself; the iterator caller executes one source query for this
+    /// statement. The number of statements is the product of the part chunk counts; when a fresh
+    /// side must be paired with every held image of another alias, that product is the necessary
+    /// O(U/per) work proved in the PR body, not a setup walk.
     fn statement(&self) -> (String, Vec<Value>) {
-        let chunks: Vec<&[&Key]> = self
+        let chunks: Vec<LookupChunk<'_>> = self
             .parts
             .iter()
             .zip(&self.at)
-            .map(|(p, &i)| &p.keys[i * p.per..((i + 1) * p.per).min(p.keys.len())])
+            .map(|(p, &i)| p.chunk(i))
             .collect();
         let set: Vec<(usize, usize)> = self
             .parts
@@ -1240,15 +1319,13 @@ impl<'a> LookupRun<'a> {
             .map(|(p, chunk)| (p.alias, chunk.len()))
             .collect();
         let (sql, order) = self.plan.sql.lookup.fill(&set);
-        let params: Vec<Value> = order
-            .iter()
-            .flat_map(|&k| {
-                let cols = &self.parts[k].cols;
-                chunks[k]
-                    .iter()
-                    .flat_map(move |key| key.iter().zip(cols).map(|(d, c)| c.bind(d)))
-            })
-            .collect();
+        let mut params = Vec::new();
+        for &k in &order {
+            let cols = &self.parts[k].cols;
+            chunks[k].for_each_key(|key| {
+                params.extend(key.iter().zip(cols.iter()).map(|(d, c)| c.bind(d)));
+            });
+        }
         (sql, params)
     }
 
@@ -1292,6 +1369,7 @@ impl Iterator for LookupRun<'_> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::lookback::work;
 
     /// Counted at N and 10N pending keys: the reusable chunk is the only key Vec, and its live
     /// capacity stays at most `per` at both sizes. Every key is visited exactly once.
@@ -1369,5 +1447,73 @@ pub(super) mod tests {
         assert!(note_read_ask(&streak, &Ok::<(), anyhow::Error>(()))
             .recovery
             .is_none());
+    }
+
+    /// Lookup setup sees the same fresh input at both held-window sizes. Only fresh keys are
+    /// visited and allocated; held chunk counts are arithmetic and held binding is not run here.
+    #[test]
+    fn lookup_setup_work_and_allocations_do_not_grow_with_held_window() {
+        let p = crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.kind_id, COUNT(*) AS n FROM items i \
+             JOIN owners o ON o.id = i.owner_id JOIN item_links l ON l.parent_id = o.id \
+             GROUP BY i.kind_id",
+        );
+        let plain: Vec<usize> = plain_lookups(&p)
+            .filter(|&a| !p.aliases[a].image_cols.is_empty())
+            .collect();
+        assert!(plain.len() >= 2, "the fixture needs two plain lookup aliases");
+        let (a, b) = (plain[0], plain[1]);
+        let key = |i: i64| Key::from([Datum::Int(i)]);
+        let pos = |at: u64| Position {
+            file: "binlog.000001".into(),
+            pos: at,
+        };
+        let mut fresh_visits = [0; 2];
+        let mut held_visits = [0; 2];
+        let mut allocations = [0; 2];
+
+        for (i, n) in [1_000usize, 10_000].into_iter().enumerate() {
+            let mut lb = Lookback::default();
+            for k in (0..n).rev() {
+                let mut images = vec![KeySet::default(); p.aliases.len()];
+                images[b].insert(key(k as i64));
+                lb.remember(
+                    pos(k as u64 + 1),
+                    pos(k as u64),
+                    &[b],
+                    &images,
+                );
+            }
+            let mut fresh_images = vec![KeySet::default(); p.aliases.len()];
+            fresh_images[a].insert(key(n as i64));
+            let combos = lb.combinations(&plain, &fresh_images);
+            let parts: Vec<(usize, &crate::lookback::AllImages<'_>)> =
+                vec![(a, &combos.all[a]), (b, &combos.all[b])];
+
+            // Warm up outside both measured windows.
+            drop(LookupRun::new(&p, &parts, 1000).unwrap());
+            work::take_visits();
+            work::take_held_visits();
+            let (run, allocs) = crate::alloc_measure::count(|| {
+                std::hint::black_box(LookupRun::new(&p, &parts, 1000).unwrap())
+            });
+            fresh_visits[i] = work::take_visits();
+            held_visits[i] = work::take_held_visits();
+            allocations[i] = allocs;
+            assert_eq!(fresh_visits[i], 1, "only the fresh key is visited at H={n}");
+            assert_eq!(held_visits[i], 0, "setup must not walk held keys at H={n}");
+            assert!(run.counts[1] > 0, "the held side must remain in the run");
+            println!(
+                "H={n}: setup fresh visits={} held visits={} allocations={allocs} held chunks={}",
+                fresh_visits[i],
+                held_visits[i],
+                run.counts[1]
+            );
+            drop(run);
+        }
+        assert_eq!(fresh_visits[0], fresh_visits[1]);
+        assert_eq!(held_visits[0], held_visits[1]);
+        assert!(allocations[0] > 0, "the measurement must include setup");
+        assert_eq!(allocations[0], allocations[1]);
     }
 }
