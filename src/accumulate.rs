@@ -1590,6 +1590,10 @@ fn feed_mapped_cascade(
     // is issued here; the naming read and whole-view work are deferred to flush.
     // The route reads the parent's key, and nothing else of it — on the layout the image is in
     // ([`cascade::readable`]): a compacted parent image whose key has a slot is read, not charged.
+    // The transitive `expand` -> `replay_with_image` walk is bounded by the plan's alias/cascade
+    // lists and, at each visited route, the old/new FK buckets; it allocates only for returned
+    // kept rows and issues no SQL itself. Each route's bucket bounds its row work, rather than a
+    // whole-cache scan.
     let read =
         |r: RowImage<'_>| cascade::readable(&c.parent, r, image, c.parent_cols.iter().copied());
     let worst = read(b).max(after.map_or(Readable::Yes, read));

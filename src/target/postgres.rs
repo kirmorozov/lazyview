@@ -2194,6 +2194,12 @@ impl PgConn {
     /// `with-*` type feature either. Not `layout.read_list()` / `normalize`: those are the MySQL
     /// family's SQL (`UNIX_TIMESTAMP`, `src/mv.rs:269-282`). Called by `supervisor::write_once`
     /// on the op's [`PgConn`] from the write pool (T5.1).
+    /// Cost per call: one query; SQL/filter construction is O(layout.cols) plus O(chunk keys ×
+    /// unit columns) for `Some(chunk)`. The driver rows and rows-plus-output vectors allocate
+    /// O(rows × layout.cols) values, with optional text/Value allocations per cell; decoding is
+    /// O(rows × layout.cols) cell steps, plus the primary-key membership scan when present.
+    /// `Some(chunk)` bounds the filter keys by the chunk; `None` uses `WHERE TRUE` and has no row
+    /// bound.
     pub(crate) async fn read_old(
         &self,
         schema: &str,
@@ -2385,8 +2391,13 @@ impl PgConn {
     /// chunk of keys, or a pinned cascade child's presence column, selects. Every column comes
     /// back as `col::text` and [`cell_value`] decodes it, as in [`PgConn::read_old`], so the read
     /// needs no `with-*` type feature and the values are the ones `crate::mv` compares. One
-    /// statement per chunk of a lookup, never per row; the SQL text, the binds and the rows are
-    /// the allocation this read costs (the MySQL arm's own).
+    /// statement per chunk of a lookup, never per row. Cost per call: one SELECT DISTINCT query;
+    /// SQL/filter construction is O(layout.unit_pos) plus the supplied keys/names. The driver rows
+    /// and rows-plus-output vectors allocate O(rows × layout.unit_pos) values, with optional
+    /// text/Value allocations per cell; decoding is O(rows × layout.unit_pos) cell steps, plus the
+    /// primary-key membership scan when present. A Keys chunk bounds its filter keys by the chunk;
+    /// Presence has only its pinned value filter, and neither form caps the DISTINCT result rows
+    /// by a chunk. The SQL text, binds, driver rows and output are this read's allocations.
     pub(crate) async fn read_materialized(
         &self,
         schema: &str,
