@@ -171,6 +171,8 @@ fn each_call_resolves_in_its_own_lexical_scope() {
             "WITH sample AS (SELECT id, ts FROM other), c AS (SELECT id, date(ts) AS d FROM sample) SELECT id, d FROM c",
             Some(UNKNOWN),
         ),
+        // The same unqualified column in two base tables is ambiguous, not the first table's type.
+        ("SELECT id, date(ts) AS d FROM sample, other", Some(UNKNOWN)),
         ("SELECT id, date(ts) AS d FROM sample AS s(id, tsz, ts)", Some(UNKNOWN)),
     ] {
         let r = reason(sql, Family::Postgres);

@@ -43,10 +43,7 @@ pub(crate) trait CallTypes {
 /// look can add a refusal (a VIRTUAL column's inlined call, say) but never lift one.
 impl CallTypes for Scope<'_> {
     fn volatility(&self, f: &Function) -> Option<char> {
-        call_volatility(f, &|e| {
-            let (alias, column) = self.resolve(e)?;
-            column_type(&self.aliases[alias].1.columns[column])
-        })
+        call_volatility(f, &|e| resolved_column_type(self.aliases, self.names, e))
     }
 }
 
@@ -166,6 +163,34 @@ fn column_type(c: &Column) -> Option<&'static str> {
     }
 }
 
+/// Resolve a column only when the reference names one base-table column. In particular, an
+/// unqualified name present in two FROM items is ambiguous and stays Unknown rather than picking
+/// the first table as the existing flat planner does for its own planning purposes.
+fn resolved_column_type(
+    aliases: &[(String, Arc<TableInfo>)],
+    names: NameCase,
+    e: &Expr,
+) -> Option<&'static str> {
+    match e {
+        Expr::Nested(inner) => resolved_column_type(aliases, names, inner),
+        Expr::Identifier(id) => {
+            let name = ident_name(id);
+            let mut matches = aliases.iter().enumerate().filter_map(|(i, (_, table))| {
+                table.col_index(&name).map(|column| (i, column))
+            });
+            let (alias, column) = matches.next()?;
+            if matches.next().is_some() {
+                return None;
+            }
+            column_type(&aliases[alias].1.columns[column])
+        }
+        _ => {
+            let (alias, column) = Scope { aliases, names }.resolve(e)?;
+            column_type(&aliases[alias].1.columns[column])
+        }
+    }
+}
+
 /// The type an explicit cast or typed literal names, spelled as `format_type` answers it, for the
 /// types the measured overloads take.
 fn cast_type(t: &DataType) -> Option<&'static str> {
@@ -205,17 +230,13 @@ struct FromScope {
 
 impl FromScope {
     fn column_type(&self, e: &Expr) -> Option<&'static str> {
-        if self.opaque && matches!(e, Expr::Identifier(_)) {
-            return None;
+        match e {
+            Expr::Nested(inner) => self.column_type(inner),
+            Expr::Identifier(_) if self.opaque => None,
+            // A qualified reference resolves against the base aliases only: an opaque item's name
+            // (a CTE's included) matches none of them.
+            _ => resolved_column_type(&self.aliases, self.names, e),
         }
-        // A qualified reference resolves against the base aliases only: an opaque item's name
-        // (a CTE's included) matches none of them.
-        let (alias, column) = Scope {
-            aliases: &self.aliases,
-            names: self.names,
-        }
-        .resolve(e)?;
-        column_type(&self.aliases[alias].1.columns[column])
     }
 }
 
