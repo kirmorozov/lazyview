@@ -586,9 +586,9 @@ fn side_name(name: &str, suffix: &str) -> String {
 /// The quoted form of one identifier of one family. The MySQL family answers through the
 /// copyable dialect ([`mysql::quote_ident`](crate::dialect::mysql::quote_ident)), PostgreSQL
 /// through this module's own [`postgres::quote_ident`]. One dispatch per plan / per connect,
-/// never per row. The family-local renderers (this module, `crate::fence`,
-/// `crate::analyzer::rename`) fold into this seam when `dialect-call-sites` (#57) closes.
-#[allow(dead_code)] // only its own test calls it today; #57's fold-in is the planned first non-test caller
+/// never per row. `HandMade::wanted` calls this seam for carried index declarations; the
+/// family-local renderers (this module, `crate::fence`, `crate::analyzer::rename`) fold into it as
+/// their callers land.
 pub(crate) fn quote_ident(kind: Kind, id: &str) -> String {
     match kind {
         Kind::Mysql => crate::dialect::mysql::quote_ident(id),
