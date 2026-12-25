@@ -2084,6 +2084,25 @@ impl PgConn {
         Ok(comment.filter(|c| c.starts_with(MARKER_PREFIX)))
     }
 
+    /// The tables of `schema` whose comment starts with `prefix`: the ones lazyview marked as its
+    /// own ([`table_marker`](Self::table_marker) reads one of them).
+    pub(crate) async fn marked_tables(&self, schema: &str, prefix: &str) -> Result<Vec<String>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT c.relname::text FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') \
+                 AND pg_catalog.obj_description(c.oid, 'pg_class') LIKE $2",
+                &[&schema.to_string(), &format!("{prefix}%")],
+            )
+            .await
+            .with_context(|| format!("listing the marked tables of `{schema}`"))?;
+        rows.iter()
+            .map(|r| r.try_get::<_, String>(0).context("pg_class.relname"))
+            .collect()
+    }
+
     /// Drops and creates the shadow table of `name`, with the ownership marker as its comment,
     /// and returns its name (T3.4): the whole batch of [`create_table_sql`] - table, indexes,
     /// marker - as one simple query. There is no second attempt with the target's collations:
