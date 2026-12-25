@@ -46,7 +46,7 @@ impl Engine {
             }
         }
         let mut out = Refreshed::default();
-        for b in 0..branches.plans.len() {
+        for (b, branch) in branches.plans.iter().enumerate() {
             let has_work = dirty.branches.get(b).is_some_and(|d| !d.is_empty());
             if !has_work {
                 continue;
@@ -58,7 +58,7 @@ impl Engine {
                 bd.rebuild = false;
                 bd.all = true;
             }
-            let mut bp = branches.plans[b].clone();
+            let mut bp = branch.clone();
             bp.branches = None;
             bp.branch = Some(b);
             let bp = Arc::new(bp);

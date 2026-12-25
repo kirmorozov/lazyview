@@ -867,7 +867,7 @@ pub(super) mod tests {
     #[test]
     fn union_pending_counts_are_independent_at_two_sizes() {
         use crate::accumulate::dirty_work;
-        use crate::catalog::test_catalog::wide_catalog;
+        use crate::catalog::test_catalog::linked_catalog;
         use crate::datum::Datum;
         use std::hint::black_box;
 
@@ -876,12 +876,12 @@ pub(super) mod tests {
             let sql = format!(
                 "CREATE VIEW v AS {}",
                 (0..BRANCHES)
-                    .map(|i| format!("SELECT id FROM orders WHERE id > {i}"))
+                    .map(|i| format!("SELECT id FROM items WHERE id > {i}"))
                     .collect::<Vec<_>>()
                     .join(" UNION ALL ")
             );
             let def = crate::analyze::parse_definition(&sql).unwrap();
-            let plan = crate::analyze::plan(&def, "db", &wide_catalog()).unwrap();
+            let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
             assert!(plan.branches.is_some(), "{sql}");
             let mut dirty = ViewDirty::for_plan(&plan);
             dirty_work::take();
@@ -914,10 +914,10 @@ pub(super) mod tests {
         }
 
         let def = crate::analyze::parse_definition(
-            "CREATE VIEW v AS SELECT id FROM orders UNION ALL SELECT id FROM customers",
+            "CREATE VIEW v AS SELECT id FROM items UNION ALL SELECT id FROM kinds",
         )
         .unwrap();
-        let plan = crate::analyze::plan(&def, "db", &wide_catalog()).unwrap();
+        let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
         let mut dirty = ViewDirty::for_plan(&plan);
         for i in 0..10 {
             dirty.branch_mut(0, 0).mark(vec![Datum::Int(i)].into());

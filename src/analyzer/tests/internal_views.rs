@@ -474,6 +474,29 @@ fn join_syntax_normalized() {
     );
 }
 
+fn neutral_union_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    let mut cat = wide_catalog();
+    cat.extend([
+        table(
+            "items",
+            &[
+                ("id", "int"),
+                ("entity_id", "int"),
+                ("state", "varchar"),
+                ("amount", "decimal"),
+                ("name", "varchar"),
+            ],
+            &[0],
+        ),
+        table(
+            "entities",
+            &[("id", "int"), ("name", "varchar"), ("grp", "int")],
+            &[0],
+        ),
+    ]);
+    cat
+}
+
 /// UNION ALL: one plan per branch (names from the first branch); any other set operation is
 /// not split.
 #[test]
@@ -484,13 +507,13 @@ fn union_all_branch_plans() {
     };
     let go = |sql: &str| {
         let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-        super::analyze(&d, "db", &wide_catalog(), &opts).unwrap()
+        super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap()
     };
     let super::Outcome::Branches(b) = go(
-        "WITH paid AS (SELECT id, customer_id FROM orders WHERE status = 'paid') \
-         SELECT id, customer_id AS who, 'o' AS src FROM paid \
-         UNION ALL SELECT o.id, c.id, 'c' FROM orders o JOIN customers c ON c.id = o.customer_id \
-         UNION ALL (SELECT customer_id, COUNT(*), 'g' FROM orders GROUP BY customer_id)",
+        "WITH active_rows AS (SELECT id, entity_id FROM items WHERE state = 'active') \
+         SELECT id, entity_id AS who, 'i' AS src FROM active_rows \
+         UNION ALL SELECT i.id, e.id, 'e' FROM items i JOIN entities e ON e.id = i.entity_id \
+         UNION ALL (SELECT entity_id, COUNT(*), 'g' FROM items GROUP BY entity_id)",
     ) else {
         panic!("expected branch plans")
     };
@@ -501,12 +524,12 @@ fn union_all_branch_plans() {
     );
     assert_eq!(
         b.plans[1].clauses().projection,
-        ["`o`.id AS `id`", "`c`.id AS `who`", "'c' AS `src`"]
+        ["`i`.id AS `id`", "`e`.id AS `who`", "'e' AS `src`"]
     );
     assert!(b.probe_sql.contains("UNION ALL"), "{}", b.probe_sql);
     // Not a UNION ALL chain: planned as before.
     assert!(matches!(
-        go("SELECT id FROM orders UNION SELECT id FROM customers"),
+        go("SELECT id FROM items UNION SELECT id FROM entities"),
         super::Outcome::Plan(ViewPlan {
             mode: Mode::Full(_),
             ..
@@ -522,7 +545,8 @@ fn union_all_equivalent_formulations_keep_branch_semantics() {
     };
     let branches = |sql: &str| {
         let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-        let super::Outcome::Branches(b) = super::analyze(&d, "db", &wide_catalog(), &opts).unwrap()
+        let super::Outcome::Branches(b) =
+            super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap()
         else {
             panic!("expected branch plans for {sql}")
         };
@@ -531,18 +555,18 @@ fn union_all_equivalent_formulations_keep_branch_semantics() {
     let modes =
         |b: &crate::analyzer::Branches| b.plans.iter().map(|p| p.mode.clone()).collect::<Vec<_>>();
     let base = branches(
-        "SELECT o.id, o.customer_id FROM orders o WHERE o.status = 'paid' \
-         UNION ALL SELECT c.id AS id, c.id AS customer_id FROM customers c GROUP BY c.id",
+        "SELECT i.id, i.entity_id FROM items i WHERE i.state = 'active' \
+         UNION ALL SELECT e.id AS id, e.id AS entity_id FROM entities e GROUP BY e.id",
     );
     for sql in [
         // The CTE is inlined independently in each branch.
-        "WITH paid AS (SELECT id, customer_id FROM orders WHERE status = 'paid') \
-         SELECT id, customer_id FROM paid \
-         UNION ALL SELECT c.id AS id, c.id AS customer_id FROM customers c GROUP BY c.id",
+        "WITH active_rows AS (SELECT id, entity_id FROM items WHERE state = 'active') \
+         SELECT id, entity_id FROM active_rows \
+         UNION ALL SELECT e.id AS id, e.id AS entity_id FROM entities e GROUP BY e.id",
         // Alias renaming changes names, not the branch plans or their source tables.
-        "SELECT x.id AS renamed_id, x.customer_id AS renamed_customer FROM orders x \
-         WHERE x.status = 'paid' \
-         UNION ALL SELECT y.id AS renamed_id, y.id AS renamed_customer FROM customers y \
+        "SELECT x.id AS renamed_id, x.entity_id AS renamed_entity FROM items x \
+         WHERE x.state = 'active' \
+         UNION ALL SELECT y.id AS renamed_id, y.id AS renamed_entity FROM entities y \
          GROUP BY y.id",
     ] {
         let b = branches(sql);
@@ -559,14 +583,14 @@ fn union_all_equivalent_formulations_keep_branch_semantics() {
 
     // Join order, ON versus WHERE, and comma joins are equivalent branch formulations too.
     let join = branches(
-        "SELECT o.id AS order_id, c.id AS customer_id FROM orders o JOIN customers c ON c.id = o.customer_id \
-         UNION ALL SELECT o.id AS order_id, c.id AS customer_id FROM orders o JOIN customers c ON c.id = o.customer_id",
+        "SELECT i.id AS item_id, e.id AS entity_id FROM items i JOIN entities e ON e.id = i.entity_id \
+         UNION ALL SELECT i.id AS item_id, e.id AS entity_id FROM items i JOIN entities e ON e.id = i.entity_id",
     );
     for sql in [
-        "SELECT c.id AS customer_id, o.id AS order_id FROM customers c JOIN orders o ON o.customer_id = c.id \
-         UNION ALL SELECT c.id AS customer_id, o.id AS order_id FROM customers c JOIN orders o ON o.customer_id = c.id",
-        "SELECT o.id AS order_id, c.id AS customer_id FROM orders o, customers c WHERE c.id = o.customer_id \
-         UNION ALL SELECT o.id AS order_id, c.id AS customer_id FROM orders o, customers c WHERE c.id = o.customer_id",
+        "SELECT e.id AS entity_id, i.id AS item_id FROM entities e JOIN items i ON i.entity_id = e.id \
+         UNION ALL SELECT e.id AS entity_id, i.id AS item_id FROM entities e JOIN items i ON i.entity_id = e.id",
+        "SELECT i.id AS item_id, e.id AS entity_id FROM items i, entities e WHERE e.id = i.entity_id \
+         UNION ALL SELECT i.id AS item_id, e.id AS entity_id FROM items i, entities e WHERE e.id = i.entity_id",
     ] {
         let b = branches(sql);
         assert_eq!(b.plans.len(), join.plans.len(), "{sql}");
@@ -576,15 +600,15 @@ fn union_all_equivalent_formulations_keep_branch_semantics() {
     // A derived table either retains the same branch semantics after inlining or is refused for
     // the same derived-table reason when its alias is renamed.
     for sql in [
-        "SELECT d.id, d.customer_id FROM (SELECT id, customer_id FROM orders \
-         WHERE status = 'paid') d UNION ALL SELECT c.id AS id, c.id AS customer_id \
-         FROM customers c GROUP BY c.id",
-        "SELECT x.id, x.customer_id FROM (SELECT id, customer_id FROM orders \
-         WHERE status = 'paid') x UNION ALL SELECT c.id AS id, c.id AS customer_id \
-         FROM customers c GROUP BY c.id",
+        "SELECT d.id, d.entity_id FROM (SELECT id, entity_id FROM items \
+         WHERE state = 'active') d UNION ALL SELECT e.id AS id, e.id AS entity_id \
+         FROM entities e GROUP BY e.id",
+        "SELECT x.id, x.entity_id FROM (SELECT id, entity_id FROM items \
+         WHERE state = 'active') x UNION ALL SELECT e.id AS id, e.id AS entity_id \
+         FROM entities e GROUP BY e.id",
     ] {
         let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-        match super::analyze(&d, "db", &wide_catalog(), &opts).unwrap() {
+        match super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap() {
             super::Outcome::Branches(b) => {
                 assert_eq!(modes(&b), modes(&base), "{sql}");
                 assert_eq!(b.plans.len(), base.plans.len(), "{sql}");
@@ -724,11 +748,12 @@ fn union_all_keeps_a_deterministic_full_branch() {
         ..Default::default()
     };
     let d = parse_definition(
-        "CREATE VIEW v AS SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id \
-         UNION ALL SELECT customer_id, COUNT(*) FROM orders GROUP BY customer_id WITH ROLLUP",
+        "CREATE VIEW v AS SELECT entity_id, COUNT(*) FROM items GROUP BY entity_id \
+         UNION ALL SELECT entity_id, COUNT(*) FROM items GROUP BY entity_id WITH ROLLUP",
     )
     .unwrap();
-    let super::Outcome::Branches(b) = super::analyze(&d, "db", &wide_catalog(), &opts).unwrap()
+    let super::Outcome::Branches(b) =
+        super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap()
     else {
         panic!("expected branch plans, including a deterministic Full branch")
     };
@@ -752,11 +777,11 @@ fn union_all_does_not_make_a_nondeterministic_branch_incremental() {
         ..Default::default()
     };
     let d = parse_definition(
-        "CREATE VIEW v AS SELECT id FROM orders UNION ALL SELECT RAND() AS id FROM customers",
+        "CREATE VIEW v AS SELECT id FROM items UNION ALL SELECT RAND() AS id FROM entities",
     )
     .unwrap();
     assert!(matches!(
-        super::analyze(&d, "db", &wide_catalog(), &opts).unwrap(),
+        super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap(),
         super::Outcome::Plan(ViewPlan {
             mode: Mode::Full(_),
             ..

@@ -19,7 +19,7 @@
 //! The PostgreSQL leg prints one `PG-LEG` line per case that reached a real server
 //! (`common::pg::leg_ran`), the pin of `tests/indexes.rs`. The CI step `efficiency (postgres
 //! target)` of `integration-pg` (mysql84 next to pg17, `LAZYVIEW_TEST_REQUIRE_PG=1`,
-//! `LAZYVIEW_TEST_STRICT=efficiency_`) requires the six names by name and fails when that count is
+//! `LAZYVIEW_TEST_STRICT=efficiency_`) requires the nine names by name and fails when that count is
 //! zero, so the leg cannot pass vacuously — see [`both_families`] for the three shapes a run can
 //! take.
 
@@ -147,7 +147,7 @@ impl Leg {
 }
 
 /// The PostgreSQL target of this run, or `None` after a note (never a `SKIP` line: the ordinary
-/// `integration` cells run these six names too, and their skip guard of #285 reads a `SKIP` as a
+/// `integration` cells run these nine names too, and their skip guard of #285 reads a `SKIP` as a
 /// red with no allowlist — the same reason and the same wording as `tests/indexes.rs:1197`
 /// `pg_target_or_note`). Where the leg HAS its subject — the `integration-pg` step
 /// `efficiency (postgres target)`, which sets `LAZYVIEW_TEST_REQUIRE_PG=1` — a missing server
@@ -274,13 +274,13 @@ fn source_only_upstreams(specs: &[ViewSpec]) -> HashSet<String> {
 /// the source, the views move to the PostgreSQL target (except a chain's upstream, which the
 /// engine requires on the source — [`source_only_upstreams`]), and each leg that reaches a real
 /// server prints one `PG-LEG` line past libtest's capture (`common::pg::leg_ran`). So a run of one of the
-/// six names takes exactly one of three shapes, and only two of them are green:
+/// nine names takes exactly one of three shapes, and only two of them are green:
 ///
 /// * cells (no `LAZYVIEW_TEST_PG_DSNS`): MySQL leg for real, PostgreSQL leg prints the note of
 ///   [`pg_target_or_note`] — a note, not a `SKIP`, because the cells' skip guard reads a `SKIP` as
 ///   a red and this binary runs there for its MySQL proof;
 /// * `integration-pg` (`LAZYVIEW_TEST_PG_DSNS` + `LAZYVIEW_TEST_REQUIRE_PG=1`): both legs for real,
-///   six `PG-LEG` lines for the step to count;
+///   nine `PG-LEG` lines for the step to count;
 /// * a `LAZYVIEW_TEST_REQUIRE_PG=1` run with no server: a panic, never a pass.
 ///
 /// The corpus is the same on both legs (the same `ctx.sub_seed("seed")`), so the two deltas a run
@@ -307,7 +307,7 @@ where
     let pgdb = pg::new_pg_db(&server, &format!("{tag}_pg")).await?;
     // One PG-LEG line per case that reached a real PostgreSQL server: the pin of
     // tests/indexes.rs, and the count the CI step of this suite's PostgreSQL leg refuses zero of
-    // (it names the six of them, so a case whose target vanished cannot leave a green run).
+    // (it names the nine of them, so a case whose target vanished cannot leave a green run).
     pg::leg_ran(&ctx.test, "pg-target", &server);
     let r = match start_leg(
         ctx,
@@ -386,7 +386,7 @@ fn hammer_statements(order: i64, line_base: i64, pay_base: i64) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The six cases. Each is the body of one leg, run twice by `both_families`; the `#[test]` fn
+// The nine both-family cases. Each is the body of one leg, run twice by `both_families`; the `#[test]` fn
 // beside it is the setup both families share (views, sizes, engine overrides).
 // ---------------------------------------------------------------------------------------------
 
@@ -991,26 +991,39 @@ async fn full_refresh_cadence(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
     Ok(())
 }
 
+fn union_neutral_schema() -> [&'static str; 2] {
+    [
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, entity_id INT, state VARCHAR(16) NOT NULL, created_at DATETIME(6) NOT NULL)",
+        "CREATE TABLE entities (id INT PRIMARY KEY, grp INT, name VARCHAR(64) NOT NULL)",
+    ]
+}
+
 #[test]
 fn efficiency_union_all_branch_exact() {
     scenario("efficiency_union_all_branch_exact", |ctx| async move {
         let specs = vec![ViewSpec::new(
             "u_all",
             Kind::Incremental,
-            "SELECT o.id, o.customer_id FROM orders o WHERE o.status = 'paid' \
+            "SELECT i.id, i.entity_id FROM items i WHERE i.state = 'active' \
              UNION ALL \
-             SELECT c.id AS id, c.id AS customer_id FROM customers c GROUP BY c.id WITH ROLLUP \
+             SELECT e.id AS id, e.id AS entity_id FROM entities e GROUP BY e.id WITH ROLLUP \
              UNION ALL \
-             SELECT o.customer_id, COUNT(*) FROM orders o GROUP BY o.customer_id \
+             SELECT i.entity_id, COUNT(*) FROM items i GROUP BY i.entity_id \
              UNION ALL \
-             SELECT COUNT(*), MAX(o.id) FROM orders o",
+             SELECT COUNT(*), MAX(i.id) FROM items i",
         )];
+        let mut pre = union_neutral_schema().to_vec();
+        pre.extend([
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (980001, 1, 'active', '2024-01-01 00:00:00')",
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (980002, 1, 'idle', '2024-01-01 00:00:00')",
+            "INSERT INTO entities (id, grp, name) VALUES (980003, 1, 'initial entity')",
+        ]);
         both_families(
             &ctx,
             "union_all_branches",
             &specs,
             Sizes::tiny(),
-            &[],
+            &pre,
             &[
                 ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
                 ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
@@ -1022,9 +1035,9 @@ fn efficiency_union_all_branch_exact() {
     });
 }
 
-/// One UNION ALL with incremental, Full, grouped and Global branches. The orders table feeds
-/// three branches, the customers table feeds the Full branch, and two paid orders with one
-/// customer deliberately produce duplicate output rows across branches.
+/// One UNION ALL with incremental, Full, grouped and Global branches. The items table feeds
+/// three branches, the entities table feeds the Full branch, and two active items with one
+/// entity deliberately produce duplicate output rows across branches.
 async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
     leg.verify(&ctx, "initial UNION ALL build").await?;
     let mut c = leg.db.conn().await?;
@@ -1052,8 +1065,8 @@ async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> 
         &mut leg,
         &ctx,
         &[
-            "INSERT INTO orders (id, customer_id, status, created_at) VALUES (990001, 1, 'paid', '2024-01-01 00:00:00')",
-            "INSERT INTO customers (id, region_id, referrer_id, name) VALUES (990003, 1, 1, 'union full branch')",
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (990001, 1, 'active', '2024-01-01 00:00:00')",
+            "INSERT INTO entities (id, grp, name) VALUES (990003, 1, 'union full branch')",
         ],
         "insert on incremental, Full, grouped and Global branches",
     )
@@ -1063,8 +1076,8 @@ async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> 
         &mut leg,
         &ctx,
         &[
-            "UPDATE orders SET status = 'new', customer_id = 2 WHERE id = 990001",
-            "UPDATE customers SET name = 'changed full branch' WHERE id = 990003",
+            "UPDATE items SET state = 'idle', entity_id = 2 WHERE id = 990001",
+            "UPDATE entities SET name = 'changed full branch' WHERE id = 990003",
         ],
         "update keys on incremental, Full, grouped and Global branches",
     )
@@ -1074,9 +1087,9 @@ async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> 
         &mut leg,
         &ctx,
         &[
-            "UPDATE orders SET status = 'paid', customer_id = 1 WHERE id = 990001",
-            "INSERT INTO orders (id, customer_id, status, created_at) VALUES (990002, 1, 'paid', '2024-01-01 00:00:00')",
-            "UPDATE customers SET region_id = 2 WHERE id = 990003",
+            "UPDATE items SET state = 'active', entity_id = 1 WHERE id = 990001",
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (990002, 1, 'active', '2024-01-01 00:00:00')",
+            "UPDATE entities SET grp = 2 WHERE id = 990003",
         ],
         "duplicate rows across branches",
     )
@@ -1086,8 +1099,8 @@ async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> 
         &mut leg,
         &ctx,
         &[
-            "DELETE FROM orders WHERE id = 990001",
-            "DELETE FROM customers WHERE id = 990003",
+            "DELETE FROM items WHERE id = 990001",
+            "DELETE FROM entities WHERE id = 990003",
         ],
         "delete on incremental, Full, grouped and Global branches",
     )
@@ -1096,7 +1109,7 @@ async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> 
     union_all_step(
         &mut leg,
         &ctx,
-        &["DELETE FROM orders WHERE id = 990002"],
+        &["DELETE FROM items WHERE id = 990002"],
         "delete the duplicate branch row",
     )
     .await?;
@@ -1135,9 +1148,10 @@ fn efficiency_union_all_target_failure_retries_only_owed_keys() {
             let specs = vec![ViewSpec::new(
                 "u_retry",
                 Kind::Incremental,
-                "SELECT id FROM orders WHERE status = 'paid' UNION ALL SELECT id FROM customers",
+                "SELECT id FROM items WHERE state = 'active' UNION ALL SELECT id FROM entities",
             )];
-            let pre = ["INSERT INTO orders (id, customer_id, status, created_at) VALUES (990001, 1, 'paid', '2024-01-01 00:00:00')"];
+            let mut pre = union_neutral_schema().to_vec();
+            pre.push("INSERT INTO items (id, entity_id, state, created_at) VALUES (990001, 1, 'active', '2024-01-01 00:00:00')");
             let mut leg = start_leg(
                 &ctx,
                 "union_all_target_failure",
@@ -1158,7 +1172,7 @@ fn efficiency_union_all_target_failure_retries_only_owed_keys() {
              SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected union delete failure'",
             )
             .await?;
-            exec(&mut c, "UPDATE orders SET status = 'new' WHERE id = 990001").await?;
+            exec(&mut c, "UPDATE items SET state = 'idle' WHERE id = 990001").await?;
             let state_db = leg.db.clone();
             wait_until(
                 "the UNION branch target failure to be recorded",
@@ -1317,18 +1331,23 @@ fn efficiency_union_all_branch_cost() {
         let specs = vec![ViewSpec::new(
             "u_cost",
             Kind::Incremental,
-            "SELECT id FROM orders WHERE status = 'paid' \
+            "SELECT id FROM items WHERE state = 'active' \
              UNION ALL \
-             SELECT id FROM orders WHERE status = 'new' \
+             SELECT id FROM items WHERE state = 'idle' \
              UNION ALL \
-             SELECT name FROM customers",
+             SELECT name FROM entities",
         )];
+        let mut pre = union_neutral_schema().to_vec();
+        pre.extend([
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (981001, 1, 'active', '2024-01-01 00:00:00')",
+            "INSERT INTO entities (id, grp, name) VALUES (981003, 1, 'initial entity')",
+        ]);
         both_families(
             &ctx,
             "union_all_cost",
             &specs,
             Sizes::tiny(),
-            &[],
+            &pre,
             &[
                 ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
                 ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
@@ -1340,26 +1359,26 @@ fn efficiency_union_all_branch_cost() {
 }
 
 /// Cost is O(1) per branch that reads the changed table, not O(branches) for every event and
-/// never a whole-UNION fallback. The three branches are paid, new, and customers respectively;
+/// never a whole-UNION fallback. The three branches are active, idle, and entities respectively;
 /// the last branch also makes the union column a VARCHAR while the first two yield INTs.
-/// String constant filters are not in the planner's integer-only optimization, so an orders
-/// event dirties both order branches; a customers event dirties only its one branch.
+/// String constant filters are not in the planner's integer-only optimization, so an items
+/// event dirties both item branches; an entities event dirties only its one branch.
 async fn union_all_branch_cost_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
     leg.verify(&ctx, "initial UNION ALL cost build").await?;
     let cases = [
         (
-            "INSERT INTO orders (id, customer_id, status, created_at) VALUES (991001, 1, 'paid', '2024-01-01 00:00:00')",
-            "both order branches (string filters are not optimized)",
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (991001, 1, 'active', '2024-01-01 00:00:00')",
+            "both item branches (string filters are not optimized)",
             2,
         ),
         (
-            "UPDATE orders SET status = 'new' WHERE id = 991001",
-            "two branches after the status move",
+            "UPDATE items SET state = 'idle' WHERE id = 991001",
+            "two branches after the state move",
             2,
         ),
         (
-            "INSERT INTO customers (id, region_id, referrer_id, name) VALUES (991003, 1, 1, 'cost branch')",
-            "one customer branch",
+            "INSERT INTO entities (id, grp, name) VALUES (991003, 1, 'cost branch')",
+            "one entity branch",
             1,
         ),
     ];

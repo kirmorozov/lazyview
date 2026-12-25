@@ -1194,7 +1194,7 @@ impl Engine {
         let catch_up = !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty();
         if catch_up {
             let pending: Vec<String> = n.targets.clone();
-            if self.sup.is_some() {
+            if self.sup.is_some() && n.plan.branches.is_none() {
                 // N-03 (review work list #9): the apply goes to a task of its own, the way the
                 // build and the swap already did. It owns the buffer, the lookback and the
                 // layout, dials its own source and target sessions, and reports on the build
@@ -2899,13 +2899,19 @@ pub(super) async fn build_task(
             }
         }
         let mut seed_gap = Vec::new();
-        let cache = on_source(
-            &src_peer,
-            every,
-            m,
-            seed_cache(&mut src, &plan, &mut seed_gap),
-        )
-        .await?;
+        let cache = if plan.branches.is_some() {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+            // cache shared by differently shaped branch plans.
+            cascade::Cache::default()
+        } else {
+            on_source(
+                &src_peer,
+                every,
+                m,
+                seed_cache(&mut src, &plan, &mut seed_gap),
+            )
+            .await?
+        };
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();

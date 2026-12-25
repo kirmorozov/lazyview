@@ -923,9 +923,9 @@ impl ViewDirty {
         }
         let count = other.branches.len();
         self.ensure_branches(count);
-        for b in 0..count {
+        for (b, live) in self.branches.iter_mut().enumerate().take(count) {
             let branch = other.take_branch(b);
-            self.branches[b].merge_uncounted(branch);
+            live.merge_uncounted(branch);
         }
         other.branches.clear();
         self.rebalance();

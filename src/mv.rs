@@ -2216,8 +2216,8 @@ pub async fn fill_union(
     let branches = plan.branches.as_ref().expect("UNION plan without branches");
     let mut out = Filled::default();
     let mut skip = HashSet::new();
-    for b in 0..branches.plans.len() {
-        let mut bp = branches.plans[b].clone();
+    for (b, branch) in branches.plans.iter().enumerate() {
+        let mut bp = branch.clone();
         bp.branches = None;
         bp.branch = Some(b);
         let branch_layout = branch_layout(layout, plan, b);

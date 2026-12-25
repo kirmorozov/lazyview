@@ -1,6 +1,6 @@
 use super::*;
 use crate::analyze::{parse_definition, plan_block};
-use crate::catalog::test_catalog::{linked_catalog, wide_catalog};
+use crate::catalog::test_catalog::linked_catalog;
 use crate::catalog::Column;
 use std::sync::Arc;
 
@@ -52,11 +52,11 @@ fn lineage_alias_is_viewplan() {
 #[test]
 fn union_all_uses_the_branch_plan_route() {
     let d = parse_definition(
-        "CREATE VIEW v AS SELECT id, customer_id FROM orders WHERE status = 'paid' \
-         UNION ALL SELECT id, name FROM customers",
+        "CREATE VIEW v AS SELECT i.id, i.owner_id FROM items i WHERE i.kind_id = 1 \
+         UNION ALL SELECT k.id, k.name FROM kinds k",
     )
     .unwrap();
-    let p = crate::analyze::plan(&d, "db", &wide_catalog()).unwrap();
+    let p = crate::analyze::plan(&d, "db", &linked_catalog()).unwrap();
     assert!(p.branches.is_some(), "UNION ALL did not get branch plans");
     let ap = AccessPlan::of(&p);
     match &ap.route {

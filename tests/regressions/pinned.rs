@@ -3241,3 +3241,95 @@ fn reg_cascade_virtual_only_image() {
         eng.stop().await
     });
 }
+
+#[test]
+fn reg_union_skips_supervised_catch_up() {
+    scenario("reg_union_supervisor", |ctx| async move {
+        let ddl = [
+            "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL)",
+            "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+            "INSERT INTO items VALUES (1, 1), (2, 2)",
+            "INSERT INTO entities VALUES (1, 'one'), (2, 'two')",
+        ];
+        let specs = vec![ViewSpec::new(
+            "r_union_supervisor",
+            Kind::Incremental,
+            "SELECT i.id, i.grp FROM items i UNION ALL SELECT e.id, e.id FROM entities e",
+        )];
+        let db = ctx.new_db("reg_union_supervisor").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, &ddl).await?;
+        ensure_lazyview_table(&mut c).await?;
+        add_views(&mut c, &specs).await?;
+        let mut eng = ctx.start_engine(
+            &db,
+            &[
+                ("LAZYVIEW_SUPERVISOR", "adaptive"),
+                ("LAZYVIEW_TEST_CATCHUP_STALE_REPORT", "r_union_supervisor"),
+            ],
+        )?;
+        wait_ready_tolerant(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        ensure!(
+            !log.contains("test hook: sending a build-shaped report"),
+            "a UNION plan took the supervised catch-up path: {log}"
+        );
+        eng.stop().await
+    });
+}
+
+#[test]
+fn reg_union_build_skips_cascade_seed() {
+    scenario("reg_union_cache", |ctx| async move {
+        let ddl = [
+            "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL)",
+            "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+            "CREATE TABLE links (item_id INT NOT NULL, entity_id INT NOT NULL, val INT NOT NULL, \
+             PRIMARY KEY (item_id, entity_id), \
+             FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE ON UPDATE CASCADE)",
+            "INSERT INTO items VALUES (1, 1), (2, 2)",
+            "INSERT INTO entities VALUES (1, 'one'), (2, 'two')",
+            "INSERT INTO links VALUES (1, 1, 10), (2, 2, 20)",
+        ];
+        let specs = vec![
+            ViewSpec::new(
+                "r_cache_control",
+                Kind::Incremental,
+                "SELECT l.item_id, l.entity_id, l.val FROM links l",
+            ),
+            ViewSpec::new(
+                "r_union_cache",
+                Kind::Incremental,
+                "SELECT l.item_id, l.entity_id, l.val FROM links l \
+                 UNION ALL SELECT l.item_id, l.entity_id, l.val FROM links l",
+            ),
+        ];
+        let (db, mut eng) = setup(
+            &ctx,
+            "reg_union_cache",
+            &ddl,
+            &specs,
+            &[
+                ("LAZYVIEW_SUPERVISOR", "off"),
+                ("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "1"),
+            ],
+        )
+        .await?;
+        wait_until("the UNION view statistics are published", t_ready(), || {
+            let s = eng.view_stats(&db, "r_union_cache");
+            async move { Ok(s.is_some()) }
+        })
+        .await?;
+        let control = eng.stats_of(&db, "r_cache_control")?;
+        let union = eng.stats_of(&db, "r_union_cache")?;
+        ensure!(
+            control.cascade_budget_decisions > 0,
+            "the tiny cascade budget did not exercise the ordinary seed path: {control:?}"
+        );
+        ensure!(
+            union.cascade_budget_decisions == 0 && union.cascade_gaps == 0,
+            "a UNION plan seeded the cascade cache: control={control:?} union={union:?}"
+        );
+        eng.stop().await
+    });
+}
