@@ -502,12 +502,15 @@ pub(crate) fn qualify(b: &mut Block) -> Result<()> {
     Ok(())
 }
 
-/// Replaces `alias.col` qualifiers per `renames` (lower-case old alias → new alias).
-fn rename_refs(e: &mut Expr, renames: &HashMap<String, String>) {
+/// Replaces `alias.col` qualifiers per `renames` (old alias by [`NameCase::alias_key`] → new
+/// alias): on a server that keeps `O` and `o` apart, renaming `o` leaves `O.x` alone (#979).
+///
+/// [`NameCase::alias_key`]: crate::dialect::NameCase::alias_key
+fn rename_refs(e: &mut Expr, renames: &HashMap<String, String>, names: crate::dialect::NameCase) {
     let _ = visit_expressions_mut(e, |x: &mut Expr| {
         if let Expr::CompoundIdentifier(parts) = x {
             if parts.len() == 2 {
-                if let Some(n) = renames.get(&ident_name(&parts[0]).to_lowercase()) {
+                if let Some(n) = renames.get(&names.alias_key(&ident_name(&parts[0]))) {
                     parts[0] = qident(n);
                 }
             }
@@ -534,7 +537,7 @@ fn rename_items(b: &mut Block, prefix: &str, taken: &mut HashSet<String>) {
                 };
                 n += 1;
             }
-            renames.insert(it.alias.to_lowercase(), name.clone());
+            renames.insert(b.names.alias_key(&it.alias), name.clone());
         }
         taken.insert(name.to_lowercase());
         it.alias = name;
@@ -552,10 +555,11 @@ fn rename_items(b: &mut Block, prefix: &str, taken: &mut HashSet<String>) {
         };
         set_factor_alias(f, &alias);
     }
+    let names = b.names;
     for o in &mut b.outputs {
-        rename_refs(&mut o.expr, &renames);
+        rename_refs(&mut o.expr, &renames, names);
     }
-    for_each_expr_mut(&mut b.select, |e| rename_refs(e, &renames));
+    for_each_expr_mut(&mut b.select, |e| rename_refs(e, &renames, names));
 }
 
 fn set_factor_alias(f: &mut TableFactor, alias: &str) {
@@ -588,13 +592,14 @@ fn factor_name(f: &TableFactor) -> Option<String> {
 fn relocate(b: &mut Block) -> Result<()> {
     let found: Vec<(super::ir::Pos, String)> = factors(&b.select.from)
         .into_iter()
-        .map(|(p, f)| (p, factor_name(f).unwrap_or_default().to_lowercase()))
+        .map(|(p, f)| (p, factor_name(f).unwrap_or_default()))
         .collect();
+    let names = b.names;
     let mut items = std::mem::take(&mut b.items);
     for it in &mut items {
         it.pos = found
             .iter()
-            .find(|(_, n)| *n == it.alias.to_lowercase())
+            .find(|(_, n)| names.alias_eq(n, &it.alias))
             .map(|(p, _)| *p)
             .ok_or_else(|| anyhow!("internal: FROM item `{}` lost while merging", it.alias))?;
     }
@@ -1865,6 +1870,7 @@ fn semi_shape<'a>(
 /// VIRTUAL generated columns of the subquery's tables have no value in the row images its
 /// lookups substitute: their expressions, converted to their types, stand in (B2). False when
 /// one cannot be expanded (`blockers` then holds why).
+#[allow(clippy::too_many_arguments)] // semi_expand_virtual: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 fn semi_expand_virtual(
     kind: &str,
     inner: &Resolver,
@@ -1975,6 +1981,7 @@ fn semi_localize(
 /// `outer_exprs`) and yield the correlation and the join and lookup conditions built from the
 /// projections; `not_in` flips when the comparison is safely its EXISTS form. `None` when the
 /// list and the projections differ in length.
+#[allow(clippy::type_complexity)] // semi_lhs_conditions: the five returned vectors and flag are one parser-result tuple.
 fn semi_lhs_conditions(
     inner: &Resolver,
     tables: &[SemiTable],
@@ -2281,7 +2288,11 @@ pub(crate) fn not_in_as_not_exists(pred: &Expr) -> Option<Expr> {
 /// filled into its predicate and lookup conditions must not be captured by a subquery table of
 /// the same name (F3: `d.customer_id` merged into `o.customer_id` against the subquery's own
 /// `o`; also an unqualified outer column qualified with an alias the subquery declares).
-pub(crate) fn semi_renamed(s: &Semi, taken: &HashSet<String>) -> Semi {
+pub(crate) fn semi_renamed(
+    s: &Semi,
+    taken: &HashSet<String>,
+    names: crate::dialect::NameCase,
+) -> Semi {
     let mut used: HashSet<String> = taken.clone();
     used.extend(s.tables.iter().map(|t| t.alias.to_lowercase()));
     let mut out = s.clone();
@@ -2304,13 +2315,13 @@ pub(crate) fn semi_renamed(s: &Semi, taken: &HashSet<String>) -> Semi {
             n += 1;
         };
         used.insert(fresh.to_lowercase());
-        renames.insert(t.alias.to_lowercase(), fresh.clone());
+        renames.insert(names.alias_key(&t.alias), fresh.clone());
         t.alias = fresh;
     }
     if renames.is_empty() {
         return out;
     }
-    rename_refs(&mut out.predicate, &renames);
+    rename_refs(&mut out.predicate, &renames, names);
     if let Expr::In {
         target: InTarget::Subquery(subquery),
         ..
@@ -2322,7 +2333,9 @@ pub(crate) fn semi_renamed(s: &Semi, taken: &HashSet<String>) -> Semi {
                 for f in std::iter::once(&mut twj.relation)
                     .chain(twj.joins.iter_mut().map(|j| &mut j.relation))
                 {
-                    if let Some(new) = factor_name(f).and_then(|n| renames.get(&n.to_lowercase())) {
+                    if let Some(new) =
+                        factor_name(f).and_then(|n| renames.get(&names.alias_key(&n)))
+                    {
                         let new = new.clone();
                         set_factor_alias(f, &new);
                     }
@@ -2335,7 +2348,7 @@ pub(crate) fn semi_renamed(s: &Semi, taken: &HashSet<String>) -> Semi {
         .iter_mut()
         .chain(out.lookup_conditions.iter_mut())
     {
-        rename_refs(c, &renames);
+        rename_refs(c, &renames, names);
     }
     out
 }
@@ -2447,11 +2460,11 @@ fn semis_to_joins(b: &mut Block) -> Result<()> {
             alias = format!("{}_{n}", t.alias);
         }
         taken.insert(alias.to_lowercase());
-        let renames: HashMap<String, String> = [(t.alias.to_lowercase(), alias.clone())]
+        let renames: HashMap<String, String> = [(b.names.alias_key(&t.alias), alias.clone())]
             .into_iter()
             .collect();
         for mut c in s.join_conditions {
-            rename_refs(&mut c, &renames);
+            rename_refs(&mut c, &renames, b.names);
             fill_placeholders(&mut c, &args);
             conds_all.push(c);
         }

@@ -416,6 +416,17 @@ FROM {} d LEFT JOIN `_lazyview_state` s ON s.`definition_id` = d.`id`",
     )
 }
 
+/// lazyview's ERROR line for a commit-fence probe that failed, so the fence is ruled out: the
+/// shared probe's error (`fence::probe`, host-neutral: the cause, the GRANT and the server's own
+/// refusal, which names the account) and lazyview's own fix, the setup run that creates the fence
+/// table. `fallback` is the wait taken instead (`Engine::fallback_wait`).
+pub fn fence_unavailable(e: &anyhow::Error, fallback: &str) -> String {
+    format!(
+        "commit fence unavailable ({e:#}); {fallback}, which is not exact under load. Fix: run \
+         `lazyview setup` with the setup account"
+    )
+}
+
 /// The commit-fence table (`src/fence.rs`) is lazyview's own table too: `setup` creates it and
 /// the operations run only checks for it (`verify` below). The DDL text mirrors the private
 /// `create_sql` in `src/fence.rs`; that file owns the fence table's DDL, so the copy `setup`
@@ -1049,6 +1060,7 @@ pub async fn load_definitions<'a>(
 }
 
 /// The MySQL arm of [`load_definitions`].
+#[allow(clippy::type_complexity)] // load_definitions_mysql: the definitions query has seven fixed columns in SELECT order.
 async fn load_definitions_mysql(conn: &mut Conn, defs_schema: &str) -> Result<Vec<DefRow>> {
     let rows: Vec<(u64, Option<String>, String, Option<String>, Option<String>, i64, i64)> = conn
         .query(format!("SELECT `id`, CAST(`name` AS CHAR), CAST(`definition` AS CHAR), CAST(`targets` AS CHAR), CAST(`statements` AS CHAR), `enabled`, `rebuild` FROM {} ORDER BY `id`", defs_table(defs_schema)))
@@ -1195,6 +1207,7 @@ async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), S
 /// `load_state` arms map through (the index records parse from the target's text here,
 /// so both families read them identically).
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)] // state_row: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(crate) fn state_row(
     n: String,
     t: String,

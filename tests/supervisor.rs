@@ -23,7 +23,8 @@
 //!
 //! Two more cases run over both families (#789, [`dead_target_case`]): a target that is down while it
 //! owes a full-mode view must not hold up that view's rebuild for the healthy targets. And two
-//! (#811, [`LateRow`]): a row that only one target ever held leaves that target too.
+//! (#811, [`LateRow`]): a row that only one target ever held leaves that target too; and one (#910): so
+//! does a row that is left on the target a flush did not ask.
 
 mod common;
 
@@ -2609,6 +2610,9 @@ impl LateRow {
 /// The views of [`LateRow`] whose row only `far` ever holds.
 const LATE: [&str; 2] = ["l_row", "l_none"];
 
+/// The line of a behind target whose kept keys passed its own share of the lag budget.
+const OVER_SHARE: &str = "the keys kept for this behind target passed its own budget";
+
 /// The lines of the engine's log that contain every word of `what`.
 fn log_lines(eng: &Engine, what: &[&str]) -> usize {
     lines_with(&eng.log_path, what)
@@ -2667,6 +2671,7 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
         );
         let far = "target=far ";
         let (runs, claims) = (of_both(&eng, ran, ""), of_both(&eng, claimed, far));
+        let sheds = of_both(&eng, OVER_SHARE, far);
         // 1.
         run.far.switch(REFUSES);
         if let Some((also, ..)) = &run.also {
@@ -2708,6 +2713,18 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
             }
             // The loop stands again, so nothing follows the retry's write before it is seen.
             hold_after = run.stand().await?;
+            if late == Late::Bound {
+                // No retry has ended, so only the flush that adds the keys can bound them.
+                wait_until(
+                    "the keys kept for far to be dropped while it is silent",
+                    t_ready(),
+                    || {
+                        let shed = of_both(&eng, OVER_SHARE, far) > sheds;
+                        async move { Ok(shed) }
+                    },
+                )
+                .await?;
+            }
         }
         let fails = log_lines(&eng, &[failed, far]);
         let held = pending.iter().all(|n| run.far.waits(*n));
@@ -2755,15 +2772,8 @@ async fn late_row_retry(ctx: &Arc<Ctx>, tag: &str, family: Family, late: Late) -
     match late {
         // A run of its own counts from 0.
         Late::Crash => {}
-        Late::Bound => {
-            let what = "the keys kept for this behind target passed its own budget";
-            let shed = of_both(&eng, what, "target=far ");
-            ensure!(
-                shed >= 1,
-                "{}: the keys kept for far passed their budget and were not dropped",
-                run.leg
-            );
-        }
+        // Its keys passed their budget, so the whole view is built; seen above.
+        Late::Bound => {}
         _ => {
             let d = eng.snapshot().since(&before);
             ensure!(
@@ -2872,6 +2882,123 @@ async fn late_row_build(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()>
     run.finish(eng).await
 }
 
+/// #910, the other side of #811 ([`LateRow`]): the row is on both targets, `far`'s own retry no longer
+/// finds it, and the flush that applies its going asks `far` alone, because the source is behind.
+/// 1. Row `k` is in a group of its own, on the source and on `far`.
+/// 2. `far` refuses connects and row `k` is written again: the flush takes it from the source's tables,
+///    loses the writes to `far` and stands at `l_before`.
+/// 3. The group is deleted (row `k` leaves), `far` answers again and `l_before` is released: the retries
+///    read the source without row `k` and take it off `far`. The loop stands at `l_after`, the source
+///    still with the row.
+/// 4. `l_after` is released. The deletion was read while that flush ran, which puts the source behind
+///    (`LAZYVIEW_TEST_LAG_HOLD_BYTES`), so the next flush looks the group up on `far` only.
+///
+/// The flag that leaves the source out of that flush must be the one the held flush sets as it ends:
+/// a flag ends at its retry time (`connect_retry_delay(1)`, 0.5 s at the least), and the next flush
+/// decides on it a few steps of the loop later. A flag an earlier flush set would run out while the
+/// loop is held, and the source would be back. The engine does not flag a target again while one
+/// is pending, so before step 2 the case waits until the source has none ([`source_settled`]).
+///
+/// The case counts only if that flush left the source out, which its claim afterwards shows; a row
+/// whose flush did not is not counted, and a run where no row formed the case fails.
+async fn late_row_left_out(ctx: &Arc<Ctx>, tag: &str, family: Family) -> Result<()> {
+    let ov = [("LAZYVIEW_TEST_LAG_HOLD_BYTES", "1")];
+    let started = LateRow::start(ctx, tag, family, "out", false, (&[], vec![]), &ov);
+    let Some((mut run, mut eng)) = started.await? else {
+        return Ok(());
+    };
+    let before = eng.snapshot();
+    let (claimed, source) = ("lag refresh claimed", "target=source ");
+    let mut formed = false;
+    for k in 1..=5 {
+        let g = 900 + k;
+        // 1.
+        let mut enters = vec![format!("INSERT INTO grps VALUES ({g}, 'late')")];
+        enters.extend(LateRow::moves(k, g));
+        run.change(&enters, false).await?;
+        run.verify(ctx, &mut eng, &format!("row {k} is on both targets"))
+            .await?;
+        wait_until("no flag of the source to be pending", t_ready(), || {
+            let settled = source_settled(&eng);
+            async move { Ok(settled) }
+        })
+        .await?;
+        // 2.
+        let hold_before = RowLock::take(&run.src, "l_before").await?;
+        let hold_after = RowLock::take(&run.src, "l_after").await?;
+        let ran = "refreshed concurrently";
+        let runs = of_both(&eng, ran, "");
+        run.far.switch(REFUSES);
+        let again = format!("UPDATE ctr SET seq = seq + 1 WHERE id = {k}");
+        run.change(&[again], true).await?;
+        wait_until("the flush to lose its writes to far", t_ready(), || {
+            let lost = of_both(&eng, ran, "") > runs;
+            async move { Ok(lost) }
+        })
+        .await?;
+        // 3.
+        let leaves = format!("DELETE FROM grps WHERE id = {g}");
+        run.change(&[leaves], false).await?;
+        run.far.switch(&run.upstream);
+        hold_before.release().await?;
+        wait_until("far's own retries to take the row off", t_ready(), || {
+            let there = futures_util::future::join_all(LATE.map(|t| run.on_far(t, k)));
+            async move {
+                let mut gone = true;
+                for n in there.await {
+                    gone &= n? == 0;
+                }
+                Ok(gone)
+            }
+        })
+        .await?;
+        let (here, there) = run.rows(k).await?;
+        // 4.
+        let claims = of_both(&eng, claimed, source);
+        hold_after.release().await?;
+        run.flushed().await?;
+        run.verify(ctx, &mut eng, &format!("row {k} is gone on both targets"))
+            .await?;
+        let left_out = of_both(&eng, claimed, source) > claims;
+        ctx.log(format!(
+            "{}: row {k}: rows on far {there}, on the source {here}; the flush left the source out: \
+             {left_out}",
+            run.leg
+        ));
+        if (here, there) == (2, 0) && left_out {
+            formed = true;
+            break;
+        }
+    }
+    ensure!(
+        formed,
+        "{}: the case never formed: the source was back in every flush that should have left it \
+         out, so no row's deletion was looked up on far alone",
+        run.leg
+    );
+    let d = eng.snapshot().since(&before);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{}: {} rebuilds: what a target is owed is applied by key",
+        run.leg,
+        d.full_rebuilds
+    );
+    run.finish(eng).await
+}
+
+/// Whether no behind flag of the source and no lag entry it led to is pending for either view of
+/// [`LATE`], by the engine's own lines: a flag is set with `writes to this target are behind`, and it
+/// ends either at its retry time with nothing owed, or as a lag entry, whose retry ends with
+/// `lag retry caught up`. While an entry or a flag is pending the engine sets no other one. The source
+/// never fails a write in this case, so every entry of it comes from a flag.
+fn source_settled(eng: &Engine) -> bool {
+    LATE.into_iter().all(|view| {
+        let of = |what: &str| log_lines(eng, &[what, &format!("view={view} "), "target=source"]);
+        let resolved = "behind flag resolved with nothing owed: back to the flush path";
+        of("writes to this target are behind") <= of(resolved) + of("lag retry caught up")
+    })
+}
+
 /// Runs the legs of one #811 case at once, each with its own schemas and engine, and each on a task of
 /// its own: a leg that blocks its thread (a log file on a busy disk) must not hold another leg's login
 /// past the server's `connect_timeout`, which MySQL 8.4 and later answer with a packet the driver can
@@ -2908,6 +3035,20 @@ fn sup_a_row_only_a_retry_saw_is_taken_back() {
         late_row_legs(pairs.into_iter().flatten().map(leg)).await?;
         let more = [Late::Crash, Late::Two, Late::Bound];
         late_row_legs(more.map(|late| (Family::Mysql, late)).map(leg)).await
+    });
+}
+
+/// #910, a flush that asks only a target whose own retry has already lost the row, over both target
+/// families ([`late_row_left_out`]).
+#[test]
+fn sup_a_row_a_retry_no_longer_saw_is_taken_back() {
+    let name = "sup_a_row_a_retry_no_longer_saw_is_taken_back";
+    scenario(name, |ctx| async move {
+        late_row_legs(Family::ALL.map(|family| {
+            let ctx = ctx.clone();
+            async move { late_row_left_out(&ctx, "sup_late_row", family).await }
+        }))
+        .await
     });
 }
 
@@ -2962,7 +3103,7 @@ impl FarLock {
                 );
                 let ids = session_ids(&mut c, &filter).await?;
                 for id in ids.iter().filter(|_| end) {
-                    exec(&mut c, &format!("KILL {id}")).await?;
+                    kill_session(&mut c, id).await?;
                 }
                 c.disconnect().await.ok();
                 Ok(ids.len())

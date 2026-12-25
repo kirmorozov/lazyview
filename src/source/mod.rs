@@ -869,6 +869,14 @@ pub struct SourceCaps {
     /// generated column before 18, and after 18 (which made `VIRTUAL` the default) only `STORED`
     /// ones on request, so its images carry none (`crate::pgsrc::preflight`).
     pub generated_in_image: bool,
+    /// A single-part FROM name matches a CTE name whatever its case, even on a server whose table
+    /// names and aliases are case-sensitive (`lower_case_table_names=0`): measured on MariaDB
+    /// 10.6 / 10.11 / 11.4, where `WITH Orders AS (…) SELECT id FROM orders` reads the CTE. The
+    /// MySQL family answers `false` (MySQL 8.4 / 9.7 read the base table `orders` there: CTE
+    /// names follow the aliases' rule), and so does PostgreSQL, which compares names after
+    /// folding. The analyzer's name rule ([`crate::dialect::NameCase`]) is built from this and
+    /// the server's `lower_case_table_names` once at connect.
+    pub cte_names_fold_case: bool,
 }
 
 impl From<bool> for SourceCaps {
@@ -1014,7 +1022,7 @@ pub(crate) fn refused_layout(flavor: Flavor, version: &str) -> Option<Skip> {
         // Nothing is a layout this flavor "can write but we are not measured to": pgoutput's rule is
         // the protocol's, and the two layouts above are its whole answer (a generated column is never
         // in an image, on any version), so a base-only image of this family is believed, never refused.
-        // The family's stream is refused at config level until S5d-2 anyway.
+        // The family's stream is refused at config level (outside the test hook) until S5d-2 anyway.
         Flavor::Postgres => None,
     }
 }
@@ -1074,11 +1082,14 @@ pub(crate) struct FenceState {
 pub(crate) struct FenceReport {
     /// A WARN to log once per process (the fence ruled out; the engine's `warn_fence`).
     pub(crate) fence_warn: Option<String>,
+    /// The fence probe's own error (the fence ruled out): host-neutral, so the engine words it and
+    /// adds its own fix before it logs it.
+    pub(crate) probe_failed: Option<anyhow::Error>,
 }
 
 /// Transient: this connection, or the server, is going away — repeat an idempotent call.
 /// Classification is by server error code and `io::ErrorKind` only. The one documented exception
-/// is the TLS pre-handshake case, which has no code and stays in `engine::is_tls_error`.
+/// is the TLS pre-handshake case, which has no code and stays in `engine::connect::is_tls_error`.
 pub fn is_transient(e: &anyhow::Error) -> bool {
     const TRANSIENT_CODES: [u16; 14] = [
         1040, 1053, 1203, 1205, 1213, 1290, 1317, 1927, 1969, 2006, 2013, 3024, 3169, 4031,
@@ -1197,6 +1208,9 @@ pub fn is_undecodable(e: &anyhow::Error) -> bool {
 pub struct ServerInfo {
     pub flavor: Flavor,
     pub version: String,
+    /// `@@lower_case_table_names` (0: table names and aliases are case-sensitive), which decides
+    /// with the flavor's caps how the analyzer matches FROM names ([`crate::dialect::NameCase`]).
+    pub lower_case_table_names: u32,
 }
 
 /// One decoded stream item. Row data stays undecoded until
@@ -1444,9 +1458,9 @@ impl Reader {
     /// the only answer to "which reader does this family get", and the test
     /// `the_postgresql_family_selects_the_postgresql_arm` pins that this function's arm is it.
     ///
-    /// Nothing in the service calls this yet: the config refuses a `postgres://` source DSN
-    /// (`Config::from_lookup`, pinned by its own test) until PR S5d-2 lifts it, and the engine's
-    /// item arm says so by name.
+    /// The engine's stream loop calls this for a PostgreSQL source (`Engine::open_reader`, pgsrc E2),
+    /// which `Config::from_lookup` admits only behind the test hook `LAZYVIEW_TEST_PG_SOURCE` until
+    /// PR S5d-2 lifts the `postgres://` source refusal.
     #[cfg(feature = "service")]
     pub async fn connect_postgres(cfg: crate::pgsrc::stream::Config<'_>) -> anyhow::Result<Reader> {
         let reader = Reader::Postgres(crate::pgsrc::stream::PgReader::connect(&cfg).await?);

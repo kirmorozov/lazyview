@@ -2460,6 +2460,7 @@ async fn replay_check(
         writers,
         approved,
         attribution,
+        crate::common::soakengine::FullViews::Wait,
         what,
     )
     .await?;
@@ -2541,7 +2542,8 @@ fn reg_cascade_refusal_seed_replay() {
         let mut logs: Vec<std::path::PathBuf> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         let mut writers =
-            crate::common::soakwork::PacedWriters::start(&db, &ids, SEED, n_writers, per_writer);
+            crate::common::soakwork::PacedWriters::start(&db, &ids, SEED, n_writers, per_writer)
+                .await?;
         let mut next_check = began + std::time::Duration::from_secs(60);
         let mut done = 0usize;
         // The window this replay asserts on (#319). `cascade_in_window` (PR 8) is the seeded #167
@@ -2584,6 +2586,8 @@ fn reg_cascade_refusal_seed_replay() {
                     // own caught-up point as the moment of the kill (#319): the window this test
                     // asserts on is the batch, not a sample of the writers' pace.
                     crash_window: &window,
+                    // The kill's anchor and the checks as before: every view caught up and compared.
+                    full: crate::common::soakengine::FullViews::Wait,
                 };
                 let (row, next) =
                     crate::common::soakchaos::run_event(&mut run, eng, kind, at).await?;
@@ -2778,7 +2782,8 @@ fn reg_cascade_window_seed_replay() {
         // The smoke's writers: same count, same TPS split, same derived seeds.
         let n = crate::common::soakwork::soak_writers();
         let per = ((crate::common::soakwork::soak_rate() as usize) / n).max(1) as u32;
-        let mut writers = crate::common::soakwork::PacedWriters::start(&db, &ids, SEED, n, per);
+        let mut writers =
+            crate::common::soakwork::PacedWriters::start(&db, &ids, SEED, n, per).await?;
         let mut logs = Vec::new();
         let mut approved = crate::common::soakcheck::Ledger::default();
         let mut attribution = crate::common::soakcheck::Attribution::default();
@@ -2809,6 +2814,7 @@ fn reg_cascade_window_seed_replay() {
             seed: SEED,
             toxi_i: 0,
             crash_window: &window,
+            full: crate::common::soakengine::FullViews::Wait,
         };
         let (row, mut eng) =
             crate::common::soakchaos::run_event(&mut run, eng, events[0].1, events[0].0).await?;
@@ -2829,6 +2835,7 @@ fn reg_cascade_window_seed_replay() {
             &mut writers,
             &mut approved,
             &mut attribution,
+            crate::common::soakengine::FullViews::Wait,
             "seed replay: the check after crash@+104s",
         )
         .await?;

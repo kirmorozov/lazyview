@@ -38,7 +38,7 @@
 //! because with the feature off those modules are not compiled at all. Test-only helpers are `pub`
 //! under the `testkit` feature alone, so a shipping dependency never carries a fixture builder or an
 //! environment lock.
-#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+#![deny(unsafe_code)]
 // No future awaited in line is larger than `clippy.toml` says (CI's lint job makes this an error).
 #![warn(clippy::large_futures)]
 // In the library shape the shared modules keep the crate-private items only the service calls: the
@@ -48,7 +48,8 @@
 //! item stays `pub(crate)`
 // whether or not this build happens to contain its caller — so here it has none, and the dead-code
 // pass would report the *shape*, not the code. Silenced for this shape alone: the `service` shape,
-// where a caller exists or something really is dead, is the one CI's lint job lints.
+// where a caller exists or something really is dead, is the one CI's lint job lints. Removing this
+// exemption makes `check --no-default-features --lib` report 49 dead-code warnings, so it is needed.
 #![cfg_attr(not(feature = "service"), allow(dead_code))]
 
 // ---- the shared modules: the library shape, and the host-neutral modules --------------------------

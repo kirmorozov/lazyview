@@ -129,11 +129,12 @@ impl Sweep {
     /// Starts the cursors of one whole refresh: pass S over the source's units, then pass T over
     /// each target's. `chunk` is `cfg.query_chunk`, which [`crate::mv`] clamps to what a chunk
     /// filter binds.
+    #[allow(clippy::too_many_arguments)] // start: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     fn start(
         plan: Arc<ViewPlan>,
         layout: Arc<Layout>,
         table: String,
-        src_opts: mysql_async::Opts,
+        src_opts: crate::target::Opts,
         passes: Vec<Pass>,
         chunk: usize,
         metrics: Arc<Metrics>,
@@ -155,7 +156,8 @@ impl Sweep {
             let r: Result<()> = async {
                 // Pass S: the units the source has now. Its own connection, because the cursor IS
                 // an open result set and the flush reads the chunk rows on the engine's.
-                let mut sc = connect_source(&src_opts, lock_wait_s, &metrics).await?;
+                let src_opts = super::connect::mysql_opts(&src_opts, "the sweep")?;
+                let mut sc = connect_source(src_opts, lock_wait_s, &metrics).await?;
                 let mut cur = mv::source_units(&mut sc, &plan, &layout, chunk, &metrics).await?;
                 while let Some(keys) = cur.next_keys().await? {
                     if tx

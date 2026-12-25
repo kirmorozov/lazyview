@@ -16,6 +16,7 @@ use crate::engine::lag::{
 };
 use crate::engine::plan::pending_ids;
 use crate::engine::read::wait_for_read_position;
+use crate::engine::refresh::view_op;
 use crate::engine::*;
 use crate::engine::{
     BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier,
@@ -31,7 +32,7 @@ use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::FutureExt;
-use mysql_async::{Conn, Opts};
+use mysql_async::Conn;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -205,6 +206,13 @@ impl Engine {
             .as_ref()
             .filter(|(marker, _)| self.slots[idx].definition.contains(marker.as_str()))
             .map(|(_, d)| *d);
+        // LAZYVIEW_TEST_READ_CHECK_MISREAD: make only this build's analyzer reading differ, so
+        // the refusal path remains testable after #980 made the real CTE-case reading agree.
+        let test_read_check_misread = self
+            .cfg
+            .test_read_check_misread
+            .as_ref()
+            .is_some_and(|marker| self.slots[idx].definition.contains(marker.as_str()));
         // The read endpoint's build (PR G §3.3; Q-O2): one wait for the position the engine
         // had consumed at spawn, before the seed and the one big SELECT, on the read
         // connection; the probe DDL runs on a writer session of its own. `None` ⇒ today:
@@ -232,6 +240,11 @@ impl Engine {
             flavor: self.flavor,
             refused: rr.refused.clone(),
         });
+        // LAZYVIEW_TEST_PANIC_VIEW=<marker>:build: the build's own op reaches a `panic!` in the task
+        // it runs in, where [`build_task`]'s boundary catches it and reports it as this build's
+        // failure. Decided here, on the loop that owns the slot's counters, and handed over as the
+        // message: the task has no view of the slots, and an op is counted where it is asked for.
+        let test_panic = self.test_panic_take(idx, crate::config::TestPanicOp::Build);
         let task = tokio::spawn(build_task(
             self.query_opts.clone(),
             self.schema.clone(),
@@ -249,10 +262,12 @@ impl Engine {
             (def_id, generation),
             swap,
             test_delay,
+            test_panic,
             rb,
             self.leader_state.clone(),
             self.cfg.source_family,
             read_check,
+            test_read_check_misread,
         ));
         if routine {
             debug!(view = %name, "rebuilding");
@@ -306,7 +321,7 @@ impl Engine {
             name,
             targets,
             generation,
-            task,
+            task: task.into(),
             done: None,
             partial,
             catch_up: matches!(kind, BuildKind::LagCatchUp),
@@ -975,6 +990,11 @@ impl Engine {
     /// Applies changes buffered during the build to the shadow tables, swaps them in.
     pub(super) async fn finish_next(&mut self, i: usize) {
         let mut n = self.slots[i].next.take().unwrap();
+        // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:swap` hook, after the version has been taken out of
+        // the slot: this is the shape the boundary has to survive, a view whose swap unwinds with
+        // the version in no slot's hands. `Next`'s `Drop` takes its task with it, and the flush's
+        // swap arm folds the view's error and arms the rebuild that re-derives what the version held.
+        self.test_panic(i, crate::config::TestPanicOp::Swap);
         // The second round of the off-loop catch-up (N-03): a flush reaches this version only
         // once its report is applied, so the task's answer is in `done`. A target the run
         // failed on goes down as one that failed the inline apply did; a failed apply heals
@@ -1206,7 +1226,8 @@ impl Engine {
                         pending,
                         shadow,
                     )
-                    .await;
+                    .await
+                    .into();
                 self.slots[i].next = Some(n);
                 return;
             }
@@ -1272,6 +1293,7 @@ impl Engine {
     /// that does not — and they go to the version that serves from now on, so a change is
     /// never left behind by the swap. `dispatch_swap` is the rule of a version no target has
     /// renamed yet; see the block it guards.
+    #[allow(clippy::too_many_arguments)] // finish_serving: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     async fn finish_serving(
         &mut self,
         i: usize,
@@ -1331,7 +1353,8 @@ impl Engine {
                     self.cfg.target_timeout,
                     self.metrics.clone(),
                     self.leader_state.clone(),
-                ));
+                ))
+                .into();
                 n.swapping = true;
                 // Lowered, not replaced: `n.dirty` may already hold changes of its own (the ones
                 // that arrived while an off-loop catch-up ran, N-03), and `n.since` is theirs.
@@ -1995,6 +2018,7 @@ impl Engine {
                 .as_mut()
                 .and_then(|l| l.lag.remove(t))
                 .expect("just checked it is there");
+            entry.settle();
             let held = lag_entry_held(&entry);
             let action = self.dedup.lag_overflow(
                 held,
@@ -2329,6 +2353,7 @@ pub(super) fn statement_target_table(query: &str) -> Option<String> {
 /// and retries it as for any build. A target that stops answering is not: the swap runs for as long
 /// as the target answers a connect of its own ([`target::while_answering`]), and a
 /// silent target is this report's failure, as in the build task (#379).
+#[allow(clippy::too_many_arguments)] // swap_task: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn swap_task(
     targets: Vec<(String, target::Opts, String, target::Kind, Option<String>)>,
     name: String,
@@ -2352,60 +2377,71 @@ pub(super) async fn swap_task(
     // last rename — released when the task reports, never per target and never per statement.
     let _build_writes = metrics.hold_build_writes();
     for (t, opts, schema, kind, check) in targets {
-        let r = async {
-            // The swap renames a table on a target, which is a write: it asks the one leadership
-            // gate before it starts (ruling 2, A-06). A task of its own is not covered by the
-            // flush gate of the binlog loop, and a rename by an instance that cannot prove the lock
-            // is exactly what the replacement must not find. The error below is the ordinary "swap
-            // left to the engine" outcome: the loop's own tail swap asks the same gate, so the
-            // table waits for a rebuild by whoever holds the lock.
-            if leader_holds(&leader) {
-                bail!("swap held: the leadership lock does not allow new writes");
-            }
-            let mut c = match tokio::time::timeout(
-                TARGET_CONNECT_TIMEOUT * 3,
-                // The swap's DDL waits are its own bounded ones (`swap_lock_wait_s`, the
-                // `SET LOCAL` inside its block, and `lock_wait_s` outside it): the #416
-                // row-lock bound is for the write sessions, so `None` here.
-                connect_target(&opts, kind, lock_wait_s, None, &metrics),
-            )
-            .await
-            {
-                Ok(r) => r?,
-                Err(_) => return Err(no_answer(format!("connecting to target {t}: timed out"))),
-            };
-            // A reader holding the old table's metadata lock: the swap waits for it only its
-            // own operator setting, `swap_lock_wait_s`, a bounded number of tries
-            // (Policy::SWAP, N-01); the "already swapped" check makes a repeat a no-op (no
-            // second loop here). A lock-wait failure is remembered so the binlog loop never
-            // retries this target (N-02): it is left to the next rebuild.
-            let r = target::while_answering(&opts, kind, target_timeout, &metrics, async {
-                if let Some(marker) = &check {
-                    if foreign_table(&mut c, &schema, &name, marker).await {
-                        bail!("a table `{name}` appeared during the build");
-                    }
+        // One panic boundary per target's rename: a `panic!` in the swap of one target is that
+        // target's failure — the same arm a target that gave no answer lands in, "left to the
+        // engine", which the next rebuild tries again — and the report this task owes still goes
+        // out for the rest. A panic that unwound the task instead would leave the version waiting
+        // for a report that never comes.
+        let r = view_op(
+            "swap",
+            Box::pin(async {
+                // The swap renames a table on a target, which is a write: it asks the one leadership
+                // gate before it starts (ruling 2, A-06). A task of its own is not covered by the
+                // flush gate of the binlog loop, and a rename by an instance that cannot prove the lock
+                // is exactly what the replacement must not find. The error below is the ordinary "swap
+                // left to the engine" outcome: the loop's own tail swap asks the same gate, so the
+                // table waits for a rebuild by whoever holds the lock.
+                if leader_holds(&leader) {
+                    bail!("swap held: the leadership lock does not allow new writes");
                 }
-                let m = &metrics;
-                target::swap(
-                    &mut c,
-                    kind,
-                    &schema,
-                    &name,
-                    swap_lock_wait_s,
-                    lock_wait_s,
-                    false,
-                    m,
+                let mut c = match tokio::time::timeout(
+                    TARGET_CONNECT_TIMEOUT * 3,
+                    // The swap's DDL waits are its own bounded ones (`swap_lock_wait_s`, the
+                    // `SET LOCAL` inside its block, and `lock_wait_s` outside it): the #416
+                    // row-lock bound is for the write sessions, so `None` here.
+                    connect_target(&opts, kind, lock_wait_s, None, &metrics),
                 )
                 .await
-            })
-            .await;
-            // A statement that got no answer may still be on the connection: dropped, not closed.
-            if !r.as_ref().is_err_and(supervisor::timed_out) {
-                let _ = supervisor::within(target_timeout, c.disconnect()).await;
-            }
-            r
-        }
-        .await;
+                {
+                    Ok(r) => r?,
+                    Err(_) => {
+                        return Err(no_answer(format!("connecting to target {t}: timed out")))
+                    }
+                };
+                // A reader holding the old table's metadata lock: the swap waits for it only its
+                // own operator setting, `swap_lock_wait_s`, a bounded number of tries
+                // (Policy::SWAP, N-01); the "already swapped" check makes a repeat a no-op (no
+                // second loop here). A lock-wait failure is remembered so the binlog loop never
+                // retries this target (N-02): it is left to the next rebuild.
+                let r = target::while_answering(&opts, kind, target_timeout, &metrics, async {
+                    if let Some(marker) = &check {
+                        if foreign_table(&mut c, &schema, &name, marker).await {
+                            bail!("a table `{name}` appeared during the build");
+                        }
+                    }
+                    let m = &metrics;
+                    target::swap(
+                        &mut c,
+                        kind,
+                        &schema,
+                        &name,
+                        swap_lock_wait_s,
+                        lock_wait_s,
+                        false,
+                        m,
+                    )
+                    .await
+                })
+                .await;
+                // A statement that got no answer may still be on the connection: dropped, not closed.
+                if !r.as_ref().is_err_and(supervisor::timed_out) {
+                    let _ = supervisor::within(target_timeout, c.disconnect()).await;
+                }
+                r
+            }),
+        )
+        .await
+        .flatten();
         match r {
             Ok(()) => swapped.push(t),
             Err(e) if target::is_lock_wait_timeout(&e) => {
@@ -2647,6 +2683,7 @@ pub(super) fn check_reading(
     rc: &ReadCheck,
     schema: &str,
     reading: std::result::Result<String, String>,
+    test_misread: bool,
 ) -> Result<()> {
     let view = &rc.def.name;
     let text = match reading {
@@ -2656,7 +2693,23 @@ pub(super) fn check_reading(
             return Ok(());
         }
     };
-    match crate::analyzer::validate(&rc.def, &text, schema, &rc.tables) {
+    let check = if test_misread {
+        // Test hook only: reverse the CTE case rule for the analyzer alone. The server text keeps
+        // the source's actual rule, so this is a real table-reading difference for `validate` to
+        // reject, rather than a change to both sides that could make them agree.
+        let mut analyzer_names = rc.def.names;
+        analyzer_names.ctes_fold = !analyzer_names.ctes_fold;
+        crate::analyzer::validate_with_analyzer_names(
+            &rc.def,
+            &text,
+            schema,
+            &rc.tables,
+            analyzer_names,
+        )
+    } else {
+        crate::analyzer::validate(&rc.def, &text, schema, &rc.tables)
+    };
+    match check {
         Ok(true) => debug!(%view, "the definition read check found the same reading"),
         Ok(false) => {
             debug!(%view, server = %text, "the definition read check did not compare: the server's text is not one the parser reads")
@@ -2666,8 +2719,9 @@ pub(super) fn check_reading(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // build_task: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn build_task(
-    src_opts: Opts,
+    src_opts: target::Opts,
     src_schema: String,
     targets: Vec<BuildSpec>,
     plan: Arc<ViewPlan>,
@@ -2684,15 +2738,31 @@ pub(super) async fn build_task(
     (def_id, generation): (u64, u64),
     swap: bool,
     test_delay: Option<Duration>,
+    // The message this build's op panics with, when the `LAZYVIEW_TEST_PANIC_VIEW` hook armed for it
+    // at the build's dispatch (`Engine::test_panic_take`). `None` for every real run: the release
+    // binary reads no hook at all.
+    test_panic: Option<String>,
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
     source_family: crate::dialect::Family,
     read_check: Option<Arc<ReadCheck>>,
+    test_read_check_misread: bool,
 ) {
-    let result = async {
+    // The build is one view's op, and this is its boundary: a `panic!` anywhere in the read, the
+    // fill or the declared-index passes becomes THIS build's failure — the ordinary report of a
+    // build that did not make it, which the flush folds into the view's error path and retries with
+    // the existing backoff. Without it the panic only kills the task: the version is left without a
+    // report, and the round that finds its task over without one has to notice it twice
+    // ([`Engine::lost_build_report`]) before the view is rebuilt, with no message anywhere to say
+    // what died. The box is what makes the future `Unpin` for `catch_unwind`; the frame this task
+    // has of its own is already the reason the op is off the binlog loop.
+    let result = view_op(
+        "build",
+        Box::pin(async {
         // A PostgreSQL source does not reach the MySQL read (see [`refuse_postgres_at_build`]:
         // named, compiled in every profile, unreachable while config refuses `postgres://`).
         refuse_postgres_at_build(source_family)?;
+        let src_opts = super::connect::mysql_opts(&src_opts, "the build")?.clone();
         let _permit = slots.acquire_owned().await?;
         // #593: this build's target writes ARE writes of the instance even though they take no
         // supervisor write permit — the shadow DDLs, every chunk of `mv::fill` and the swaps below
@@ -2709,6 +2779,12 @@ pub(super) async fn build_task(
         let build_writes = metrics.hold_build_writes();
         if let Some(d) = test_delay {
             tokio::time::sleep(d).await;
+        }
+        // The `LAZYVIEW_TEST_PANIC_VIEW` hook, asked at its op's own dispatch (`start_next`) and
+        // panicked here, where the op really runs: the view's first build dies the way a defect in
+        // this read would, and the boundary above is what keeps the engine alive to say so.
+        if let Some(msg) = test_panic {
+            panic!("{msg}");
         }
         // #531: every round trip to a source endpoint runs while that endpoint answers
         // ([`on_source`]): the read connection is probed on its own DSN, and the writer session of
@@ -2750,7 +2826,7 @@ pub(super) async fn build_task(
                 }
             };
             rc.ran.store(true, std::sync::atomic::Ordering::Relaxed);
-            check_reading(rc, &src_schema, reading)?;
+            check_reading(rc, &src_schema, reading, test_read_check_misread)?;
         }
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
@@ -3091,8 +3167,10 @@ pub(super) async fn build_task(
             buffered: None,
             carry: carry_all,
         })
-    }
-    .await;
+        }),
+    )
+    .await
+    .flatten();
     match &result {
         // A refused definition: the loop's one ERROR names it (`Engine::next_failed`).
         Err(e)
