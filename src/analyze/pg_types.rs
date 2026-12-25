@@ -188,9 +188,10 @@ fn resolved_column_type(
             let name = ident_name(id);
             unique(
                 aliases,
-                aliases.iter().enumerate().filter_map(|(i, (_, table))| {
-                    table.col_index(&name).map(|column| (i, column))
-                }),
+                aliases
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (_, table))| table.col_index(&name).map(|column| (i, column))),
             )
         }
         Expr::CompoundIdentifier(parts) => {
