@@ -6,8 +6,9 @@ use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::connect::{
-    connect_meta, connect_source, connect_source_role, connect_wait, retry_src, role_opts,
-    same_endpoint, server_identity, with_access_hint, HealBackoff, RoleConn, SourceConn,
+    connect_meta, connect_source, connect_source_role, connect_source_wait, connect_wait,
+    endpoint_of, mysql_opts, retry_src, role_opts, same_endpoint, server_identity, source_opts,
+    with_access_hint, HealBackoff, RoleConn, SourceConn, SourceConnection,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
@@ -24,7 +25,7 @@ use crate::source::{self, mysql, Cursor};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{bail, Context, Result};
-use mysql_async::{Conn, Opts};
+use mysql_async::Conn;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,15 +57,15 @@ pub(super) async fn run_engine(
     metrics: Arc<Metrics>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let replica = binlog::replica_opts(&cfg.dsn);
-    let user = replica
-        .as_ref()
-        .ok()
+    let replica = source_opts(None, &cfg.dsn, cfg.source_family);
+    let mysql = match &replica {
+        Ok(target::Opts::Mysql(o)) => Some(o),
+        _ => None,
+    };
+    let user = mysql
         .and_then(|o| o.user().map(str::to_string))
         .unwrap_or_else(|| "lazyview".into());
-    let schema = replica
-        .as_ref()
-        .ok()
+    let schema = mysql
         .and_then(|o| o.db_name().map(str::to_string))
         .unwrap_or_default();
     let r = async {
@@ -297,33 +298,46 @@ impl Engine {
         cfg: Config,
         metrics: Arc<Metrics>,
         shutdown: &mut watch::Receiver<bool>,
-        replica: Result<Opts>,
+        replica: Result<target::Opts>,
     ) -> Result<Option<(Engine, Option<Position>)>> {
         Metrics::set(&metrics.gauges.starting, 1);
-        // B7: the one `replica_opts` parse (engine B7); the Result arrives from `run_engine`.
+        // B7: the one parse of the source DSN (engine B7); the Result arrives from `run_engine`.
         let src_opts = replica?;
+        let family = cfg.source_family;
         // The three source roles each connect on their own DSN (the chaos plan's F4). Unset,
         // every one of them is LAZYVIEW_DSN, so a run without the hooks opens exactly what it
         // opened before: one endpoint, three connections to it.
         // The chaos hook still wins when set (existing chaos routing untouched); `LAZYVIEW_READ_DSN`
         // is the cluster-reader posture of PR G: the query role alone moves, the binlog, the
         // metadata and every write stay on LAZYVIEW_DSN. Unset ⇒ identical to today.
-        let query_opts = role_opts(
+        if family == crate::dialect::Family::Postgres && cfg.read_dsn.is_some() {
+            bail!("LAZYVIEW_READ_DSN: a PostgreSQL source has no read endpoint yet");
+        }
+        let query_opts = source_opts(
             cfg.test_query_dsn.as_deref().or(cfg.read_dsn.as_deref()),
             &cfg.dsn,
+            family,
         )?;
+        let meta_dsn = cfg.test_meta_dsn.as_deref().unwrap_or(&cfg.dsn);
+        if target::Kind::from_dsn(meta_dsn).ok() == Some(target::Kind::Postgres) {
+            bail!(
+                "a PostgreSQL metadata endpoint is not supported yet: lazyview's own tables of a \
+                 PostgreSQL source go to a MySQL-family endpoint (LAZYVIEW_TEST_META_DSN)"
+            );
+        }
         let meta_opts = role_opts(cfg.test_meta_dsn.as_deref(), &cfg.dsn)?;
-        let binlog_opts = role_opts(cfg.test_binlog_dsn.as_deref(), &cfg.dsn)?;
+        let binlog_opts = source_opts(cfg.test_binlog_dsn.as_deref(), &cfg.dsn, family)?;
         // Refused at connect, not warned (PR G §2): a read endpoint that is also the writer or
         // the metadata server makes the split pointless and the fence self-referential.
         let read_label = if cfg.read_dsn.is_some() {
-            let label = format!("{}:{}", query_opts.ip_or_hostname(), query_opts.tcp_port());
+            let read_opts = mysql_opts(&query_opts, "the read endpoint")?;
+            let label = format!("{}:{}", read_opts.ip_or_hostname(), read_opts.tcp_port());
             let writer = role_opts(None, &cfg.dsn)?;
             for (name, o) in [
                 ("the source (LAZYVIEW_DSN)", &writer),
                 ("the metadata role", &meta_opts),
             ] {
-                if same_endpoint(&query_opts, o) {
+                if same_endpoint(read_opts, o) {
                     bail!(
                         "LAZYVIEW_READ_DSN ({label}) points at {name}: a read endpoint that also \
                          receives lazyview's writes makes the split pointless and the fence \
@@ -340,7 +354,7 @@ impl Engine {
         } else {
             "source database".to_string()
         };
-        let schema = target::mysql::schema_of(&src_opts, "LAZYVIEW_DSN")?;
+        let schema = target::schema_of(&src_opts, "LAZYVIEW_DSN")?;
         // The definitions schema (the advanced setup of S-02 / S-03): LAZYVIEW_DEFINITIONS_DATABASE
         // when set, otherwise the service's own schema, which is the simple setup unchanged. The
         // definitions table is the management user's: this process only reads and watches it.
@@ -355,19 +369,18 @@ impl Engine {
             );
         }
         let Some(src) =
-            connect_wait(&query_opts, &src_label, &metrics, shutdown, cfg.lock_wait_s).await?
+            connect_source_wait(&query_opts, &src_label, &metrics, shutdown, cfg.lock_wait_s)
+                .await?
         else {
             return Ok(None);
         };
         // From here on, every round trip on the query role runs while the source answers (#542).
-        let peer = target::Opts::Mysql(query_opts.clone());
-        let mut src = SourceConn::from_mysql(src, peer, cfg.target_timeout, &metrics);
+        let mut src = SourceConn::new(src, query_opts.clone(), cfg.target_timeout, &metrics);
         let info = src.server_info().await?;
         info!(
-            "connected to {} at {}:{}, schema `{schema}`",
+            "connected to {} at {}, schema `{schema}`",
             info.version,
-            query_opts.ip_or_hostname(),
-            query_opts.tcp_port()
+            endpoint_of(&query_opts),
         );
         let Some(meta_conn) = connect_wait(
             &meta_opts,
@@ -425,6 +438,7 @@ impl Engine {
             ctrl.startup_checks(&schema, &defs_schema, ctrl_opts.db_name())
                 .await?;
             let reader_id = src.server_identity(info.flavor, None, 1).await?;
+            let query_opts = mysql_opts(&query_opts, "the read endpoint")?;
             let meta_id = if src.is_postgres() == meta_conn.is_postgres() {
                 Some(
                     meta_conn
@@ -469,7 +483,7 @@ impl Engine {
                 // read Opts: `host:port` label, bound + cancel allowance, and the session that
                 // carries the `KILL QUERY` (see [`super::connect::ReadBound`]).
                 bound: super::connect::ReadBound::new(
-                    &query_opts,
+                    query_opts,
                     cfg.read_max_lag_ms,
                     super::read::READ_KILL_ALLOWANCE_MS,
                     cfg.lock_wait_s,
@@ -482,7 +496,11 @@ impl Engine {
                 refused: metrics.read_endpoint(&endpoint),
             });
         } else {
-            src.startup_checks(&schema, &defs_schema, query_opts.db_name())
+            let source_schema = match &query_opts {
+                target::Opts::Mysql(o) => o.db_name(),
+                target::Opts::Postgres(_) => None,
+            };
+            src.startup_checks(&schema, &defs_schema, source_schema)
                 .await?;
         }
         // Two runs (owner 2026-11-16): the operations run (the default) never issues DDL on
@@ -607,15 +625,15 @@ impl Engine {
         targets.insert(
             SOURCE_TARGET.to_string(),
             Target {
-                kind: target::Kind::Mysql,
+                kind: src_opts.kind(),
                 // The source names its product with its scheme when it names one at all; a source
                 // carries no declared indexes, and its own product is `config::Flavor`, so a scheme
                 // the MySQL parser takes without naming a product leaves no claim (#332).
                 srv: target::ServerInfo::declared(
-                    target::Kind::Mysql,
+                    src_opts.kind(),
                     target::Product::from_dsn(&cfg.dsn).ok(),
                 ),
-                opts: target::Opts::Mysql(src_opts.clone()),
+                opts: src_opts.clone(),
                 schema: schema.clone(),
                 conn: None,
                 ddl_conn: None,
@@ -869,6 +887,9 @@ impl Engine {
             foreign_start: false,
             identity_owed: None,
             stream_server: String::new(),
+            pg_identity: None,
+            pg_acked: 0,
+            pg_reopen: false,
             replay_until: None,
             catchup_hooks,
             unread: Vec::new(),
@@ -999,26 +1020,59 @@ impl Engine {
             matches!(e.cfg.start_mode, StartMode::Rebuild | StartMode::Once) || stored.is_none();
         let mut start = match &stored {
             Some(p) if !rebuild_all => p.clone(),
+            // A PostgreSQL stream starts where its slot does: the admission below answers it.
+            _ if e.stream_is_postgres() => Cursor::from_position(
+                e.flavor,
+                &Position {
+                    file: String::new(),
+                    pos: 0,
+                },
+            ),
             // The stream's own start position, from the server the stream is read on
             // ([`Engine::on_stream`]): the reader's `SHOW MASTER STATUS` names its own copy of the
             // writer's transactions, and a dump opened at those coordinates is a 1236.
             _ => Cursor::from_position(e.flavor, &e.stream_role().current_position().await?),
         };
+        // A PostgreSQL source answers the server's identity, the start position and whether the
+        // saved one is still served in one admission by the stream's own gates. With nothing to
+        // resume from it makes the slot (or takes the one there), and the run starts at the slot's
+        // own point, saved below before the stream opens.
+        let mut pg_stop = None;
+        let mut pg_identity = String::new();
+        if e.stream_is_postgres() {
+            let claim = stored.as_ref().filter(|_| !rebuild_all);
+            match e.pg_admit(claim).await {
+                Ok((at, id)) => {
+                    if claim.is_none() {
+                        start = at;
+                    }
+                    pg_identity = id;
+                }
+                Err(err) => match crate::pgsrc::stream::resume_stop(&err) {
+                    Some(stop) => pg_stop = Some((stop.line.clone(), stop.slot)),
+                    None => return Err(err).context("cannot open the PostgreSQL source's slot"),
+                },
+            }
+        }
         // A position saved on another server (failover, restore, RESET MASTER) may name a file
         // that exists here too, with other contents.
         // An unreadable identity must not open the resume guard: retry, then refuse to start on a
         // saved position we cannot attribute to this server.
         let id_flavor = e.flavor;
         let id_fail = e.cfg.test_fail_identity;
-        let identity = match e
-            .retry_stream("reading the server identity", |try_no, src| {
-                Box::pin(src.server_identity(id_flavor, id_fail, try_no))
-            })
-            .await
-        {
-            Ok(id) => id,
-            Err(_) if stored.is_none() && !e.stream_is_postgres() => String::new(),
-            Err(e) => return Err(e).context("cannot read the source server identity"),
+        let identity = if e.stream_is_postgres() {
+            pg_identity
+        } else {
+            match e
+                .retry_stream("reading the server identity", |try_no, src| {
+                    Box::pin(src.server_identity(id_flavor, id_fail, try_no))
+                })
+                .await
+            {
+                Ok(id) => id,
+                Err(_) if stored.is_none() => String::new(),
+                Err(e) => return Err(e).context("cannot read the source server identity"),
+            }
         };
         // #684: every binlog connection of this run must reach this server (`stream_server`).
         e.stream_server = identity.clone();
@@ -1028,7 +1082,9 @@ impl Engine {
             .await?
             .filter(|s| !s.is_empty());
         // `(why, gone)`: `gone` = the saved file verifiably no longer exists on the source.
-        let unusable = if rebuild_all {
+        let unusable = if pg_stop.is_some() {
+            pg_stop
+        } else if rebuild_all || e.stream_is_postgres() {
             None
         } else if let Some(saved) =
             saved_identity.filter(|s| !identity.is_empty() && *s != identity)
@@ -1068,6 +1124,13 @@ impl Engine {
             None
         };
         if let Some((why, gone)) = unusable {
+            // The gate's own line names the operator's path; the binlog knob has no arm here.
+            if e.stream_is_postgres() {
+                if gone {
+                    e.mark_unusable(&why).await;
+                }
+                bail!(why)
+            }
             match e.cfg.on_missing_binlog {
                 MissingBinlog::Fail => {
                     let msg = format!(
@@ -1284,7 +1347,7 @@ impl Engine {
                     BINLOG_CONNECT_TIMEOUT,
                     source::Reader::connect(
                         self.cfg.source_family,
-                        self.binlog_opts.clone(),
+                        mysql_opts(&self.binlog_opts, "an adopted start")?.clone(),
                         self.cfg.server_id,
                         self.flavor,
                         &from,
@@ -1374,7 +1437,11 @@ impl Engine {
             // The read split's writer connection is its own endpoint: the query role's hold says
             // nothing about it, so it keeps the ladder of `retry_src` itself.
             Some(rr) => {
-                let dial = || connect_source_role(&rr.ctrl_opts, lock_wait_s, metrics);
+                let dial = || async {
+                    connect_source(&rr.ctrl_opts, lock_wait_s, metrics)
+                        .await
+                        .map(SourceConnection::Mysql)
+                };
                 retry_src(metrics, what, &mut rr.ctrl, dial, None, f).await
             }
             None => {
@@ -1448,14 +1515,10 @@ impl Engine {
                     // A probe of the writer connection (rare path: heals only): a dead one is
                     // replaced, the probe DDL needs it alive.
                     if rr.ctrl.ping().await.is_err() {
-                        match connect_source_role(
-                            &rr.ctrl_opts,
-                            self.cfg.lock_wait_s,
-                            &self.metrics,
-                        )
-                        .await
+                        match connect_source(&rr.ctrl_opts, self.cfg.lock_wait_s, &self.metrics)
+                            .await
                         {
-                            Ok(c) => rr.ctrl.replace(c),
+                            Ok(c) => rr.ctrl.replace(SourceConnection::Mysql(c)),
                             Err(e) => warn!(
                                 "the writer connection of the read split is still unreachable: {}",
                                 e.root_cause()
@@ -1810,6 +1873,9 @@ impl Engine {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            // The `LAZYVIEW_TEST_PANIC_VIEW` hook's per-op counters ([`Slot::test_panics`]): no view
+            // has failed yet, and a run without the hook never reads them.
+            test_panics: Default::default(),
             whole_refusals: 0,
             loud_global_read: false,
             replan_after: false,

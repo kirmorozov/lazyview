@@ -277,9 +277,12 @@ fn meta_own_ddl_overview_warn_names_grant_not_raw_error() {
 }
 
 /// The fence probe (`src/fence.rs::probe`) as an account without CREATE. Where the server has
-/// `binlog_order_commits`, a missing fence table and no CREATE must name the GRANT or setup run.
-/// Where that optional variable is absent, the probe instead rules the commit-order fence out and
-/// creates nothing; the server's own visibility fence remains the exact path.
+/// `binlog_order_commits`, a missing fence table and no CREATE give the shared probe's
+/// host-neutral error: the typed cause `fence::CreateDenied` naming the GRANT, on top of the
+/// server's own refusal, which names the account, and no lazyview command; lazyview's ERROR line
+/// for that error (`meta::fence_unavailable`) adds the setup run. Where that optional variable is
+/// absent, the probe instead rules the commit-order fence out and creates nothing; the server's
+/// own visibility fence remains the exact path.
 #[test]
 fn fence_probe_without_create_gets_clear_error() {
     scenario("fence_probe_no_create", |ctx| async move {
@@ -318,16 +321,37 @@ fn fence_probe_without_create_gets_clear_error() {
         drop_restricted_account(&db, &user).await.ok();
 
         if has_commit_order {
-            // With the variable present, the probe must fail with a clear error naming the
-            // GRANT/setup run when the table is missing and CREATE is denied.
+            // With the variable present, the probe must fail when the table is missing and
+            // CREATE is denied: the shared text names the cause and the GRANT, never a lazyview
+            // command, and keeps the server's refusal, which names the account.
             let err = result
                 .as_ref()
                 .err()
                 .with_context(|| "expected probe to fail (table missing + no CREATE), got Ok")?;
             let msg = format!("{err:#}");
             ensure!(
-                msg.contains("lazyview setup") || msg.contains("GRANT CREATE"),
-                "probe error does not name the fix:\n{msg}"
+                msg.contains("the account lacks CREATE") && msg.contains("GRANT CREATE"),
+                "probe error does not name the cause and the GRANT:\n{msg}"
+            );
+            ensure!(
+                !msg.contains("lazyview setup"),
+                "the shared probe error names a lazyview command:\n{msg}"
+            );
+            ensure!(
+                msg.contains(&user),
+                "probe error lost the server's refusal naming the account {user}:\n{msg}"
+            );
+            ensure!(
+                err.downcast_ref::<lazyview::fence::CreateDenied>()
+                    .is_some(),
+                "probe error does not carry the typed cause fence::CreateDenied:\n{msg}"
+            );
+            // lazyview's level: the engine's ERROR line for this error adds the setup run.
+            let line = meta::fence_unavailable(err, "waits LAZYVIEW_VISIBILITY_DELAY_MS instead");
+            ensure!(
+                line.contains("run `lazyview setup` with the setup account")
+                    && line.contains(&user),
+                "lazyview's line does not name the setup run and the account:\n{line}"
             );
         } else {
             // Without the variable there is no commit-order fence to probe.  The honest answer is
