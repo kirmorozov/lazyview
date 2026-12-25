@@ -1450,7 +1450,8 @@ pub(super) mod tests {
     }
 
     /// Lookup setup sees the same fresh input at both held-window sizes. Only fresh keys are
-    /// visited and allocated; held chunk counts are arithmetic and held binding is not run here.
+    /// visited and allocated during setup; the statement pass then counts the necessary held
+    /// binding separately, proving that no held key is dropped or duplicated.
     #[test]
     fn lookup_setup_work_and_allocations_do_not_grow_with_held_window() {
         let p = crate::engine::slots::tests::plan(
@@ -1501,11 +1502,20 @@ pub(super) mod tests {
             assert_eq!(fresh_visits[i], 1, "only the fresh key is visited at H={n}");
             assert_eq!(held_visits[i], 0, "setup must not walk held keys at H={n}");
             assert!(run.counts[1] > 0, "the held side must remain in the run");
+            let expected: usize = run.counts.iter().product();
             println!(
                 "H={n}: setup fresh visits={} held visits={} allocations={allocs} held chunks={}",
                 fresh_visits[i], held_visits[i], run.counts[1]
             );
-            drop(run);
+
+            // One fresh chunk is paired with every held chunk. Each held key must be bound once
+            // in this necessary statement pass; setup above did not pay for that walk.
+            work::take_held_visits();
+            let statements = run.by_ref().count();
+            let bound = work::take_held_visits();
+            assert_eq!(statements, expected);
+            assert_eq!(bound, n as u64, "every held key is bound once at H={n}");
+            println!("H={n}: necessary statements={statements} held bindings={bound}");
         }
         assert_eq!(fresh_visits[0], fresh_visits[1]);
         assert_eq!(held_visits[0], held_visits[1]);
