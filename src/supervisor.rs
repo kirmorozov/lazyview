@@ -3030,10 +3030,7 @@ mod tests {
         let small = measure(1_000);
         let large = measure(10_000);
         assert_eq!(small.0, large.0, "allocations per partial chunk");
-        assert_eq!(
-            small.1, large.1,
-            "allocation bytes per partial chunk"
-        );
+        assert_eq!(small.1, large.1, "allocation bytes per partial chunk");
         assert!(small.2 > 0, "the measured path was counted");
         assert_eq!(
             small.2, large.2,
