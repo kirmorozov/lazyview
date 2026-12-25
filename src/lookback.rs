@@ -482,8 +482,8 @@ mod tests {
     /// The alias and image work of remember and prune, besides the heap's: a remember visits
     /// its P aliases and K images, a prune the E images of its expired entries, and neither
     /// visits held images or alias slots beyond those (the plan here has I = 3 aliases), at
-    /// H = 1 000 and 10 000 held entries. Allocations are counted too: a remember allocates for
-    /// its own images and the heap only, a prune nothing.
+    /// H = 1 000 and 10 000 held entries (counters reset right before each call). Allocations are
+    /// counted too: a remember allocates for its own images only, a prune nothing.
     #[test]
     fn remember_and_prune_work_does_not_grow_with_held_window() {
         const EXPIRED: usize = 32;
@@ -507,17 +507,22 @@ mod tests {
                 h.slots.reserve(1);
             }
             let img = imgs(&[&[n as i64], &[], &[n as i64 + 1]]);
-            let ((), allocs) = crate::alloc_measure::count(|| {
-                lb.remember(pos(n as u64 + 1), pos(n as u64), &[0, 2], &img)
-            });
+            let (until, from) = (pos(n as u64 + 1), pos(n as u64));
+            work::take_visits();
+            let ((), allocs) =
+                crate::alloc_measure::count(|| lb.remember(until, from, &[0, 2], &img));
             remembered[i] = (work::take_visits(), allocs);
+            // The entry's image list, and per new image its key copy and the `Arc` around it.
+            assert_eq!(remembered[i].1, 1 + 2 * 2, "allocations at H={n}");
             assert_eq!(remembered[i].0, 2 + 2, "P + K at H={n}");
             assert_consistent(&lb);
 
             // D = 32 expired entries with E = 64 images.
             let mut lb = Lookback::default();
             window(&mut lb);
-            let ((), allocs) = crate::alloc_measure::count(|| lb.prune(&pos(EXPIRED as u64)));
+            let read = pos(EXPIRED as u64);
+            work::take_visits();
+            let ((), allocs) = crate::alloc_measure::count(|| lb.prune(&read));
             pruned[i] = (work::take_visits(), allocs);
             assert_eq!(
                 pruned[i],
