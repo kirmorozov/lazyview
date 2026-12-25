@@ -440,6 +440,9 @@ struct Fix {
     /// Opens at the engine's counters after the first builds, so the no-rebuild rule of F6 counts
     /// everything after them ("outside the first build").
     window: Window,
+    /// The per-view [`builds_of`] taken when `window` opened: what [`Fix::ensure_no_rebuild`]
+    /// counts from.
+    built: Vec<(u64, u64)>,
 }
 
 /// The roles of F4 a scenario may isolate: `binlog`, `query`, `meta`, `lock` (the leadership
@@ -509,6 +512,7 @@ async fn setup_extra(
     eng.wait_caught_up(&mut c, t_catchup()).await?;
     c.disconnect().await.ok();
     let window = Window::now(&eng);
+    let built = builds_of(&eng, &db, &specs)?;
     Ok(Fix {
         db,
         targets: HashMap::from([("t1".to_string(), t1)]),
@@ -519,6 +523,7 @@ async fn setup_extra(
         proxies,
         _clean: clean,
         window,
+        built,
     })
 }
 
@@ -602,6 +607,20 @@ impl Fix {
             .into_iter()
             .find(|(n, _)| *n == name)
             .map_or(0, |(_, v)| v)
+    }
+
+    /// The no-rebuild rule of F6 over the window: no live version replaced, and every build the
+    /// engine's `full_rebuilds` counted is a catch-up that paid a whole-view debt the engine
+    /// declared ([`account_builds`], #1007). `what` names the scenario's fault in a refusal.
+    fn ensure_no_rebuild(&self, what: &str) -> Result<Paid> {
+        ensure_no_live_rebuild(
+            &self.eng,
+            &self.db,
+            &self.specs,
+            &self.built,
+            self.counter("full_rebuilds"),
+            what,
+        )
     }
 }
 
@@ -850,11 +869,8 @@ fn chaos_src_binlog_reset_mid_txn() {
             bytes, d.events, d.rows_seen
         ));
         finish(&ctx, &mut f, &mut w, "after the mid-transaction reset").await?;
-        ensure!(
-            f.counter("full_rebuilds") == 0,
-            "a cut dump stream cost {} whole rebuild(s) of the engine",
-            f.counter("full_rebuilds")
-        );
+        let paid = f.ensure_no_rebuild("a cut dump stream")?;
+        ctx.log(format!("after the mid-transaction reset: {}", paid.line));
         ctx.log(format!(
             "the engine logged its reconnect: {:?}",
             f.log_line("reconnect")?
@@ -1072,11 +1088,8 @@ fn chaos_src_binlog_blackhole() {
             });
         }
         finish(&ctx, &mut f, &mut w, "after the black hole").await?;
-        ensure!(
-            f.counter("full_rebuilds") == 0,
-            "a black-holed dump link cost {} whole rebuild(s)",
-            f.counter("full_rebuilds")
-        );
+        let paid = f.ensure_no_rebuild("a black-holed dump link")?;
+        ctx.log(format!("after the black hole: {}", paid.line));
         Ok(())
     });
 }
@@ -1214,11 +1227,8 @@ fn chaos_src_binlog_catchup_after_a_slow_reconnect() {
                 green.elapsed()
             ));
             finish(&ctx, &mut f, &mut w, "after the slow reconnect").await?;
-            ensure!(
-                f.counter("full_rebuilds") == 0,
-                "a black-holed dump link cost {} whole rebuild(s) of the engine",
-                f.counter("full_rebuilds")
-            );
+            let paid = f.ensure_no_rebuild("a black-holed dump link")?;
+            ctx.log(format!("after the slow reconnect: {}", paid.line));
             Ok(())
         },
     );
@@ -1501,11 +1511,8 @@ fn chaos_src_streaming_survives_a_slow_reattach() {
                 attached_at - healed
             ));
             finish(&ctx, &mut f, &mut w, "after the slow re-attach").await?;
-            ensure!(
-                f.counter("full_rebuilds") == 0,
-                "a dump link that was down for {healed:?} cost {} whole rebuild(s) of the engine",
-                f.counter("full_rebuilds")
-            );
+            let paid = f.ensure_no_rebuild(&format!("a dump link that was down for {healed:?}"))?;
+            ctx.log(format!("after the slow re-attach: {}", paid.line));
             Ok(())
         },
     );
@@ -1571,11 +1578,8 @@ fn chaos_src_slow_recovers() {
             )
         })?;
         finish(&ctx, &mut f, &mut w, "after the throttled source recovered").await?;
-        ensure!(
-            f.counter("full_rebuilds") == 0,
-            "a slow source cost {} whole rebuild(s) of an incremental view",
-            f.counter("full_rebuilds")
-        );
+        let paid = f.ensure_no_rebuild("a slow source")?;
+        ctx.log(format!("after the throttled source: {}", paid.line));
         ctx.log(format!(
             "lag sampled at {armed} bytes while armed, 0 after the removal"
         ));
@@ -1647,11 +1651,8 @@ fn chaos_src_limit_data_mid_binlog_event() {
             "a cut binlog stream was counted as {} refresh failure(s); a stream cut is not one",
             f.counter("refresh_errors")
         );
-        ensure!(
-            f.counter("full_rebuilds") == 0,
-            "a mid-event cut cost {} whole rebuild(s)",
-            f.counter("full_rebuilds")
-        );
+        let paid = f.ensure_no_rebuild("a mid-event cut")?;
+        ctx.log(format!("after the mid-event cut: {}", paid.line));
         Ok(())
     });
 }
@@ -1868,11 +1869,8 @@ fn chaos_src_binlog_large_event_over_a_slow_link() {
             f.disarm("binlog", "slow").await?;
             let mut idle: Writers = (Vec::new(), Vec::new());
             finish(&ctx, &mut f, &mut idle, "after the large events").await?;
-            ensure!(
-                f.counter("full_rebuilds") == 0,
-                "a large event over a slow link cost {} whole rebuild(s)",
-                f.counter("full_rebuilds")
-            );
+            let paid = f.ensure_no_rebuild("a large event over a slow link")?;
+            ctx.log(format!("after the large events: {}", paid.line));
             Ok(())
         },
     );
@@ -1949,14 +1947,88 @@ fn chaos_src_refresh_result_cut() {
             f.counter("refresh_errors") >= 1,
             "the cut refresh never reached refresh_errors"
         );
-        ensure!(
-            f.counter("full_rebuilds") == 0,
-            "a failed refresh escalated to {} whole rebuild(s); it must be retried, never \
-             rebuilt (the rule of reg_failing_refresh_retries_without_rebuild)",
-            f.counter("full_rebuilds")
-        );
+        // Retried, never rebuilt: the rule of reg_failing_refresh_retries_without_rebuild.
+        let paid = f.ensure_no_rebuild("a failed refresh (it must be retried, never rebuilt)")?;
+        ctx.log(format!("after the retried refresh: {}", paid.line));
         Ok(())
     });
+}
+
+/// #1007, its shape forced: a target write lost to the scenarios' 2 s allowance makes the one-row
+/// view owe that target its whole view, and the engine pays the debt with ONE streamed catch-up
+/// build beside the live version (`BuildKind::LagCatchUp`). That build moves `full_rebuilds`, so
+/// the old check of the `setup` scenarios (`full_rebuilds == 0`) read it as a rebuild of an
+/// incremental view: run 51645680736 (mysql97) lost a write of `w_total_amount` to each target in
+/// the heavy flush after a slow reconnect, and failed with every view equal to the oracle.
+///
+/// No timing to win: t1's table of the view is locked (`LOCK TABLES … WRITE`) before the writers
+/// start, so the engine's next write of the view to t1 waits behind the lock past the allowance and
+/// is lost. The lock goes as soon as the engine says the view owes t1 its whole view. Then the
+/// catch-up must go live, the targets must equal the oracle at convergence, the old count must see
+/// the build, and [`Fix::ensure_no_rebuild`] must pay it and refuse nothing.
+#[test]
+fn chaos_tgt_lost_write_catch_up_is_not_a_rebuild() {
+    let _one = toxi::exclusive();
+    scenario(
+        "chaos_tgt_lost_write_catch_up_is_not_a_rebuild",
+        |ctx| async move {
+            let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+                return Ok(());
+            };
+            /// The view of one row: a write of it that is lost owes the target the whole view.
+            const ONE_ROW: &str = "w_total_amount";
+            let tag = "chaos_lwpaid";
+            let mut f = setup(&ctx, tag, &toxi, &[]).await?;
+            let t1 = f.targets.get("t1").context("setup builds t1")?.clone();
+            let log = f.eng.log_path.clone();
+            let mut at = std::fs::metadata(&log).map_or(0, |m| m.len());
+            let gate = recovery::hold_writer_lock(&t1, ONE_ROW).await?;
+            let mut w = spawn_writers(&f.db, &f.ids, ctx.sub_seed(tag));
+            let owed = format!("view={ONE_ROW} target=t1");
+            let lost = wait_until("the engine to owe t1 the whole locked view", FAULT, || {
+                let mut found = false;
+                while let Some(l) = engineproc::first_line_with(
+                    &log,
+                    "the whole view is owed to a lagging target",
+                    &mut at,
+                ) {
+                    found |= l.contains(&owed);
+                }
+                async move { Ok(found) }
+            })
+            .await;
+            // Let go before the wait's verdict counts: a lock left behind would wedge the catch-up
+            // and every later write of the view to t1.
+            recovery::release(gate).await;
+            lost?;
+            let live = format!("engine::build: live view={ONE_ROW} targets=t1");
+            wait_until("the catch-up of t1 to go live", FAULT, || {
+                let found = engineproc::first_line_with(&log, &live, &mut at).is_some();
+                async move { Ok(found) }
+            })
+            .await?;
+            finish(&ctx, &mut f, &mut w, "after the lost write").await?;
+            let rebuilds = f.counter("full_rebuilds");
+            ensure!(
+                rebuilds >= 1,
+                "the catch-up of t1 went live and full_rebuilds stayed at 0: this case no longer \
+                 forces the count #1007 is about"
+            );
+            let paid = f.ensure_no_rebuild("a target write lost to the 2 s allowance")?;
+            ensure!(
+                paid.builds >= 1 && paid.line.contains(&format!("{ONE_ROW}/")),
+                "the catch-up of {ONE_ROW} on t1 was not among the builds paid: {}",
+                paid.line
+            );
+            ctx.log(format!(
+                "lost write paid, not rebuilt: full_rebuilds {rebuilds}; {}",
+                paid.line
+            ));
+            f.eng.check_alive()?;
+            f.eng.stop().await?;
+            Ok(())
+        },
+    );
 }
 
 /// #531: a build reads its source for as long as the source answers, and no longer. The build
@@ -3579,52 +3651,63 @@ fn whole_view_debts(log: &std::path::Path) -> Result<HashMap<(String, String), u
     Ok(out)
 }
 
-/// A refresh that fails is retried, never rebuilt (the rule of
-/// `reg_failing_refresh_retries_without_rebuild`) — and this is what the case means by it, stated
-/// rather than left to a number.
+/// One view's builds over a window, as [`account_builds`] reads them: `builds` that replaced no
+/// live version and `replaced` rebuilds that did (the deltas of [`builds_of`]), and the targets the
+/// view has.
+struct ViewBuilds {
+    name: String,
+    targets: Vec<String>,
+    builds: u64,
+    replaced: u64,
+}
+
+/// What [`account_builds`] allowed: the catch-up builds it paid, and one line for the run's log.
+struct Paid {
+    builds: u64,
+    line: String,
+}
+
+/// No incremental view was rebuilt over a window (owner rule: an incremental view never falls back
+/// to a full rebuild), stated rather than left to one number. `rebuilds` is the engine's
+/// `full_rebuilds` over the same window, `debts` what [`whole_view_debts`] read.
 ///
-/// Held, whoever seemed to ask for it: over the window the fault opened, NO view of `specs` had its
-/// LIVE version replaced (`whole_view_refreshes` never moves for any of them). That is the rule; an
-/// escalation of the failing refresh is exactly what would move that counter.
+/// Held, whatever seemed to ask for it: NO view had its LIVE version replaced (`replaced` is 0 for
+/// every one of them). That is the rule; a fault that escalated to a rebuild is exactly what would
+/// move that counter.
 ///
-/// `rebuilds`, the engine's `full_rebuilds` over the same window, is NOT simply 0, and saying why
-/// is what this function is for: that one counter counts two different things — the rebuild that
-/// replaced a live version, and the build that gives ONE target the whole view it owes beside the
-/// live version, which goes on serving (`Engine::lag_build`, `BuildKind::LagCatchUp`). The fault
-/// here cuts the READS of the source and no write; but the scenario pins `LAZYVIEW_TARGET_TIMEOUT_MS`
-/// at 2 s, and that allowance bounds every target write of the flush, `source` included. On a host
+/// `rebuilds` is NOT simply 0, and saying why is what this function is for: that one counter counts
+/// two different things, the rebuild that replaced a live version, and the build that gives ONE
+/// target the whole view it owes beside the live version, which goes on serving
+/// (`Engine::lag_build`, `BuildKind::LagCatchUp`). The scenarios pin `LAZYVIEW_TARGET_TIMEOUT_MS`
+/// at 2 s, and that allowance bounds every target write of a flush, `source` included. On a host
 /// whose disk is busy a write goes over the allowance and is lost; the target that lost it owes what
 /// the write carried, and all a single-row aggregate has is the view, so the whole view is what it
-/// owes. Since #858 that debt is paid by exactly ONE streamed catch-up build per lost write, and
-/// the payment ends the debt — time alone gives no target the view again.
+/// owes. Since #858 that debt is paid by exactly ONE streamed catch-up build per lost write, and the
+/// payment ends the debt: time alone gives no target the view again (#1007: run 51645680736 paid two
+/// such debts of `w_total_amount`, one per target, after the heavy flush that followed a slow
+/// reconnect, and the old `full_rebuilds == 0` called them two rebuilds).
 ///
-/// So the case does NOT claim the fault stands at the fan target alone: a write lost to the shared
-/// 2 s allowance is not the fault, and the build that pays it is legal on ANY target of the view,
-/// `source` as much as the fan target. It is allowed here, and counted: at most one per debt the
-/// engine declared for itself ([`whole_view_debts`]), and only for a target the view actually has.
-/// Red is a live version replaced anywhere; a build with no debt behind it; more builds than that
-/// view's debts; a debt declared for a target the view does not have; a `full_rebuilds` the
-/// per-view numbers do not account for.
+/// So a scenario does NOT claim that its fault stands alone: a write lost to the shared 2 s allowance
+/// is not the fault, and the build that pays it is legal on ANY target of the view. It is allowed,
+/// and counted: at most one per debt the engine declared for itself, and only for a target the view
+/// actually has. Red is a live version replaced anywhere; a build with no debt behind it; more builds
+/// than that view's debts; a debt declared for a target the view does not have; a `rebuilds` the
+/// per-view numbers do not account for. `what` names the fault in every refusal.
 ///
-/// What it allowed comes back as one line for the run's log, so a reader sees the lost writes the
-/// case paid for instead of trusting an assertion that silently had nothing to do.
-fn ensure_retried_never_rebuilt(
-    eng: &Engine,
-    db: &Db,
-    specs: &[ViewSpec],
-    before: &[(u64, u64)],
+/// Pure, so `chaos_rebuild_accounting_*` checks it without a server.
+fn account_builds(
+    views: &[ViewBuilds],
+    debts: &HashMap<(String, String), u64>,
     rebuilds: u64,
-) -> Result<String> {
-    let debts = whole_view_debts(&eng.log_path)?;
+    what: &str,
+) -> Result<Paid> {
     let mut paid = 0;
     let mut seen: Vec<String> = Vec::new();
-    for ((s, then), now) in specs.iter().zip(before).zip(builds_of(eng, db, specs)?) {
-        let (builds, replaced) = (now.0 - then.0, now.1 - then.1);
-        let mine = s.target_names();
+    for v in views {
         let mut debt = 0;
         let mut on: Vec<String> = Vec::new();
-        for t in &mine {
-            if let Some(n) = debts.get(&(s.name.clone(), t.clone())) {
+        for t in &v.targets {
+            if let Some(n) = debts.get(&(v.name.clone(), t.clone())) {
                 debt += *n;
                 on.push(format!("{t}={n}"));
             }
@@ -3633,49 +3716,140 @@ fn ensure_retried_never_rebuilt(
         // legal: it is the lag ledger naming a table this view never had.
         let stray: Vec<&str> = debts
             .keys()
-            .filter(|(v, t)| v == &s.name && !mine.iter().any(|m| m == t))
+            .filter(|(n, t)| n == &v.name && !v.targets.iter().any(|m| m == t))
             .map(|(_, t)| t.as_str())
             .collect();
         ensure!(
             stray.is_empty(),
-            "{}: the engine owes the whole view to {}, which is not one of the view's targets [{}]",
-            s.name,
+            "{what}: {}: the engine owes the whole view to {}, which is not one of the view's \
+             targets [{}]",
+            v.name,
             stray.join(", "),
-            mine.join(",")
+            v.targets.join(",")
         );
         ensure!(
-            replaced == 0 && builds <= debt,
-            "{}: a failing refresh escalated to a whole rebuild; it must be retried, never rebuilt: \
-             {replaced} rebuild(s) of the live version, {builds} build(s) for a target that owed the \
-             whole view {debt} time(s){}",
-            s.name,
+            v.replaced == 0 && v.builds <= debt,
+            "{what} cost {} a whole rebuild: {} rebuild(s) of the live version, {} build(s) for a \
+             target that owed the whole view {debt} time(s){}",
+            v.name,
+            v.replaced,
+            v.builds,
             if on.is_empty() {
                 String::new()
             } else {
                 format!(" ({} owed)", on.join(", "))
             }
         );
-        paid += builds;
-        if builds > 0 || debt > 0 {
+        paid += v.builds;
+        if v.builds > 0 || debt > 0 {
             seen.push(format!(
-                "{}/{}: {builds} build(s), {debt} debt(s)",
-                s.name,
-                on.join("+")
+                "{}/{}: {} build(s), {debt} debt(s)",
+                v.name,
+                on.join("+"),
+                v.builds
             ));
         }
     }
     ensure!(
         rebuilds == paid,
-        "the engine counted {rebuilds} rebuild(s), {paid} of them for a target that owed the whole view"
+        "{what}: the engine counted {rebuilds} rebuild(s), {paid} of them for a target that owed \
+         the whole view"
     );
-    Ok(if seen.is_empty() {
+    let line = if seen.is_empty() {
         "no target lost a write: no catch-up build was owed or made".to_string()
     } else {
         format!(
             "{paid} catch-up build(s) paid the whole view the engine owed: {}",
             seen.join(", ")
         )
-    })
+    };
+    Ok(Paid { builds: paid, line })
+}
+
+/// [`account_builds`] over the engine's own numbers: the per-view builds since `before` (a
+/// [`builds_of`] taken when the window opened), the debts its log declared, and `rebuilds`, its
+/// `full_rebuilds` over the same window.
+fn ensure_no_live_rebuild(
+    eng: &Engine,
+    db: &Db,
+    specs: &[ViewSpec],
+    before: &[(u64, u64)],
+    rebuilds: u64,
+    what: &str,
+) -> Result<Paid> {
+    let debts = whole_view_debts(&eng.log_path)?;
+    let views: Vec<ViewBuilds> = specs
+        .iter()
+        .zip(before)
+        .zip(builds_of(eng, db, specs)?)
+        .map(|((s, then), now)| ViewBuilds {
+            name: s.name.clone(),
+            targets: s.target_names(),
+            builds: now.0 - then.0,
+            replaced: now.1 - then.1,
+        })
+        .collect();
+    account_builds(&views, &debts, rebuilds, what)
+}
+
+/// [`account_builds`] pays a whole-view debt with its one catch-up build and still refuses every
+/// real rebuild (#1007). The first case is run 51645680736's own numbers: `w_total_amount` on
+/// `source,t1` lost one write to each target, the engine declared one debt per target and paid each
+/// with one build, and `full_rebuilds` counted the two builds, which the old `full_rebuilds == 0`
+/// refused. Every case after it is a rebuild the accounting must go on refusing.
+#[test]
+fn chaos_rebuild_accounting_pays_debts_and_refuses_rebuilds() {
+    let view = |name: &str, builds: u64, replaced: u64| ViewBuilds {
+        name: name.to_string(),
+        targets: vec!["source".to_string(), "t1".to_string()],
+        builds,
+        replaced,
+    };
+    let debts = |owed: &[(&str, &str, u64)]| -> HashMap<(String, String), u64> {
+        owed.iter()
+            .map(|(v, t, n)| ((v.to_string(), t.to_string()), *n))
+            .collect()
+    };
+    let refusal = |views: &[ViewBuilds], owed: &HashMap<(String, String), u64>, rebuilds| {
+        match account_builds(views, owed, rebuilds, "the case") {
+            Ok(p) => panic!("accepted: {}", p.line),
+            Err(e) => e.to_string(),
+        }
+    };
+    let ci = [view("w_items_direct", 0, 0), view("w_total_amount", 2, 0)];
+    let owed = debts(&[("w_total_amount", "source", 1), ("w_total_amount", "t1", 1)]);
+    let paid = account_builds(&ci, &owed, 2, "#1007").expect("two debts pay two builds");
+    assert_eq!(paid.builds, 2);
+    assert!(
+        paid.line
+            .contains("w_total_amount/source=1+t1=1: 2 build(s), 2 debt(s)"),
+        "{}",
+        paid.line
+    );
+    let quiet = account_builds(&ci[..1], &debts(&[]), 0, "quiet").expect("nothing to pay");
+    assert_eq!(quiet.builds, 0);
+    // A live version replaced is a rebuild, whatever debt is in hand.
+    let e = refusal(&[view("w_total_amount", 0, 1)], &owed, 1);
+    assert!(e.contains("1 rebuild(s) of the live version"), "{e}");
+    // A build with no debt behind it: an incremental view built again for nothing.
+    let e = refusal(&[view("w_items_direct", 1, 0)], &owed, 1);
+    assert!(e.contains("cost w_items_direct a whole rebuild"), "{e}");
+    // More builds than the view's debts.
+    let e = refusal(&[view("w_total_amount", 3, 0)], &owed, 3);
+    assert!(
+        e.contains("3 build(s) for a target that owed the whole view 2 time(s)"),
+        "{e}"
+    );
+    // A debt for a target the view does not have makes no build legal.
+    let e = refusal(
+        &[view("w_total_amount", 1, 0)],
+        &debts(&[("w_total_amount", "t2", 1)]),
+        1,
+    );
+    assert!(e.contains("which is not one of the view's targets"), "{e}");
+    // A `full_rebuilds` the per-view numbers do not account for.
+    let e = refusal(&ci, &owed, 3);
+    assert!(e.contains("counted 3 rebuild(s), 2 of them"), "{e}");
 }
 
 /// The review's state, made to happen: the refresh's own read of the source dies mid-result-set
@@ -3920,11 +4094,21 @@ async fn refresh_failing_while_ready(
         "after the refresh link recovered",
     )
     .await?;
+    // A failing refresh is retried, never rebuilt (the rule of
+    // `reg_failing_refresh_retries_without_rebuild`).
     let rebuilds = counter_after(&eng, &window, "full_rebuilds");
-    let paid = ensure_retried_never_rebuilt(&eng, &db, &specs, &built, rebuilds)?;
+    let paid = ensure_no_live_rebuild(
+        &eng,
+        &db,
+        &specs,
+        &built,
+        rebuilds,
+        "a failing refresh (it must be retried, never rebuilt)",
+    )?;
     ctx.log(format!(
-        "failing-while-ready visible: {} failed refreshes behind a green readyz; {paid}",
-        counter_after(&eng, &window, "refresh_errors")
+        "failing-while-ready visible: {} failed refreshes behind a green readyz; {}",
+        counter_after(&eng, &window, "refresh_errors"),
+        paid.line
     ));
     eng.check_alive()?;
     eng.stop().await?;
