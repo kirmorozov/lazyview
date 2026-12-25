@@ -1,6 +1,6 @@
 //! flushes: when the buffers go out, what a flush still owes, and the dedup job it hands work to.
 use crate::accumulate::{UnitSet, ViewDirty};
-use crate::binlog::{self, Item, Position};
+use crate::binlog::{Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::fence::is_leader_hold;

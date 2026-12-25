@@ -1,7 +1,7 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
 use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::{self, Position};
+use crate::binlog::Position;
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{

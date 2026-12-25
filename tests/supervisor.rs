@@ -28,7 +28,7 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -565,22 +565,47 @@ impl Run {
     /// (`pg_stat_activity`, active). A write waiting for a held row lock is one of them for as long
     /// as it waits; the test's own session, and a holder idle inside its transaction, are not.
     async fn sessions_on(&self, view: &str) -> Result<Vec<u64>> {
+        self.active_on(view, false).await
+    }
+
+    /// [`Run::sessions_on`] less the reads: the sessions of the engine whose WRITE on `view` runs
+    /// right now. The engine reads view rows without locking them (no `FOR UPDATE` anywhere), so a
+    /// read never waits on a held row: a lookup or old-rows read of the same refresh is no second
+    /// writer, only a statement that happened to run while the list was read.
+    async fn writers_on(&self, view: &str) -> Result<Vec<u64>> {
+        self.active_on(view, true).await
+    }
+
+    /// [`Run::sessions_on`] (`writes`: [`Run::writers_on`]).
+    async fn active_on(&self, view: &str, writes: bool) -> Result<Vec<u64>> {
         match &self.pgdb {
             // `Execute` for the engine's prepared statements, `Query` for the others.
             None => {
+                let writes = if writes {
+                    " AND UPPER(TRIM(INFO)) NOT LIKE 'SELECT%'"
+                } else {
+                    ""
+                };
                 self.sessions_where(&format!(
-                    "COMMAND <> 'Sleep' AND INFO LIKE '%`{}`.`{view}`%'",
+                    "COMMAND <> 'Sleep' AND INFO LIKE '%`{}`.`{view}`%'{writes}",
                     self.src.name
                 ))
                 .await
             }
             Some(pgdb) => {
+                let writes = if writes {
+                    " AND upper(btrim(query)) NOT LIKE 'SELECT%'"
+                } else {
+                    ""
+                };
                 let c = pgdb.client().await?;
                 let rows = c
                     .query(
-                        "SELECT pid::bigint FROM pg_stat_activity WHERE state = 'active' \
-                         AND datname = current_database() AND pid <> pg_backend_pid() \
-                         AND query LIKE $1",
+                        &format!(
+                            "SELECT pid::bigint FROM pg_stat_activity WHERE state = 'active' \
+                             AND datname = current_database() AND pid <> pg_backend_pid() \
+                             AND query LIKE $1{writes}"
+                        ),
                         &[&format!("%{view}%")],
                     )
                     .await?;
@@ -1293,7 +1318,10 @@ fn sup_a_held_metadata_lock_is_waited_out_on_the_same_connection() {
                 d.lock_conflicts_retried >= 1,
                 "{leg}: lock_conflicts_retried did not count the wait the retry won"
             );
-            ensure!(warns.is_empty(), "{leg}: WARN for a wait the retry won: {warns:?}");
+            ensure!(
+                warns.is_empty(),
+                "{leg}: WARN for a wait the retry won: {warns:?}"
+            );
             ensure!(infos >= 1, "{leg}: no INFO line for the wait the retry won");
         }
         c.disconnect().await.ok();
@@ -1303,9 +1331,11 @@ fn sup_a_held_metadata_lock_is_waited_out_on_the_same_connection() {
 }
 
 /// The tables of [`sup_overlapping_chunks_of_one_refresh_never_write_at_once`]: `pairs` keyed by
-/// two columns, joined to `heads` on the first, so a `heads` change is a PARTIAL unit key (every
-/// unit with that `a`), the shape of the soak's `w_item_tags` (`tags` keyed by item and tag,
-/// joined to `items`).
+/// two columns, joined to `heads` on the first. The case's view groups by both, so `pairs` gives
+/// whole units and a `heads` row gives the first unit column only: a PARTIAL unit key (every unit
+/// with that `a`). A select/join view of the same tables would not do: there `heads` is traced by
+/// lineage, whose hop resolves the change to whole units before chunking (`tracing=p:unit,h:lineage`,
+/// one cursor), which is also the shape of the soak's `w_item_tags`.
 const PAIRS_DDL: &[&str] = &[
     "CREATE TABLE heads (id INT PRIMARY KEY, w BIGINT NOT NULL)",
     "CREATE TABLE pairs (a INT NOT NULL, b INT NOT NULL, v BIGINT NOT NULL, PRIMARY KEY (a, b))",
@@ -1317,18 +1347,20 @@ const PAIRS_DDL: &[&str] = &[
 /// the same rows. One source transaction changes `pairs` row (5,1) — a full unit — and `heads` row
 /// 5 — a partial key covering every unit with `a = 5`, (5,1) included — so one refresh holds a unit
 /// chunk and a partial chunk whose rows overlap. Placed, not raced: the test holds view row (5,1)
-/// past the row-lock bound and records every session of the engine that runs a statement on the
-/// view until the server has answered that hold once. Red before: the partial chunk's op ran beside
-/// the unit chunk's (one `JoinSet` in `Supervisor::run`) and waited on the same row from a second
-/// session, the self-contention behind the soak's 1205 on `w_item_tags`. Green: one session (its
-/// retries included), the partial chunk's write after it, and the view exact.
+/// past the row-lock bound and records every session of the engine that WRITES the view until the
+/// server has answered that hold once (reads take no row lock and are logged apart). Red before:
+/// the partial chunk's op ran beside the unit chunk's (one `JoinSet` in `Supervisor::run`) and
+/// waited on the same row from a second session. Green: one writer (its retries included), the
+/// partial chunk's write after it, and the view exact. The premise is checked, not assumed: the
+/// plan traces `heads` as a partial key, and ONE refresh took two ids (the unit and the key).
 #[test]
 fn sup_overlapping_chunks_of_one_refresh_never_write_at_once() {
     scenario("sup_overlap", |ctx| async move {
         let specs = vec![ViewSpec::new(
             "s_pairs",
             Kind::Incremental,
-            "SELECT p.a, p.b, p.v, h.w FROM pairs p JOIN heads h ON h.id = p.a",
+            "SELECT p.a, p.b, SUM(p.v) AS v, MAX(h.w) AS w FROM pairs p \
+             JOIN heads h ON h.id = p.a GROUP BY p.a, p.b",
         )];
         for family in Family::ALL {
             let Some(mut run) = Run::start_with(
@@ -1350,11 +1382,17 @@ fn sup_overlapping_chunks_of_one_refresh_never_write_at_once() {
             const T: Duration = Duration::from_secs(60);
             let leg = run.leg;
             run.verify("initial").await?;
+            let plan = run.log_since(0)?;
+            ensure!(
+                plan.contains("tracing=p:unit,h:partial"),
+                "{leg}: the premise is a view whose `heads` rows give partial unit keys; the \
+                 engine planned otherwise (see its `building` line)"
+            );
             let before = run.eng.snapshot();
-            let marked_before = run
+            let (marked_before, refreshed_before) = run
                 .eng
                 .view_stats(&run.src, "s_pairs")
-                .map_or(0, |s| s.entities_updated);
+                .map_or((0, 0), |s| (s.entities_updated, s.flushes));
             let guard = run.hold_where("s_pairs", "a = 5 AND b = 1").await?;
             let mut c = run.src.conn().await?;
             exec_all(
@@ -1367,14 +1405,16 @@ fn sup_overlapping_chunks_of_one_refresh_never_write_at_once() {
                 ],
             )
             .await?;
-            // Every session seen on the view until the server answered the held write once: the
-            // unit chunk's write has waited a whole bound by then, so a write of the partial chunk
-            // running beside it would have been waiting on the same row all that time.
-            let mut seen = std::collections::BTreeSet::new();
+            // Every session seen writing the view until the server answered the held write once:
+            // the unit chunk's write has waited a whole bound by then, so a write of the partial
+            // chunk running beside it would have been waiting on the same row all that time. The
+            // sessions running any statement on the view are kept apart, for the log only.
+            let (mut writers, mut any) = (BTreeSet::new(), BTreeSet::new());
             let deadline = std::time::Instant::now() + T;
             loop {
-                seen.extend(run.sessions_on("s_pairs").await?);
-                if !seen.is_empty()
+                writers.extend(run.writers_on("s_pairs").await?);
+                any.extend(run.sessions_on("s_pairs").await?);
+                if !writers.is_empty()
                     && run.eng.snapshot().supervisor_retries > before.supervisor_retries
                 {
                     break;
@@ -1382,26 +1422,30 @@ fn sup_overlapping_chunks_of_one_refresh_never_write_at_once() {
                 ensure!(
                     std::time::Instant::now() < deadline,
                     "{leg}: timed out after {T:?} waiting for the held write to be answered \
-                     (sessions seen: {seen:?})"
+                     (writers seen: {writers:?}, any statement: {any:?})"
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             guard.release().await?;
             run.verify("after the lock").await?;
-            let marked = run.eng.stats_of(&run.src, "s_pairs")?.entities_updated - marked_before;
+            let s = run.eng.stats_of(&run.src, "s_pairs")?;
+            let (marked, refreshed) = (
+                s.entities_updated - marked_before,
+                s.flushes - refreshed_before,
+            );
             ctx.log(format!(
-                "{leg} overlapping chunks: sessions on the view while (5,1) was held: {seen:?}; \
-                 ids refreshed {marked}"
+                "{leg} overlapping chunks: writers of the view while (5,1) was held: {writers:?} \
+                 (any statement: {any:?}); {marked} id(s) in {refreshed} refresh(es)"
             ));
             ensure!(
-                marked == 2,
-                "{leg}: the premise is one unit and one partial key in the refresh, it refreshed \
-                 {marked} id(s)"
+                marked == 2 && refreshed == 1,
+                "{leg}: the premise is one unit and one partial key in ONE refresh, it refreshed \
+                 {marked} id(s) in {refreshed} refresh(es)"
             );
             ensure!(
-                seen.len() == 1,
-                "{leg}: {} sessions of one refresh wrote the same view rows at once: {seen:?}",
-                seen.len()
+                writers.len() == 1,
+                "{leg}: {} sessions of one refresh wrote the same view rows at once: {writers:?}",
+                writers.len()
             );
             c.disconnect().await.ok();
             run.finish().await;

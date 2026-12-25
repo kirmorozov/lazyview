@@ -1,7 +1,7 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
 use crate::accumulate::{self, KeySet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::{self, Position};
+use crate::binlog::Position;
 use crate::cascade;
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{

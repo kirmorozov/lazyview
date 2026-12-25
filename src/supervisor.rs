@@ -1928,8 +1928,7 @@ pub(crate) async fn retrying_lock_conflicts<T, S, F>(
 where
     F: for<'a> FnMut(
         &'a mut S,
-    )
-        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + 'a>>,
 {
     let mut tries = Tries::new(metrics, what, policy);
     loop {
