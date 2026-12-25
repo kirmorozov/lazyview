@@ -1493,7 +1493,7 @@ pub(super) mod tests {
             drop(LookupRun::new(&p, &parts, 1000).unwrap());
             work::take_visits();
             work::take_held_visits();
-            let (run, allocs) = crate::alloc_measure::count(|| {
+            let (mut run, allocs) = crate::alloc_measure::count(|| {
                 std::hint::black_box(LookupRun::new(&p, &parts, 1000).unwrap())
             });
             fresh_visits[i] = work::take_visits();
