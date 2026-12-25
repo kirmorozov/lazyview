@@ -83,11 +83,12 @@ use crate::catalog::TableInfo;
 use crate::datum::{PgRowImage, RowImage};
 use crate::pgoutput;
 
-/// How long the catalog session lets a read block: it only ever reads `pg_catalog`, and the stream
-/// must not wait forever behind a lock someone holds on the source. The same setting the target's
-/// sessions get ([`crate::target::postgres::session_setup`]), chosen for a reader rather than a
-/// writer.
-const CATALOG_LOCK_WAIT_S: u64 = 5;
+/// How long the catalog session lets a read block or a statement run: it only ever reads
+/// `pg_catalog`, and the stream must not wait forever behind a lock or an unanswered statement on
+/// the source. The lock setting is the same one the target's sessions get
+/// ([`crate::target::postgres::session_setup`]); the statement setting is applied once on this
+/// session below, so the snapshot fence has a server-side bound rather than relying on the DSN.
+const CATALOG_WAIT_S: u64 = 5;
 
 /// One pgoutput row record's operation, as [`PgItem::Row`] reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -560,6 +561,30 @@ pub struct Flushed {
     pub restart: bool,
 }
 
+/// A stream start that one of the two gates refused ([`PgReader::admit`]): the operator's line,
+/// and whether the slot's row (rather than the server's identity) refused it. Permanent: the same
+/// start asks the same gate the same question.
+#[derive(Debug)]
+pub struct ResumeStop {
+    /// The gate's own message.
+    pub line: String,
+    /// The slot is lost, gone or ahead of the saved position.
+    pub slot: bool,
+}
+
+impl std::fmt::Display for ResumeStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.line)
+    }
+}
+
+impl std::error::Error for ResumeStop {}
+
+/// The gate refusal in `e`'s chain, if a gate refused.
+pub fn resume_stop(e: &anyhow::Error) -> Option<&ResumeStop> {
+    e.chain().find_map(|c| c.downcast_ref::<ResumeStop>())
+}
+
 /// What a stream is opened on: where, as what, and how long to wait for it.
 pub struct Config<'a> {
     /// The source's connection string — the same form the target's is, TLS rules included.
@@ -623,17 +648,32 @@ impl PgReader {
     /// second session. The answer is kept on the reader as [`PgReader::identity`] and is what
     /// [`PgReader::cursor_at`] renders every persisted position with.
     pub async fn connect(cfg: &Config<'_>) -> Result<Self> {
+        Self::admit(cfg).await?.start().await
+    }
+
+    /// [`PgReader::connect`] up to `START_REPLICATION`: the slot (made only for
+    /// [`ResumeFrom::FirstStream`]), the walsender session and both gates. A start that stops here
+    /// never became the slot's active session, so dropping the answer leaves the slot as it was.
+    pub async fn admit(cfg: &Config<'_>) -> Result<Admitted> {
         // The target's own connect: one definition of what a PostgreSQL session's TLS means in this
-        // crate (`crate::tls` is the one client-config builder), and the same session settings,
-        // which for a read-only catalog session cost five no-op `SET`s.
+        // crate (`crate::tls` is the one client-config builder), and the same session settings;
+        // the read-only catalog session pays for its `SET`s once at connect.
         let conn = crate::target::postgres::PgConn::connect(
             cfg.dsn,
-            CATALOG_LOCK_WAIT_S,
+            CATALOG_WAIT_S,
             None,
             cfg.connect_timeout,
         )
         .await
         .context("opening the catalog session of the PostgreSQL source")?;
+        // Bound the snapshot fence by the server, not by a client-side future drop: a statement
+        // timeout cancels the statement and leaves this ordinary session reusable. This is one SET
+        // per catalog connect, not another round trip in each flush.
+        let statement_timeout = format!("SET statement_timeout = '{CATALOG_WAIT_S}s'");
+        conn.client
+            .execute(&statement_timeout, &[])
+            .await
+            .context("bounding the PostgreSQL source catalog statements")?;
         let slot = Slot::for_instance(conn.client, cfg.instance_id);
         // 1. What the server has under this instance's name. The two arms differ in exactly one
         //    thing: [`ResumeFrom::FirstStream`] may make the slot, [`ResumeFrom::Saved`] may not.
@@ -745,11 +785,14 @@ impl PgReader {
         if let ResumeFrom::Saved(claim) = &cfg.resume_from {
             let verdict = super::resume::verdict(claim, &facts);
             if !verdict.is_go_on() {
-                return Err(anyhow!(
-                    "cannot resume the slot `{}` from the saved cursor: {}",
-                    slot.name(),
-                    verdict.message()
-                ));
+                return Err(anyhow::Error::new(ResumeStop {
+                    line: format!(
+                        "cannot resume the slot `{}` from the saved cursor: {}",
+                        slot.name(),
+                        verdict.message()
+                    ),
+                    slot: false,
+                }));
             }
         }
         // 4. GATE TWO, one function and one call site: the slot's own answer about the position.
@@ -764,8 +807,48 @@ impl PgReader {
         if verdict.is_stop() {
             // One line, the operator's whole path, and nothing changed: no slot made or moved, no
             // view touched, nothing rebuilt, the saved cursor where it was.
-            return Err(anyhow!("{}", verdict.message(slot.name())));
+            return Err(anyhow::Error::new(ResumeStop {
+                line: verdict.message(slot.name()),
+                slot: true,
+            }));
         }
+        Ok(Admitted {
+            slot,
+            stream,
+            facts,
+            start,
+        })
+    }
+}
+
+/// A stream both gates admitted, not started yet ([`PgReader::admit`]).
+pub struct Admitted {
+    slot: Slot<tokio_postgres::Client>,
+    stream: ReplicationStream,
+    facts: super::resume::ServerFacts,
+    start: u64,
+}
+
+impl Admitted {
+    /// The position the stream will deliver from: the saved one, or for
+    /// [`ResumeFrom::FirstStream`] the slot's own (a new slot's consistent point).
+    pub fn start_at(&self) -> u64 {
+        self.start
+    }
+
+    /// The cluster the walsender session answered for.
+    pub fn identity(&self) -> super::resume::ClusterIdentity {
+        self.facts.identity()
+    }
+
+    /// `START_REPLICATION`, and the reader over it.
+    pub async fn start(self) -> Result<PgReader> {
+        let Admitted {
+            slot,
+            mut stream,
+            facts,
+            start,
+        } = self;
         // Both gates answered: the server is the one the saved cursor names, and the slot will
         // deliver from the position asked for. Ask the server for the stream.
         stream
@@ -791,7 +874,7 @@ impl PgReader {
         // either pins the server's WAL or saves a position per beat, and a session that cannot answer
         // this one is a connect the supervisor retries.
         let wal_segment = super::slot::read_wal_segment_size(slot.client()).await?;
-        Ok(Self {
+        Ok(PgReader {
             slot,
             stream,
             maps: RelationMaps::default(),
@@ -809,7 +892,9 @@ impl PgReader {
             identity: facts.identity(),
         })
     }
+}
 
+impl PgReader {
     /// The next item, waiting for it. `Ok(None)` means the session ended — the server closed it, or
     /// [`PgReader::close`] asked it to.
     ///

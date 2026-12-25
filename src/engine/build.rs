@@ -32,7 +32,7 @@ use crate::supervisor;
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::FutureExt;
-use mysql_async::{Conn, Opts};
+use mysql_async::Conn;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -2718,7 +2718,7 @@ pub(super) fn check_reading(
 }
 
 pub(super) async fn build_task(
-    src_opts: Opts,
+    src_opts: target::Opts,
     src_schema: String,
     targets: Vec<BuildSpec>,
     plan: Arc<ViewPlan>,
@@ -2759,6 +2759,7 @@ pub(super) async fn build_task(
         // A PostgreSQL source does not reach the MySQL read (see [`refuse_postgres_at_build`]:
         // named, compiled in every profile, unreachable while config refuses `postgres://`).
         refuse_postgres_at_build(source_family)?;
+        let src_opts = super::connect::mysql_opts(&src_opts, "the build")?.clone();
         let _permit = slots.acquire_owned().await?;
         // #593: this build's target writes ARE writes of the instance even though they take no
         // supervisor write permit — the shadow DDLs, every chunk of `mv::fill` and the swaps below
