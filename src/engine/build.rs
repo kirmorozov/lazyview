@@ -468,10 +468,9 @@ impl Engine {
         for t in &touched {
             l.table_heads.insert(t.clone(), (head.clone(), at.clone()));
         }
-        info!(
-            view = %l.name,
-            "source schema changed; the view reads the same columns: new column positions, no rebuild"
-        );
+        // The caller announces this decision after the resume position is durable. Until then a
+        // crash can replay this DDL with a plan read from the newer catalog, which cannot prove
+        // that the old row layout was applied and rebuilds instead of resuming.
         let plan_head = l.plan_head();
         let s = &mut self.slots[i];
         s.last_plan = Some(plan);
