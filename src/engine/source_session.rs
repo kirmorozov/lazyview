@@ -180,6 +180,14 @@ impl SourceConnection {
                 // back is the caller's, which never heals the session for an answered conflict
                 // (`supervisor::transient_conn`). The step itself is host-neutral
                 // (`mysql::commit_order`), so the repeat is here, where the metrics live.
+                // Cost: `Policy::STATEMENTS` allows three retries, hence at most four calls to
+                // `mysql::commit_order`. Each call keeps that function's per-attempt bound (one
+                // commit query with the probe cached, or four/five queries including the first
+                // probe and table creation); a failed probe is retried because its cache was not
+                // set, so the whole wrapper is bounded by four times that per-attempt query bound.
+                // The wrapper allocates at most one boxed future per try; a repeated lock conflict
+                // also renders/stores one cause String in `Tries` (replaced by the next one), never
+                // a row- or event-sized collection.
                 let mut on = (c, at, instance_id, fallback, state, report, metrics);
                 supervisor::retrying_lock_conflicts(
                     metrics,

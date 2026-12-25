@@ -248,6 +248,9 @@ fn pg_lock_conflict(e: &anyhow::Error) -> bool {
 /// conflict is statement-level contention on a live connection, never "connection lost", which is
 /// why [`is_conn_lost`] leaves these codes out although the one list
 /// ([`crate::binlog::is_transient`]) carries 1205 and 1213 for its other callers.
+/// Cost: at most two finite anyhow-chain passes (the MySQL server-error pass and the PostgreSQL
+/// pass), with fixed code/SQLSTATE comparisons and no allocation. The chain length is the error's
+/// finite context depth, not a row or event count.
 pub(crate) fn lock_conflict(e: &anyhow::Error) -> bool {
     crate::source::server_errors(e).any(|se| matches!(se.code, 1205 | 1213)) || pg_lock_conflict(e)
 }
@@ -258,6 +261,11 @@ pub(crate) fn lock_conflict(e: &anyhow::Error) -> bool {
 /// and of the engine's source session (`Engine::heal_src`'s callers): an answered 1205 / 1213 (a
 /// row lock, or a metadata lock held past `lock_wait_timeout`) ended one statement on a connection
 /// that is still there, so it is repeated on it and never redialled.
+/// Cost: let `D` be the finite number of anyhow sources in this error (the context layers on these
+/// per-event/per-flush paths are a handful of fixed layers, never workload-sized collections).
+/// `binlog::is_transient` makes at most two `D`-link passes (14 server codes, five IO kinds and the
+/// closed-driver arm); `lock_conflict` makes at most two more. So this check inspects at most `4D`
+/// links with fixed-size downcasts/comparisons and allocates nothing; retry logging is separate.
 pub(crate) fn transient_conn(e: &anyhow::Error) -> bool {
     crate::binlog::is_transient(e) && !lock_conflict(e)
 }
@@ -1285,12 +1293,12 @@ impl Supervisor {
             return self.run_sweep(run).await;
         }
         // The units, then each set of partial unit keys.
-        let mut cursors: Vec<(Option<Vec<usize>>, ChunkCursor)> = units
+        let mut cursors: Vec<(Option<Arc<Vec<usize>>>, ChunkCursor)> = units
             .map(|u| (None, ChunkCursor::new(u.clone())))
             .into_iter()
             .chain(
                 run_sets(&run.job.plan.partial.sets, partial)
-                    .map(|(at, s)| (Some(at.clone()), ChunkCursor::new(s.clone()))),
+                    .map(|(at, s)| (Some(Arc::new(at.clone())), ChunkCursor::new(s.clone()))),
             )
             .collect();
         // One read of the whole view: a global aggregate's one row, or a whole unit-based
@@ -1307,7 +1315,9 @@ impl Supervisor {
         // rows, where the later one would wait on the earlier one's row locks past the target's
         // row-lock bound and would diff against old rows the earlier one is replacing. `opens` says
         // the next chunk is another cursor's than the ops already spawned (after the single read).
-        // No statement and no allocation: a join per cursor, once per refresh.
+        // No statement is issued here. A chunk allocates its key vector; a partial chunk clones
+        // only an `Arc` pointer (its position vector is allocated once per cursor at run setup).
+        // The joins happen at cursor boundaries, and `remove(0)` walks only the plan-time cursor list.
         let mut opens = false;
         loop {
             while let Some(r) = ops.try_join_next() {
@@ -1957,9 +1967,11 @@ fn run_sets<'a>(
 /// The next chunk of at most `n` keys from the first cursor that has one (a partial set's
 /// chunks constrain only its positions), and whether a cursor before it was used up on the way:
 /// then it is the first chunk of a cursor whose rows may overlap the earlier ones' (#1005, see
-/// [`Supervisor::run`]).
+/// [`Supervisor::run`]). Cost per call: the cursor walk is bounded by the plan-time cursor list;
+/// the inner key vector is the chunk's own allocation, and a partial chunk clones one `Arc`
+/// pointer, never the position vector. The inner keys move by value, with no `Box` allocation.
 fn next_chunk(
-    cursors: &mut Vec<(Option<Vec<usize>>, ChunkCursor)>,
+    cursors: &mut Vec<(Option<Arc<Vec<usize>>>, ChunkCursor)>,
     n: usize,
 ) -> Option<(UnitChunk, bool)> {
     let mut crossed = false;
@@ -1967,7 +1979,7 @@ fn next_chunk(
         match c.next_chunk(n) {
             Some(chunk) => {
                 let chunk = match at {
-                    Some(at) => UnitChunk::Partial(at.clone(), Box::new(chunk)),
+                    Some(at) => UnitChunk::Partial(Arc::clone(at), chunk.into()),
                     None => chunk,
                 };
                 return Some((chunk, crossed));
@@ -2267,6 +2279,15 @@ async fn vanished_op(
 /// connection that only the keeper's next try would give back. A connection still kept when the
 /// retries are spent goes back to its pool as a finished write's does (its last statement was
 /// answered; the PostgreSQL pool still checks the backend, [`Endpoint::recycle_pg`]).
+///
+/// Cost per op and per retry: `Policy::STATEMENTS.attempts = 3` means at most four tries (the
+/// initial try plus three retries). Every try calls `write_once` once and re-sends the whole chunk:
+/// one `mv::read_old` SELECT, one `diff` over that chunk's old and prepared rows, and one
+/// `mv::write_diff` over that chunk's diff. A lock-conflict retry keeps its connection and permit;
+/// other retries acquire a connection as before. If `R_old` is the rows selected by the chunk
+/// filter and `R_new` the prepared rows for it, the read/diff/write storage and walks are bounded
+/// by `R_old + R_new` and the resulting chunk diff (including the existing parameter/byte batch
+/// limits), never by another chunk, the whole view, or the event stream.
 async fn write_op(
     run: &Run,
     t: usize,
@@ -2327,6 +2348,13 @@ impl WriteConn {
 /// One try of [`write_op`]. `slot` holds the connection the previous try left (a lock conflict) or
 /// `None`; on return it holds the connection this try leaves to the next one, which [`fenced`]
 /// decides, and `None` for every other end. A try the write gate refuses never takes it.
+///
+/// One try's called path is chunk-bounded: `mv::read_old` returns only `R_old` rows for this
+/// chunk; `diff` groups and sorts only those rows plus the `R_new` prepared rows (worst-case
+/// comparison work is the corresponding sort, with diff keys/ops allocated for this chunk, or
+/// offloaded above `OFFLOAD_ROWS`/`OFFLOAD_DATUMS` with the same input bound); `mv::write_diff`
+/// visits each resulting diff group once and issues only its batched statements. Thus a retry
+/// repeats at most the same chunk-bounded work, not a whole-view walk.
 async fn write_once(
     run: &Run,
     target: &TargetJob,
@@ -2930,7 +2958,7 @@ mod tests {
         };
         let mut cursors = vec![
             (None, ChunkCursor::new(set(&[1, 2]))),
-            (Some(vec![0]), ChunkCursor::new(set(&[7]))),
+            (Some(Arc::new(vec![0])), ChunkCursor::new(set(&[7]))),
         ];
         let opens: Vec<bool> = std::iter::from_fn(|| next_chunk(&mut cursors, 1))
             .map(|(_, opens)| opens)
@@ -2939,6 +2967,38 @@ mod tests {
             opens,
             [false, false, true],
             "two unit chunks, then the partial set"
+        );
+    }
+
+    /// #1005 / guard R3: the cost of one partial chunk does not depend on the number of positions
+    /// in its set. The warm-up consumes the first key on the same cursor, so the measured call has
+    /// no first-use cache allocation. `count_bytes` resets both counters immediately before that
+    /// call; equal allocation bytes are the deterministic work check (the old `at.clone()` would
+    /// request `positions * size_of::<usize>()` additional bytes on every chunk).
+    #[test]
+    fn next_chunk_partial_position_count_does_not_change_chunk_cost() {
+        fn measure(positions: usize) -> (usize, usize) {
+            let at = Arc::new((0..positions).collect::<Vec<_>>());
+            let mut set = UnitSet::default();
+            set.insert_int(6);
+            set.insert_int(7);
+            let mut cursors = vec![(Some(Arc::clone(&at)), ChunkCursor::new(set))];
+            // Warm the cursor's integer cache outside the measured window, then leave one key.
+            assert!(next_chunk(&mut cursors, 1).is_some());
+            let (chunk, allocations, bytes) =
+                crate::alloc_measure::count_bytes(|| next_chunk(&mut cursors, 1));
+            let (chunk, crossed) = chunk.expect("the warm cursor still has a key");
+            assert!(!crossed && chunk.len() == 1);
+            assert!(allocations > 0, "the chunk key allocation was measured");
+            (allocations, bytes)
+        }
+
+        let small = measure(1_000);
+        let large = measure(10_000);
+        assert_eq!(small.0, large.0, "allocations per partial chunk");
+        assert_eq!(
+            small.1, large.1,
+            "allocation bytes / copy work per partial chunk"
         );
     }
 

@@ -226,7 +226,7 @@ pub(crate) fn unit_filter(
 fn filter_bind(
     chunk: &UnitChunk,
     cols: &[String],
-    _kinds: &[UnitKind],
+    kinds: &[UnitKind],
     types: &[&MvCol],
     first: usize,
 ) -> (String, Vec<Option<String>>) {
@@ -235,8 +235,18 @@ fn filter_bind(
         // column per position, so the two lists stay parallel here.
         let cols: Vec<String> = at.iter().map(|&u| cols[u].clone()).collect();
         let types: Vec<&MvCol> = at.iter().filter_map(|&u| types.get(u).copied()).collect();
-        return filter_bind(c, &cols, &[], &types, first);
+        return filter_bind_keys(c.keys_ref(), &cols, &[], &types, first);
     }
+    filter_bind_keys(chunk.keys_ref(), cols, kinds, types, first)
+}
+
+fn filter_bind_keys(
+    chunk: crate::accumulate::UnitChunkKeysRef<'_>,
+    cols: &[String],
+    _kinds: &[UnitKind],
+    types: &[&MvCol],
+    first: usize,
+) -> (String, Vec<Option<String>>) {
     if cols.is_empty() {
         // A view with no unit columns - the global aggregate, one unit: the whole table. An empty
         // column list would render `() IN (())`, a syntax error here, so the filter matches every
@@ -271,7 +281,7 @@ fn filter_bind(
             .collect()
     };
     let parts = match chunk {
-        UnitChunk::Ints(v) => {
+        crate::accumulate::UnitChunkKeysRef::Ints(v) => {
             let e = &exprs[0];
             let mut singles = Vec::new();
             let mut parts = Vec::new();
@@ -293,7 +303,7 @@ fn filter_bind(
             }
             parts // the runs are literals: no parameter, exactly as the MySQL form
         }
-        UnitChunk::Keys(keys) => {
+        crate::accumulate::UnitChunkKeysRef::Keys(keys) => {
             // A component that binds as NULL cannot sit in a row-value `IN` list (NULL equals
             // nothing there), so those keys go one by one. MySQL's partition adds the TIME and the
             // local-timestamp keys; PostgreSQL needs neither.
@@ -324,7 +334,6 @@ fn filter_bind(
             }
             parts
         }
-        UnitChunk::Partial(..) => unreachable!("rendered above"),
     };
     (or_join(parts), params)
 }
@@ -4339,11 +4348,9 @@ mod tests {
         assert!(p.is_empty(), "{p:?}");
 
         // A partial unit key constrains only its own positions.
-        let part = UnitChunk::Partial(
+        let part = UnitChunk::partial(
             vec![0],
-            Box::new(UnitChunk::Keys(
-                vec![vec![Datum::Int(5)].into_boxed_slice()],
-            )),
+            UnitChunk::Keys(vec![vec![Datum::Int(5)].into_boxed_slice()]),
         );
         let (f, p) = filter_bind(&part, &cols, &[], &types, 1);
         assert_eq!(f, "((\"_lv_u0\") = $1)");

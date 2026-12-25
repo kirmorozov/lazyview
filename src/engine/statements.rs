@@ -137,7 +137,7 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
         }
         for set in &p.partial.sets {
             for c in chunks(set.len()) {
-                let c = UnitChunk::Partial(set.clone(), Box::new(c));
+                let c = UnitChunk::partial(set.clone(), c);
                 let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
                 out.push(("partial", bound((l.source_sql(Some(&f)), ps))));
             }

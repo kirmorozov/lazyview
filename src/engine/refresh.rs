@@ -1529,7 +1529,7 @@ impl Engine {
             chunks.extend(
                 keys.chunks(per(at.len()))
                     .into_iter()
-                    .map(|c| UnitChunk::Partial(at.clone(), Box::new(c))),
+                    .map(|c| UnitChunk::partial(at.clone(), c)),
             );
         }
         for chunk in chunks {

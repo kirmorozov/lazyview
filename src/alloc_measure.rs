@@ -33,6 +33,7 @@ thread_local! {
     // Const-initialized and non-`Drop`: touching these from inside the allocator cannot itself
     // allocate (no lazy init, no TLS destructor to register).
     static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    static BYTES: Cell<usize> = const { Cell::new(0) };
     static ON: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -50,6 +51,7 @@ unsafe impl GlobalAlloc for Counting {
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() && ON.with(|on| on.get()) {
             ALLOCS.with(|c| c.set(c.get() + 1));
+            BYTES.with(|c| c.set(c.get().saturating_add(layout.size())));
         }
         p
     }
@@ -67,12 +69,21 @@ static COUNTING: Counting = Counting;
 /// outside this module: the nightly scaling check (`src/scale_check.rs`) and `accumulate`'s
 /// cascade-pot cost pin.
 pub(crate) fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let (out, n, _) = count_bytes(f);
+    (out, n)
+}
+
+/// As [`count`], but also returns the bytes requested from the allocator. The counters are reset
+/// immediately before `f` runs, so a caller can measure one hot-path call without setup allocations.
+pub(crate) fn count_bytes<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     ALLOCS.with(|c| c.set(0));
+    BYTES.with(|c| c.set(0));
     ON.with(|on| on.set(true));
     let out = f();
     let n = ALLOCS.with(|c| c.get());
+    let bytes = BYTES.with(|c| c.get());
     ON.with(|on| on.set(false));
-    (out, n)
+    (out, n, bytes)
 }
 
 /// Reports a measured cost, so `cargo test --lib alloc_measure -- --nocapture` shows every
