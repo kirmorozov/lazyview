@@ -517,10 +517,13 @@ mod tests {
             // D = 32 expired entries with E = 64 images.
             let mut lb = Lookback::default();
             window(&mut lb);
-            let ((), allocs) =
-                crate::alloc_measure::count(|| lb.prune(&pos(EXPIRED as u64)));
+            let ((), allocs) = crate::alloc_measure::count(|| lb.prune(&pos(EXPIRED as u64)));
             pruned[i] = (work::take_visits(), allocs);
-            assert_eq!(pruned[i], (2 * EXPIRED as u64, 0), "E at H={n}, no allocation");
+            assert_eq!(
+                pruned[i],
+                (2 * EXPIRED as u64, 0),
+                "E at H={n}, no allocation"
+            );
             assert_eq!(lb.key_count(), 2 * (n - EXPIRED));
             assert_eq!(lb.held(0).len(), n - EXPIRED);
             println!(
@@ -549,7 +552,10 @@ mod tests {
         lb.prune(&pos(500));
         assert_eq!(lb.key_count(), 4);
         assert_eq!(lb.floor(), Some(&pos(80)));
-        assert_eq!((held_ints(&lb, 0), held_ints(&lb, 1)), (vec![2, 4], vec![2]));
+        assert_eq!(
+            (held_ints(&lb, 0), held_ints(&lb, 1)),
+            (vec![2, 4], vec![2])
+        );
         assert_consistent(&lb);
         lb.prune(&pos(900));
         assert!(lb.is_empty());
@@ -600,7 +606,10 @@ mod tests {
         }
         lb.prune(&pos(16));
         assert_consistent(&lb);
-        assert_eq!(held_ints(&lb, 0), [3, 11, 16, 17, 18, 19, 20, 21, 22, 23, 24]);
+        assert_eq!(
+            held_ints(&lb, 0),
+            [3, 11, 16, 17, 18, 19, 20, 21, 22, 23, 24]
+        );
         lb.prune(&pos(200));
         assert!(lb.held(0).is_empty() && lb.images[0].slots.is_empty());
     }

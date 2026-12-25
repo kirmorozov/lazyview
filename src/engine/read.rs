@@ -842,7 +842,10 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
     for set in combos.sets() {
         let parts: Vec<LookupInput<'_>> = match set.as_slice() {
             [a] => vec![(*a, &images[*a], &[][..])],
-            _ => set.iter().map(|&a| (a, &images[a], recent.held(a))).collect(),
+            _ => set
+                .iter()
+                .map(|&a| (a, &images[a], recent.held(a)))
+                .collect(),
         };
         lookup(r, plan, &parts, units).await?;
     }
@@ -1314,7 +1317,7 @@ impl<'a> LookupRun<'a> {
             let mut bind = |key: &Key| params.extend(key.iter().zip(cols).map(|(d, c)| c.bind(d)));
             match chunks[k] {
                 Chunk::Fresh(keys) => keys.iter().for_each(|&key| bind(key)),
-                Chunk::Held(keys) => keys.iter().for_each(|key| bind(&**key)),
+                Chunk::Held(keys) => keys.iter().for_each(|key| bind(key)),
             }
         }
         (sql, params)
