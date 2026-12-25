@@ -46,19 +46,6 @@ fn plan_for(
         };
         def.query = query;
     }
-    plan_parsed(&def, default_schema, tables, family)
-}
-
-/// Plan an already parsed definition without reading its source text again. The golden corpus is
-/// MySQL-written: its PostgreSQL dump keeps that tree and changes only the planner family, while
-/// `plan_for` is the cross-family parser test used by the differential tests.
-fn plan_parsed(
-    def: &ParsedDef,
-    default_schema: &str,
-    tables: &HashMap<TableRef, Arc<TableInfo>>,
-    family: Family,
-) -> anyhow::Result<ViewPlan> {
-    let mut def = def.clone();
     def.family = family;
     analyzer_plan(&def, default_schema, tables)
 }
