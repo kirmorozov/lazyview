@@ -401,7 +401,8 @@ pub(crate) fn virtual_expansion(
         let n = if depth > 16 {
             None
         } else {
-            parse_sql_in(family, &g.expr, |p| p.parse_expr()).and_then(|e| {
+            parse_sql_in(family, &g.expr, |p| p.parse_expr()).and_then(|mut e| {
+                crate::dialect::fold_names(family, &mut e);
                 let mut n = 0usize;
                 let mut ok = true;
                 let _ = visit_expressions(&e, |x: &Expr| {
@@ -453,6 +454,7 @@ pub(crate) fn virtual_expansion(
             return Err(unreadable());
         }
         let mut e = parse_sql_in(family, &g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
+        crate::dialect::fold_names(family, &mut e);
         let kind = value_kind(&e, t, family);
         let mut converted = virtual_conversion(col, kind).ok_or_else(|| {
             format!(

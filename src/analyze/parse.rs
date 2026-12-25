@@ -205,7 +205,11 @@ pub fn parse_definition_in(family: Family, def: &str) -> Result<ParsedDef> {
     let mut parts = Vec::new();
     loop {
         match word(i) {
-            Some(Token::Word(w)) => parts.push(unquote(&w.value, w.quote_style)),
+            Some(Token::Word(w)) => parts.push(crate::dialect::fold_name(
+                family,
+                unquote(&w.value, w.quote_style),
+                w.quote_style.is_some(),
+            )),
             _ => bail!("expected view name after VIEW"),
         }
         i += 1;
@@ -220,7 +224,11 @@ pub fn parse_definition_in(family: Family, def: &str) -> Result<ParsedDef> {
         i += 1;
         loop {
             match word(i) {
-                Some(Token::Word(w)) => columns.push(unquote(&w.value, w.quote_style)),
+                Some(Token::Word(w)) => columns.push(crate::dialect::fold_name(
+                    family,
+                    unquote(&w.value, w.quote_style),
+                    w.quote_style.is_some(),
+                )),
                 Some(Token::Comma) => {}
                 Some(Token::RParen) => {
                     i += 1;
@@ -281,7 +289,8 @@ pub fn parse_definition_in(family: Family, def: &str) -> Result<ParsedDef> {
         bail!("the definition contains {statements} statements: {SINGLE_SELECT}");
     }
     let mut parser = crate::dialect::new_parser(family, rest.to_vec())?;
-    let query = parser.parse_query().context("parse SELECT")?;
+    let mut query = parser.parse_query().context("parse SELECT")?;
+    crate::dialect::fold_names(family, &mut query);
     // The servers refuse variables in a view (ERROR 1351) and their values change without a
     // source change.
     let mut variable = None;
@@ -348,7 +357,12 @@ pub fn parse_definition_in(family: Family, def: &str) -> Result<ParsedDef> {
         .zip(body.last())
         .and_then(|(a, b)| text.text(a, b))
         .filter(|sql| {
-            parse_sql_in(family, sql, |p| p.parse_query()).map(|q| q.to_string())
+            parse_sql_in(family, sql, |p| {
+                let mut q = p.parse_query()?;
+                crate::dialect::fold_names(family, &mut q);
+                Ok(q)
+            })
+            .map(|q| q.to_string())
                 == Some(query.to_string())
         })
         .map(str::to_string)
@@ -504,7 +518,16 @@ pub(crate) fn cte_names(query: &Query) -> Vec<String> {
 
 /// Tables read by a stored SELECT (e.g. a SQL view's definition); empty if it does not parse.
 pub fn select_tables(select_sql: &str, default_schema: &str) -> Vec<TableRef> {
-    match parse_sql(select_sql, |p| p.parse_query()) {
+    select_tables_in(Family::Mysql, select_sql, default_schema)
+}
+
+/// [`select_tables`] on the parse profile of `family`.
+pub fn select_tables_in(family: Family, select_sql: &str, default_schema: &str) -> Vec<TableRef> {
+    match parse_sql_in(family, select_sql, |p| {
+        let mut q = p.parse_query()?;
+        crate::dialect::fold_names(family, &mut q);
+        Ok(q)
+    }) {
         Some(q) => referenced_tables(&q, default_schema),
         None => Vec::new(),
     }

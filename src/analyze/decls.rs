@@ -436,7 +436,11 @@ pub fn parsed_decls_in(family: Family, def: &str) -> Vec<IndexDecl> {
 pub(crate) fn parse_decl(family: Family, stmt: &str) -> Result<ParsedStmt> {
     let tokens = crate::dialect::tokenize(family, stmt)
         .ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))?;
-    let mut c = Cur { t: &tokens, i: 0 };
+    let mut c = Cur {
+        t: &tokens,
+        i: 0,
+        family,
+    };
     c.ws();
     if c.kw("CREATE") {
         c.i += 1;
@@ -1294,6 +1298,7 @@ pub(crate) fn view_columns(query: &Query) -> Vec<String> {
 struct Cur<'a> {
     t: &'a [TokenWithSpan],
     i: usize,
+    family: Family,
 }
 
 impl Cur<'_> {
@@ -1513,7 +1518,11 @@ impl Cur<'_> {
             Some(t) => match &t.token {
                 Token::Word(w) => {
                     self.i += 1;
-                    Ok(unquote(&w.value, w.quote_style))
+                    Ok(crate::dialect::fold_name(
+                        self.family,
+                        unquote(&w.value, w.quote_style),
+                        w.quote_style.is_some(),
+                    ))
                 }
                 Token::SingleQuotedString(s) | Token::DoubleQuotedString(s) => {
                     self.i += 1;

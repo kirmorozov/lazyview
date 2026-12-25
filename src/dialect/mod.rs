@@ -21,6 +21,9 @@
 //! DSN rules and the cross-family quoting dispatch live on the target's `Kind`, a re-export of
 //! [`Family`] (see `src/target/mod.rs`).
 
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{Ident, VisitMut, VisitorMut};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::TokenWithSpan;
 
@@ -54,33 +57,34 @@ pub enum Family {
 /// connect until a PostgreSQL reader starts one (phase S5), so the analyzer has no PostgreSQL
 /// definitions yet.
 pub(crate) fn tokenize_view(family: Family, sql: &str) -> anyhow::Result<Vec<TokenWithSpan>> {
-    let mut tokens = match family {
+    match family {
         Family::Mysql => mysql::tokenize_view(sql),
         Family::Postgres => postgres::tokenize_view(sql),
-    }?;
-    fold_names(family, &mut tokens);
-    Ok(tokens)
+    }
 }
 
-/// The names of `tokens` as `family`'s server reads them, so that every name of a tree parsed from
-/// them is the server's real name: PostgreSQL folds an unquoted identifier to lower case as its
-/// lexer reads it (a double-quoted one is exactly what was written); the MySQL family's names stay
-/// as written. Done on the tokens, where the server does it, so no identifier of the tree is left
-/// out: every name the parser makes comes from a word token (an alias, a CTE, a function, a
-/// table-factor argument, a nested query's). A keyword keeps its meaning (the tokenizer has already
-/// classified it); only the text of an unquoted word is folded. Spans are untouched, so the
-/// source text of an item is still found.
-pub(crate) fn fold_names(family: Family, tokens: &mut [TokenWithSpan]) {
+/// Fold the names in a parsed tree as `family`'s server reads them. PostgreSQL folds an unquoted
+/// identifier to lower case (a double-quoted one is exactly what was written); the MySQL family's
+/// names stay as written. This is an AST walk, not a token rewrite: SQL keywords are tokens, not
+/// `Ident` nodes, and must keep their meaning and spelling. The walk covers nested queries,
+/// aliases, CTEs, function names and table-factor arguments; spans are untouched, so source text
+/// lookups still use the original tokens.
+pub(crate) fn fold_names<N: VisitMut>(family: Family, node: &mut N) {
     if family != Family::Postgres {
         return;
     }
-    for t in tokens {
-        if let sqlparser::tokenizer::Token::Word(w) = &mut t.token {
-            if w.quote_style.is_none() {
-                w.value = postgres::fold_name(std::mem::take(&mut w.value), false);
+    struct Fold;
+    impl VisitorMut for Fold {
+        type Break = ();
+
+        fn pre_visit_ident(&mut self, i: &mut Ident) -> ControlFlow<()> {
+            if i.quote_style.is_none() && !text::holds_place(&i.value) {
+                i.value = postgres::fold_name(std::mem::take(&mut i.value), false);
             }
+            ControlFlow::Continue(())
         }
     }
+    let _ = node.visit(&mut Fold);
 }
 
 /// A query parser over tokens with locations on `family`'s parse profile ([`mysql::new_parser`],
@@ -104,11 +108,10 @@ pub(crate) fn parser(family: Family, tokens: Vec<TokenWithSpan>) -> Parser<'stat
 /// a follow-up statement, a generated column's expression): `family`'s profile without the
 /// definition's refusals ([`tokenize_view`]), no unescaping. `None`: the text does not tokenize.
 pub(crate) fn tokenize(family: Family, sql: &str) -> Option<Vec<TokenWithSpan>> {
-    let mut tokens = match family {
+    let tokens = match family {
         Family::Mysql => mysql::tokenize(sql),
         Family::Postgres => postgres::tokenize(sql),
     }?;
-    fold_names(family, &mut tokens);
     Some(tokens)
 }
 

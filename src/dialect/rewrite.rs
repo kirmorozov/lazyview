@@ -531,9 +531,11 @@ mod tests {
 
     fn postgres(sql: &str) -> Query {
         let tokens = super::super::tokenize(Family::Postgres, sql).unwrap();
-        *super::super::parser(Family::Postgres, tokens)
+        let mut q = *super::super::parser(Family::Postgres, tokens)
             .parse_query()
-            .unwrap()
+            .unwrap();
+        super::super::fold_names(Family::Postgres, &mut q);
+        q
     }
 
     /// Every form lazyview itself adds to a statement, MySQL to PostgreSQL and back: the same

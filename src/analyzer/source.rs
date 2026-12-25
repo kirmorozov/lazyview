@@ -57,7 +57,8 @@ pub(crate) fn tokenize_in(family: Family, sql: &str) -> Option<Vec<TokenWithSpan
 pub(crate) fn parse_query_in(family: Family, sql: &str) -> Option<(Query, Vec<TokenWithSpan>)> {
     let tokens = tokenize_in(family, sql)?;
     let mut p = crate::dialect::parser(family, tokens.clone());
-    let q = p.parse_query().ok()?;
+    let mut q = p.parse_query().ok()?;
+    crate::dialect::fold_names(family, &mut q);
     while p.peek_token().token == Token::SemiColon {
         p.next_token();
     }
@@ -152,7 +153,8 @@ impl<'a> Text<'a> {
                 .map(|(text, item)| {
                     let mut p =
                         crate::dialect::parser(self.family, tokenize_in(self.family, text)?);
-                    let parsed = p.parse_select_item().ok()?;
+                    let mut parsed = p.parse_select_item().ok()?;
+                    crate::dialect::fold_names(self.family, &mut parsed);
                     (p.peek_token().token == Token::EOF && parsed.to_string() == item.to_string())
                         .then(|| text.to_string())
                 })

@@ -19,7 +19,7 @@ use sqlparser::ast::{BinaryOperator, Expr, Ident};
 
 use super::super::build::lateral_refusal;
 use super::super::normalize::{output_alias, AliasClause};
-use super::plan_for;
+use super::{canonical_shape, plan_for};
 use crate::analyze::{parse_definition, Mode};
 use crate::catalog::test_catalog::{table, wide_catalog};
 use crate::catalog::{TableInfo, TableRef};
@@ -89,8 +89,8 @@ fn an_output_alias_in_group_by_plans_the_same_on_both_families() {
         "SELECT status AS g, customer_id, COUNT(*) AS n FROM orders GROUP BY status HAVING status <> 'x'",
     ] {
         assert_eq!(
-            shape(sql, Family::Mysql),
-            shape(sql, Family::Postgres),
+            canonical_shape(&shape(sql, Family::Mysql)),
+            canonical_shape(&shape(sql, Family::Postgres)),
             "{sql}: the two families must not differ on a GROUP BY output alias"
         );
     }
@@ -201,7 +201,10 @@ fn a_grouped_primary_key_determines_the_select_list_only_for_the_family_that_kno
     // the rule changes what is merged, not what is grouped.
     let alone =
         "SELECT o.id, o.note FROM (SELECT id, note, MAX(total) AS m FROM orders GROUP BY id) o";
-    assert_eq!(shape(alone, Family::Mysql), shape(alone, Family::Postgres));
+    assert_eq!(
+        canonical_shape(&shape(alone, Family::Mysql)),
+        canonical_shape(&shape(alone, Family::Postgres))
+    );
 }
 
 /// The rule stops where the server's rule stops: only the **primary key** unlocks the determined
@@ -312,7 +315,8 @@ fn a_key_determines_its_own_items_columns_and_no_ones_else() {
     let pg = shape(others_column, Family::Postgres);
     assert!(mysql.starts_with("FULL: "), "{mysql}");
     assert_eq!(
-        pg, mysql,
+        canonical_shape(&pg),
+        canonical_shape(&mysql),
         "a column of a table whose key is not grouped determines nothing"
     );
     // The same shape reading only the keyed table's own columns: the merge the rule is for.
@@ -345,7 +349,7 @@ fn a_having_alias_resolves_only_where_the_server_resolves_it() {
     // resolution the server does not perform.
     assert_eq!(
         shape(sql, Family::Postgres),
-        "Grouped: SELECT `orders`.status AS `g`, COUNT(*) AS n FROM orders \
+        "Grouped: SELECT `orders`.status AS `g`, count(*) AS n FROM orders \
          GROUP BY `orders`.status HAVING g <> 'new'"
     );
     // A qualified reference is not the flag's: it means the same on both servers, and the plan is
@@ -353,7 +357,7 @@ fn a_having_alias_resolves_only_where_the_server_resolves_it() {
     let qualified = "SELECT x.status AS g, COUNT(*) AS n FROM (SELECT id, status FROM orders) x \
                      GROUP BY g HAVING x.status <> 'new'";
     assert_eq!(
-        shape(qualified, Family::Mysql),
-        shape(qualified, Family::Postgres)
+        canonical_shape(&shape(qualified, Family::Mysql)),
+        canonical_shape(&shape(qualified, Family::Postgres))
     );
 }

@@ -37,8 +37,53 @@ fn plan_for(
     family: Family,
 ) -> anyhow::Result<ViewPlan> {
     let mut def = def.clone();
+    if def.family != family {
+        // A family change is a new query parse, not just a marker change. Use the source parser
+        // here rather than the definition entry point: these tests deliberately ask the planner
+        // for its own refusal of constructs the parse profile rejects earlier.
+        let Some((query, _)) = super::source::parse_query_in(family, &def.query_sql) else {
+            return Err(anyhow::anyhow!("cannot reparse the query as {family:?}"));
+        };
+        def.query = query;
+    }
     def.family = family;
     analyzer_plan(&def, default_schema, tables)
+}
+
+/// The plan shapes compared by the family differential tests, with call-name case canonicalized.
+/// Parsing a PostgreSQL definition folds an unquoted function name just like any other identifier;
+/// those tests are about the planner's shape, not about preserving the source's function spelling.
+/// Tokenizing both rendered shapes keeps every other difference (names, literals and quoting) strict.
+fn canonical_shape(shape: &str) -> Vec<String> {
+    let sql = ["Grouped: ", "Global: ", "Spj: "]
+        .iter()
+        .find_map(|prefix| shape.strip_prefix(prefix))
+        .unwrap_or(shape);
+    let Some(tokens) = crate::dialect::tokenize(Family::Mysql, sql) else {
+        return vec![shape.to_string()];
+    };
+    let tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|t| !matches!(&t.token, sqlparser::tokenizer::Token::Whitespace(_)))
+        .collect();
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mut token = t.token.clone();
+            if let sqlparser::tokenizer::Token::Word(w) = &mut token {
+                if w.quote_style.is_none()
+                    && tokens.get(i + 1).is_some_and(|next| {
+                        matches!(&next.token, sqlparser::tokenizer::Token::LParen)
+                    })
+                {
+                    w.value = w.value.to_uppercase();
+                    w.keyword = sqlparser::keywords::Keyword::NoKeyword;
+                }
+            }
+            format!("{token:?}")
+        })
+        .collect()
 }
 
 fn reason(sql: &str) -> String {

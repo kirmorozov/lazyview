@@ -47,7 +47,7 @@ fn a_postgres_definition_has_the_servers_names() {
     }
     assert_eq!(
         p.query.to_string(),
-        r#"SELECT "Owner", o.amount AS total, (SELECT max(x.id) FROM extra AS x) AS top FROM orders AS o WHERE "Owner" IS NOT NULL"#
+        r#"SELECT "Owner", o.amount AS total, (SELECT max(x.id) FROM extra x) AS top FROM orders o WHERE "Owner" IS NOT NULL"#
     );
     assert_eq!(
         p.query_sql,
@@ -73,7 +73,7 @@ fn the_mysql_short_form_is_the_mysql_family() {
     assert_eq!(a.name, "Totals");
     assert_eq!(
         a.query.to_string(),
-        "SELECT `Owner`, o.Amount AS Total FROM Orders AS o"
+        "SELECT `Owner`, o.Amount AS Total FROM Orders o"
     );
 }
 

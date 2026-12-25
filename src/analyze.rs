@@ -43,7 +43,7 @@ pub use self::parse::{
     body_hash, body_hash_in, body_hashes, body_hashes_in, decls_hash, decls_hash_in,
     definition_hash, definition_name, definition_name_in, function_calls, is_create_statement,
     is_create_statement_in, parse_definition, parse_definition_in, parse_select, parse_select_in,
-    referenced_tables, same_body, same_body_in, select_tables, ParsedDef,
+    referenced_tables, same_body, same_body_in, select_tables, select_tables_in, ParsedDef,
 };
 pub(crate) use self::plan::int_sql;
 pub use self::plan::{
@@ -55,6 +55,7 @@ pub(crate) use self::vocab::{ident_name, qident, STAR_USING};
 pub use self::vocab::{quote_ident, set_reserved};
 
 /// Parses all of `sql`, MySQL-family SQL, with `f` ([`parse_sql_in`]).
+#[cfg(test)]
 pub(crate) fn parse_sql<T>(
     sql: &str,
     f: impl FnOnce(&mut Parser) -> Result<T, ParserError>,
