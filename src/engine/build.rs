@@ -1293,6 +1293,7 @@ impl Engine {
     /// that does not — and they go to the version that serves from now on, so a change is
     /// never left behind by the swap. `dispatch_swap` is the rule of a version no target has
     /// renamed yet; see the block it guards.
+    #[allow(clippy::too_many_arguments)] // finish_serving: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     async fn finish_serving(
         &mut self,
         i: usize,
@@ -2352,6 +2353,7 @@ pub(super) fn statement_target_table(query: &str) -> Option<String> {
 /// and retries it as for any build. A target that stops answering is not: the swap runs for as long
 /// as the target answers a connect of its own ([`target::while_answering`]), and a
 /// silent target is this report's failure, as in the build task (#379).
+#[allow(clippy::too_many_arguments)] // swap_task: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn swap_task(
     targets: Vec<(String, target::Opts, String, target::Kind, Option<String>)>,
     name: String,
@@ -2717,6 +2719,7 @@ pub(super) fn check_reading(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // build_task: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn build_task(
     src_opts: target::Opts,
     src_schema: String,
