@@ -692,6 +692,7 @@ pub(crate) async fn create_shadow_marked(
 /// after the swap (the connection is shared with the engine's other statements). `single_try`
 /// runs the block once, without the retry policy: the binlog loop's tail uses it, so the shared
 /// reader never waits for a lock (N-02); the swap task off the loop does not.
+#[allow(clippy::too_many_arguments)] // swap: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(crate) async fn swap(
     conn: &mut Conn,
     kind: Kind,

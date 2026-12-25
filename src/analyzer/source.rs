@@ -100,6 +100,8 @@ pub(crate) struct Text<'a> {
     tokens: Vec<TokenWithSpan>,
     line_starts: Vec<usize>,
     /// Item texts per SELECT, keyed by the location of its `SELECT` keyword.
+    #[allow(clippy::type_complexity)]
+    // Text::cache: parser offsets map to optional item texts; the key and value stay explicit.
     cache: std::cell::RefCell<HashMap<(u64, u64), Vec<Option<String>>>>,
 }
 

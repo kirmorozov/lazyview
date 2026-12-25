@@ -42,6 +42,7 @@ fn attr(attname: &str, pg_type: &str, not_null: bool) -> AttributeRow {
 /// fills `Generated` (stored in the image, virtual never), every type lands in the catalog
 /// vocabulary the target's map knows, and the keys follow the NOT NULL rule.
 #[test]
+#[allow(clippy::type_complexity)] // pg_catalog_rows_build_a_table_info: key rows use the statistics tuple's fixed five fields.
 fn pg_catalog_rows_build_a_table_info() {
     let rows = vec![
         attribute_row("id", "integer", true, "a", "", None),
@@ -280,6 +281,7 @@ fn pg_type_inverse_matches_the_target_map() {
 /// A unique index is a key only over whole NOT NULL columns; a key column the table does not
 /// have is broken metadata - a loud error, never a silently shorter key (CA1).
 #[test]
+#[allow(clippy::type_complexity)] // keys_need_whole_not_null_columns: these key rows use the statistics tuple's fixed five fields.
 fn keys_need_whole_not_null_columns() {
     let columns = columns_from_pg_rows(vec![
         attr("id", "integer", true),

@@ -506,6 +506,7 @@ fn search(p: &ViewPlan, y: usize) -> Result<Chain, String> {
 /// (its column -> the partner's alias column) and the id positions the chain reaches.
 /// (The triple projection of [`search`]; the hop SQL and the EXPLAIN use [`hop`] instead.)
 #[cfg(test)]
+#[allow(clippy::type_complexity)] // chain: aliases, link pairs and reached id positions are the test's triple projection.
 fn chain(
     p: &ViewPlan,
     y: usize,
