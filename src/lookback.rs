@@ -39,7 +39,309 @@ use foldhash::fast::RandomState;
 
 type SharedKey = Arc<Key>;
 type SharedKeySet = HashSet<SharedKey, RandomState>;
-type KeyCounts = HashMap<SharedKey, usize, RandomState>;
+type NodeId = usize;
+type ChunkId = usize;
+
+#[derive(Clone, Copy)]
+struct KeyLocation {
+    /// The number of held entries containing this key.
+    count: usize,
+    /// The stable node in the held chunk list. Chunk compaction moves nodes, not key payloads.
+    node: NodeId,
+}
+type KeyCounts = HashMap<SharedKey, KeyLocation, RandomState>;
+
+struct KeyNode {
+    key: SharedKey,
+    chunk: ChunkId,
+    index: usize,
+}
+
+#[derive(Default)]
+struct KeyChunk {
+    nodes: Vec<NodeId>,
+}
+
+/// The distinct held keys of one alias, partitioned into reusable bounded chunks.
+///
+/// Every chunk except the last is full. Removing a key from a full non-last chunk moves one node
+/// from the last chunk into its vacancy, so this invariant is maintained without rescanning the
+/// alias. A lookup can therefore ask for a chunk count or slice arithmetically, without visiting
+/// any held key. The count map and the nodes share one `Arc` payload with the heap's image sets.
+pub struct HeldImages {
+    counts: KeyCounts,
+    nodes: Vec<Option<KeyNode>>,
+    free_nodes: Vec<NodeId>,
+    chunks: Vec<Option<KeyChunk>>,
+    free_chunks: Vec<ChunkId>,
+    /// Active chunk ids, in insertion order. The last active chunk may be under-full.
+    active: Vec<ChunkId>,
+    chunk_size: usize,
+}
+
+impl Default for HeldImages {
+    fn default() -> Self {
+        Self::new(1024)
+    }
+}
+
+impl HeldImages {
+    fn new(chunk_size: usize) -> Self {
+        Self {
+            counts: KeyCounts::default(),
+            nodes: Vec::new(),
+            free_nodes: Vec::new(),
+            chunks: Vec::new(),
+            free_chunks: Vec::new(),
+            active: Vec::new(),
+            chunk_size: chunk_size.max(1),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.counts.len()
+    }
+
+    pub(crate) fn contains(&self, key: &Key) -> bool {
+        self.counts.contains_key(key)
+    }
+
+    /// Insert a fresh key, reusing an existing `Arc` when this alias already holds it.
+    fn insert_key(&mut self, key: &Key) -> SharedKey {
+        if let Some((existing, _)) = self.counts.get_key_value(key) {
+            let existing = existing.clone();
+            self.counts
+                .get_mut(&existing)
+                .expect("the existing key has a location")
+                .count += 1;
+            return existing;
+        }
+        let shared = Arc::new(key.clone());
+        self.insert_shared(shared.clone());
+        shared
+    }
+
+    /// Insert a key owned by another held entry, canonicalizing it to this aggregate's node.
+    fn insert_shared(&mut self, key: SharedKey) -> SharedKey {
+        if let Some((existing, _)) = self.counts.get_key_value(&key) {
+            let existing = existing.clone();
+            self.counts
+                .get_mut(&existing)
+                .expect("the existing key has a location")
+                .count += 1;
+            return existing;
+        }
+
+        let chunk = match self.active.last().copied() {
+            Some(chunk)
+                if self.chunks[chunk]
+                    .as_ref()
+                    .expect("an active chunk exists")
+                    .nodes
+                    .len()
+                    < self.chunk_size =>
+            {
+                chunk
+            }
+            _ => self.new_chunk(),
+        };
+        let node = self.new_node(key.clone(), chunk);
+        let index = self.chunks[chunk]
+            .as_ref()
+            .expect("the new chunk exists")
+            .nodes
+            .len();
+        self.nodes[node].as_mut().expect("the new node exists").index = index;
+        self.chunks[chunk]
+            .as_mut()
+            .expect("the new chunk exists")
+            .nodes
+            .push(node);
+        self.counts.insert(
+            key.clone(),
+            KeyLocation {
+                count: 1,
+                node,
+            },
+        );
+        key
+    }
+
+    fn new_chunk(&mut self) -> ChunkId {
+        let chunk = if let Some(chunk) = self.free_chunks.pop() {
+            self.chunks[chunk] = Some(KeyChunk::default());
+            chunk
+        } else {
+            let chunk = self.chunks.len();
+            self.chunks.push(Some(KeyChunk::default()));
+            chunk
+        };
+        self.active.push(chunk);
+        chunk
+    }
+
+    fn new_node(&mut self, key: SharedKey, chunk: ChunkId) -> NodeId {
+        let node = KeyNode {
+            key,
+            chunk,
+            index: 0,
+        };
+        if let Some(node_id) = self.free_nodes.pop() {
+            self.nodes[node_id] = Some(node);
+            node_id
+        } else {
+            let node_id = self.nodes.len();
+            self.nodes.push(Some(node));
+            node_id
+        }
+    }
+
+    /// Remove one containing entry's reference to `key`. The key remains in the chunks until its
+    /// last containing entry expires. Expected work is O(1), including the one-node compaction.
+    fn remove(&mut self, key: &SharedKey) {
+        let node = {
+            let location = self
+                .counts
+                .get_mut(key)
+                .expect("a held entry key has a count");
+            location.count -= 1;
+            if location.count != 0 {
+                return;
+            }
+            location.node
+        };
+        let (chunk, index) = {
+            let node_ref = self.nodes[node].as_ref().expect("the counted node exists");
+            (node_ref.chunk, node_ref.index)
+        };
+        let is_last = self.active.last().copied() == Some(chunk);
+
+        {
+            let nodes = &mut self.chunks[chunk]
+                .as_mut()
+                .expect("the counted chunk exists")
+                .nodes;
+            let removed = nodes.swap_remove(index);
+            debug_assert_eq!(removed, node);
+            if index < nodes.len() {
+                let moved = nodes[index];
+                self.nodes[moved].as_mut().expect("the moved node exists").index = index;
+            }
+        }
+
+        if !is_last {
+            // The source was full and is now one short. Move the last node of the last chunk into
+            // that vacancy; the last chunk remains the only possibly under-full chunk.
+            let last = self.active.last().copied().expect("a non-last chunk has a successor");
+            let moved = self.chunks[last]
+                .as_mut()
+                .expect("the last chunk exists")
+                .nodes
+                .pop()
+                .expect("the last chunk is non-empty");
+            let source_len = self.chunks[chunk]
+                .as_ref()
+                .expect("the source chunk exists")
+                .nodes
+                .len();
+            {
+                let moved_ref = self.nodes[moved].as_mut().expect("the moved node exists");
+                moved_ref.chunk = chunk;
+                moved_ref.index = source_len;
+            }
+            self.chunks[chunk]
+                .as_mut()
+                .expect("the source chunk exists")
+                .nodes
+                .push(moved);
+            if self.chunks[last]
+                .as_ref()
+                .expect("the last chunk exists")
+                .nodes
+                .is_empty()
+            {
+                debug_assert_eq!(self.active.pop(), Some(last));
+                self.chunks[last] = None;
+                self.free_chunks.push(last);
+            }
+        } else if self.chunks[chunk]
+            .as_ref()
+            .expect("the last chunk exists")
+            .nodes
+            .is_empty()
+        {
+            debug_assert_eq!(self.active.pop(), Some(chunk));
+            self.chunks[chunk] = None;
+            self.free_chunks.push(chunk);
+        }
+
+        self.nodes[node] = None;
+        self.free_nodes.push(node);
+        self.counts.remove(key);
+    }
+
+    /// Number of lookup chunks needed for this held aggregate at `per` keys per statement.
+    /// All non-last chunks have `chunk_size` nodes; the last length is read in O(1).
+    pub(crate) fn chunk_count(&self, per: usize) -> usize {
+        let per = per.max(1);
+        let Some(&last) = self.active.last() else {
+            return 0;
+        };
+        let full_chunks = self.active.len() - 1;
+        let per_full = self.chunk_size.div_ceil(per);
+        full_chunks * per_full
+            + self.chunks[last]
+                .as_ref()
+                .expect("the last chunk exists")
+                .nodes
+                .len()
+                .div_ceil(per)
+    }
+
+    /// Borrow one held lookup chunk. This is indexing and slicing, never a walk of the aggregate.
+    pub(crate) fn chunk(&self, per: usize, index: usize) -> HeldChunk<'_> {
+        let per = per.max(1);
+        let full_chunks = self.active.len() - 1;
+        let per_full = self.chunk_size.div_ceil(per);
+        let full_total = full_chunks * per_full;
+        let (position, start) = if index < full_total {
+            (index / per_full, (index % per_full) * per)
+        } else {
+            (full_chunks, (index - full_total) * per)
+        };
+        let chunk = self.active[position];
+        let nodes = &self.chunks[chunk]
+            .as_ref()
+            .expect("the selected chunk exists")
+            .nodes;
+        let end = (start + per).min(nodes.len());
+        HeldChunk {
+            nodes: &nodes[start..end],
+            all_nodes: &self.nodes,
+        }
+    }
+}
+
+/// A bounded slice of a precomputed held chunk, borrowed by a lookup run.
+pub struct HeldChunk<'a> {
+    nodes: &'a [NodeId],
+    all_nodes: &'a [Option<KeyNode>],
+}
+
+impl HeldChunk<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&Key)) {
+        for &node in self.nodes {
+            #[cfg(test)]
+            work::held_visit(1);
+            let node = self.all_nodes[node].as_ref().expect("a chunk node exists");
+            f(node.key.as_ref());
+        }
+    }
+}
 
 /// Remembered images of one view version.
 #[derive(Default)]
@@ -47,9 +349,8 @@ pub struct Lookback {
     // `extend` merges independently produced sequences, so insertion order does not order
     // `until`. The heap keeps the expiry frontier at the front without scanning retained entries.
     held: BinaryHeap<Reverse<Held>>,
-    /// The number of held entries containing each key, per alias. The keys are shared with the
-    /// heap entries, so this aggregate does not make a second copy of a key payload.
-    counts: Vec<KeyCounts>,
+    /// Distinct held keys and their reusable chunks, per alias.
+    aggregates: Vec<HeldImages>,
 }
 
 struct Held {
@@ -57,7 +358,7 @@ struct Held {
     until: Position,
     /// Replay position of the oldest change among the images.
     from: Position,
-    /// Per alias. These sets share their keys with `Lookback::counts`.
+    /// Per alias. These sets share their keys with the aggregate nodes and count map.
     images: Vec<SharedKeySet>,
 }
 
@@ -86,11 +387,12 @@ impl Ord for Held {
     }
 }
 
-/// The fresh and remembered images of one alias, borrowed as a union without copying the
-/// remembered window. The fresh set is present only for an alias in this refresh's `aliases`.
+/// The fresh and remembered images of one alias, borrowed without copying either side. The fresh
+/// set is present only for an alias in this refresh's `aliases`; the held side is the maintained
+/// chunk aggregate, not a per-refresh union.
 pub struct AllImages<'a> {
-    fresh: Option<KeySet>,
-    remembered: Option<&'a KeyCounts>,
+    fresh: Option<&'a KeySet>,
+    remembered: Option<&'a HeldImages>,
 }
 
 impl<'a> AllImages<'a> {
@@ -101,25 +403,30 @@ impl<'a> AllImages<'a> {
         }
     }
 
-    fn new(fresh: KeySet, remembered: Option<&'a KeyCounts>) -> Self {
+    fn new(fresh: &'a KeySet, remembered: Option<&'a HeldImages>) -> Self {
         Self {
             fresh: Some(fresh),
             remembered,
         }
     }
 
+    pub(crate) fn fresh(&self) -> Option<&KeySet> {
+        self.fresh
+    }
+
+    pub(crate) fn held(&self) -> Option<&HeldImages> {
+        self.remembered
+    }
+
     /// The number of distinct keys in the union. Only the fresh set is walked: a remembered key
     /// already present in the aggregate needs no per-refresh visit or clone.
     pub fn len(&self) -> usize {
-        let mut len = self.remembered.map_or(0, |counts| counts.len());
-        if let Some(fresh) = &self.fresh {
+        let mut len = self.remembered.map_or(0, HeldImages::len);
+        if let Some(fresh) = self.fresh {
             for key in fresh {
                 #[cfg(test)]
                 work::visit(1);
-                if self
-                    .remembered
-                    .is_none_or(|counts| !counts.contains_key(key))
-                {
+                if self.remembered.is_none_or(|held| !held.contains(key)) {
                     len += 1;
                 }
             }
@@ -131,47 +438,9 @@ impl<'a> AllImages<'a> {
         self.len() == 0
     }
 
-    /// Iterate over the union, suppressing a fresh key that is already remembered. This iterator
-    /// is used by the lookup itself; `Lookback::combinations` does not walk the remembered side.
-    pub fn iter(&self) -> AllImagesIter<'_> {
-        // Reborrow both sides for the iterator's lifetime. In particular, the count map is never
-        // cloned or copied into the per-refresh `all` vector.
-        let fresh = self.fresh.as_ref();
-        let remembered = self.remembered;
-        AllImagesIter {
-            fresh: fresh.map(|set| set.iter()),
-            fresh_keys: fresh,
-            remembered: remembered.map(|counts| counts.keys()),
-        }
-    }
-}
-
-/// Iterator over [`AllImages`], with fresh keys first and remembered-only keys second.
-pub struct AllImagesIter<'a> {
-    fresh: Option<std::collections::hash_set::Iter<'a, Key>>,
-    fresh_keys: Option<&'a KeySet>,
-    remembered: Option<std::collections::hash_map::Keys<'a, Arc<Key>, usize>>,
-}
-
-impl<'a> Iterator for AllImagesIter<'a> {
-    type Item = &'a Key;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(fresh) = self.fresh.as_mut() {
-            if let Some(key) = fresh.next() {
-                return Some(key);
-            }
-        }
-        let remembered = self.remembered.as_mut()?;
-        for key in remembered {
-            if self
-                .fresh_keys
-                .is_none_or(|fresh| !fresh.contains(key.as_ref()))
-            {
-                return Some(key.as_ref());
-            }
-        }
-        None
+    pub fn contains(&self, key: &Key) -> bool {
+        self.fresh.is_some_and(|fresh| fresh.contains(key))
+            || self.remembered.is_some_and(|held| held.contains(key))
     }
 }
 
@@ -209,16 +478,21 @@ impl Lookback {
     /// The combinations to look up for the new `images` (per alias) of the lookup tables
     /// `aliases`. Only those with at least one new image: the others were looked up before.
     ///
-    /// Cost: O(A + F) work and O(A) allocations for A aliases and F fresh keys. The count maps
-    /// are read by reference; no held entry or remembered key is walked or cloned here.
-    pub fn combinations<'a>(&'a self, aliases: &[usize], images: &[KeySet]) -> Combinations<'a> {
+    /// Cost: O(A + F) work and O(A) allocations for A aliases and F fresh keys. The held
+    /// aggregates are read by reference; no held entry, held chunk, or remembered key is walked
+    /// or cloned here. `A` is capped at 63 by the existing bit-mask representation.
+    pub fn combinations<'a>(
+        &'a self,
+        aliases: &[usize],
+        images: &'a [KeySet],
+    ) -> Combinations<'a> {
         // Same-plan alias validity is the caller's invariant: every alias indexes `images`.
         debug_assert!(aliases.iter().all(|&a| a < images.len()));
         let n = images.len();
         let fresh = |a: usize| !images[a].is_empty();
         let mut all: Vec<AllImages<'a>> = (0..n).map(|_| AllImages::empty()).collect();
         for &a in aliases {
-            all[a] = AllImages::new(images[a].clone(), self.counts.get(a));
+            all[a] = AllImages::new(&images[a], self.aggregates.get(a));
         }
         let with: Vec<usize> = aliases
             .iter()
