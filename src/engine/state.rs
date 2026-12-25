@@ -122,6 +122,7 @@ where
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)] // set_state: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub(super) async fn set_state(
         &mut self,
         name: &str,
