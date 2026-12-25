@@ -113,6 +113,8 @@ struct Build {
     pk: Vec<String>,
     uq: Vec<Vec<String>>,
     /// (parent, child cols, parent cols, on delete, on update)
+    #[allow(clippy::type_complexity)]
+    // Build::fk: each foreign key keeps parent/child columns and both actions in catalog order.
     fk: Vec<(String, Vec<String>, Vec<String>, String, String)>,
 }
 

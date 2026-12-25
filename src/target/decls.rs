@@ -1277,6 +1277,7 @@ pub(crate) async fn mysql_index_sets(
 /// cannot render back as the same index comes with `why` already set — a kind it does not issue
 /// (SPATIAL, HASH), an expression index (a NULL `COLUMN_NAME`) — and anything whose column the new
 /// table will not have gets its `why` from the caller, which knows the new layout.
+#[allow(clippy::type_complexity)] // mysql_hand_made: STATISTICS has five fixed columns, including nullable expression and prefix fields.
 pub(crate) async fn mysql_hand_made(
     conn: &mut mysql_async::Conn,
     schema: &str,
@@ -1311,6 +1312,7 @@ pub(crate) async fn mysql_hand_made(
 /// expression part: it sets [`CarryRow::expr`], which refuses the index WHOLE — including the mixed
 /// shape `((a+b), c)` that MySQL 8.0.13+ really does store, where the columns left over would render
 /// a narrower index under the operator's name.
+#[allow(clippy::type_complexity)] // fold_statistics_rows: each STATISTICS row keeps its nullable expression and prefix fields explicit.
 fn fold_statistics_rows(
     table: &str,
     stats: Vec<(String, Option<String>, i64, String, Option<i64>)>,
@@ -1535,6 +1537,7 @@ async fn mysql_stmt(
 /// `schema`.`table` already carries a `FULLTEXT` index: both decide the clause of every statement
 /// (see [`online_clause`]), which is why the pass is handed the answer instead of asking the server
 /// itself as it used to.
+#[allow(clippy::too_many_arguments)] // mysql_apply: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn mysql_apply(
     conn: &mut mysql_async::Conn,
     schema: &str,
@@ -1835,6 +1838,7 @@ pub(crate) enum Outcome {
 /// table), which only the shadow path builds. A declaration the target cannot take is not a mismatch
 /// either: it is refused alone and recorded by the pass that converges the table (see [`Refusal`]),
 /// so an `Err` is only the reads of the table's own index set failing.
+#[allow(clippy::too_many_arguments)] // shape_matches: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(crate) async fn shape_matches(
     conn: &mut Conn,
     srv: &ServerInfo,
@@ -1983,6 +1987,7 @@ pub(crate) struct Owed {
 /// A view with NOTHING declared still asks (owner, 2026-12-04: "zero declarations is not a case"):
 /// an empty declared set is a state like any other, and the answer is what the record and the table
 /// say, not a skip. What the empty set means is that the pass has nothing to ADD, so it stays silent.
+#[allow(clippy::too_many_arguments)] // owed_online: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(crate) fn owed_online(
     view: &str,
     layout: &Layout,
@@ -2027,6 +2032,7 @@ pub(crate) fn owed_online(
 /// ([`IndexWait`]): neither built nor dropped by this pass, so that the others of the view are not
 /// kept waiting. Only an index the view still wants in exactly that shape is held: a changed
 /// declaration is attempted at once, and one that is gone is dropped at once.
+#[allow(clippy::too_many_arguments)] // online_plan: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(crate) fn online_plan(
     table: &str,
     view: &str,
@@ -2159,6 +2165,7 @@ pub(crate) fn still_owed(names: &[String], want: &[Wanted], carried: &[String]) 
 /// no online statement for a primary key (and the owner's ruling forbids the one it has — a key
 /// change is always a rebuild), so the caller serves it by the shadow rebuild that renders the key
 /// inline in the new table. This function never sends `ALTER … ADD/DROP PRIMARY KEY`.
+#[allow(clippy::too_many_arguments)] // converge: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(crate) async fn converge(
     conn: &mut Conn,
     srv: &ServerInfo,
@@ -2248,6 +2255,7 @@ pub(crate) async fn converge(
 /// creates them here like every other family — with the plain statements of
 /// [`IndexForm::Plain`], since the table nobody has read yet needs no online clause and pays no
 /// wait for a stranger's snapshot (#819).
+#[allow(clippy::too_many_arguments)] // apply_shadow: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(crate) async fn apply_shadow(
     conn: &mut Conn,
     srv: &ServerInfo,

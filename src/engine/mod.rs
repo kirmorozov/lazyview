@@ -1609,6 +1609,8 @@ struct Engine {
     /// …and the turn each target runs now, with the (definition, round) of every job it holds and the
     /// tables those jobs cover (a task that ends without a report leaves no per-view answer to say
     /// which tables to distrust, so its whole table list loses its cached read).
+    #[allow(clippy::type_complexity)]
+    // Engine::idx_tasks: each turn owns its task handle, definition/round pair, and table list.
     idx_tasks: HashMap<String, (JoinHandle<()>, Vec<(u64, u64)>, Vec<String>)>,
     /// The id of the last round started.
     idx_seq: u64,
@@ -1901,6 +1903,8 @@ struct Engine {
     /// slot — so a read on the scheduler path ([`Self::lag_schedules`]) takes `&str` and
     /// allocates nothing: the `(slot, String)` key it replaces had to hash an owned copy of the
     /// target name, and this map is walked per item boundary, not per flush round.
+    #[allow(clippy::type_complexity)]
+    // Engine::lag_retries: each slot map entry owns its retry task and claim/byte counters.
     lag_retries: Vec<HashMap<String, (tokio::task::JoinHandle<()>, u64, usize)>>,
     /// The next claim id for [`Self::lag_retries`]: every claim of a (view, target) is unique,
     /// which is what lets a fold tell its own retry from a newer one (#391).

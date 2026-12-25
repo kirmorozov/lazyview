@@ -318,6 +318,55 @@ fn reg_down_target_keeps_its_keys() {
     });
 }
 
+/// A column move handled by the live same-reads path stays resumable when the engine crashes
+/// before its next scheduled position save. The live path makes the resume position durable
+/// before announcing the no-rebuild decision; after the crash the engine resumes the existing
+/// table instead of replaying the DDL into a newer catalog plan and building the view again.
+#[test]
+fn reg_same_reads_ddl_resumes_after_crash() {
+    scenario("reg_ddl_restart", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "r_entities",
+            Kind::Incremental,
+            "SELECT id, grp, status FROM entities",
+        )];
+        let ov = [("LAZYVIEW_POSITION_PERSIST_MS", "600000")];
+        let (db, mut eng) = setup(&ctx, "reg_ddl_restart", ENTITIES, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("ready: 1 view(s) live", t_ready())
+            .await?;
+        let before = eng.snapshot();
+        exec(
+            &mut c,
+            "ALTER TABLE entities MODIFY status VARCHAR(10) NOT NULL AFTER id",
+        )
+        .await?;
+        eng.wait_log_line(
+            "the view reads the same columns: new column positions, no rebuild",
+            t_ready(),
+        )
+        .await?;
+        ensure!(
+            eng.snapshot().since(&before).full_rebuilds == 0,
+            "the live column move rebuilt instead of swapping the plan: {}",
+            fmt_snapshot(&eng.snapshot().since(&before))
+        );
+        eng.crash().await?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("ready: 1 view(s) live", t_ready())
+            .await?;
+        ensure!(
+            eng.snapshot().full_rebuilds == 0,
+            "the restart rebuilt the incremental view after a live column move: {}",
+            fmt_snapshot(&eng.snapshot())
+        );
+        verify(&ctx, &mut eng, &db, &specs, "after the crash restart").await?;
+        eng.stop().await
+    });
+}
+
 /// A source DDL that keeps every row and leaves what a view reads alone (an added index, an added
 /// column, columns moved) must not rebuild the views that read the table. The re-planned view
 /// reads the same columns, keys and SQL, so its plan is put in place with the new column
