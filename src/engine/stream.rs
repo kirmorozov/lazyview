@@ -763,17 +763,7 @@ impl Engine {
                 || async {
                     tokio::time::timeout(
                         BINLOG_CONNECT_TIMEOUT,
-                        Reader::connect(
-                            self.cfg.source_family,
-                            self.binlog_opts.clone(),
-                            self.cfg.server_id,
-                            self.flavor,
-                            &pos,
-                            gtid.as_deref(),
-                            self.cfg.heartbeat,
-                            Some(&self.stream_server),
-                            &session,
-                        ),
+                        self.open_reader(&pos, gtid.as_deref(), &session),
                     )
                     .await
                     .unwrap_or_else(|_| Err(anyhow!("timed out after {BINLOG_CONNECT_TIMEOUT:?}")))
@@ -790,9 +780,19 @@ impl Engine {
                             self.stream_server = id.to_string();
                         }
                     }
+                    // Every position this stream confirms is saved with its session's identity.
+                    if let Reader::Postgres(p) = &r {
+                        self.pg_identity = Some(p.identity().carried());
+                        self.pg_acked = 0;
+                    }
                     r
                 }
                 Err(e) => {
+                    // A gate of the PostgreSQL stream refused the position: asking again asks the
+                    // same question, so the run stops with the gate's line.
+                    if crate::pgsrc::stream::resume_stop(&e).is_some() {
+                        return Err(e);
+                    }
                     // #684: the endpoint reaches another server now (a VIP or DNS failover under a
                     // running stream). Every position this run holds names a place in the binlog
                     // of the server it started on, and none of them means anything on this one, so
@@ -1054,6 +1054,12 @@ impl Engine {
                 if !self.in_txn && flush {
                     self.flush_draining(&mut reader, &mut drained, &mut live)
                         .await?;
+                    // Once per flush: the PostgreSQL flush's request to re-open the stream at the
+                    // saved cursor (`ack_saved`). A MySQL stream never sets it.
+                    if std::mem::take(&mut self.pg_reopen) {
+                        end = Some(StreamEnd::Transient);
+                        break;
+                    }
                     // Once per flush, never per event: the builds a view will be served from, over
                     // their budget, hold the reader until one is applied — a lagging target's
                     // whole-view catch-up is dropped past its own budget instead, so one starved
@@ -1430,6 +1436,110 @@ impl Engine {
                 Ok(())
             }
         }
+    }
+
+    /// Opens this run's stream at `pos` on the reader of the source's family. A PostgreSQL stream
+    /// is asked for `pos` as a position of the cluster the run is reading, which its two gates
+    /// check before it streams.
+    async fn open_reader(
+        &self,
+        pos: &Position,
+        gtid: Option<&str>,
+        session: &[binlog::SessionVar],
+    ) -> Result<Reader> {
+        match &self.binlog_opts {
+            crate::target::Opts::Mysql(opts) => {
+                Reader::connect(
+                    self.cfg.source_family,
+                    opts.clone(),
+                    self.cfg.server_id,
+                    self.flavor,
+                    pos,
+                    gtid,
+                    self.cfg.heartbeat,
+                    Some(&self.stream_server),
+                    session,
+                )
+                .await
+            }
+            crate::target::Opts::Postgres(_) => {
+                let identity = self.pg_identity.clone().ok_or_else(|| {
+                    anyhow!("a PostgreSQL stream is opened only after the start's admission")
+                })?;
+                let cursor = Cursor::from_position(self.flavor, pos).with_gtid(Some(identity));
+                let saved = crate::pgsrc::resume::saved(&cursor).ok_or_else(|| {
+                    anyhow!("the stream position {pos} is no PostgreSQL position")
+                })?;
+                Reader::connect_postgres(
+                    self.pg_stream_config(crate::pgsrc::stream::ResumeFrom::Saved(saved)),
+                )
+                .await
+            }
+        }
+    }
+
+    /// The PostgreSQL stream's settings, from the run's: the stream role's DSN, the slot of
+    /// `LAZYVIEW_INSTANCE_ID`, the publication, the engine's connect bound and its heartbeat as
+    /// the cadence of the status updates.
+    pub(super) fn pg_stream_config(
+        &self,
+        resume_from: crate::pgsrc::stream::ResumeFrom,
+    ) -> crate::pgsrc::stream::Config<'_> {
+        let dsn = match &self.binlog_opts {
+            crate::target::Opts::Postgres(dsn) => dsn.as_str(),
+            crate::target::Opts::Mysql(_) => self.cfg.dsn.as_str(),
+        };
+        crate::pgsrc::stream::Config {
+            dsn,
+            instance_id: &self.cfg.instance_id,
+            publication: &self.cfg.publication,
+            connect_timeout: supervisor::CONNECT_TIMEOUT,
+            status_interval: self.cfg.heartbeat,
+            resume_from,
+        }
+    }
+
+    /// The start's admission of a PostgreSQL stream: the reader's own gates on a walsender session
+    /// that is never started. `claim` is the saved cursor; `None` makes the slot when the server
+    /// has none and takes the one there otherwise. Answers the cursor the stream starts from, with
+    /// the cluster identity it carries, and the cluster's system identifier. A gate's refusal is a
+    /// [`crate::pgsrc::stream::ResumeStop`] in the error.
+    pub(super) async fn pg_admit(&mut self, claim: Option<&Cursor>) -> Result<(Cursor, String)> {
+        use crate::pgsrc::stream::{PgReader, ResumeFrom};
+        let resume_from = match claim {
+            Some(c) => ResumeFrom::Saved(
+                crate::pgsrc::resume::saved(c)
+                    .ok_or_else(|| anyhow!("the saved cursor {c} names no position"))?,
+            ),
+            None => ResumeFrom::FirstStream,
+        };
+        let cfg = self.pg_stream_config(resume_from);
+        let admitted = supervisor::retrying(
+            &self.metrics,
+            "admitting the PostgreSQL stream",
+            supervisor::Policy::CONNECT,
+            || PgReader::admit(&cfg),
+        )
+        .await?;
+        let identity = admitted.identity();
+        let at = admitted.start_at();
+        let carried = identity.carried();
+        let start = Cursor::from_position(
+            self.flavor,
+            &Position {
+                file: crate::pgsrc::slot::cursor_text(at),
+                pos: at,
+            },
+        )
+        .with_gtid(Some(carried.clone()));
+        info!(
+            slot = %crate::pgsrc::slot::slot_name(&self.cfg.instance_id),
+            publication = %self.cfg.publication,
+            start = %start,
+            "PostgreSQL stream admitted"
+        );
+        self.pg_identity = Some(carried);
+        Ok((start, identity.system_identifier))
     }
 
     /// The engine's answer to a PostgreSQL item while the family's values are unreadable (PR S2g;

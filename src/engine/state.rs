@@ -15,7 +15,7 @@ use crate::engine::{LiveRefresh, ShownState, Slot, WaitingFor};
 use crate::meta::{self, MetaStore, StateUpdate};
 use crate::metrics::Metrics;
 use crate::otel;
-use crate::source::Cursor;
+use crate::source::{Cursor, Flavor};
 use crate::target;
 use anyhow::{Context, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -947,7 +947,10 @@ impl Engine {
         // refuses it, and so must the save — a cursor keeping it would let the NEXT process
         // anchor a dump on it and redeliver that commit as "prepared before this run" (which
         // rebuilds every view, once per restart). Shed it and the file/pos rules answer.
-        let gtid = if self.xa_gap_no_gtid_dump {
+        let gtid = if self.flavor == Flavor::Postgres {
+            // The cluster the position was read from: what the next start's gate checks.
+            self.pg_identity.clone()
+        } else if self.xa_gap_no_gtid_dump {
             None
         } else if self.gtid_seed_hiw.is_none() && pos == boundary {
             self.executed_gtid_text()

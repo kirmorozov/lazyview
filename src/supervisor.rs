@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use mysql_async::{Conn, Opts, OptsBuilder, PoolConstraints, PoolOpts, Value};
+use mysql_async::{Conn, OptsBuilder, PoolConstraints, PoolOpts, Value};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
@@ -1050,7 +1050,7 @@ impl Supervisor {
     /// [`crate::engine::connect::ReadBound`] the engine's flush rides (see [`Run`]'s field).
     pub(crate) fn new(
         cfg: &SupervisorConfig,
-        src_opts: &Opts,
+        src_opts: &crate::target::Opts,
         src_sql_mode: &str,
         lock_wait_s: u64,
         metrics: Arc<Metrics>,
@@ -1062,8 +1062,8 @@ impl Supervisor {
         let read = Endpoint::new(
             "read",
             "source",
-            crate::target::Kind::Mysql,
-            &crate::target::Opts::Mysql(src_opts.clone()),
+            src_opts.kind(),
+            src_opts,
             cfg.max_source,
             src_sql_mode,
             lock_wait_s,

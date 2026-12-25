@@ -134,7 +134,7 @@ impl Sweep {
         plan: Arc<ViewPlan>,
         layout: Arc<Layout>,
         table: String,
-        src_opts: mysql_async::Opts,
+        src_opts: crate::target::Opts,
         passes: Vec<Pass>,
         chunk: usize,
         metrics: Arc<Metrics>,
@@ -156,7 +156,8 @@ impl Sweep {
             let r: Result<()> = async {
                 // Pass S: the units the source has now. Its own connection, because the cursor IS
                 // an open result set and the flush reads the chunk rows on the engine's.
-                let mut sc = connect_source(&src_opts, lock_wait_s, &metrics).await?;
+                let src_opts = super::connect::mysql_opts(&src_opts, "the sweep")?;
+                let mut sc = connect_source(src_opts, lock_wait_s, &metrics).await?;
                 let mut cur = mv::source_units(&mut sc, &plan, &layout, chunk, &metrics).await?;
                 while let Some(keys) = cur.next_keys().await? {
                     if tx
