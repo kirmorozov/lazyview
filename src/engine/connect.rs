@@ -1219,17 +1219,14 @@ pub(super) mod role_dsn_tests {
         assert_eq!(read_wait_target(false, None, None), None);
         // Set: the executed set wins (multi-sid safe, ruling 7).
         assert_eq!(
-            read_wait_target(true, Some("a:1-5,b:1-2"), Some("b:2")).as_deref(),
+            read_wait_target(true, Some("a:1-5,b:1-2"), Some("b:2")),
             Some("a:1-5,b:1-2")
         );
         // Set, set not yet rendered (empty): the single-stream floor.
-        assert_eq!(
-            read_wait_target(true, Some(""), Some("a:9")).as_deref(),
-            Some("a:9")
-        );
+        assert_eq!(read_wait_target(true, Some(""), Some("a:9")), Some("a:9"));
         // Set, nothing consumed yet (a build before the stream): no wait.
         assert_eq!(read_wait_target(true, None, None), None);
-        assert_eq!(read_wait_target(true, Some(""), Some("")).as_deref(), None);
+        assert_eq!(read_wait_target(true, Some(""), Some("")), None);
     }
 
     /// The §5 error table: the endpoint, the position (bounded), the bound, the operator's

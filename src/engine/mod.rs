@@ -626,6 +626,10 @@ struct Slot {
     rebuild_ack: Option<u64>,
     /// Hash of the definition whose planning timed out: not planned again until it changes.
     plan_timed_out: Option<String>,
+    /// Hash of the definition every target refused for want of a primary key
+    /// ([`crate::target::KeyRefused`], #570, #945): not built again until it changes or a rebuild
+    /// is asked for.
+    key_refused: Option<String>,
     /// What a build of the slot's latest plan compares with the server's reading of the
     /// definition ([`ReadCheck`]): set by each (re-)plan, carried by the builds that replace the
     /// view's version until one has run it ([`Slot::read_check_for`]).
@@ -1775,6 +1779,9 @@ struct Engine {
     build_tx: mpsc::UnboundedSender<BuildReport>,
     build_rx: Option<mpsc::UnboundedReceiver<BuildReport>>,
     build_slots: Arc<tokio::sync::Semaphore>,
+    /// The lines owed once per view, never once per build, this engine has said
+    /// ([`build::Said`]: the no-key WARN, a target's key refusal).
+    said: build::Said,
     leader: coord::Leadership,
     /// What the leadership lock's own task publishes (review A-06): `Fenced` means another
     /// instance has the lock and this one is the replaced one. Checking it costs a `watch` borrow —

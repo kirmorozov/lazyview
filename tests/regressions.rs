@@ -16,6 +16,8 @@ mod idle;
 mod joins;
 #[path = "regressions/json.rs"]
 mod json;
+#[path = "regressions/keys.rs"]
+mod keys;
 #[path = "regressions/lifecycle.rs"]
 mod lifecycle;
 #[path = "regressions/pinned.rs"]

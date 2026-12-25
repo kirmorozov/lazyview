@@ -906,6 +906,7 @@ impl Engine {
             build_tx,
             build_rx: Some(build_rx),
             build_slots: Arc::new(tokio::sync::Semaphore::new(cfg_build_concurrency)),
+            said: Default::default(),
             leader,
             leader_state: leader_rx,
             leader_hold: None,
@@ -1650,6 +1651,15 @@ impl Engine {
             } else if resume {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
+                    Err(e) if target::is_key_refused(&e) => {
+                        // An existing table that should carry the server's key but has no PRIMARY
+                        // index is an operator migration, not a resume miss. Refuse this view once,
+                        // record the reason, and leave build empty: starting one here would be an
+                        // implicit full rebuild of an incremental view. Other slots continue below.
+                        self.slots[idx].key_refused = Some(self.slots[idx].hash.clone());
+                        self.slot_error(idx, &e).await;
+                        build.clear();
+                    }
                     Err(e) if read::is_read_position_refused(&e) => {
                         debug!(view = %plan.name, "cannot resume, rebuilding: {e:#}")
                     }
@@ -1886,6 +1896,7 @@ impl Engine {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            key_refused: None,
             read_check: None,
             stats: Default::default(),
             applied_ts: 0,
@@ -1960,6 +1971,7 @@ impl Engine {
         // A declaration the layout refuses resolves to `None` — the view runs on the key the engine
         // derived, and the pass that records the refusal is the online one.
         layout.decl_pk = self.slots[idx].plan_decl_pk(&layout).0;
+        crate::engine::build::note_no_key(&self.said, &name, &layout);
         let mut resumed = Vec::new();
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
@@ -1974,18 +1986,16 @@ impl Engine {
             // answers (#542): a silent target fails its own check alone.
             let fits = self
                 .on_target(&t, async |conn, srv| {
-                    Ok(match conn.table_columns(&ts, &name).await {
+                    match conn.table_columns(&ts, &name).await {
                         Ok(c) if target::layout_matches(kind, &layout, &c) => {
-                            conn.has_row_index(&ts, &name, &layout).await.unwrap_or(false)
-                                // The three-kind model of 2026-12-04: a table carrying an index
-                                // lazyview never created is STILL the table this definition
-                                // describes — a hand-made index is normal, and rebuilding the view
-                                // to erase the operator's own index is not an answer. What sends a
-                                // view to the build path here is the two things the online pass
-                                // cannot do: a key that is not the declared one, and a declared
-                                // index this family will not create online. `built` is what it reads
-                                // to tell the engine's own indexes from the operator's.
-                                && target::decls::shape_matches(
+                            // The three-kind model of 2026-12-04: a table carrying an index lazyview
+                            // never created is STILL the table this definition describes — a hand-made
+                            // index is normal, and rebuilding the view to erase the operator's own
+                            // index is not an answer. `shape_matches` below retains that model; only
+                            // a key refusal is propagated as an operator action, never collapsed to
+                            // `false` and sent to the build path.
+                            match conn.has_row_index(&ts, &name, &layout).await {
+                                Ok(true) => Ok(target::decls::shape_matches(
                                     conn,
                                     &srv,
                                     &ts,
@@ -1997,21 +2007,31 @@ impl Engine {
                                     &built,
                                 )
                                 .await
-                                .unwrap_or(false)
+                                .unwrap_or(false)),
+                                Ok(false) => Ok(false),
+                                Err(e) if target::is_key_refused(&e) => Err(e),
+                                // Other catalog failures retain the old resume behaviour: this
+                                // target alone is not resumed; it is built when it answers.
+                                Err(_) => Ok(false),
+                            }
                         }
-                        _ => false,
-                    })
+                        _ => Ok(false),
+                    }
                 })
                 .await;
-            // A target that is unreachable or stopped answering is not resumed: its build waits
-            // for it to answer again (`on_target` dropped a silent one's connection).
-            let fits = fits.unwrap_or_else(|e| {
-                if supervisor::timed_out(&e) {
-                    warn!(view = %name, target = %t, "the resume check got no answer from the \
-                           target; it is built once it answers: {e:#}");
-                }
-                false
-            });
+            // A key refusal is an operator action, not a resume miss. Propagate it to load_slots,
+            // which marks this view refused and does not start its build; other errors keep the
+            // existing unreachable-target behaviour below.
+            let fits = match fits {
+                Err(e) if target::is_key_refused(&e) => return Err(e),
+                other => other.unwrap_or_else(|e| {
+                    if supervisor::timed_out(&e) {
+                        warn!(view = %name, target = %t, "the resume check got no answer from the \
+                               target; it is built once it answers: {e:#}");
+                    }
+                    false
+                }),
+            };
             if fits {
                 resumed.push(t);
             }

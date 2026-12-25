@@ -1279,34 +1279,6 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" gr-tests.log || { echo "::error::$t did not run and pass on gr84-1"; exit 1; }
           done
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # `change the primary and resume the engine on the new one (gr84)` step. The scenario is
-      # honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-05T00:34Z): the
-      # dedup-route view v_join never lives on any member -- GR with gtid_mode=ON refuses its
-      # table (no PK; only the nullable-lineage _lv_row UNIQUE) with ERROR 3098 at every fill,
-      # measured per table shape in tmp/out/lv-worker-gtid-f/r2/gr84-probe.log -- issue #570. A
-      # resume asserted over a group where the view never existed would bless the defect; the step
-      # returns when #570 is ruled on. The scenario in tests/failover_source.rs stays and skips
-      # without the roles' DSNs, and its pre-switch baseline assert names the failing member.
-      # Restored below gated off with `if: false` (#570): the leg is blocked by that
-      # issue, not passing -- but the filter must stay visible in this job, because the
-      # manifest audit of 'build test binaries' reads the filters a job holds to decide
-      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
-      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
-      # those units selects them"). Uncommenting is one line when the issue lands.
-      - name: change the primary and resume the engine on the new one (gr84)
-        if: false
-        timeout-minutes: 15
-        env:
-          LAZYVIEW_TEST_DSNS: gr84=mysql://lv:lv@127.0.0.1:33711/lvtest
-          LAZYVIEW_TEST_FAILOVER_DSNS: gr84-2=mysql://lv:lv@127.0.0.1:33712/lvtest,gr84-3=mysql://lv:lv@127.0.0.1:33713/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "failover_gr_primary_change"
-        run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
-            failover_gr_primary_change 2>&1 | tee failover-gr-tests.log
-          grep -q "^test failover_gr_primary_change \.\.\. ok$" failover-gr-tests.log || { echo "::error::failover_gr_primary_change did not run and pass on the gr84 trio"; exit 1; }
       - name: read the primary's rows on a secondary (the read endpoint on Group Replication)
         timeout-minutes: 25
         env:
@@ -1344,6 +1316,26 @@ jobs:
             echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
             exit 1; }
           [ "$rc" = 0 ] || exit "$rc"
+      # The primary change (PR #558): stop the group on the primary, resume the engine on the elected
+      # member by GTID, no rebuild. Its dedup-route view v_join is what #570 was: GR refused that
+      # table (no primary key, only the nullable-lineage _lv_row UNIQUE) with ERROR 3098 at every
+      # fill. Since #570 a table without a primary key of its own gets the engine's invisible
+      # `_lv_seq` key on a server with the group_replication plugin active, so the view lives on
+      # every member and this step asserts the resume over it. It runs LAST of the job's tests: it
+      # takes node 1 out of the group (STOP GROUP_REPLICATION, never restarted), and the steps
+      # above need node 1 as the group's primary with nodes 2 and 3 as its secondaries.
+      - name: change the primary and resume the engine on the new one (gr84)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: gr84=mysql://lv:lv@127.0.0.1:33711/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: gr84-2=mysql://lv:lv@127.0.0.1:33712/lvtest,gr84-3=mysql://lv:lv@127.0.0.1:33713/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_gr_primary_change"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_gr_primary_change 2>&1 | tee failover-gr-tests.log
+          grep -q "^test failover_gr_primary_change \.\.\. ok$" failover-gr-tests.log || { echo "::error::failover_gr_primary_change did not run and pass on the gr84 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -2644,6 +2636,8 @@ jobs:
           LAZYVIEW_TEST_GLOBAL_BINLOG_COMMIT: "1"
           # One binary at a time here too, so the SQL_MODE regression may change GLOBAL sql_mode (S12).
           LAZYVIEW_TEST_GLOBAL_SQL_MODE: "1"
+          # ...and the key regression GLOBAL sql_require_primary_key / innodb_force_primary_key (#570, #945).
+          LAZYVIEW_TEST_GLOBAL_REQUIRE_PK: "1"
           # The group's servers are this cell's own disposable ones: the purge regression may purge their binlogs.
           LAZYVIEW_TEST_PURGE_BINLOGS: "1"
           # The group lists every server of its product family, so the multi-server scenarios must

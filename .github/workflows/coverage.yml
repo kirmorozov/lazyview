@@ -38,7 +38,7 @@ name: nightly coverage
 # mysql-family-source x pg17 grid, the
 # pg17 + pg18 + pg19 source job with the S2a-tls walsender-over-TLS leg, the multi-server job, and the unit
 # tests. It skips what cannot add a line of src/: the soaks (timed, not behavioural), the image/e2e/scan jobs,
-# and the cluster lanes (three of the four are gated off behind #568/#569/#570 anyway). One chaos cell per
+# and the cluster lanes (two of the four are gated off behind #568/#569 anyway). One chaos cell per
 # family is enough because the fault paths in src/ are flavor-independent: the same argument that keeps the
 # chaos binary out of the plain shards. `full_matrix` on a manual run switches to `scripts/ci-cells.sh --cells
 # full`, every flavor's chaos cell and the advisory pre-release group included, for anyone who wants the
@@ -223,6 +223,7 @@ jobs:
       LAZYVIEW_TEST_GLOBAL_BINLOG_COMPRESS: "1"
       LAZYVIEW_TEST_GLOBAL_BINLOG_COMMIT: "1"
       LAZYVIEW_TEST_GLOBAL_SQL_MODE: "1"
+      LAZYVIEW_TEST_GLOBAL_REQUIRE_PK: "1"
       LAZYVIEW_TEST_PURGE_BINLOGS: "1"
       LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
       # A chaos cell arms ONE flavor through the daemon; the groups with no shard E loop `exclusive` in D.

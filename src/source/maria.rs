@@ -659,10 +659,7 @@ pub(crate) async fn gtid_wait(
     ceil_s: u64,
 ) -> Result<Option<Option<i64>>> {
     Ok(conn
-        .exec_first(
-            "SELECT MASTER_GTID_WAIT(?, ?)",
-            (list.to_string(), ceil_s as i64),
-        )
+        .exec_first("SELECT MASTER_GTID_WAIT(?, ?)", (list, ceil_s as i64))
         .await?)
 }
 

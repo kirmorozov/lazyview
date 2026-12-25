@@ -47,18 +47,17 @@ pub(super) const READ_KILL_ALLOWANCE_MS: u64 = 1000;
 /// read endpoint (today: the flush's own `fence()` is the only wait and it never runs here) or
 /// nothing has been consumed yet (a build started before the stream carries no position it
 /// could be late for). Pure, so "unset ⇒ no barrier call" is unit-testable.
-pub(super) fn read_wait_target(
+pub(super) fn read_wait_target<'a>(
     read_role: bool,
-    executed: Option<&str>,
-    last_gtid: Option<&str>,
-) -> Option<String> {
+    executed: Option<&'a str>,
+    last_gtid: Option<&'a str>,
+) -> Option<&'a str> {
     if !read_role {
         return None;
     }
     executed
         .filter(|t| !t.is_empty())
         .or_else(|| last_gtid.filter(|t| !t.is_empty()))
-        .map(str::to_string)
 }
 
 /// The bounded set text of an error (PR G §5: "the needed position (set text, bounded)").
@@ -206,24 +205,39 @@ impl Engine {
     /// consumed set nor its `String` per flush (see `ExecutedRenders::wait_text`); with one, the
     /// text is the flush's cached render, borrowed into one prepared statement by the wait itself.
     pub(super) async fn read_barrier(&mut self) -> Result<()> {
-        let wait = self.executed_wait_text(self.read_role.is_some());
-        let Some(t) = read_wait_target(
-            self.read_role.is_some(),
-            wait.as_deref(),
-            self.last_gtid.as_deref(),
-        ) else {
-            return Ok(());
-        };
-        self.read_wait_on(&t).await
+        self.read_wait_on().await
     }
 
-    /// One timed wait on the read connection for the given position. The transient heal rides
-    /// the engine's policy (`heal_src`), as the writer fence's does.
+    /// One timed wait on the read connection for the executed position, falling back to the last
+    /// transaction read. The transient heal rides the engine's policy (`heal_src`), as the writer
+    /// fence's does. The target is selected here so the cached GTID text remains borrowed until the
+    /// driver makes its one owned parameter copy.
     ///
-    /// Cost: O(1) per completed ask — one lock of `ReadEndpointRefusals`, one counter update, and
-    /// conditional logging bounded to one WARN per streak; no allocation. Held turns return before
-    /// that update and send no statement. This runs at every item boundary through the flush fence.
-    pub(super) async fn read_wait_on(&mut self, target: &str) -> Result<()> {
+    /// Cost per read item while a read endpoint is configured: the wait text is the cache's
+    /// borrowed render — O(1) when the set has not changed since the last item, and one render of
+    /// the changed set otherwise, O(cursor set bytes: ≤ `meta::MAX_CURSOR_BYTES` as a save checked
+    /// it, plus one interval per transaction consumed since), once per change and never per item
+    /// (bound and frequency: `ExecutedRenders::wait_text`); then one bounded
+    /// server wait, whose driver makes the one owned copy of that borrowed text (mysql_common binds
+    /// a `&str` as `Value::Bytes`, a `Vec<u8>`: the rendered bytes the statement carries anyway,
+    /// ≤ the same bound); then one lock + counter update. The wait is at most `bound_ms`; the
+    /// endpoint itself is borrowed from `ReadRole`, never cloned. Held turns return before that
+    /// update, send no statement and copy no text; error formatting and the hold's position
+    /// `String` are confined to error paths. This runs through the flush fence.
+    pub(super) async fn read_wait_on(&mut self) -> Result<()> {
+        let ask = self.read_role.is_some();
+        let target = {
+            let executed = self.executed_renders.wait_text(
+                ask,
+                self.flavor,
+                &self.executed,
+                self.gtid_seed_unproven,
+            );
+            read_wait_target(ask, executed, self.last_gtid.as_deref())
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
         // One ask per position per batch window. A wait that comes back failed for this same
         // position cannot be answered sooner by asking again: the reader has not applied more in
         // the meantime. A *timeout* costs the bound's worth of server time anyway, but a server
@@ -267,19 +281,14 @@ impl Engine {
                 .read_role
                 .as_ref()
                 .expect("read barrier asked without a read endpoint");
-            (
-                rr.bound.endpoint.clone(),
-                rr.ceil_s(),
-                rr.bound_ms,
-                rr.wsrep,
-            )
+            (&rr.bound.endpoint, rr.ceil_s(), rr.bound_ms, rr.wsrep)
         };
         self.metrics.beat();
         let flavor = self.flavor;
         self.read_asked = true;
         let r = self
             .src
-            .wait_for_read_position(flavor, wsrep, target, ceil_s, &endpoint, bound_ms)
+            .wait_for_read_position(flavor, wsrep, target, ceil_s, endpoint, bound_ms)
             .await;
         if let Some(rr) = self.read_role.as_ref() {
             let asked = note_read_ask(&rr.refused, &r);

@@ -301,6 +301,12 @@ impl Engine {
         } else {
             error!(view = %self.slots[idx].name, "{msg}");
         }
+        self.mark_slot_error(idx, msg).await;
+    }
+
+    /// [`Self::slot_error`] without its log line: for an error the engine already said once
+    /// (a [`target::KeyRefused`] refusal, said by the build that met it).
+    pub(super) async fn mark_slot_error(&mut self, idx: usize, msg: String) {
         let s = &mut self.slots[idx];
         s.error = Some(msg.clone());
         s.waiting = None;
