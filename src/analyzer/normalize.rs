@@ -738,9 +738,10 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
             let carries_null = null_propagating(&o.expr, inner.family) && has_column_ref(&o.expr);
             let e = if null_side && !carries_null {
                 let t = &inner.items[0];
-                // A LEFT-side pick passed `mergeable_at`: either all outputs carry NULL (so this
-                // branch is not taken), or its sole table has a row key. `pull_up` is Head/Inner only;
-                // catalog loaders establish that the key is nonempty and names a valid column.
+                // A LEFT-side pick comes from `merge`, which required `blocker(inner).is_none()`
+                // and `mergeable_at`; `single_table` makes the sole item a base table, and the
+                // LEFT arm established a row key when this branch is taken. Catalog loaders
+                // (`keys_from`) reject empty keys and unknown column ordinals.
                 // (A key column is NOT NULL in every real row: NULL only when extended.)
                 let pk = t
                     .table()
@@ -1128,8 +1129,9 @@ fn pull_up_having(b: &mut Block, r: &Resolver, d: usize, out_agg: &[bool]) {
             if let Res::Col(i, c) = r.resolve(x) {
                 if i != d {
                     let it = &b.items[i];
-                    // `pull_up` requires exactly one derived item (`[d]`) and a block there;
-                    // every other item is therefore `Source::Table`, with resolver-valid indices.
+                    // `pull_up` found exactly one derived item (`[d]`); opaque relations were
+                    // rejected while building, so every other item is a base table. Resolver
+                    // indices come from those same tables.
                     let col = qcol(&it.alias, &qident(&it.table().unwrap().columns[c].name));
                     if seen.insert(col.to_string()) {
                         extra_keys.push(col);
@@ -2462,8 +2464,8 @@ fn semis_to_joins(b: &mut Block) -> Result<()> {
             .as_ref()
             .and_then(|w| marker_args(w, s.id))
             .ok_or_else(|| anyhow!("internal: semi-join marker missing"))?;
-        // `unique` admits only one-table semis, and `Builder::next_semi` gives every semi a
-        // distinct id across the blocks sharing the builder, so this joinable semi has one table.
+        // `unique` required exactly one table for this semi's id; `next_semi` is shared by every
+        // nested block and branch of this Builder, so ids are unique and this semi has one table.
         let t = s.tables.into_iter().next().unwrap();
         let mut alias = t.alias.clone();
         if taken.contains(&alias.to_lowercase()) {

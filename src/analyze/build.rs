@@ -834,7 +834,8 @@ fn plan_block_impl(
             unit_cols
                 .iter()
                 .map(|u| {
-                    // The `else` branch is reachable only when `unit_cols` contains no `None`.
+                    // The enclosing `else` is entered only when `unit_cols` is nonempty and
+                    // contains no `None`; `unit_cols` is not mutated in this loop.
                     let u = u.unwrap();
                     if !aliases[u.0].1.columns[u.1].exact_key() {
                         return None;
