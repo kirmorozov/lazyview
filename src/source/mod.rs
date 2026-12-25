@@ -998,7 +998,7 @@ pub(crate) struct FenceReport {
 
 /// Transient: this connection, or the server, is going away — repeat an idempotent call.
 /// Classification is by server error code and `io::ErrorKind` only. The one documented exception
-/// is the TLS pre-handshake case, which has no code and stays in `engine::is_tls_error`.
+/// is the TLS pre-handshake case, which has no code and stays in `engine::connect::is_tls_error`.
 /// Cost: at most two finite chain passes: `server_errors` for the fixed 14-code list, then one
 /// chain walk for the five transient IO kinds and the closed-driver arm. Each link is inspected
 /// with fixed-size downcasts/comparisons; classification allocates nothing.

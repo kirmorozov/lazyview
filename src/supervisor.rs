@@ -595,6 +595,7 @@ impl Endpoint {
     /// `PoolConstraints::new(0, max)` with `reset_connection(false)` and the
     /// [`INACTIVE_TTL`] sweep, and for PostgreSQL the write pool's own `max` slots and
     /// `idle_ttl` (#786 — it owns its backends, so it also maintains the two gauges that say so).
+    #[allow(clippy::too_many_arguments)] // new: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub fn new(
         metric_kind: &str,
         name: &str,
@@ -1652,6 +1653,7 @@ const OVERLOAD_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// touched only in the overload-error arm of the retry helpers — never on a per-row or
 /// per-binlog-event path — and a key is allocated once per (`what`, engine), never per try.
 const OVERLOAD_LOG_MAX: usize = 64;
+#[allow(clippy::type_complexity)] // OVERLOAD_LOG: the map pairs rate-limit identity with the registry and last-log/count slot.
 static OVERLOAD_LOG: Mutex<
     BTreeMap<(usize, String), (Arc<crate::stats::Registry>, (Option<Instant>, u64))>,
 > = Mutex::new(BTreeMap::new());

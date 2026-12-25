@@ -832,7 +832,14 @@ impl IndexServer for PgConn {
                 &[&schema.to_string(), &table.to_string(), &create],
             )
             .await?;
-        row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
+        row.map(|r| {
+            Ok((
+                r.try_get(0).context("reading pg_stat_activity.pid")?,
+                r.try_get(1)
+                    .context("reading pg_stat_activity.xact_start")?,
+            ))
+        })
+        .transpose()
     }
 
     /// The same read the periodic pass makes of this table ([`PgConn::index_set`]), for the one
@@ -1832,7 +1839,11 @@ impl PgConn {
             )
             .await?;
         Ok(row
-            .and_then(|r| r.get::<_, Option<String>>(0))
+            .map(|r| {
+                r.try_get::<_, String>(0)
+                    .context("reading pg_class.relkind")
+            })
+            .transpose()?
             .and_then(|k| match k.as_str() {
                 "r" | "p" => Some("BASE TABLE".to_string()),
                 "v" => Some("VIEW".to_string()),
@@ -1861,10 +1872,16 @@ impl PgConn {
                 &[&schema.to_string(), &name.to_string()],
             )
             .await?;
-        Ok(rows
-            .iter()
-            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
-            .collect())
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<_, String>(0)
+                        .context("reading pg_attribute.attname")?,
+                    r.try_get::<_, String>(1)
+                        .context("reading format_type(a.atttypid, a.atttypmod)")?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()
     }
 
     /// Whether `table` has the unique index its rows are upserted by, found by its column list
@@ -1967,12 +1984,17 @@ impl PgConn {
         rows.into_iter()
             .map(|r| {
                 Ok(IndexRow {
-                    table: r.try_get(0)?,
-                    name: r.try_get(1)?,
-                    unique: r.try_get(2)?,
-                    invalid: !r.try_get::<_, bool>(3)?,
-                    primary: r.try_get(6)?,
-                    cols: r.try_get::<_, Option<Vec<String>>>(5)?.unwrap_or_default(),
+                    table: r.try_get(0).context("reading pg_class.relname (table)")?,
+                    name: r.try_get(1).context("reading pg_class.relname (index)")?,
+                    unique: r.try_get(2).context("reading pg_index.indisunique")?,
+                    invalid: !r
+                        .try_get::<_, bool>(3)
+                        .context("reading pg_index.indisvalid")?,
+                    primary: r.try_get(6).context("reading pg_index.indisprimary")?,
+                    cols: r
+                        .try_get::<_, Option<Vec<String>>>(5)
+                        .context("reading pg_attribute.attname")?
+                        .unwrap_or_default(),
                 })
             })
             .collect::<Result<Vec<_>>>()
@@ -2016,19 +2038,25 @@ impl PgConn {
             .with_context(|| format!("reading the indexes of {schema}.{table}"))?;
         let mut rows: Vec<crate::target::decls::CarryRow> = Vec::new();
         for r in stats {
-            let name: String = r.try_get(0)?;
+            let name: String = r.try_get(0).context("reading pg_class.relname")?;
             if crate::target::decls::is_engine_key(table, &name)
                 || owned.iter().any(|b| b.eq_ignore_ascii_case(&name))
             {
                 continue;
             }
-            let valid: bool = r.try_get(2)?;
-            let am: String = r.try_get(3)?;
-            let partial: bool = r.try_get(4)?;
-            let primary: bool = r.try_get(5)?;
-            let key: String = r.try_get::<_, Option<String>>(6)?.unwrap_or_default();
-            let cols_of: Vec<String> = r.try_get::<_, Option<Vec<String>>>(7)?.unwrap_or_default();
-            let unique: bool = r.try_get(1)?;
+            let valid: bool = r.try_get(2).context("reading pg_index.indisvalid")?;
+            let am: String = r.try_get(3).context("reading pg_am.amname")?;
+            let partial: bool = r.try_get(4).context("reading pg_index.indpred")?;
+            let primary: bool = r.try_get(5).context("reading pg_index.indisprimary")?;
+            let key: String = r
+                .try_get::<_, Option<String>>(6)
+                .context("reading pg_index.indkey")?
+                .unwrap_or_default();
+            let cols_of: Vec<String> = r
+                .try_get::<_, Option<Vec<String>>>(7)
+                .context("reading pg_attribute.attname")?
+                .unwrap_or_default();
+            let unique: bool = r.try_get(1).context("reading pg_index.indisunique")?;
             if primary {
                 // A key the catalog calls primary is the table's own key whatever name it carries
                 // (after a swap it may hold the renamed engine name): never carried, never an error.
@@ -2089,7 +2117,12 @@ impl PgConn {
             .await?;
         // No table, and a table without a description, are both None here - and both mean
         // "not ours".
-        let comment = row.and_then(|r| r.get::<_, Option<String>>(0));
+        let comment = match row {
+            Some(r) => r
+                .try_get::<_, Option<String>>(0)
+                .context("reading obj_description")?,
+            None => None,
+        };
         Ok(comment.filter(|c| c.starts_with(MARKER_PREFIX)))
     }
 
@@ -2139,6 +2172,7 @@ impl PgConn {
     /// the same `MAX_PARAMS` cap and the same metrics as `crate::mv::insert_rows`, one statement
     /// per batch, every value rendered by [`param_text`] for its target column (T2). Reached
     /// through `crate::mv::fill` (the build's plain INSERTs, T6) and PR T5's write pool (upserts).
+    #[allow(clippy::too_many_arguments)] // insert_rows: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub(crate) async fn insert_rows(
         &self,
         schema: &str,
@@ -2169,6 +2203,12 @@ impl PgConn {
     /// `with-*` type feature either. Not `layout.read_list()` / `normalize`: those are the MySQL
     /// family's SQL (`UNIX_TIMESTAMP`, `src/mv.rs:269-282`). Called by `supervisor::write_once`
     /// on the op's [`PgConn`] from the write pool (T5.1).
+    /// Cost per call: one query; SQL/filter construction is O(layout.cols) plus O(chunk keys ×
+    /// unit columns) for `Some(chunk)`. The driver rows and rows-plus-output vectors allocate
+    /// O(rows × layout.cols) values, with optional text/Value allocations per cell; decoding is
+    /// O(rows × layout.cols) cell steps, plus the primary-key membership scan when present.
+    /// `Some(chunk)` bounds the filter keys by the chunk; `None` uses `WHERE TRUE` and has no row
+    /// bound.
     pub(crate) async fn read_old(
         &self,
         schema: &str,
@@ -2205,20 +2245,19 @@ impl PgConn {
             unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
             Some((true, _))
         );
-        Ok(rows
-            .iter()
-            .map(|r| {
-                layout
-                    .cols
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        let nullable = !(primary && layout.unit_pos.contains(&i));
-                        cell_value(r.get::<_, Option<String>>(i).as_deref(), c, nullable)
-                    })
-                    .collect()
-            })
-            .collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut values = Vec::with_capacity(layout.cols.len());
+            for (i, c) in layout.cols.iter().enumerate() {
+                let nullable = !(primary && layout.unit_pos.contains(&i));
+                let value = r.try_get::<_, Option<String>>(i).with_context(|| {
+                    format!("reading column `{}` of `{schema}.{table}`", c.name)
+                })?;
+                values.push(cell_value(value.as_deref(), c, nullable));
+            }
+            out.push(values);
+        }
+        Ok(out)
     }
 
     /// Brings `table` in line with a diff in autocommit statements, no transaction (owner
@@ -2238,6 +2277,7 @@ impl PgConn {
     /// No `@lv_tz` session dance (§0.10): the session is UTC from connect (T1.4). `began` is set
     /// where `write_diff` sets it. Called by `supervisor::write_once` on the op's own [`PgConn`]
     /// from the write pool (T5.1).
+    #[allow(clippy::too_many_arguments)] // write_tx: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub(crate) async fn write_tx(
         &mut self,
         schema: &str,
@@ -2328,8 +2368,11 @@ impl PgConn {
             )
             .await?
             .iter()
-            .map(|r| r.get::<_, String>(0))
-            .collect();
+            .map(|r| {
+                r.try_get::<_, String>(0)
+                    .context("reading pg_class.relname for an index")
+            })
+            .collect::<Result<Vec<_>>>()?;
         let renames = index_renames(schema, name, &found);
         self.tx_block(&swap_block(schema, name, live, &renames, lock_wait_s))
             .await
@@ -2357,8 +2400,13 @@ impl PgConn {
     /// chunk of keys, or a pinned cascade child's presence column, selects. Every column comes
     /// back as `col::text` and [`cell_value`] decodes it, as in [`PgConn::read_old`], so the read
     /// needs no `with-*` type feature and the values are the ones `crate::mv` compares. One
-    /// statement per chunk of a lookup, never per row; the SQL text, the binds and the rows are
-    /// the allocation this read costs (the MySQL arm's own).
+    /// statement per chunk of a lookup, never per row. Cost per call: one SELECT DISTINCT query;
+    /// SQL/filter construction is O(layout.unit_pos) plus the supplied keys/names. The driver rows
+    /// and rows-plus-output vectors allocate O(rows × layout.unit_pos) values, with optional
+    /// text/Value allocations per cell; decoding is O(rows × layout.unit_pos) cell steps, plus the
+    /// primary-key membership scan when present. A Keys chunk bounds its filter keys by the chunk;
+    /// Presence has only its pinned value filter, and neither form caps the DISTINCT result rows
+    /// by a chunk. The SQL text, binds, driver rows and output are this read's allocations.
     pub(crate) async fn read_materialized(
         &self,
         schema: &str,
@@ -2393,24 +2441,20 @@ impl PgConn {
             unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
             Some((true, _))
         );
-        Ok(rows
-            .iter()
-            .map(|r| {
-                layout
-                    .unit_pos
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| {
-                        let nullable = !(primary && layout.unit_pos.contains(&p));
-                        cell_value(
-                            r.get::<_, Option<String>>(i).as_deref(),
-                            &layout.cols[p],
-                            nullable,
-                        )
-                    })
-                    .collect()
-            })
-            .collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut values = Vec::with_capacity(layout.unit_pos.len());
+            for (i, &p) in layout.unit_pos.iter().enumerate() {
+                let nullable = !(primary && layout.unit_pos.contains(&p));
+                let column = &layout.cols[p];
+                let value = r.try_get::<_, Option<String>>(i).with_context(|| {
+                    format!("reading column `{}` of `{schema}.{table}`", column.name)
+                })?;
+                values.push(cell_value(value.as_deref(), column, nullable));
+            }
+            out.push(values);
+        }
+        Ok(out)
     }
 }
 
@@ -2490,6 +2534,7 @@ async fn write_rows<C: GenericClient>(
 /// #661: a move the target refuses for a value another row holds waits
 /// (`crate::mv::defer`); the count is the rows it wrote, which is what tells a pass of the flush
 /// whether it progressed.
+#[allow(clippy::too_many_arguments)] // move_rows_exact_on: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn move_rows_exact_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -2577,6 +2622,7 @@ async fn move_rows_exact_on<C: GenericClient>(
 }
 
 /// The statements of one keyed group of [`PgConn::write_tx`] (see `crate::mv::Group`).
+#[allow(clippy::too_many_arguments)] // write_group: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn write_group<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -2668,6 +2714,7 @@ async fn write_group<C: GenericClient>(
 /// #661: a move the target refuses for a value another row holds waits (`crate::mv::defer`, and
 /// see its module docs for the one move shape that keeps meeting the refusal); the count is the
 /// rows it wrote.
+#[allow(clippy::too_many_arguments)] // move_rows_on: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn move_rows_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -2735,6 +2782,7 @@ async fn move_rows_on<C: GenericClient>(
 /// ran since the row was refused. A pass that writes nothing means nothing left in the chunk frees
 /// these values: the target's own refusal answers, as it did before #661, and the engine retires
 /// the index with the one ERROR (`crate::mv::Diff::explain`).
+#[allow(clippy::too_many_arguments)] // flush_parked: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn flush_parked<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -2915,6 +2963,7 @@ async fn insert_rows_each_on<C: GenericClient>(
 /// parameters, sent as one autocommit. `upsert` is what the counters call it, as it was before #661
 /// refactored this out of `insert_rows_on`: the rows of an upsert-shaped write are counted as
 /// upserted whether or not this target had a row key to upsert them by.
+#[allow(clippy::too_many_arguments)] // insert_batch_on: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn insert_batch_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -2948,6 +2997,7 @@ async fn insert_batch_on<C: GenericClient>(
 }
 
 /// The batches of one `delete_keys` (T4.3), on the client or inside a flush's transaction.
+#[allow(clippy::too_many_arguments)] // delete_keys_on: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 async fn delete_keys_on<C: GenericClient>(
     c: &C,
     schema: &str,
@@ -4959,19 +5009,25 @@ mod live {
                 .query_one("SELECT current_setting('TimeZone')", &[])
                 .await
                 .unwrap()
-                .get(0);
+                .try_get::<_, String>(0)
+                .context("reading TimeZone")
+                .unwrap();
             let bytea: String = p
                 .client
                 .query_one("SELECT current_setting('bytea_output')", &[])
                 .await
                 .unwrap()
-                .get(0);
+                .try_get::<_, String>(0)
+                .context("reading bytea_output")
+                .unwrap();
             let lock: String = p
                 .client
                 .query_one("SELECT current_setting('lock_timeout')", &[])
                 .await
                 .unwrap()
-                .get(0);
+                .try_get::<_, String>(0)
+                .context("reading lock_timeout")
+                .unwrap();
             let admin = Db::new(server, "tgt_sess").await.unwrap();
             // The fence's existence probe for exactly this pid (`LISTED_SQL`'s shape), and the
             // pool's `disconnect` under a live checkout: it closes what is parked and moves the
@@ -5516,14 +5572,18 @@ mod live {
                 &[],
             )
             .await?;
-        Ok(rows
-            .iter()
-            .map(|r| {
-                (0..2)
-                    .map(|i| r.get::<_, Option<String>>(i).unwrap_or_default())
-                    .collect()
-            })
-            .collect())
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut values = Vec::with_capacity(2);
+            for (i, column) in ["id", "code"].iter().enumerate() {
+                let value = r
+                    .try_get::<_, Option<String>>(i)
+                    .with_context(|| format!("reading `{column}` of `{schema}.{table}`"))?;
+                values.push(value.unwrap_or_default());
+            }
+            out.push(values);
+        }
+        Ok(out)
     }
 
     /// The rebuild's carry read ([`PgConn::hand_made`]): everything on the table that is neither

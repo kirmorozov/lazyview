@@ -9,7 +9,7 @@ use crate::target;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
-use tracing::{info, Level};
+use tracing::{debug, info, Level};
 
 /// Folds one plan's reading of a per-table fact into `acc`: equal readings keep it, two different
 /// ones (an ALTER between the plans' catalog reads) keep nothing.
@@ -80,6 +80,7 @@ pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Posit
 /// readers for their one re-read. Free over the four things it touches so the unit test drives
 /// N refused events through the same code [`Engine::drop_unreadable`] runs. Returns whether
 /// this event asked a question that had not been asked yet.
+#[allow(clippy::too_many_arguments)] // answer_refusal: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) fn answer_refusal(
     refusals: &mut ImageRefusals,
     slots: &mut [Slot],
@@ -506,16 +507,49 @@ impl Engine {
         if !todo.is_empty() {
             self.txn_view_seen = true;
         }
+        let mut swapped = Vec::new();
         for (id, freeze) in todo {
             // A schema change that keeps every row: the same reads swap in place. Anything else
             // (a table swapped in or rows removed) rebuilds online. The `?` on `swap_in_place`
             // carries a misrouted PostgreSQL source's refusal (its MySQL-family fence) up to the
             // reader's error path rather than degrading it to a rebuild (issue #57, PR S3a).
             if freeze && rows_kept && self.swap_in_place(id, since, tables, &clean).await? {
+                swapped.push(id);
                 continue;
             }
             let from = self.stale_from(id, since, tables);
             self.schedule_replan_at(id, freeze, false, &from);
+        }
+        if !swapped.is_empty() {
+            // A same-reads swap changes the layout used for replay. Save past this DDL only after
+            // every affected view has made its decision, so a rebuild scheduled here also holds
+            // the save floor. The INFO is the durability boundary: a crash after it must not
+            // replay the DDL into a plan read from the newer catalog and force a whole-view build.
+            let durable_at = self.boundary.to_position();
+            self.persist_needed = true;
+            self.flush().await?;
+            self.persist_position(true).await?;
+            for id in swapped {
+                let Some(name) = self
+                    .slots
+                    .iter()
+                    .find(|s| s.def_id == id)
+                    .map(|s| s.name.clone())
+                else {
+                    continue;
+                };
+                if self.persisted_at >= durable_at {
+                    info!(
+                        view = %name,
+                        "source schema changed; the view reads the same columns: new column positions, no rebuild"
+                    );
+                } else {
+                    debug!(
+                        view = %name,
+                        "source schema changed; the plan was swapped in place, but the resume position is still held"
+                    );
+                }
+            }
         }
         if !self.replan.is_empty() || self.defs_dirty {
             self.first_dirty.get_or_insert_with(Instant::now);
