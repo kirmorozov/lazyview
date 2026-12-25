@@ -219,7 +219,7 @@ fn state_text(column: &str, bound: usize, value: Option<&str>) -> Option<String>
     ))
 }
 
-const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
+pub(crate) const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `name` VARCHAR(64) NULL DEFAULT NULL,
   `definition` MEDIUMTEXT NOT NULL,
@@ -248,7 +248,7 @@ const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
 /// width either: a cursor above [`MAX_CURSOR_BYTES`] is refused by [`save_position`] rather than
 /// stored, and a longer message, index record or access-plan text (#656) is refused by
 /// [`state_text`] — never cut.
-const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
+pub(crate) const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   `target` VARCHAR(64) NOT NULL,
   `definition_id` BIGINT UNSIGNED NOT NULL,
@@ -268,7 +268,7 @@ const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   PRIMARY KEY (`name`, `target`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 
-const CREATE_STATUS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_status` (
+pub(crate) const CREATE_STATUS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_status` (
   `instance_id` VARCHAR(64) NOT NULL PRIMARY KEY,
   `binlog_file` VARCHAR(255) NOT NULL,
   `binlog_pos` BIGINT UNSIGNED NOT NULL,
@@ -279,7 +279,7 @@ const CREATE_STATUS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_status` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 
 /// Columns added after the first release: (table, column, definition). Applied if missing.
-const MIGRATIONS: &[(&str, &str, &str)] = &[
+pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
     (DEFS, "name", "VARCHAR(64) NULL DEFAULT NULL AFTER `id`"),
     (
         DEFS,
@@ -406,7 +406,7 @@ fn create_defs(defs_schema: &str) -> String {
 /// One-stop status: every definition with its per-target state. The definitions table is
 /// qualified: it may live in the definitions schema, the view itself is created in the service's
 /// own schema next to the status tables.
-fn create_overview(defs_schema: &str) -> String {
+pub(crate) fn create_overview(defs_schema: &str) -> String {
     format!(
         "CREATE OR REPLACE SQL SECURITY INVOKER VIEW `_lazyview_overview` AS
 SELECT d.`id`, COALESCE(d.`name`, s.`name`, CONCAT('#', d.`id`)) AS `name`, s.`target`, d.`enabled`, s.`state`, s.`mode`,
@@ -431,7 +431,7 @@ pub fn fence_unavailable(e: &anyhow::Error, fallback: &str) -> String {
 /// the operations run only checks for it (`verify` below). The DDL text mirrors the private
 /// `create_sql` in `src/fence.rs`; that file owns the fence table's DDL, so the copy `setup`
 /// writes is kept in sync here (unit test: `fence_create_sql_matches`).
-fn create_fence() -> String {
+pub(crate) fn create_fence() -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS `{}` (`id` VARCHAR(64) NOT NULL PRIMARY KEY, \
          `n` BIGINT UNSIGNED NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",

@@ -103,6 +103,8 @@ pub mod exec;
 #[cfg(feature = "service")]
 pub mod health;
 #[cfg(feature = "service")]
+pub mod interface;
+#[cfg(feature = "service")]
 pub mod lookback;
 #[cfg(feature = "service")]
 pub mod mem;

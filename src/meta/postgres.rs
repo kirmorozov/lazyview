@@ -166,7 +166,7 @@ FROM {} d LEFT JOIN {} s ON s.\"definition_id\" = d.\"id\"",
 /// family's setup run migrated a table, it ends with the same columns. PostgreSQL
 /// needs no `AFTER` positions — the `CREATE_*` renderings fix the order for fresh
 /// tables, and column order carries no meaning in this family.
-const MIGRATIONS: &[(&str, &str, &str)] = &[
+pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
     (DEFS, "name", "VARCHAR(64)"),
     (DEFS, "targets", "VARCHAR(255)"),
     (DEFS, "statements", "TEXT"),
