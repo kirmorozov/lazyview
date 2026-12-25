@@ -536,6 +536,7 @@ pub(crate) const OVERVIEW_COLUMNS: &[OverviewColumn] = &[
 
 fn push_overview_identifier(sql: &mut String, alias: char, column: &str, quote: char) {
     sql.push(alias);
+    sql.push('.');
     sql.push(quote);
     sql.push_str(column);
     sql.push(quote);
@@ -546,7 +547,7 @@ fn render_overview_select(quote: char, postgres: bool) -> String {
     for (index, column) in OVERVIEW_COLUMNS.iter().enumerate() {
         // Preserve the established DDL layout; the golden test pins every byte.
         if index == 6 {
-            sql.push_str("\n       ");
+            sql.push_str(",\n       ");
         } else if index != 0 {
             sql.push_str(", ");
         }
