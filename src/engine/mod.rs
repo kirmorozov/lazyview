@@ -1424,13 +1424,13 @@ struct Engine {
     metrics: Arc<Metrics>,
     /// The source-read role: `Engine::src`, the supervised source reads, the per-build reads.
     /// With `LAZYVIEW_READ_DSN` set this is the **read endpoint** (PR G); otherwise the writer.
-    query_opts: Opts,
+    query_opts: target::Opts,
     /// The read endpoint in effect; `None` = today (see [`ReadRole`]).
     read_role: Option<ReadRole>,
     /// The metadata role: the catalog writes, the fencing epoch, the leadership lock.
     meta_opts: target::Opts,
-    /// The binlog dump role: the one connection that reads the stream.
-    binlog_opts: Opts,
+    /// The stream role: the one connection that reads the stream.
+    binlog_opts: target::Opts,
     schema: String,
     /// The schema that holds `_lazyview` (the definitions): `LAZYVIEW_DEFINITIONS_DATABASE`, or
     /// `schema` when unset (the simple setup). In the advanced setup the service account has SELECT
@@ -1715,6 +1715,14 @@ struct Engine {
     /// start (#576). Empty when the start could not read it (a fresh start, nothing to check
     /// against): the first connection's answer is then taken as the run's.
     stream_server: String,
+    /// A PostgreSQL source's cluster identity as its `[g=…]` text: what every saved cursor
+    /// carries, so a resume can check which cluster wrote it. Set by the start's admission and by
+    /// every stream connect, from the walsender session's own answer. `None` for the MySQL family.
+    pg_identity: Option<String>,
+    /// The last position the PostgreSQL slot was told it may release WAL up to.
+    pg_acked: u64,
+    /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
+    pg_reopen: bool,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog
     /// end, read once at the start. The run before this one saved its position only after a
     /// flush had written every target, so it may have left the targets of one view at different

@@ -931,7 +931,7 @@ pub(crate) fn refused_layout(flavor: Flavor, version: &str) -> Option<Skip> {
         // Nothing is a layout this flavor "can write but we are not measured to": pgoutput's rule is
         // the protocol's, and the two layouts above are its whole answer (a generated column is never
         // in an image, on any version), so a base-only image of this family is believed, never refused.
-        // The family's stream is refused at config level until S5d-2 anyway.
+        // The family's stream is refused at config level (outside the test hook) until S5d-2 anyway.
         Flavor::Postgres => None,
     }
 }
@@ -1367,9 +1367,9 @@ impl Reader {
     /// the only answer to "which reader does this family get", and the test
     /// `the_postgresql_family_selects_the_postgresql_arm` pins that this function's arm is it.
     ///
-    /// Nothing in the service calls this yet: the config refuses a `postgres://` source DSN
-    /// (`Config::from_lookup`, pinned by its own test) until PR S5d-2 lifts it, and the engine's
-    /// item arm says so by name.
+    /// The engine's stream loop calls this for a PostgreSQL source (`Engine::open_reader`, pgsrc E2),
+    /// which `Config::from_lookup` admits only behind the test hook `LAZYVIEW_TEST_PG_SOURCE` until
+    /// PR S5d-2 lifts the `postgres://` source refusal.
     #[cfg(feature = "service")]
     pub async fn connect_postgres(cfg: crate::pgsrc::stream::Config<'_>) -> anyhow::Result<Reader> {
         let reader = Reader::Postgres(crate::pgsrc::stream::PgReader::connect(&cfg).await?);

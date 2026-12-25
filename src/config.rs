@@ -49,11 +49,10 @@ pub enum MissingBinlog {
 /// right after the value is parsed, so the refusal is a start-up configuration error: one line, no
 /// views touched, nothing streamed.
 ///
-/// Until PR S5d-2 lifts the `postgres://` `LAZYVIEW_DSN` refusal, [`crate::dialect::Family::from_source_dsn`]
-/// refuses a PostgreSQL source upstream, so `Postgres` cannot reach this from `Config`; the arm is
-/// not dead code to delete with that lift, it is the rule the lift leaves in place, and
-/// `on_missing_rebuild_is_refused_for_postgres` pins it by the family directly for exactly that
-/// reason.
+/// Until PR S5d-2 lifts the `postgres://` `LAZYVIEW_DSN` refusal, `Postgres` reaches this from
+/// `Config` only behind the test hook `LAZYVIEW_TEST_PG_SOURCE` (pgsrc E2); the arm is the rule the
+/// lift leaves in place. `on_missing_rebuild_is_refused_for_postgres` pins it by the family, and
+/// `the_pg_source_hook_accepts_a_postgres_source` through `Config` with the hook.
 pub(crate) fn check_missing_binlog(family: crate::dialect::Family, v: MissingBinlog) -> Result<()> {
     if family == crate::dialect::Family::Postgres && v == MissingBinlog::Rebuild {
         bail!(
@@ -382,6 +381,10 @@ pub struct Config {
     /// Test hook `LAZYVIEW_TEST_PG_SOURCE=1`: a `postgres://` source DSN is accepted and runs as a
     /// PostgreSQL source. Unset, such a DSN is refused as it always was.
     pub test_pg_source: bool,
+    /// The publication a PostgreSQL source streams (default `lazyview`). lazyview never creates
+    /// or alters it. Read from the test hook `LAZYVIEW_TEST_PUBLICATION` while the source itself
+    /// is behind [`Config::test_pg_source`].
+    pub publication: String,
     /// Named target instances for materialized tables (`_lazyview.target`); NULL/absent target
     /// means the source instance.
     pub targets: BTreeMap<String, String>,
@@ -1190,6 +1193,10 @@ impl Config {
             dsn,
             source_family,
             test_pg_source,
+            publication: get("LAZYVIEW_TEST_PUBLICATION")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "lazyview".into()),
             targets,
             start_mode,
             sync: flag("LAZYVIEW_SYNC", true)?,
@@ -2471,16 +2478,81 @@ mod tests {
                 "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)",
                 "{dsn}"
             );
+            // A role DSN is a source DSN: the same refusal.
+            let e = cfg(&[
+                ("LAZYVIEW_DSN", "mysql://a@b/d"),
+                ("LAZYVIEW_TEST_BINLOG_DSN", dsn),
+            ])
+            .unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)",
+                "{dsn}"
+            );
         }
+    }
+
+    /// `LAZYVIEW_TEST_PG_SOURCE=1` makes a `postgres://` source a PostgreSQL one; a build without
+    /// test hooks ignores the hook and refuses the DSN exactly as without it.
+    #[test]
+    fn the_pg_source_hook_accepts_a_postgres_source() {
+        let env: HashMap<String, String> = [
+            ("LAZYVIEW_DSN", "postgres://lv@pg:5432/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "1"),
+            ("LAZYVIEW_TEST_META_DSN", "mysql://lv@my:3306/app"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let get = |k: &str| env.get(k).cloned();
+        let c = Config::from_lookup(get).unwrap();
+        assert_eq!(c.source_family, crate::dialect::Family::Postgres);
+        assert!(c.test_pg_source);
+        assert_eq!(c.dsn, "postgres://lv@pg:5432/app");
+        assert_eq!(c.publication, "lazyview");
+        assert_eq!(c.test_meta_dsn.as_deref(), Some("mysql://lv@my:3306/app"));
+        // A MySQL source with the hook set stays MySQL.
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "mysql://lv@my/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "1"),
+        ])
+        .unwrap();
+        assert_eq!(c.source_family, crate::dialect::Family::Mysql);
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "postgresql://lv@pg/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "true"),
+            ("LAZYVIEW_TEST_PUBLICATION", " lv_pub "),
+        ])
+        .unwrap();
+        assert_eq!(c.publication, "lv_pub");
+        // With the hook a PostgreSQL source reaches the family's knob rule through `Config`.
+        let e = cfg(&[
+            ("LAZYVIEW_DSN", "postgres://lv@pg/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "1"),
+            ("LAZYVIEW_ON_MISSING_BINLOG", "rebuild"),
+        ])
+        .unwrap_err();
+        assert!(
+            e.to_string().starts_with(
+                "LAZYVIEW_ON_MISSING_BINLOG=rebuild is not an option for a PostgreSQL source"
+            ),
+            "{e}"
+        );
+        let e = Config::from_lookup_with_mem_read(|k| test_hook_get(false, &get, k), &mut |_| None)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)"
+        );
     }
 
     /// PR S3c: `LAZYVIEW_ON_MISSING_BINLOG` is ONE knob for both sources, and the PostgreSQL family
     /// answers `fail` only.
     ///
     /// Pinned by the family rather than by a `postgres://` DSN, on purpose: until PR S5d-2 lifts the
-    /// `LAZYVIEW_DSN` refusal, `Config::from_lookup` cannot get as far as this check with a
-    /// PostgreSQL source (the DSN's scheme is refused upstream, and the last asserts below pin that
-    /// too). The rule must nevertheless exist before the lift and not be written again after it, so
+    /// `LAZYVIEW_DSN` refusal, `Config::from_lookup` gets as far as this check with a PostgreSQL
+    /// source only behind the test hook (the DSN's scheme is refused upstream without it, and the
+    /// last asserts below pin that too). The rule must nevertheless exist before the lift and not be written again after it, so
     /// it is a function of the family and the value, called from `from_lookup` the moment the value
     /// is parsed. What the test insists on:
     ///
