@@ -78,7 +78,7 @@ column|postgres._lazyview_status.updated_at|type=TIMESTAMPTZ NOT NULL DEFAULT pg
 env|LAZYVIEW_BATCH_MAX_KEYS|number=50000
 env|LAZYVIEW_BATCH_WINDOW_MS|number=200
 env|LAZYVIEW_BUILD_CONCURRENCY|number=2
-env|LAZYVIEW_CPU_WORKERS|number=4
+env|LAZYVIEW_CPU_WORKERS|dynamic=cpu-workers
 env|LAZYVIEW_DATABASE|string=unset
 env|LAZYVIEW_DEFINITIONS_DATABASE|string=unset
 env|LAZYVIEW_DROP_REMOVED|bool=true
@@ -492,3 +492,31 @@ metric|lazyview_views_ready|type=gauge;labels=
 metric|lazyview_views|type=gauge;labels=
 metric|lazyview_xa_rows_dropped_total|type=counter;labels=
 metric|lazyview_xa_txn_shed_total|type=counter;labels=
+overview-column|mysql._lazyview_overview.access|type=MEDIUMTEXT NULL
+overview-column|mysql._lazyview_overview.definition_updated_at|type=TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+overview-column|mysql._lazyview_overview.definition|type=MEDIUMTEXT NOT NULL
+overview-column|mysql._lazyview_overview.detail|type=VARCHAR(255) NULL
+overview-column|mysql._lazyview_overview.enabled|type=TINYINT(1) NOT NULL DEFAULT 1
+overview-column|mysql._lazyview_overview.failed_indexes|type=MEDIUMTEXT NULL
+overview-column|mysql._lazyview_overview.id|type=BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY
+overview-column|mysql._lazyview_overview.last_error|type=MEDIUMTEXT NULL
+overview-column|mysql._lazyview_overview.mode|type=VARCHAR(16) NOT NULL
+overview-column|mysql._lazyview_overview.name|type=VARCHAR(64) NULL DEFAULT NULL
+overview-column|mysql._lazyview_overview.refreshed_at|type=TIMESTAMP(3) NULL
+overview-column|mysql._lazyview_overview.route|type=VARCHAR(16) NULL
+overview-column|mysql._lazyview_overview.state|type=VARCHAR(16) NOT NULL
+overview-column|mysql._lazyview_overview.target|type=VARCHAR(64) NOT NULL
+overview-column|postgres._lazyview_overview.access|type=TEXT
+overview-column|postgres._lazyview_overview.definition_updated_at|type=TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
+overview-column|postgres._lazyview_overview.definition|type=TEXT NOT NULL
+overview-column|postgres._lazyview_overview.detail|type=VARCHAR(255)
+overview-column|postgres._lazyview_overview.enabled|type=BOOLEAN NOT NULL DEFAULT TRUE
+overview-column|postgres._lazyview_overview.failed_indexes|type=TEXT
+overview-column|postgres._lazyview_overview.id|type=BIGSERIAL PRIMARY KEY
+overview-column|postgres._lazyview_overview.last_error|type=TEXT
+overview-column|postgres._lazyview_overview.mode|type=VARCHAR(16) NOT NULL
+overview-column|postgres._lazyview_overview.name|type=VARCHAR(64)
+overview-column|postgres._lazyview_overview.refreshed_at|type=TIMESTAMPTZ
+overview-column|postgres._lazyview_overview.route|type=VARCHAR(16)
+overview-column|postgres._lazyview_overview.state|type=VARCHAR(16) NOT NULL
+overview-column|postgres._lazyview_overview.target|type=VARCHAR(64) COLLATE "C" NOT NULL

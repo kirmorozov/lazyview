@@ -1083,15 +1083,7 @@ impl Config {
         // byte budgets, the role DSNs, the lock wait — goes through the gate, which leaves a
         // build without hooks (a release build: readiness S-04) with the defaults those
         // variables have when unset. The name is the rule, so no hook can be missed here.
-        let get = |k: &str| {
-            if k.starts_with("LAZYVIEW_") {
-                debug_assert!(
-                    env_setting(k).is_some(),
-                    "unregistered environment variable {k}; add it to ENVIRONMENT"
-                );
-            }
-            test_hook_get(TEST_HOOKS_ON, &get, k)
-        };
+        let get = |k: &str| test_hook_get(TEST_HOOKS_ON, &get, k);
         // Endpoints reached without TLS, named in a WARN at startup (see CleartextEndpoint).
         let mut cleartext: Vec<CleartextEndpoint> = Vec::new();
         let dsn = connection(&get, "LAZYVIEW", false, Some(("source", &mut cleartext)))?.ok_or_else(|| {

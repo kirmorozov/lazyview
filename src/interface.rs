@@ -4,6 +4,7 @@
 //! Each collector reads the production definitions or renderer; it does not keep a second list of
 //! expected names in this module.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -20,27 +21,149 @@ pub fn lines() -> Vec<String> {
     lines.into_iter().collect()
 }
 
+/// Compare the current surface with a checked-in fixture. A changed or missing item is a breaking
+/// 0.2.x change; a new item is additive and must be reviewed into the fixture.
+pub fn check(expected: &str) -> Result<(), String> {
+    let expected = items(expected);
+    let current = items(&lines().join("\n"));
+    let mut errors = Vec::new();
+    for (key, wanted) in &expected {
+        match current.get(key) {
+            None => errors.push(format!(
+                "breaking: only in 0.3.0; or restore it: {key:?} expected {wanted}"
+            )),
+            Some(found) if found != wanted => errors.push(format!(
+                "breaking: only in 0.3.0; or restore it: {key:?}: expected {wanted}; found {found}"
+            )),
+            _ => {}
+        }
+    }
+    for (key, found) in &current {
+        if !expected.contains_key(key) {
+            errors.push(format!(
+                "additive: add this line to tests/fixtures/interface-0.2.txt: {key:?} {found}"
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+fn items(text: &str) -> BTreeMap<(String, String), String> {
+    let mut result = BTreeMap::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.splitn(3, '|');
+        let kind = fields.next().expect("interface item kind");
+        let name = fields.next().expect("interface item name");
+        let detail = fields.next().expect("interface item type/default");
+        assert!(!detail.is_empty(), "missing interface type/default: {line}");
+        let key = (kind.to_string(), name.to_string());
+        assert!(
+            result.insert(key.clone(), line.to_string()).is_none(),
+            "duplicate interface item {key:?}: {line}"
+        );
+    }
+    result
+}
+
 fn push(lines: &mut BTreeSet<String>, kind: &str, name: impl AsRef<str>, detail: impl AsRef<str>) {
     lines.insert(format!("{kind}|{}|{}", name.as_ref(), detail.as_ref()));
 }
 
 fn environment_lines(lines: &mut BTreeSet<String>) {
+    let reads = recorded_environment();
     let (health, _) = health::Settings::from_lookup_lenient(|_| None);
-    for setting in config::environment() {
-        let default = match setting.default {
-            "dynamic=cpu-workers" => "dynamic=cpu-workers".to_string(),
-            "dynamic=write-batch-bytes" => {
-                format!("number={}", crate::mv::DEFAULT_WRITE_BATCH_BYTES)
+    let mut emitted = BTreeSet::new();
+    for name in reads
+        .into_iter()
+        .filter(|name| name.starts_with("LAZYVIEW_"))
+    {
+        if let Some(setting) = config::env_setting(&name) {
+            if !emitted.insert(setting.name) {
+                continue;
             }
-            "dynamic=health-stall" => format!("seconds={}", health.stall_secs),
-            "dynamic=health-boot-stall" => format!("seconds={}", health.boot_stall_secs),
-            "dynamic=health-disconnect-grace" => {
-                format!("seconds={}", health.disconnect_grace_secs)
-            }
-            other => other.to_string(),
-        };
-        push(lines, "env", setting.name, default);
+            let default = match setting.default {
+                "dynamic=cpu-workers" => "dynamic=cpu-workers".to_string(),
+                "dynamic=write-batch-bytes" => {
+                    format!("number={}", crate::mv::DEFAULT_WRITE_BATCH_BYTES)
+                }
+                "dynamic=health-stall" => format!("seconds={}", health.stall_secs),
+                "dynamic=health-boot-stall" => format!("seconds={}", health.boot_stall_secs),
+                "dynamic=health-disconnect-grace" => {
+                    format!("seconds={}", health.disconnect_grace_secs)
+                }
+                other => other.to_string(),
+            };
+            push(lines, "env", setting.name, default);
+        } else {
+            push(lines, "env", name, "string=unregistered");
+        }
     }
+}
+
+/// Drive the real config parser with no network and record every name it asks for. The first
+/// pass covers DSN endpoints; the second covers assembled HOST/DATABASE endpoints and the
+/// defaults of USER, PORT and PASSWORD. Health and entrypoint reads are added separately.
+fn recorded_environment() -> BTreeSet<String> {
+    let reads = RefCell::new(BTreeSet::new());
+    let dsn = BTreeMap::from([
+        (
+            "LAZYVIEW_DSN".to_string(),
+            "mysql://u:p@h:3306/db".to_string(),
+        ),
+        ("LAZYVIEW_TARGETS".to_string(), "contract".to_string()),
+        (
+            "LAZYVIEW_TARGET_CONTRACT_DSN".to_string(),
+            "mysql://u:p@h:3306/db".to_string(),
+        ),
+    ]);
+    record_config_pass(&dsn, &reads);
+
+    let mut assembled = BTreeMap::from([(
+        "LAZYVIEW_TARGETS".to_string(),
+        "contract".to_string(),
+    )]);
+    for prefix in [
+        "LAZYVIEW",
+        "LAZYVIEW_TARGET_CONTRACT",
+        "LAZYVIEW_TEST_BINLOG",
+        "LAZYVIEW_TEST_QUERY",
+        "LAZYVIEW_TEST_META",
+        "LAZYVIEW_TEST_LOCK",
+        "LAZYVIEW_READ",
+    ] {
+        assembled.insert(format!("{prefix}_HOST"), "h".to_string());
+        assembled.insert(format!("{prefix}_DATABASE"), "db".to_string());
+    }
+    record_config_pass(&assembled, &reads);
+
+    reads
+        .borrow_mut()
+        .insert(config::LOG_FORMAT_ENV.to_string());
+    let health_reads = RefCell::new(BTreeSet::new());
+    let _ = health::Settings::from_lookup_lenient(|key| {
+        health_reads.borrow_mut().insert(key.to_string());
+        None
+    });
+    let mut reads = reads.into_inner();
+    reads.extend(health_reads.into_inner());
+    reads
+}
+
+fn record_config_pass(values: &BTreeMap<String, String>, reads: &RefCell<BTreeSet<String>>) {
+    let get = |key: &str| {
+        reads.borrow_mut().insert(key.to_string());
+        values.get(key).cloned()
+    };
+    let mut read = |_path: &std::path::Path| None;
+    let mut read_memtotal = || None;
+    config::Config::from_lookup_with_host_read(get, &mut read, &mut read_memtotal)
+        .unwrap_or_else(|error| {
+            panic!("breaking: only in 0.3.0; or restore it: contract config pass failed: {error:#}")
+        });
 }
 
 fn cli_lines(lines: &mut BTreeSet<String>) {
@@ -430,4 +553,14 @@ fn label_name(label: &str) -> String {
         .unwrap_or(label)
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn outer_interface_contract_in_lib_gate() {
+        if let Err(errors) = super::check(include_str!("../tests/fixtures/interface-0.2.txt")) {
+            panic!("{errors}");
+        }
+    }
 }
