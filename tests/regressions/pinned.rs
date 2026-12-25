@@ -3304,7 +3304,7 @@ fn reg_union_build_skips_cascade_seed() {
                  UNION ALL SELECT l.item_id, l.entity_id, l.val FROM links l",
             ),
         ];
-        let (db, mut eng) = setup(
+        let (db, eng) = setup(
             &ctx,
             "reg_union_cache",
             &ddl,
