@@ -201,7 +201,10 @@ pub(super) fn parse_bool(v: &str) -> Option<bool> {
 
 /// The paths accepted by the HTTP router, in router order.
 pub(crate) fn endpoint_names() -> Vec<&'static str> {
-    server::ENDPOINTS.iter().map(|endpoint| endpoint.0).collect()
+    server::ENDPOINTS
+        .iter()
+        .map(|endpoint| endpoint.0)
+        .collect()
 }
 
 fn contract_observed() -> Observed {
@@ -265,7 +268,9 @@ pub(crate) fn metrics_contract_text() -> String {
         read_position: Some("0/1".into()),
         ..Default::default()
     });
-    let pool = std::sync::Arc::new(crate::metrics::PoolGauges::new("write", "contract-target").owns_connections());
+    let pool = std::sync::Arc::new(
+        crate::metrics::PoolGauges::new("write", "contract-target").owns_connections(),
+    );
     m.register_pool(pool);
     let _ = crate::metrics::held_gauge("cascade");
     let _ = crate::metrics::held_gauge(crate::metrics::XA_HELD_KIND);

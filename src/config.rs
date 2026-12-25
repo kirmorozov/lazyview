@@ -33,14 +33,38 @@ fn environment_settings() -> Vec<EnvSetting> {
     macro_rules! connection_settings {
         ($prefix:literal, $dsn_default:literal) => {
             settings.push(setting!(concat!($prefix, "_DSN"), "string", $dsn_default));
-            settings.push(setting!(concat!($prefix, "_HOST"), "string", "string=unset"));
+            settings.push(setting!(
+                concat!($prefix, "_HOST"),
+                "string",
+                "string=unset"
+            ));
             settings.push(setting!(concat!($prefix, "_PORT"), "number", "number=3306"));
             settings.push(setting!(concat!($prefix, "_USER"), "string", "string=root"));
-            settings.push(setting!(concat!($prefix, "_PASSWORD"), "string", "string=unset"));
-            settings.push(setting!(concat!($prefix, "_PASSWORD_FILE"), "string", "string=unset"));
-            settings.push(setting!(concat!($prefix, "_DATABASE"), "string", "string=unset"));
-            settings.push(setting!(concat!($prefix, "_TLS"), "string", "string=disabled"));
-            settings.push(setting!(concat!($prefix, "_TLS_CA"), "string", "string=unset"));
+            settings.push(setting!(
+                concat!($prefix, "_PASSWORD"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_PASSWORD_FILE"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_DATABASE"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_TLS"),
+                "string",
+                "string=disabled"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_TLS_CA"),
+                "string",
+                "string=unset"
+            ));
         };
     }
 
@@ -54,7 +78,11 @@ fn environment_settings() -> Vec<EnvSetting> {
     connection_settings!("LAZYVIEW_TEST_LOCK", "fallback=metadata-dsn");
     connection_settings!("LAZYVIEW_READ", "string=unset");
     settings.extend([
-        setting!("LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY", "number", "number=1"),
+        setting!(
+            "LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY",
+            "number",
+            "number=1"
+        ),
         setting!("LAZYVIEW_INSTANCE_ID", "string", "string=default"),
         setting!("LAZYVIEW_START_MODE", "enum", "enum=resume"),
         setting!("LAZYVIEW_ON_MISSING_BINLOG", "enum", "enum=fail"),
@@ -71,7 +99,11 @@ fn environment_settings() -> Vec<EnvSetting> {
         setting!("LAZYVIEW_MAX_INFLIGHT_ROWS", "number", "number=200000"),
         setting!("LAZYVIEW_CPU_WORKERS", "number", "dynamic=cpu-workers"),
         setting!("LAZYVIEW_TEST_CATCHUP_PARK", "string", "string=unset"),
-        setting!("LAZYVIEW_MEMORY_BUDGET_BYTES", "bytes", "dynamic=cgroup-or-fallback"),
+        setting!(
+            "LAZYVIEW_MEMORY_BUDGET_BYTES",
+            "bytes",
+            "dynamic=cgroup-or-fallback"
+        ),
         setting!("LAZYVIEW_XA_HOLD_WAIT_MS", "number", "number=60000"),
         setting!("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "number", "number=0"),
         setting!("LAZYVIEW_TEST_LAG_HOLD_BYTES", "number", "number=0"),
@@ -87,10 +119,22 @@ fn environment_settings() -> Vec<EnvSetting> {
         setting!("LAZYVIEW_TEST_FAIL_IDENTITY", "number", "number=0"),
         setting!("LAZYVIEW_TEST_FAIL_SNAPSHOT", "number", "number=0"),
         setting!("LAZYVIEW_TEST_FAIL_STATE_READ", "number", "number=0"),
-        setting!("LAZYVIEW_TEST_CATCHUP_STALE_REPORT", "string", "string=unset"),
-        setting!("LAZYVIEW_TEST_CATCHUP_FAIL_TARGET", "string", "string=unset"),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_STALE_REPORT",
+            "string",
+            "string=unset"
+        ),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_FAIL_TARGET",
+            "string",
+            "string=unset"
+        ),
         setting!("LAZYVIEW_TEST_CATCHUP_TRANSIENT", "string", "string=unset"),
-        setting!("LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW", "string", "string=unset"),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW",
+            "string",
+            "string=unset"
+        ),
         setting!("LAZYVIEW_TEST_UNDECODABLE_ROWS", "number", "number=0"),
         setting!("LAZYVIEW_READ_MAX_LAG_MS", "number", "number=5000"),
         setting!("LAZYVIEW_TEST_LOCK_WAIT_S", "number", "number=60"),
@@ -99,7 +143,11 @@ fn environment_settings() -> Vec<EnvSetting> {
         setting!("LAZYVIEW_BATCH_WINDOW_MS", "number", "number=200"),
         setting!("LAZYVIEW_BATCH_MAX_KEYS", "number", "number=50000"),
         setting!("LAZYVIEW_WRITE_BATCH_ROWS", "number", "number=500"),
-        setting!("LAZYVIEW_WRITE_BATCH_BYTES", "number", "dynamic=write-batch-bytes"),
+        setting!(
+            "LAZYVIEW_WRITE_BATCH_BYTES",
+            "number",
+            "dynamic=write-batch-bytes"
+        ),
         setting!("LAZYVIEW_DROP_REMOVED", "bool", "bool=true"),
         setting!("LAZYVIEW_BUILD_CONCURRENCY", "number", "number=2"),
         setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=60000"),
@@ -115,9 +163,21 @@ fn environment_settings() -> Vec<EnvSetting> {
         setting!("LAZYVIEW_HEALTH_TOKEN", "string", "string=unset"),
         setting!("LAZYVIEW_HEALTH_TOKEN_FILE", "string", "string=unset"),
         setting!("LAZYVIEW_LOG_FORMAT", "string", "string=text"),
-        setting!("LAZYVIEW_LIVENESS_STALL_SECS", "seconds", "dynamic=health-stall"),
-        setting!("LAZYVIEW_LIVENESS_BOOT_STALL_SECS", "seconds", "dynamic=health-boot-stall"),
-        setting!("LAZYVIEW_READY_DISCONNECT_GRACE_SECS", "seconds", "dynamic=health-disconnect-grace"),
+        setting!(
+            "LAZYVIEW_LIVENESS_STALL_SECS",
+            "seconds",
+            "dynamic=health-stall"
+        ),
+        setting!(
+            "LAZYVIEW_LIVENESS_BOOT_STALL_SECS",
+            "seconds",
+            "dynamic=health-boot-stall"
+        ),
+        setting!(
+            "LAZYVIEW_READY_DISCONNECT_GRACE_SECS",
+            "seconds",
+            "dynamic=health-disconnect-grace"
+        ),
         setting!("LAZYVIEW_READY_REQUIRE_ALL", "bool", "bool=false"),
     ]);
     settings

@@ -122,10 +122,7 @@ fn recorded_environment() -> BTreeSet<String> {
     ]);
     record_config_pass(&dsn, &reads);
 
-    let mut assembled = BTreeMap::from([(
-        "LAZYVIEW_TARGETS".to_string(),
-        "contract".to_string(),
-    )]);
+    let mut assembled = BTreeMap::from([("LAZYVIEW_TARGETS".to_string(), "contract".to_string())]);
     for prefix in [
         "LAZYVIEW",
         "LAZYVIEW_TARGET_CONTRACT",
@@ -160,10 +157,11 @@ fn record_config_pass(values: &BTreeMap<String, String>, reads: &RefCell<BTreeSe
     };
     let mut read = |_path: &std::path::Path| None;
     let mut read_memtotal = || None;
-    config::Config::from_lookup_with_host_read(get, &mut read, &mut read_memtotal)
-        .unwrap_or_else(|error| {
+    config::Config::from_lookup_with_host_read(get, &mut read, &mut read_memtotal).unwrap_or_else(
+        |error| {
             panic!("breaking: only in 0.3.0; or restore it: contract config pass failed: {error:#}")
-        });
+        },
+    );
 }
 
 fn cli_lines(lines: &mut BTreeSet<String>) {
@@ -215,7 +213,10 @@ fn metadata_lines(lines: &mut BTreeSet<String>) {
         postgres_columns(&ddl, table, &mut postgres);
     }
     for (table, column, definition) in meta::postgres::MIGRATIONS {
-        postgres.insert((table.to_string(), column.to_string()), definition.to_string());
+        postgres.insert(
+            (table.to_string(), column.to_string()),
+            definition.to_string(),
+        );
     }
     emit_columns(lines, "postgres", &postgres);
     emit_overview(
@@ -547,12 +548,7 @@ fn metric_sample(sample: &str) -> (String, Vec<String>) {
 }
 
 fn label_name(label: &str) -> String {
-    label
-        .split('=')
-        .next()
-        .unwrap_or(label)
-        .trim()
-        .to_string()
+    label.split('=').next().unwrap_or(label).trim().to_string()
 }
 
 #[cfg(test)]
