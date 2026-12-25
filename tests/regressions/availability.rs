@@ -1436,8 +1436,8 @@ fn reg_panic_repeated_replan_is_bounded() {
         // A rebuild request reaches replan_slot without a build of its own. Each of the first three
         // calls panics before planning; the fourth would be the unbounded cycle's recovery build.
         request_rebuild(&mut c, "r_boom").await?;
-        wait_until("three identical re-plan panics", t_catchup(), || {
-            async { Ok(replan_panics(&eng) == 3) }
+        wait_until("three identical re-plan panics", t_catchup(), || async {
+            Ok(replan_panics(&eng) == 3)
         })
         .await?;
         eng.check_alive()?;
@@ -1449,11 +1449,7 @@ fn reg_panic_repeated_replan_is_bounded() {
         let extra_build = wait_until(
             "a fourth re-plan build after the bounded panic",
             Duration::from_secs(15),
-            || {
-                async {
-                    Ok(view_builds(&eng, "r_boom") > builds_at_bound)
-                }
-            },
+            || async { Ok(view_builds(&eng, "r_boom") > builds_at_bound) },
         )
         .await
         .is_ok();
