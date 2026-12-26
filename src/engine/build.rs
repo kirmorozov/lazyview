@@ -1031,7 +1031,7 @@ impl Engine {
                     let e = anyhow!(
                         "the catch-up of the changes buffered during the build reported nothing"
                     );
-                    self.next_failed(i, n, e).await;
+                    on_heap(|| self.next_failed(i, n, e)).await;
                     return;
                 }
             };
@@ -1070,7 +1070,7 @@ impl Engine {
                 }
                 n.dirty.merge(rest);
                 lower_since(&mut n.since, rest_since);
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
             let was_live_same_plan = self.slots[i]
@@ -1083,17 +1083,19 @@ impl Engine {
             n.recent = std::mem::take(&mut b.recent);
             // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
             // replaces it.
-            self.finish_serving(
-                i,
-                n,
-                layout,
-                rest,
-                rest_since,
-                first_err,
-                was_live_same_plan,
-                false,
-                true,
-            )
+            on_heap(|| {
+                self.finish_serving(
+                    i,
+                    n,
+                    layout,
+                    rest,
+                    rest_since,
+                    first_err,
+                    was_live_same_plan,
+                    false,
+                    true,
+                )
+            })
             .await;
             return;
         }
@@ -1114,7 +1116,7 @@ impl Engine {
             // above, and no version is ever left waiting for two reports at once.
             Ok(b) => b,
             Err(e) => {
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
         };
@@ -1176,7 +1178,7 @@ impl Engine {
         }
         if n.targets.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to build on"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         let was_live_same_plan = self.slots[i]
@@ -1268,23 +1270,27 @@ impl Engine {
                     }
                     n.dirty.merge(dirty);
                     n.since = since;
-                    self.next_failed(i, n, e.context("applying changes buffered during build"))
-                        .await;
+                    on_heap(|| {
+                        self.next_failed(i, n, e.context("applying changes buffered during build"))
+                    })
+                    .await;
                     return;
                 }
             }
         }
-        self.finish_serving(
-            i,
-            n,
-            layout,
-            dirty,
-            since,
-            first_err,
-            was_live_same_plan,
-            full_again,
-            catch_up,
-        )
+        on_heap(|| {
+            self.finish_serving(
+                i,
+                n,
+                layout,
+                dirty,
+                since,
+                first_err,
+                was_live_same_plan,
+                full_again,
+                catch_up,
+            )
+        })
         .await;
     }
 
@@ -1558,7 +1564,7 @@ impl Engine {
         drop(build_writes);
         if n.swapped.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         // A swap put a NEW table where the old one's indexes stood, so whatever the engine remembers

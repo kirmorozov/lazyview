@@ -896,7 +896,7 @@ impl Engine {
                     warn!(view = %n.name, generation = n.generation, swapping = n.swapping,
                         "the build report never arrived: this build is abandoned, its changes \
                          stay buffered for the live version and the rebuild starts again");
-                    self.next_failed(i, n, anyhow!("the build report never arrived"))
+                    on_heap(|| self.next_failed(i, n, anyhow!("the build report never arrived")))
                         .await;
                 }
                 let t0 = Instant::now();

@@ -536,7 +536,7 @@ impl Engine {
             // replay the DDL into a plan read from the newer catalog and force a whole-view build.
             let durable_at = self.boundary.to_position();
             self.persist_needed = true;
-            self.flush().await?;
+            on_heap(|| self.flush()).await?;
             self.persist_position(true).await?;
             for id in swapped {
                 let Some(name) = self
