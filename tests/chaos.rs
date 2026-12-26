@@ -2499,6 +2499,13 @@ async fn src_blackhole_mid_loop_read(ctx: &Ctx, toxi: &Toxi) -> Result<()> {
     let _clean = toxi.for_schema(&db.name);
     let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
     let ids = setup_soak(&db, ctx.sub_seed(tag), Sizes::tiny()).await?;
+    // A tiny random seed can give every item qty = 0 or a NULL entity, leaving this scenario
+    // without a row for its lookup premise. Write one fixture row through the bulk-block helper
+    // before the initial build: it has a non-NULL entity and qty > 0 for every seed.
+    let (stmts, _) = items_txn(&ids, 1);
+    let mut fixture = db.conn().await?;
+    txn(&mut fixture, &stmts, false).await?;
+    fixture.disconnect().await.ok();
     let specs: Vec<ViewSpec> = chaos_specs("t1")
         .into_iter()
         .filter(|s| s.name == VIEW)
