@@ -4,9 +4,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+use crate::analyze::follow::{derive_cols, Derivation};
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
 use crate::binlog::ImageMap;
-use crate::cascade;
+use crate::cascade::{self, Readable};
 pub use crate::cascade::{kept_image, KeptRow};
 use crate::catalog::FkAction;
 use crate::datum::{Datum, Key, RowImage};
@@ -61,6 +62,16 @@ impl UnitSet {
     pub fn extend(&mut self, other: UnitSet) {
         self.ints.union_with(other.ints);
         self.keys.extend(other.keys);
+    }
+
+    /// [`Self::extend`] from a set that stays where it is: a key is copied only if it is new here.
+    pub fn extend_from(&mut self, other: &UnitSet) {
+        self.ints.union_from(&other.ints);
+        for k in &other.keys {
+            if !self.keys.contains(k) {
+                self.keys.insert(k.clone());
+            }
+        }
     }
 
     pub fn contains(&self, key: &[Datum]) -> bool {
@@ -483,15 +494,9 @@ impl ViewDirty {
             mine.extend(theirs);
         }
         extend_partial(&mut self.partial, other.partial);
-        for m in other.marks {
-            push_once(&mut self.marks, m);
-        }
-        for h in other.holds {
-            push_once(&mut self.holds, h);
-        }
-        for n in other.name_pending {
-            push_once(&mut self.name_pending, n);
-        }
+        extend_once(&mut self.marks, other.marks);
+        extend_once(&mut self.holds, other.holds);
+        extend_once(&mut self.name_pending, other.name_pending);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.tally.merge_round(&other.tally);
@@ -578,9 +583,63 @@ impl ViewDirty {
     }
 }
 
+#[cfg(test)]
+mod merge_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn visit(n: usize) {
+        VISITED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    pub(super) fn take() -> u64 {
+        VISITED.with(|v| v.replace(0))
+    }
+}
+
 fn push_once<T: PartialEq>(v: &mut Vec<T>, x: T) {
+    #[cfg(test)]
+    merge_work::visit(v.len());
     if !v.contains(&x) {
         v.push(x);
+    }
+}
+
+/// Appends the values of `other` that are not already in `into`, preserving both orders and
+/// removing duplicates within `other` just as repeated `push_once` calls did.
+///
+/// The membership sets borrow their values, so this moves no key and clones no datum. The linear
+/// passes are expected O(into + other), rather than the quadratic `Vec::contains` scan of a large
+/// held batch; the sets and the keep flags are the merge's only temporary allocations. It runs once
+/// per restored round, never per incoming event.
+fn extend_once<T: Eq + std::hash::Hash>(into: &mut Vec<T>, other: Vec<T>) {
+    if other.is_empty() {
+        return;
+    }
+    let mut existing: HashSet<&T, foldhash::fast::RandomState> = HashSet::default();
+    for x in into.iter() {
+        #[cfg(test)]
+        merge_work::visit(1);
+        existing.insert(x);
+    }
+    let mut seen: HashSet<&T, foldhash::fast::RandomState> = HashSet::default();
+    let mut keep = Vec::with_capacity(other.len());
+    for x in &other {
+        #[cfg(test)]
+        merge_work::visit(1);
+        keep.push(!existing.contains(x) && seen.insert(x));
+    }
+    drop(existing);
+    drop(seen);
+    for (x, keep) in other.into_iter().zip(keep) {
+        #[cfg(test)]
+        merge_work::visit(1);
+        if keep {
+            into.push(x);
+        }
     }
 }
 
@@ -591,6 +650,16 @@ pub fn extend_partial(into: &mut Vec<UnitSet>, from: Vec<UnitSet>) {
     }
     for (mine, theirs) in into.iter_mut().zip(from) {
         mine.extend(theirs);
+    }
+}
+
+/// [`extend_partial`] from sets that stay where they are ([`UnitSet::extend_from`]).
+pub fn extend_partial_from(into: &mut Vec<UnitSet>, from: &[UnitSet]) {
+    if into.len() < from.len() {
+        into.resize_with(from.len(), UnitSet::default);
+    }
+    for (mine, theirs) in into.iter_mut().zip(from) {
+        mine.extend_from(theirs);
     }
 }
 
@@ -866,55 +935,6 @@ fn kept_mapped(
     ))
 }
 
-/// What a cascade feed can read of one image at the columns it decides with — #321's
-/// question ([`cascade::carries`]), asked on the layout the image is in (C-01, #7). Ordered by
-/// what each answer costs, so the worse of two images is their `max`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Readable {
-    /// Every needed column stands in the image, as a value.
-    Yes,
-    /// The layout the server compacted the image into has no slot for a needed column: a fact
-    /// of the layout, the same for every row of it, and refused at plan time where it is
-    /// permanent (`Dedup::map_refusal`). Not a short image, so #321's counter is not charged.
-    NoSlot,
-    /// The source wrote less than the image's layout holds at a needed column — a session's
-    /// non-FULL `binlog_row_image`, or a partial JSON diff whose value is not in the event:
-    /// #321's counted short image, whatever the layout.
-    Short,
-}
-
-/// [`Readable`] of image `r` of table `t` at the columns `need`. With no map it is #321's
-/// `carries`, verbatim. Under a map the image's width is the layout's own, so a row that is
-/// not as wide lost values (short), a needed column with no slot is the layout's (no slot), and
-/// a slot without a value is short — the rule `carries` applies to the catalog's positions.
-/// One length compare and one presence test per column read, as `carries` costs.
-fn readable(
-    t: &crate::catalog::TableInfo,
-    r: RowImage<'_>,
-    image: Option<&ImageMap>,
-    need: impl Iterator<Item = usize>,
-) -> Readable {
-    let Some(im) = image else {
-        return if cascade::carries(t, r, need) {
-            Readable::Yes
-        } else {
-            Readable::Short
-        };
-    };
-    if r.len() != im.len() {
-        return Readable::Short;
-    }
-    let mut out = Readable::Yes;
-    for k in need {
-        match im.slot_of(k) {
-            None => out = Readable::NoSlot,
-            Some(s) if !r.readable_at(s) => return Readable::Short,
-            Some(_) => {}
-        }
-    }
-    out
-}
-
 /// C-01 (#7): whether catalog column `c` of `t`, which layout `m` leaves out of its images, can
 /// be computed from what the layout carries: a STORED generated column whose expression reads
 /// base columns only, each in a slot of `m`. The feed then buffers those base values
@@ -934,22 +954,6 @@ fn derivable(t: &crate::catalog::TableInfo, c: usize, m: &ImageMap) -> bool {
     })
 }
 
-/// The base columns, in catalog order, whose values give the values of `cols` of `t`: each
-/// column of `cols` that is not generated, and each column a generated one of `cols` reads. The
-/// feed buffers an image at these ([`buffer_derived`]) and the refresh binds them in the same
-/// order ([`Derivation`]). Duplicate-free by construction; no allocation.
-pub(crate) fn derive_cols<'a>(
-    t: &'a crate::catalog::TableInfo,
-    cols: &'a [usize],
-) -> impl Iterator<Item = usize> + 'a {
-    (0..t.columns.len()).filter(move |&k| {
-        cols.iter().any(|&c| match &t.columns[c].generated {
-            None => c == k,
-            Some(g) => g.deps.as_ref().is_some_and(|d| d.contains(&k)),
-        })
-    })
-}
-
 /// Where the rows a derivation site buffers go once the refresh has computed them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeriveSink {
@@ -959,145 +963,30 @@ pub(crate) enum DeriveSink {
     Images(usize),
 }
 
-/// Derivation site `site` of `plan` (see [`ViewDirty::derive`]): the table, the columns whose
-/// values the site computes, and where they go. Alias `a` is site `a`: its unit columns or,
-/// without them, its image columns. Cascade `ci` is site `aliases.len() + ci`: the parent's
-/// unit columns (`CascadeRoute::unit_from_parent`). `None`: no such site.
+/// Derivation site `site` of `plan` (see [`ViewDirty::derive`], [`ViewPlan::site`]) and where its
+/// values go. `None`: no such site.
 pub(crate) fn derive_site(
     plan: &ViewPlan,
     site: usize,
 ) -> Option<(&crate::catalog::TableInfo, &[usize], DeriveSink)> {
-    match plan.aliases.get(site) {
-        Some(a) => Some(match &a.direct_unit {
-            Some(cols) => (&*a.table, cols.as_slice(), DeriveSink::Units),
-            None => (&*a.table, a.image_cols.as_slice(), DeriveSink::Images(site)),
-        }),
-        None => {
-            let c = plan.cascades.get(site - plan.aliases.len())?;
-            Some((
-                &*c.parent,
-                c.unit_from_parent.as_deref()?,
-                DeriveSink::Units,
-            ))
-        }
-    }
-}
-
-/// The derived table's alias in a [`Derivation`] statement.
-const DERIVE_ALIAS: &str = "_lv_d";
-
-/// The statement that computes the values of some columns of a table (the targets) from rows
-/// of their base values ([`derive_cols`]): `SELECT <targets> FROM (SELECT ? AS b1, ... UNION ALL
-/// SELECT ?, ...) AS _lv_d`. A generated target is its expression over the bound base values,
-/// converted to the column's type by the inliner's exactness rule
-/// ([`crate::analyze::virtual_expansion`]: the conversion the server applies when it stores the
-/// value); every other target is its bound value. No table is read: one round trip per chunk of
-/// rows, on the source, which evaluates the expression as it did when it stored the column. R2
-/// repeats a one-row parameter table; `derive_pending` consumes the answers as sets, so that
-/// duplicate row does not change the result.
-#[derive(Debug)]
-pub(crate) struct Derivation {
-    /// `SELECT <targets> FROM (SELECT `
-    head: String,
-    /// The first row's placeholders, named after the base columns.
-    first: String,
-    /// The placeholders of every further row.
-    rest: String,
-    /// The bound base columns, in order: what each buffered row holds.
-    pub(crate) cols: Vec<usize>,
+    let (t, cols) = plan.site(site)?;
+    let sink = match plan.aliases.get(site) {
+        Some(a) if a.direct_unit.is_none() => DeriveSink::Images(site),
+        _ => DeriveSink::Units,
+    };
+    Some((t, cols, sink))
 }
 
 impl Derivation {
-    /// The derivation of `targets` of `t`. `Err`: why a target cannot be computed exactly from
-    /// base values (its expression reads another generated column, or the inliner has no exact
-    /// conversion for it) — setup refuses such a plan ([`derive_refusal`]).
-    pub(crate) fn of(
-        t: &crate::catalog::TableInfo,
-        targets: &[usize],
-        family: crate::dialect::Family,
-    ) -> std::result::Result<Derivation, String> {
-        use crate::analyze::quote_ident;
-        let alias = quote_ident(DERIVE_ALIAS);
-        let mut exprs = Vec::with_capacity(targets.len());
-        for &c in targets {
-            let col = &t.columns[c];
-            let Some(g) = &col.generated else {
-                exprs.push(format!("{alias}.{}", quote_ident(&col.name)));
-                continue;
-            };
-            if let Some(&k) = g
-                .deps
-                .iter()
-                .flatten()
-                .find(|&&k| t.columns.get(k).is_none_or(|x| x.generated.is_some()))
-            {
-                return Err(format!(
-                    "its expression reads the generated column `{}`, which the images leave out too",
-                    t.columns.get(k).map_or("?", |x| x.name.as_str())
-                ));
-            }
-            // The inliner words its reasons for the VIRTUAL columns it serves; the rule is the
-            // same for a STORED one.
-            let e = crate::analyze::virtual_expansion(DERIVE_ALIAS, t, c, family)
-                .map_err(|r| r.replacen("VIRTUAL generated column", "generated column", 1))?;
-            exprs.push(e.to_string());
-        }
-        let cols: Vec<usize> = derive_cols(t, targets).collect();
-        // A constant expression reads no column: one literal stands for each row.
-        let (first, rest) = if cols.is_empty() {
-            ("1 AS `_lv_r`".to_string(), "1".to_string())
-        } else {
-            (
-                cols.iter()
-                    .map(|&k| {
-                        let c = &t.columns[k];
-                        format!("{} AS {}", c.param, quote_ident(&c.name))
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                cols.iter()
-                    .map(|&k| t.columns[k].param.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-        };
-        Ok(Derivation {
-            head: format!("SELECT {} FROM (SELECT ", exprs.join(", ")),
-            first,
-            rest,
-            cols,
-        })
-    }
-
-    /// The statement for `n` (>= 1) rows. A one-row chunk is emitted twice (R2). The outer
-    /// SELECT does not deduplicate, but its production consumer inserts each returned key into
-    /// a set, so the duplicate is harmless; this statement has no COUNT/SUM that could count it.
-    ///
-    /// Cost: once per derive chunk, not per row event. This allocates the SQL string and appends
-    /// one row per requested row (at least two); it issues no query.
-    pub(crate) fn sql(&self, n: usize) -> String {
-        let rows = n.max(2);
-        let mut s = String::with_capacity(
-            self.head.len() + self.first.len() + rows * (self.rest.len() + 18) + 16,
-        );
-        s.push_str(&self.head);
-        s.push_str(&self.first);
-        for _ in 1..rows {
-            s.push_str(" UNION ALL SELECT ");
-            s.push_str(&self.rest);
-        }
-        s.push_str(") AS ");
-        s.push_str(&crate::analyze::quote_ident(DERIVE_ALIAS));
-        s
-    }
-
     /// The parameters of `rows` (each the values at [`Self::cols`]), as each column's
     /// placeholder takes them ([`crate::catalog::Column::bind`]). A one-row chunk is bound twice,
     /// matching [`Self::sql`].
     ///
-    /// Cost: once per derive chunk, not per row event. This builds the parameter Vec and binds
-    /// each key/column once, except that a one-key chunk is bound twice; value conversion keeps
-    /// its existing allocation cost, and no query is issued here.
+    /// Cost (guard R3): once per derive chunk, the iterator walks r rows and C = `self.cols.len()`
+    /// plan-time columns, binding each key/column once, except that a one-key chunk is bound twice
+    /// into the collected parameter Vec. `Column::bind` allocates once per value, so work and
+    /// allocations are O(r*C); the caller bounds r by per = (MAX_FILTER_PARAMS / C.max(1)).clamp(1,
+    /// query_chunk), and no query is issued here.
     pub(crate) fn params<'k>(
         &self,
         t: &crate::catalog::TableInfo,
@@ -1571,8 +1460,18 @@ fn feed_derived_cascade(
     after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
+    // Cost per parent event (old side, plus new side when present): `need` is a lazy chain over
+    // `parent_cols`, `pinned` and `partial_from_parent`, all plan-fixed, so it allocates no Vec.
+    // Readability walks the parent catalog (schema bound) without a map or only those needed
+    // positions with one; Pg's existing slot lookup is bounded by image width. The NoSlot check
+    // walks the same plan lists. Pinned matching walks each `Pinned::values` list (plan-fixed),
+    // and `push_once` scans `dirty.marks`/`holds`, bounded by the plan's pinned values; fresh
+    // marks/holds may allocate. Partial-unit handling walks `partial_from_parent` and each
+    // `pcols` list (plan-fixed), builds one boxed key per old/new side (plus datum bytes), and may
+    // grow `dirty.partial` and its hash sets. No SQL query is issued here; refresh queries are
+    // deferred to flush.
     // The parent columns the route reads: the key, the pinned ones, and the ones the partial
-    // unit keys are made of, read on the layout the image is in ([`readable`]).
+    // unit keys are made of, read on the layout the image is in ([`cascade::readable`]).
     // Built lazily per image read, as main passed it to `cascade::carries`: no allocation per
     // parent row event (guard R3).
     let need = || {
@@ -1586,7 +1485,7 @@ fn feed_derived_cascade(
                     .flat_map(|(_, ps)| ps.iter().copied()),
             )
     };
-    let read = |r: RowImage<'_>| readable(&c.parent, r, image, need());
+    let read = |r: RowImage<'_>| cascade::readable(&c.parent, r, image, need());
     // The children's FK after the change: the new key (CASCADE update) or NULL (SET NULL).
     let new_key = after.filter(|_| action == FkAction::Cascade);
     let worst = read(b).max(new_key.map_or(Readable::Yes, read));
@@ -1666,6 +1565,7 @@ fn feed_derived_cascade(
 /// CASCADE update, NULLs for SET NULL; none when they are deleted), for the next refresh to
 /// resolve. A parent row the view cannot read is handled as in [`feed_derived_cascade`]: one
 /// counted streamed rebuild.
+#[allow(clippy::too_many_arguments)] // feed_mapped_cascade: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 fn feed_mapped_cascade(
     plan: &ViewPlan,
     c: &CascadeRoute,
@@ -1676,9 +1576,26 @@ fn feed_mapped_cascade(
     after: Option<RowImage<'_>>,
     image: Option<&ImageMap>,
 ) -> Fed {
+    // Cost per parent event: up to two readability checks over `parent_cols` (the plan's key
+    // list; schema-bounded catalog walk without a map, O(parent_cols) with one). Building old/new
+    // keys walks `parent_cols` and allocates one boxed key per side (plus datum bytes). Gap helpers
+    // walk only the old/new FK bucket, bounded by the live kept-child count under that key (not a
+    // constant), and price each row's values with the `m.cols` bound; `kept_under_new`'s nested
+    // walk is bounded by `child_cols` × `m.cols` (plan lists) and clones selected rows/keys, and
+    // `expand` walks the returned rows and replays them through plan aliases/routes, allocating
+    // kept images/replay buffers per row. Cache access is by hash key, not a full cache scan;
+    // `cascade_budget_gap` is indexed by the plan's cascade count and `old.clone` is gap-only.
+    // The optional naming path's `push_once` scans `dirty.name_pending`, bounded by the distinct
+    // pending parent keys in the current flush (data-dependent), and may allocate. No SQL query
+    // is issued here; the naming read and whole-view work are deferred to flush.
     // The route reads the parent's key, and nothing else of it — on the layout the image is in
-    // ([`readable`]): a compacted parent image whose key has a slot is read, not charged.
-    let read = |r: RowImage<'_>| readable(&c.parent, r, image, c.parent_cols.iter().copied());
+    // ([`cascade::readable`]): a compacted parent image whose key has a slot is read, not charged.
+    // The transitive `expand` -> `replay_with_image` walk is bounded by the plan's alias/cascade
+    // lists and, at each visited route, the old/new FK buckets; it allocates only for returned
+    // kept rows and issues no SQL itself. Each route's bucket bounds its row work, rather than a
+    // whole-cache scan.
+    let read =
+        |r: RowImage<'_>| cascade::readable(&c.parent, r, image, c.parent_cols.iter().copied());
     let worst = read(b).max(after.map_or(Readable::Yes, read));
     if worst != Readable::Yes {
         // The change is not recorded, so the rows the map keeps under the parent's old key are
@@ -2485,7 +2402,7 @@ fn expand(
 /// or changing in the map, or leaving it (deleted, a new key, a NULL FK, or no alias's filters
 /// pass any more). An update of no stored column, or of a row the map does not keep, is
 /// skipped. Whether the image can be read at a column the map decides with is asked on the
-/// layout the image is in ([`readable`]): an image the source wrote short (a non-FULL session,
+/// layout the image is in ([`cascade::readable`]): an image the source wrote short (a non-FULL session,
 /// a partial JSON diff) cannot be classified at all, so it costs one counted streamed rebuild
 /// (`ViewDirty::short_image`, `dirty.rebuild`, `dirty.cache.distrust`, as on main until the
 /// streamed whole-view refresh lands) on every layout; under a compacted layout (`image` is
@@ -2503,7 +2420,17 @@ pub(crate) fn feed_map_with_image(
     let Some(m) = &c.map else {
         return Fed::Skipped;
     };
-    // #321, on every layout ([`readable`]): an image that cannot be read at a column the map
+    // Cost per child row side (before and after): the lazy `need` chain walks only `m.key`,
+    // `c.child_cols` and `m.cols` (plan-fixed), with `readable`'s schema-bounded no-map cost or
+    // O(needed) mapped cost and no iterator allocation. The slot checks walk those same plan lists;
+    // the update comparison walks `m.cols` and uses the existing slot-bounded row comparisons.
+    // `kept_mapped` walks the map's filters and their constant-value lists, key, FK and stored
+    // columns (all plan-fixed), and allocates the kept key and values Vec (plus datum bytes) per
+    // kept side; `old_key` may clone one boxed key. `cache_child` does old/new hash lookups and
+    // one remove/put pair, or one seeding log entry; `ensure_route` grows only to the plan's
+    // cascade count, and byte estimates are bounded by that row's key/stored columns.
+    // No SQL query is issued here; seeding and refresh work are deferred.
+    // #321, on every layout ([`cascade::readable`]): an image that cannot be read at a column the map
     // decides with (the session left it out of the image, or updated it as a partial JSON
     // diff) cannot say whether the map keeps the row at all (its key may be absent too, so it
     // cannot be recovered by key either). It costs one counted streamed rebuild, and what the
@@ -2519,7 +2446,7 @@ pub(crate) fn feed_map_with_image(
             .copied()
             .chain(c.child_cols.iter().copied())
             .chain(m.cols.iter().copied());
-        readable(&c.child_table, r, image, need) == Readable::Short
+        cascade::readable(&c.child_table, r, image, need) == Readable::Short
     };
     if before.is_some_and(short) || after.is_some_and(short) {
         incomplete_cascade_row(&plan.name, &c.child.1);
@@ -3160,6 +3087,7 @@ mod tests {
     /// failing is skipped, one with a side failing is recorded as the insert or delete of the
     /// other side, for unit, lineage and lookup aliases alike.
     #[test]
+    #[allow(clippy::type_complexity)] // constant_filters_prune_rows: each case pairs before/after images with the expected keys.
     fn constant_filters_prune_rows() {
         use std::sync::Arc;
 
@@ -5554,6 +5482,37 @@ mod tests {
         assert_eq!(c.images.len(), 4);
         assert!(c.images[3].contains(&k88));
         assert_eq!(c.marks.len(), 1);
+
+        let mut a = ViewDirty::for_aliases(1);
+        let mut b = ViewDirty::for_aliases(1);
+        a.marks.push((0, Datum::Int(5)));
+        b.marks
+            .extend([(0, Datum::Int(5)), (0, Datum::Int(6)), (0, Datum::Int(6))]);
+        a.merge(b);
+        assert_eq!(a.marks, vec![(0, Datum::Int(5)), (0, Datum::Int(6))]);
+    }
+
+    /// The held-round merge is counted, not timed: at 1k and 10k distinct marks, each destination
+    /// and incoming element is visited once per pass (3n visits), with no growing `contains` scan.
+    #[test]
+    fn merge_work_is_linear_at_two_sizes() {
+        for n in [1_000usize, 10_000] {
+            let mut a = ViewDirty::for_aliases(1);
+            let mut b = ViewDirty::for_aliases(1);
+            for i in 0..n {
+                a.marks.push((0, Datum::Int(i as i64)));
+                b.marks.push((0, Datum::Int((i + n) as i64)));
+            }
+            merge_work::take();
+            a.merge(b);
+            let visited = merge_work::take();
+            assert_eq!(a.marks.len(), 2 * n, "both rounds survive at {n}");
+            assert_eq!(
+                visited,
+                3 * n as u64,
+                "merge work per incoming mark must stay constant at {n}"
+            );
+        }
     }
 
     /// A global view's one row counts as an id: the first mark_all records it, a repeat
@@ -7246,10 +7205,13 @@ mod tests {
             "{sql}"
         );
         let row: Key = vec![Datum::Int(3)].into();
-        assert_eq!(
-            dv.params(t, std::iter::once(&row)),
-            vec![Value::Int(3), Value::Int(3)]
-        );
+        let params = dv.params(t, std::iter::once(&row));
+        assert_eq!(params, vec![Value::Int(3), Value::Int(3)]);
+        // Every placeholder of the statement is bound, at one row and at several.
+        assert_eq!(sql.matches('?').count(), params.len(), "{sql}");
+        let rows: Vec<Key> = (1..=3).map(|i| vec![Datum::Int(i)].into()).collect();
+        let (sql3, params3) = (dv.sql(rows.len()), dv.params(t, rows.iter()));
+        assert_eq!(sql3.matches('?').count(), params3.len(), "{sql3}");
     }
 
     /// C-01 (#7), option 2 for a lookup alias: a STORED membership column (`ON t.s = u.id`) no

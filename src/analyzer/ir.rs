@@ -137,6 +137,9 @@ pub(crate) struct Block {
     /// of [`crate::dialect::scoping`] for this family, never assumed to be MySQL's. One family per
     /// plan: a nested block is built by the same builder, so it carries the same answer.
     pub family: crate::dialect::Family,
+    /// How the source server matches the aliases of its items, case included (from the same
+    /// builder): `O` and `o` are two items on a `lower_case_table_names=0` server (#979).
+    pub names: crate::dialect::NameCase,
     pub select: Select,
     pub items: Vec<Item>,
     pub outputs: Vec<Output>,

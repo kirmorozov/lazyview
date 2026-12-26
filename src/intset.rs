@@ -118,6 +118,13 @@ impl IntSet {
         }
     }
 
+    /// Adds every element of `other`, which stays as it is, to the set.
+    pub fn union_from(&mut self, other: &IntSet) {
+        for &v in &other.set {
+            self.insert(v);
+        }
+    }
+
     /// The elements, ascending.
     pub fn to_sorted_vec(&self) -> Vec<u64> {
         if self.fresh {
@@ -230,6 +237,11 @@ impl IntSet {
     /// Adds every element of `other` (consumed) to the set.
     pub fn union_with(&mut self, other: IntSet) {
         self.set |= other.set;
+    }
+
+    /// Adds every element of `other`, which stays as it is, to the set.
+    pub fn union_from(&mut self, other: &IntSet) {
+        self.set |= &other.set;
     }
 
     /// The elements, ascending.

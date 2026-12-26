@@ -9,7 +9,7 @@ use crate::analyze::{parse_definition, Mode, ParsedDef, ViewPlan};
 use crate::analyzer::{analyze, ast, normalize, referenced_tables, validate, Options, Outcome};
 use crate::catalog::test_catalog::{table, typed, wide_catalog, VIEW_CORPUS};
 use crate::catalog::{Column, TableInfo, TableRef};
-use crate::dialect::Family;
+use crate::dialect::{Family, NameCase};
 
 mod catalog_formulations;
 mod cte_inlining;
@@ -21,6 +21,7 @@ mod internal_views;
 mod json_units;
 mod jsonb_units;
 mod naming;
+mod pg_determinism;
 mod semi_joins;
 mod virtuals;
 

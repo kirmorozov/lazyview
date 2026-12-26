@@ -41,7 +41,7 @@ fn targets(test: &str) -> Vec<(String, String)> {
             .map(|s| (s.flavor, s.base_dsn))
             .collect(),
         None => {
-            println!("{test}: LAZYVIEW_TEST_DSNS not set, skipping");
+            common::skip_scenario(test, "LAZYVIEW_TEST_DSNS not set");
             vec![]
         }
     }
@@ -976,10 +976,10 @@ async fn stream_scenario(dsn: String) -> Result<()> {
         wl.start,
         r.position()
     );
-    // rows() without a table map fails cleanly.
+    // decoded_rows() without a table map fails cleanly.
     let (_tid, ev) = seen.any_rows.ok_or_else(|| anyhow!("no rows event seen"))?;
     let err = r
-        .rows(0x00ab_cdef, &ev)
+        .decoded_rows(0x00ab_cdef, &ev)
         .expect_err("decoding with an unknown table id must fail");
     ensure!(
         err.to_string().contains("TABLE_MAP"),
@@ -2510,7 +2510,8 @@ async fn nwt_read(
                     kind == RowsKind::Insert,
                     "{tag}: only inserts are written to the case table, got {kind:?}"
                 );
-                for (before, after) in r.rows(table_id, &event)? {
+                let decoded = r.decoded_rows(table_id, &event)?;
+                for (before, after) in decoded.rows {
                     ensure!(
                         before.is_none(),
                         "{tag}: an insert event carries a before image"

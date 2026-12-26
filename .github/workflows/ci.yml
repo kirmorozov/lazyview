@@ -545,16 +545,9 @@ jobs:
           cargo test --locked --test failover_source -- --test-threads=1 --color never \
             failover_async_promote_and_resume 2>&1 | tee failover-promote-mysql84a.log
           grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mysql84a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mysql84a/mysql84b pair"; exit 1; }
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # mariadb114a/mariadb114b promote step, same scenario as the mysql84 step above it but on
-      # the MariaDB pair.
-      # The scenario is honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-04T21:45Z):
-      # the promoted replica's own domain-0 bootstrap leaves a `0-33415` pair in its
-      # gtid_binlog_state that the saved set never saw, the stream's fourth condition holds the
-      # GTID anchor back to the old writer's file/pos, and the dump dies with ERROR 1236 "Could not
-      # find first log file name in binary log index file" -- issue #568. The step returns when
-      # #568 is fixed; the scenario in tests/failover_source.rs stays and simply skips without the
-      # pair's roles, so nothing here hides a regression the fix should re-prove.
+      # The same scenario on the mariadb114 pair runs further down, right before the endpoint-switch
+      # step (#568): it promotes mariadb114b, and the read-endpoint step on that pair needs it
+      # still a replica.
       - name: read the mysql84a writer's rows on the mysql84b replica
         timeout-minutes: 25
         env:
@@ -679,11 +672,32 @@ jobs:
             echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
             exit 1; }
           [ "$rc" = 0 ] || exit "$rc"
+      # The promote scenario of the mysql84 step above, on the MariaDB pair. Out of the lane from
+      # PR #558 round 2 until #568: the promoted node's GTID state carries a `domain-server` pair
+      # of its own (`held_back_pair="0-33415"` in the engine's log, run of 2026-12-22T04:37Z) that
+      # the writer's saved set never saw, the stream's fourth condition held the GTID anchor back to the
+      # writer's file/pos, and the dump died with ERROR 1236 "Could not find first log file name in
+      # binary log index file". An adopted cursor is now asked for by its set alone (a refusal is a
+      # clean stop naming the pair). Here, not beside the mysql84 step: the pair's read-endpoint
+      # step above needs mariadb114b still a replica, and the scenario's last leg re-pairs the
+      # family (`repair_pair`) for the endpoint-switch step below.
+      - name: promote the reader and resume the engine on it (mariadb114 pair)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mariadb114a=mysql://lv:lv@127.0.0.1:33414/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: mariadb114b=mysql://lv:lv@127.0.0.1:33415/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_async_promote_and_resume 2>&1 | tee failover-promote-mariadb114a.log
+          grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" failover-promote-mariadb114a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mariadb114a/mariadb114b pair"; exit 1; }
       # #684: the server behind ONE endpoint name changes under a running engine (a VIP or DNS
       # failover, no restart). The scenario puts its own name in front of each pair (a loopback
       # relay inside the test process) and moves it from the writer to the promoted reader: the run
-      # must end before it asks the new server anything, and on mysql84 the restart through the same
-      # name resumes there by the set, exact (on mariadb114 the resume is #568's, gated above). Last
+      # must end before it asks the new server anything, and the restart through the same name
+      # resumes there by the set, exact, on both pairs (on mariadb114 since #568). Last
       # in the lane on purpose: it promotes both readers and writes on both nodes of the mysql84
       # pair, which no re-pair to the writer's state can undo, so nothing may run on the pairs after it.
       - name: move one endpoint name from the writer to the promoted reader mid-run (both pairs)
@@ -837,34 +851,6 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" galera-tests.log || { echo "::error::$t did not run and pass on galera114-1"; exit 1; }
           done
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # `lose node 1 and resume the engine on node 2 (galera114)` step, the plan's §3.3 blocking
-      # proof. The scenario is honest-red on the host (tmp/out/lvs-gtid/tests-failover-clusters,
-      # run 2026-12-04T21:35Z): node 2's own domain-0 bootstrap leaves a `0-33511` pair in its
-      # gtid_binlog_state that node 1's saved set never saw, the stream's fourth condition
-      # (src/engine/stream.rs) holds the GTID anchor back to node 1's file/pos, and the dump dies
-      # with ERROR 1236 "log event entry exceeded max_allowed_packet" at
-      # mariadb-bin.000004:171599 -- issue #568. The step returns when #568 is fixed; the
-      # scenario in tests/failover_source.rs stays and simply skips without the role's DSN.
-      # Restored below gated off with `if: false` (#568): the leg is blocked by that
-      # issue, not passing -- but the filter must stay visible in this job, because the
-      # manifest audit of 'build test binaries' reads the filters a job holds to decide
-      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
-      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
-      # those units selects them"). Uncommenting is one line when the issue lands.
-      - name: lose node 1 and resume the engine on node 2 (galera114)
-        if: false
-        timeout-minutes: 15
-        env:
-          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
-          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
-        run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
-            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
-          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: read one member's rows on another (the read endpoint on Galera)
         timeout-minutes: 25
         env:
@@ -900,6 +886,23 @@ jobs:
             echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
             exit 1; }
           [ "$rc" = 0 ] || exit "$rc"
+      # The plan's §3.3 blocking proof, deliberately LAST in this job. The scenario shuts node 1
+      # down with SQL SHUTDOWN and the compose service has restart: "no"; it is not a temporary
+      # stop. The read-endpoint step above therefore runs while all three members can answer, and
+      # no later test step depends on node 1. This avoids restoring a member that the scenario
+      # intentionally leaves down; the family is torn down immediately afterwards.
+      - name: lose node 1 and resume the engine on node 2 (galera114)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
+          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -1541,6 +1544,13 @@ jobs:
         # deltas, and that the below-bar ::warning:: guards the COMBINED figure alone (the owner's 90 % bar of
         # 2026-11-05 was measured on that shape). Fixtures only: no cargo, no llvm, no servers.
         run: scripts/coverage.sh --self-test
+      - name: coverage artifact download self-test
+        # scripts/ci-cov-artifact.sh downloads the cov-bins artifact every coverage.yml job needs, with a
+        # bounded retry loop (run 50786589354: both 5-minute actions/download-artifact steps timed out on
+        # the 1.34 GiB artifact). Its contract is the one nothing else tests: exactly three attempts, a
+        # growing pause between them, success on any attempt, and a loud ::error:: after the third failure.
+        # Fixtures only: no network, no GitHub.
+        run: scripts/ci-cov-artifact.sh --self-test
       - name: throughput-check.sh self-test
         # scripts/throughput-check.sh publishes the nightly throughput table (nightly.yml's `throughput`
         # job) that docs/performance.md cites, and its own contract is the one nothing else tests: the
@@ -1780,7 +1790,9 @@ jobs:
         # tests/public_surface.rs, BY NAME (the C4 rule again: a suite no step names can go green
         # while running nothing). It is the compile-and-call pin on the items lazy-wire-fire
         # reaches and the trait impls it builds on — its header lists them and what the host does
-        # with each, the tenth (`binlog::gtid_state`, lv-super's ruling of 2026-12-08) among them
+        # with each, the eleventh (`host_built_gtid_sets_drop_empty_interval_lists`: a host-built
+        # `GtidSet` drops empty interval lists, the invariant lazy-wire-fire meets when it builds a
+        # set) among them
         # — and it is a separate crate on purpose: inside `src/` a `pub(crate)` item
         # compiles exactly as a `pub` one does, so only a `tests/` file can fail when an item stops
         # being public. The same suite runs again in `nodefault`, in the shape lazy-wire-fire really
@@ -1795,6 +1807,7 @@ jobs:
             | tee "$log"
           tests=(the_hex_marker_is_the_text_the_host_compares_against
                  the_resumed_gtid_set_round_trips_through_the_three_calls
+                 host_built_gtid_sets_drop_empty_interval_lists
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
@@ -1808,6 +1821,22 @@ jobs:
           grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in " "$log" \
             || { echo "::error::public_surface: this step must run exactly these ${#tests[@]} tests, nothing failing, ignored or filtered out (a new test means a new name in the list above)"; exit 1; }
           echo "public surface: ${#tests[@]} tests ran and passed against lazyview's public paths" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: outer interface contract (no server)
+        # The 0.2.x outer-interface fixture is a pure-code check. Run it from the same test-bins
+        # artifact as the other no-server suites, and pin both its name and its one-test count so a
+        # renamed or silently filtered contract cannot turn this step green.
+        if: needs.scope.outputs.code == 'true'
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          log="$LV_TEST_LOGS/interface-contract.log"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv interface_contract -- --color never 2>&1 \
+            | tee "$log"
+          grep -q "^test outer_interface_contract \.\.\. ok$" "$log" \
+            || { echo "::error::interface_contract::outer_interface_contract did not run and pass"; exit 1; }
+          grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in " "$log" \
+            || { echo "::error::interface_contract: expected exactly one passing contract test"; exit 1; }
+          echo "outer interface contract: 1 test ran and passed without a server" | tee -a "$GITHUB_STEP_SUMMARY"
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
@@ -2187,6 +2216,7 @@ jobs:
             | tee "$log"
           tests=(the_hex_marker_is_the_text_the_host_compares_against
                  the_resumed_gtid_set_round_trips_through_the_three_calls
+                 host_built_gtid_sets_drop_empty_interval_lists
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
@@ -2700,17 +2730,16 @@ jobs:
         #   m1_kill_with_a_mysql_and_a_postgresql_.. -> the postgres-target job, step "recovery
         #                                              kill on a PostgreSQL target" (pg17 next to
         #                                              mysql84, REQUIRE_PG=1)
-        # harness_selftest's selftest_multi_skip_probe is a child-only fixture (tests/harness-children.txt,
-        # #422): scripts/ci-run-binaries.sh passes it a `--skip selftest_multi_skip_probe` in EVERY tier,
-        # so the script below never names it -- its filter list comes from scripts/ci-cells.sh --skips,
-        # which leaves the child legs out by design. Its parent selftest_multi_skip_or_fail starts it
-        # with --ignored under a controlled environment and asserts on its output (bailing if it ever
-        # runs against servers), so it must stay #[ignore]d and outside this shard's subject.
-        # Filtering it out is a subject filter, not an allowlist: libtest counts a test as ignored only
+        # harness_selftest's child-only fixtures (tests/harness-children.txt, #422): scripts/ci-run-binaries.sh
+        # passes each one a `--skip` in EVERY tier, so the script below never names them -- its filter
+        # list comes from scripts/ci-cells.sh --skips, which leaves the child legs out by design. Their
+        # parents start them with --ignored under controlled environments and assert on their output,
+        # so they must stay #[ignore]d and outside this shard's subject.
+        # Filtering them out is a subject filter, not an allowlist: libtest counts a test as ignored only
         # when the run's filters select it, so the summary the job's skip guard reads says 0 ignored.
-        # It names that ONE test by full name on purpose: the other 22 selftest_* tests of
-        # harness_selftest (the harness's own schema/oracle/engineproc/percentile tests) run for real
-        # in this cell, and a broader `--skip selftest_` would quietly drop them with the probe.
+        # They are named by full name on purpose: the other selftest_* tests of harness_selftest (the
+        # harness's own schema/oracle/engineproc/percentile tests) run for real in this cell, and a
+        # broader `--skip selftest_` would quietly drop them with the probes.
         # (This paragraph sat above that command until #482: the script is one GitHub expression and
         # the A1+A3+C1 list below it needed room for the pgsrc_transport entry, so the prose about
         # this step's filters now sits where the m3/m1 prose already lives -- outside the script.)
@@ -3528,19 +3557,23 @@ jobs:
             grep -q "^test pgsrc_meta_ddl_full_schema_migrations_and_position_converge \.\.\. ok$" "$log" \
               || { echo "::error::$name: pgsrc_meta_ddl_full_schema_migrations_and_position_converge did not run and pass"; exit 1; }
             # Both cross-family twins need MySQL and PostgreSQL: the field-by-field sequence and
-            # the epoch-fence leg run the same accessor sequence through both families. The exact
-            # list and the count gate make a filtered-out or skipped case red instead of green.
+            # the epoch-fence leg run the same accessor sequence through both families; the third
+            # is the engine's own setup run on a MySQL source with its metadata endpoint on this
+            # major (M1b of #57). The exact list and the count gate make a filtered-out or skipped
+            # case red instead of green.
             local tlog="$LV_TEST_LOGS/pg-meta-twin-$1.log"
             LAZYVIEW_TEST_PG_DSNS="$name=postgres://lv:lv@127.0.0.1:$port/lvtest" \
               scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_meta_twin -- \
               --test-threads=1 --color never --exact \
               pgsrc_meta_twin_matches_mysql_field_by_field \
-              pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence 2>&1 \
+              pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence \
+              pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres 2>&1 \
               | tee "$tlog"
-            grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored' "$tlog" \
-              || { echo "::error::$name: the PostgreSQL/MySQL twin tests did not both run and pass"; exit 1; }
+            grep -q '^test result: ok\. 3 passed; 0 failed; 0 ignored' "$tlog" \
+              || { echo "::error::$name: the PostgreSQL/MySQL twin tests did not all run and pass"; exit 1; }
             for t in pgsrc_meta_twin_matches_mysql_field_by_field \
-                     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence; do
+                     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence \
+                     pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres; do
               grep -q "^test $t \.\.\." "$tlog" \
                 || { echo "::error::$name: $t never started"; exit 1; }
             done
@@ -3904,7 +3937,7 @@ jobs:
           grep -qE "^test result: ok\. ${#tests[@]} passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in " "$log" \
             || { echo "::error::exclusive (postgres target): this step must run exactly these ${#tests[@]} case(s) to green, none failing, ignored or filtered out — what the run said: [$(grep -E '^test result' "$log" | tail -1 | cut -c1-140)] (see $log)"; exit 1; }
           for t in "${tests[@]}"; do
-            grep -q "SKIP $t:\|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
+            grep -qE "SKIP ${t}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$t\\]:|SKIP: needs LAZYVIEW_TEST_PG_EXCLUSIVE" "$log" \
               && { echo "::error::$t skipped instead of restarting the server: LAZYVIEW_TEST_PG_EXCLUSIVE / LAZYVIEW_TEST_STRICT must fail, not skip (see $log)"; exit 1; }
             grep -qE "^test ${t}( |\$)" "$log" \
               || { echo "::error::$t did not run (no 'test $t ...' line in the log, see $log)"; exit 1; }
@@ -4089,7 +4122,7 @@ jobs:
           t=xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep
           # Required by name, the gate of the TLS leg above: strict must have turned a missing server or a
           # missing opt-in into a failure, so a printed SKIP here means the leg did not run for real.
-          grep -qF "SKIP $t:" "$log" \
+          grep -qE "SKIP ${t}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$t\\]:" "$log" \
             && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=xa_ must fail, not skip (see $log)"; exit 1; }
           grep -q "^test $t \.\.\. ok\$" "$log" \
             || { echo "::error::$t did not run and pass (see $log)"; exit 1; }
@@ -4310,10 +4343,11 @@ jobs:
       # target, pass T paging its units by keyset statement, src/target/postgres.rs TargetUnitsPg),
       # and the chunked form of that family's whole read is this job's XA leg, required by name.
       - name: supervisor (postgres target)
-        # eight cases, each over both families: the seeded corpus, the build of every view on both
+        # nine cases, each over both families: the seeded corpus, the build of every view on both
         # target kinds, the writers, the lock holder on the leg's own target, the monitor that fails
         # on a reordering, the fenced timeout, the two ways a dead target comes to owe a whole view
-        # (#789), the row only a target's own retry or build saw (#811), the changes a build for one target
+        # (#789), the row only a target's own retry or build saw (#811), the row
+        # a retry no longer finds (#910), the changes a build for one target
         # buffers (held at its swap, with and without a crash), the version that went live without a
         # target (#846), and the exact oracle compares at convergence. Above the indexes, XA and throughput
         # legs in cost, under the job's own bound.
@@ -4332,7 +4366,7 @@ jobs:
           # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_HEALTH_ADDR: "off"
-        # --color never: the greps below read these files as plain text. --exact with the eight names:
+        # --color never: the greps below read these files as plain text. --exact with the nine names:
         # only this suite's both-family cases run, so no other test of the binary can put a line into
         # the files the step reads. The run writes stdout and stderr to SEPARATE files, never a merged
         # 2>&1 tee — the reason is the one the throughput step above gives: libtest prints the
@@ -4358,6 +4392,7 @@ jobs:
             sup_a_target_dead_at_the_start_holds_no_build_slot \
             sup_a_row_only_a_retry_saw_is_taken_back \
             sup_a_row_only_a_build_saw_is_taken_back \
+            sup_a_row_a_retry_no_longer_saw_is_taken_back \
             sup_a_build_for_one_target_keeps_what_it_buffered \
             sup_a_version_that_misses_a_target_owes_it_the_view \
             >"$log" 2>"$sup" || rc=$?
@@ -4365,16 +4400,16 @@ jobs:
           # Required by name, the gate of the XA, indexes and throughput steps above. ALL names: a
           # step that ran one of them proves one. The two greps ask
           # BOTH files so no stream can hide a line: the libtest prefix is stdout's, and a SKIP of a
-          # case is the harness's — tests/common/mod.rs skip_scenario writes "SKIP <label>: ..." to the
-          # process stderr, keyed by the scenario LABEL (the name LAZYVIEW_TEST_STRICT matches,
-          # tests/common/mod.rs strict_spec), which is why the two lists below are the labels for one
-          # gate and the libtest names for the other. REQUIRE_PG plus STRICT must have turned a lost
-          # server or a lost opt-in into a failure, so a SKIP at all means a leg did not run for real.
-          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
-            grep -qF "SKIP $s:" "$log" "$sup" \
+          # case is the harness's — tests/common/mod.rs skip_scenario writes the real libtest name,
+          # with the scenario tag in brackets when it differs, to the process stderr. The gates below
+          # accept the real path/last segment or that bracketed tag; STRICT matches either name too.
+          # REQUIRE_PG plus STRICT must have turned a lost server or a lost opt-in into a failure, so
+          # a SKIP at all means a leg did not run for real.
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_row_a_retry_no_longer_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
+            grep -qE "SKIP ([^ ]*::)?${s}( \\[[^]]*\\])?:|SKIP [^ ]+ \\[$s\\]:" "$log" "$sup" \
               && { echo "::error::the $s case reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=sup_ must fail, not skip (see $log, $sup)"; exit 1; }
           done
-          # the same eight names as the --exact list above, one per line here too: this loop is what turns
+          # the same nine names as the --exact list above, one per line here too: this loop is what turns
           # a filtered-out or skipped case into a RED step, so the two lists have to read side by side, and
           # only lines with one name each make that a comparison of names rather than of paragraphs
           for t in sup_hot_units_converge_without_reordering \
@@ -4383,15 +4418,16 @@ jobs:
                    sup_a_target_dead_at_the_start_holds_no_build_slot \
                    sup_a_row_only_a_retry_saw_is_taken_back \
                    sup_a_row_only_a_build_saw_is_taken_back \
+                   sup_a_row_a_retry_no_longer_saw_is_taken_back \
                    sup_a_build_for_one_target_keeps_what_it_buffered \
                    sup_a_version_that_misses_a_target_owes_it_the_view; do
             grep -q "^test $t \.\.\. ok\$" "$log" \
               || { echo "::error::$t did not run and pass on the PostgreSQL target (see $log)"; exit 1; }
           done
-          # The libtest summary beside the by-name greps: eight passed and none failed, so no name
+          # The libtest summary beside the by-name greps: nine passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
-          grep -q 'test result: ok\. 8 passed; 0 failed; 0 ignored' "$log" \
-            || { echo "::error::the eight both-family cases did not all pass (no 'test result: ok. 8 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+          grep -q 'test result: ok\. 9 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the nine both-family cases did not all pass (no 'test result: ok. 9 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
           # server, keyed by the case's own scenario label (tests/common/mod.rs Ctx::test). Zero means
           # the target was never there; one means a case ran its MySQL leg alone.
@@ -4401,11 +4437,11 @@ jobs:
             printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$legs"
           echo "supervisor (postgres target): ${n} PostgreSQL leg(s) executed"
-          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
+          for s in sup_hot sup_fence sup_dead_lag sup_dead_start sup_a_row_only_a_retry_saw_is_taken_back sup_a_row_only_a_build_saw_is_taken_back sup_a_row_a_retry_no_longer_saw_is_taken_back sup_a_build_for_one_target_keeps_what_it_buffered sup_a_version_that_misses_a_target_owes_it_the_view; do
             printf '%s\n' "$legs" | grep -qE "^PG-LEG $s pg: ran on [a-z0-9]+$" \
               || { echo "::error::the $s case left no PG-LEG line: its PostgreSQL leg never reached a server, so the case proved its MySQL leg only (LAZYVIEW_TEST_PG_DSNS lost?) (see $sup)"; exit 1; }
           done
-          [ "$n" -eq 8 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the eight names (see $sup)"; exit 1; }
+          [ "$n" -eq 9 ] || { echo "::error::supervisor (postgres target): ${n} PG-LEG line(s), not one per case for the nine names (see $sup)"; exit 1; }
           exit "$rc"
       # pg-parity inventory row 8 (O2/P5, 2026-12-14): the lag gauge and the shipped behind-source
       # alert over a PostgreSQL target. The tests of the health binary that measure seconds
@@ -4923,7 +4959,9 @@ jobs:
     timeout-minutes: 45
     env:
       COMPOSE_FILE: docker-compose.test.yml
-      SERVICES: pg17 pg18 pg19 pg17-tls
+      # mysql84 holds lazyview's metadata tables for the E2 engine-stream leg; the PostgreSQL
+      # services remain the source matrix used by every other leg in this job.
+      SERVICES: mysql84 pg17 pg18 pg19 pg17-tls
       LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:  # identical to integration-pg, on the source side: start servers, download the
             # build-tests artifact (this job compiles nothing), wait, print versions
@@ -5023,7 +5061,11 @@ jobs:
       - name: server versions
         run: |
           for s in $SERVICES; do
-            echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
+            if [ "$s" = mysql84 ]; then
+              echo "mysql84: $(docker compose exec -T mysql84 sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')"
+            else
+              echo "$s: $(docker compose exec -T "$s" psql -U lv -d lvtest -Atc 'select version()')"
+            fi
           done
       # What this job runs is scripts/pgsrc-legs.d/, ONE FILE PER LEG: the step below runs every
       # file of that directory in order, and each file carries its own name, its servers and the
@@ -5447,6 +5489,33 @@ jobs:
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_source_pause 2>&1 | tee "$LV_TEST_LOGS/soak-pause.log"
           grep -q "^test result: ok\. 1 passed" "$LV_TEST_LOGS/soak-pause.log" \
             || { echo "::error::soak_source_pause did not run and pass"; exit 1; }
+      - name: soak XA writer legs (#575)
+        # The five XA writer tests of #575 (the retried collision, the collision under an id a live
+        # session still holds, the mid-XA crash, the writer-start sweep, and the privilege contract
+        # that provisions it) run NOWHERE else in CI: the two steps above filter to
+        # soak_smoke_30m and soak_source_pause, and no other job runs the soak binary. That is how
+        # the issue came back once already. This step is also where the XA privilege contract is
+        # pinned on the real server: the sweep and the probe both read what `XA RECOVER` answers
+        # (MySQL from 8.0.29 gates it on the dynamic XA_RECOVER_ADMIN, refusing with
+        # ERROR 1401/XAER_RMERR; MariaDB 10.11.20 gates it on neither RELOAD nor SUPER, and that
+        # leg says so instead of claiming a gate), and
+        # LAZYVIEW_TEST_STRICT=soak_xa_ (#407) refuses a skipped leg outright — so an account that
+        # loses what its grant carried is a red check here, never a green SKIP line.
+        # The five take seconds (no soak window: crafted branches, one KILL, one sweep).
+        if: ${{ !cancelled() && steps.servers-up.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          LAZYVIEW_TEST_DSNS: ${{ matrix.flavor }}=mysql://lv:lv@127.0.0.1:${{ matrix.port }}/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
+          LAZYVIEW_TEST_STRICT: soak_xa_
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$LV_TEST_LOGS"
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_xa_ 2>&1 | tee "$LV_TEST_LOGS/soak-xa.log"
+          grep -q "^test result: ok\. 5 passed" "$LV_TEST_LOGS/soak-xa.log" \
+            || { echo "::error::the #575 XA writer legs did not run and pass (5 tests expected)"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

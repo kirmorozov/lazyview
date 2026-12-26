@@ -242,6 +242,8 @@ pub(crate) fn caps(observed: &Observed) -> SourceCaps {
         // (which made `VIRTUAL` the default) only `STORED` ones on request. This is the answer
         // lv-super recorded 2026-12-03, correcting S2d's placeholder `true`.
         generated_in_image: false,
+        // A CTE name is compared like every other name, after the parser's folding.
+        cte_names_fold_case: false,
     }
 }
 

@@ -534,8 +534,13 @@ fn sigstop_takeover(mid_statement: bool) {
         let backlog = burst(&db, seed, 1500).await?;
         recovery::wait_kill_point(&old, KillPoint::Steady, &backlog, &None, T_STREAM).await?;
         if mid_statement {
-            // A new session has prepared nothing yet, so its next position save has both packets. The
-            // write that makes one due is to a table no view reads: no row of a view moves with it.
+            // A new session has prepared nothing yet, so its next position save has both packets.
+            // A statement or row over a table no view reads arms no save (#853, #982): the pair
+            // on `nobody_reads` only puts such a change in the stream ahead of the arm. The arm is
+            // a one-row burst on `items`, which every view reads: its INSERT is always a row event
+            // (a no-op UPDATE logs none), and the flush writes its view rows before it sends the
+            // save (`Engine::flush` runs `persist_position` last), so `quiet` below, read once the
+            // save is held, already counts them and the held flush never ends to count more.
             meta_link.hold_prepare("SET `binlog_file` = ?, `binlog_pos` = ? WHERE");
             meta_link.cut();
             let mut c = db.conn().await?;
@@ -548,7 +553,13 @@ fn sigstop_takeover(mid_statement: bool) {
             )
             .await?;
             c.disconnect().await.ok();
+            let armed = Instant::now();
+            burst(&db, seed ^ 0xa4, 1).await?;
             meta_link.held(T_BOOT).await?;
+            ctx.log(format!(
+                "M2 trap: the save was held {:.2?} after its one-row arm",
+                armed.elapsed()
+            ));
         } else {
             // Applied is not saved: the engine saves its position right after the flush that applied
             // the backlog, so a freeze at this moment falls next to a save, or into one (measured: 8 to
@@ -1248,6 +1259,8 @@ fn m2_lost_answer_ends_the_statement() {
         // The answer is lost the way a firewall loses it: no answer, no FIN, no RST.
         meta_link.hold_prepare("`binlog_file` = ?");
         meta_link.cut();
+        // A statement or row over a table no view reads arms no save (#853, #982); the one-row
+        // burst on `items`, which every view reads, is the arm (as in `sigstop_takeover`).
         let mut c = db.conn().await?;
         exec_all(
             &mut c,
@@ -1258,7 +1271,13 @@ fn m2_lost_answer_ends_the_statement() {
         )
         .await?;
         c.disconnect().await.ok();
+        let armed = Instant::now();
+        burst(&db, seed ^ 0xa4, 1).await?;
         meta_link.held(T_BOOT).await?;
+        ctx.log(format!(
+            "rec_m2la: the save was held {:.2?} after its one-row arm",
+            armed.elapsed()
+        ));
         let flushes0 = e.scrape().await?.counter("flushes");
         let began = Instant::now();
         meta_link.silence();

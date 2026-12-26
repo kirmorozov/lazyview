@@ -622,8 +622,8 @@ pub(crate) fn full_select_sql(
         return Ok(def.query_sql.clone());
     }
     let ctes = cte_names(&def.query);
-    if let Some(n) =
-        leftmost_select(&def.query).and_then(|s| select_width(s, default_schema, tables, &ctes))
+    if let Some(n) = leftmost_select(&def.query)
+        .and_then(|s| select_width(s, default_schema, tables, &ctes, def.names))
     {
         if n != def.columns.len() {
             bail!(
@@ -659,6 +659,7 @@ fn select_width(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     ctes: &[String],
+    names: crate::dialect::NameCase,
 ) -> Option<usize> {
     // FROM tables by the name the query uses; None if a wildcard cannot be counted from them.
     let from: Option<Vec<(String, &TableInfo)>> = s
@@ -673,7 +674,7 @@ fn select_width(
                 ..
             } if !(name.0.len() == 1
                 && object_table_ref(name, default_schema)
-                    .is_some_and(|t| ctes.iter().any(|c| c.eq_ignore_ascii_case(&t.1)))) =>
+                    .is_some_and(|t| ctes.iter().any(|c| names.cte_eq(c, &t.1)))) =>
             {
                 let t = object_table_ref(name, default_schema)?;
                 let info = tables.get(&t)?;
@@ -706,7 +707,7 @@ fn select_width(
                 };
                 from.as_ref()?
                     .iter()
-                    .find(|(n, _)| n.eq_ignore_ascii_case(&q))
+                    .find(|(n, _)| names.alias_eq(n, &q))
                     .map(|(_, t)| visible(t))
             }
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => None,

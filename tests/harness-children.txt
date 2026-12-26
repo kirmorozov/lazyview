@@ -15,3 +15,4 @@
 #
 # Format: <suite> <test name as `--list` prints it>   # who spawns it
 harness_selftest selftest_multi_skip_probe   # spawned by selftest_multi_skip_or_fail (--exact --ignored)
+harness_selftest selftest_scenario_skip_probe # spawned by selftest_scenario_skip_names (--exact --ignored)

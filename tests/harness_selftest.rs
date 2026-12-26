@@ -18,7 +18,7 @@ use common::soakcheck::{
     split_words, unexpected_warns, unix_now, Attribution, Check, EngineMem, Heap, Report, RssTrend,
     SourceLoss, ViewRow,
 };
-use common::soakengine::{reading_of, Life, Shipped, SoakEngine, ViewsNow};
+use common::soakengine::{reading_of, FullViews, Life, Shipped, SoakEngine, ViewsNow};
 use common::workload::{
     ecommerce_views, run_batches, run_concurrent, run_txn, seed_statements, setup_ecommerce, Sizes,
     Txn, Workload,
@@ -28,6 +28,42 @@ use std::fmt::Write as _;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+/// tests/common/mod.rs `real_test_name` reads a test's libtest name off its thread. These two pin
+/// that on the toolchain in use: the default run and a `--test-threads=1` run both give every test
+/// a thread named with its full path (a module-qualified one here).
+mod libtest_thread_name_probe {
+    #[test]
+    fn full_path_is_the_thread_name() {
+        let actual = std::thread::current().name().map(str::to_owned);
+        assert_eq!(
+            actual.as_deref(),
+            Some("libtest_thread_name_probe::full_path_is_the_thread_name"),
+            "libtest must name each test thread with its full path"
+        );
+    }
+
+    #[test]
+    fn one_test_thread_names_it_too() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "libtest_thread_name_probe::full_path_is_the_thread_name",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("run the probe with one test thread");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("test result: ok. 1 passed;"),
+            "--test-threads=1 must keep the full-path thread name:\n{text}"
+        );
+    }
+}
 
 #[test]
 fn selftest_schema_and_position() {
@@ -263,17 +299,21 @@ fn selftest_diff_and_dsn() {
 /// and to see past the harness's output capture).
 #[test]
 fn selftest_multi_skip_or_fail() {
-    let run = |ci: Option<&str>, require: Option<&str>| {
+    let run_with = |ci: Option<&str>, require: Option<&str>, strict: Option<&str>| {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.args(["--exact", "--ignored", "selftest_multi_skip_probe"])
             .env_remove("LAZYVIEW_TEST_DSNS")
             .env_remove("CI")
-            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI");
+            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI")
+            .env_remove("LAZYVIEW_TEST_STRICT");
         if let Some(v) = ci {
             cmd.env("CI", v);
         }
         if let Some(v) = require {
             cmd.env("LAZYVIEW_TEST_REQUIRE_MULTI", v);
+        }
+        if let Some(v) = strict {
+            cmd.env("LAZYVIEW_TEST_STRICT", v);
         }
         let out = cmd.output().expect("run the probe");
         let text = format!(
@@ -283,7 +323,8 @@ fn selftest_multi_skip_or_fail() {
         );
         (out.status.success(), text)
     };
-    let skip_line = "SKIP selftest_multi: needs 3 servers in LAZYVIEW_TEST_DSNS, have 0";
+    let run = |ci: Option<&str>, require: Option<&str>| run_with(ci, require, None);
+    let skip_line = "SKIP selftest_multi_skip_probe [selftest_multi]: needs 3 servers in LAZYVIEW_TEST_DSNS, have 0";
     // Outside CI: skipped, and the SKIP line shows without --nocapture.
     let (ok, text) = run(None, None);
     assert!(ok, "skip outside CI should pass:\n{text}");
@@ -294,7 +335,7 @@ fn selftest_multi_skip_or_fail() {
     );
     // ...and once more after the harness's summary, which counts it as passed.
     let summary = "SKIPPED 1 multi-server scenario(s), counted as passed above: \
-                   selftest_multi (needs 3, have 0)";
+                   selftest_multi_skip_probe [selftest_multi] (needs 3, have 0)";
     assert!(
         text.find("test result: ok")
             .zip(text.find(summary))
@@ -315,12 +356,12 @@ fn selftest_multi_skip_or_fail() {
         let (ok, text) = run(ci, require);
         assert!(!ok, "CI={ci:?} REQUIRE={require:?} should fail:\n{text}");
         assert!(
-            text.contains("selftest_multi: needs 3 servers")
+            text.contains("selftest_multi_skip_probe [selftest_multi]: needs 3 servers")
                 && text.contains("multi-server scenarios must run here"),
             "CI={ci:?} REQUIRE={require:?}: wrong failure:\n{text}"
         );
         assert!(
-            !text.contains("SKIP selftest_multi") && !text.contains("SKIPPED"),
+            !text.contains("SKIP selftest_multi_skip_probe") && !text.contains("SKIPPED"),
             "failed AND skipped:\n{text}"
         );
     }
@@ -329,6 +370,32 @@ fn selftest_multi_skip_or_fail() {
     assert!(
         ok && text.contains(skip_line),
         "REQUIRE=0 should skip in CI:\n{text}"
+    );
+
+    // The real libtest name and its prefix refuse even though the scenario tag differs. The tag
+    // entry remains a valid strict rule too; the pure rules test above separates tag-only matches.
+    for strict in [
+        "selftest_multi_skip_probe",
+        "selftest_multi_skip",
+        "selftest_multi",
+    ] {
+        let (ok, text) = run_with(None, None, Some(strict));
+        assert!(!ok, "STRICT={strict} should refuse the skip:\n{text}");
+        assert!(
+            text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
+                && text.contains("selftest_multi_skip_probe [selftest_multi]"),
+            "STRICT={strict}: wrong refusal:\n{text}"
+        );
+        assert!(
+            !text.contains("SKIP selftest_multi_skip_probe ["),
+            "STRICT={strict} printed instead of refusing:\n{text}"
+        );
+    }
+    // A STRICT value that covers neither name leaves the visible skip in place.
+    let (ok, text) = run_with(None, None, Some("unrelated_"));
+    assert!(
+        ok && text.contains(skip_line),
+        "a nonmatching STRICT must still print:\n{text}"
     );
 }
 
@@ -342,6 +409,81 @@ fn selftest_multi_skip_or_fail() {
 fn selftest_multi_skip_probe() {
     scenario_multi("selftest_multi", 2, |_ctx| async move {
         bail!("the probe must not run against servers")
+    });
+}
+
+/// A scenario body runs on a Tokio worker, not on libtest's test thread. This parent runs an
+/// ignored child with a dummy DSN: the child skips before opening a connection, so the test proves
+/// the name captured at entry without needing a database. Both a direct skip and `Ctx::skip` must
+/// print the real libtest name, with the scenario tag in brackets, in a default run and in a
+/// `--test-threads=1` run; strict refuses by the exact real name, a prefix of it, or the tag.
+#[test]
+fn selftest_scenario_skip_names() {
+    let run = |strict: Option<&str>, threads: &[&str]| {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "--ignored", "selftest_scenario_skip_probe"])
+            .args(threads)
+            .env(
+                "LAZYVIEW_TEST_DSNS",
+                "mysql84=mysql://lv:lv@127.0.0.1:1/lvtest",
+            )
+            .env_remove("CI")
+            .env_remove("LAZYVIEW_TEST_REQUIRE_MULTI")
+            .env_remove("LAZYVIEW_TEST_STRICT");
+        if let Some(v) = strict {
+            cmd.env("LAZYVIEW_TEST_STRICT", v);
+        }
+        let out = cmd.output().expect("run the scenario skip probe");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    };
+    for threads in [&[][..], &["--test-threads=1"][..]] {
+        let (ok, text) = run(None, threads);
+        assert!(
+            ok,
+            "{threads:?}: the two visible skips should pass:\n{text}"
+        );
+        for line in [
+            "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: direct body",
+            "SKIP selftest_scenario_skip_probe [selftest_scenario_tag]: on mysql84: ctx body",
+        ] {
+            assert!(
+                text.contains(line),
+                "{threads:?}: missing {line:?}:\n{text}"
+            );
+        }
+    }
+    for strict in [
+        "selftest_scenario_skip_probe",
+        "selftest_scenario_skip",
+        "selftest_scenario_tag",
+    ] {
+        let (ok, text) = run(Some(strict), &[]);
+        assert!(!ok, "STRICT={strict} must refuse the body skip:\n{text}");
+        assert!(
+            text.contains("SKIP refused by LAZYVIEW_TEST_STRICT")
+                && text.contains("selftest_scenario_skip_probe [selftest_scenario_tag]"),
+            "STRICT={strict}: wrong refusal:\n{text}"
+        );
+        assert!(
+            !text.contains("SKIP selftest_scenario_skip_probe ["),
+            "STRICT={strict}: the refused skip was printed instead:\n{text}"
+        );
+    }
+}
+
+/// Child of `selftest_scenario_skip_names`; see `tests/harness-children.txt`.
+#[test]
+#[ignore]
+fn selftest_scenario_skip_probe() {
+    scenario("selftest_scenario_tag", |ctx| async move {
+        skip_scenario("selftest_scenario_tag", "direct body");
+        ctx.skip("ctx body");
+        Ok(())
     });
 }
 
@@ -444,6 +586,27 @@ fn selftest_writer_replaces_a_dead_session() {
             scalar_i64(&mut other, "SELECT COUNT(*) FROM entity").await? == 5,
             "every transaction applied once"
         );
+        Ok(())
+    });
+}
+
+/// A KILL for a session that ended after its id was read is already the desired outcome. The
+/// close is observed through the process list first, so this exercises the server's 1094 path,
+/// rather than relying on a timing window or on an error-message substring.
+#[test]
+fn selftest_kill_of_an_ended_session_is_cleared() {
+    scenario("selftest_kill_ended", |ctx| async move {
+        let db = ctx.new_db("selftest_kill_ended").await?;
+        let mut admin = db.conn().await?;
+        let session = db.conn().await?;
+        let id = u64::from(session.id());
+        close_session(session, &mut admin).await?;
+        let killed = kill_session(&mut admin, id).await?;
+        ensure!(
+            !killed,
+            "KILL {id} killed a session that was already ended before the KILL"
+        );
+        admin.disconnect().await.ok();
         Ok(())
     });
 }
@@ -663,6 +826,79 @@ fn selftest_a_missing_metric_is_an_error() {
     assert!(ViewsNow::of(&serde_json::json!({"views": {}})).is_err());
 }
 
+/// The soak's waits judge each view by its mode, from `/stats` alone (lv-super ruling on
+/// soak-proposal.md, option (a)): a view has the target once its oldest held-back change is past it,
+/// or, holding nothing back, once the engine had read past it when it said so. A full-mode view below
+/// the target is deferred within the bound and fails past it; an incremental one is waited for, and
+/// with `FullViews::Wait` every view is.
+#[test]
+fn selftest_soak_waits_judge_each_view_by_its_mode() {
+    let view = |mode: &str, since: serde_json::Value| {
+        serde_json::json!({
+            "mode": mode, "whole_view_refreshes": 0, "last_whole_view_refresh": null,
+            "ids_pending": 0, "cascade_cached_rows": 0, "since": since,
+        })
+    };
+    let doc = |read: &str, views: serde_json::Value| {
+        let mut d = serde_json::json!({ "batches_dropped": 0, "views": views });
+        d["read_position"] = serde_json::json!(read);
+        ViewsNow::of(&d).expect("a /stats document")
+    };
+    let target = lazyview::binlog::Position {
+        file: "binlog.000004".into(),
+        pos: 500,
+    };
+    let (now, hold) = (10_000, Duration::from_secs(600 + 393));
+    let held = |at: u64, unix: u64| serde_json::json!({ "position": format!("binlog.000004:{at}"), "unix": unix });
+    let st = |v: &ViewsNow, full| v.standing(&target, now, hold, full);
+    let caught = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null),
+                            "s.full": view("full", held(600, 9_000)) }),
+    );
+    assert!(
+        st(&caught, FullViews::Defer).done() && st(&caught, FullViews::Defer).deferred.is_empty()
+    );
+    // Nothing held back at a hand-over that had not read the target yet says nothing about it.
+    let early = doc(
+        "binlog.000004:450",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null) }),
+    );
+    assert_eq!(st(&early, FullViews::Defer).behind, ["inc"]);
+    let slot = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", serde_json::Value::Null),
+                            "s.full": view("full", held(400, now - 212)) }),
+    );
+    let d = st(&slot, FullViews::Defer);
+    assert!(d.done(), "{d:?}");
+    assert_eq!(
+        (d.deferred[0].view.as_str(), d.deferred[0].age),
+        ("full", Duration::from_secs(212))
+    );
+    assert_eq!(
+        common::soakengine::Standing::lines(
+            &d.deferred,
+            &[],
+            Duration::from_secs(600),
+            "not compared at this check"
+        ),
+        ["full: deferred 212 s of 600 s + stall, not compared at this check"]
+    );
+    assert_eq!(st(&slot, FullViews::Wait).behind, ["full"]);
+    let late = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.full": view("full", held(400, now - hold.as_secs() - 1)) }),
+    );
+    let o = st(&late, FullViews::Defer);
+    assert!(!o.done() && o.overdue.len() == 1, "past the bound: {o:?}");
+    let inc = doc(
+        "binlog.000004:900",
+        serde_json::json!({ "s.inc": view("incremental", held(400, now)) }),
+    );
+    assert_eq!(st(&inc, FullViews::Defer).behind, ["inc"]);
+}
+
 /// The report keeps the rebuilds of full-mode views apart from those of incremental views, in the
 /// words `incremental: N; full-mode, by design every <interval>: M`: a later check of the same engine
 /// replaces what an earlier one read (the `/stats` counts are cumulative per engine start), and a new
@@ -807,7 +1043,8 @@ fn selftest_soak_full_mode_view_is_exact_after_the_catch_up() {
                 let before = refreshes(&eng.views().await?);
                 let t = Instant::now();
                 exec(&mut c, stmt).await?;
-                eng.catch_up(&mut c, t_catchup(), 2).await?;
+                eng.catch_up(&mut c, t_catchup(), 2, FullViews::Wait)
+                    .await?;
                 let took = t.elapsed();
                 check_views(&db, &specs)
                     .await
@@ -844,7 +1081,8 @@ fn selftest_soak_engine_as_a_process() {
         )];
         let (mut eng, _) = start_engine_with_views::<Shipped>(&ctx, &db, &specs, &[]).await?;
         exec(&mut c, "INSERT INTO t VALUES (2, 2)").await?;
-        eng.catch_up(&mut c, t_catchup(), 2).await?;
+        eng.catch_up(&mut c, t_catchup(), 2, FullViews::Wait)
+            .await?;
         check_views(&db, &specs).await?;
         wait_until("the flush in /stats", t_catchup(), || async {
             Ok(eng.views().await?.view(&db, "sp_rows").is_some())
@@ -1052,8 +1290,9 @@ fn selftest_an_outage_ends_when_every_session_is_replaced() {
         let ids = session_ids(&mut c, &format!("DB = {}", q(&db.name))).await?;
         ensure!(ids.len() >= 3, "the engine's sessions: {ids:?}");
         for id in ids {
-            // A session can end on its own between the listing and the KILL.
-            exec(&mut c, &format!("KILL {id}")).await.ok();
+            // A session can end on its own between the listing and the KILL. Only 1094 means it
+            // was already gone; any other error still fails the scenario.
+            kill_session(&mut c, id).await?;
         }
         let back = unix_now();
         exec(&mut c, "UPDATE t SET n = n + 1").await?;
@@ -1176,6 +1415,40 @@ fn selftest_strict_skip_rules() {
     // Strict off, or not covering the test: the skip stays a visible skip.
     assert!(skip_failure(None, "targets_pg_first_build", "no PostgreSQL DSN").is_none());
     assert!(skip_failure(Some("targets_"), "tg_fanout", "no DSN").is_none());
+
+    // A scenario tag is not necessarily the libtest name. Strict must judge either name, including
+    // the last segment of a module-qualified path, while the printed line keeps the tag as context.
+    const TAG: &str = "reg_xa_def";
+    const REAL: &str = "availability::reg_xa_view_defined_while_prepared";
+    assert!(strict_applies_to(REAL, TAG, REAL));
+    assert!(strict_applies_to(
+        "reg_xa_view_defined_while_prepared",
+        TAG,
+        REAL
+    ));
+    assert!(strict_applies_to("reg_xa_view_", TAG, REAL));
+    assert!(strict_applies_to(TAG, TAG, REAL));
+    assert!(!strict_applies_to("reg_other", TAG, REAL));
+    assert!(skip_failure_for(None, TAG, REAL, "no DSN").is_none());
+    let msg = skip_failure_for(Some(REAL), TAG, REAL, "no DSN")
+        .expect("the exact real name must refuse a skip with a different tag");
+    assert!(msg.contains(REAL) && msg.contains(TAG), "{msg}");
+    assert!(msg.contains("no DSN"), "{msg}");
+    assert_eq!(
+        skip_line(TAG, REAL, "no DSN"),
+        "SKIP availability::reg_xa_view_defined_while_prepared [reg_xa_def]: no DSN"
+    );
+    assert_eq!(
+        skip_line(REAL, REAL, "no DSN"),
+        "SKIP availability::reg_xa_view_defined_while_prepared: no DSN"
+    );
+    // A module prefix of the real path covers it too.
+    assert!(strict_applies_to("availability::", TAG, REAL));
+    // Only a libtest-shaped thread name stands for the test; other threads fall back to the tag.
+    assert!(is_test_path(REAL) && is_test_path("reg_xa_def"));
+    for other in ["main", "tokio-runtime-worker", "", "a::", "::a", "1st"] {
+        assert!(!is_test_path(other), "{other:?} is no libtest name");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

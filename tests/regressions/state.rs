@@ -134,7 +134,6 @@ fn reg_first_build_swap_does_not_stall_other_views() {
 #[test]
 fn reg_swap_bg_abandoned_swap_rearms_the_next_rebuild() {
     scenario("reg_swap_bg", |ctx| async move {
-        use std::time::Instant;
         let specs = vec![
             ViewSpec::new(
                 "r_names",
@@ -175,35 +174,62 @@ fn reg_swap_bg_abandoned_swap_rearms_the_next_rebuild() {
         soakchaos::wait_streaming(&mut eng).await?;
         eng.wait_caught_up_progressive(&mut c, t_catchup()).await?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let lock_warning = "the swap could not get the table lock";
+        let warnings_before = std::fs::read_to_string(&eng.log_path)
+            .unwrap_or_default()
+            .matches(lock_warning)
+            .count();
         request_rebuild(&mut c, "r_locked").await?;
         let r = async {
+            // Do not release the reader before the abandoned-swap premise is observable: otherwise
+            // a fast run can let the first swap succeed and never exercise the re-arm at all. Wait
+            // for a NEW warning after this request, not an earlier cadence rebuild's warning.
+            let log_path = eng.log_path.clone();
+            wait_until(
+                "a new r_locked table-lock warning after the rebuild request",
+                t_catchup(),
+                || {
+                    let log_path = log_path.clone();
+                    async move {
+                        let log = std::fs::read_to_string(log_path).unwrap_or_default();
+                        Ok(log.matches(lock_warning).count() > warnings_before)
+                    }
+                },
+            )
+            .await?;
             // The swap is waiting, and cannot succeed while the reader is open: the OTHER view is
-            // refreshed promptly all the same. A loop that waits for the table lock stalls these.
+            // refreshed all the same. A loop that waits for the table lock stalls these. Each poll
+            // requires both halves of the witness in the same processlist observation: the swap is
+            // still waiting AND the inserted r_names row is visible. The bound is the harness's
+            // normal catch-up floor, not a three-second guess about a loaded host.
             for k in 0..4 {
                 let id = 300 + k;
-                let t = Instant::now();
                 exec(
                     &mut c,
                     &format!("INSERT INTO customers VALUES ({id}, 'm{id}', NULL)"),
                 )
                 .await?;
-                loop {
-                    let n: Option<i64> = typed_first(
-                        &mut c,
-                        format!("SELECT COUNT(*) FROM r_names WHERE id = {id}"),
-                    )
-                    .await?;
-                    if n == Some(1) {
-                        break;
-                    }
-                    ensure!(
-                        t.elapsed() < Duration::from_secs(3),
-                        "insert {k}: r_names was not refreshed within 3 s while r_locked's swap \
-                         waited for its table lock: {}",
-                        fmt_snapshot(&eng.snapshot())
-                    );
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
+                let poll_db = db.clone();
+                wait_until(
+                    "r_names to refresh while r_locked's swap waits for its table lock",
+                    t_catchup(),
+                    || {
+                        let db = poll_db.clone();
+                        async move {
+                            let mut poll = db.conn().await?;
+                            if !swap_waiting(&mut poll, &db.name).await? {
+                                return Ok(false);
+                            }
+                            let n: Option<i64> = typed_first(
+                                &mut poll,
+                                format!("SELECT COUNT(*) FROM r_names WHERE id = {id}"),
+                            )
+                            .await?;
+                            Ok(n == Some(1))
+                        }
+                    },
+                )
+                .await?;
             }
             // A transient lock wait must not look like an operator's problem (lv-super's note).
             let (state, last_error) = state_detail(&mut c, "r_locked")
@@ -238,6 +264,17 @@ fn reg_swap_bg_abandoned_swap_rearms_the_next_rebuild() {
         .await?;
         eng.stop().await
     });
+}
+
+/// Whether this schema has a `RENAME TABLE` session waiting for a metadata lock. The processlist
+/// is the witness of the swap's lock wait, not the view's state row (which also changes between
+/// retries and therefore cannot prove that this particular wait is in flight).
+async fn swap_waiting(c: &mut mysql_async::Conn, schema: &str) -> Result<bool> {
+    let filter = format!(
+        "INFO LIKE 'RENAME TABLE %' AND LOCATE({}, INFO) > 0 AND STATE LIKE '%metadata lock%'",
+        q(&format!("{}.", ident(schema)))
+    );
+    Ok(!session_ids(c, &filter).await?.is_empty())
 }
 
 /// `(state, mode, detail, last_error)` of a view's state row on target `source`.

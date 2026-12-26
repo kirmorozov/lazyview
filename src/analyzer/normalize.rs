@@ -428,6 +428,8 @@ fn rewrite_expr(
                         None => {
                             let col = match &*x {
                                 Expr::Identifier(id) => id.clone(),
+                                // `Resolver::resolve` returns `Res::Col` for a compound identifier
+                                // only with 2..=3 parts, so the last part is present.
                                 Expr::CompoundIdentifier(p) => p.last().unwrap().clone(),
                                 _ => unreachable!(),
                             };
@@ -502,12 +504,15 @@ pub(crate) fn qualify(b: &mut Block) -> Result<()> {
     Ok(())
 }
 
-/// Replaces `alias.col` qualifiers per `renames` (lower-case old alias → new alias).
-fn rename_refs(e: &mut Expr, renames: &HashMap<String, String>) {
+/// Replaces `alias.col` qualifiers per `renames` (old alias by [`NameCase::alias_key`] → new
+/// alias): on a server that keeps `O` and `o` apart, renaming `o` leaves `O.x` alone (#979).
+///
+/// [`NameCase::alias_key`]: crate::dialect::NameCase::alias_key
+fn rename_refs(e: &mut Expr, renames: &HashMap<String, String>, names: crate::dialect::NameCase) {
     let _ = visit_expressions_mut(e, |x: &mut Expr| {
         if let Expr::CompoundIdentifier(parts) = x {
             if parts.len() == 2 {
-                if let Some(n) = renames.get(&ident_name(&parts[0]).to_lowercase()) {
+                if let Some(n) = renames.get(&names.alias_key(&ident_name(&parts[0]))) {
                     parts[0] = qident(n);
                 }
             }
@@ -534,7 +539,7 @@ fn rename_items(b: &mut Block, prefix: &str, taken: &mut HashSet<String>) {
                 };
                 n += 1;
             }
-            renames.insert(it.alias.to_lowercase(), name.clone());
+            renames.insert(b.names.alias_key(&it.alias), name.clone());
         }
         taken.insert(name.to_lowercase());
         it.alias = name;
@@ -552,10 +557,11 @@ fn rename_items(b: &mut Block, prefix: &str, taken: &mut HashSet<String>) {
         };
         set_factor_alias(f, &alias);
     }
+    let names = b.names;
     for o in &mut b.outputs {
-        rename_refs(&mut o.expr, &renames);
+        rename_refs(&mut o.expr, &renames, names);
     }
-    for_each_expr_mut(&mut b.select, |e| rename_refs(e, &renames));
+    for_each_expr_mut(&mut b.select, |e| rename_refs(e, &renames, names));
 }
 
 fn set_factor_alias(f: &mut TableFactor, alias: &str) {
@@ -588,13 +594,14 @@ fn factor_name(f: &TableFactor) -> Option<String> {
 fn relocate(b: &mut Block) -> Result<()> {
     let found: Vec<(super::ir::Pos, String)> = factors(&b.select.from)
         .into_iter()
-        .map(|(p, f)| (p, factor_name(f).unwrap_or_default().to_lowercase()))
+        .map(|(p, f)| (p, factor_name(f).unwrap_or_default()))
         .collect();
+    let names = b.names;
     let mut items = std::mem::take(&mut b.items);
     for it in &mut items {
         it.pos = found
             .iter()
-            .find(|(_, n)| *n == it.alias.to_lowercase())
+            .find(|(_, n)| names.alias_eq(n, &it.alias))
             .map(|(p, _)| *p)
             .ok_or_else(|| anyhow!("internal: FROM item `{}` lost while merging", it.alias))?;
     }
@@ -731,6 +738,10 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
             let carries_null = null_propagating(&o.expr, inner.family) && has_column_ref(&o.expr);
             let e = if null_side && !carries_null {
                 let t = &inner.items[0];
+                // A LEFT-side pick comes from `merge`, which required `blocker(inner).is_none()`
+                // and `mergeable_at`; `single_table` makes the sole item a base table, and the
+                // LEFT arm established a row key when this branch is taken. Catalog loaders
+                // (`keys_from`) reject empty keys and unknown column ordinals.
                 // (A key column is NOT NULL in every real row: NULL only when extended.)
                 let pk = t
                     .table()
@@ -750,6 +761,7 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
     order.sort_by_key(|&i| std::cmp::Reverse(b.items[i].pos));
     let mut extra_where = Vec::new();
     for i in order {
+        // `inners` received an entry for every index in `picks`, and `order` is that same slice.
         let inner = inners.get_mut(&i).unwrap();
         let ifrom = std::mem::take(&mut inner.select.from);
         let iwhere = inner.select.selection.take();
@@ -778,6 +790,7 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
                 let single = ifrom.len() == 1 && ifrom[0].joins.is_empty();
                 if single {
                     let on = and_all(cond.into_iter().chain(iwhere).collect());
+                    // `single` requires `ifrom.len() == 1`, so `next()` yields that element.
                     join.relation = ifrom.into_iter().next().unwrap().relation;
                     if let Some(c) = join_constraint_mut(&mut join.join_operator) {
                         *c = on.map(JoinConstraint::On).unwrap_or(JoinConstraint::None);
@@ -1116,6 +1129,9 @@ fn pull_up_having(b: &mut Block, r: &Resolver, d: usize, out_agg: &[bool]) {
             if let Res::Col(i, c) = r.resolve(x) {
                 if i != d {
                     let it = &b.items[i];
+                    // `pull_up` found exactly one derived item (`[d]`); opaque relations were
+                    // rejected while building, so every other item is a base table. Resolver
+                    // indices come from those same tables.
                     let col = qcol(&it.alias, &qident(&it.table().unwrap().columns[c].name));
                     if seen.insert(col.to_string()) {
                         extra_keys.push(col);
@@ -1235,6 +1251,7 @@ fn pull_up(b: &mut Block) -> Result<()> {
     }
     pull_up_having(b, &r, d, &out_agg);
     let mut rest = merge_picks(b, &[d])?;
+    // `merge_picks` returns one residual block per picked item; this call picked exactly `[d]`.
     let inner = rest.pop().unwrap();
     let mut keys = group_exprs(&inner.select).cloned().unwrap_or_default();
     if let Some(es) = group_exprs(&b.select) {
@@ -1865,6 +1882,7 @@ fn semi_shape<'a>(
 /// VIRTUAL generated columns of the subquery's tables have no value in the row images its
 /// lookups substitute: their expressions, converted to their types, stand in (B2). False when
 /// one cannot be expanded (`blockers` then holds why).
+#[allow(clippy::too_many_arguments)] // semi_expand_virtual: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 fn semi_expand_virtual(
     kind: &str,
     inner: &Resolver,
@@ -1935,6 +1953,8 @@ fn semi_localize(
                             referenced[i][col] = true;
                             let id = match &*x {
                                 Expr::Identifier(id) => id.clone(),
+                                // `Resolver::resolve` returns `Res::Col` for a compound identifier
+                                // only with 2..=3 parts, so the last part is present.
                                 Expr::CompoundIdentifier(p) => p.last().unwrap().clone(),
                                 _ => unreachable!(),
                             };
@@ -1975,6 +1995,7 @@ fn semi_localize(
 /// `outer_exprs`) and yield the correlation and the join and lookup conditions built from the
 /// projections; `not_in` flips when the comparison is safely its EXISTS form. `None` when the
 /// list and the projections differ in length.
+#[allow(clippy::type_complexity)] // semi_lhs_conditions: the five returned vectors and flag are one parser-result tuple.
 fn semi_lhs_conditions(
     inner: &Resolver,
     tables: &[SemiTable],
@@ -2028,6 +2049,8 @@ fn semi_lhs_conditions(
         for (p, ph) in proj.iter().zip(&lhs_ph) {
             // (An expression relates rows by its value too; only a column can be a key.)
             if let Res::Col(t, col) = inner.resolve(p) {
+                // `ph` came from `placeholder(outer_exprs.len() - 1)` above; that exact unquoted
+                // decimal marker is recognized by `placeholder_index`.
                 correlation.push((t, col, placeholder_index(ph).unwrap()));
             }
             let p = compared(p.clone());
@@ -2281,7 +2304,11 @@ pub(crate) fn not_in_as_not_exists(pred: &Expr) -> Option<Expr> {
 /// filled into its predicate and lookup conditions must not be captured by a subquery table of
 /// the same name (F3: `d.customer_id` merged into `o.customer_id` against the subquery's own
 /// `o`; also an unqualified outer column qualified with an alias the subquery declares).
-pub(crate) fn semi_renamed(s: &Semi, taken: &HashSet<String>) -> Semi {
+pub(crate) fn semi_renamed(
+    s: &Semi,
+    taken: &HashSet<String>,
+    names: crate::dialect::NameCase,
+) -> Semi {
     let mut used: HashSet<String> = taken.clone();
     used.extend(s.tables.iter().map(|t| t.alias.to_lowercase()));
     let mut out = s.clone();
@@ -2304,13 +2331,13 @@ pub(crate) fn semi_renamed(s: &Semi, taken: &HashSet<String>) -> Semi {
             n += 1;
         };
         used.insert(fresh.to_lowercase());
-        renames.insert(t.alias.to_lowercase(), fresh.clone());
+        renames.insert(names.alias_key(&t.alias), fresh.clone());
         t.alias = fresh;
     }
     if renames.is_empty() {
         return out;
     }
-    rename_refs(&mut out.predicate, &renames);
+    rename_refs(&mut out.predicate, &renames, names);
     if let Expr::In {
         target: InTarget::Subquery(subquery),
         ..
@@ -2322,7 +2349,9 @@ pub(crate) fn semi_renamed(s: &Semi, taken: &HashSet<String>) -> Semi {
                 for f in std::iter::once(&mut twj.relation)
                     .chain(twj.joins.iter_mut().map(|j| &mut j.relation))
                 {
-                    if let Some(new) = factor_name(f).and_then(|n| renames.get(&n.to_lowercase())) {
+                    if let Some(new) =
+                        factor_name(f).and_then(|n| renames.get(&names.alias_key(&n)))
+                    {
                         let new = new.clone();
                         set_factor_alias(f, &new);
                     }
@@ -2335,7 +2364,7 @@ pub(crate) fn semi_renamed(s: &Semi, taken: &HashSet<String>) -> Semi {
         .iter_mut()
         .chain(out.lookup_conditions.iter_mut())
     {
-        rename_refs(c, &renames);
+        rename_refs(c, &renames, names);
     }
     out
 }
@@ -2437,6 +2466,8 @@ fn semis_to_joins(b: &mut Block) -> Result<()> {
             .as_ref()
             .and_then(|w| marker_args(w, s.id))
             .ok_or_else(|| anyhow!("internal: semi-join marker missing"))?;
+        // `unique` required exactly one table for this semi's id; `next_semi` is shared by every
+        // nested block and branch of this Builder, so ids are unique and this semi has one table.
         let t = s.tables.into_iter().next().unwrap();
         let mut alias = t.alias.clone();
         if taken.contains(&alias.to_lowercase()) {
@@ -2447,11 +2478,11 @@ fn semis_to_joins(b: &mut Block) -> Result<()> {
             alias = format!("{}_{n}", t.alias);
         }
         taken.insert(alias.to_lowercase());
-        let renames: HashMap<String, String> = [(t.alias.to_lowercase(), alias.clone())]
+        let renames: HashMap<String, String> = [(b.names.alias_key(&t.alias), alias.clone())]
             .into_iter()
             .collect();
         for mut c in s.join_conditions {
-            rename_refs(&mut c, &renames);
+            rename_refs(&mut c, &renames, b.names);
             fill_placeholders(&mut c, &args);
             conds_all.push(c);
         }

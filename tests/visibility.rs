@@ -572,7 +572,9 @@ fn visibility_gtid_fence_covers_xa_commit() {
 /// ROLLBACK, each on an idle engine, each checked; then the saved set. Returns the engine's log.
 async fn xa_tail_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path::PathBuf> {
     let (mut c, mut eng) = start(ctx, db, specs).await?;
-    // No view reads it: a row here only makes the engine save past it.
+    // No view reads vis_mark: its CREATE puts a DDL in the stream that arms no save (#982), and
+    // the first marker's save has to pass it. The markers themselves are rows of t with an odd v
+    // ([`marker`]): view-read, so they arm the save, and outside v_even, so the view is unchanged.
     exec(&mut c, "CREATE TABLE vis_mark (id INT PRIMARY KEY)").await?;
     let mut xa_gtids: Vec<String> = Vec::new();
     for (i, (xid, end)) in [
@@ -583,15 +585,10 @@ async fn xa_tail_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path
     .into_iter()
     .enumerate()
     {
-        // Nothing of the engine's own in flight: it saved past the marker (that save is visible),
-        // so the flush that reads the XA is the next thing it does and cannot land after the
-        // commit by being late.
-        let mark = marker(&mut c, i).await?;
-        wait_until("the engine to save past the marker", t_catchup(), || {
-            let (db, mark) = (db, mark.clone());
-            async move { Ok(saved_position(db).await?.is_some_and(|p| p >= mark)) }
-        })
-        .await?;
+        // Nothing of the engine's own in flight: the view-read marker's save is visible, so the
+        // flush that reads the XA is the next thing it does and cannot land after the commit by
+        // being late.
+        save_past_marker(ctx, db, &mut c, i).await?;
         let from = server_position(&mut c).await?;
         let mut stmts = vec![
             format!("XA START '{xid}'"),
@@ -637,10 +634,29 @@ async fn xa_tail_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::path
     Ok(log)
 }
 
-/// Writes marker row `i` and returns the end of that transaction in the binlog (its XID event).
+/// Writes marker `i` ([`marker`]) and waits until the engine has saved its position past it. The
+/// marker is a row of `t`, which [`view`] reads, so its commit arms the save at once (#853); the
+/// line logged says how long that took, so a run shows the wait ended on that save and not on the
+/// idle backstop (`idle_save_interval`, a minute or more after the last save).
+async fn save_past_marker(ctx: &Ctx, db: &Db, c: &mut Conn, i: usize) -> Result<()> {
+    let mark = marker(c, i).await?;
+    let t0 = std::time::Instant::now();
+    wait_until("the engine to save past the marker", t_catchup(), || {
+        let (db, mark) = (db, mark.clone());
+        async move { Ok(saved_position(db).await?.is_some_and(|p| p >= mark)) }
+    })
+    .await?;
+    ctx.log(format!("marker {i}: saved past it in {:.2?}", t0.elapsed()));
+    Ok(())
+}
+
+/// Writes marker row `i` into `t` and returns the end of that transaction in the binlog (its XID
+/// event). `t` is read by [`view`], so this transaction arms the position save; its odd `v` keeps
+/// the row out of `v_even`, and the explicit column list also works after the later ALTERs add
+/// columns. The unread `vis_mark` table is setup only and is not the marker being waited on.
 async fn marker(c: &mut Conn, i: usize) -> Result<lazyview::source::Position> {
     let from = server_position(c).await?;
-    exec(c, &format!("INSERT INTO vis_mark VALUES ({i})")).await?;
+    exec(c, &format!("INSERT INTO t (id, v) VALUES ({}, 1)", 100 + i)).await?;
     let events = rows(
         c,
         &format!("SHOW BINLOG EVENTS IN {} FROM {}", q(&from.file), from.pos),
@@ -651,7 +667,7 @@ async fn marker(c: &mut Conn, i: usize) -> Result<lazyview::source::Position> {
         let kind = e.get(2).cloned().flatten().unwrap_or_default();
         let info = e.get(5).cloned().flatten().unwrap_or_default();
         if kind == "Table_map" {
-            ours = info.contains(".vis_mark)");
+            ours = info.contains(".t)");
         } else if kind == "Xid" && ours {
             let pos = e.get(4).cloned().flatten().unwrap_or_default().parse()?;
             return Ok(lazyview::source::Position {
@@ -1019,17 +1035,13 @@ async fn ddl_drain_run(ctx: &Ctx, db: &Db, specs: &[ViewSpec]) -> Result<std::pa
     const TRIES: usize = 5;
     let (mut c, mut eng) =
         start_with(ctx, db, specs, &[("LAZYVIEW_BATCH_WINDOW_MS", "3000")]).await?;
+    // As in `xa_tail_run`: a DDL no view reads ahead of the markers, which are view-read rows.
     exec(&mut c, "CREATE TABLE vis_mark (id INT PRIMARY KEY)").await?;
     let mut w = db.conn().await?;
     let mut held = false;
     for i in 0..TRIES {
         // Nothing of the engine's own in flight (as in `xa_tail_run`).
-        let mark = marker(&mut c, i).await?;
-        wait_until("the engine to save past the marker", t_catchup(), || {
-            let (db, mark) = (db, mark.clone());
-            async move { Ok(saved_position(db).await?.is_some_and(|p| p >= mark)) }
-        })
-        .await?;
+        save_past_marker(ctx, db, &mut c, i).await?;
         let from = server_position(&mut c).await?;
         // One group whose every amount is NULL, as in the soak, and one whose sum is not.
         let insert = format!(

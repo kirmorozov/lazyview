@@ -6,8 +6,9 @@ use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
 use crate::coord;
 use crate::engine::connect::{
-    connect_meta, connect_source, connect_source_role, connect_wait, retry_src, role_opts,
-    same_endpoint, server_identity, with_access_hint, HealBackoff, RoleConn, SourceConn,
+    connect_meta, connect_meta_wait, connect_source, connect_source_role, connect_source_wait,
+    endpoint_of, meta_role_opts, mysql_opts, retry_src, role_opts, same_endpoint, server_identity,
+    source_opts, with_access_hint, HealBackoff, RoleConn, SourceConn, SourceConnection,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
 use crate::engine::plan::mode_name;
@@ -24,7 +25,7 @@ use crate::source::{self, mysql, Cursor};
 use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{bail, Context, Result};
-use mysql_async::{Conn, Opts};
+use mysql_async::Conn;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -56,15 +57,15 @@ pub(super) async fn run_engine(
     metrics: Arc<Metrics>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let replica = binlog::replica_opts(&cfg.dsn);
-    let user = replica
-        .as_ref()
-        .ok()
+    let replica = source_opts(None, &cfg.dsn, cfg.source_family);
+    let mysql = match &replica {
+        Ok(target::Opts::Mysql(o)) => Some(o),
+        _ => None,
+    };
+    let user = mysql
         .and_then(|o| o.user().map(str::to_string))
         .unwrap_or_else(|| "lazyview".into());
-    let schema = replica
-        .as_ref()
-        .ok()
+    let schema = mysql
         .and_then(|o| o.db_name().map(str::to_string))
         .unwrap_or_default();
     let r = async {
@@ -120,6 +121,19 @@ pub(super) enum Adopt {
     /// Stop cleanly; the string names why (and the caller's `on_missing_binlog` policy appends
     /// the operator's rebuild path). Never a silent resume, never an automatic rebuild.
     Stop(String),
+}
+
+/// What this server answered when an adopted cursor's set asked it for a dump
+/// ([`Engine::adopted_start`]).
+pub(super) enum Adopted {
+    /// The set starts the stream here, a position in this server's own binlog.
+    At(Position),
+    /// The server refused a dump by the set; the string names why, in the caller's
+    /// [`Adopt::Stop`] form.
+    Refused(String),
+    /// Nothing learned (no answer within the connect policy, or one that did not move the
+    /// reader): the stream asks again, by the set.
+    Unknown,
 }
 
 /// The adoption rules of the resume-by-GTID plan (§2.4), lv-super's ruling 4 as law: a saved
@@ -291,39 +305,159 @@ pub(super) fn served_sofar(
     served.unwrap_or(0)
 }
 
+/// What the lock task needs besides the session: [`LockStart::spawn`] is the one place a held
+/// session of either store becomes the published leadership and the task that beats it.
+pub(super) struct LockStart {
+    pub(super) heartbeat: std::time::Duration,
+    pub(super) lease: std::time::Duration,
+    pub(super) instance_id: String,
+    pub(super) metrics: Arc<Metrics>,
+    pub(super) leader_tx: watch::Sender<LeaderState>,
+    pub(super) fence: Arc<Writes>,
+    pub(super) shutdown: watch::Receiver<bool>,
+    pub(super) stop: watch::Receiver<bool>,
+}
+
+/// The leadership lock on the store its endpoint names (`lock_role`, else `dsn`), taken and handed
+/// to its beat task. A `postgres://` endpoint holds a session advisory lock, and its epoch row is the
+/// status row of lazyview's schema there (the schema the DSN names); anything else is read as
+/// before, by the MySQL-family parser, with the lock named after `schema`. `Ok(None)`: shutdown
+/// was requested while waiting for the lock.
+pub(super) async fn open_lock(
+    lock_role: Option<&str>,
+    dsn: &str,
+    schema: &str,
+    lock_wait_s: u64,
+    lease: coord::Lease,
+    shutdown: &mut watch::Receiver<bool>,
+    beat: LockStart,
+) -> Result<Option<(coord::Leadership, tokio::task::JoinHandle<()>)>> {
+    let lock_dsn = lock_role.unwrap_or(dsn);
+    let metrics = beat.metrics.clone();
+    let instance_id = beat.instance_id.clone();
+    if let Ok(coord::LockStore::Postgres) = coord::LockStore::from_dsn(lock_dsn) {
+        let lock_schema = target::schema_of(
+            &target::Opts::Postgres(lock_dsn.to_string()),
+            "the leadership lock",
+        )?;
+        let row = meta::postgres::EpochRow::new(lock_dsn, &lock_schema, lock_wait_s);
+        let session = coord::LockSession::open_control_store(
+            lock_dsn,
+            &lock_schema,
+            &instance_id,
+            &metrics,
+            lease,
+            shutdown,
+            row,
+        )
+        .await?;
+        return Ok(session.map(|s| beat.spawn(s)));
+    }
+    let lock_opts = role_opts(lock_role, dsn)?;
+    let session =
+        coord::LockSession::open(lock_opts, schema, &instance_id, &metrics, lease, shutdown)
+            .await?;
+    Ok(session.map(|s| beat.spawn(s)))
+}
+
+impl LockStart {
+    pub(super) fn spawn<B>(
+        self,
+        session: coord::LockSession<B>,
+    ) -> (coord::Leadership, tokio::task::JoinHandle<()>)
+    where
+        B: coord::LockBackend + 'static,
+        B::Session: 'static,
+    {
+        // The lock was just taken: that is the first proof, good for one window like an answered
+        // beat's, and the beat task renews it from its first beat on.
+        publish_leader(
+            &self.leader_tx,
+            LeaderState::active(tokio::time::Instant::now(), self.heartbeat),
+        );
+        let leader = coord::Leadership {
+            lock_name: session.leadership.lock_name.clone(),
+            epoch: session.leadership.epoch,
+        };
+        if session.named_lock() {
+            info!(
+                "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
+                leader.lock_name,
+                self.heartbeat.as_secs_f64(),
+                self.lease.as_secs_f64()
+            );
+        } else {
+            info!(
+                "leadership held by the lease on `_lazyview_status` at epoch {} on a session of its own (no named lock): beat {} s, lease {} s",
+                leader.epoch,
+                self.heartbeat.as_secs_f64(),
+                self.lease.as_secs_f64()
+            );
+        }
+        let done = tokio::spawn(run_lock_beat(
+            LockSessionBeat {
+                session,
+                instance_id: self.instance_id,
+                epoch: leader.epoch,
+                lock_name: leader.lock_name.clone(),
+            },
+            self.heartbeat,
+            self.metrics,
+            self.leader_tx,
+            self.fence,
+            self.shutdown,
+            self.stop,
+        ));
+        (leader, done)
+    }
+}
+
 impl Engine {
     /// `Ok(None)`: shutdown requested while waiting for the database or the lock.
     pub(super) async fn start(
         cfg: Config,
         metrics: Arc<Metrics>,
         shutdown: &mut watch::Receiver<bool>,
-        replica: Result<Opts>,
+        replica: Result<target::Opts>,
     ) -> Result<Option<(Engine, Option<Position>)>> {
         Metrics::set(&metrics.gauges.starting, 1);
-        // B7: the one `replica_opts` parse (engine B7); the Result arrives from `run_engine`.
+        // B7: the one parse of the source DSN (engine B7); the Result arrives from `run_engine`.
         let src_opts = replica?;
+        let family = cfg.source_family;
         // The three source roles each connect on their own DSN (the chaos plan's F4). Unset,
         // every one of them is LAZYVIEW_DSN, so a run without the hooks opens exactly what it
         // opened before: one endpoint, three connections to it.
         // The chaos hook still wins when set (existing chaos routing untouched); `LAZYVIEW_READ_DSN`
         // is the cluster-reader posture of PR G: the query role alone moves, the binlog, the
         // metadata and every write stay on LAZYVIEW_DSN. Unset ⇒ identical to today.
-        let query_opts = role_opts(
+        if family == crate::dialect::Family::Postgres && cfg.read_dsn.is_some() {
+            bail!("LAZYVIEW_READ_DSN: a PostgreSQL source has no read endpoint yet");
+        }
+        let query_opts = source_opts(
             cfg.test_query_dsn.as_deref().or(cfg.read_dsn.as_deref()),
             &cfg.dsn,
+            family,
         )?;
-        let meta_opts = role_opts(cfg.test_meta_dsn.as_deref(), &cfg.dsn)?;
-        let binlog_opts = role_opts(cfg.test_binlog_dsn.as_deref(), &cfg.dsn)?;
+        // The metadata role's family is its own endpoint's (a `postgres://` one is the PostgreSQL
+        // store), never the source's.
+        let meta_opts = meta_role_opts(cfg.test_meta_dsn.as_deref(), &cfg.dsn)?;
+        let binlog_opts = source_opts(cfg.test_binlog_dsn.as_deref(), &cfg.dsn, family)?;
         // Refused at connect, not warned (PR G §2): a read endpoint that is also the writer or
         // the metadata server makes the split pointless and the fence self-referential.
         let read_label = if cfg.read_dsn.is_some() {
-            let label = format!("{}:{}", query_opts.ip_or_hostname(), query_opts.tcp_port());
+            let read_opts = mysql_opts(&query_opts, "the read endpoint")?;
+            let label = format!("{}:{}", read_opts.ip_or_hostname(), read_opts.tcp_port());
             let writer = role_opts(None, &cfg.dsn)?;
+            // A PostgreSQL metadata store is never the MySQL-family reader.
+            let meta_mysql = match &meta_opts {
+                target::Opts::Mysql(o) => Some(o),
+                target::Opts::Postgres(_) => None,
+            };
             for (name, o) in [
-                ("the source (LAZYVIEW_DSN)", &writer),
-                ("the metadata role", &meta_opts),
+                ("the source (LAZYVIEW_DSN)", Some(&writer)),
+                ("the metadata role", meta_mysql),
             ] {
-                if same_endpoint(&query_opts, o) {
+                if o.is_some_and(|o| same_endpoint(read_opts, o)) {
                     bail!(
                         "LAZYVIEW_READ_DSN ({label}) points at {name}: a read endpoint that also \
                          receives lazyview's writes makes the split pointless and the fence \
@@ -340,43 +474,46 @@ impl Engine {
         } else {
             "source database".to_string()
         };
-        let schema = target::mysql::schema_of(&src_opts, "LAZYVIEW_DSN")?;
+        let schema = target::schema_of(&src_opts, "LAZYVIEW_DSN")?;
         // The definitions schema (the advanced setup of S-02 / S-03): LAZYVIEW_DEFINITIONS_DATABASE
         // when set, otherwise the service's own schema, which is the simple setup unchanged. The
         // definitions table is the management user's: this process only reads and watches it.
+        // lazyview's own tables live in the metadata store's schema: the service's schema on a
+        // MySQL-family store, the schema its DSN names on a PostgreSQL one.
+        let own_schema = match &meta_opts {
+            target::Opts::Mysql(_) => schema.clone(),
+            target::Opts::Postgres(_) => target::schema_of(&meta_opts, "the metadata")?,
+        };
         let defs_schema = cfg
             .definitions_database
             .clone()
-            .unwrap_or_else(|| schema.clone());
-        if defs_schema != schema {
+            .unwrap_or_else(|| own_schema.clone());
+        if defs_schema != own_schema {
             info!(
                 "definitions table `{defs_schema}`.`{}` (the service reads it only)",
                 meta::DEFS
             );
         }
         let Some(src) =
-            connect_wait(&query_opts, &src_label, &metrics, shutdown, cfg.lock_wait_s).await?
+            connect_source_wait(&query_opts, &src_label, &metrics, shutdown, cfg.lock_wait_s)
+                .await?
         else {
             return Ok(None);
         };
         // From here on, every round trip on the query role runs while the source answers (#542).
-        let peer = target::Opts::Mysql(query_opts.clone());
-        let mut src = SourceConn::from_mysql(src, peer, cfg.target_timeout, &metrics);
+        let mut src = SourceConn::new(src, query_opts.clone(), cfg.target_timeout, &metrics);
         let info = src.server_info().await?;
         info!(
-            "connected to {} at {}:{}, schema `{schema}`",
+            "connected to {} at {}, schema `{schema}`",
             info.version,
-            query_opts.ip_or_hostname(),
-            query_opts.tcp_port()
+            endpoint_of(&query_opts),
         );
-        let Some(meta_conn) = connect_wait(
-            &meta_opts,
-            "source database",
-            &metrics,
-            shutdown,
-            cfg.lock_wait_s,
-        )
-        .await?
+        let meta_what = match &meta_opts {
+            target::Opts::Mysql(_) => "source database",
+            target::Opts::Postgres(_) => "metadata store",
+        };
+        let Some(meta_store) =
+            connect_meta_wait(&meta_opts, meta_what, &metrics, shutdown, cfg.lock_wait_s).await?
         else {
             return Ok(None);
         };
@@ -386,14 +523,9 @@ impl Engine {
         // one whose answer does not come back within the engine's statement bound has lost that
         // answer — the server answering fresh connections says nothing about it, and waiting on it
         // is what held the engine loop for the kernel's retransmission limit (#852).
-        let meta_opts = target::Opts::Mysql(meta_opts);
-        let mut meta_conn = RoleConn::new(
-            MetaStore::Mysql(meta_conn),
-            meta_opts.clone(),
-            cfg.target_timeout,
-            &metrics,
-        )
-        .with_statement_deadline(cfg.target_timeout);
+        let mut meta_conn =
+            RoleConn::new(meta_store, meta_opts.clone(), cfg.target_timeout, &metrics)
+                .with_statement_deadline(cfg.target_timeout);
         // The read endpoint in effect (PR G): the server's own answers decide (§6), on the read
         // connection itself — grants, the wait function and the GTID state all answer through
         // it, in the server's own words; identity decides too (a reader that is the writer or
@@ -425,6 +557,7 @@ impl Engine {
             ctrl.startup_checks(&schema, &defs_schema, ctrl_opts.db_name())
                 .await?;
             let reader_id = src.server_identity(info.flavor, None, 1).await?;
+            let query_opts = mysql_opts(&query_opts, "the read endpoint")?;
             let meta_id = if src.is_postgres() == meta_conn.is_postgres() {
                 Some(
                     meta_conn
@@ -469,7 +602,7 @@ impl Engine {
                 // read Opts: `host:port` label, bound + cancel allowance, and the session that
                 // carries the `KILL QUERY` (see [`super::connect::ReadBound`]).
                 bound: super::connect::ReadBound::new(
-                    &query_opts,
+                    query_opts,
                     cfg.read_max_lag_ms,
                     super::read::READ_KILL_ALLOWANCE_MS,
                     cfg.lock_wait_s,
@@ -482,7 +615,11 @@ impl Engine {
                 refused: metrics.read_endpoint(&endpoint),
             });
         } else {
-            src.startup_checks(&schema, &defs_schema, query_opts.db_name())
+            let source_schema = match &query_opts {
+                target::Opts::Mysql(o) => o.db_name(),
+                target::Opts::Postgres(_) => None,
+            };
+            src.startup_checks(&schema, &defs_schema, source_schema)
                 .await?;
         }
         // Two runs (owner 2026-11-16): the operations run (the default) never issues DDL on
@@ -532,49 +669,11 @@ impl Engine {
         // the server enforces on it — is kept alive by the task below, never by this connection or
         // by the binlog loop. Its endpoint is the metadata one unless a test names another: the
         // lock and the `_lazyview_status` epoch row it fences must stay on one server.
-        let lock_opts = role_opts(
-            cfg.test_lock_dsn
-                .as_deref()
-                .or(cfg.test_meta_dsn.as_deref()),
-            &cfg.dsn,
-        )?;
-        let Some(session) = coord::LockSession::open(
-            lock_opts,
-            &schema,
-            &cfg.instance_id,
-            &metrics,
-            coord::Lease::from_config(&cfg),
-            shutdown,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        // The lock was just taken: that is the first proof, good for one window like an answered
-        // beat's, and the beat task renews it from its first beat on.
-        publish_leader(
-            &leader_tx,
-            LeaderState::active(tokio::time::Instant::now(), cfg.lock_heartbeat),
-        );
-        let leader = coord::Leadership {
-            lock_name: session.leadership.lock_name.clone(),
-            epoch: session.leadership.epoch,
-        };
-        if session.named_lock() {
-            info!(
-                "leadership lock `{}` held on a session of its own: beat {} s, lease {} s",
-                leader.lock_name,
-                cfg.lock_heartbeat.as_secs_f64(),
-                cfg.lock_lease.as_secs_f64()
-            );
-        } else {
-            info!(
-                "leadership held by the lease on `_lazyview_status` at epoch {} on a session of its own (no named lock): beat {} s, lease {} s",
-                leader.epoch,
-                cfg.lock_heartbeat.as_secs_f64(),
-                cfg.lock_lease.as_secs_f64()
-            );
-        }
+        let lock_role = cfg
+            .test_lock_dsn
+            .as_deref()
+            .or(cfg.test_meta_dsn.as_deref());
+        let lease = coord::Lease::from_config(&cfg);
         // The beat task, on the runtime and not on the binlog loop, so a loop occupied past the
         // lease cannot starve the beats (condition 2). The engine owns the only stop sender: when
         // it goes, the task stops and closes the session, which releases the named lock at once.
@@ -588,34 +687,43 @@ impl Engine {
             Some(s) => Writes::Supervised(s.clone()),
             None => Writes::None,
         });
-        let lock_done = tokio::spawn(run_lock_beat(
-            LockSessionBeat {
-                session,
-                instance_id: cfg.instance_id.clone(),
-                epoch: leader.epoch,
-                lock_name: leader.lock_name.clone(),
-            },
-            cfg.lock_heartbeat,
-            metrics.clone(),
+        let beat = LockStart {
+            heartbeat: cfg.lock_heartbeat,
+            lease: cfg.lock_lease,
+            instance_id: cfg.instance_id.clone(),
+            metrics: metrics.clone(),
             leader_tx,
             fence,
-            shutdown.clone(),
-            lock_stop_rx,
-        ));
+            shutdown: shutdown.clone(),
+            stop: lock_stop_rx,
+        };
+        let Some((leader, lock_done)) = open_lock(
+            lock_role,
+            &cfg.dsn,
+            &schema,
+            cfg.lock_wait_s,
+            lease,
+            shutdown,
+            beat,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
 
         let mut targets = BTreeMap::new();
         targets.insert(
             SOURCE_TARGET.to_string(),
             Target {
-                kind: target::Kind::Mysql,
+                kind: src_opts.kind(),
                 // The source names its product with its scheme when it names one at all; a source
                 // carries no declared indexes, and its own product is `config::Flavor`, so a scheme
                 // the MySQL parser takes without naming a product leaves no claim (#332).
                 srv: target::ServerInfo::declared(
-                    target::Kind::Mysql,
+                    src_opts.kind(),
                     target::Product::from_dsn(&cfg.dsn).ok(),
                 ),
-                opts: target::Opts::Mysql(src_opts.clone()),
+                opts: src_opts.clone(),
                 schema: schema.clone(),
                 conn: None,
                 ddl_conn: None,
@@ -780,6 +888,10 @@ impl Engine {
             defs_schema,
             flavor: info.flavor,
             caps,
+            names: crate::dialect::NameCase::of(
+                info.lower_case_table_names,
+                caps.cte_names_fold_case,
+            ),
             server_version: info.version.clone(),
             image_layouts,
             refused_layout,
@@ -865,6 +977,9 @@ impl Engine {
             foreign_start: false,
             identity_owed: None,
             stream_server: String::new(),
+            pg_identity: None,
+            pg_acked: 0,
+            pg_reopen: false,
             replay_until: None,
             catchup_hooks,
             unread: Vec::new(),
@@ -996,26 +1111,59 @@ impl Engine {
             matches!(e.cfg.start_mode, StartMode::Rebuild | StartMode::Once) || stored.is_none();
         let mut start = match &stored {
             Some(p) if !rebuild_all => p.clone(),
+            // A PostgreSQL stream starts where its slot does: the admission below answers it.
+            _ if e.stream_is_postgres() => Cursor::from_position(
+                e.flavor,
+                &Position {
+                    file: String::new(),
+                    pos: 0,
+                },
+            ),
             // The stream's own start position, from the server the stream is read on
             // ([`Engine::on_stream`]): the reader's `SHOW MASTER STATUS` names its own copy of the
             // writer's transactions, and a dump opened at those coordinates is a 1236.
             _ => Cursor::from_position(e.flavor, &e.stream_role().current_position().await?),
         };
+        // A PostgreSQL source answers the server's identity, the start position and whether the
+        // saved one is still served in one admission by the stream's own gates. With nothing to
+        // resume from it makes the slot (or takes the one there), and the run starts at the slot's
+        // own point, saved below before the stream opens.
+        let mut pg_stop = None;
+        let mut pg_identity = String::new();
+        if e.stream_is_postgres() {
+            let claim = stored.as_ref().filter(|_| !rebuild_all);
+            match e.pg_admit(claim).await {
+                Ok((at, id)) => {
+                    if claim.is_none() {
+                        start = at;
+                    }
+                    pg_identity = id;
+                }
+                Err(err) => match crate::pgsrc::stream::resume_stop(&err) {
+                    Some(stop) => pg_stop = Some((stop.line.clone(), stop.slot)),
+                    None => return Err(err).context("cannot open the PostgreSQL source's slot"),
+                },
+            }
+        }
         // A position saved on another server (failover, restore, RESET MASTER) may name a file
         // that exists here too, with other contents.
         // An unreadable identity must not open the resume guard: retry, then refuse to start on a
         // saved position we cannot attribute to this server.
         let id_flavor = e.flavor;
         let id_fail = e.cfg.test_fail_identity;
-        let identity = match e
-            .retry_stream("reading the server identity", |try_no, src| {
-                Box::pin(src.server_identity(id_flavor, id_fail, try_no))
-            })
-            .await
-        {
-            Ok(id) => id,
-            Err(_) if stored.is_none() && !e.stream_is_postgres() => String::new(),
-            Err(e) => return Err(e).context("cannot read the source server identity"),
+        let identity = if e.stream_is_postgres() {
+            pg_identity
+        } else {
+            match e
+                .retry_stream("reading the server identity", |try_no, src| {
+                    Box::pin(src.server_identity(id_flavor, id_fail, try_no))
+                })
+                .await
+            {
+                Ok(id) => id,
+                Err(_) if stored.is_none() => String::new(),
+                Err(e) => return Err(e).context("cannot read the source server identity"),
+            }
         };
         // #684: every binlog connection of this run must reach this server (`stream_server`).
         e.stream_server = identity.clone();
@@ -1025,7 +1173,9 @@ impl Engine {
             .await?
             .filter(|s| !s.is_empty());
         // `(why, gone)`: `gone` = the saved file verifiably no longer exists on the source.
-        let unusable = if rebuild_all {
+        let unusable = if pg_stop.is_some() {
+            pg_stop
+        } else if rebuild_all || e.stream_is_postgres() {
             None
         } else if let Some(saved) =
             saved_identity.filter(|s| !identity.is_empty() && *s != identity)
@@ -1046,7 +1196,42 @@ impl Engine {
                     // boundary is the cursor's file and position, which belong to server
                     // `saved`. See `Engine::foreign_start`.
                     e.foreign_start = true;
-                    None
+                    // #576: an adopted cursor's file and position belong to the server that wrote
+                    // it. Before anything takes a position from the start (the boundary, the
+                    // builds' `started`, the saves, the applied position `/metrics` reports), the
+                    // cursor moves into this server's own coordinates and keeps its set. Left as it
+                    // was, every comparison with this server's positions came out by the accident
+                    // of file numbering: an applied position frozen above this server's binlog,
+                    // which a caught-up check believes, and a status row naming this server next
+                    // to another server's file.
+                    match e.adopted_start(&start).await? {
+                        Adopted::At(at) => {
+                            info!(
+                                adopted = %start.to_position(),
+                                position = %at,
+                                "the adopted cursor's file and position belong to the server that \
+                                 wrote it; on this server its set starts the stream at this \
+                                 position, which every position this run saves and reports \
+                                 follows from"
+                            );
+                            start = Cursor::from_position(e.flavor, &at)
+                                .with_gtid(start.gtid().map(str::to_string));
+                            e.foreign_start = false;
+                            None
+                        }
+                        // #568: the set is the only anchor an adopted cursor has here, and this
+                        // server refused it. The same stop as the adoption rules' own refusals
+                        // (and the same explicit way out), never a dump on the cursor's file and
+                        // position, which name a place in another server's binlog.
+                        Adopted::Refused(refused) => Some((
+                            format!(
+                                "saved binlog position {start} was written by server {saved}, but \
+                                 the source is server {identity}: {refused}"
+                            ),
+                            false,
+                        )),
+                        Adopted::Unknown => None,
+                    }
                 }
                 Adopt::Stop(why) => Some((
                     format!(
@@ -1065,6 +1250,13 @@ impl Engine {
             None
         };
         if let Some((why, gone)) = unusable {
+            // The gate's own line names the operator's path; the binlog knob has no arm here.
+            if e.stream_is_postgres() {
+                if gone {
+                    e.mark_unusable(&why).await;
+                }
+                bail!(why)
+            }
             match e.cfg.on_missing_binlog {
                 MissingBinlog::Fail => {
                     let msg = format!(
@@ -1082,28 +1274,9 @@ impl Engine {
                     rebuild_all = true;
                     start =
                         Cursor::from_position(e.flavor, &e.stream_role().current_position().await?);
+                    // The rebuild anchors at this server's own position: nothing adopted is left.
+                    e.foreign_start = false;
                 }
-            }
-        }
-        // #576: an adopted cursor's file and position belong to the server that wrote it. Before
-        // anything takes a position from the start (the boundary, the builds' `started`, the saves,
-        // the applied position `/metrics` reports), the cursor moves into this server's own
-        // coordinates and keeps its set. Left as it was, every comparison with this server's
-        // positions came out by the accident of file numbering: an applied position frozen above
-        // this server's binlog, which a caught-up check believes, and a status row naming this
-        // server next to another server's file.
-        if e.foreign_start {
-            if let Some(at) = e.adopted_start(&start).await? {
-                info!(
-                    adopted = %start.to_position(),
-                    position = %at,
-                    "the adopted cursor's file and position belong to the server that wrote it; \
-                     on this server its set starts the stream at this position, which every \
-                     position this run saves and reports follows from"
-                );
-                start = Cursor::from_position(e.flavor, &at)
-                    .with_gtid(start.gtid().map(str::to_string));
-                e.foreign_start = false;
             }
         }
         // #393: what the run before this one applied lies between the saved position and the
@@ -1242,35 +1415,45 @@ impl Engine {
     /// from it re-reads only transactions the views already hold (delete-before-insert absorbs
     /// them) and never skips one.
     ///
-    /// `None` keeps the cursor as it was. That happens when the set cannot anchor a dump on this
-    /// server, which the adoption rules leave open only for the flavor whose server *locates* a dump
-    /// in its own written state ([`crate::source::Flavor::dump_anchor_needs_state`]: a
-    /// `domain-server` pair the set never saw, the stream's fourth condition), or when no dump could
-    /// be opened. The stream then
-    /// meets the same refusal and answers it as before.
+    /// The set is asked even when this server's state carries a `domain-server` pair the set never
+    /// saw (#568, owner ruling 2026-12-21). On the server that wrote the cursor the stream holds
+    /// such a set back to the cursor's file and position ([`crate::source::Flavor::dump_anchor_gap`],
+    /// the stream's fourth condition); here that position names a place in another server's binlog
+    /// (a file this server lacks, or a byte offset that is no event boundary in its own file:
+    /// `ERROR 1236`), so the set is the only anchor there is, and the server is the one that knows
+    /// whether it can locate it. A second cluster member or a promoted replica always carries such
+    /// pairs: its own bootstrap, the engine's own status writes since the switch. A refusal is
+    /// [`Adopted::Refused`], which the start answers like the adoption rules' own stops; the pair is
+    /// named in it ([`Engine::set_refused`]).
     ///
     /// The dump must reach the server the adoption was decided on (`stream_server`, #684): one that
     /// reached another server behind the same endpoint would hand the run that server's
     /// coordinates, so it fails the start with [`source::ServerChanged`] and the next start decides
     /// again.
     ///
-    /// Cost: one dump connection, opened and closed once per adopted start, on the start path.
-    pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Option<Position>> {
+    /// Cost: at most `Policy::CONNECT.attempts + 1` connection attempts per adopted start
+    /// (`Policy::CONNECT.attempts = 5` retries, hence six attempts; `src/supervisor.rs:85-91,1693-1714`).
+    /// Each attempt opens at most one connection and pays for the connect-time query/request it
+    /// sends. This is the startup/adoption path only, never per event; a final refused dump adds
+    /// one state read to name the pair.
+    ///
+    /// Cost (guard R3): the stream arm runs once per missing-binlog refusal, event-driven rather
+    /// than per event or row. The session start renders once only when the set changed and clones
+    /// once; its refusal handler reuses that text. `set_refused` below scans every saved token and
+    /// every node-state token once, O(T_saved + D_node). `node_state` has one token per GTID
+    /// domain-server pair reported by the server, a server-configuration bound rather than a data
+    /// bound. The scan allocates one `String` per successfully parsed domain token plus the saved
+    /// `HashSet` and its storage; duplicate tokens can allocate transient strings. The saved cursor
+    /// column is `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above
+    /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). With the shortest accepted
+    /// positive token `0-0-1` (5 bytes, `src/source/maria.rs:409-431`),
+    /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`. The stream arm's render/cache leg has that same
+    /// refusal frequency; its tokens rendered and bytes cloned are counted at 1x/10x. There is no
+    /// interval merging, vector, or sort.
+    pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Adopted> {
         let Some(set) = start.gtid().map(str::to_string) else {
-            return Ok(None);
+            return Ok(Adopted::Unknown);
         };
-        if self.flavor.dump_anchor_needs_state() {
-            let unnamed = match self.src.gtid_state().await {
-                Ok(st) => self
-                    .flavor
-                    .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), &set),
-                Err(e) if self.src.is_postgres() => return Err(e),
-                Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
-            };
-            if unnamed.is_some() {
-                return Ok(None);
-            }
-        }
         let from = start.to_position();
         let opened = supervisor::retrying(
             &self.metrics,
@@ -1281,7 +1464,7 @@ impl Engine {
                     BINLOG_CONNECT_TIMEOUT,
                     source::Reader::connect(
                         self.cfg.source_family,
-                        self.binlog_opts.clone(),
+                        mysql_opts(&self.binlog_opts, "an adopted start")?.clone(),
                         self.cfg.server_id,
                         self.flavor,
                         &from,
@@ -1305,15 +1488,83 @@ impl Engine {
         match opened {
             // The reader starts at `from` and only the opening rotate moves it: a reader still at
             // `from` heard nothing from this server about where it starts.
-            Ok(reader) => Ok(Some(reader.position().clone()).filter(|at| *at != from)),
+            Ok(reader) => Ok(Some(reader.position().clone())
+                .filter(|at| *at != from)
+                .map_or(Adopted::Unknown, Adopted::At)),
             Err(err) if source::server_changed(&err).is_some() => Err(err),
+            Err(err) if Self::binlog_unusable(&err) => {
+                Ok(Adopted::Refused(self.set_refused(&set, &err).await))
+            }
             Err(err) => {
                 warn!(
                     "cannot locate the adopted cursor on this server: {err:#}; the stream asks \
-                       again from the cursor as it was saved"
+                       again, by the saved GTID set"
                 );
-                Ok(None)
+                Ok(Adopted::Unknown)
             }
+        }
+    }
+
+    /// #568: why this server refused a dump by `set`, an adopted cursor's GTID set, in the words
+    /// the start's (and the stream's) clean stop puts in front of the operator's rebuild path:
+    /// the server's own error, and — for the flavor whose server locates a dump in its own written
+    /// state ([`crate::source::Flavor::dump_anchor_needs_state`]) — the first `domain-server` pair
+    /// that state carries and the set never saw ([`crate::source::Flavor::dump_anchor_gap`]), the
+    /// history the views never consumed. The cursor's file and position name a place in another
+    /// server's binlog, so there is no other anchor to fall back to.
+    ///
+    /// Cost: at most one state read, after a refused dump, on the stop's path.
+    ///
+    /// Cost (guard R3): once for this final adopted-dump refusal; the stream caller runs once per
+    /// missing-binlog refusal, event-driven rather than per event or row. The stream session
+    /// renders once only when the set changed and clones once; its refusal handler reuses that
+    /// text. `dump_state_unnamed` scans every saved token and every node-state token once,
+    /// O(T_saved + D_node). `node_state` has one token per GTID domain-server pair reported by the
+    /// server, a server-configuration bound rather than a data bound. The scan allocates one
+    /// `String` per successfully parsed domain token plus the saved `HashSet` and its storage;
+    /// duplicate tokens can allocate transient strings. The saved cursor column is `MEDIUMTEXT`
+    /// (`src/meta.rs:275`), and `save_position` refuses above
+    /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). The shortest accepted
+    /// positive MariaDB token is `0-0-1` (5 bytes, `src/source/maria.rs:409-431`), so
+    /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`; commas and cursor overhead only reduce it.
+    /// Oversized in-memory sets are refused before this scan (the check at the start of this
+    /// function). The stream arm's `executed_gtid_text` -> `set_text` -> `render_set` leg has the
+    /// same refusal frequency; its dirty render and cache clone are O(tokens + text), with tokens
+    /// rendered and bytes cloned counted at 1x/10x. The startup arm uses the saved cursor text
+    /// directly. There is no interval merging, vector, or sort.
+    pub(super) async fn set_refused(&mut self, set: &str, err: &anyhow::Error) -> String {
+        // The saved cursor's schema wall is also the refusal path's work bound. Do not walk an
+        // oversized in-memory set: `save_position` would refuse that cursor instead of storing it
+        // (`src/meta.rs:1914-1916`), so there is no saved state to account for here.
+        if set.len() > meta::MAX_CURSOR_BYTES {
+            return format!(
+                "this server refused a dump by the saved GTID set ({err:#}); the set is {} bytes, \
+                 over the {}-byte binlog_cursor schema bound, so no domain scan was run",
+                set.len(),
+                meta::MAX_CURSOR_BYTES
+            );
+        }
+        let pair = if self.flavor.dump_anchor_needs_state() {
+            match self.stream_role().gtid_state().await {
+                Ok(st) => self
+                    .flavor
+                    .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), set),
+                // The server's own words still make the stop; only the pair goes unnamed.
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        match pair {
+            Some(pair) => format!(
+                "this server refused a dump by the saved GTID set ({err:#}); its GTID state carries \
+                 {pair}, a domain-server pair the saved set never saw, and the saved file and \
+                 position name a place in another server's binlog, so no other anchor stands"
+            ),
+            None => format!(
+                "this server refused a dump by the saved GTID set ({err:#}), and the saved file and \
+                 position name a place in another server's binlog, so no other anchor stands"
+            ),
         }
     }
 
@@ -1371,7 +1622,11 @@ impl Engine {
             // The read split's writer connection is its own endpoint: the query role's hold says
             // nothing about it, so it keeps the ladder of `retry_src` itself.
             Some(rr) => {
-                let dial = || connect_source_role(&rr.ctrl_opts, lock_wait_s, metrics);
+                let dial = || async {
+                    connect_source(&rr.ctrl_opts, lock_wait_s, metrics)
+                        .await
+                        .map(SourceConnection::Mysql)
+                };
                 retry_src(metrics, what, &mut rr.ctrl, dial, None, f).await
             }
             None => {
@@ -1445,14 +1700,10 @@ impl Engine {
                     // A probe of the writer connection (rare path: heals only): a dead one is
                     // replaced, the probe DDL needs it alive.
                     if rr.ctrl.ping().await.is_err() {
-                        match connect_source_role(
-                            &rr.ctrl_opts,
-                            self.cfg.lock_wait_s,
-                            &self.metrics,
-                        )
-                        .await
+                        match connect_source(&rr.ctrl_opts, self.cfg.lock_wait_s, &self.metrics)
+                            .await
                         {
-                            Ok(c) => rr.ctrl.replace(c),
+                            Ok(c) => rr.ctrl.replace(SourceConnection::Mysql(c)),
                             Err(e) => warn!(
                                 "the writer connection of the read split is still unreachable: {}",
                                 e.root_cause()
@@ -1806,6 +2057,7 @@ impl Engine {
             error: None,
             retired: Vec::new(),
             last_full: None,
+            shown_since: None,
             stale_since: None,
             waiting: None,
             blocked: None,
@@ -1815,6 +2067,9 @@ impl Engine {
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
+            // The `LAZYVIEW_TEST_PANIC_VIEW` hook's per-op counters ([`Slot::test_panics`]): no view
+            // has failed yet, and a run without the hook never reads them.
+            test_panics: Default::default(),
             whole_refusals: 0,
             loud_global_read: false,
             replan_after: false,

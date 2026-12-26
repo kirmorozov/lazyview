@@ -8,6 +8,10 @@ pub(crate) use crate::analyzer::object_table_ref;
 pub struct ParsedDef {
     /// The server family whose SQL this is.
     pub family: Family,
+    /// How the source server matches FROM names, case included (CTE names, table aliases): the
+    /// default (exact, a `lower_case_table_names=0` server of the MySQL family) until the engine
+    /// sets the rule it read from its source at connect.
+    pub names: crate::dialect::NameCase,
     pub schema: Option<String>,
     pub name: String,
     pub columns: Vec<String>,
@@ -41,6 +45,20 @@ pub struct ParsedDef {
     /// reads the definition. They are not part of the view's index set, so changing one re-creates
     /// nothing and records nothing.
     pub ignored: Vec<IgnoredClause>,
+}
+
+impl ParsedDef {
+    /// [`referenced_tables`] of the definition's query, with names matched by the source's rule
+    /// ([`ParsedDef::names`]): the tables the analyzer then resolves, so the caller loads exactly
+    /// those.
+    pub fn tables(&self, default_schema: &str) -> Vec<TableRef> {
+        crate::analyzer::tables_of(
+            &self.query,
+            default_schema,
+            self.names,
+            crate::analyzer::Ctes::All,
+        )
+    }
 }
 
 /// A definition script as the view's own statement and its follow-up statements (#278). A
@@ -304,6 +322,8 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         SetExpr::Select(sel) => text.items(sel),
         _ => Vec::new(),
     };
+    // The view-name loop either bails before pushing or pushes a Word; it breaks only after
+    // a Word, so `parts` is nonempty here.
     let name = parts.pop().unwrap();
     // #278 (D1): the rest of the script is the view's follow-up statements — the declarations.
     // Each is refused here, at parse, only if it is text the declaration grammar cannot read at
@@ -331,6 +351,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
     let (decls, pk, refused, ignored) = super::decls::accept(&name, &columns, &query, parsed);
     Ok(ParsedDef {
         family,
+        names: crate::dialect::NameCase::default(),
         schema: parts.pop(),
         name,
         columns,

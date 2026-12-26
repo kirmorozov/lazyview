@@ -1,3 +1,4 @@
+use super::pg_types::{CallTypes, TypeMap};
 use super::*;
 use super::{parse::*, plan::*, routes::*, vocab::*};
 
@@ -8,6 +9,8 @@ pub(crate) type ColRef = (usize, usize);
 
 pub(crate) struct Scope<'a> {
     pub(crate) aliases: &'a [(String, Arc<TableInfo>)],
+    /// How the source server matches a qualifier to an alias (#979).
+    pub(crate) names: crate::dialect::NameCase,
 }
 
 impl Scope<'_> {
@@ -23,10 +26,10 @@ impl Scope<'_> {
                     None
                 };
                 let a = self.aliases.iter().position(|(n, t)| {
-                    n.eq_ignore_ascii_case(&tbl)
+                    self.names.alias_eq(n, &tbl)
                         && schema
                             .as_ref()
-                            .map(|s| t.schema.eq_ignore_ascii_case(s))
+                            .map(|s| self.names.alias_eq(&t.schema, s))
                             .unwrap_or(true)
                 })?;
                 Some((a, self.aliases[a].1.col_index(&col)?))
@@ -121,6 +124,7 @@ pub(crate) fn order_subquery_tables(
     o: &OrderBy,
     schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
+    names: crate::dialect::NameCase,
 ) -> Vec<(Arc<TableInfo>, Vec<bool>)> {
     struct Names {
         names: BTreeSet<String>,
@@ -186,7 +190,7 @@ pub(crate) fn order_subquery_tables(
                 all: false,
             };
             let _ = q.visit(&mut n);
-            for t in referenced_tables(q, schema) {
+            for t in crate::analyzer::tables_of(q, schema, names, crate::analyzer::Ctes::All) {
                 // Caller contract (`plan_block`: `tables` holds metadata for every table the
                 // query reads): a gap is a bug, not a silently skipped table.
                 let info = &tables[&t];
@@ -694,14 +698,16 @@ pub(crate) fn json_valued(
 
 /// The determinism answer for one function call in the statement as written.
 ///
-/// This is deliberately a name-level answer: aggregate and window calls have their own planner
-/// paths, and a name is allowed only when the family's table vouches for it. In particular, a
-/// mixed-volatility PostgreSQL name stays unknown until argument types are wired into this
-/// classifier. `top_n_order` selects the existing ORDER BY wording.
+/// Aggregate and window calls have their own planner paths, and the deny-list answers first. A
+/// PostgreSQL call that `types` resolves to one measured overload (`crate::analyze::pg_types`)
+/// takes that overload's answer: IMMUTABLE allows, STABLE or VOLATILE refuses. Any other call gets
+/// the name-level answer: a name is allowed only when the family's table vouches for it, so a
+/// mixed-volatility PostgreSQL name stays unknown. `top_n_order` selects the ORDER BY wording.
 pub(crate) fn function_determinism_reason(
     f: &sqlparser::ast::Function,
     family: Family,
     top_n_order: bool,
+    types: Option<&dyn CallTypes>,
 ) -> Option<String> {
     let n = function_name(f);
     if f.over.is_some() || AGGREGATES.contains(&n.as_str()) {
@@ -718,6 +724,16 @@ pub(crate) fn function_determinism_reason(
     if crate::analyzer::is_semi_marker(&n) {
         return None;
     }
+    match types.and_then(|t| t.volatility(f)) {
+        Some('i') => return None,
+        Some(v) => {
+            let word = if v == 's' { "STABLE" } else { "VOLATILE" };
+            return Some(format!(
+                "non-deterministic function {n}{suffix}: its overload for these argument types is {word}"
+            ));
+        }
+        None => {}
+    }
     if !crate::dialect::deterministic(family).contains(&n.as_str()) {
         return Some(format!(
             "unknown function {n}{suffix}: not a built-in lazyview knows to be deterministic on this server"
@@ -731,6 +747,7 @@ fn scan_functions(
     node: &impl Visit,
     family: Family,
     top_n_order: bool,
+    types: Option<&dyn CallTypes>,
     reason: &mut Option<String>,
 ) {
     if reason.is_some() {
@@ -738,7 +755,7 @@ fn scan_functions(
     }
     let _ = visit_expressions(node, |e: &Expr| {
         if let Expr::Function(f) = e {
-            if let Some(r) = function_determinism_reason(f, family, top_n_order) {
+            if let Some(r) = function_determinism_reason(f, family, top_n_order, types) {
                 reason.get_or_insert(r);
             }
         }
@@ -756,17 +773,29 @@ fn scan_functions(
 /// nodes, the body, WITH, and optional top-N ORDER BY scans are at most three O(A) walks. Each of
 /// the F visited calls (F <= A) allocates a temporary uppercase name; a refusal allocates its reason
 /// String. No source-row or event collection is visited. The engine's routine query and set cost is
-/// documented at its call site in `engine/plan.rs`.
-pub(crate) fn determinism_reason(query: &Query, family: Family) -> Option<String> {
+/// documented at its call site in `engine/plan.rs`. A PostgreSQL definition adds one more walk over
+/// the AST that resolves argument types against `tables` and the static signature table: no catalog
+/// query. The walk is O(A) apart from CTE-name lookup: with C CTE names and T FROM items, the
+/// borrowed scope chain makes that part O(C*T), which is bounded by O(A^2) for a definition-sized
+/// AST. This runs only while classifying a definition at planning time, never per row or event.
+pub(crate) fn determinism_reason(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Option<String> {
+    let (query, family) = (&def.query, def.family);
+    let types =
+        (family == Family::Postgres).then(|| TypeMap::of(query, default_schema, def.names, tables));
+    let types = types.as_ref().map(|t| t as &dyn CallTypes);
     let mut reason = None;
-    scan_functions(query.body.as_ref(), family, false, &mut reason);
+    scan_functions(query.body.as_ref(), family, false, types, &mut reason);
     if let Some(with) = &query.with {
-        scan_functions(with, family, false, &mut reason);
+        scan_functions(with, family, false, types, &mut reason);
     }
     let top_n = query.order_by.is_some() && query.limit_clause.is_some() && query.fetch.is_none();
     if top_n {
         if let Some(order_by) = &query.order_by {
-            scan_functions(order_by, family, true, &mut reason);
+            scan_functions(order_by, family, true, types, &mut reason);
         }
     }
     reason
@@ -778,6 +807,7 @@ pub(crate) fn scan_exprs_with_options(
     select: &Select,
     family: Family,
     check_functions: bool,
+    types: Option<&dyn CallTypes>,
 ) -> (Option<String>, bool, Vec<Vec<Expr>>) {
     let mut reason = None;
     let mut has_agg = false;
@@ -817,7 +847,7 @@ pub(crate) fn scan_exprs_with_options(
                 } else if AGGREGATES.contains(&n.as_str()) {
                     has_agg = true;
                 } else if check_functions {
-                    if let Some(r) = function_determinism_reason(f, family, false) {
+                    if let Some(r) = function_determinism_reason(f, family, false, types) {
                         reason.get_or_insert(r);
                     }
                 }

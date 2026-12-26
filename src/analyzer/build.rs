@@ -27,6 +27,8 @@ pub(crate) struct Builder<'a> {
     /// The family the plan is built for: every block this builder builds carries it, and the
     /// scoping questions of normalization ([`crate::dialect::Scoping`]) are asked of it.
     pub family: crate::dialect::Family,
+    /// How the source server matches FROM names (aliases, CTE names), case included.
+    pub names: crate::dialect::NameCase,
     /// Numbers semi-join markers uniquely across the statement.
     pub next_semi: Cell<usize>,
     /// Nesting depth of the relation being built (0: the view's own query).
@@ -118,13 +120,14 @@ impl<'a> Builder<'a> {
             });
         }
         let texts = self.text.items(s);
-        let outputs = outputs(s, &items, &texts)?;
+        let outputs = outputs(s, &items, &texts, self.names)?;
         let mut select = s.clone();
         if matches!(select.distinct, Some(Distinct::All)) {
             select.distinct = None;
         }
         let mut b = Block {
             family: self.family,
+            names: self.names,
             rewritten: select.distinct != s.distinct,
             select,
             items,
@@ -303,7 +306,12 @@ fn rename_columns(rel: Rel, cols: &[String], what: &str) -> Result<Rel> {
 }
 
 /// The projection with wildcards expanded (in FROM order, visible columns), and names.
-fn outputs(s: &Select, items: &[Item], texts: &[Option<String>]) -> Result<Vec<Output>> {
+fn outputs(
+    s: &Select,
+    items: &[Item],
+    texts: &[Option<String>],
+    names: crate::dialect::NameCase,
+) -> Result<Vec<Output>> {
     let mut out = Vec::new();
     let expand = |item: &Item, out: &mut Vec<Output>| match &item.source {
         Source::Table(_, t) => {
@@ -347,7 +355,7 @@ fn outputs(s: &Select, items: &[Item], texts: &[Option<String>]) -> Result<Vec<O
                 };
                 let it = items
                     .iter()
-                    .find(|it| it.alias.eq_ignore_ascii_case(&q))
+                    .find(|it| names.alias_eq(&it.alias, &q))
                     .ok_or_else(|| anyhow!("unknown table {q}.*"))?;
                 expand(it, &mut out);
             }
@@ -364,6 +372,8 @@ fn outputs(s: &Select, items: &[Item], texts: &[Option<String>]) -> Result<Vec<O
 pub(crate) struct Resolver {
     cols: Vec<Option<Vec<String>>>,
     aliases: Vec<String>,
+    /// The server's rule for matching a qualifier to an alias.
+    names: crate::dialect::NameCase,
     schemas: Vec<Option<String>>,
     /// Items joined with `USING (…)`: their coalesced column names.
     using: Vec<Vec<String>>,
@@ -401,6 +411,7 @@ impl Resolver {
         Resolver {
             cols: b.items.iter().map(Item::columns).collect(),
             aliases: b.items.iter().map(|i| i.alias.clone()).collect(),
+            names: b.names,
             schemas: b
                 .items
                 .iter()
@@ -462,11 +473,11 @@ impl Resolver {
                 let tbl = ident_name(&parts[parts.len() - 2]);
                 let schema = (parts.len() == 3).then(|| ident_name(&parts[0]));
                 let item = (0..self.cols.len()).find(|&i| {
-                    self.aliases[i].eq_ignore_ascii_case(&tbl)
+                    self.names.alias_eq(&self.aliases[i], &tbl)
                         && match &schema {
                             Some(s) => self.schemas[i]
                                 .as_ref()
-                                .is_some_and(|x| x.eq_ignore_ascii_case(s)),
+                                .is_some_and(|x| self.names.alias_eq(x, s)),
                             None => true,
                         }
                 });

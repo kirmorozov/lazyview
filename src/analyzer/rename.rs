@@ -35,7 +35,6 @@
 //! harness (`tests/common/mod.rs`), both through `#[path]`: it depends on sqlparser and std only.
 
 #![cfg(test)]
-#![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -351,6 +350,7 @@ impl Names {
     }
 
     /// Whether `name` (case-insensitive) is an original name.
+    #[allow(dead_code)] // wired by tests/rename_invariance.rs; the lib test does not call it
     pub fn is_original(&self, name: &str) -> bool {
         self.fwd.contains_key(&name.to_ascii_lowercase())
     }
@@ -397,6 +397,7 @@ impl Names {
     }
 
     /// A fresh opaque name (lower case for schemas), not bound to anything.
+    #[allow(dead_code)] // wired by tests/common/mod.rs and tests/rename_invariance.rs
     pub fn fresh(&mut self, role: Role) -> String {
         self.opaque(role)
     }
@@ -614,7 +615,7 @@ impl Names {
             Ok(s) => s,
             Err(_) if check_option_tail(sql).is_some() => {
                 // `CREATE VIEW … WITH [CASCADED | LOCAL] CHECK OPTION`: the parser does not read the
-                // clause, which names nothing.
+                // clause, which names nothing. The pure guard and this call read the same `sql`.
                 let at = check_option_tail(sql).unwrap();
                 let mut r = self.rename_sql(&sql[..at])?;
                 r.sql.push_str(&sql[at..]);
@@ -793,6 +794,7 @@ impl Names {
 
     /// [`Self::unrename_message`] for texts that print names as they are, unquoted (log
     /// fields): new names that need quotes are quoted first, so they map back as one name.
+    #[allow(dead_code)] // wired by tests/common/renamed.rs; the lib test does not call it
     pub fn unrename_raw(&self, text: &str) -> String {
         let mut specials: Vec<&str> = self
             .order
@@ -818,6 +820,7 @@ impl Names {
                     i += n.len();
                 }
                 None => {
+                    // `i < text.len()` and every advance stays on a char boundary, so `rest` is nonempty.
                     let c = rest.chars().next().unwrap();
                     out.push(c);
                     i += c.len_utf8();

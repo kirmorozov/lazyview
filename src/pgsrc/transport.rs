@@ -7,9 +7,10 @@
 //! [`ReplicationStream`] opens a walsender session (`replication=database`), creates a logical
 //! slot, starts streaming from it, hands the caller each `XLogData` payload as the server sent it,
 //! and writes back the durable position the *caller* chose. Nothing else: decoding the pgoutput
-//! payload is [`crate::pgoutput`]'s job, and no engine code calls this yet — the source still
-//! refuses `postgres://` in [`crate::target::Kind::from_source_dsn`], so this module is
-//! unreachable from production until the S-series wires an endpoint to it. It is host code (D5),
+//! payload is [`crate::pgoutput`]'s job. The engine reaches it through
+//! [`crate::pgsrc::stream::PgReader`] only behind the test hook `LAZYVIEW_TEST_PG_SOURCE` (pgsrc
+//! E2): the source still refuses `postgres://` in [`crate::target::Kind::from_source_dsn`], so this
+//! module is unreachable from production until the S-series lifts that. It is host code (D5),
 //! like the rest of [`crate::pgsrc`].
 //!
 //! The client loop it drives is lazyview's own — [`crate::pgsrc::walsender`] says why (the

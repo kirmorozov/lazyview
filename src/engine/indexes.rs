@@ -466,6 +466,7 @@ impl Engine {
     /// what the server answered back as a verdict (`refused`) or a pause (`waiting`). A pass's own
     /// statements belong to its turn, so the fold hands them down here instead of asking the server
     /// again — the one catalog read per target per period the owner set stands.
+    #[allow(clippy::too_many_arguments)] // idx_carried: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub(super) fn idx_carried(
         &self,
         idx: usize,

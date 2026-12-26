@@ -168,7 +168,8 @@ pub(crate) async fn probe_var_retry(conn: &mut Conn, var: &str) -> Result<Option
 pub async fn server_info(conn: &mut Conn) -> Result<ServerInfo> {
     let row: Row = conn
         .query_first(
-            "SELECT VERSION(), @@GLOBAL.log_bin, @@GLOBAL.binlog_format, @@GLOBAL.binlog_row_image",
+            "SELECT VERSION(), @@GLOBAL.log_bin, @@GLOBAL.binlog_format, @@GLOBAL.binlog_row_image, \
+             @@GLOBAL.lower_case_table_names",
         )
         .await
         .context("reading server version and binlog settings")?
@@ -177,6 +178,11 @@ pub async fn server_info(conn: &mut Conn) -> Result<ServerInfo> {
     let log_bin = value_str(row.as_ref(1));
     let format = value_str(row.as_ref(2));
     let image = value_str(row.as_ref(3));
+    let lctn = value_str(row.as_ref(4));
+    let lower_case_table_names: u32 = lctn
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("@@GLOBAL.lower_case_table_names is `{lctn}`, not a number"))?;
     let mut flavor = Flavor::from_version(&version);
     let mut compress: Option<String> = None;
     let mut storage_engine: Option<String> = None;
@@ -220,7 +226,11 @@ pub async fn server_info(conn: &mut Conn) -> Result<ServerInfo> {
     if !problems.is_empty() {
         bail!(unmet_requirements(&version, &problems));
     }
-    Ok(ServerInfo { flavor, version })
+    Ok(ServerInfo {
+        flavor,
+        version,
+        lower_case_table_names,
+    })
 }
 
 /// The error message of a server that does not meet the binlog requirements (`problems`, see

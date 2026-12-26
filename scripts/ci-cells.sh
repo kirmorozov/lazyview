@@ -399,6 +399,9 @@ tests/efficiency.rs                      base lts slow pg
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/health.rs                          base lts slow pg
 tests/view_stats.rs                      base lts slow pg
+# JSON_TABLE accepts a subquery argument on MariaDB only; the suite is filtered by
+# family in skips() rather than making the test print SKIP on MySQL.
+tests/json_table.rs                      base groups
 tests/*                                  base lts slow
 # PostgreSQL. PostgreSQL-only code: it skips the MySQL flavor matrix (lv-super ruling 2026-12-02:
 # kept), but the dialect must still select its pg jobs -- rule 7 pins pgall on the dialect line.
@@ -486,6 +489,9 @@ src/datum.rs                             base groups pg
 # job could see a TRUNCATE during a build. Rule 2 of the self-test asks a file to route the units
 # of the legs its own tests are, and the cells lose the filter to --skips by that row.
 src/engine/stream.rs                     base lts slow chaos2 supoff cluster soak pg pgsrc
+# M1b of #57: the live legs of the engine-built PostgreSQL metadata store and lock, the rows
+# `lib engine::meta_live::` of scripts/pgsrc-legs.d/26-meta-engine.sh, unit pgsrc (rule 2, as above).
+src/engine/meta_live.rs                  base lts slow chaos2 supoff cluster soak pg pgsrc
 src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
 src/engine/*                             base lts slow chaos2 supoff cluster soak pg
 src/supervisor.rs                        base lts slow chaos2 supoff soak pg
@@ -493,6 +499,9 @@ src/coord.rs                             base lts slow chaos2 cluster soak pg
 src/mem.rs                               base lts slow chaos2 soak pg
 src/config.rs                            base lts slow cluster soak pg e2e
 src/main.rs                              base lts e2e
+src/cli.rs                               base lts e2e
+# The outer-interface contract is a no-server lib and unit-job check.
+src/interface.rs                         base
 # what the soak and the health suite read
 src/health/*                             base lts slow soak
 src/metrics.rs                           base lts slow soak
@@ -634,11 +643,12 @@ src/lib.rs                               base lts
 # 47493182175's mariadb D, advisory D and supervisor-off D). All four are cluster legs, pairing
 # each test with the topology job that filters it -- the manifest audit of 'build test binaries'
 # reads the filters a job holds, so a leg nobody's job selects is an error (run 47493182175:
-# "3 test(s) belong to [cluster], but no job of those units selects them"). Two of the four
-# steps are gated off with `if: false` while their issues block them (#568 galera, #945 pxc --
-# #569 was its lock, whose lease leg failover_pxc_lease_standby runs --; the mysql84 promote
-# leg runs again since the #576 fix, the gr one since the #570 fix) -- blocked legs, recorded as
-# such in ci.yml, not passing ones; one line each re-arms them when the issues land.
+# "3 test(s) belong to [cluster], but no job of those units selects them"). One of the four
+# steps is gated off with `if: false` while its issue blocks it (#945 pxc -- #569 was its lock,
+# whose lease leg failover_pxc_lease_standby runs --; the mysql84 promote leg runs again since the
+# #576 fix, the galera and mariadb114 promote legs since #568, and the gr one since the #570 fix) --
+# blocked legs, recorded as such in ci.yml, not passing ones; one line each re-arms them when the
+# issues land.
 # failover_endpoint_ (#684) is a fifth cluster leg of the same kind: it moves one endpoint name from
 # the async pair's writer to its promoted reader under a running engine, so it needs the pair too.
 #
@@ -875,6 +885,19 @@ src/lib.rs                               base lts
 # `cells` is one a shard rebalance or a filter has to move deliberately rather than drop by accident —
 # the difference between a regression that outlives its author's shard table and one that quietly
 # stops running.
+#
+# The five XA writer tests of #575 (soak_xa_: the retried XAER_DUPID collision, the same collision
+# under an id a live session still holds, the mid-XA crash, the writer-start sweep, and the privilege
+# contract that provisions it) are a `soak` leg, not the binary's `* cells` default: no cell runs the
+# soak binary (the two bounded soaks are the soak-pr job's steps by name), and the third step of that
+# job — ci.yml "soak XA writer legs (#575)" — is where the XA privilege contract is pinned on the
+# live server. Measured on the grid's own images (`tmp/lv-worker-fix-575-gate-probe.sh`): MySQL from
+# 8.0.29 gates `XA RECOVER` on the dynamic XA_RECOVER_ADMIN and refuses with `ERROR 1401 (XAE03):
+# XAER_RMERR`, while MariaDB 10.11.20 answers it even with RELOAD *and* SUPER revoked — so the
+# privilege leg claims no gate for MariaDB instead of implying one. There the sweep test SKIPS and
+# the privilege test FAILS by name when the account lacks it, and the step's
+# LAZYVIEW_TEST_STRICT=soak_xa_ (#407) turns that skip red, so a provisioning change that drops the
+# privilege can never read green.
 LEGS='
 lib                 *                                               base
 lib                 target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17  base pg
@@ -895,10 +918,12 @@ chaos_recovery      m3_connection_crash_mid_flush                   chaos
 chaos_recovery      m1_kill_with_a_mysql_and_a_postgresql_target    pgall
 soak                soak_smoke_30m                                  soak soak30
 soak                soak_source_pause                               soak
+soak                soak_xa_                                        soak
 soak                soak_long                                       none the local release gate, scripts/soak.sh long (#424)
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
 pgsrc_meta_twin     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence pg
+pgsrc_meta_twin     pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres pg
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster
@@ -910,6 +935,8 @@ failover_source     *                                               cells cluste
 read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 public_surface      *                                               base
+interface_contract  *                                               base
+json_table          json_table_subquery_tracks_its_argument_table     cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
 indexes             idx_pg_restart_serves_while_owed_builds_wait    pg pgall
@@ -930,6 +957,14 @@ health                lag_grows_while_the_reader_is_held                        
 health                lag_reports_the_gap_after_a_restart                           cells pg
 health                alert_rules_behind_source_and_paused_reader                   cells pg
 view_stats            view_stats_balance_follows_a_postgres_target                  pg
+'
+
+# Tests whose SQL is accepted only by MariaDB. ci-shard-d.sh calls skips() with
+# LV_MATRIX_GROUP set: filter these out of MySQL-only and mixed-family cells instead of
+# making the test print SKIP. The mariadb, advisory and supervisor-off groups contain
+# only MariaDB servers and keep the test.
+MARIADB_ONLY='
+json_table json_table_subquery_tracks_its_argument_table
 '
 
 # ---- the cell shards (balanced on measured per-binary times: tmp/out/lvsuper/ci-time/mysql84.log) ----
@@ -1240,7 +1275,7 @@ binaries() { # run -> suites
   esac
 }
 cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl) $(binaries own) $(binaries d)"; }
-skips() { # the filters of the cells' suites that another job runs
+skips() { # the filters of the cells' suites that another job or family cannot run
   local cs; cs=" $(cell_suites) "
   legs | while read -r b t u; do
     [ "$t" != "*" ] || continue
@@ -1248,6 +1283,19 @@ skips() { # the filters of the cells' suites that another job runs
     case " $u " in *" cells "*|" child ") continue;; esac
     printf -- '--skip %s ' "$t"
   done
+  # The group is present in the shard-D environment. Do not silently turn an unsupported
+  # definition into a passing test on a MySQL or mixed-family cell; libtest filters it out.
+  if [ -n "${LV_MATRIX_GROUP:-}" ]; then
+    case "$LV_MATRIX_GROUP" in
+      mariadb|advisory|supervisor-off) ;;
+      *)
+        while read -r b t; do
+          [ -n "$b" ] || continue
+          case $cs in *" $b "*) printf -- '--skip %s ' "$t";; esac
+        done <<< "$MARIADB_ONLY"
+        ;;
+    esac
+  fi
   echo
 }
 

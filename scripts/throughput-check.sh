@@ -59,8 +59,9 @@ set -uo pipefail
 DEFAULT_SHAPES="simple join aggregate cascade setop"
 SHAPES=$DEFAULT_SHAPES
 # The four names of tests/bench_throughput.rs this script reads, and they are NOT interchangeable: the
-# `bench start` header and the SKIP line carry the label `run(Leg::Source, ...)` passes down to scenario()
+# `bench start` header carries the label `run(Leg::Source, ...)` passes down to scenario()
 # (`bench_throughput`), while libtest prints the `fn` name of the test (`bench_throughput_shapes`). A
+# SKIP line carries that real libtest name, with the scenario label in brackets when they differ. A
 # script that looks for one where the other is printed finds nothing: a source-leg nightly would publish
 # no table at all while a self-test that invented its own fixture name stayed green. --self-test reads all
 # four out of the suite and refuses to stay green when one of them moves here without moving there.
@@ -109,7 +110,7 @@ case $LEG in
   source|Source)
     LEG=source; LEG_LABEL=Source
     TEST=$TEST_SOURCE      # the name libtest prints for the test this leg runs
-    HDR_TEST=$HDR_SOURCE   # the `test=` the suite prints in its `bench start` header and its SKIP line
+    HDR_TEST=$HDR_SOURCE   # the scenario label in the `bench start` header and bracketed SKIP line
     ;;
   pg|PgTarget)
     LEG=pg; LEG_LABEL=PgTarget
@@ -290,9 +291,10 @@ report() {
       if (index(line, "0 ignored;") == 0) ignored = 1
     }
     if (index(line, "test " test_name " ...")) started = 1
-    # The SKIP line carries the name tests/bench_throughput.rs passes to scenario() — `run(Leg::Source,
-    # "bench_throughput")` — not the name libtest prints, the same two-name rule as the header above.
-    if (index(line, "SKIP " hdr_test)) skipped = 1
+    # The SKIP line carries the real libtest name, with the scenario label in brackets when they
+    # differ. Accept the old label-only shape too, and the bracketed label on the new shape.
+    if (index(line, "SKIP " test_name) || index(line, "SKIP " hdr_test) ||
+        index(line, " [" hdr_test "]:")) skipped = 1
   }
   END {
     printf "## %s\n\n", title
@@ -646,6 +648,9 @@ self_test() {
   { echo "SKIP bench_throughput: LAZYVIEW_TEST_DSNS is not set"; cat "$good"; } > "$dir/skip.log"
   must_refuse "a log with a SKIP of the leg" "printed SKIP" \
     --leg source --flavor mysql97 --rounds 3 "$dir/skip.log"
+  { echo "SKIP bench_throughput_shapes [bench_throughput]: LAZYVIEW_TEST_DSNS is not set"; cat "$good"; } > "$dir/skip-real.log"
+  must_refuse "a log with a real-name SKIP and bracketed tag" "printed SKIP" \
+    --leg source --flavor mysql97 --rounds 3 "$dir/skip-real.log"
   say "a failed, ignored or skipped leg is an ::error::"
 
   # 5. the report must agree with itself and with the job.

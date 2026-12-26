@@ -441,7 +441,8 @@ pub struct HeldGauge {
 /// Test-only counts of the work the code that holds bytes does, counted AT the site that does it —
 /// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614). A timer says this host was
 /// fast on the day it ran; these counts say what the code touches, whatever the size of what it
-/// could touch. Three of them, one per site the byte bounds were found to read per event:
+/// could touch. The first six count work that must not grow with what is held; the last records an
+/// executor decision for the overflow-path test:
 ///
 /// * [`load`]: one read of a kind's aggregate ([`HeldGauge::held`]), which the keep site of a
 ///   cascade cache pays per kept child row (`crate::accumulate::cache_child`) — what a keep pays
@@ -452,7 +453,18 @@ pub struct HeldGauge {
 ///   `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds`);
 /// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
 ///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
-///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`).
+///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`);
+/// * [`kept_ask`]: one looked-up key compared with those kept for a target a refresh left out
+///   (`crate::engine::lag::hand_kept_keys`), which stops at the target's share (pinned by
+///   `what_the_targets_left_out_keep_is_bounded_by_their_share_at_any_size`);
+/// * [`unit_copies`]: unit keys copied into the sets of a target that is behind, which the refresh
+///   that went past it must not pay per target (`crate::engine::lag::hand_kept_keys`; pinned by
+///   `a_refresh_hands_its_units_to_the_targets_it_went_past_without_a_copy_at_any_size`);
+/// * [`unfolded_update`]: one refresh fed to or removed from a target's unfolded byte aggregates
+///   (`crate::engine::lag::Lag::feed` and `Lag::fold`; pinned by
+///   `unfolded_byte_sums_keep_constant_counted_work`);
+/// * [`lag_overflow_ask`]: one executor decision about a behind target's kept keys, recorded by the
+///   overflow-path test so a direct shed cannot pass as a hooked decision.
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
@@ -461,6 +473,10 @@ pub(crate) mod work {
         static LOADS: Cell<u64> = const { Cell::new(0) };
         static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
         static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
+        static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
+        static UNIT_COPIES: Cell<u64> = const { Cell::new(0) };
+        static UNFOLDED_UPDATES: Cell<u64> = const { Cell::new(0) };
+        static LAG_OVERFLOW_ASKS: Cell<u64> = const { Cell::new(0) };
     }
 
     /// One load of a kind's aggregate, from the code that asks for it.
@@ -491,6 +507,46 @@ pub(crate) mod work {
     /// The registry visits made on this thread since the last call.
     pub(crate) fn take_registry_locks() -> u64 {
         REGISTRY_LOCKS.with(|v| v.replace(0))
+    }
+
+    /// One looked-up key compared with those kept for a target that was not asked.
+    pub(crate) fn kept_ask() {
+        KEPT_ASKS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The looked-up keys compared on this thread since the last call.
+    pub(crate) fn take_kept_asks() -> u64 {
+        KEPT_ASKS.with(|v| v.replace(0))
+    }
+
+    /// `n` unit keys copied into the sets of a target that is behind.
+    pub(crate) fn unit_copies(n: usize) {
+        UNIT_COPIES.with(|v| v.set(v.get() + n as u64));
+    }
+
+    /// The unit keys copied on this thread since the last call.
+    pub(crate) fn take_unit_copies() -> u64 {
+        UNIT_COPIES.with(|v| v.replace(0))
+    }
+
+    /// One refresh fed to or removed from an unfolded byte aggregate.
+    pub(crate) fn unfolded_update() {
+        UNFOLDED_UPDATES.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The unfolded aggregate updates on this thread since the last call.
+    pub(crate) fn take_unfolded_updates() -> u64 {
+        UNFOLDED_UPDATES.with(|v| v.replace(0))
+    }
+
+    /// One call to the executor's lag-overflow hook.
+    pub(crate) fn lag_overflow_ask() {
+        LAG_OVERFLOW_ASKS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The executor hook calls made on this thread since the last call.
+    pub(crate) fn take_lag_overflow_asks() -> u64 {
+        LAG_OVERFLOW_ASKS.with(|v| v.replace(0))
     }
 }
 

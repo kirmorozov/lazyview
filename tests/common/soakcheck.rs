@@ -17,7 +17,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::soakengine::{Life, SoakEngine};
+use super::soakengine::{FullViews, Life, SoakEngine, Standing};
 use super::soakwork::PacedWriters;
 use super::*;
 
@@ -177,18 +177,23 @@ pub struct ViewRow {
     pub cascade_cached_rows: u64,
 }
 
-/// One lag sample (§4): the source's binlog end, how long `applied()` took to reach it, and the
-/// binlog depth that was outstanding (`common::file_seq`).
+/// One lag sample (§4): the source's binlog end, how long the views took to have it
+/// ([`lag_sample`]), and the binlog depth the applied position stood behind it afterwards
+/// (`common::file_seq`).
 #[derive(Debug, Clone, Default)]
 pub struct Lag {
-    /// Seconds between reading the source's binlog end and `applied()` reaching it.
+    /// Seconds between reading the source's binlog end and the views having it.
     pub settle_s: f64,
     /// The position the sample waited for.
     pub target: String,
-    /// The applied position afterwards.
+    /// The applied position afterwards: below `target` while a full-mode view in `deferred` holds
+    /// it at that view's oldest change.
     pub applied: String,
     pub file_seq_diff: u64,
     pub pos_diff: u64,
+    /// The full-mode views the sample did not wait for: their refresh slot defers them, within the
+    /// bound ([`FullViews::Defer`]).
+    pub deferred: Vec<String>,
 }
 
 /// glibc's own account of this process's heap, in KiB. `VmRSS` mixes three things that mean different
@@ -1350,6 +1355,7 @@ pub async fn quiesce_and_check<E: SoakEngine>(
     writers: &mut PacedWriters,
     ledger: &mut Ledger,
     attribution: &mut Attribution,
+    full: FullViews,
     what: &str,
 ) -> Result<CheckRow> {
     let running = writers.running();
@@ -1370,6 +1376,7 @@ pub async fn quiesce_and_check<E: SoakEngine>(
         attribution,
         txns,
         running,
+        full,
         what,
     )
     .await;
@@ -1390,6 +1397,7 @@ async fn check_once<E: SoakEngine>(
     attribution: &mut Attribution,
     txns: u64,
     writers_running: bool,
+    full: FullViews,
     what: &str,
 ) -> Result<CheckRow> {
     let t = Instant::now();
@@ -1406,7 +1414,8 @@ async fn check_once<E: SoakEngine>(
     // 180 s could not tell apart was a catch-up behind a slow statement or a reconnect cycle from
     // one that had stopped — the case `supervisor_overload_errors` shows (#260). The floor stays
     // exactly where it was.
-    eng.catch_up(&mut sc, t_catchup(), 3)
+    let caught = eng
+        .catch_up(&mut sc, t_catchup(), 3, full)
         .await
         .with_context(|| format!("'{what}': catch-up before the oracle sweep"))?;
     eng.check_alive()?;
@@ -1414,16 +1423,34 @@ async fn check_once<E: SoakEngine>(
     // verify's re-check idea (`mod.rs:1013`–`1040`): poll before failing, so "applied() reported
     // too early" is told apart from "wrong"; both are recorded, only the second one fails.
     //
-    // A view the engine keeps in `full` mode is exact here too, with the production cadence: its
-    // deferred changes hold the reported position until the rebuild that has them goes live, so the
-    // catch-up above waited for it ([`SoakEngine::position_hold`] bounds that wait by the engine's
-    // own interval). A full-mode view that differs here is an engine that reported a position its
-    // table does not have.
+    // A view the engine keeps in `full` mode is compared once a rebuild that covers the catch-up's
+    // position has gone live: with [`FullViews::Wait`] the catch-up waited for it, and its deferred
+    // changes held the reported position until then ([`SoakEngine::position_hold`] bounds that wait
+    // by the engine's own interval). With [`FullViews::Defer`] one its refresh slot still defers is
+    // not compared at this check: the check says how stale it is, and the catch-up failed it if that
+    // was past the bound. A full-mode view that differs once compared is an engine that reported a
+    // position its table does not have.
+    let interval = eng.full_refresh_interval();
+    let stale = Standing::lines(
+        &caught.deferred,
+        specs,
+        interval,
+        "not compared at this check",
+    );
+    for line in &stale {
+        ctx.log(format!("check '{what}': {line}"));
+    }
+    let compared: Vec<ViewSpec> = specs
+        .iter()
+        .filter(|s| !caught.deferred.iter().any(|d| d.view == s.name))
+        .cloned()
+        .collect();
+    let compared = compared.as_slice();
     let mut rechecks = 0usize;
-    if let Err(first) = check_views_targets(src, targets, specs).await {
+    if let Err(first) = check_views_targets(src, targets, compared).await {
         rechecks = 1;
         let again = wait_until("the oracle to match", Duration::from_secs(3), || async {
-            Ok(check_views_targets(src, targets, specs).await.is_ok())
+            Ok(check_views_targets(src, targets, compared).await.is_ok())
         })
         .await;
         if let Err(late) = again {
@@ -1581,6 +1608,20 @@ async fn check_once<E: SoakEngine>(
         ),
         None => String::new(),
     };
+    // The full-mode views this check did not compare, each with how stale it was (one line each).
+    let stale_note = if stale.is_empty() {
+        String::new()
+    } else {
+        format!("; {}", stale.join("; "))
+    };
+    let lag_note = if lag.deferred.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " (full-mode views left to their slot: {})",
+            lag.deferred.join(", ")
+        )
+    };
     let mut heap_note = mem.heap.map_or(String::new(), |h| {
         format!(" (heap: {} in use, {} kept)", h.used_kib, h.kept_kib)
     });
@@ -1589,7 +1630,7 @@ async fn check_once<E: SoakEngine>(
     }
     let detail = format!(
         "{what}: {} view rows, {} recheck(s), full_rebuilds {}, whole_view_refreshes {} ({split}){}, \
-         lag {:.2}s, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}, {} ms",
+         lag {:.2}s{lag_note}, RSS {} KiB{heap_note}, inflight {}, {} WARN buckets ({} unexpected){}{outage_note}{rate_note}{stale_note}, {} ms",
         views.len(),
         rechecks,
         counter(&counters, "full_rebuilds"),
@@ -2002,27 +2043,62 @@ pub fn budget_problems(
 // The lag sampler (S2.5)
 // ---------------------------------------------------------------------------------------------
 
-/// One lag sample (§4): `server_position` (`mod.rs:355`), then `wait_applied` (`engine.rs:181`),
-/// with the binlog depth of what was outstanding as the secondary number (`common::file_seq`).
+/// One lag sample (§4): `server_position` (`mod.rs:355`), then the wait until the views have it:
+/// the applied position passed it, or every view has
+/// ([`super::soakengine::ViewsNow::standing`] with [`FullViews::Defer`], whatever the check's own
+/// mode). A view in `full` mode its refresh slot defers holds the applied position at its oldest
+/// change for up to one `LAZYVIEW_FULL_REFRESH_MS` by design: that is its cadence, not lag, so the
+/// sample names it in [`Lag::deferred`] instead of waiting for it, and fails once one is deferred
+/// past [`SoakEngine::position_hold`]. The check's catch-up, before the sample, is where a long run
+/// waits for that view's rebuild and compares it. The binlog depth the applied position stood
+/// behind the target afterwards is the secondary number (`common::file_seq`).
 pub async fn lag_sample<E: SoakEngine>(src: &mut Conn, eng: &mut E) -> Result<Lag> {
     let target = server_position(src).await?;
+    let hold = eng.position_hold(
+        eng.target_timeout()
+            .max(engine_bounds::default_target_timeout()),
+    );
+    let timeout = t_catchup();
     let t = Instant::now();
-    let now = eng
-        .wait_for(
-            "the engine to apply the source's binlog end",
-            t_catchup(),
-            |r| r.applied.as_ref().is_some_and(|p| *p >= target),
-        )
-        .await
-        .context("lag sample")?;
+    let (applied, deferred) = loop {
+        eng.check_alive()?;
+        let now = eng.reading().await;
+        let applied = now.as_ref().ok().and_then(|r| r.applied.clone());
+        if applied.as_ref().is_some_and(|p| *p >= target) {
+            break (applied, Vec::new());
+        }
+        // An engine that does not answer `/stats` for a moment only spends the time.
+        if let Ok(views) = eng.views().await {
+            let st = views.standing(&target, unix_now(), hold, FullViews::Defer);
+            let interval = eng.full_refresh_interval();
+            ensure!(
+                st.overdue.is_empty(),
+                "lag sample: a full-mode view was not rebuilt within its slot and the \
+                 stall bound ({hold:?}): {}, log {}",
+                Standing::lines(&st.overdue, &[], interval, "past the bound").join("; "),
+                eng.log_path().display()
+            );
+            if st.done() {
+                break (applied, st.deferred.into_iter().map(|d| d.view).collect());
+            }
+        }
+        ensure!(
+            t.elapsed() < timeout,
+            "lag sample: timed out after {timeout:?} waiting for the views to have the \
+             source's binlog end {target}: {now:?}, log {}",
+            eng.log_path().display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let settle_s = t.elapsed().as_secs_f64();
-    let applied = now.applied.unwrap_or_else(|| target.clone());
+    let applied = applied.unwrap_or_else(|| target.clone());
     Ok(Lag {
         settle_s,
         target: target.to_string(),
         applied: applied.to_string(),
         file_seq_diff: file_seq(&target.file).saturating_sub(file_seq(&applied.file)),
         pos_diff: target.pos.saturating_sub(applied.pos),
+        deferred,
     })
 }
 
@@ -2057,13 +2133,21 @@ pub fn append_samples(dir: &Path, rows: &[Lag]) -> Result<()> {
         .with_context(|| format!("open {}", path.display()))?;
     let mut chunk = String::new();
     if fresh {
-        writeln!(chunk, "settle_s,target,applied,file_seq_diff,pos_diff")?;
+        writeln!(
+            chunk,
+            "settle_s,target,applied,file_seq_diff,pos_diff,deferred"
+        )?;
     }
     for l in rows {
         writeln!(
             chunk,
-            "{},{},{},{},{}",
-            l.settle_s, l.target, l.applied, l.file_seq_diff, l.pos_diff
+            "{},{},{},{},{},{}",
+            l.settle_s,
+            l.target,
+            l.applied,
+            l.file_seq_diff,
+            l.pos_diff,
+            l.deferred.join(" ")
         )?;
     }
     f.write_all(chunk.as_bytes())?;

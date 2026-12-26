@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     visit_expressions, BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Join,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, Join,
     JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select,
     SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit,
     Visitor,
@@ -76,6 +76,16 @@ pub(crate) fn exists(select: Select) -> Expr {
             select,
         )))),
         negated: false,
+    }
+}
+
+/// `e IN (list)`.
+pub(crate) fn is_in(e: Expr, list: impl IntoIterator<Item = Expr>) -> Expr {
+    Expr::In {
+        expr: Box::new(e),
+        target: InTarget::List(list.into_iter().collect()),
+        negated: false,
+        global: false,
     }
 }
 
@@ -389,8 +399,8 @@ pub(crate) fn has_subquery(e: &Expr) -> bool {
     v.0
 }
 
-/// The outermost subqueries of an expression (cloned).
-pub(crate) fn subqueries(e: &Expr) -> Vec<Query> {
+/// The outermost subqueries anywhere in an AST node (cloned).
+pub(crate) fn subqueries_of<N: Visit>(node: &N) -> Vec<Query> {
     struct V {
         depth: usize,
         out: Vec<Query>,
@@ -413,8 +423,13 @@ pub(crate) fn subqueries(e: &Expr) -> Vec<Query> {
         depth: 0,
         out: Vec::new(),
     };
-    let _ = e.visit(&mut v);
+    let _ = node.visit(&mut v);
     v.out
+}
+
+/// The outermost subqueries of an expression (cloned).
+pub(crate) fn subqueries(e: &Expr) -> Vec<Query> {
+    subqueries_of(e)
 }
 
 /// Whether any column reference occurs in `e`.

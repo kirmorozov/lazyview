@@ -77,6 +77,8 @@ pub(crate) fn caps() -> SourceCaps {
         // answer of 2026-12-03, which S2e's preflight (#668) recorded as the family's — this line
         // and `preflight::caps`'s are one answer, pinned by the test named in the function doc.
         generated_in_image: false,
+        // A CTE name is compared like every other name, after the parser's folding.
+        cte_names_fold_case: false,
     }
 }
 

@@ -4,7 +4,259 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+
+/// One externally visible environment setting. `name` may contain `<NAME>` for the target-name
+/// portion of `LAZYVIEW_TARGET_<NAME>_...`; the matcher below is the same convention the config
+/// uses when it discovers targets. `default` is the value used when the variable is absent (or the
+/// dynamic rule that supplies it), in the fixture's `type=value` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvSetting {
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub default: &'static str,
+}
+
+macro_rules! setting {
+    ($name:expr, $kind:literal, $default:literal) => {
+        EnvSetting {
+            name: $name,
+            kind: $kind,
+            default: $default,
+        }
+    };
+}
+
+fn environment_settings() -> Vec<EnvSetting> {
+    let mut settings = Vec::new();
+    /// The connection fields shared by the source, targets and role-specific endpoints.
+    macro_rules! connection_settings {
+        ($prefix:literal, $dsn_default:literal) => {
+            settings.push(setting!(concat!($prefix, "_DSN"), "string", $dsn_default));
+            settings.push(setting!(
+                concat!($prefix, "_HOST"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(concat!($prefix, "_PORT"), "number", "number=3306"));
+            settings.push(setting!(concat!($prefix, "_USER"), "string", "string=root"));
+            settings.push(setting!(
+                concat!($prefix, "_PASSWORD"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_PASSWORD_FILE"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_DATABASE"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_TLS"),
+                "string",
+                "string=disabled"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_TLS_CA"),
+                "string",
+                "string=unset"
+            ));
+        };
+    }
+
+    // The `LAZYVIEW_*` names read by configuration, the entrypoint and health settings.
+    // Test-only server-harness variables are deliberately not part of this operator interface.
+    connection_settings!("LAZYVIEW", "string=unset");
+    connection_settings!("LAZYVIEW_TARGET_<NAME>", "string=unset");
+    connection_settings!("LAZYVIEW_TEST_BINLOG", "fallback=source-dsn");
+    connection_settings!("LAZYVIEW_TEST_QUERY", "string=unset");
+    connection_settings!("LAZYVIEW_TEST_META", "fallback=metadata-dsn");
+    connection_settings!("LAZYVIEW_TEST_LOCK", "fallback=metadata-dsn");
+    connection_settings!("LAZYVIEW_READ", "string=unset");
+    settings.extend([
+        setting!(
+            "LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY",
+            "number",
+            "number=1"
+        ),
+        setting!("LAZYVIEW_INSTANCE_ID", "string", "string=default"),
+        setting!("LAZYVIEW_START_MODE", "enum", "enum=resume"),
+        setting!("LAZYVIEW_ON_MISSING_BINLOG", "enum", "enum=fail"),
+        setting!("LAZYVIEW_LAG_OVER_BUDGET", "enum", "enum=pause"),
+        setting!("LAZYVIEW_LAG_HOLD_MAX_MS", "number", "number=3600000"),
+        setting!("LAZYVIEW_LOCK_HEARTBEAT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_LOCK_LEASE_MS", "number", "number=20000"),
+        setting!("LAZYVIEW_SERVER_ID", "number", "dynamic=random-server-id"),
+        setting!("LAZYVIEW_QUERY_CHUNK", "number", "number=1000"),
+        setting!("LAZYVIEW_SUPERVISOR", "enum", "enum=adaptive"),
+        setting!("LAZYVIEW_TARGETS", "list", "dynamic=discovered-targets"),
+        setting!("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "number", "number=4"),
+        setting!("LAZYVIEW_MAX_TARGET_CONCURRENCY", "number", "number=2"),
+        setting!("LAZYVIEW_MAX_INFLIGHT_ROWS", "number", "number=200000"),
+        setting!("LAZYVIEW_CPU_WORKERS", "number", "dynamic=cpu-workers"),
+        setting!("LAZYVIEW_TEST_CATCHUP_PARK", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_PG_SOURCE", "bool", "bool=false"),
+        setting!("LAZYVIEW_TEST_PUBLICATION", "string", "string=lazyview"),
+        setting!(
+            "LAZYVIEW_MEMORY_BUDGET_BYTES",
+            "bytes",
+            "dynamic=cgroup-or-fallback"
+        ),
+        setting!("LAZYVIEW_XA_HOLD_WAIT_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_TARGET_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_XA_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_PLAN_DELAY", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_BUILD_DELAY", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_READ_CHECK_MISREAD", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_PANIC_VIEW", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_FLOOR_STALL_MS", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_IDENTITY", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_SNAPSHOT", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_STATE_READ", "number", "number=0"),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_STALE_REPORT",
+            "string",
+            "string=unset"
+        ),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_FAIL_TARGET",
+            "string",
+            "string=unset"
+        ),
+        setting!("LAZYVIEW_TEST_CATCHUP_TRANSIENT", "string", "string=unset"),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW",
+            "string",
+            "string=unset"
+        ),
+        setting!("LAZYVIEW_TEST_UNDECODABLE_ROWS", "number", "number=0"),
+        setting!("LAZYVIEW_READ_MAX_LAG_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_TEST_LOCK_WAIT_S", "number", "number=60"),
+        setting!("LAZYVIEW_SYNC", "bool", "bool=true"),
+        setting!("LAZYVIEW_DEFINITIONS_DATABASE", "string", "string=unset"),
+        setting!("LAZYVIEW_BATCH_WINDOW_MS", "number", "number=200"),
+        setting!("LAZYVIEW_BATCH_MAX_KEYS", "number", "number=50000"),
+        setting!("LAZYVIEW_WRITE_BATCH_ROWS", "number", "number=500"),
+        setting!(
+            "LAZYVIEW_WRITE_BATCH_BYTES",
+            "number",
+            "dynamic=write-batch-bytes"
+        ),
+        setting!("LAZYVIEW_DROP_REMOVED", "bool", "bool=true"),
+        setting!("LAZYVIEW_BUILD_CONCURRENCY", "number", "number=2"),
+        setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TARGET_TIMEOUT_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TARGET_LOCK_WAIT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_PLAN_TIMEOUT_MS", "number", "number=10000"),
+        setting!("LAZYVIEW_SWAP_LOCK_WAIT_S", "number", "number=5"),
+        setting!("LAZYVIEW_HEARTBEAT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_NET_WRITE_TIMEOUT_MS", "number", "number=0"),
+        setting!("LAZYVIEW_VISIBILITY_DELAY_MS", "number", "number=20"),
+        setting!("LAZYVIEW_POSITION_PERSIST_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_HEALTH_ADDR", "string", "string=127.0.0.1:8080"),
+        setting!("LAZYVIEW_HEALTH_TOKEN", "string", "string=unset"),
+        setting!("LAZYVIEW_HEALTH_TOKEN_FILE", "string", "string=unset"),
+        setting!("LAZYVIEW_LOG_FORMAT", "string", "string=text"),
+        setting!(
+            "LAZYVIEW_LIVENESS_STALL_SECS",
+            "seconds",
+            "dynamic=health-stall"
+        ),
+        setting!(
+            "LAZYVIEW_LIVENESS_BOOT_STALL_SECS",
+            "seconds",
+            "dynamic=health-boot-stall"
+        ),
+        setting!(
+            "LAZYVIEW_READY_DISCONNECT_GRACE_SECS",
+            "seconds",
+            "dynamic=health-disconnect-grace"
+        ),
+        setting!("LAZYVIEW_READY_REQUIRE_ALL", "bool", "bool=false"),
+    ]);
+    settings
+}
+
+/// The environment registry, initialized once rather than allocated on each config lookup.
+pub fn environment() -> &'static [EnvSetting] {
+    static SETTINGS: std::sync::OnceLock<Vec<EnvSetting>> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(environment_settings)
+}
+
+/// Find a registry entry for a concrete name, including the target-name pattern.
+pub fn env_setting(name: &str) -> Option<&'static EnvSetting> {
+    environment().iter().find(|setting| {
+        if setting.name == name {
+            return true;
+        }
+        let Some((prefix, suffix)) = setting.name.split_once("<NAME>") else {
+            return false;
+        };
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|middle| !middle.is_empty())
+    })
+}
+
+fn note_default(name: &str, expected: &str) {
+    let setting = env_setting(name);
+    debug_assert!(
+        setting.is_some_and(|setting| setting.default == expected),
+        "{name} default {expected:?} does not match the ENVIRONMENT registry ({:?})",
+        setting.map(|setting| setting.default)
+    );
+}
+
+fn note_number_default(name: &str, value: u64) {
+    if let Some(setting) = env_setting(name) {
+        if let Some(expected) = setting.default.strip_prefix("number=") {
+            debug_assert!(
+                expected.parse::<u64>().ok() == Some(value),
+                "{name} default {value} does not match the ENVIRONMENT registry ({})",
+                setting.default
+            );
+        }
+    }
+}
+
+fn note_bool_default(name: &str, value: bool) {
+    if let Some(setting) = env_setting(name) {
+        if let Some(expected) = setting.default.strip_prefix("bool=") {
+            debug_assert!(
+                (expected == "true") == value,
+                "{name} default {value} does not match the ENVIRONMENT registry ({})",
+                setting.default
+            );
+        }
+    }
+}
+
+/// The entrypoint's logging variable, shared with the environment registry.
+pub const LOG_FORMAT_ENV: &str = "LAZYVIEW_LOG_FORMAT";
+
+/// The default log format, rather than a second copy of the text default in `main`.
+pub fn default_log_format() -> &'static str {
+    env_setting(LOG_FORMAT_ENV)
+        .and_then(|setting| setting.default.strip_prefix("string="))
+        .unwrap_or("text")
+}
+
+/// The loopback health address used when `LAZYVIEW_HEALTH_ADDR` is absent.
+pub fn default_health_addr() -> std::net::SocketAddr {
+    env_setting("LAZYVIEW_HEALTH_ADDR")
+        .and_then(|setting| setting.default.strip_prefix("string="))
+        .unwrap_or("127.0.0.1:8080")
+        .parse()
+        .expect("the registered health address is a socket address")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMode {
@@ -49,11 +301,10 @@ pub enum MissingBinlog {
 /// right after the value is parsed, so the refusal is a start-up configuration error: one line, no
 /// views touched, nothing streamed.
 ///
-/// Until PR S5d-2 lifts the `postgres://` `LAZYVIEW_DSN` refusal, [`crate::dialect::Family::from_source_dsn`]
-/// refuses a PostgreSQL source upstream, so `Postgres` cannot reach this from `Config`; the arm is
-/// not dead code to delete with that lift, it is the rule the lift leaves in place, and
-/// `on_missing_rebuild_is_refused_for_postgres` pins it by the family directly for exactly that
-/// reason.
+/// Until PR S5d-2 lifts the `postgres://` `LAZYVIEW_DSN` refusal, `Postgres` reaches this from
+/// `Config` only behind the test hook `LAZYVIEW_TEST_PG_SOURCE` (pgsrc E2); the arm is the rule the
+/// lift leaves in place. `on_missing_rebuild_is_refused_for_postgres` pins it by the family, and
+/// `the_pg_source_hook_accepts_a_postgres_source` through `Config` with the hook.
 pub(crate) fn check_missing_binlog(family: crate::dialect::Family, v: MissingBinlog) -> Result<()> {
     if family == crate::dialect::Family::Postgres && v == MissingBinlog::Rebuild {
         bail!(
@@ -69,6 +320,19 @@ pub(crate) fn check_missing_binlog(family: crate::dialect::Family, v: MissingBin
         );
     }
     Ok(())
+}
+
+/// The family a source DSN names. A `postgres://` one is a PostgreSQL source only with the test
+/// hook `LAZYVIEW_TEST_PG_SOURCE`; without it the scheme is refused as
+/// [`crate::dialect::Family::from_source_dsn`] refuses it.
+fn source_family_of(dsn: &str, pg_hook: bool) -> Result<crate::dialect::Family> {
+    use crate::dialect::Family;
+    match Family::from_source_dsn(dsn) {
+        Err(_) if pg_hook && Family::from_dsn(dsn).ok() == Some(Family::Postgres) => {
+            Ok(Family::Postgres)
+        }
+        r => r,
+    }
 }
 
 /// `LAZYVIEW_LAG_OVER_BUDGET`: the bound that acts on the keys kept for targets that are behind
@@ -225,6 +489,129 @@ fn test_hook_get(
     None
 }
 
+/// Which per-view engine op a [`LAZYVIEW_TEST_PANIC_VIEW`] hook panics inside. The four are the
+/// per-view ops the engine's panic boundary wraps (see `Engine::view_panic`), and the name is what
+/// the panic message and the hook's second field both carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestPanicOp {
+    /// The view's read and writes, before they are dispatched (`Engine::prepare_refresh`): the
+    /// round has taken its buffer out of the live version and done its lookups.
+    Refresh,
+    /// One chunk of the view's rows, on the inline (unsupervised) write loop of `Engine::refresh`.
+    /// With a `skip` of one or more this is the half-written chunk: the chunks before it landed.
+    Write,
+    /// The swap of a built version into readers (`Engine::finish_next`).
+    Swap,
+    /// The re-plan of the view (`Engine::replan_slot`).
+    Replan,
+    /// The streamed build of the view, in its own task (`build_task`).
+    Build,
+}
+
+impl TestPanicOp {
+    /// Every op, in the order their counters sit in a slot's array.
+    pub const ALL: [TestPanicOp; 5] = [
+        TestPanicOp::Refresh,
+        TestPanicOp::Write,
+        TestPanicOp::Swap,
+        TestPanicOp::Replan,
+        TestPanicOp::Build,
+    ];
+
+    /// The hook's spelling of this op, and the word its panic message names.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TestPanicOp::Refresh => "refresh",
+            TestPanicOp::Write => "write",
+            TestPanicOp::Swap => "swap",
+            TestPanicOp::Replan => "replan",
+            TestPanicOp::Build => "build",
+        }
+    }
+
+    /// The index of this op's counter pair in a slot's `test_panics`.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            TestPanicOp::Refresh => 0,
+            TestPanicOp::Write => 1,
+            TestPanicOp::Swap => 2,
+            TestPanicOp::Replan => 3,
+            TestPanicOp::Build => 4,
+        }
+    }
+
+    /// The op a hook's second field names, `None` for anything else.
+    fn parse(s: &str) -> Option<TestPanicOp> {
+        TestPanicOp::ALL.into_iter().find(|o| o.as_str() == s)
+    }
+}
+
+/// One armed `LAZYVIEW_TEST_PANIC_VIEW` hook: which view (a marker in its definition text, the
+/// convention of `LAZYVIEW_TEST_PLAN_DELAY`), which of its ops, and in which of that op's calls it
+/// fires. See [`Config::test_panic_view`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestPanic {
+    pub marker: String,
+    pub op: TestPanicOp,
+    /// Calls of this op to let through before the hook starts firing. `1` at [`TestPanicOp::Write`]
+    /// is the half-written chunk: the first chunk lands, the call for the next one panics.
+    pub skip: u32,
+    /// How many times the hook fires for one view's one op before it lets the rest through. `1` is
+    /// the case the boundary is for: the view fails once and recovers on the round after it.
+    pub fire: u32,
+}
+
+impl TestPanic {
+    /// Whether the hook fires on this call of the op: `calls` is how many times this op of this
+    /// view has been asked so far, `fired` how many of them the hook already panicked in. Pure, so
+    /// the rule a test's bounds are built from is a rule with a test of its own.
+    pub(crate) fn fires(&self, calls: u32, fired: u32) -> bool {
+        calls >= self.skip && fired < self.fire
+    }
+
+    /// `<marker>[:<op>[:<skip>[:<fire>]]]`, positional from the left. Unlike
+    /// `LAZYVIEW_TEST_PLAN_DELAY` this marker holds no `:`: the op's name and its two counts are
+    /// separated with the same character, and a marker that swallowed one would quietly arm no view
+    /// — which reads as a boundary that does not work.
+    fn parse(key: &str, v: &str) -> Result<TestPanic> {
+        let mut it = v.split(':').map(|s| s.trim());
+        let marker = it.next().unwrap_or("").to_string();
+        ensure!(!marker.is_empty(), "{key} needs a marker to name the view");
+        let op = match it.next() {
+            None => TestPanicOp::Refresh,
+            Some(s) => TestPanicOp::parse(s).with_context(|| {
+                format!(
+                    "{key}: {s} is not an op (the form is \
+                                  <marker>[:<op>[:<skip>[:<fire>]]], with <op> one of \
+                                  refresh|write|swap|replan|build)"
+                )
+            })?,
+        };
+        let count = |s: &str, what: &str| -> Result<u32> {
+            s.parse::<u32>()
+                .with_context(|| format!("{key}: {s} is not a {what}"))
+        };
+        let skip = match it.next() {
+            None => 0,
+            Some(s) => count(s, "skip count")?,
+        };
+        let fire = match it.next() {
+            None => 1,
+            Some(s) => count(s, "fire count")?,
+        };
+        ensure!(
+            it.next().is_none(),
+            "{key} has too many fields (the form is <marker>[:<op>[:<skip>[:<fire>]]])"
+        );
+        Ok(TestPanic {
+            marker,
+            op,
+            skip,
+            fire,
+        })
+    }
+}
+
 /// `min(4, max(1, cores / 4))`.
 pub fn default_cpu_workers() -> usize {
     let cores = std::thread::available_parallelism()
@@ -240,9 +627,16 @@ pub fn default_cpu_workers() -> usize {
 pub struct Config {
     pub dsn: String,
     /// The family the source DSN's scheme chose, once at `from_lookup`; read at connect.
-    /// A `postgres://` source is refused there until the enabling PR (see
-    /// [`crate::dialect::Family::from_source_dsn`]).
+    /// A `postgres://` source is refused there unless [`Config::test_pg_source`] is set (see
+    /// [`source_family_of`]).
     pub source_family: crate::dialect::Family,
+    /// Test hook `LAZYVIEW_TEST_PG_SOURCE=1`: a `postgres://` source DSN is accepted and runs as a
+    /// PostgreSQL source. Unset, such a DSN is refused as it always was.
+    pub test_pg_source: bool,
+    /// The publication a PostgreSQL source streams (default `lazyview`). lazyview never creates
+    /// or alters it. Read from the test hook `LAZYVIEW_TEST_PUBLICATION` while the source itself
+    /// is behind [`Config::test_pg_source`].
+    pub publication: String,
     /// Named target instances for materialized tables (`_lazyview.target`); NULL/absent target
     /// means the source instance.
     pub targets: BTreeMap<String, String>,
@@ -310,7 +704,7 @@ pub struct Config {
     /// start check whose answer does not come back on its own connection within this bound is a
     /// lost answer — an error to retry on a new connection, never a wait (the liveness probe of
     /// the old rule asks the server whether **it** answers, which a dead statement's connection
-    /// cannot influence; see `engine::connect::SourceConn::with_statement_deadline`).
+    /// cannot influence; see `engine::connect::RoleConn::with_statement_deadline`).
     pub target_timeout: Duration,
     /// `LAZYVIEW_TARGET_LOCK_WAIT_MS` (default [`DEFAULT_TARGET_LOCK_WAIT_MS`], floor 1000): the
     /// bound on one **row-lock wait** of a target write session (#416). A target whose rows another
@@ -347,6 +741,21 @@ pub struct Config {
     /// Test hook `LAZYVIEW_TEST_BUILD_DELAY=<marker>:<ms>`: a build of a definition whose text
     /// contains `marker` first sleeps that long, after it took its build slot.
     pub test_build_delay: Option<(String, Duration)>,
+    /// Test hook `LAZYVIEW_TEST_READ_CHECK_MISREAD=<marker>`: for a definition whose text contains
+    /// `marker`, the definition read check analyzes the CTE names with the opposite rule from the
+    /// server's text. #980 removed the real CTE-case misread, so this deliberately drives the
+    /// refusal path without changing the plan or the server's reading.
+    pub test_read_check_misread: Option<String>,
+    /// Test hook `LAZYVIEW_TEST_PANIC_VIEW=<marker>[:<op>[:<skip>[:<fire>]]]`: one op of a view
+    /// whose definition text contains `marker` reaches a `panic!`, the way the defect this engine
+    /// must survive does, INSIDE the op the per-view panic boundary wraps
+    /// (`Engine::view_panic`; `<op>` picks which one, see [`TestPanicOp`]). `skip` lets that many
+    /// calls of the op through first — at `write` it is the half-written chunk, the rows of the
+    /// chunks before it already on the target — and `fire` is how many calls panic before the view
+    /// is let through, so the test of recovery is "fails once, converges on the round after it".
+    /// A release build reads no hook at all (`TEST_HOOKS_ON`): the shipping binary has no panic in
+    /// it for a view to fall over.
+    pub test_panic_view: Option<TestPanic>,
     /// Test hook `LAZYVIEW_TEST_FLOOR_STALL_MS=<ms>`: the bound of the reported-position stall
     /// report (`Engine::report_floor_stall`, `FLOOR_STALL_WARN`) instead of 30 s, so a test can
     /// watch a stall mature — or prove that one never matures while a build holds the floor
@@ -489,7 +898,7 @@ pub struct Config {
     pub test_lock_dsn: Option<String>,
     /// Test hook `LAZYVIEW_TEST_LOCK_WAIT_S=<s>` (default 60): how long at most a session the
     /// engine opens waits for a table lock (`SET SESSION lock_wait_timeout`, the third statement
-    /// of `crate::target::source_session_setup`); a refresh blocked longer fails and is retried with backoff.
+    /// of `crate::target::session_setup`); a refresh blocked longer fails and is retried with backoff.
     pub lock_wait_s: u64,
     /// `LAZYVIEW_SWAP_LOCK_WAIT_S=<s>` (default 5): how long at most one try of the shadow
     /// swap waits for the view table's metadata lock (MySQL `lock_wait_timeout`, PostgreSQL
@@ -756,16 +1165,38 @@ impl Config {
         // build without hooks (a release build: readiness S-04) with the defaults those
         // variables have when unset. The name is the rule, so no hook can be missed here.
         let get = |k: &str| test_hook_get(TEST_HOOKS_ON, &get, k);
+        let num = |k: &str, d: u64| -> Result<u64> {
+            note_number_default(k, d);
+            match get(k) {
+                Some(v) => v
+                    .trim()
+                    .parse()
+                    .with_context(|| format!("{k} must be a number")),
+                None => Ok(d),
+            }
+        };
+        let flag = |k: &str, d: bool| -> Result<bool> {
+            note_bool_default(k, d);
+            match get(k).map(|v| v.trim().to_ascii_lowercase()) {
+                None => Ok(d),
+                Some(v) if ["1", "true", "yes", "on"].contains(&v.as_str()) => Ok(true),
+                Some(v) if ["0", "false", "no", "off"].contains(&v.as_str()) => Ok(false),
+                Some(v) => bail!("{k}: expected true/false, got {v}"),
+            }
+        };
+        let test_pg_source = flag("LAZYVIEW_TEST_PG_SOURCE", false)?;
         // Endpoints reached without TLS, named in a WARN at startup (see CleartextEndpoint).
         let mut cleartext: Vec<CleartextEndpoint> = Vec::new();
-        let dsn = connection(&get, "LAZYVIEW", false, Some(("source", &mut cleartext)))?.ok_or_else(|| {
+        let dsn = connection(&get, "LAZYVIEW", test_pg_source, Some(("source", &mut cleartext)))?.ok_or_else(|| {
             anyhow!("no database configured: set LAZYVIEW_HOST, LAZYVIEW_USER, LAZYVIEW_PASSWORD, LAZYVIEW_DATABASE (or LAZYVIEW_DSN=mysql://user:pass@host:3306/db)")
         })?;
-        // The DSN's scheme chooses the source's family once (a `postgres://` source is
-        // refused here with the "not supported yet" message; binlog::replica_opts stays
-        // the MySQL-only DSN parser).
-        let source_family = crate::dialect::Family::from_source_dsn(&dsn)?;
-        let instance_id = get("LAZYVIEW_INSTANCE_ID").unwrap_or_else(|| "default".into());
+        // The DSN's scheme chooses the source's family once; binlog::replica_opts stays the
+        // MySQL-only DSN parser.
+        let source_family = source_family_of(&dsn, test_pg_source)?;
+        let instance_id = get("LAZYVIEW_INSTANCE_ID").unwrap_or_else(|| {
+            note_default("LAZYVIEW_INSTANCE_ID", "string=default");
+            "default".into()
+        });
         // The telemetry gate, read once and here only: `crate::otel` is host-neutral code (H2) and
         // takes the resolved file as a parameter of `init`, so the same module serves lazy-wire-fire's
         // own value too. The gate opens the file and parses it, so anything that is not an existing
@@ -787,25 +1218,11 @@ impl Config {
         } else {
             None
         };
-        let num = |k: &str, d: u64| -> Result<u64> {
-            match get(k) {
-                Some(v) => v
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("{k} must be a number")),
-                None => Ok(d),
-            }
-        };
-        let flag = |k: &str, d: bool| -> Result<bool> {
-            match get(k).map(|v| v.trim().to_ascii_lowercase()) {
-                None => Ok(d),
-                Some(v) if ["1", "true", "yes", "on"].contains(&v.as_str()) => Ok(true),
-                Some(v) if ["0", "false", "no", "off"].contains(&v.as_str()) => Ok(false),
-                Some(v) => bail!("{k}: expected true/false, got {v}"),
-            }
-        };
         let start_mode = match get("LAZYVIEW_START_MODE").map(|v| v.to_ascii_lowercase()) {
-            None => StartMode::Resume,
+            None => {
+                note_default("LAZYVIEW_START_MODE", "enum=resume");
+                StartMode::Resume
+            }
             Some(v) => match v.as_str() {
                 "resume" => StartMode::Resume,
                 "rebuild" => StartMode::Rebuild,
@@ -815,7 +1232,10 @@ impl Config {
         };
         let on_missing_binlog =
             match get("LAZYVIEW_ON_MISSING_BINLOG").map(|v| v.to_ascii_lowercase()) {
-                None => MissingBinlog::Fail,
+                None => {
+                    note_default("LAZYVIEW_ON_MISSING_BINLOG", "enum=fail");
+                    MissingBinlog::Fail
+                }
                 Some(v) => match v.as_str() {
                     "fail" => MissingBinlog::Fail,
                     "rebuild" => MissingBinlog::Rebuild,
@@ -833,7 +1253,10 @@ impl Config {
         // repair arm, with `pause` (ruling 4's memory-safe interim default) the other arm.
         let lag_over_budget =
             match get("LAZYVIEW_LAG_OVER_BUDGET").map(|v| v.trim().to_ascii_lowercase()) {
-                None => LagOverBudget::default(),
+                None => {
+                    note_default("LAZYVIEW_LAG_OVER_BUDGET", "enum=pause");
+                    LagOverBudget::default()
+                }
                 Some(v) => match v.as_str() {
                     "" | "pause" => LagOverBudget::Pause,
                     "drop_refresh" => LagOverBudget::DropRefresh,
@@ -859,7 +1282,10 @@ impl Config {
                 .trim()
                 .parse()
                 .context("LAZYVIEW_SERVER_ID must be a number")?,
-            None => random_server_id(),
+            None => {
+                note_default("LAZYVIEW_SERVER_ID", "dynamic=random-server-id");
+                random_server_id()
+            }
         };
         if server_id == 0 {
             bail!("LAZYVIEW_SERVER_ID must not be 0");
@@ -870,7 +1296,10 @@ impl Config {
         }
         let supervisor_mode =
             match get("LAZYVIEW_SUPERVISOR").map(|v| v.trim().to_ascii_lowercase()) {
-                None => SupervisorMode::Adaptive,
+                None => {
+                    note_default("LAZYVIEW_SUPERVISOR", "enum=adaptive");
+                    SupervisorMode::Adaptive
+                }
                 Some(v) => match v.as_str() {
                     "" | "adaptive" => SupervisorMode::Adaptive,
                     "fixed" => SupervisorMode::Fixed,
@@ -959,11 +1388,10 @@ impl Config {
         // LAZYVIEW_DSN's. Unset ⇒ `dsn`, so a run without the hooks never leaves LAZYVIEW_DSN.
         let role_dsn_opt = |prefix: &str| -> Result<Option<String>> {
             // No cleartext warning for a test hook: those endpoints exist for the network tests.
-            let v = connection(&get, prefix, false, None)?;
+            let v = connection(&get, prefix, test_pg_source, None)?;
             if let Some(v) = &v {
-                // Same rule as the source DSN above: a role's DSN is a source DSN, so a
-                // `postgres://` one is refused here with the "not supported yet" message.
-                crate::dialect::Family::from_source_dsn(v)?;
+                // Same rule as the source DSN above: a role's DSN is a source DSN.
+                source_family_of(v, test_pg_source)?;
             }
             Ok(v)
         };
@@ -1036,6 +1464,14 @@ impl Config {
         Ok(Config {
             dsn,
             source_family,
+            test_pg_source,
+            publication: get("LAZYVIEW_TEST_PUBLICATION")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    note_default("LAZYVIEW_TEST_PUBLICATION", "string=lazyview");
+                    "lazyview".into()
+                }),
             targets,
             start_mode,
             sync: flag("LAZYVIEW_SYNC", true)?,
@@ -1067,6 +1503,11 @@ impl Config {
             plan_timeout: Duration::from_millis(num("LAZYVIEW_PLAN_TIMEOUT_MS", 10_000)?.max(1)),
             test_plan_delay: marker_delay("LAZYVIEW_TEST_PLAN_DELAY")?,
             test_build_delay: marker_delay("LAZYVIEW_TEST_BUILD_DELAY")?,
+            test_read_check_misread: get("LAZYVIEW_TEST_READ_CHECK_MISREAD")
+                .filter(|m| !m.is_empty()),
+            test_panic_view: get("LAZYVIEW_TEST_PANIC_VIEW")
+                .map(|v| TestPanic::parse("LAZYVIEW_TEST_PANIC_VIEW", &v))
+                .transpose()?,
             test_floor_stall_ms: Some(num("LAZYVIEW_TEST_FLOOR_STALL_MS", 0)?).filter(|&v| v > 0),
             test_build_hold_bytes,
             test_lag_hold_bytes,
@@ -1121,7 +1562,10 @@ impl Config {
             // (LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080); the container health check still works, it
             // probes its own loopback.
             health_addr: match get("LAZYVIEW_HEALTH_ADDR").map(|v| v.trim().to_string()) {
-                None => Some(([127, 0, 0, 1], 8080).into()),
+                None => {
+                    note_default("LAZYVIEW_HEALTH_ADDR", "string=127.0.0.1:8080");
+                    Some(default_health_addr())
+                }
                 Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => None,
                 Some(v) => Some(v.parse().with_context(|| {
                     format!("LAZYVIEW_HEALTH_ADDR must be host:port or off, got {v}")
@@ -1510,13 +1954,19 @@ fn assemble(
     };
     let db = part("DATABASE")
         .ok_or_else(|| anyhow!("{prefix}_DATABASE is required (the schema lazyview works in)"))?;
-    let user = part("USER").unwrap_or_else(|| "root".into());
+    let user = part("USER").unwrap_or_else(|| {
+        note_default(&format!("{prefix}_USER"), "string=root");
+        "root".into()
+    });
     let port: u16 = match part("PORT") {
         Some(p) => p
             .trim()
             .parse()
             .with_context(|| format!("{prefix}_PORT must be a port number"))?,
-        None => 3306,
+        None => {
+            note_default(&format!("{prefix}_PORT"), "number=3306");
+            3306
+        }
     };
     let auth = match password {
         Some(pw) => format!("{}:{}", encode(&user), encode(pw.expose())),
@@ -1674,6 +2124,53 @@ mod tests {
         .is_err());
     }
 
+    /// `LAZYVIEW_TEST_PG_SOURCE=1` lets a `postgres://` DSN through for the source and for the
+    /// metadata and lock roles (the endpoints `Engine::start` then opens by family); without the hook
+    /// every one of them is refused with the message it always had. A build without test hooks reads
+    /// neither the hook nor the role hooks: a `postgres://` source is refused there as before.
+    #[test]
+    fn the_pg_source_hook_admits_postgres_endpoints_and_only_it() {
+        let pg = "postgres://lv@pg:5432/app";
+        let refused = "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)";
+        for k in [
+            "LAZYVIEW_DSN",
+            "LAZYVIEW_TEST_META_DSN",
+            "LAZYVIEW_TEST_LOCK_DSN",
+        ] {
+            let mut pairs = vec![("LAZYVIEW_DSN", "mysql://lv@my:3306/app")];
+            pairs.retain(|(p, _)| *p != k);
+            pairs.push((k, pg));
+            assert_eq!(
+                cfg(&pairs).unwrap_err().to_string(),
+                refused,
+                "{k}, no hook"
+            );
+            pairs.push(("LAZYVIEW_TEST_PG_SOURCE", "1"));
+            let c = cfg(&pairs).unwrap_or_else(|e| panic!("{k} with the hook: {e:#}"));
+            assert!(c.test_pg_source);
+            let (got, family) = match k {
+                "LAZYVIEW_DSN" => (Some(c.dsn.clone()), crate::dialect::Family::Postgres),
+                "LAZYVIEW_TEST_META_DSN" => {
+                    (c.test_meta_dsn.clone(), crate::dialect::Family::Mysql)
+                }
+                _ => (c.test_lock_dsn.clone(), crate::dialect::Family::Mysql),
+            };
+            assert!(
+                got.as_deref().is_some_and(|d| d.starts_with(pg)),
+                "{k}: {got:?}"
+            );
+            assert_eq!(c.source_family, family, "{k}");
+        }
+        let m: HashMap<String, String> = [("LAZYVIEW_DSN", pg), ("LAZYVIEW_TEST_PG_SOURCE", "1")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let get = |key: &str| m.get(key).cloned();
+        let release =
+            Config::from_lookup_with_mem_read(|key| test_hook_get(false, &get, key), &mut |_| None);
+        assert_eq!(release.unwrap_err().to_string(), refused);
+    }
+
     /// The telemetry gate: `OTEL_CONFIG_FILE` is the switch *and* the config source. Unset, empty or
     /// whitespace-only is off, and off quietly; an existing readable regular file is on; anything
     /// else — a missing path, a directory — is off with the one `WARN` that names the variable and
@@ -1764,6 +2261,7 @@ mod tests {
         let c = cfg(&[("LAZYVIEW_DSN", "x")]).unwrap();
         assert_eq!(c.plan_timeout, Duration::from_secs(10));
         assert_eq!(c.test_plan_delay, None);
+        assert_eq!(c.test_read_check_misread, None);
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
         assert_eq!(c.swap_lock_wait_s, DEFAULT_SWAP_LOCK_WAIT_S);
         assert_eq!(
@@ -1788,6 +2286,7 @@ mod tests {
             ("LAZYVIEW_PLAN_TIMEOUT_MS", "1500"),
             ("LAZYVIEW_TEST_PLAN_DELAY", "/*slow:x*/:250"),
             ("LAZYVIEW_TEST_BUILD_DELAY", "/*long_build*/:20000"),
+            ("LAZYVIEW_TEST_READ_CHECK_MISREAD", "/*read_check_misread*/"),
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1700000"),
             ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "32"),
             ("LAZYVIEW_TEST_LAG_TARGET_BYTES", "24"),
@@ -1820,6 +2319,10 @@ mod tests {
             c.test_build_delay,
             Some(("/*long_build*/".to_string(), Duration::from_millis(20_000)))
         );
+        assert_eq!(
+            c.test_read_check_misread.as_deref(),
+            Some("/*read_check_misread*/")
+        );
         assert_eq!(c.test_build_hold_bytes, Some(1_700_000));
         assert_eq!(c.test_lag_hold_bytes, Some(32));
         // Every hook of the family, read through the one helper: a kind whose variable the shared
@@ -1846,6 +2349,73 @@ mod tests {
                 cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_BUILD_DELAY", bad)]).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    /// The hook that puts a `panic!` inside one view's op (see `Engine::test_panic`): the shape is
+    /// `<marker>[:<op>[:<skip>[:<fire>]]]`, every field but the marker optional, and the rule a
+    /// test's bounds are built from — which call of the op panics — is `TestPanic::fires`, checked
+    /// here rather than trusted from the test that reads it.
+    #[test]
+    fn the_panic_view_hook() {
+        let p = |v: &str| {
+            cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_PANIC_VIEW", v)])
+                .unwrap()
+                .test_panic_view
+        };
+        // The bare marker: the refresh op, no call let through, one call panics.
+        assert_eq!(
+            p("/*boom*/"),
+            Some(TestPanic {
+                marker: "/*boom*/".into(),
+                op: TestPanicOp::Refresh,
+                skip: 0,
+                fire: 1
+            })
+        );
+        assert_eq!(
+            p("/*boom*/:write:1:2"),
+            Some(TestPanic {
+                marker: "/*boom*/".into(),
+                op: TestPanicOp::Write,
+                skip: 1,
+                fire: 2
+            })
+        );
+        for bad in [
+            "",
+            ":refresh",
+            "/*boom*/:swapsh",
+            "/*boom*/:write:x",
+            "/*boom*/:write:1:1:1",
+        ] {
+            assert!(
+                cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_PANIC_VIEW", bad)]).is_err(),
+                "{bad}"
+            );
+        }
+        // The window a test writes its bounds from: `skip` calls pass, `fire` of the ones after
+        // them panic, and the calls after that run for real — which is what lets one engine both
+        // fail a view and recover it without a second start.
+        let t = TestPanic {
+            marker: "m".into(),
+            op: TestPanicOp::Refresh,
+            skip: 2,
+            fire: 2,
+        };
+        assert!(
+            !t.fires(0, 0) && !t.fires(1, 0),
+            "the calls before `skip` pass"
+        );
+        assert!(
+            t.fires(2, 0) && t.fires(3, 1),
+            "the `fire` calls after it panic"
+        );
+        assert!(!t.fires(4, 2), "and the view is let through after them");
+        // Every op is spellable, and the array order is the slot's counter order.
+        for (n, o) in TestPanicOp::ALL.into_iter().enumerate() {
+            assert_eq!(o.index(), n);
+            assert_eq!(TestPanicOp::parse(o.as_str()), Some(o));
         }
     }
 
@@ -1950,6 +2520,7 @@ mod tests {
             ("LAZYVIEW_DSN", dsn),
             ("LAZYVIEW_PLAN_TIMEOUT_MS", "1500"),
             ("LAZYVIEW_TEST_PLAN_DELAY", "/*slow:x*/:250"),
+            ("LAZYVIEW_TEST_READ_CHECK_MISREAD", "/*read_check_misread*/"),
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1700000"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_TEST_QUERY_DSN", "mysql://lv@other:3306/app"),
@@ -1964,6 +2535,7 @@ mod tests {
         );
         for hook in [
             "LAZYVIEW_TEST_PLAN_DELAY",
+            "LAZYVIEW_TEST_READ_CHECK_MISREAD",
             "LAZYVIEW_TEST_BUILD_HOLD_BYTES",
             "LAZYVIEW_TEST_LOCK_WAIT_S",
             "LAZYVIEW_TEST_QUERY_DSN",
@@ -1982,6 +2554,7 @@ mod tests {
         let c = Config::from_lookup_with_mem_read(|k| test_hook_get(false, &get, k), &mut |_| None)
             .unwrap();
         assert_eq!(c.test_plan_delay, None);
+        assert_eq!(c.test_read_check_misread, None);
         assert_eq!(c.test_build_hold_bytes, None);
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
         // Not `Some(dsn)`: an unset chaos hook is `None`, which is what lets `LAZYVIEW_READ_DSN`
@@ -2189,16 +2762,81 @@ mod tests {
                 "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)",
                 "{dsn}"
             );
+            // A role DSN is a source DSN: the same refusal.
+            let e = cfg(&[
+                ("LAZYVIEW_DSN", "mysql://a@b/d"),
+                ("LAZYVIEW_TEST_BINLOG_DSN", dsn),
+            ])
+            .unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)",
+                "{dsn}"
+            );
         }
+    }
+
+    /// `LAZYVIEW_TEST_PG_SOURCE=1` makes a `postgres://` source a PostgreSQL one; a build without
+    /// test hooks ignores the hook and refuses the DSN exactly as without it.
+    #[test]
+    fn the_pg_source_hook_accepts_a_postgres_source() {
+        let env: HashMap<String, String> = [
+            ("LAZYVIEW_DSN", "postgres://lv@pg:5432/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "1"),
+            ("LAZYVIEW_TEST_META_DSN", "mysql://lv@my:3306/app"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let get = |k: &str| env.get(k).cloned();
+        let c = Config::from_lookup(get).unwrap();
+        assert_eq!(c.source_family, crate::dialect::Family::Postgres);
+        assert!(c.test_pg_source);
+        assert_eq!(c.dsn, "postgres://lv@pg:5432/app");
+        assert_eq!(c.publication, "lazyview");
+        assert_eq!(c.test_meta_dsn.as_deref(), Some("mysql://lv@my:3306/app"));
+        // A MySQL source with the hook set stays MySQL.
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "mysql://lv@my/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "1"),
+        ])
+        .unwrap();
+        assert_eq!(c.source_family, crate::dialect::Family::Mysql);
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "postgresql://lv@pg/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "true"),
+            ("LAZYVIEW_TEST_PUBLICATION", " lv_pub "),
+        ])
+        .unwrap();
+        assert_eq!(c.publication, "lv_pub");
+        // With the hook a PostgreSQL source reaches the family's knob rule through `Config`.
+        let e = cfg(&[
+            ("LAZYVIEW_DSN", "postgres://lv@pg/app"),
+            ("LAZYVIEW_TEST_PG_SOURCE", "1"),
+            ("LAZYVIEW_ON_MISSING_BINLOG", "rebuild"),
+        ])
+        .unwrap_err();
+        assert!(
+            e.to_string().starts_with(
+                "LAZYVIEW_ON_MISSING_BINLOG=rebuild is not an option for a PostgreSQL source"
+            ),
+            "{e}"
+        );
+        let e = Config::from_lookup_with_mem_read(|k| test_hook_get(false, &get, k), &mut |_| None)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)"
+        );
     }
 
     /// PR S3c: `LAZYVIEW_ON_MISSING_BINLOG` is ONE knob for both sources, and the PostgreSQL family
     /// answers `fail` only.
     ///
     /// Pinned by the family rather than by a `postgres://` DSN, on purpose: until PR S5d-2 lifts the
-    /// `LAZYVIEW_DSN` refusal, `Config::from_lookup` cannot get as far as this check with a
-    /// PostgreSQL source (the DSN's scheme is refused upstream, and the last asserts below pin that
-    /// too). The rule must nevertheless exist before the lift and not be written again after it, so
+    /// `LAZYVIEW_DSN` refusal, `Config::from_lookup` gets as far as this check with a PostgreSQL
+    /// source only behind the test hook (the DSN's scheme is refused upstream without it, and the
+    /// last asserts below pin that too). The rule must nevertheless exist before the lift and not be written again after it, so
     /// it is a function of the family and the value, called from `from_lookup` the moment the value
     /// is parsed. What the test insists on:
     ///
