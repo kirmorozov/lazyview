@@ -183,6 +183,9 @@ pub struct Work {
     pub source_queries: u64,
     pub lookup_queries: u64,
     pub rows: Rows,
+    /// Lock conflicts the target answered on the refresh's writes (a lock wait at its bound, a
+    /// deadlock) that a retry on the same connection won (#1005, `supervisor::Outcome::lock_conflicts`).
+    pub lock_conflicts: u64,
 }
 
 impl Work {
@@ -191,6 +194,7 @@ impl Work {
         self.source_queries += o.source_queries;
         self.lookup_queries += o.lookup_queries;
         self.rows.add(&o.rows);
+        self.lock_conflicts += o.lock_conflicts;
     }
 }
 
@@ -620,6 +624,7 @@ impl ViewStats {
             builds: self.builds,
             source_queries: self.work.source_queries,
             lookup_queries: self.work.lookup_queries,
+            lock_conflicts_retried: self.work.lock_conflicts,
             flushes: self.refreshes,
             last_flush_unix: self.last_refresh_unix,
             refresh_failures: self.refresh_failures,
@@ -736,6 +741,13 @@ macro_rules! view_snapshot_fields {
                 series ("source_queries", "Source reads of the view's refreshes.", true);
             lookup_queries: u64, json "lookup_queries",
                 series ("lookup_queries", "Lookup queries of the view's refreshes.", true);
+            /// Lock conflicts the target answered on the view's writes — a lock wait that met
+            /// `LAZYVIEW_TARGET_LOCK_WAIT_MS` (MySQL 1205, PostgreSQL 55P03) or a deadlock (1213,
+            /// 40P01, 40001) — that the statement retry then won on the same connection (#1005).
+            /// Contention, not a fault: each is one INFO line at most (folded per minute); a write
+            /// whose retries are spent is the failed-write WARN instead and is not counted here.
+            lock_conflicts_retried: u64, json "lock_conflicts_retried",
+                series ("lock_conflicts_retried", "Lock conflicts the target answered on the view's writes (a lock wait at its bound, a deadlock) that a retry on the same connection won.", true);
             /// Refreshes of the view (flushes that refreshed it).
             flushes: u64, json "flushes",
                 series ("flushes", "Refreshes of the view.", true);

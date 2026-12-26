@@ -16,12 +16,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
+use futures_util::TryStreamExt;
 use mysql_async::{Conn, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::types::{private::BytesMut, Format, IsNull, ToSql, Type};
 use tokio_postgres::GenericClient;
 
-use crate::accumulate::{UnitChunk, UnitKind};
+use crate::accumulate::{UnitChunk, UnitKind, UnitSet};
 use crate::analyze::Presence;
 use crate::datum::{Datum, Key};
 use crate::metrics::{self, Metrics, PoolGauges};
@@ -226,7 +227,7 @@ pub(crate) fn unit_filter(
 fn filter_bind(
     chunk: &UnitChunk,
     cols: &[String],
-    _kinds: &[UnitKind],
+    kinds: &[UnitKind],
     types: &[&MvCol],
     first: usize,
 ) -> (String, Vec<Option<String>>) {
@@ -235,8 +236,18 @@ fn filter_bind(
         // column per position, so the two lists stay parallel here.
         let cols: Vec<String> = at.iter().map(|&u| cols[u].clone()).collect();
         let types: Vec<&MvCol> = at.iter().filter_map(|&u| types.get(u).copied()).collect();
-        return filter_bind(c, &cols, &[], &types, first);
+        return filter_bind_keys(c.keys_ref(), &cols, &[], &types, first);
     }
+    filter_bind_keys(chunk.keys_ref(), cols, kinds, types, first)
+}
+
+fn filter_bind_keys(
+    chunk: crate::accumulate::UnitChunkKeysRef<'_>,
+    cols: &[String],
+    _kinds: &[UnitKind],
+    types: &[&MvCol],
+    first: usize,
+) -> (String, Vec<Option<String>>) {
     if cols.is_empty() {
         // A view with no unit columns - the global aggregate, one unit: the whole table. An empty
         // column list would render `() IN (())`, a syntax error here, so the filter matches every
@@ -271,7 +282,7 @@ fn filter_bind(
             .collect()
     };
     let parts = match chunk {
-        UnitChunk::Ints(v) => {
+        crate::accumulate::UnitChunkKeysRef::Ints(v) => {
             let e = &exprs[0];
             let mut singles = Vec::new();
             let mut parts = Vec::new();
@@ -293,7 +304,7 @@ fn filter_bind(
             }
             parts // the runs are literals: no parameter, exactly as the MySQL form
         }
-        UnitChunk::Keys(keys) => {
+        crate::accumulate::UnitChunkKeysRef::Keys(keys) => {
             // A component that binds as NULL cannot sit in a row-value `IN` list (NULL equals
             // nothing there), so those keys go one by one. MySQL's partition adds the TIME and the
             // local-timestamp keys; PostgreSQL needs neither.
@@ -324,7 +335,6 @@ fn filter_bind(
             }
             parts
         }
-        UnitChunk::Partial(..) => unreachable!("rendered above"),
     };
     (or_join(parts), params)
 }
@@ -2195,11 +2205,14 @@ impl PgConn {
     /// family's SQL (`UNIX_TIMESTAMP`, `src/mv.rs:269-282`). Called by `supervisor::write_once`
     /// on the op's [`PgConn`] from the write pool (T5.1).
     /// Cost per call: one query; SQL/filter construction is O(layout.cols) plus O(chunk keys ×
-    /// unit columns) for `Some(chunk)`. The driver rows and rows-plus-output vectors allocate
-    /// O(rows × layout.cols) values, with optional text/Value allocations per cell; decoding is
-    /// O(rows × layout.cols) cell steps, plus the primary-key membership scan when present.
-    /// `Some(chunk)` bounds the filter keys by the chunk; `None` uses `WHERE TRUE` and has no row
-    /// bound.
+    /// unit columns) for `Some(chunk)`. Let `R_old` be the rows selected by that filter. The driver
+    /// rows and rows-plus-output vectors allocate O(R_old × layout.cols) values, with optional
+    /// text/Value allocations per cell; decoding is O(R_old × layout.cols) cell steps, plus the
+    /// primary-key membership scan when present. `Some(chunk)` bounds the filter keys and their
+    /// parameters by the chunk and `MAX_PARAMS`; `None` uses `WHERE TRUE` for the separate
+    /// whole-view fallback, where `R_old` is that fallback's source row count and no chunk bound is
+    /// claimed. The write retry therefore repeats only this operation's `R_old + R_new` input, not
+    /// another chunk or the event stream.
     pub(crate) async fn read_old(
         &self,
         schema: &str,
@@ -2268,6 +2281,15 @@ impl PgConn {
     /// No `@lv_tz` session dance (§0.10): the session is UTC from connect (T1.4). `began` is set
     /// where `write_diff` sets it. Called by `supervisor::write_once` on the op's own [`PgConn`]
     /// from the write pool (T5.1).
+    /// Cost per call: no query for an empty diff; otherwise each diff group is visited once and
+    /// its helpers issue only batches of that group. Inserts and deletes use `rows_per_insert`,
+    /// `MAX_PARAMS` and the row/byte batch limits; each move and each deferred write is one diff
+    /// item. `Parked` holds at most one deferred item per refused diff write. For `P` such items,
+    /// `flush_parked` has at most `P` passes and at most `P(P+1)/2` attempts: a pass with no write
+    /// returns its error, and every other pass removes at least one item. The allocations are the
+    /// layout/SQL strings, the current batch's parameters, and diff-sized sorting/deferred storage:
+    /// O(layout.cols + R_new + D) values, where `D` is the resulting diff size. No helper reads
+    /// another chunk or collects the target view.
     #[allow(clippy::too_many_arguments)] // write_tx: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub(crate) async fn write_tx(
         &mut self,
@@ -2392,19 +2414,22 @@ impl PgConn {
     /// back as `col::text` and [`cell_value`] decodes it, as in [`PgConn::read_old`], so the read
     /// needs no `with-*` type feature and the values are the ones `crate::mv` compares. One
     /// statement per chunk of a lookup, never per row. Cost per call: one SELECT DISTINCT query;
-    /// SQL/filter construction is O(layout.unit_pos) plus the supplied keys/names. The driver rows
-    /// and rows-plus-output vectors allocate O(rows × layout.unit_pos) values, with optional
-    /// text/Value allocations per cell; decoding is O(rows × layout.unit_pos) cell steps, plus the
-    /// primary-key membership scan when present. A Keys chunk bounds its filter keys by the chunk;
-    /// Presence has only its pinned value filter, and neither form caps the DISTINCT result rows
-    /// by a chunk. The SQL text, binds, driver rows and output are this read's allocations.
+    /// SQL/filter construction is O(layout.unit_pos) plus the supplied keys/names. `query_raw`
+    /// streams driver rows one at a time: transient decoding storage is O(layout.unit_pos) values
+    /// for the current row, plus its optional text/Value allocations, and each row is folded into
+    /// the returned `UnitSet` before the next row is requested. Thus neither an unchunked Presence
+    /// filter nor a Keys filter can accumulate a driver-row Vec or a second row-output Vec. The
+    /// `UnitSet` is the lookup's actual deduplicated result, not a retained driver/result buffer;
+    /// decoding work is O(rows × layout.unit_pos) cell steps, plus the primary-key membership scan
+    /// when present. A Keys chunk bounds its filter keys by the chunk; Presence has only its pinned
+    /// value filter, so the result set, rather than a hidden row collection, is the output bound.
     pub(crate) async fn read_materialized(
         &self,
         schema: &str,
         table: &str,
         layout: &Layout,
         filter: MvFilter<'_>,
-    ) -> Result<Vec<Vec<Value>>> {
+    ) -> Result<UnitSet> {
         let (cols, _) = unit_cols(layout, &layout.unit_pos);
         let list = cols
             .iter()
@@ -2424,16 +2449,18 @@ impl PgConn {
             quote_ident(table)
         );
         let params: Vec<Param> = bound.into_iter().map(Param).collect();
-        let binds = refs(&params);
-        let rows = self.client.query(sql.as_str(), &binds).await?;
+        // `query_raw` is a row stream, not the collecting `query` API. Each decoded row is folded
+        // into the lookup's set before the next driver row is requested; there is no driver Vec
+        // or row-output Vec whose size can grow with an unchunked Presence filter.
+        let mut rows = std::pin::pin!(self.client.query_raw(sql.as_str(), params).await?);
         // A unit column is NOT NULL exactly where the build put one (T3.2): what tells a NULL
         // that can only be the zero date from a real one (D5), as in `read_old`.
         let primary = matches!(
             unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
             Some((true, _))
         );
-        let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
+        let mut out = UnitSet::default();
+        while let Some(r) = rows.try_next().await? {
             let mut values = Vec::with_capacity(layout.unit_pos.len());
             for (i, &p) in layout.unit_pos.iter().enumerate() {
                 let nullable = !(primary && layout.unit_pos.contains(&p));
@@ -2443,7 +2470,7 @@ impl PgConn {
                 })?;
                 values.push(cell_value(value.as_deref(), column, nullable));
             }
-            out.push(values);
+            crate::target::insert_materialized_row(&mut out, values);
         }
         Ok(out)
     }
@@ -4409,11 +4436,9 @@ mod tests {
         assert!(p.is_empty(), "{p:?}");
 
         // A partial unit key constrains only its own positions.
-        let part = UnitChunk::Partial(
+        let part = UnitChunk::partial(
             vec![0],
-            Box::new(UnitChunk::Keys(
-                vec![vec![Datum::Int(5)].into_boxed_slice()],
-            )),
+            UnitChunk::Keys(vec![vec![Datum::Int(5)].into_boxed_slice()]),
         );
         let (f, p) = filter_bind(&part, &cols, &[], &types, 1);
         assert_eq!(f, "((\"_lv_u0\") = $1)");
@@ -6070,24 +6095,19 @@ mod live {
                 vec![vec!["5".to_string(), "x".to_string()]],
                 "{f}: the multiset converged to the one kept copy"
             );
-            let un = |rows: &Vec<Vec<Value>>| {
-                let mut v: Vec<String> = rows.iter().map(|r| txt(&r[0])).collect();
-                v.sort();
-                v
+            let un = |rows: &UnitSet, ids: &[i64]| {
+                rows.len() == ids.len() && ids.iter().all(|id| rows.contains(&[Datum::Int(*id)]))
             };
-            assert_eq!(
-                un(&by_keys),
-                ["1", "2"],
+            assert!(
+                un(&by_keys, &[1, 2]),
                 "{f}: DISTINCT units of the key chunk"
             );
-            assert_eq!(
-                un(&by_presence),
-                ["1", "3"],
+            assert!(
+                un(&by_presence, &[1, 3]),
                 "{f}: the presence column equals the key"
             );
-            assert_eq!(
-                un(&by_count),
-                ["1", "2", "3"],
+            assert!(
+                un(&by_count, &[1, 2, 3]),
                 "{f}: a counting presence marks `> 0`"
             );
         }

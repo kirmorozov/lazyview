@@ -7,7 +7,7 @@
 use anyhow::{bail, Result};
 use mysql_async::Value;
 
-use crate::accumulate::{UnitChunk, UnitKind};
+use crate::accumulate::{UnitChunk, UnitKind, UnitSet};
 use crate::analyze::quote_ident as q;
 use crate::analyze::Presence;
 use crate::datum::Datum;
@@ -466,16 +466,16 @@ impl Conn {
     /// The lookup paths' read of a materialized table (M-02's fourth arm): `SELECT DISTINCT`
     /// over the layout's unit columns, filtered by [`MvFilter`], as the values `crate::mv`
     /// compares. Dispatched once per statement; each family renders its own SQL, so the MySQL
-    /// quoting of a plan's own predicate never reaches a PostgreSQL target. One statement per
-    /// chunk of the lookup, never per row, and the allocation is the statement's own (the SQL
-    /// text and the rows): the same the MySQL arm already paid before this dispatch existed.
+    /// quoting of a plan's own predicate never reaches a PostgreSQL target. The driver result is
+    /// consumed as a stream and folded directly into the lookup's `UnitSet`: no driver-row or
+    /// row-vector collection is retained. One statement per chunk of the lookup, never per row.
     pub(crate) async fn read_materialized(
         &mut self,
         schema: &str,
         table: &str,
         layout: &Layout,
         filter: MvFilter<'_>,
-    ) -> Result<Vec<Vec<Value>>> {
+    ) -> Result<UnitSet> {
         match self {
             Conn::Mysql(c) => mysql::read_materialized(c, schema, table, layout, filter).await,
             Conn::Postgres(c) => c.read_materialized(schema, table, layout, filter).await,
@@ -649,6 +649,12 @@ pub(crate) fn layout_matches(kind: Kind, layout: &Layout, existing: &[(String, S
         Kind::Mysql => mysql::layout_matches(layout, existing),
         Kind::Postgres => postgres::layout_matches(layout, existing),
     }
+}
+
+/// Fold one decoded materialized row into the lookup's unit set. The row is consumed immediately;
+/// no second row-vector collection is needed by either target family.
+pub(crate) fn insert_materialized_row(out: &mut UnitSet, row: Vec<Value>) {
+    out.insert(row.into_iter().map(Datum::from_value).collect());
 }
 
 /// The lookup paths read a materialized table for the units its rows hold: a chunk of a lineage

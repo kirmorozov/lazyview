@@ -8,7 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, Value};
 
-use crate::accumulate::{UnitChunk, UnitKind};
+use crate::accumulate::{UnitChunk, UnitKind, UnitSet};
 use crate::analyze::quote_ident as q;
 use crate::mv::{Layout, MvCol, Upsert, WriteOpts, ROW_INDEX};
 use crate::supervisor::{Timeout, CONNECT_TIMEOUT, FENCE_WAIT};
@@ -374,15 +374,15 @@ pub(crate) fn layout_matches(layout: &Layout, existing: &[(String, String)]) -> 
 /// The lookup paths' read of the materialized table (the MySQL arm of
 /// [`crate::target::Conn::read_materialized`]): the unit columns of the rows a chunk of keys (or
 /// a pinned cascade child's presence column) selects. One statement per chunk of a lookup, never
-/// per row; the SQL text and the returned rows are the only allocation, the ones this read cost
-/// before the family dispatch existed.
+/// per row. The open result set is consumed row by row and folded into the returned `UnitSet`;
+/// neither a driver-row vector nor a second row-vector output is retained.
 pub(crate) async fn read_materialized(
     conn: &mut Conn,
     schema: &str,
     table: &str,
     layout: &Layout,
     filter: MvFilter<'_>,
-) -> Result<Vec<Vec<Value>>> {
+) -> Result<UnitSet> {
     let list = layout.unit_cols().join(", ");
     let (f, params) = match filter {
         MvFilter::Keys { chunk, cols } => {
@@ -396,10 +396,14 @@ pub(crate) async fn read_materialized(
         q(schema),
         q(table)
     );
-    let rows: Vec<mysql_async::Row> = conn.exec(sql, params).await?;
+    let mut rows = conn.exec_iter(sql, params).await?;
+    let mut out = UnitSet::default();
     // `Row::unwrap` as `crate::mv::read_old` does: a row of a `SELECT DISTINCT` of the layout's
     // own columns has no value that fails to convert.
-    Ok(rows.into_iter().map(|r| r.unwrap()).collect())
+    while let Some(r) = rows.next().await? {
+        crate::target::insert_materialized_row(&mut out, r.unwrap());
+    }
+    Ok(out)
 }
 
 /// Creates the shadow table with an ownership marker (see [`crate::target::marker`]) as the
