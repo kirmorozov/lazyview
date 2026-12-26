@@ -250,6 +250,9 @@ fn plan_block_impl(
     // Full rebuilds run the statement exactly as written (ORDER BY matters with LIMIT).
     let full_select = full_select_sql(def, default_schema, tables)?;
     let has_limit = def.query.limit_clause.is_some() || def.query.fetch.is_some();
+    // A source-DDL re-plan of an affected view is rare and computes this proof once per re-plan,
+    // never per row event: O(SELECT expressions + candidate keys), no query, no rows read, and
+    // only the small alternatives Vec is retained.
     let proof = RefCell::new(ProofState {
         distinct_outputs: if shape.was_distinct {
             distinct_output_count(&def.query, default_schema, tables, def.names)
