@@ -1091,6 +1091,7 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
             &mut sink,
         )
         .await?;
+        drop(sink);
         // New rows: the current rows that contain them.
         let (f, p) = chunk.filter(&k.exprs);
         let rows = r.source(plan.key_lookup_sql(&f), p).await?;
