@@ -699,7 +699,11 @@ impl BufferedCtx {
     /// ([`BufferedCtx::shadow_in_window`], asked on the loop that owns the slots) and a `Some`
     /// here is an internal error: reading the shadow from the first target that answers would
     /// then be a quiet wrong answer, which is the one outcome this function must not have.
-    async fn shadow_read(&mut self, filter: MvFilter<'_>) -> Result<UnitSet> {
+    async fn shadow_read(
+        &mut self,
+        filter: MvFilter<'_>,
+        sink: &mut target::MaterializedSink<'_>,
+    ) -> Result<usize> {
         if self.shadow_in_window {
             Metrics::add(&self.metrics.shadow_reads_in_window, 1);
             bail!(
@@ -734,14 +738,12 @@ impl BufferedCtx {
             let timeout = self.target_timeout;
             let ts = self.targets[k].schema.clone();
             let name = self.targets[k].name.clone();
-            let mut out = UnitSet::default();
             let mut handed = false;
             let r = match &mut self.targets[k].conn {
                 Some(c) => {
                     let mut target_sink = |batch: UnitSet| {
                         handed = true;
-                        out.extend(batch);
-                        Ok::<(), anyhow::Error>(())
+                        sink(batch)
                     };
                     match tokio::time::timeout(
                         timeout,
@@ -764,7 +766,7 @@ impl BufferedCtx {
                 None => unreachable!("checked above"),
             };
             match r {
-                Ok(_) => return Ok(out),
+                Ok(n) => return Ok(n),
                 Err(e) if handed => {
                     return Err(
                         e.context(format!("reading the materialized table on target {name}"))
@@ -805,8 +807,9 @@ impl Reads for BufferedCtx {
         _targets: &'a [String],
         _table: &'a str,
         filter: MvFilter<'a>,
+        sink: &'a mut target::MaterializedSink<'a>,
     ) -> MvFut<'a> {
-        Box::pin(self.shadow_read(filter))
+        Box::pin(self.shadow_read(filter, sink))
     }
 
     /// One statement on the run's source session: the instance's counter for the dashboard,
