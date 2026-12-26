@@ -2898,12 +2898,15 @@ impl Engine {
                 // The other pins add at most four per slot (stale_since, since, building_floor
                 // and dedup.pinned: one map get, exec.rs:975-979, then an O(1) slot lookup,
                 // dedup/mod.rs:472-476,1142-1150). There is no SQL query. With P pin visits
-                // (P <= 4V + sum_v G_v), at most P+V+4 Position clones are made, each one
-                // file-name String: P in lower_pos, at most V in dedup.pinned, and three fixed
-                // copies (read, pending_floors_of's initial floor, applied()); views_applied's
-                // raise copies into the position it holds (Position::clone_from reuses the
-                // buffer: no allocation once it holds one). No collection is allocated; the
-                // final bool take/OR has no query or allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
+                // (P <= 4V + sum_v G_v), the walk makes O(V + sum_v G_v) Position compares.
+                // pending_floors_of copies the boundary once into its result and lower_pos lowers
+                // into that existing Position with clone_from, so an improving pin does not make a
+                // fresh Position or file-name allocation once the result has sufficient capacity
+                // (a first value or a longer file name can allocate). At most V owned positions can
+                // also come from dedup.pinned; read, the initial floor and applied() are three fixed
+                // copies. views_applied's raise copies into the position it holds
+                // (Position::clone_from reuses the buffer: no allocation once it holds one). No
+                // collection is allocated; the final bool take/OR has no query or allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
                 // O(K*(1+A+sum_v(...))) scan, the optional lost-table scan and this boundary
                 // work; an affected DDL adds the nested product and the per-todo work above.
                 // Per transaction (COMMIT/XID) the boundary work is O(sum_v (A_v + G_v + 4))

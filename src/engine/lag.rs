@@ -348,10 +348,16 @@ pub(super) fn source_was_away(slots: &mut [Slot], away: Duration, now: Instant) 
     }
 }
 
-/// Lowers `floor` to `p` when that is a known position older than it.
+/// Lowers `floor` to `p` when that is a known position older than it. The copy goes into the
+existing floor with `clone_from`: its file-name `String` keeps its allocation when it has capacity,
+so lowering pins do not allocate a fresh `Position` in steady state.
 pub(super) fn lower_pos(floor: &mut Position, p: Option<&Position>) {
-    if let Some(p) = p.filter(|p| !p.file.is_empty() && **p < *floor) {
-        *floor = p.clone();
+    if let Some(p) = p.filter(|p| !p.file.is_empty()) {
+        #[cfg(test)]
+        crate::metrics::work::position_compare();
+        if **p < *floor {
+            floor.clone_from(p);
+        }
     }
 }
 
@@ -1111,6 +1117,9 @@ pub(super) fn pending_floor_of<'a>(
 /// Cost: one walk of [`floor_pins_of`] (its bound, `held == false` from `after_boundary`: no
 /// lookback), one boundary copy (the initial floor, as [`pending_floor_of`] makes), and per visited
 /// pin one compare: `lower_pos` for the engine's pins, a borrowed minimum for the ones it leaves out.
+/// There are O(V + sum_v G_v) Position compares. Each lowering copies into the existing floor with
+/// `clone_from`, reusing its file-name capacity; once that capacity is sufficient these copies make
+/// no allocation (the first value or a longer file name can still allocate).
 pub(super) fn pending_floors_of<'a>(
     boundary: &Position,
     slots: &'a [Slot],
@@ -1118,16 +1127,28 @@ pub(super) fn pending_floors_of<'a>(
     held: bool,
 ) -> (Position, Option<Cow<'a, Position>>) {
     let mut floor = boundary.clone();
+    let left_out = pending_floors_into(&mut floor, slots, pinned, held);
+    (floor, left_out)
+}
+
+/// The same walk into an existing floor. Keeping the walk separate from the owned result lets the
+/// steady-state boundary path reuse the floor's file-name buffer; the wrapper above makes that one
+/// initial owned copy.
+fn pending_floors_into<'a>(
+    floor: &mut Position,
+    slots: &'a [Slot],
+    pinned: impl FnMut(u64) -> Option<Cow<'a, Position>>,
+    held: bool,
+) -> Option<Cow<'a, Position>> {
     let mut left_out: Option<Cow<'a, Position>> = None;
     floor_pins_of(slots, pinned, held, |_, p, engine| {
         if engine {
-            lower_pos(&mut floor, Some(p.as_ref()));
+            lower_pos(floor, Some(p.as_ref()));
         } else if left_out.as_ref().is_none_or(|o| p.as_ref() < o.as_ref()) {
             left_out = Some(p);
         }
     });
-    let left_out = left_out.filter(|o| o.as_ref() < &floor);
-    (floor, left_out)
+    left_out.filter(|o| o.as_ref() < &*floor)
 }
 
 /// The replay position of the oldest change the view of `s` does not have in its table yet: the
@@ -4514,6 +4535,63 @@ pub(super) mod tests {
             pending_floor_of(&boundary, &slots, |_| None, false),
             boundary
         );
+    }
+
+    /// The boundary walk's lowering comparisons grow with the number of pins, while lowering into
+    /// an already warmed floor makes no allocation. The wrapper's initial owned boundary copy is
+    /// setup here; the measured call is the same walk used by `pending_floors_of`.
+    #[test]
+    fn boundary_lowering_work_at_two_pin_counts() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let boundary = pos("binlog.000009", 500_000);
+        let mut measured = [(0usize, 0usize); 2];
+
+        for (i, pins) in [4usize, 64].into_iter().enumerate() {
+            let mut version = live(&p, false, None);
+            version.lag = (0..pins)
+                .map(|n| {
+                    (
+                        format!("t{n:03}"),
+                        lag(("binlog.000001", 400_000 - n as u64), false),
+                    )
+                })
+                .collect();
+            let slots = [slot(Some(version), None)];
+            let mut floor = boundary.clone();
+            floor.file.reserve(128);
+
+            // Build the capacity and exercise the first-call path outside the counted window.
+            assert!(pending_floors_into(&mut floor, &slots, |_| None, false).is_none());
+            floor.clone_from(&boundary);
+            crate::metrics::work::take_position_compares();
+
+            let (left_out, allocations) = crate::alloc_measure::count(|| {
+                std::hint::black_box(pending_floors_into(
+                    &mut floor,
+                    &slots,
+                    |_| None,
+                    false,
+                ))
+            });
+            let compares = crate::metrics::work::take_position_compares();
+            measured[i] = (compares as usize, allocations);
+            assert!(left_out.is_none());
+            assert_eq!(compares, pins as u64, "one compare per pin at {pins}");
+            assert_eq!(allocations, 0, "the warmed floor allocates at {pins} pins");
+            assert_eq!(
+                floor,
+                pos("binlog.000001", 400_000 - (pins - 1) as u64),
+                "the lowest pin wins at {pins}"
+            );
+            println!("pins={pins}: compares={compares} allocations={allocations}");
+        }
+
+        assert!(
+            measured[0].0 < measured[1].0,
+            "compares must grow with pins: {measured:?}"
+        );
+        assert_eq!(measured[0].1, 0);
+        assert_eq!(measured[1].1, 0);
     }
 
     /// The engine's floor (the saved and the reported position, and the stall witness) leaves out
