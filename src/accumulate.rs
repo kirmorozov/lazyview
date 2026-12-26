@@ -5322,9 +5322,17 @@ mod tests {
         }
     }
 
-    /// The key filter of a flush (once per chunk, never per event) writes the same text and
-    /// parameters as before its leaves became the dialect's, with no more allocations: counted on
-    /// this thread for plain, JSON, NULL, TIME and TIMESTAMP keys of one and of three columns.
+    /// The key filter writes the same text and parameters as before its leaves became the
+    /// dialect's. Cost (guard R3): the flush's chunk read calls `filter_typed` once per chunk
+    /// (`src/engine/refresh.rs:1551` -> `src/mv.rs:1525`); the pre-existing `move_rows_exact`
+    /// caller runs it once per moved row with `UnitChunk::Keys(vec![unit])` (`src/mv.rs:2906`).
+    /// That one-key call does
+    /// O(unit columns) of work, allocating the returned filter SQL `String` and bind `Vec`. They
+    /// ride on the one `UPDATE` already sent for the moved row (`src/mv.rs:2914`), with no extra
+    /// query. The allocation test below calls `filter_typed` directly on constructed chunks, so it
+    /// measures the flush/chunk form, not the per-moved-row call. On this thread it checks plain,
+    /// JSON, NULL, TIME and TIMESTAMP keys of one and of three columns for the same text and
+    /// parameters and no more allocations than before.
     #[test]
     fn key_filter_allocates_no_more_than_before() {
         let one = |i: i64| -> Key { vec![Datum::Int(i)].into() };
