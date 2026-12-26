@@ -105,8 +105,8 @@ impl Engine {
         targets: Vec<String>,
         kind: BuildKind,
     ) {
-        // A terminally panicking view has no automatic build to start. Non-retry definition and
-        // rebuild requests clear the episode before they reach this function.
+        // A panicking view has no automatic build to start. An explicit definition change or
+        // operator rebuild clears the halt before this function is reached.
         if self.panic_halted(idx) {
             return;
         }
@@ -2465,8 +2465,8 @@ pub(super) async fn swap_task(
                 failed.push((t, e));
             }
             Err(e) if crate::engine::panic_parts(&e).is_some() => {
-                // Keep the typed panic in the report so a wholly failed swap reaches the bounded
-                // view funnel instead of becoming a generic 'no target to swap in' error.
+                // Keep the typed panic in the report so a wholly failed swap reaches the halt
+                // funnel instead of becoming a generic 'no target to swap in' error.
                 warn!(view = %name, target = %t, "swap panicked: {e:#}");
                 failed.push((t, e));
             }

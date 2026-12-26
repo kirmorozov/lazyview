@@ -601,10 +601,9 @@ struct Slot {
     /// owes this view a whole read. It is engine memory only — a restart sweeps from the start.
     sweep: Option<Box<sweep::Sweep>>,
     error: Option<String>,
-    /// The consecutive identical caught-panic signature and its count. A successful rebuild does
-    /// not clear it: the operation that panicked has not yet answered successfully. A healthy live
-    /// refresh, or a non-retry definition/rebuild request, starts a new episode.
-    panic_streak: Option<(String, u32)>,
+    /// A caught panic halted this view. Its routes and automatic work stay suppressed until an
+    /// explicit definition change or operator rebuild starts a new version.
+    panic_halt: bool,
     /// (name, target) tables to drop once `next` is swapped in.
     retired: Vec<(String, String)>,
     /// When the last full rebuild of this view started (LAZYVIEW_FULL_REFRESH_MS cadence).

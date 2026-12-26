@@ -116,8 +116,8 @@ pub(super) fn answer_refusal(
 impl Engine {
     pub(super) fn rebuild_routes(&mut self) {
         // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
-        // A terminally panicking view is omitted until an explicit rebuild clears that episode;
-        // otherwise its error row would keep receiving events and due jobs without a rebuild.
+        // A panicking view is omitted until an explicit rebuild clears the halt; otherwise its
+        // error row would keep receiving events and due jobs without a rebuild.
         let live: Vec<(u64, Arc<ViewPlan>)> = self
             .slots
             .iter()
@@ -165,7 +165,10 @@ impl Engine {
                     .as_ref()
                     .filter(|l| !l.frozen && !self.panic_halted(si))
                     .map(|l| (false, &l.plan)),
-                s.next.as_ref().map(|n| (true, &n.plan)),
+                s.next
+                    .as_ref()
+                    .filter(|_| !self.panic_halted(si))
+                    .map(|n| (true, &n.plan)),
             ];
             for (next, plan) in versions.into_iter().flatten() {
                 let on_core = !next
@@ -186,7 +189,10 @@ impl Engine {
                     }
                     continue;
                 }
-                if !next && !self.dedup.is_refused(s.def_id) && self.dedup.entry(s.def_id).is_some()
+                if !next
+                    && !self.panic_halted(si)
+                    && !self.dedup.is_refused(s.def_id)
+                    && self.dedup.entry(s.def_id).is_some()
                 {
                     // The executor takes the rows while the core still runs the old plan (a
                     // re-plan waits for the queue to drain): the version's cascade cache went

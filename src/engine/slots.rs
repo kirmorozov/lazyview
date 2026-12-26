@@ -167,7 +167,7 @@ impl Engine {
                             self.slots[idx].rebuild_ack = Some(d.rebuild);
                             // Also plans a definition again whose planning timed out. An explicit
                             // operator rebuild is a new panic episode; automatic non-retry re-plans
-                            // do not clear a terminal panic halt.
+                            // do not clear a panic halt.
                             self.slots[idx].plan_timed_out = None;
                             self.clear_panic_halt(id);
                             self.schedule_replan(id, false, false);
@@ -175,8 +175,8 @@ impl Engine {
                         continue;
                     }
                     // A changed definition is a new episode, even though the slot id stays the
-                    // same; a terminally panicking old definition must not block its replacement.
-                    self.slots[idx].panic_streak = None;
+                    // same; a halted old definition must not block its replacement.
+                    self.slots[idx].panic_halt = false;
                     idx
                 }
                 None => self.new_slot(d),
@@ -433,7 +433,7 @@ pub(super) mod tests {
             live,
             next,
             error: None,
-            panic_streak: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,

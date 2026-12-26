@@ -473,32 +473,6 @@ impl Engine {
         } else {
             Duration::ZERO
         };
-        self.queue_replan(def_id, freeze, retry, delay, since);
-    }
-
-    /// Queue the retry of a caught panic without consuming the ordinary build-failure counter.
-    /// A successful rebuild clears that counter, but it does not clear the panic streak; using the
-    /// streak here keeps both the bound and the exponential backoff across those rebuilds.
-    pub(super) fn schedule_panic_replan(&mut self, def_id: u64, freeze: bool, attempt: u32) {
-        let delay = supervisor::backoff(
-            attempt,
-            Duration::from_secs(1),
-            Duration::from_secs(300),
-            false,
-        );
-        let since = self.boundary.to_position();
-        self.queue_replan(def_id, freeze, true, delay, &since);
-    }
-
-    /// The common queue operation for ordinary and panic retries.
-    fn queue_replan(
-        &mut self,
-        def_id: u64,
-        freeze: bool,
-        retry: bool,
-        delay: Duration,
-        since: &Position,
-    ) {
         let due = Instant::now() + delay;
         let e = self.replan.entry(def_id).or_insert((due, freeze));
         e.0 = e.0.min(due);
@@ -726,16 +700,16 @@ impl Engine {
     }
 
     pub(super) async fn replan_slot(&mut self, i: usize, freeze: bool) -> Result<()> {
-        // A terminal panic episode has no automatic re-plan left. An explicit operator rebuild
-        // clears the episode before scheduling this call; an automatic non-retry re-plan must not
-        // keep planning (or panic again) behind the error row.
+        // A panic halt has no automatic re-plan left. Only an explicit operator rebuild (or a
+        // changed definition) clears the episode before scheduling this call; an automatic
+        // non-retry re-plan must not keep planning behind the error row.
         if self.panic_halted(i) {
             return Ok(());
         }
         // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:replan` hook: the view's re-plan is the op that
         // retries it after a caught panic, so a panic inside the planner or the build it starts is
-        // the case that must not end the run — and must not leave the view without a next try
-        // either, which is what `view_panic`'s `schedule_replan` answers.
+        // the case that must not end the run. The panic funnel halts this view and leaves its
+        // recovery to the documented operator rebuild.
         self.test_panic(i, crate::config::TestPanicOp::Replan);
         let (def, targets, id) = {
             let s = &self.slots[i];
@@ -782,7 +756,7 @@ impl Engine {
             }
             Err(e) if crate::engine::panic_parts(&e).is_some() => {
                 // A planner-thread panic is the same untrusted view state as a panic caught by
-                // view_op. Route it through the bounded funnel instead of the ordinary infinite
+                // view_op. Route it through the halt funnel instead of the ordinary infinite
                 // re-plan retry; initial planning still uses plan_failed and keeps its old text.
                 self.view_panic(i, &e).await;
             }
