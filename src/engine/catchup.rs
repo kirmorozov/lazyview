@@ -220,6 +220,7 @@ impl Engine {
     /// session, so it stays dialled for every later refresh of that target: a catch-up never
     /// pays it per event. A target this cannot dial goes to the run as one it failed on
     /// ([`BufferedCtx::dial_failed`]), the way `prepare_refresh` failed an unreachable target.
+    #[allow(clippy::too_many_arguments)] // start_buffered: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
     pub(super) async fn start_buffered(
         &mut self,
         i: usize,

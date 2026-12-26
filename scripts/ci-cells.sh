@@ -496,6 +496,9 @@ src/coord.rs                             base lts slow chaos2 cluster soak pg
 src/mem.rs                               base lts slow chaos2 soak pg
 src/config.rs                            base lts slow cluster soak pg e2e
 src/main.rs                              base lts e2e
+src/cli.rs                               base lts e2e
+# The outer-interface contract is a no-server lib and unit-job check.
+src/interface.rs                         base
 # what the soak and the health suite read
 src/health/*                             base lts slow soak
 src/metrics.rs                           base lts slow soak
@@ -927,6 +930,7 @@ failover_source     *                                               cells cluste
 read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 public_surface      *                                               base
+interface_contract  *                                               base
 json_table          json_table_subquery_tracks_its_argument_table     cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall

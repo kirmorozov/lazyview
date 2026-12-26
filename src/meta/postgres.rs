@@ -152,10 +152,10 @@ pub(crate) fn create_status(schema: &str) -> String {
 pub(crate) fn create_overview(schema: &str, defs_schema: &str) -> String {
     format!(
         "CREATE OR REPLACE VIEW {} AS
-SELECT d.\"id\", COALESCE(d.\"name\", s.\"name\", '#' || d.\"id\"::pg_catalog.text) AS \"name\", s.\"target\", d.\"enabled\", s.\"state\", s.\"mode\",
-       s.\"detail\", s.\"route\", s.\"access\", s.\"last_error\", s.\"failed_indexes\", s.\"refreshed_at\", d.\"updated_at\" AS \"definition_updated_at\", d.\"definition\"
+SELECT {}
 FROM {} d LEFT JOIN {} s ON s.\"definition_id\" = d.\"id\"",
         qname(schema, OVERVIEW),
+        super::overview_select_list_postgres(),
         qname(defs_schema, DEFS),
         qname(schema, STATE)
     )
@@ -166,7 +166,7 @@ FROM {} d LEFT JOIN {} s ON s.\"definition_id\" = d.\"id\"",
 /// family's setup run migrated a table, it ends with the same columns. PostgreSQL
 /// needs no `AFTER` positions — the `CREATE_*` renderings fix the order for fresh
 /// tables, and column order carries no meaning in this family.
-const MIGRATIONS: &[(&str, &str, &str)] = &[
+pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
     (DEFS, "name", "VARCHAR(64)"),
     (DEFS, "targets", "VARCHAR(255)"),
     (DEFS, "statements", "TEXT"),

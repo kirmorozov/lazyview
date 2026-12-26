@@ -45,6 +45,16 @@ planned names.
   All of them are columns the setup run adds and the operations run requires: run `lazyview setup`
   once before starting the v0.2 service, or the operations run refuses to start (`SetupRequired`, exit
   `2`) naming the missing column (`MIGRATIONS`, `REQUIRED` and `verify`, [`src/meta.rs`](../src/meta.rs)).
+* `_lazyview_overview` (the convenience view `lazyview setup` creates) gains only `failed_indexes`
+  from `_lazyview_state` over v0.1.0; `route` and `access` were already present. Its output columns,
+  in the order in `create_overview`, are `id`, `name`, `target`, `enabled`, `state`, `mode`, `detail`,
+  `route`, `access`, `last_error`, `failed_indexes`, `refreshed_at`, `definition_updated_at`,
+  `definition` ([`create_overview`](../src/meta.rs)). `route` holds the view's maintenance route
+  (`viewplan` means refreshed through the view plan rather than per-table keys), and `access` holds
+  the access-plan text naming the occurrence or cascade and why
+  ([troubleshooting](operations.md#troubleshooting)). Read lazyview's metadata tables by column
+  name, not by their physical column order; setup adds
+  missing columns additively, and not every migration uses `AFTER` ([`MIGRATIONS`](../src/meta.rs)).
 * `last_error` is `MEDIUMTEXT` where v0.1 had `TEXT`, and that is a fix rather than a nicety
   ([#600](https://github.com/kirmorozov/lazyview/issues/600),
   [#347](https://github.com/kirmorozov/lazyview/issues/347)): these servers keep the first 65,535 bytes
