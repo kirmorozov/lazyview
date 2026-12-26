@@ -232,11 +232,54 @@ pub enum UnitChunk {
     Ints(Vec<i64>),
     Keys(Vec<Key>),
     /// Keys of some unit positions only (ascending): the chunk is every unit matching one.
-    Partial(Vec<usize>, Box<UnitChunk>),
+    /// The positions are shared by all chunks of one partial set; the inner keys are non-partial,
+    /// so a chunk moves on the stack instead of cloning the positions or boxing the inner chunk.
+    Partial(Arc<Vec<usize>>, UnitChunkKeys),
     /// A UNION ALL branch scope. `None` means every row of that branch; `Some` scopes the inner
     /// unit chunk as well. The predicate is rendered as a literal branch number, so it needs no
     /// parameter and works unchanged on MySQL and PostgreSQL targets.
     Branch(usize, Option<Box<UnitChunk>>),
+}
+
+/// The keys of a non-partial chunk. Keeping this enum non-recursive is what lets a partial chunk
+/// carry its inner keys by value: `UnitChunk::Partial` needs no `Box` (or another allocation).
+#[derive(Debug, Clone)]
+pub enum UnitChunkKeys {
+    /// Sorted ascending.
+    Ints(Vec<i64>),
+    Keys(Vec<Key>),
+}
+
+/// A borrowed view of either non-partial representation, for the shared filter and carry-over
+/// implementations. It borrows the vectors; it never clones them.
+#[derive(Clone, Copy)]
+pub(crate) enum UnitChunkKeysRef<'a> {
+    Ints(&'a [i64]),
+    Keys(&'a [Key]),
+}
+
+impl From<UnitChunkKeys> for UnitChunk {
+    fn from(c: UnitChunkKeys) -> UnitChunk {
+        match c {
+            UnitChunkKeys::Ints(v) => UnitChunk::Ints(v),
+            UnitChunkKeys::Keys(v) => UnitChunk::Keys(v),
+        }
+    }
+}
+
+impl From<UnitChunk> for UnitChunkKeys {
+    fn from(c: UnitChunk) -> UnitChunkKeys {
+        match c {
+            UnitChunk::Ints(v) => UnitChunkKeys::Ints(v),
+            UnitChunk::Keys(v) => UnitChunkKeys::Keys(v),
+            UnitChunk::Partial(..) => {
+                unreachable!("a partial chunk cannot be nested inside another partial chunk")
+            }
+            UnitChunk::Branch(..) => {
+                unreachable!("a branch chunk cannot be converted to non-partial keys")
+            }
+        }
+    }
 }
 
 /// How a unit column's keys must be bound in a filter (see [`UnitChunk::filter_typed`]).
@@ -264,6 +307,24 @@ impl UnitChunk {
         Some(UnitChunk::Branch(branch, chunk.map(Box::new)))
     }
 
+    /// Builds a partial chunk, sharing no mutable state: `at` is owned by one `Arc` here, and the
+    /// inner keys move without a box. The supervisor uses the variant directly with an existing
+    /// `Arc` so its per-chunk path does not even allocate that `Arc`.
+    pub(crate) fn partial(at: Vec<usize>, chunk: impl Into<UnitChunkKeys>) -> UnitChunk {
+        UnitChunk::Partial(Arc::new(at), chunk.into())
+    }
+
+    /// The non-partial keys, borrowed without cloning. Partial and branch chunks are handled by
+    /// their callers before this view is requested.
+    pub(crate) fn keys_ref(&self) -> UnitChunkKeysRef<'_> {
+        match self {
+            UnitChunk::Ints(v) => UnitChunkKeysRef::Ints(v),
+            UnitChunk::Keys(v) => UnitChunkKeysRef::Keys(v),
+            UnitChunk::Partial(..) => unreachable!("partial keys are rendered above"),
+            UnitChunk::Branch(..) => unreachable!("branch keys are rendered above"),
+        }
+    }
+
     /// Adds the chunk's keys to `set` (carry-over of a failed chunk).
     pub fn insert_into(&self, set: &mut UnitSet) {
         match self {
@@ -272,27 +333,17 @@ impl UnitChunk {
                     inner.insert_into(set);
                 }
             }
-            UnitChunk::Ints(v) => {
-                for &i in v {
-                    set.insert_int(i);
-                }
-            }
-            UnitChunk::Keys(v) => {
-                for k in v {
-                    set.insert(k.clone());
-                }
-            }
             UnitChunk::Partial(_, c) => c.insert_into(set),
+            _ => self.keys_ref().insert_into(set),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
-            UnitChunk::Ints(v) => v.len(),
-            UnitChunk::Keys(v) => v.len(),
             UnitChunk::Partial(_, c) => c.len(),
             UnitChunk::Branch(_, None) => 1,
             UnitChunk::Branch(_, Some(c)) => c.len(),
+            _ => self.keys_ref().len(),
         }
     }
 
@@ -311,26 +362,12 @@ impl UnitChunk {
     }
 
     /// Predicate over `exprs` matching exactly the chunk's keys, plus its parameters.
-    /// Integer runs become `BETWEEN` ranges and inline literals (no parameters), NULL key
-    /// components `IS NULL` literals. Every expression is parenthesized: a unit can be `NOT a`,
-    /// `a OR b` or `a BETWEEN b AND c`.
     pub fn filter(&self, exprs: &[String]) -> (String, Vec<mysql_async::Value>) {
         self.filter_typed(exprs, &[])
     }
 
-    /// [`Self::filter`] where `kinds[i]` (default [`UnitKind::Plain`]) tells how the keys of
-    /// `exprs[i]` are bound:
-    ///
-    /// * [`UnitKind::Timestamp`]: the keys are local datetimes of the session's time zone,
-    ///   matched by local time within an hour around the key: in a DST fall-back hour one local
-    ///   time is two instants, and an index lookup of `ts = ?` finds only the first of them (a
-    ///   scan compares local times and finds both).
-    /// * [`UnitKind::Json`]: the keys are JSON texts, bound as `CAST(? AS JSON)`. MySQL groups
-    ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
-    ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
-    ///   MariaDB JSON is LONGTEXT and never of this kind.
-    ///
-    /// A [`UnitChunk::Partial`] constrains only its positions of `exprs`.
+    /// [`Self::filter`] with the unit column kinds. A partial chunk first selects only its shared
+    /// positions, then renders the inner keys with the same implementation as a whole chunk.
     pub fn filter_typed(
         &self,
         exprs: &[String],
@@ -351,6 +388,86 @@ impl UnitChunk {
                 .collect();
             return c.filter_typed(&exprs, &kinds);
         }
+        self.keys_ref().filter_typed(exprs, kinds)
+    }
+}
+
+impl UnitChunkKeys {
+    pub(crate) fn keys_ref(&self) -> UnitChunkKeysRef<'_> {
+        match self {
+            UnitChunkKeys::Ints(v) => UnitChunkKeysRef::Ints(v),
+            UnitChunkKeys::Keys(v) => UnitChunkKeysRef::Keys(v),
+        }
+    }
+
+    pub fn insert_into(&self, set: &mut UnitSet) {
+        self.keys_ref().insert_into(set);
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys_ref().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn filter(&self, exprs: &[String]) -> (String, Vec<mysql_async::Value>) {
+        self.filter_typed(exprs, &[])
+    }
+
+    pub fn filter_typed(
+        &self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
+        self.keys_ref().filter_typed(exprs, kinds)
+    }
+}
+
+impl UnitChunkKeysRef<'_> {
+    /// Adds the chunk's keys to `set` (carry-over of a failed chunk).
+    fn insert_into(self, set: &mut UnitSet) {
+        match self {
+            UnitChunkKeysRef::Ints(v) => {
+                for &i in v {
+                    set.insert_int(i);
+                }
+            }
+            UnitChunkKeysRef::Keys(v) => {
+                for k in v {
+                    set.insert(k.clone());
+                }
+            }
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            UnitChunkKeysRef::Ints(v) => v.len(),
+            UnitChunkKeysRef::Keys(v) => v.len(),
+        }
+    }
+
+    /// Renders the non-partial keys. Integer runs become `BETWEEN` ranges and inline literals (no
+    /// parameters), NULL key components `IS NULL` literals. Every expression is parenthesized: a
+    /// unit can be `NOT a`, `a OR b` or `a BETWEEN b AND c`.
+    ///
+    /// `kinds[i]` (default [`UnitKind::Plain`]) tells how the keys of `exprs[i]` are bound:
+    ///
+    /// * [`UnitKind::Timestamp`]: the keys are local datetimes of the session's time zone,
+    ///   matched by local time within an hour around the key: in a DST fall-back hour one local
+    ///   time is two instants, and an index lookup of `ts = ?` finds only the first of them (a
+    ///   scan compares local times and finds both).
+    /// * [`UnitKind::Json`]: the keys are JSON texts, bound as `CAST(? AS JSON)`. MySQL groups
+    ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
+    ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
+    ///   MariaDB JSON is LONGTEXT and never of this kind.
+    fn filter_typed(
+        self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
         let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
         let local = |i: usize, d: &Datum| {
@@ -363,7 +480,7 @@ impl UnitChunk {
             _ => "?",
         };
         match self {
-            UnitChunk::Ints(v) => {
+            UnitChunkKeysRef::Ints(v) => {
                 let e = &exprs[0];
                 let mut singles = Vec::new();
                 let mut parts = Vec::new();
@@ -385,7 +502,7 @@ impl UnitChunk {
                 }
                 (or_join(parts), Vec::new())
             }
-            UnitChunk::Keys(keys) => {
+            UnitChunkKeysRef::Keys(keys) => {
                 let mut params = Vec::new();
                 let mut parts = Vec::new();
                 // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
@@ -436,7 +553,6 @@ impl UnitChunk {
                 }
                 (or_join(parts), params)
             }
-            UnitChunk::Partial(..) | UnitChunk::Branch(..) => unreachable!("rendered above"),
         }
     }
 }
@@ -832,9 +948,9 @@ impl ViewDirty {
         out
     }
 
-    fn insert_batch(&mut self, batch: &UnitChunk, plan: &ViewPlan, partial: Option<usize>) {
+    fn insert_keys_batch(&mut self, batch: UnitChunkKeysRef<'_>, partial: Option<usize>) {
         match batch {
-            UnitChunk::Ints(values) => {
+            UnitChunkKeysRef::Ints(values) => {
                 for &value in values {
                     if let Some(set) = partial {
                         self.insert_partial_int(set, value);
@@ -843,7 +959,7 @@ impl ViewDirty {
                     }
                 }
             }
-            UnitChunk::Keys(keys) => {
+            UnitChunkKeysRef::Keys(keys) => {
                 for key in keys {
                     if let Some(set) = partial {
                         self.insert_partial(set, key.clone());
@@ -852,14 +968,25 @@ impl ViewDirty {
                     }
                 }
             }
+        }
+    }
+
+    fn insert_batch(&mut self, batch: &UnitChunk, plan: &ViewPlan, partial: Option<usize>) {
+        match batch {
+            UnitChunk::Ints(values) => {
+                self.insert_keys_batch(UnitChunkKeysRef::Ints(values), partial);
+            }
+            UnitChunk::Keys(keys) => {
+                self.insert_keys_batch(UnitChunkKeysRef::Keys(keys), partial);
+            }
             UnitChunk::Partial(at, inner) => {
                 let set = plan
                     .partial
                     .sets
                     .iter()
-                    .position(|candidate| candidate == at)
+                    .position(|candidate| candidate.as_slice() == at.as_slice())
                     .expect("a refresh partial chunk must name a plan partial set");
-                self.insert_batch(inner, plan, Some(set));
+                self.insert_keys_batch(inner.keys_ref(), Some(set));
             }
             UnitChunk::Branch(_, inner) => {
                 if let Some(inner) = inner {
@@ -4233,18 +4360,18 @@ mod tests {
     #[test]
     fn partial_chunks_filter_their_positions() {
         let exprs: [String; 3] = ["`g`.`gid`".into(), "`o`.`oid`".into(), "ts".into()];
-        let c = UnitChunk::Partial(vec![1], Box::new(ints(&[5, 6, 7, 8, 11])));
+        let c = UnitChunk::partial(vec![1], ints(&[5, 6, 7, 8, 11]));
         assert_eq!(c.len(), 5);
         assert_eq!(
             c.filter(&exprs).0,
             "((`o`.`oid`) BETWEEN 5 AND 8 OR (`o`.`oid`) IN (11))"
         );
-        let k = UnitChunk::Partial(
+        let k = UnitChunk::partial(
             vec![0, 2],
-            Box::new(UnitChunk::Keys(vec![Box::new([
+            UnitChunk::Keys(vec![Box::new([
                 Datum::Int(1),
                 Datum::Date(2021, 10, 31, 2, 30, 0, 0),
-            ])])),
+            ])]),
         );
         let (f, p) = k.filter_typed(
             &exprs,
@@ -6056,7 +6183,10 @@ mod tests {
         match c {
             UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
             UnitChunk::Keys(v) => v.clone(),
-            UnitChunk::Partial(_, c) => chunk_keys(c),
+            UnitChunk::Partial(_, c) => match c {
+                UnitChunkKeys::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
+                UnitChunkKeys::Keys(v) => v.clone(),
+            },
             UnitChunk::Branch(_, inner) => inner.as_deref().map(chunk_keys).unwrap_or_default(),
         }
     }
@@ -6342,14 +6472,14 @@ mod tests {
         let mut set = UnitSet::default();
         UnitChunk::Ints(vec![5, 9]).insert_into(&mut set);
         UnitChunk::Keys(vec![vec![Datum::UInt(1), Datum::Int(2)].into()]).insert_into(&mut set);
-        UnitChunk::Partial(vec![0], Box::new(ints(&[7]))).insert_into(&mut set);
+        UnitChunk::partial(vec![0], ints(&[7])).insert_into(&mut set);
         assert_eq!(set.len(), 4);
         assert!(set.contains(&[Datum::Int(5)]));
         assert!(set.contains(&[Datum::Int(7)]));
         assert!(set.contains(&[Datum::UInt(1), Datum::Int(2)]));
         assert!(UnitChunk::Ints(vec![]).is_empty());
         assert!(UnitChunk::Keys(vec![]).is_empty());
-        assert!(UnitChunk::Partial(vec![], Box::new(ints(&[]))).is_empty());
+        assert!(UnitChunk::partial(vec![], ints(&[])).is_empty());
         assert!(!UnitChunk::Ints(vec![1]).is_empty());
     }
 
