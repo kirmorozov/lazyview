@@ -341,8 +341,8 @@ fn a_having_alias_resolves_only_where_the_server_resolves_it() {
     let shape = |sql: &str, family: Family| {
         let d = parse_definition(&format!("CREATE VIEW v AS {sql}"))
             .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-        let p = plan_for_reparse(&d, "db", &catalog, family)
-            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        let p =
+            plan_for_reparse(&d, "db", &catalog, family).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
         match &p.mode {
             Mode::Full(why) => format!("FULL: {why}"),
             m => format!("{m:?}: {}", p.select_sql(&[], None)),
