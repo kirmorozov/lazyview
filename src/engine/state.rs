@@ -297,10 +297,14 @@ impl Engine {
     /// plan); it no longer holds back the saved position.
     ///
     /// Cost (guard R3): a whole-view error, including a caught panic, runs once per error rather
-    /// than per event. The tuple at `src/engine/state.rs:310-316` clones name/hash/targets/plan once
-    /// (O(targets) for the target names), then `set_state` performs one metadata write per target
-    /// (`src/engine/state.rs:317-320`); `update_blocked` is one further metadata write. There is no
-    /// per-event state write on this path.
+    /// than per event. With T targets, S slots, and P the plan/access walk, the tuple at lines
+    /// 320-326 clones the target names in O(T) and the plan Arc in O(1). Each of the T `set_state`
+    /// calls computes AccessPlan, allocates/clones its row fields, scans S slots in `write_row`,
+    /// and issues one metadata write (lines 126-177 and 182-210); the direct path is therefore
+    /// O(T * (P + S)) plus T metadata writes, not merely O(T). `update_blocked` scans S slots per
+    /// level and may write the blocked descendants' targets, recursively capped at depth 16
+    /// (lines 404-447); those writes are included in the per-panic cost. There is no per-event
+    /// state write on this path.
     pub(super) async fn slot_error(&mut self, idx: usize, err: &anyhow::Error) {
         let msg = format!("{err:#}");
         if read::is_read_position_refused(err) {

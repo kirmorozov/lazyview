@@ -865,11 +865,11 @@ impl Engine {
                 if let Some(i) = self.idx_of(id) {
                     // The re-plan is one view's op behind the panic boundary (see
                     // [`Engine::view_panic`]): a panic while the view is planned, or while its new
-                    // version is started, is this view's error and its next re-plan, not the end of
-                    // the run. The entry is already out of `replan`, and `view_panic` puts a fresh
-                    // one with its backoff in its place, so the view is neither retried hot nor left
-                    // without a retry. The inner `Result` keeps main's ordinary error propagation;
-                    // only the outer `Err` is a caught panic.
+                    // version is started, is this view's error and an immediate halt, not the end of
+                    // the run. The entry is already out of `replan`, and `view_panic` removes any
+                    // queued re-plan and schedules none, so there is no automatic retry. The inner
+                    // `Result` keeps main's ordinary error propagation; only the outer `Err` is a
+                    // caught panic.
                     // Cost: one catch_unwind and one on_heap Box per due re-plan, bounded by the
                     // due re-plan list (at most one entry per definition), never per binlog event.
                     match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze))).await {
@@ -910,8 +910,8 @@ impl Engine {
                     // boundary. A panic here unwinds with the version out of the slot: the version
                     // is gone, and the task that was writing its shadow or renaming it goes with it
                     // (see [`Next`]'s `Drop`), so nothing of an abandoned version reaches a target.
-                    // What the version had buffered is covered by the rebuild `view_panic` arms, the
-                    // way `next_failed` covers a version whose apply task held its buffer.
+                    // What the version had buffered is left for the documented operator rebuild;
+                    // the panic itself creates no rebuild debt, unlike an ordinary `next_failed`.
                     // Cost: one catch_unwind and one on_heap Box per finished version, bounded by
                     // the slot loop, not by the number of binlog events in the flush.
                     if let Err(e) = view_op("swap", on_heap(|| self.finish_next(i))).await {
@@ -932,9 +932,8 @@ impl Engine {
                     let t1 = Instant::now();
                     // The sequential path (`LAZYVIEW_SUPERVISOR=off`) has no `refresh_all_live` to
                     // hold the round, so the whole of one view's refresh is the guarded unit: a
-                    // panic inside it unwinds with its round, and the rebuild `view_panic` arms
-                    // re-derives the view from the source (the same argument its first bullet
-                    // makes for a supervised round nobody can hand back).
+                    // panic inside it unwinds with its round; `view_panic` halts the view and
+                    // leaves any source re-read to the documented operator rebuild.
                     // Cost: one catch_unwind and one on_heap Box per sequential view refresh, bounded
                     // by the slot list and that view's chunk/target work, never per binlog event.
                     if let Err(e) = view_op("refresh", on_heap(|| self.refresh_live(i))).await {

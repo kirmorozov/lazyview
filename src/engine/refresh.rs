@@ -35,8 +35,8 @@ pub(super) const REFRESH_ERROR_SHOWN_AFTER: u32 = 3;
 
 /// One view's op, run behind the engine's panic boundary: what it returned, or `Err` with what its
 /// panic said. The callers are the per-view ops of the flush ([`Engine::view_panic`]) — one view's
-/// refresh, the apply of what it built, the re-plan that retries it — and each hands the `Err` to
-/// the funnel that view's failures already use.
+/// refresh, the apply of what it built, and the re-plan of an ordinary failure — and each hands the
+/// `Err` to the funnel that view's failures already use; a caught panic halts instead of retrying.
 ///
 /// `catch_unwind` runs once per invocation, never once per binlog event. It allocates nothing on
 /// the success path; a caught panic allocates its error and message. The per-site cost is:
@@ -142,10 +142,19 @@ impl Engine {
     /// recovery, so no automatic rebuild debt is created by the panic itself.
     ///
     /// Cost (guard R3): once per caught panic, never per event. Taking/cancelling the version is
-    /// O(1); `drop_shadow` is at most one best-effort target DDL per uns swapped target
-    /// (`src/engine/build.rs:84-93`), and `rebuild_routes` walks the slot/route collections
-    /// (`src/engine/routes.rs:117-325`), O(routes). No target state write happens in this helper;
-    /// `slot_error` owns those writes.
+    /// O(1). `asked.clear()` (the BTreeMap at `src/engine/mod.rs:638`, cleared at line 171) is
+    /// O(Q) for Q outstanding answers: it drops every key and any error payload, freeing those
+    /// allocations, and issues no query. The target loop is bounded by T unswapped targets; each
+    /// `drop_shadow` (`src/engine/build.rs:84-93`) does a BTreeMap lookup in `Engine.targets`
+    /// (`src/engine/mod.rs:1523`, O(log global-targets)), clones schema/name, and issues at most
+    /// one best-effort target DROP TABLE with the existing connect/timeout bound, never a source
+    /// or binlog query. `rebuild_routes` is called once at line 175 and is not merely O(routes):
+    /// its slot pass is O(S), its plan/access/column walks are O(P), its route/map work is O(R+U),
+    /// and its core/cache/refused-id helper walks are O(E + (F+K+W+N)*S) because `idx_of` and the
+    /// slot finds are linear (`src/engine/startup.rs:1570-1572`, `src/engine/routes.rs:369-425`). It allocates
+    /// vectors, cloned table names, route/need masks and core specs, but issues no SQL itself.
+    /// The complete walk and allocation sites are at `src/engine/routes.rs:141-355` and
+    /// `src/exec.rs:578-725`. No target state write happens in this helper; `slot_error` owns those.
     async fn halt_panicked_view(&mut self, i: usize, n: Option<Next>) {
         let def_id = self.slots[i].def_id;
         self.replan.remove(&def_id);
@@ -179,7 +188,11 @@ impl Engine {
 
     /// The common panic funnel, with an optional already-taken version for `next_failed`.
     /// Cost (guard R3): once per caught panic, never per event. It performs one `slot_error`
-    /// (O(targets) state writes) and one `halt_panicked_view` cleanup; it schedules no re-plan.
+    /// (whose target, plan, slot-scan and blocked-descendant bounds are at
+    /// `src/engine/state.rs:296-332`) and one `halt_panicked_view` cleanup (the asked/target
+    /// bounds and the route/cache work and allocations at `src/engine/refresh.rs:138-187` and
+    /// `src/engine/routes.rs:141-355`);
+    /// it schedules no re-plan.
     async fn view_panic_with_next(&mut self, i: usize, e: &anyhow::Error, n: Option<Next>) {
         if self.panic_halted(i) {
             return;
@@ -210,9 +223,12 @@ impl Engine {
     ///
     /// Cost (guard R3): once per caught panic, rare and never per binlog event. `view_panic` delegates
     /// to `view_panic_with_next`; `slot_error` clones the view's name/hash/targets/plan once and writes
-    /// one state row per target (`src/engine/state.rs:298-322`), `halt_panicked_view` drops at most
-    /// one shadow per uns swapped target and rebuilds routes (`src/engine/refresh.rs:138-178`), and
-    /// `panic_halted` is the O(1) guard used by the automatic-work paths.
+    /// one state row per target, with the additional per-target AccessPlan and slot-scan work and the
+    /// bounded blocked-descendant walk documented at `src/engine/state.rs:296-332` and
+    /// `src/engine/state.rs:404-447`. `halt_panicked_view` drops at most one shadow per uns swapped
+    /// target and performs the fully bounded route/cache rebuild documented at
+    /// `src/engine/refresh.rs:138-187` and `src/engine/routes.rs:141-355`. `panic_halted` is the O(1)
+    /// guard used by the automatic-work paths.
     pub(super) async fn view_panic(&mut self, i: usize, e: &anyhow::Error) {
         self.view_panic_with_next(i, e, None).await;
     }
@@ -1828,8 +1844,8 @@ impl Engine {
             // [`Engine::live_begin`] or [`Engine::prepare_refresh`] is THIS view's error: the round is
             // not started for it, every other view of this flush is prepared and run as if it had
             // never been ill, and the binlog loop is none the wiser. If the panic came after
-            // `live_begin` had taken the round's buffer, the buffer unwound with the round and the
-            // rebuild `view_panic` arms pays for it (its first bullet names the rule).
+            // `live_begin` had taken the round's buffer, the buffer unwound with the round; the
+            // documented operator rebuild re-reads the source, and the panic creates no rebuild debt.
             // Cost: one catch_unwind and one on_heap Box per prepared view, bounded by the slot
             // list and that view's lookup/chunk work, never per binlog event.
             let prepared = view_op("refresh", on_heap(|| self.prepare_round(i))).await;
@@ -1870,8 +1886,8 @@ impl Engine {
                         // not in the future that died, so the changes it had taken from the live
                         // version go back to it before anything else: a buffered change is never
                         // simply dropped, and this is the same hand-back `live_end` does for a round
-                        // that answered with an error. Then the view's own error path: one ERROR, the
-                        // error row, the re-plan that rebuilds it.
+                        // that answered with an error. Then the view's own error path: one ERROR,
+                        // the error row and an immediate halt; only an operator rebuild re-reads it.
                         if let Some(l) = self.slots[i].live.as_mut() {
                             l.dirty.merge(std::mem::take(&mut st.dirty));
                         }
@@ -1933,10 +1949,10 @@ impl Engine {
                     }
                 }
                 // The fold of the round, behind the same boundary: it is per-view work too (the state
-                // rows it writes, the rebuild it may arm, the lag entries it feeds). What the round's
-                // buffer holds is already settled by `finish_refresh` above — a round that answered
-                // cleared it, one that failed is merged back here — so a panic in the fold has only
-                // the view's row and its rebuild left to answer, which is `view_panic`.
+                // rows it writes and the lag entries it feeds). What the round's buffer holds is
+                // already settled by `finish_refresh` above — a round that answered cleared it, one
+                // that failed is merged back here — so a panic in the fold has only the view's row
+                // and halt left to answer, which is `view_panic`.
                 // Cost: one catch_unwind and one on_heap Box per live-end fold, bounded by the
                 // started view list and that view's target/lag maps, never per binlog event.
                 if let Err(e) = view_op("refresh", on_heap(|| self.live_end(i, st, r))).await {

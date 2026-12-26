@@ -160,8 +160,13 @@ impl Engine {
                             self.note_ignored(idx, ignored);
                         }
                         if d.rebuild != self.slots[idx].rebuild_served
-                            && self.slots[idx].rebuild_asked.is_none()
+                            && (self.slots[idx].rebuild_asked.is_none()
+                                || (self.slots[idx].panic_halt
+                                    && self.slots[idx].rebuild_ack != Some(d.rebuild)))
                         {
+                            // A panic abandons the request without acknowledging it. The same
+                            // counter stays unserved but is not retried automatically; a newer
+                            // counter is a new operator request and starts a new panic episode.
                             info!(view = %name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                             self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                             self.slots[idx].rebuild_ack = Some(d.rebuild);

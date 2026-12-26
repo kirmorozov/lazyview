@@ -464,6 +464,17 @@ impl Engine {
         retry: bool,
         since: &Position,
     ) {
+        // A halted view has no automatic re-plan, including one requested by DDL, an incident,
+        // or reconciliation. An explicit operator rebuild and a changed definition clear the
+        // halt before reaching this function. The check is one slot walk per re-plan request,
+        // never per row event.
+        if self
+            .slots
+            .iter()
+            .any(|s| s.def_id == def_id && s.panic_halt)
+        {
+            return;
+        }
         let delay = if retry {
             let n = self.failures.entry(def_id).or_insert(0);
             *n += 1;
