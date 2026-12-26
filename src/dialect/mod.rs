@@ -30,8 +30,8 @@ use sqlparser::tokenizer::TokenWithSpan;
 pub mod mysql;
 pub mod param;
 pub mod postgres;
-pub mod rewrite;
 pub(crate) mod postgres_signatures;
+pub mod rewrite;
 pub mod text;
 
 pub use rewrite::Unsupported;
