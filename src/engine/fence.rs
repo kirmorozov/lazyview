@@ -1218,7 +1218,7 @@ impl ExecutedRenders {
     /// and a borrow of the cached `String`, no walk, no allocation, no copy. Once per **change** of
     /// the set (a [`Self::merge`] or [`Self::reset`] since the last render, never per item while
     /// the cache is clean): one bounded walk through
-    /// [`source::render_wait_counted_bounded`]. MySQL charges the rendered bytes; MariaDB charges
+    /// [`source::render_wait_bounded`]. MySQL charges the rendered bytes; MariaDB charges
     /// each interval's cursor-form token while finding its high water mark. The cap is
     /// [`crate::meta::MAX_CURSOR_BYTES`], and an over-bound set latches an error instead of
     /// rendering, cloning, or falling back to one transaction. PR #956's non-empty-interval
@@ -1264,7 +1264,7 @@ impl ExecutedRenders {
                 None
             } else {
                 self.renders += 1;
-                match source::render_wait_counted_bounded(flavor, executed, work, limit) {
+                match source::render_wait_bounded(flavor, executed, work, limit) {
                     Some(text) => Some(text),
                     None => {
                         self.wait_error =

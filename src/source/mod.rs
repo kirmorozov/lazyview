@@ -366,37 +366,36 @@ pub fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool 
 /// interval form outright (`ERROR 1941 Could not parse GTID list`), so handing it the cursor's
 /// text made every read-endpoint wait fail without ever asking the reader anything.
 pub(crate) fn render_wait(flavor: Flavor, set: &mysql::GtidSet) -> String {
-    render_wait_bounded(flavor, set, usize::MAX).expect("usize::MAX cannot be exceeded")
-}
-
-/// The wait render with a byte/work bound. The bounded implementations are the same walks as the
-/// ordinary renderers, not a second interval representation: MySQL stops at the rendered byte
-/// limit, and MariaDB charges each interval's cursor-form token while finding its high water mark.
-pub(crate) fn render_wait_bounded(
-    flavor: Flavor,
-    set: &mysql::GtidSet,
-    limit: usize,
-) -> Option<String> {
-    let mut work = RenderWork::default();
-    render_wait_counted_bounded(flavor, set, &mut work, limit)
-}
-
-/// The counted form of [`render_wait_bounded`], for the dirty-cache bound proof and tests.
-pub(crate) fn render_wait_counted_bounded(
-    flavor: Flavor,
-    set: &mysql::GtidSet,
-    work: &mut RenderWork,
-    limit: usize,
-) -> Option<String> {
     match flavor {
-        Flavor::MySql | Flavor::Percona => mysql::render_set_counted_bounded(set, work, limit),
-        Flavor::MariaDb => maria::high_water_counted_bounded(set, work, limit),
+        Flavor::MySql | Flavor::Percona => mysql::render_set(set),
+        Flavor::MariaDb => maria::wait_list(set),
         // Nothing renders a wait for this flavor: it has no `MASTER_GTID_WAIT` and no
         // `WAIT_FOR_EXECUTED_GTID_SET`, its caps say `gtid: false`, and the empty text is what an
         // empty set renders to here as it does in [`render_set`]. Nothing asks either: the read
         // path's own PostgreSQL arm (`engine::read::wait_for_read_position`) refuses before any
         // statement is issued, so an empty text here can never become a wait that answers
         // "executed" and lets a lagging batch read stale.
+        Flavor::Postgres => String::new(),
+    }
+}
+
+/// The wait render with a byte/work bound and stack-only work counters. The bounded
+/// implementations are the same walks as the ordinary renderers, not a second interval
+/// representation: MySQL stops at the rendered byte limit, and MariaDB charges each interval's
+/// cursor-form token while finding its high water mark. The unlimited compatibility path keeps
+/// the original renderer; the dirty-cache path always supplies the finite schema bound.
+pub(crate) fn render_wait_bounded(
+    flavor: Flavor,
+    set: &mysql::GtidSet,
+    work: &mut RenderWork,
+    limit: usize,
+) -> Option<String> {
+    if limit == usize::MAX {
+        return Some(render_wait(flavor, set));
+    }
+    match flavor {
+        Flavor::MySql | Flavor::Percona => mysql::render_set_counted_bounded(set, work, limit),
+        Flavor::MariaDb => maria::high_water_counted_bounded(set, work, limit),
         Flavor::Postgres => Some(String::new()),
     }
 }

@@ -226,11 +226,15 @@ impl Engine {
         // grammars spell the same.
         // `ask` is this run's own read-role answer, asked before the render: a run with no read
         // endpoint builds no barrier at all below, so it renders no text for it either.
-        let rb_target = self
-            .executed_wait_text_owned(self.read_role.is_some())
-            .map_err(|e| anyhow!(e))?
-            .or_else(|| self.last_gtid.clone())
-            .filter(|t| !t.is_empty());
+        let rb_target = match self.executed_wait_text_owned(self.read_role.is_some()) {
+            Ok(target) => target
+                .or_else(|| self.last_gtid.clone())
+                .filter(|t| !t.is_empty()),
+            Err(e) => {
+                self.slot_error(idx, &anyhow!(e)).await;
+                return;
+            }
+        };
         let rb = self.read_role.as_ref().map(|rr| ReadBarrier {
             target: rb_target,
             ceil_s: rr.ceil_s(),
