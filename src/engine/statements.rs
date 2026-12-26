@@ -299,7 +299,7 @@ fn sends(p: &ViewPlan) -> Vec<(&'static str, String, usize)> {
             };
             let parts: Vec<_> = (plain.iter().enumerate())
                 .filter(|(b, _)| m >> b & 1 == 1)
-                .map(|(_, &a)| (a, &images[a]))
+                .map(|(_, &a)| (a, &images[a], &[][..]))
                 .collect();
             for (sql, ps) in LookupRun::new(p, &parts, usize::MAX).unwrap() {
                 out.push((kind, sql, ps.len()));
