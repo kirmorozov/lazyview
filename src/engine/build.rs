@@ -148,11 +148,19 @@ impl Engine {
             });
         let read_check = self.slots[idx].read_check_for(!partial && !routine);
         // Side tables (`<name>__lv_new` / `__lv_old`) are only ever ours if a state row of this
-        // definition exists for that name and target; the table itself if we created it.
+        // definition exists for that name and target; the table itself if we created it. The read
+        // uses the name's primary-key prefix; the row's definition_id is still checked below, so a
+        // stale row cannot make a foreign side table ours.
+        // Cost: one query per NON-routine build, never per event; rows are this definition's
+        // current-name targets through the `(name, target)` primary-key prefix (`src/meta.rs:265`).
         let state = if routine {
             HashMap::new()
         } else {
-            match self.meta.run(async |c| meta::load_state(c).await).await {
+            match self
+                .meta
+                .run(async |c| meta::load_state_for_definition(c, name.as_str()).await)
+                .await
+            {
                 Ok(rows) => rows,
                 Err(e) if self.meta.is_postgres() => {
                     self.slot_error(idx, &e).await;
@@ -3223,6 +3231,23 @@ pub(super) mod tests {
     use crate::engine::lag::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
+
+    #[test]
+    fn non_routine_build_uses_the_definition_state_read() {
+        let src = include_str!("build.rs");
+        let shipped = src
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("the build module before its tests");
+        assert!(
+            shipped.contains("meta::load_state_for_definition(c, name.as_str())"),
+            "the non-routine build must use the per-definition state read"
+        );
+        assert!(
+            !shipped.contains("meta::load_state(c)"),
+            "the non-routine build must not read every state row"
+        );
+    }
 
     /// The PostgreSQL source's named refusal at the MySQL family's build (the posture S3a set at
     /// the fence): the refusal fires on the family alone, names where this family's first build
