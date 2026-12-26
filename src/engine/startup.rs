@@ -123,6 +123,19 @@ pub(super) enum Adopt {
     Stop(String),
 }
 
+/// What this server answered when an adopted cursor's set asked it for a dump
+/// ([`Engine::adopted_start`]).
+pub(super) enum Adopted {
+    /// The set starts the stream here, a position in this server's own binlog.
+    At(Position),
+    /// The server refused a dump by the set; the string names why, in the caller's
+    /// [`Adopt::Stop`] form.
+    Refused(String),
+    /// Nothing learned (no answer within the connect policy, or one that did not move the
+    /// reader): the stream asks again, by the set.
+    Unknown,
+}
+
 /// The adoption rules of the resume-by-GTID plan (§2.4), lv-super's ruling 4 as law: a saved
 /// cursor is valid on another server ONLY when its GTID state proves the server has what the
 /// reader consumed and kept everything the reader will still ask for. `saved` is the cursor's
@@ -1105,7 +1118,42 @@ impl Engine {
                     // boundary is the cursor's file and position, which belong to server
                     // `saved`. See `Engine::foreign_start`.
                     e.foreign_start = true;
-                    None
+                    // #576: an adopted cursor's file and position belong to the server that wrote
+                    // it. Before anything takes a position from the start (the boundary, the
+                    // builds' `started`, the saves, the applied position `/metrics` reports), the
+                    // cursor moves into this server's own coordinates and keeps its set. Left as it
+                    // was, every comparison with this server's positions came out by the accident
+                    // of file numbering: an applied position frozen above this server's binlog,
+                    // which a caught-up check believes, and a status row naming this server next
+                    // to another server's file.
+                    match e.adopted_start(&start).await? {
+                        Adopted::At(at) => {
+                            info!(
+                                adopted = %start.to_position(),
+                                position = %at,
+                                "the adopted cursor's file and position belong to the server that \
+                                 wrote it; on this server its set starts the stream at this \
+                                 position, which every position this run saves and reports \
+                                 follows from"
+                            );
+                            start = Cursor::from_position(e.flavor, &at)
+                                .with_gtid(start.gtid().map(str::to_string));
+                            e.foreign_start = false;
+                            None
+                        }
+                        // #568: the set is the only anchor an adopted cursor has here, and this
+                        // server refused it. The same stop as the adoption rules' own refusals
+                        // (and the same explicit way out), never a dump on the cursor's file and
+                        // position, which name a place in another server's binlog.
+                        Adopted::Refused(refused) => Some((
+                            format!(
+                                "saved binlog position {start} was written by server {saved}, but \
+                                 the source is server {identity}: {refused}"
+                            ),
+                            false,
+                        )),
+                        Adopted::Unknown => None,
+                    }
                 }
                 Adopt::Stop(why) => Some((
                     format!(
@@ -1148,28 +1196,9 @@ impl Engine {
                     rebuild_all = true;
                     start =
                         Cursor::from_position(e.flavor, &e.stream_role().current_position().await?);
+                    // The rebuild anchors at this server's own position: nothing adopted is left.
+                    e.foreign_start = false;
                 }
-            }
-        }
-        // #576: an adopted cursor's file and position belong to the server that wrote it. Before
-        // anything takes a position from the start (the boundary, the builds' `started`, the saves,
-        // the applied position `/metrics` reports), the cursor moves into this server's own
-        // coordinates and keeps its set. Left as it was, every comparison with this server's
-        // positions came out by the accident of file numbering: an applied position frozen above
-        // this server's binlog, which a caught-up check believes, and a status row naming this
-        // server next to another server's file.
-        if e.foreign_start {
-            if let Some(at) = e.adopted_start(&start).await? {
-                info!(
-                    adopted = %start.to_position(),
-                    position = %at,
-                    "the adopted cursor's file and position belong to the server that wrote it; \
-                     on this server its set starts the stream at this position, which every \
-                     position this run saves and reports follows from"
-                );
-                start = Cursor::from_position(e.flavor, &at)
-                    .with_gtid(start.gtid().map(str::to_string));
-                e.foreign_start = false;
             }
         }
         // #393: what the run before this one applied lies between the saved position and the
@@ -1308,35 +1337,45 @@ impl Engine {
     /// from it re-reads only transactions the views already hold (delete-before-insert absorbs
     /// them) and never skips one.
     ///
-    /// `None` keeps the cursor as it was. That happens when the set cannot anchor a dump on this
-    /// server, which the adoption rules leave open only for the flavor whose server *locates* a dump
-    /// in its own written state ([`crate::source::Flavor::dump_anchor_needs_state`]: a
-    /// `domain-server` pair the set never saw, the stream's fourth condition), or when no dump could
-    /// be opened. The stream then
-    /// meets the same refusal and answers it as before.
+    /// The set is asked even when this server's state carries a `domain-server` pair the set never
+    /// saw (#568, owner ruling 2026-12-21). On the server that wrote the cursor the stream holds
+    /// such a set back to the cursor's file and position ([`crate::source::Flavor::dump_anchor_gap`],
+    /// the stream's fourth condition); here that position names a place in another server's binlog
+    /// (a file this server lacks, or a byte offset that is no event boundary in its own file:
+    /// `ERROR 1236`), so the set is the only anchor there is, and the server is the one that knows
+    /// whether it can locate it. A second cluster member or a promoted replica always carries such
+    /// pairs: its own bootstrap, the engine's own status writes since the switch. A refusal is
+    /// [`Adopted::Refused`], which the start answers like the adoption rules' own stops; the pair is
+    /// named in it ([`Engine::set_refused`]).
     ///
     /// The dump must reach the server the adoption was decided on (`stream_server`, #684): one that
     /// reached another server behind the same endpoint would hand the run that server's
     /// coordinates, so it fails the start with [`source::ServerChanged`] and the next start decides
     /// again.
     ///
-    /// Cost: one dump connection, opened and closed once per adopted start, on the start path.
-    pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Option<Position>> {
+    /// Cost: at most `Policy::CONNECT.attempts + 1` connection attempts per adopted start
+    /// (`Policy::CONNECT.attempts = 5` retries, hence six attempts; `src/supervisor.rs:85-91,1693-1714`).
+    /// Each attempt opens at most one connection and pays for the connect-time query/request it
+    /// sends. This is the startup/adoption path only, never per event; a final refused dump adds
+    /// one state read to name the pair.
+    ///
+    /// Cost (guard R3): the stream arm runs once per missing-binlog refusal, event-driven rather
+    /// than per event or row. The session start renders once only when the set changed and clones
+    /// once; its refusal handler reuses that text. `set_refused` below scans every saved token and
+    /// every node-state token once, O(T_saved + D_node). `node_state` has one token per GTID
+    /// domain-server pair reported by the server, a server-configuration bound rather than a data
+    /// bound. The scan allocates one `String` per successfully parsed domain token plus the saved
+    /// `HashSet` and its storage; duplicate tokens can allocate transient strings. The saved cursor
+    /// column is `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above
+    /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). With the shortest accepted
+    /// positive token `0-0-1` (5 bytes, `src/source/maria.rs:409-431`),
+    /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`. The stream arm's render/cache leg has that same
+    /// refusal frequency; its tokens rendered and bytes cloned are counted at 1x/10x. There is no
+    /// interval merging, vector, or sort.
+    pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Adopted> {
         let Some(set) = start.gtid().map(str::to_string) else {
-            return Ok(None);
+            return Ok(Adopted::Unknown);
         };
-        if self.flavor.dump_anchor_needs_state() {
-            let unnamed = match self.src.gtid_state().await {
-                Ok(st) => self
-                    .flavor
-                    .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), &set),
-                Err(e) if self.src.is_postgres() => return Err(e),
-                Err(_) => Some("<gtid_binlog_state unreadable>".to_string()),
-            };
-            if unnamed.is_some() {
-                return Ok(None);
-            }
-        }
         let from = start.to_position();
         let opened = supervisor::retrying(
             &self.metrics,
@@ -1371,15 +1410,83 @@ impl Engine {
         match opened {
             // The reader starts at `from` and only the opening rotate moves it: a reader still at
             // `from` heard nothing from this server about where it starts.
-            Ok(reader) => Ok(Some(reader.position().clone()).filter(|at| *at != from)),
+            Ok(reader) => Ok(Some(reader.position().clone())
+                .filter(|at| *at != from)
+                .map_or(Adopted::Unknown, Adopted::At)),
             Err(err) if source::server_changed(&err).is_some() => Err(err),
+            Err(err) if Self::binlog_unusable(&err) => {
+                Ok(Adopted::Refused(self.set_refused(&set, &err).await))
+            }
             Err(err) => {
                 warn!(
                     "cannot locate the adopted cursor on this server: {err:#}; the stream asks \
-                       again from the cursor as it was saved"
+                       again, by the saved GTID set"
                 );
-                Ok(None)
+                Ok(Adopted::Unknown)
             }
+        }
+    }
+
+    /// #568: why this server refused a dump by `set`, an adopted cursor's GTID set, in the words
+    /// the start's (and the stream's) clean stop puts in front of the operator's rebuild path:
+    /// the server's own error, and — for the flavor whose server locates a dump in its own written
+    /// state ([`crate::source::Flavor::dump_anchor_needs_state`]) — the first `domain-server` pair
+    /// that state carries and the set never saw ([`crate::source::Flavor::dump_anchor_gap`]), the
+    /// history the views never consumed. The cursor's file and position name a place in another
+    /// server's binlog, so there is no other anchor to fall back to.
+    ///
+    /// Cost: at most one state read, after a refused dump, on the stop's path.
+    ///
+    /// Cost (guard R3): once for this final adopted-dump refusal; the stream caller runs once per
+    /// missing-binlog refusal, event-driven rather than per event or row. The stream session
+    /// renders once only when the set changed and clones once; its refusal handler reuses that
+    /// text. `dump_state_unnamed` scans every saved token and every node-state token once,
+    /// O(T_saved + D_node). `node_state` has one token per GTID domain-server pair reported by the
+    /// server, a server-configuration bound rather than a data bound. The scan allocates one
+    /// `String` per successfully parsed domain token plus the saved `HashSet` and its storage;
+    /// duplicate tokens can allocate transient strings. The saved cursor column is `MEDIUMTEXT`
+    /// (`src/meta.rs:275`), and `save_position` refuses above
+    /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). The shortest accepted
+    /// positive MariaDB token is `0-0-1` (5 bytes, `src/source/maria.rs:409-431`), so
+    /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`; commas and cursor overhead only reduce it.
+    /// Oversized in-memory sets are refused before this scan (the check at the start of this
+    /// function). The stream arm's `executed_gtid_text` -> `set_text` -> `render_set` leg has the
+    /// same refusal frequency; its dirty render and cache clone are O(tokens + text), with tokens
+    /// rendered and bytes cloned counted at 1x/10x. The startup arm uses the saved cursor text
+    /// directly. There is no interval merging, vector, or sort.
+    pub(super) async fn set_refused(&mut self, set: &str, err: &anyhow::Error) -> String {
+        // The saved cursor's schema wall is also the refusal path's work bound. Do not walk an
+        // oversized in-memory set: `save_position` would refuse that cursor instead of storing it
+        // (`src/meta.rs:1914-1916`), so there is no saved state to account for here.
+        if set.len() > meta::MAX_CURSOR_BYTES {
+            return format!(
+                "this server refused a dump by the saved GTID set ({err:#}); the set is {} bytes, \
+                 over the {}-byte binlog_cursor schema bound, so no domain scan was run",
+                set.len(),
+                meta::MAX_CURSOR_BYTES
+            );
+        }
+        let pair = if self.flavor.dump_anchor_needs_state() {
+            match self.stream_role().gtid_state().await {
+                Ok(st) => self
+                    .flavor
+                    .dump_anchor_gap(st.binlog_state.as_deref().unwrap_or(""), set),
+                // The server's own words still make the stop; only the pair goes unnamed.
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        match pair {
+            Some(pair) => format!(
+                "this server refused a dump by the saved GTID set ({err:#}); its GTID state carries \
+                 {pair}, a domain-server pair the saved set never saw, and the saved file and \
+                 position name a place in another server's binlog, so no other anchor stands"
+            ),
+            None => format!(
+                "this server refused a dump by the saved GTID set ({err:#}), and the saved file and \
+                 position name a place in another server's binlog, so no other anchor stands"
+            ),
         }
     }
 

@@ -7,8 +7,10 @@
 //! [`crate::binlog::stream`] and [`crate::source::position_rule`]; `rotate_target`/`crc32`
 //! deliberately stay generic (they self-detect, no flavor branch).
 
+use std::collections::btree_map::Entry as BtreeEntry;
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use anyhow::{anyhow, bail, Context, Result};
 use mysql_async::binlog::events::{BinlogEventHeader, Event};
@@ -404,6 +406,36 @@ pub(crate) fn parse(text: &str) -> Option<(crate::source::Position, Option<Strin
     crate::source::mysql::parse(text)
 }
 
+/// One token of the MariaDB GTID-list grammar as `(domain-server, lo, hi)`.
+///
+/// `parse_gtid_set` and the linear `dump_state_unnamed` scan both use this
+/// parser, so whitespace, malformed tokens and window handling cannot drift
+/// apart. The interval itself is not merged here.
+fn parse_gtid_token(tok: &str) -> Option<(String, u64, u64)> {
+    let tok = tok.trim();
+    if tok.is_empty() {
+        return None;
+    }
+    let mut f = tok.split('-');
+    let (Some(dom), Some(server), Some(seq)) = (f.next(), f.next(), f.next()) else {
+        return None;
+    };
+    let (Ok(d), Ok(s)) = (dom.trim().parse::<u32>(), server.trim().parse::<u32>()) else {
+        return None;
+    };
+    let (lo, hi) = match (
+        seq.trim().parse::<u64>(),
+        f.next().map(|r| r.trim().parse::<u64>()),
+    ) {
+        // a single `seq` is the high-water mark: transactions 1..=seq.
+        (Ok(a), None) => (1, a),
+        // `seq1-seq2` is the explicit window seq1..=seq2.
+        (Ok(a), Some(Ok(b))) => (a, b),
+        _ => return None,
+    };
+    Some((format!("{d}-{s}"), lo, hi))
+}
+
 /// MariaDB's gtid-list grammar: comma-separated `domain-server-seq` (a high-water mark: every
 /// transaction `1..=seq` for that `domain-server` pair, because MariaDB numbers them sequentially
 /// per pair and `gtid_binlog_state` reports the last one written) or `domain-server-seq1-seq2` (an
@@ -414,39 +446,41 @@ pub(crate) fn parse(text: &str) -> Option<(crate::source::Position, Option<Strin
 pub(crate) fn parse_gtid_set(text: &str) -> mysql::GtidSet {
     let mut set = mysql::GtidSet::new();
     for tok in text.split(',') {
-        let tok = tok.trim();
-        if tok.is_empty() {
+        let Some((pair, lo, hi)) = parse_gtid_token(tok) else {
             continue;
+        };
+        match set.entry(pair) {
+            BtreeEntry::Occupied(mut entry) => {
+                mysql::merge_interval(entry.get_mut(), lo, hi);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            BtreeEntry::Vacant(entry) => {
+                let mut intervals = Vec::new();
+                mysql::merge_interval(&mut intervals, lo, hi);
+                if !intervals.is_empty() {
+                    entry.insert(intervals);
+                }
+            }
         }
-        let mut f = tok.split('-');
-        let (Some(dom), Some(server), Some(seq)) = (f.next(), f.next(), f.next()) else {
-            continue;
-        };
-        let (Ok(d), Ok(s)) = (dom.trim().parse::<u32>(), server.trim().parse::<u32>()) else {
-            continue;
-        };
-        let (lo, hi) = match (
-            seq.trim().parse::<u64>(),
-            f.next().map(|r| r.trim().parse::<u64>()),
-        ) {
-            // a single `seq` is the high-water mark: transactions 1..=seq.
-            (Ok(a), None) => (1, a),
-            // `seq1-seq2` is the explicit window seq1..=seq2.
-            (Ok(a), Some(Ok(b))) => (a, b),
-            _ => continue,
-        };
-        let entry = set.entry(format!("{d}-{s}")).or_default();
-        mysql::merge_interval(entry, lo, hi);
     }
     set
 }
 
 /// MariaDB's merge of one transaction's GTID (`domain-server-seq`, the text
 /// [`gtid`] renders from the stream's event) into the consumed set: the engine's call once per
-/// committed transaction. The key is the `domain-server` pair, the value one number — a known
-/// pair costs no allocation (map lookup + the in-place fast path of `mysql::merge_interval`),
-/// only a first-time pair allocates its key. A token that is not a well-formed
-/// `digits-digits-digits` returns `false` and changes nothing (dropped, never guessed).
+/// committed transaction. The key is the `domain-server` pair, the value one number. Cost for a
+/// known pair with I intervals: O(log K) borrowed lookup + O(log I) search + O(1) merge
+/// (`mysql::merge_interval`; the sequential case skips the search). The tail moves in place, O(I),
+/// only when the interval count changes: a new gap (`Vec::insert`, no allocation apart from
+/// capacity growth) or a closed gap (the number bridges its two neighbours). A known pair allocates
+/// no key `String`. A vacant pair explicitly allocates one owned key `String` and its first interval
+/// `Vec` buffer (capacity 1); `BTreeMap` insertion can additionally allocate a node on growth. Its
+/// ONE-interval normalization is O(1) and allocation-free. That vacant arm runs only for a new pair,
+/// not for each later transaction once the pair exists. The pair is formatted into a 21-byte stack
+/// buffer, whose capacity is two `u32` decimal strings and one dash. A token that is not a
+/// well-formed `digits-digits-digits` returns `false` and changes nothing (dropped, never guessed).
 pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
     let mut f = gtid.trim().split('-');
     let (Some(dom), Some(server), Some(seq), None) = (f.next(), f.next(), f.next(), f.next())
@@ -460,14 +494,25 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
     ) else {
         return false;
     };
-    let key = format!("{d}-{s}");
-    match set.get_mut(key.as_str()) {
-        Some(ivals) => mysql::merge_interval(ivals, n, n),
-        None => {
-            let mut ivals = Vec::with_capacity(1);
-            mysql::merge_interval(&mut ivals, n, n);
-            set.insert(key, ivals);
+    let mut key = super::StackKey::<21>::new();
+    if write!(&mut key, "{d}-{s}").is_err() {
+        return false;
+    }
+    let key = key.as_str();
+    if let Some(ivals) = set.get_mut(key) {
+        mysql::merge_interval(ivals, n, n);
+        if ivals.is_empty() {
+            set.remove(key);
         }
+        return true;
+    }
+
+    // The borrowed stack key missed: this is the one place a key String is allocated.
+    let key = key.to_owned();
+    let mut ivals = Vec::with_capacity(1);
+    mysql::merge_interval(&mut ivals, n, n);
+    if !ivals.is_empty() {
+        set.insert(key, ivals);
     }
     true
 }
@@ -476,10 +521,20 @@ pub(crate) fn merge_gtid(set: &mut mysql::GtidSet, gtid: &str) -> bool {
 /// `domain-server-lo-hi` (a bare `domain-server-n` would mean the high-water mark `1..=n`,
 /// and the engine's intervals need not start at 1 when the reader joined mid-stream).
 /// The shape [`parse_gtid_set`] and `SET @slave_connect_state` both read. std only.
-pub(crate) fn render_list(set: &mysql::GtidSet) -> String {
+/// This counted render is used by the adopted-cursor refusal path. The counter is stack-only; the
+/// work is at most once per stream session: the event `Some(Err)` always ends the session
+/// (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before the next
+/// attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`. The session
+/// start renders once only when the set changed and clones once; the handler reuses that text.
+/// Never per event or row. The `GtidSet` invariant makes every visited entry a real interval
+/// entry; there is no empty-entry skip or speculative charge in this render.
+pub(super) fn render_list_counted(set: &mysql::GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (pair, ivals) in set {
+        debug_assert!(!ivals.is_empty(), "GtidSet values are non-empty");
+        work.entries_rendered += 1;
         for (lo, hi) in ivals {
+            work.tokens_rendered += 1;
             if !out.is_empty() {
                 out.push(',');
             }
@@ -490,7 +545,37 @@ pub(crate) fn render_list(set: &mysql::GtidSet) -> String {
             out.push_str(&hi.to_string());
         }
     }
+    work.bytes_rendered = out.len();
     out
+}
+
+fn render_list_len_bounded_impl<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
+    limit: usize,
+    visits: Option<&mut usize>,
+) -> Option<usize> {
+    mysql::render_len_bounded_impl(
+        entries,
+        limit,
+        |lo, hi| mysql::decimal_len(lo) + 1 + mysql::decimal_len(hi),
+        visits,
+    )
+}
+
+/// The byte length of [`render_list_counted`] without building its string. `None` means the
+/// rendered length exceeds `limit`; the walk stops there and allocates nothing. The shared
+/// `GtidSet` invariant means every visited entry has a real interval and pays only output bytes.
+pub(super) fn render_list_len_bounded(set: &mysql::GtidSet, limit: usize) -> Option<usize> {
+    render_list_len_bounded_impl(set.iter(), limit, None)
+}
+
+#[cfg(test)]
+pub(super) fn render_list_len_bounded_counted(
+    set: &mysql::GtidSet,
+    limit: usize,
+    visits: &mut usize,
+) -> Option<usize> {
+    render_list_len_bounded_impl(set.iter(), limit, Some(visits))
 }
 
 /// MariaDB's GTID dump: the `domain-server-seq` list of the start cursor's `[g=…]` text, in the
@@ -522,7 +607,7 @@ pub(crate) fn dump_gtid_list(text: &str) -> Result<String> {
 }
 
 /// One `domain-server-hi` line per pair of `set`, the shape MariaDB's own list syntax is
-/// (`@@GLOBAL.gtid_binlog_state` prints exactly this). [`render_list`'s`]-interval form
+/// (`@@GLOBAL.gtid_binlog_state` prints exactly this). [`render_list_counted`]'s interval form
 /// (`domain-server-lo-hi`) is what a cursor's `[g=…]` text carries, and it is **not** what a
 /// server-side function reads: `MASTER_GTID_WAIT` answers `ERROR 1941 (HY000): Could not parse
 /// GTID list` for it, so a wait handed that text never learns anything about the reader. Both
@@ -578,6 +663,69 @@ pub fn dump_state_covers(node_state: &str, saved: &str) -> bool {
     dump_state_unnamed(node_state, saved).is_none()
 }
 
+/// Stack-only work counters for the counted two-size test. The public entry point supplies a dummy
+/// counter; production has no test-only branch and no counter allocation.
+#[derive(Default)]
+pub(crate) struct DumpStateWork {
+    pub(crate) tokens_parsed: usize,
+    pub(crate) set_inserts: usize,
+    pub(crate) lookups: usize,
+    pub(crate) saved_pairs: usize,
+}
+
+/// The implementation behind [`dump_state_unnamed`], shared with the crate's counted refusal-path
+/// test. The counter is stack-only; production supplies a dummy through the public wrapper.
+/// Cost (guard R3): every call scans every saved token and every node-state token once,
+/// O(T_saved + D_node). `node_state` has one token per GTID domain-server pair reported by the
+/// server, a server-configuration bound rather than a data/row bound. The engine callers refuse
+/// `saved.len() > MAX_CURSOR_BYTES` before this walk. The scan allocates one `String` per
+/// successfully parsed domain token plus the saved `HashSet` and its storage; duplicate tokens can
+/// allocate transient strings. `Engine::set_refused` calls it once per missing-binlog refusal,
+/// event-driven rather than per event or row; the ordinary stream connect precheck calls it once
+/// per that connect.
+pub(crate) fn dump_state_unnamed_counted(
+    node_state: &str,
+    saved: &str,
+    work: &mut DumpStateWork,
+) -> Option<String> {
+    let mut saved_pairs: HashSet<String, foldhash::fast::RandomState> = HashSet::default();
+
+    for tok in saved.split(',') {
+        work.tokens_parsed += 1;
+        let Some((pair, lo, hi)) = parse_gtid_token(tok) else {
+            continue;
+        };
+        // `merge_interval` drops a reversed window; only a positive high end names a pair.
+        if lo > hi || hi == 0 {
+            continue;
+        }
+        work.set_inserts += 1;
+        saved_pairs.insert(pair);
+    }
+    work.saved_pairs = saved_pairs.len();
+
+    let mut missing: Option<String> = None;
+    for tok in node_state.split(',') {
+        work.tokens_parsed += 1;
+        let Some((pair, lo, hi)) = parse_gtid_token(tok) else {
+            continue;
+        };
+        if lo > hi || hi == 0 {
+            continue;
+        }
+        work.lookups += 1;
+        if saved_pairs.contains(&pair)
+            || missing
+                .as_ref()
+                .is_some_and(|current| pair.as_str() >= current.as_str())
+        {
+            continue;
+        }
+        missing = Some(pair);
+    }
+    missing
+}
+
 /// The pair [`dump_state_covers`] would refuse a dump over: the first `domain-server` pair this
 /// node's state carries that `saved` does not name, or `None` when the state can anchor a dump.
 ///
@@ -586,21 +734,24 @@ pub fn dump_state_covers(node_state: &str, saved: &str) -> bool {
 /// of guessing from `set_bytes=0`. It is what `SHOW BINLOG EVENTS`' `Gtid_list` row names for that
 /// domain. Public because the rule is the engine's own: a test that expects one anchor or the other
 /// asks the product, rather than reading `sql_repl.cc` and writing its own copy of the check.
+///
+/// Cost when called by `Engine::set_refused` (guard R3): once per missing-binlog refusal,
+/// event-driven rather than per event or row. Each call scans both inputs once, O(T_saved + D_node),
+/// where `node_state` has one token per GTID domain-server pair reported by the server (a
+/// server-configuration bound, not a data bound). It allocates one `String` per successfully
+/// parsed domain token plus the saved `HashSet` and its storage; duplicate tokens can allocate
+/// transient strings. There is no interval merging, vector, or sort. The saved cursor column is
+/// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above `MAX_CURSOR_BYTES =
+/// 16,252,927` (`src/meta.rs:100-126,1914-1916`) — the stricter cursor sibling of #600's
+/// `state_text` guard (`src/meta.rs:205-220`). The shortest accepted positive MariaDB token is
+/// `0-0-1` (5 bytes, `src/source/maria.rs:409-431`), so `saved_pairs <= 16,252,927 / 5 =
+/// 3,250,585`; commas and cursor overhead only reduce it. Engine callers refuse an oversized
+/// in-memory set before this scan (`src/engine/startup.rs`, `src/engine/stream.rs`), so the saved
+/// walk is bounded by that schema limit. The ordinary stream connect precheck also calls this once
+/// per connect.
 pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
-    let want = parse_gtid_set(saved);
-    let named = |pair: &str| {
-        want.get(pair)
-            .is_some_and(|ivals| ivals.iter().any(|&(_, hi)| hi > 0))
-    };
-    // Sorted, so the line an operator reads (and a test asserts on) names the same pair every time
-    // the same two states are compared: the map the parse yields has no order of its own.
-    let mut missing: Vec<String> = parse_gtid_set(node_state)
-        .into_iter()
-        .filter(|(pair, ivals)| ivals.iter().any(|&(_, hi)| hi > 0) && !named(pair))
-        .map(|(pair, _)| pair)
-        .collect();
-    missing.sort();
-    missing.into_iter().next()
+    let mut work = DumpStateWork::default();
+    dump_state_unnamed_counted(node_state, saved, &mut work)
 }
 
 /// MariaDB's answer to `Flavor::dump_anchor_gap`: the pair its server would refuse a dump over, or
@@ -803,4 +954,91 @@ pub(crate) async fn can_resume(
     at: &crate::source::Position,
 ) -> anyhow::Result<bool> {
     crate::source::mysql::can_resume(conn, at).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dump_state_unnamed, dump_state_unnamed_counted, parse_gtid_token, DumpStateWork};
+
+    /// Two saved tokens per distinct pair make the distinction between insert attempts and the
+    /// distinct-pair set visible; node tokens are distinct and missing from the saved set.
+    fn states(pairs: usize) -> (String, String) {
+        let mut saved = String::new();
+        let mut node = String::new();
+        for i in 0..pairs {
+            for _ in 0..2 {
+                if !saved.is_empty() {
+                    saved.push(',');
+                }
+                saved.push_str(&format!("{}-1-1", i + 1));
+            }
+            if !node.is_empty() {
+                node.push(',');
+            }
+            node.push_str(&format!("{}-1-1", pairs + i + 1));
+        }
+        (node, saved)
+    }
+
+    #[test]
+    fn dump_state_unnamed_work_is_linear_at_two_sizes() {
+        let small_pairs = 4;
+        let large_pairs = small_pairs * 10;
+        let (small_node, small_saved) = states(small_pairs);
+        let (large_node, large_saved) = states(large_pairs);
+
+        let mut small_work = DumpStateWork::default();
+        let small = dump_state_unnamed_counted(&small_node, &small_saved, &mut small_work);
+        let mut large_work = DumpStateWork::default();
+        let large = dump_state_unnamed_counted(&large_node, &large_saved, &mut large_work);
+        assert!(small.is_some(), "the small input must find a missing pair");
+        assert!(large.is_some(), "the large input must find a missing pair");
+        assert_eq!(
+            dump_state_unnamed(&small_node, &small_saved).as_deref(),
+            small.as_deref(),
+            "the public dummy-counter path must run the same implementation"
+        );
+
+        // The counts are deliberately non-zero and include duplicate saved tokens: the set has
+        // only `pairs` entries while the work still scans every token and attempts every insert.
+        let small_counts = [
+            small_work.tokens_parsed,
+            small_work.set_inserts,
+            small_work.lookups,
+            small_work.saved_pairs,
+        ];
+        let large_counts = [
+            large_work.tokens_parsed,
+            large_work.set_inserts,
+            large_work.lookups,
+            large_work.saved_pairs,
+        ];
+        assert_eq!(small_counts, [12, 8, 4, 4]);
+        assert_eq!(large_counts, [120, 80, 40, 40]);
+        for (small, large) in small_counts.into_iter().zip(large_counts) {
+            assert_eq!(large, small * 10, "work did not scale linearly at 1x/10x");
+        }
+    }
+
+    /// The schema bound is arithmetic on the real saved-cursor limit, not a topology estimate.
+    /// `0-0-1` is the shortest accepted token with a positive high end (five bytes); commas and
+    /// the cursor's file/position wrapper can only make the pair count smaller.
+    #[test]
+    fn saved_pair_cap_uses_the_shortest_accepted_token() {
+        let (pair, lo, hi) = parse_gtid_token("0-0-1").expect("the shortest positive token parses");
+        assert_eq!((pair.as_str(), lo, hi), ("0-0", 1, 1));
+        assert_eq!("0-0-1".len(), 5);
+        // `meta` is a service module, so the library shape cannot name it. Keep the
+        // schema-bound assertion behind the same feature gate as the module; the
+        // parser and token-width checks above still run in both shapes.
+        #[cfg(feature = "service")]
+        {
+            assert_eq!(crate::meta::MAX_CURSOR_BYTES, 16_252_927);
+            assert_eq!(
+                crate::meta::MAX_CURSOR_BYTES / "0-0-1".len(),
+                3_250_585,
+                "16,252,927 saved bytes / 5 bytes per token"
+            );
+        }
+    }
 }

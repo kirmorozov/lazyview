@@ -340,8 +340,14 @@ pub fn parse_set(flavor: Flavor, text: &str) -> mysql::GtidSet {
 
 /// Merge one stream GTID (`uuid:gno` / `uuid:tag:gno`, or `domain-server-seq`) into the
 /// consumed set — the engine's per-committed-transaction call. The grammar is the flavor's;
-/// the cost note lives with each merge (in-place interval merge, allocation only for a
-/// first-time source id). `false` = not this flavor's grammar: the set is left untouched.
+/// a known key costs O(log K) borrowed lookup + O(log I) search + O(1) merge, with no key `String`
+/// allocation (I = that key's intervals). The tail moves in place, O(I), only when the interval
+/// count changes: a new gap (`Vec::insert`, no allocation apart from capacity growth) or a closed
+/// gap. A vacant key explicitly allocates one owned `String` and its first interval `Vec` buffer
+/// (capacity 1); `BTreeMap` insertion can additionally allocate a node on growth. Its ONE-interval
+/// normalization is O(1) and allocation-free. That vacant arm runs only for a new source id, not
+/// for each later transaction once the key exists.
+/// `false` = not this flavor's grammar: the set is left untouched.
 pub fn merge_gtid(flavor: Flavor, set: &mut mysql::GtidSet, gtid: &str) -> bool {
     match flavor {
         Flavor::MySql | Flavor::Percona => mysql::merge_gtid(set, gtid),
@@ -392,15 +398,100 @@ pub(crate) fn consumed_state(flavor: Flavor, st: &GtidState) -> Option<&str> {
     }
 }
 
+/// A fixed-capacity ASCII buffer for a GTID map key. Formatting into this buffer keeps the
+/// per-transaction lookup allocation-free; an owned `String` is made only after a vacant lookup.
+pub(crate) struct StackKey<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackKey<N> {
+    pub(crate) fn new() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push_byte(&mut self, byte: u8) -> bool {
+        if !byte.is_ascii() || self.len == N {
+            return false;
+        }
+        self.bytes[self.len] = byte;
+        self.len += 1;
+        true
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes[..self.len]).expect("GTID keys are ASCII")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackKey<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(std::fmt::Error)?;
+        if end > N || !s.is_ascii() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Stack-only counters for the adopted-cursor refusal render/cache path. The public render entry
+/// point supplies a dummy counter; the counted inner functions are shared with the crate's tests.
+#[derive(Default)]
+pub(crate) struct RenderWork {
+    pub(crate) entries_rendered: usize,
+    pub(crate) tokens_rendered: usize,
+    pub(crate) bytes_rendered: usize,
+    pub(crate) bytes_cloned: usize,
+}
+
 /// The consumed set in the flavor's own set grammar — the `[g=…]` text a cursor carries.
+/// On the adopted-cursor refusal path this runs at most once per stream session: the event
+/// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
+/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
+/// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
+/// clones once; the handler reuses that text. `GtidSet` values are non-empty by construction, so
+/// the counted render visits only real entries. Never per event or row.
 pub fn render_set(flavor: Flavor, set: &mysql::GtidSet) -> String {
+    let mut work = RenderWork::default();
+    render_set_counted(flavor, set, &mut work)
+}
+
+/// The counted implementation behind [`render_set`]. Both flavor renderers account for their real
+/// map entries, tokens and output bytes here; the engine's cache wrapper accounts for the returned
+/// `String` clone. The dirty-save call uses this same bounded-by-real-entries walk.
+pub(crate) fn render_set_counted(
+    flavor: Flavor,
+    set: &mysql::GtidSet,
+    work: &mut RenderWork,
+) -> String {
     match flavor {
-        Flavor::MySql | Flavor::Percona => mysql::render_set(set),
-        Flavor::MariaDb => maria::render_list(set),
+        Flavor::MySql | Flavor::Percona => mysql::render_set_counted(set, work),
+        Flavor::MariaDb => maria::render_list_counted(set, work),
         // The flavor renders no set: its `[g=…]` is an identity, written by the reader that owns
         // the slot, never rendered from this shape. An empty text is what an empty set renders
         // to, and the engine's GTID path never asks this flavor (its caps say `gtid: false`).
         Flavor::Postgres => String::new(),
+    }
+}
+
+/// The byte length of [`render_set`] without building its string. `None` means the rendered length
+/// exceeds `limit`; the walk stops there and allocates nothing, so an over-bound set is rejected
+/// before a render or a cache clone. The `GtidSet` invariant makes every visited entry real, so
+/// there is no empty-entry charge. The token spellings are the ones in `render_set_counted`.
+pub(crate) fn render_set_len_bounded(
+    flavor: Flavor,
+    set: &mysql::GtidSet,
+    limit: usize,
+) -> Option<usize> {
+    match flavor {
+        Flavor::MySql | Flavor::Percona => mysql::render_set_len_bounded(set, limit),
+        Flavor::MariaDb => maria::render_list_len_bounded(set, limit),
+        Flavor::Postgres => Some(0),
     }
 }
 
@@ -2534,6 +2625,22 @@ mod tests {
         assert!(maria::dump_state_covers("0-33114-999999", saved));
     }
 
+    /// The previous map/interval/sort implementation, kept as the test oracle for the linear scan.
+    fn reference_dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
+        let want = maria::parse_gtid_set(saved);
+        let named = |pair: &str| {
+            want.get(pair)
+                .is_some_and(|ivals| ivals.iter().any(|&(_, hi)| hi > 0))
+        };
+        let mut missing: Vec<String> = maria::parse_gtid_set(node_state)
+            .into_iter()
+            .filter(|(pair, ivals)| ivals.iter().any(|&(_, hi)| hi > 0) && !named(pair))
+            .map(|(pair, _)| pair)
+            .collect();
+        missing.sort();
+        missing.into_iter().next()
+    }
+
     /// The refusal says which pair it refused over: the engine logs this, and a test that expects
     /// one anchor rather than the other reads the same answer. Naming the pair is the difference
     /// between `set_bytes=0` and an operator being able to tell a foreign `gtid_domain_id` from a
@@ -2559,6 +2666,40 @@ mod tests {
             maria::dump_state_unnamed("0-33114-486924,7-9-3", "0-33114-486924,7-9-0").as_deref(),
             Some("7-9")
         );
+    }
+
+    #[test]
+    fn maria_dump_state_unnamed_linear_matches_reference() {
+        let cases = [
+            ("", "", None),
+            ("", "0-1-1", None),
+            ("0-1-1", "", Some("0-1")),
+            ("0-1-1", "0-1-1", None),
+            ("0-1-1,0-2-1", "0-1-1", Some("0-2")),
+            ("2-1-1,10-1-1,0-1-1", "", Some("0-1")),
+            ("2-1-1,10-1-1", "", Some("10-1")),
+            ("0-1-15,1-1-2", "0-1-10-20", Some("1-1")),
+            ("0-1-15", "0-1-10-20", None),
+            ("0-1-100,1-1-1", "0-1-10-20,0-1-1-2,0-1-5-6", Some("1-1")),
+            ("0-1-1", "0-1-20-10", Some("0-1")),
+            ("0-1-20-10", "", None),
+            ("0-1-1,bad,2-1-nope,3-1,4-1-2-x,5-1-0", "", Some("0-1")),
+            ("0-1-1", "0-1-nope,0-1,0-1-2-x", Some("0-1")),
+        ];
+        for (node_state, saved, expected) in cases {
+            let actual = maria::dump_state_unnamed(node_state, saved);
+            let reference = reference_dump_state_unnamed(node_state, saved);
+            assert_eq!(
+                actual.as_deref(),
+                reference.as_deref(),
+                "linear scan differs from the old implementation for node_state={node_state:?}, saved={saved:?}"
+            );
+            assert_eq!(
+                actual.as_deref(),
+                expected,
+                "wrong pair for node_state={node_state:?}, saved={saved:?}"
+            );
+        }
     }
 
     /// The same cursor the failing legs stored reads back through the flavor's own grammar
@@ -2651,5 +2792,474 @@ mod tests {
         let mut set = mysql::GtidSet::new();
         assert!(merge_gtid(Flavor::MariaDb, &mut set, "0-1-57"));
         assert_eq!(render_set(Flavor::MariaDb, &set), "0-1-57-57");
+    }
+
+    #[test]
+    fn known_gtid_keys_allocate_no_strings_during_transaction_merges() {
+        use std::hint::black_box;
+
+        const N: usize = 64;
+        let uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+        let mut mysql_set = mysql::GtidSet::new();
+        mysql_set.insert(uuid.to_string(), vec![(1, 1)]);
+        let mysql_gtids = (2..=(N as u64 + 1))
+            .map(|n| format!("{uuid}:{n}"))
+            .collect::<Vec<_>>();
+        // Warm the lookup and decoder outside the counted window, repeating an existing gno.
+        assert!(mysql::merge_gtid(&mut mysql_set, &format!("{uuid}:1")));
+        let ((), mysql_allocations) = crate::alloc_measure::count(|| {
+            for gtid in &mysql_gtids {
+                assert!(black_box(mysql::merge_gtid(
+                    &mut mysql_set,
+                    black_box(gtid.as_str()),
+                )));
+            }
+        });
+        assert_eq!(
+            mysql_allocations, 0,
+            "{N} transactions on a known MySQL key must not allocate"
+        );
+        assert_eq!(
+            mysql_set.get(uuid).map(Vec::as_slice),
+            Some(&[(1, N as u64 + 1)][..])
+        );
+
+        let mut maria_set = mysql::GtidSet::new();
+        maria_set.insert("0-1".to_string(), vec![(1, 1)]);
+        let maria_gtids = (2..=(N as u64 + 1))
+            .map(|n| format!("0-1-{n}"))
+            .collect::<Vec<_>>();
+        assert!(maria::merge_gtid(&mut maria_set, "0-1-1"));
+        let ((), maria_allocations) = crate::alloc_measure::count(|| {
+            for gtid in &maria_gtids {
+                assert!(black_box(maria::merge_gtid(
+                    &mut maria_set,
+                    black_box(gtid.as_str()),
+                )));
+            }
+        });
+        assert_eq!(
+            maria_allocations, 0,
+            "{N} transactions on a known MariaDB key must not allocate"
+        );
+        assert_eq!(
+            maria_set.get("0-1").map(Vec::as_slice),
+            Some(&[(1, N as u64 + 1)][..])
+        );
+
+        // A vacant-key control proves that the counter still observes real insertion work.
+        let mut new_mysql_set = mysql_set.clone();
+        let new_uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429563";
+        let new_gtid = format!("{new_uuid}:1");
+        let (_, new_mysql_allocations) = crate::alloc_measure::count(|| {
+            assert!(mysql::merge_gtid(&mut new_mysql_set, &new_gtid));
+        });
+        assert!(
+            new_mysql_allocations > 0,
+            "the vacant-key control must allocate a key and its map entry"
+        );
+    }
+
+    #[test]
+    fn merge_interval_binary_search_handles_gaps_and_coalescing() {
+        type Case<'a> = (&'a [(u64, u64)], u64, u64, &'a [(u64, u64)]);
+        let cases: &[Case<'_>] = &[
+            (&[], 5, 5, &[(5, 5)]),
+            (&[(1, 1), (5, 5)], 3, 3, &[(1, 1), (3, 3), (5, 5)]),
+            (&[(1, 1), (5, 5)], 2, 2, &[(1, 2), (5, 5)]),
+            (&[(1, 1), (5, 5)], 4, 4, &[(1, 1), (4, 5)]),
+            (&[(1, 1), (3, 3), (7, 7)], 2, 2, &[(1, 3), (7, 7)]),
+            (&[(1, 1), (3, 3), (7, 7)], 2, 6, &[(1, 7)]),
+            (&[(1, 5), (10, 15)], 7, 8, &[(1, 5), (7, 8), (10, 15)]),
+            (&[(1, 5), (10, 15)], 6, 9, &[(1, 15)]),
+            (
+                &[(u64::MAX - 1, u64::MAX)],
+                u64::MAX,
+                u64::MAX,
+                &[(u64::MAX - 1, u64::MAX)],
+            ),
+        ];
+        for &(initial, lo, hi, expected) in cases {
+            let mut actual = initial.to_vec();
+            mysql::merge_interval(&mut actual, lo, hi);
+            assert_eq!(
+                actual.as_slice(),
+                expected,
+                "merge [{lo}, {hi}] into {initial:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_sequential_merge_work_and_allocations_are_constant_at_two_sizes() {
+        use std::hint::black_box;
+
+        fn gaps(count: usize) -> Vec<(u64, u64)> {
+            (0..count)
+                .map(|i| {
+                    let n = 1 + 3 * i as u64;
+                    (n, n)
+                })
+                .collect()
+        }
+
+        let uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+        let mut observations = Vec::new();
+        for count in [10usize, 100] {
+            let index = count / 2;
+            let n = 1 + 3 * index as u64;
+            let mut intervals = gaps(count);
+            intervals.reserve(1);
+            let mut search_steps = 0;
+            let merged =
+                mysql::merge_interval_counted(&mut intervals, n + 1, n + 1, &mut search_steps);
+            assert_eq!(merged, 1, "one neighbour, not a walk of {count} intervals");
+            assert_eq!(intervals[index], (n, n + 1));
+            // Both `partition_point` calls search all `count` intervals. std's binary search halves
+            // `size` (size -= size / 2) while size > 1, one probe per halving, then probes once
+            // more: ceil(log2 count) + 1 probes per search at every split point (10: 5, 100: 8).
+            let probes_per_search = count.next_power_of_two().trailing_zeros() as usize + 1;
+            let search_bound = 2 * probes_per_search;
+            assert!(
+                search_steps <= search_bound,
+                "binary searches used {search_steps} probes, bound {search_bound}"
+            );
+
+            let mut measured = gaps(count);
+            measured.reserve(1);
+            let ((), core_allocations) = crate::alloc_measure::count(|| {
+                mysql::merge_interval(black_box(&mut measured), black_box(n + 1), black_box(n + 1));
+            });
+            assert_eq!(core_allocations, 0);
+
+            // A closed gap: n + 2 bridges (n, n + 1) and (n + 3, n + 3), so one interval is
+            // drained in place (an O(I) tail shift, no allocation).
+            let mut closed_steps = 0;
+            let (closed, closed_allocations) = crate::alloc_measure::count(|| {
+                mysql::merge_interval_counted(
+                    black_box(&mut measured),
+                    n + 2,
+                    n + 2,
+                    &mut closed_steps,
+                )
+            });
+            assert_eq!(closed, 2);
+            assert_eq!(measured.len(), count - 1);
+            assert_eq!(measured[index], (n, n + 3));
+            assert_eq!(closed_allocations, 0);
+            assert!(closed_steps <= search_bound);
+
+            // A new gap: m + 2 touches neither (m, m) nor (m + 4, m + 4), so `Vec::insert` shifts
+            // the tail into the reserved slot (an O(I) tail shift, no allocation). It returns after
+            // the first search.
+            let mut spaced: Vec<(u64, u64)> = (0..count)
+                .map(|i| {
+                    let m = 1 + 4 * i as u64;
+                    (m, m)
+                })
+                .collect();
+            spaced.reserve(1);
+            let m = 1 + 4 * index as u64;
+            let mut gap_steps = 0;
+            let (opened, gap_allocations) = crate::alloc_measure::count(|| {
+                mysql::merge_interval_counted(black_box(&mut spaced), m + 2, m + 2, &mut gap_steps)
+            });
+            assert_eq!(opened, 0);
+            assert_eq!(spaced.len(), count + 1);
+            assert_eq!(spaced[index + 1], (m + 2, m + 2));
+            assert_eq!(gap_allocations, 0);
+            assert!(gap_steps <= probes_per_search);
+
+            let mut mysql_set = mysql::GtidSet::new();
+            mysql_set.insert(uuid.to_string(), gaps(count));
+            let mysql_gtid = format!("{uuid}:{}", n + 1);
+            let ((), mysql_allocations) = crate::alloc_measure::count(|| {
+                assert!(black_box(mysql::merge_gtid(
+                    black_box(&mut mysql_set),
+                    black_box(mysql_gtid.as_str()),
+                )));
+            });
+            assert_eq!(mysql_allocations, 0);
+            assert_eq!(mysql_set.get(uuid).unwrap()[index], (n, n + 1));
+
+            let mut maria_set = mysql::GtidSet::new();
+            maria_set.insert("0-1".to_string(), gaps(count));
+            let maria_gtid = format!("0-1-{}", n + 1);
+            let ((), maria_allocations) = crate::alloc_measure::count(|| {
+                assert!(black_box(maria::merge_gtid(
+                    black_box(&mut maria_set),
+                    black_box(maria_gtid.as_str()),
+                )));
+            });
+            assert_eq!(maria_allocations, 0);
+            assert_eq!(maria_set.get("0-1").unwrap()[index], (n, n + 1));
+
+            println!(
+                "I={count}: search_steps={search_steps} (bound {search_bound}), merged={merged}, core_allocations={core_allocations}, mysql_allocations={mysql_allocations}, maria_allocations={maria_allocations}; closed_gap: steps={closed_steps}, merged={closed}, allocations={closed_allocations}; new_gap: steps={gap_steps} (bound {probes_per_search}), merged={opened}, allocations={gap_allocations}"
+            );
+            observations.push((
+                merged,
+                core_allocations,
+                mysql_allocations,
+                maria_allocations,
+                (closed, closed_allocations),
+                (opened, gap_allocations),
+            ));
+        }
+        // Only the O(log I) probe counts differ between the sizes; the merge work (intervals
+        // touched) and the allocations are identical.
+        assert_eq!(observations[0], observations[1]);
+    }
+
+    #[test]
+    fn vacant_key_insert_work_and_allocations_are_constant_at_two_sizes() {
+        use std::hint::black_box;
+
+        const MYSQL_KEY: &str = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+        const MARIA_KEY: &str = "9999-9999";
+        for (flavor, new_key) in [(Flavor::MySql, MYSQL_KEY), (Flavor::MariaDb, MARIA_KEY)] {
+            // This is the insertion called by the vacant arm of both `merge_gtid` functions. Measure
+            // that insertion itself, not merge_interval after the setup inserts.
+            let mut warm = mysql::GtidSet::new();
+            let mut warm_work = mysql::NormalizationWork::default();
+            warm.insert_counted(new_key.to_string(), vec![(1, 1)], &mut warm_work);
+
+            let mut observations = Vec::new();
+            for existing in [10usize, 100] {
+                let mut set = mysql::GtidSet::new();
+                for i in 0..existing {
+                    let key = match flavor {
+                        Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}"),
+                        Flavor::MariaDb => format!("{}-1", 1000 + i),
+                        _ => unreachable!(),
+                    };
+                    set.insert(key, vec![(1, 1)]);
+                }
+                assert_eq!(set.len(), existing);
+                assert!(!set.contains_key(new_key));
+
+                let mut work = mysql::NormalizationWork::default();
+                let (previous, allocations) = crate::alloc_measure::count(|| {
+                    set.insert_counted(
+                        black_box(new_key.to_string()),
+                        black_box(vec![(1, 1)]),
+                        &mut work,
+                    )
+                });
+                assert!(previous.is_none(), "the probe key must be vacant");
+                assert_eq!(set.len(), existing + 1);
+                assert_eq!(set.get(new_key).map(Vec::as_slice), Some(&[(1, 1)][..]));
+                assert!(work.visits > 0 && work.comparisons > 0);
+                println!(
+                    "{flavor:?}, K={existing}: normalization_visits={}, normalization_comparisons={}, allocations={allocations}",
+                    work.visits, work.comparisons
+                );
+                observations.push((work.visits, work.comparisons, allocations));
+            }
+            // K changes only the BTreeMap's O(log K) key search. The one-interval normalization
+            // walk, its comparisons, and the measured allocations are identical at the two sizes.
+            assert_eq!(
+                observations[0], observations[1],
+                "vacant-key one-interval insertion must not walk the existing keys"
+            );
+        }
+    }
+
+    #[test]
+    fn gtid_sets_omit_empty_interval_lists() {
+        let mysql = mysql::parse_gtid_set("bare:,bad:not-a-number,reversed:9-4,valid:1-2,valid:4");
+        assert!(mysql.values().all(|ivals| !ivals.is_empty()));
+        assert!(!mysql.contains_key("bare"));
+        assert!(!mysql.contains_key("bad"));
+        assert!(!mysql.contains_key("reversed"));
+        assert_eq!(
+            mysql.get("valid").map(Vec::as_slice),
+            Some(&[(1, 2), (4, 4)][..])
+        );
+
+        let maria = maria::parse_gtid_set("0-1-9-4,1-2-0,2-3,3-4-5-5");
+        assert!(maria.values().all(|ivals| !ivals.is_empty()));
+        assert_eq!(maria.len(), 1);
+        assert_eq!(maria.get("3-4").map(Vec::as_slice), Some(&[(5, 5)][..]));
+
+        // A host-built empty value is dropped by the type's public insert path, so it cannot
+        // reach either operation as a map entry.
+        let mut empty = mysql::GtidSet::new();
+        empty.insert("empty".into(), Vec::new());
+        assert!(empty.is_empty());
+        assert!(!empty.contains_key("empty"));
+        assert!(mysql::gtid_missing(&empty, &mysql::GtidSet::new()).is_empty());
+        assert!(mysql::gtid_subset(&empty, &mysql::GtidSet::new()));
+    }
+
+    fn empty_interval_input(flavor: Flavor, count: usize) -> String {
+        (0..count)
+            .map(|i| match flavor {
+                Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}:"),
+                Flavor::MariaDb => format!("{}-1-5-3", 1000 + i),
+                _ => unreachable!("only the two binlog flavors have interval sets"),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn counted_length_visits(
+        flavor: Flavor,
+        set: &mysql::GtidSet,
+        limit: usize,
+    ) -> (Option<usize>, usize) {
+        let mut visits = 0;
+        let length = match flavor {
+            Flavor::MySql | Flavor::Percona => {
+                mysql::render_set_len_bounded_counted(set, limit, &mut visits)
+            }
+            Flavor::MariaDb => maria::render_list_len_bounded_counted(set, limit, &mut visits),
+            Flavor::Postgres => unreachable!("PostgreSQL has no interval set"),
+        };
+        (length, visits)
+    }
+
+    #[test]
+    fn empty_interval_input_does_not_add_bounded_length_visits() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let small_input = empty_interval_input(flavor, 4);
+            let large_input = empty_interval_input(flavor, 40);
+            assert_eq!(small_input.split(',').count(), 4);
+            assert_eq!(large_input.split(',').count(), 40);
+            let small = super::parse_set(flavor, &small_input);
+            let large = super::parse_set(flavor, &large_input);
+            assert!(small.is_empty() && large.is_empty());
+
+            let (small_len, small_visits) = counted_length_visits(flavor, &small, usize::MAX);
+            let (large_len, large_visits) = counted_length_visits(flavor, &large, usize::MAX);
+            assert_eq!(small_len, Some(0));
+            assert_eq!(large_len, Some(0));
+            assert_eq!(small_visits, 0, "empty input keys must not be walked");
+            assert_eq!(large_visits, 0, "empty input keys must not be walked");
+            assert_eq!(super::render_set(flavor, &small), "");
+            assert_eq!(super::render_set(flavor, &large), "");
+        }
+    }
+
+    fn host_key(flavor: Flavor, i: usize) -> String {
+        match flavor {
+            Flavor::MySql => format!("00000000-0000-0000-0000-{i:012}"),
+            Flavor::MariaDb => format!("{}-1", 1000 + i),
+            _ => unreachable!("only the two binlog flavors have interval sets"),
+        }
+    }
+
+    fn host_empty_interval_set(flavor: Flavor, count: usize) -> mysql::GtidSet {
+        let mut set = mysql::GtidSet::new();
+        for i in 0..count {
+            // This is the public host construction path, not a parser bypass. The type drops the
+            // empty value instead of retaining a map entry for a later walk to visit.
+            set.insert(host_key(flavor, i), Vec::new());
+        }
+        set
+    }
+
+    fn host_set_with_empty_attempts(flavor: Flavor, count: usize) -> mysql::GtidSet {
+        let mut set = mysql::GtidSet::new();
+        let real_key = match flavor {
+            Flavor::MySql => "ffffffff-ffff-ffff-ffff-ffffffffffff",
+            Flavor::MariaDb => "9999-1",
+            _ => unreachable!("only the two binlog flavors have interval sets"),
+        };
+        set.insert(real_key.to_string(), vec![(1, 1)]);
+        for i in 0..count {
+            set.insert(host_key(flavor, i), Vec::new());
+        }
+        set
+    }
+
+    #[test]
+    fn host_empty_interval_entries_are_dropped_by_public_insert() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let small = host_empty_interval_set(flavor, 4);
+            let large = host_empty_interval_set(flavor, 40);
+            assert!(small.is_empty() && large.is_empty());
+            for set in [&small, &large] {
+                let (length, visits) = counted_length_visits(flavor, set, usize::MAX);
+                assert_eq!(length, Some(0));
+                assert_eq!(visits, 0);
+                let mut work = super::RenderWork::default();
+                assert_eq!(super::render_set_counted(flavor, set, &mut work), "");
+                assert_eq!(work.entries_rendered, 0);
+                assert_eq!(work.tokens_rendered, 0);
+                assert_eq!(work.bytes_rendered, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn host_empty_attempts_do_not_change_render_visits_at_1x_10x() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let small = host_set_with_empty_attempts(flavor, 4);
+            let large = host_set_with_empty_attempts(flavor, 40);
+            assert_eq!(small.len(), 1);
+            assert_eq!(large.len(), 1);
+            assert!(small.values().all(|ivals| !ivals.is_empty()));
+            assert!(large.values().all(|ivals| !ivals.is_empty()));
+
+            let mut small_work = super::RenderWork::default();
+            let mut large_work = super::RenderWork::default();
+            let small_text = super::render_set_counted(flavor, &small, &mut small_work);
+            let large_text = super::render_set_counted(flavor, &large, &mut large_work);
+            assert_eq!(small_text, large_text);
+            assert_eq!(small_work.entries_rendered, 1);
+            assert_eq!(large_work.entries_rendered, small_work.entries_rendered);
+            assert_eq!(small_work.tokens_rendered, 1);
+            assert_eq!(large_work.tokens_rendered, small_work.tokens_rendered);
+            assert_eq!(small_work.bytes_rendered, small_text.len());
+            assert_eq!(large_work.bytes_rendered, large_text.len());
+
+            let (small_len, small_visits) = counted_length_visits(flavor, &small, usize::MAX);
+            let (large_len, large_visits) = counted_length_visits(flavor, &large, usize::MAX);
+            assert_eq!(small_len, Some(small_text.len()));
+            assert_eq!(large_len, Some(large_text.len()));
+            assert_eq!(small_visits, 1);
+            assert_eq!(large_visits, small_visits);
+            println!(
+                "{flavor:?}: render_entries={}/{}, length_visits={}/{}",
+                small_work.entries_rendered,
+                large_work.entries_rendered,
+                small_visits,
+                large_visits
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_render_length_matches_and_rejects_before_allocating() {
+        use super::{parse_set, render_set, render_set_len_bounded};
+
+        let cases = [
+            (
+                Flavor::MySql,
+                parse_set(
+                    Flavor::MySql,
+                    "00000000-0000-0000-0000-000000000001:1-5:10,00000000-0000-0000-0000-000000000002:7",
+                ),
+            ),
+            (
+                Flavor::MariaDb,
+                parse_set(Flavor::MariaDb, "0-1-1-3,1-2-5-5"),
+            ),
+        ];
+        for (flavor, set) in cases {
+            let text = render_set(flavor, &set);
+            assert_eq!(
+                render_set_len_bounded(flavor, &set, usize::MAX),
+                Some(text.len()),
+                "{flavor:?}"
+            );
+            assert_eq!(
+                render_set_len_bounded(flavor, &set, text.len()),
+                Some(text.len())
+            );
+            assert_eq!(render_set_len_bounded(flavor, &set, text.len() - 1), None);
+            assert_eq!(render_set_len_bounded(flavor, &set, 0), None);
+        }
     }
 }

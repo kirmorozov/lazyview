@@ -658,11 +658,19 @@ impl Engine {
             // taken anyway, so naming it costs a `&'static str`.
             let mut held_back: Option<&'static str> = None;
             let mut held_back_pair: Option<String> = None;
+            // The schema bound is checked before rendering or cloning; the refusal handler reuses
+            // the text rendered here for this session.
             let mut gtid = if self.gtid_seed_hiw.is_some() {
                 held_back = Some("the seeding read's high-water mark is not consumed through yet");
                 None
             } else {
-                self.executed_gtid_text()
+                match self.executed_gtid_text_for_stream() {
+                    Ok(text) => text,
+                    Err(why) => {
+                        held_back = Some(why);
+                        None
+                    }
+                }
             };
             if gtid.is_none() && held_back.is_none() {
                 held_back = if self.gtid_seed_unproven {
@@ -690,14 +698,15 @@ impl Engine {
                     } else {
                         "the server's purged set could not be read"
                     };
-                    held_back = Some(why);
-                    gtid = None;
                     // Known, not guessed: the same end as a refused dump, reached without asking.
                     if read_ok && !self.foreign_start {
-                        if let Err(e) = self.leave_set_for_position(why).await {
+                        let set = gtid.as_deref().unwrap_or_default();
+                        if let Err(e) = self.leave_set_for_position(why, set).await {
                             debug!("the consumed set could not be read again yet: {e:#}");
                         }
                     }
+                    held_back = Some(why);
+                    gtid = None;
                 }
             } else if gtid.is_some() && self.xa_gap_no_gtid_dump {
                 held_back = Some("an XA commit arrived without its prepared transaction");
@@ -716,7 +725,12 @@ impl Engine {
             // asks the two questions and holds no product test of its own. (Cost note:
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only, and only for the flavor whose answer needs it.)
-            if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
+            // Not for an adopted cursor (`foreign_start`, #568): its file and position name a place
+            // in another server's binlog, so here the file/pos dump is no resume at all (a file
+            // this server lacks, or an offset that is no event boundary in its own: `ERROR 1236`).
+            // The set is the only anchor such a cursor has; a refusal of it is the clean stop of
+            // `on_missing_binlog`, naming the pair.
+            if gtid.is_some() && !self.foreign_start && self.flavor.dump_anchor_needs_state() {
                 let unnamed = match self.stream_role().gtid_state().await {
                     Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
@@ -807,8 +821,15 @@ impl Engine {
                         break 'reconnect;
                     }
                     if Self::binlog_unusable(&e) {
-                        self.on_missing_binlog(&e).await?;
+                        self.on_missing_binlog(&e, gtid.as_deref().unwrap_or_default())
+                            .await?;
                         pos = self.boundary.to_position();
+                        // A refused connect is a new session, not a tight retry loop: use the same
+                        // connect-cap wait as the other failed connects before the next attempt.
+                        tokio::select! {
+                            _ = tokio::time::sleep(supervisor::Policy::CONNECT.cap) => {}
+                            _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
+                        }
                         continue 'reconnect;
                     }
                     if binlog::is_duplicate_server_id(&e) && self.reroll_server_id() {
@@ -1003,7 +1024,8 @@ impl Engine {
                     }
                     Some(Err(e)) => {
                         if Self::binlog_unusable(&e) {
-                            self.on_missing_binlog(&e).await?;
+                            self.on_missing_binlog(&e, gtid.as_deref().unwrap_or_default())
+                                .await?;
                         } else if binlog::is_duplicate_server_id(&e) {
                             self.reroll_server_id();
                         } else if source::is_undecodable(&e) {
@@ -1351,8 +1373,8 @@ impl Engine {
     /// point of its own on the server that wrote it, so the stream goes on from there. The set does
     /// not: between what it names and the boundary it has a hole that nothing fills any more, every
     /// later dump anchored on it would be refused again, and so would a resume on another server.
-    async fn leave_set_for_position(&mut self, why: &str) -> Result<()> {
-        let set = self.executed_gtid_text().unwrap_or_default();
+    /// `set` is the text already rendered for this session; the cache is not asked again.
+    async fn leave_set_for_position(&mut self, why: &str, set: &str) -> Result<()> {
         self.reseed_executed().await?;
         self.boundary = Cursor::from_position(self.flavor, &self.boundary.to_position());
         warn!(
@@ -1369,7 +1391,24 @@ impl Engine {
     /// that drops them on its own ([`SourceCaps::cursor_purgeable`]) this is an expected event and
     /// `LAZYVIEW_ON_MISSING_BINLOG` decides what it costs; on one that does not, nothing policy-wise
     /// explains it and only a fail is honest.
-    pub(super) async fn on_missing_binlog(&mut self, e: &anyhow::Error) -> Result<()> {
+    ///
+    /// Cost (guard R3), adopted-cursor arm: once per missing-binlog refusal, event-driven rather
+    /// than per event or row. On this refusal path the session start renders once only when the set
+    /// changed and clones once; `session_set` reuses that text, so the handler adds zero renders
+    /// and zero clones. An allocation-free length check rejects an over-bound set before either.
+    /// Tokens rendered and bytes cloned are counted at 1x/10x. `set_refused` then calls
+    /// `dump_state_unnamed`, which scans every saved token and every node-state token once,
+    /// O(T_saved + D_node). `node_state` has one token per GTID domain-server pair reported by the
+    /// server, a server-configuration bound rather than a data bound. The scan allocates one
+    /// `String` per successfully parsed domain token plus the saved `HashSet` and its storage;
+    /// duplicate tokens can allocate transient strings. The saved cursor is schema-bounded by
+    /// `MAX_CURSOR_BYTES`; oversized in-memory sets are refused before this scan. There is no
+    /// interval merging, vector, or sort.
+    pub(super) async fn on_missing_binlog(
+        &mut self,
+        e: &anyhow::Error,
+        session_set: &str,
+    ) -> Result<()> {
         if !self.caps.cursor_purgeable {
             bail!(
                 "resume point {} is no longer served by a source that does not lose them: {e:#}",
@@ -1380,10 +1419,29 @@ impl Engine {
         // one try, on the server whose coordinates it is in. The next dump is not anchored on a set
         // (the seed's mark), so a position that is gone too comes back here and meets the policy.
         if self.stream_by_gtid && !self.foreign_start {
-            return self.leave_set_for_position(&format!("{e:#}")).await;
+            return self
+                .leave_set_for_position(&format!("{e:#}"), session_set)
+                .await;
         }
+        // #568: an adopted cursor's dump was anchored on its set, the only anchor it has here (its
+        // file and position name a place in another server's binlog), and this server refused it.
+        // The stop names the pair the server's state carries and the set never saw. Nothing is
+        // marked unusable: the saved file was never this server's to lose, and the right server
+        // back resumes — the start's own refusal (`Adopted::Refused`), met by the stream.
+        let refused = if self.stream_by_gtid && self.foreign_start {
+            Some(self.set_refused(session_set, e).await)
+        } else {
+            None
+        };
         match self.cfg.on_missing_binlog {
             MissingBinlog::Fail => {
+                if let Some(refused) = refused {
+                    bail!(
+                        "binlog position {} was written by another server: {refused}; set \
+                         LAZYVIEW_ON_MISSING_BINLOG=rebuild or LAZYVIEW_START_MODE=rebuild",
+                        self.boundary
+                    );
+                }
                 let msg = format!(
                     "binlog position {} is no longer available: {e:#}",
                     self.boundary
@@ -1396,10 +1454,17 @@ impl Engine {
                 Err(anyhow!(msg))
             }
             MissingBinlog::Rebuild => {
-                warn!(
-                    "binlog position {} purged; rebuilding all views",
-                    self.boundary
-                );
+                match &refused {
+                    Some(refused) => warn!(
+                        "binlog position {} was written by another server: {refused}; rebuilding \
+                         all views",
+                        self.boundary
+                    ),
+                    None => warn!(
+                        "binlog position {} purged; rebuilding all views",
+                        self.boundary
+                    ),
+                }
                 // #577, the runtime twin of the start arm (`startup.rs`'s `MissingBinlog::Rebuild`):
                 // the boundary is the coordinate the dump is opened at, so it belongs to the server
                 // the dump runs on and is asked there. `src` is the query role, which
@@ -1412,6 +1477,8 @@ impl Engine {
                     self.flavor,
                     &self.stream_role().current_position().await?,
                 );
+                // The boundary is this server's own position now: nothing adopted is left (#568).
+                self.foreign_start = false;
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
                 // seed is the state this server reports now — read after the new boundary —
@@ -2943,9 +3010,11 @@ impl Engine {
     pub(super) fn end_txn(&mut self, pos: Position) -> Cursor {
         self.in_txn = false;
         // The commit arrived: the whole transaction was read (the stream is sequential), so
-        // its number joins the consumed set — once per transaction, the in-place fast path of
-        // `mysql::merge_interval`, allocation only for a first-time source id (ruling 6). An
-        // XA transaction's prepared body waits in its `XaTxn` until it is resolved instead.
+        // its number joins the consumed set — once per transaction. A known source id costs
+        // O(log K) borrowed lookup + O(log I) search + O(1) merge in `mysql::merge_interval`; the
+        // tail moves in place, O(I), only when a gap opens (`Vec::insert`) or closes. Only a vacant
+        // id allocates its key and first interval vector, apart from capacity growth (ruling 6).
+        // An XA transaction's prepared body waits in its `XaTxn` until it is resolved instead.
         if let Some(g) = self.pending_gtid.take() {
             if self.in_xa_txn {
                 if let Some((_, xa)) = self.xa_current.as_mut() {
@@ -2964,7 +3033,10 @@ impl Engine {
         std::mem::replace(&mut self.boundary, next)
     }
 
-    /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
+    /// `g` joins the consumed set. A known key costs O(log K) borrowed lookup + O(log I) search +
+    /// O(1) merge; the tail moves in place, O(I), only when a gap opens (`Vec::insert`) or closes.
+    /// No vector rebuild or key allocation; only a vacant key allocates, apart from capacity growth
+    /// (ruling 6).
     pub(super) fn consume_gtid(&mut self, g: &str) {
         if source::merge_gtid(self.flavor, &mut self.executed, g) {
             // The set grew: both render caches are stale (flags only — the render itself waits for
