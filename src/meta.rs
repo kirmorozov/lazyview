@@ -1357,6 +1357,10 @@ pub async fn load_state<'a>(
 /// leftmost part of the table's primary key instead of scanning every definition; the caller still
 /// checks the row's `definition_id`, exactly as it did with the whole-table read. Startup keeps
 /// [`load_state`], which needs the other definitions' rows too.
+///
+/// Cost: one query per NON-routine build, never per binlog event; rows are this definition's
+/// current-name targets, read through the `(name, target)` primary-key prefix declared by
+/// `CREATE_STATE` (`src/meta.rs:268`).
 pub async fn load_state_for_definition<'a>(
     conn: impl Into<MetaConn<'a>>,
     name: &str,

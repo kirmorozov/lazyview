@@ -138,6 +138,8 @@ impl Engine {
         // definition exists for that name and target; the table itself if we created it. The read
         // uses the name's primary-key prefix; the row's definition_id is still checked below, so a
         // stale row cannot make a foreign side table ours.
+        // Cost: one query per NON-routine build, never per event; rows are this definition's
+        // current-name targets through the `(name, target)` primary-key prefix (`src/meta.rs:268`).
         let state = if routine {
             HashMap::new()
         } else {

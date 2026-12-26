@@ -1241,6 +1241,8 @@ mod tests {
         }
     }
 
+    /// PostgreSQL builds the same whole/narrow SQL pair as MySQL. The live twin test proves the
+    /// returned rows; this guard pins the rendered predicate and the key prefix it can use.
     #[test]
     fn pg_state_reads_keep_the_whole_read_and_narrow_by_name() {
         let all = state_select_sql("app", false);
@@ -1255,6 +1257,10 @@ mod tests {
             "the definition read must add only the primary-key name predicate: {one}"
         );
         assert!(one.contains("FROM \"app\".\"_lazyview_state\""), "{one}");
+        assert!(
+            create_state("app").contains("PRIMARY KEY (\"name\", \"target\")"),
+            "the narrowing predicate must use the state table's primary-key prefix"
+        );
     }
 
     /// The overview is a plain view: no `SQL SECURITY INVOKER`, no `CHECK`, no

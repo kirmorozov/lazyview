@@ -41,11 +41,13 @@ const TEST: &str = "pgsrc_meta_twin";
 // `MEDIUMTEXT` bound), so what each stores is the whole value and the comparison is of equal
 // bytes, not of two different truncations of the same text.
 const NAME: &str = "lv_twin_v";
+const OTHER_NAME: &str = "lv_twin_other";
 const TARGET: &str = "mv_a";
 const OTHER_TARGET: &str = "mv_b";
 const STALE1: &str = "lv_twin_stale1";
 const STALE2: &str = "lv_twin_stale2";
 const DEF_ID: u64 = 4242;
+const OTHER_DEF_ID: u64 = 4243;
 const HASH: &str = "0123456789abcdef";
 const INSTANCE: &str = "lvn-twin";
 
@@ -449,6 +451,13 @@ async fn run_sequence(fam: &mut Fam<'_>) -> Result<String> {
         .await?;
     fam.set_state(update(STALE2, TARGET, "error", true)).await?;
     fam.delete_stale_state(DEF_ID, NAME).await?;
+    // A second definition name and id are written after the stale cleanup, so the whole read has a
+    // row that the definition-scoped read must exclude without relying on the cleanup rule.
+    fam.set_state(StateUpdate {
+        definition_id: OTHER_DEF_ID,
+        ..update(OTHER_NAME, TARGET, "error", false)
+    })
+    .await?;
     // Everything that survives is then stopped with one reason.
     fam.mark_all_error("stopped by twin").await?;
 
@@ -491,19 +500,30 @@ async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
         }
     };
     let narrowed = load_for_definition(fam, NAME).await?;
-    let render = |rows: &HashMap<(String, String), StateRow>| {
+    assert!(
+        narrowed.keys().all(|(name, _)| name.as_str() == NAME),
+        "the definition-scoped read returned another definition name: {:?}",
+        narrowed.keys().collect::<Vec<_>>()
+    );
+    // The narrowed side is deliberately unfiltered: filtering both sides would hide a missing
+    // WHERE. Only the whole read is filtered here, to NAME, for the comparison.
+    let render = |rows: &HashMap<(String, String), StateRow>, filter: Option<&str>| {
         let mut lines = rows
             .iter()
-            .filter(|((name, _), _)| name.as_str() == NAME)
+            .filter(|((name, _), _)| filter.is_none_or(|wanted| name.as_str() == wanted))
             .map(|((name, target), r)| line(name, target, r, false, false, &None))
             .collect::<Vec<_>>();
         lines.sort();
         lines
     };
     assert_eq!(
-        render(&narrowed),
-        render(&rows),
-        "the definition-scoped read must return the same rows the build looks up"
+        render(&narrowed, None),
+        render(&rows, Some(NAME)),
+        "the definition-scoped read must return exactly the whole read's rows for {NAME}"
+    );
+    assert!(
+        rows.keys().any(|(name, _)| name.as_str() == OTHER_NAME),
+        "the whole read must still contain the second definition name's rows"
     );
     let mut lines = BTreeMap::new();
     for ((name, target), r) in rows {
@@ -651,8 +671,8 @@ async fn pgsrc_meta_twin_matches_mysql_field_by_field() {
 fn check_expected(snap: &str) -> Result<()> {
     let rows = snap.lines().count();
     anyhow::ensure!(
-        rows == 2,
-        "expected the kept row and the two leftovers (one dropped) = 2 rows, got {rows}:\n{snap}"
+        rows == 3,
+        "expected the kept row, the managed leftover, and the second-name row = 3 rows, got {rows}:\n{snap}"
     );
     anyhow::ensure!(
         snap.contains(&format!("{NAME}|{TARGET}|"))
@@ -666,6 +686,10 @@ fn check_expected(snap: &str) -> Result<()> {
     anyhow::ensure!(
         snap.contains(&format!("{STALE2}|{TARGET}|")) && snap.contains("managed=true"),
         "the managed leftover did not survive delete_stale_state:\n{snap}"
+    );
+    anyhow::ensure!(
+        snap.contains(&format!("{OTHER_NAME}|{TARGET}|")),
+        "the second definition name did not survive into the whole-read fixture:\n{snap}"
     );
     anyhow::ensure!(
         !snap.contains(&format!("{STALE1}|{TARGET}|")),
