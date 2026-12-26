@@ -41,7 +41,11 @@ pub(super) fn units_bytes(units: &UnitSet, partial: &[UnitSet]) -> usize {
 /// collections for the whole due-job loop, so this is not a per-job Vec allocation.
 fn dedup_target_list(all: &[String], lagging: &HashSet<String>, out: &mut Vec<String>) {
     out.clear();
-    out.extend(all.iter().filter(|t| !lagging.contains(t.as_str())).cloned());
+    out.extend(
+        all.iter()
+            .filter(|t| !lagging.contains(t.as_str()))
+            .cloned(),
+    );
 }
 
 /// What one flush's catalog re-check of a PostgreSQL source asks the engine to do, in the engine's

@@ -626,7 +626,9 @@ where
     let mut over = Vec::new();
     let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty);
     let mut fed: Option<Arc<Fed>> = None;
-    for t in r.failed.iter().map(|(t, _)| t).chain(lagging) {
+    macro_rules! hand_one {
+        ($t:expr) => {{
+            let t = $t;
         let Some(g) = l.lag.get_mut(t) else {
             continue;
         };
@@ -660,6 +662,13 @@ where
                 g.settle();
             }
         }
+            }};
+    }
+    for t in r.failed.iter().map(|(t, _)| t) {
+        hand_one!(t);
+    }
+    for t in lagging {
+        hand_one!(t);
     }
     over
 }
