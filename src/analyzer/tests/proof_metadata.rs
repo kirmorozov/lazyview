@@ -1,5 +1,6 @@
 use crate::analyze::{parse_definition, Mode, ViewPlan};
 use crate::catalog::test_catalog::wide_catalog;
+#[cfg(feature = "service")]
 use crate::mv::{layout_from, MvCol};
 
 fn analyzed_def(sql: &str) -> ViewPlan {
@@ -116,6 +117,7 @@ fn hidden_groups_and_unknown_shapes_have_no_proof() {
     }
 }
 
+#[cfg(feature = "service")]
 #[test]
 fn layout_copies_proof_for_nullable_group_outputs_and_column_list() {
     let plan = analyzed_def(
