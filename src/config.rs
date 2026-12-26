@@ -2124,6 +2124,53 @@ mod tests {
         .is_err());
     }
 
+    /// `LAZYVIEW_TEST_PG_SOURCE=1` lets a `postgres://` DSN through for the source and for the
+    /// metadata and lock roles (the endpoints `Engine::start` then opens by family); without the hook
+    /// every one of them is refused with the message it always had. A build without test hooks reads
+    /// neither the hook nor the role hooks: a `postgres://` source is refused there as before.
+    #[test]
+    fn the_pg_source_hook_admits_postgres_endpoints_and_only_it() {
+        let pg = "postgres://lv@pg:5432/app";
+        let refused = "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)";
+        for k in [
+            "LAZYVIEW_DSN",
+            "LAZYVIEW_TEST_META_DSN",
+            "LAZYVIEW_TEST_LOCK_DSN",
+        ] {
+            let mut pairs = vec![("LAZYVIEW_DSN", "mysql://lv@my:3306/app")];
+            pairs.retain(|(p, _)| *p != k);
+            pairs.push((k, pg));
+            assert_eq!(
+                cfg(&pairs).unwrap_err().to_string(),
+                refused,
+                "{k}, no hook"
+            );
+            pairs.push(("LAZYVIEW_TEST_PG_SOURCE", "1"));
+            let c = cfg(&pairs).unwrap_or_else(|e| panic!("{k} with the hook: {e:#}"));
+            assert!(c.test_pg_source);
+            let (got, family) = match k {
+                "LAZYVIEW_DSN" => (Some(c.dsn.clone()), crate::dialect::Family::Postgres),
+                "LAZYVIEW_TEST_META_DSN" => {
+                    (c.test_meta_dsn.clone(), crate::dialect::Family::Mysql)
+                }
+                _ => (c.test_lock_dsn.clone(), crate::dialect::Family::Mysql),
+            };
+            assert!(
+                got.as_deref().is_some_and(|d| d.starts_with(pg)),
+                "{k}: {got:?}"
+            );
+            assert_eq!(c.source_family, family, "{k}");
+        }
+        let m: HashMap<String, String> = [("LAZYVIEW_DSN", pg), ("LAZYVIEW_TEST_PG_SOURCE", "1")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let get = |key: &str| m.get(key).cloned();
+        let release =
+            Config::from_lookup_with_mem_read(|key| test_hook_get(false, &get, key), &mut |_| None);
+        assert_eq!(release.unwrap_err().to_string(), refused);
+    }
+
     /// The telemetry gate: `OTEL_CONFIG_FILE` is the switch *and* the config source. Unset, empty or
     /// whitespace-only is off, and off quietly; an existing readable regular file is on; anything
     /// else — a missing path, a directory — is off with the one `WARN` that names the variable and
