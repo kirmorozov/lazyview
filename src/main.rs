@@ -81,9 +81,9 @@ fn chain(e: &anyhow::Error) -> String {
 
 fn init_logging() {
     let filter = EnvFilter::try_from_env("RUST_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    let json = std::env::var("LAZYVIEW_LOG_FORMAT")
+    let json = std::env::var(lazyview::config::LOG_FORMAT_ENV)
         .map(|v| v.eq_ignore_ascii_case("json"))
-        .unwrap_or(false);
+        .unwrap_or_else(|_| lazyview::config::default_log_format().eq_ignore_ascii_case("json"));
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     if json {
         tracing_subscriber::fmt()
@@ -101,33 +101,35 @@ fn init_logging() {
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut setup_run = false;
-    match std::env::args().nth(1).as_deref() {
-        Some("--version" | "-V" | "version") => {
+    let action = match lazyview::cli::parse(std::env::args().nth(1).as_deref()) {
+        Ok(action) => action,
+        Err(other) => {
+            eprintln!("unknown argument `{other}`\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    };
+    match action {
+        lazyview::cli::CliAction::Version => {
             println!("lazyview {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
-        Some("--help" | "-h" | "help") => {
+        lazyview::cli::CliAction::Help => {
             print!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        Some("setup") => setup_run = true,
-        Some("run") => {}
-        Some("healthcheck") => {
+        lazyview::cli::CliAction::Setup => setup_run = true,
+        lazyview::cli::CliAction::Run => {}
+        lazyview::cli::CliAction::Healthcheck => {
             let addr = std::env::var("LAZYVIEW_HEALTH_ADDR")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| ([127, 0, 0, 1], 8080).into());
+                .unwrap_or_else(lazyview::config::default_health_addr);
             return if lazyview::health::probe(addr).await {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
             };
         }
-        Some(other) => {
-            eprintln!("unknown argument `{other}`\n\n{HELP}");
-            return ExitCode::from(2);
-        }
-        None => {}
     }
     init_logging();
 

@@ -89,6 +89,8 @@ pub mod source;
 #[cfg(feature = "service")]
 pub mod accumulate;
 #[cfg(feature = "service")]
+pub mod cli;
+#[cfg(feature = "service")]
 pub mod config;
 #[cfg(feature = "service")]
 pub mod coord;
@@ -100,6 +102,8 @@ pub mod engine;
 pub mod exec;
 #[cfg(feature = "service")]
 pub mod health;
+#[cfg(feature = "service")]
+pub mod interface;
 #[cfg(feature = "service")]
 pub mod lookback;
 #[cfg(feature = "service")]

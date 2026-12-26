@@ -22,6 +22,7 @@
 use crate::dialect::postgres::{
     DETERMINISTIC, JSON_PRODUCING, NONDETERMINISTIC, NULL_STRICT, STR_FUNCTIONS,
 };
+use crate::dialect::postgres_signatures::SIGNATURES;
 use crate::livetest::{servers, Db};
 
 /// The `IN (…)` list of the lower-cased names, each a `pg_catalog` identifier of `[a-z_]` only.
@@ -382,6 +383,50 @@ async fn arrow_operators_follow_the_json_rule_on_the_server() {
             "{}: `jsonb ->> text` yields text, saw {:?}",
             server.flavor,
             by_op.get("->>")
+        );
+    }
+}
+
+/// The argument-type table (`crate::dialect::postgres_signatures`, #964) against the server: every
+/// row is a `pg_catalog` overload with exactly those input types, scalar, with that `provolatile`.
+/// The leg runs the generator's own probe, `scripts/pg-proc-signatures.sql`, on every major of the
+/// grid, so a row that differs on any major reads red here (it belongs out of the table: Unknown).
+#[tokio::test]
+async fn signatures_match_pg_proc_on_every_server() {
+    let Some(servers) = servers("pgsrc::fn_vocab::signatures_match_pg_proc_on_every_server") else {
+        return;
+    };
+    assert!(!SIGNATURES.is_empty(), "an empty table proves nothing");
+    for server in &servers {
+        let db = Db::new(server, "fnv_sig").await.unwrap();
+        let rows = db
+            .rows(include_str!("../../scripts/pg-proc-signatures.sql"))
+            .await
+            .unwrap();
+        db.cleanup().await;
+        let probed: std::collections::HashMap<(String, String), (String, String)> = rows
+            .iter()
+            .map(|r| {
+                let col = |i: usize| r[i].as_deref().unwrap_or_default().to_string();
+                ((col(0), col(1)), (col(2), col(3)))
+            })
+            .collect();
+        let wrong: Vec<String> = SIGNATURES
+            .iter()
+            .filter_map(|(name, types, volatility)| {
+                let key = (name.to_string(), types.join(","));
+                let want = (volatility.to_string(), "true".to_string());
+                match probed.get(&key) {
+                    Some(got) if *got == want => None,
+                    got => Some(format!("{name}({}): {got:?}", types.join(", "))),
+                }
+            })
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{}: rows of postgres_signatures.rs the server answers differently \
+             (probed (provolatile, scalar), or None when absent): {wrong:?}",
+            server.flavor
         );
     }
 }

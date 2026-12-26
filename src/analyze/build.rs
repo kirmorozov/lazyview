@@ -1,3 +1,4 @@
+use super::pg_types::CallTypes;
 use super::*;
 use super::{columns::*, expr::*, follow::Statements, parse::*, plan::*, routes::*, vocab::*};
 use crate::analyzer::and_all;
@@ -406,7 +407,10 @@ fn plan_block_impl(
     // aggregate inputs) are read columns, whether or not they are projected (L1).
     let order_usage = order_by.clone();
     let top_n = top_n_limit;
-    let (reason, has_agg, windows) = scan_exprs_with_options(select, def.family, check_functions);
+    // The flat scope types a PostgreSQL call's arguments (`pg_types`); MySQL's answers are by name.
+    let types = (def.family == Family::Postgres).then_some(&scope as &dyn CallTypes);
+    let (reason, has_agg, windows) =
+        scan_exprs_with_options(select, def.family, check_functions, types);
     if let Some(r) = reason {
         return Ok(full(&r));
     }
@@ -433,7 +437,7 @@ fn plan_block_impl(
             }
             if check_functions {
                 if let Expr::Function(f) = e {
-                    if let Some(r) = function_determinism_reason(f, def.family, true) {
+                    if let Some(r) = function_determinism_reason(f, def.family, true, types) {
                         why = Some(r);
                         return ControlFlow::Break(());
                     }

@@ -219,7 +219,7 @@ fn state_text(column: &str, bound: usize, value: Option<&str>) -> Option<String>
     ))
 }
 
-const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
+pub(crate) const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
   `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   `name` VARCHAR(64) NULL DEFAULT NULL,
   `definition` MEDIUMTEXT NOT NULL,
@@ -248,7 +248,7 @@ const CREATE_DEFS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview` (
 /// width either: a cursor above [`MAX_CURSOR_BYTES`] is refused by [`save_position`] rather than
 /// stored, and a longer message, index record or access-plan text (#656) is refused by
 /// [`state_text`] — never cut.
-const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
+pub(crate) const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   `name` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   `target` VARCHAR(64) NOT NULL,
   `definition_id` BIGINT UNSIGNED NOT NULL,
@@ -268,7 +268,7 @@ const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_state` (
   PRIMARY KEY (`name`, `target`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 
-const CREATE_STATUS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_status` (
+pub(crate) const CREATE_STATUS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_status` (
   `instance_id` VARCHAR(64) NOT NULL PRIMARY KEY,
   `binlog_file` VARCHAR(255) NOT NULL,
   `binlog_pos` BIGINT UNSIGNED NOT NULL,
@@ -279,7 +279,7 @@ const CREATE_STATUS: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_status` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 
 /// Columns added after the first release: (table, column, definition). Applied if missing.
-const MIGRATIONS: &[(&str, &str, &str)] = &[
+pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
     (DEFS, "name", "VARCHAR(64) NULL DEFAULT NULL AFTER `id`"),
     (
         DEFS,
@@ -403,16 +403,212 @@ fn create_defs(defs_schema: &str) -> String {
     CREATE_DEFS.replacen(&format!("`{DEFS}`"), &defs_table(defs_schema), 1)
 }
 
+/// Which metadata table supplies an overview column. This is catalog metadata, not an alias
+/// inferred from the rendered SQL.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OverviewSource {
+    Defs,
+    State,
+}
+
+impl OverviewSource {
+    pub(crate) fn table(self) -> &'static str {
+        match self {
+            Self::Defs => DEFS,
+            Self::State => STATE,
+        }
+    }
+
+    fn alias(self) -> char {
+        match self {
+            Self::Defs => 'd',
+            Self::State => 's',
+        }
+    }
+}
+
+/// The expression used to render an overview output column.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OverviewExpression {
+    Column,
+    NameFallback,
+}
+
+/// One output column of `_lazyview_overview`, shared by both SQL dialects and the interface
+/// contract. `source_column` is the catalog column whose type the contract reports; the name
+/// fallback still has its explicit expression kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OverviewColumn {
+    pub(crate) output: &'static str,
+    pub(crate) source: OverviewSource,
+    pub(crate) source_column: &'static str,
+    pub(crate) expression: OverviewExpression,
+}
+
+/// The overview's complete column list, in SELECT order. Keep this list as the single source for
+/// the view renderer and the outer-interface contract; do not infer either from SQL text.
+pub(crate) const OVERVIEW_COLUMNS: &[OverviewColumn] = &[
+    OverviewColumn {
+        output: "id",
+        source: OverviewSource::Defs,
+        source_column: "id",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "name",
+        source: OverviewSource::Defs,
+        source_column: "name",
+        expression: OverviewExpression::NameFallback,
+    },
+    OverviewColumn {
+        output: "target",
+        source: OverviewSource::State,
+        source_column: "target",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "enabled",
+        source: OverviewSource::Defs,
+        source_column: "enabled",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "state",
+        source: OverviewSource::State,
+        source_column: "state",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "mode",
+        source: OverviewSource::State,
+        source_column: "mode",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "detail",
+        source: OverviewSource::State,
+        source_column: "detail",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "route",
+        source: OverviewSource::State,
+        source_column: "route",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "access",
+        source: OverviewSource::State,
+        source_column: "access",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "last_error",
+        source: OverviewSource::State,
+        source_column: "last_error",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "failed_indexes",
+        source: OverviewSource::State,
+        source_column: "failed_indexes",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "refreshed_at",
+        source: OverviewSource::State,
+        source_column: "refreshed_at",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "definition_updated_at",
+        source: OverviewSource::Defs,
+        source_column: "updated_at",
+        expression: OverviewExpression::Column,
+    },
+    OverviewColumn {
+        output: "definition",
+        source: OverviewSource::Defs,
+        source_column: "definition",
+        expression: OverviewExpression::Column,
+    },
+];
+
+fn push_overview_identifier(sql: &mut String, alias: char, column: &str, quote: char) {
+    sql.push(alias);
+    sql.push('.');
+    sql.push(quote);
+    sql.push_str(column);
+    sql.push(quote);
+}
+
+fn render_overview_select(quote: char, postgres: bool) -> String {
+    let mut sql = String::new();
+    for (index, column) in OVERVIEW_COLUMNS.iter().enumerate() {
+        // Preserve the established DDL layout; the golden test pins every byte.
+        if index == 6 {
+            sql.push_str(",\n       ");
+        } else if index != 0 {
+            sql.push_str(", ");
+        }
+        match column.expression {
+            OverviewExpression::Column => {
+                push_overview_identifier(
+                    &mut sql,
+                    column.source.alias(),
+                    column.source_column,
+                    quote,
+                );
+                if column.output != column.source_column {
+                    sql.push_str(" AS ");
+                    sql.push(quote);
+                    sql.push_str(column.output);
+                    sql.push(quote);
+                }
+            }
+            OverviewExpression::NameFallback => {
+                sql.push_str("COALESCE(");
+                push_overview_identifier(&mut sql, 'd', column.source_column, quote);
+                sql.push_str(", ");
+                push_overview_identifier(&mut sql, 's', column.source_column, quote);
+                if postgres {
+                    sql.push_str(", '#' || ");
+                    push_overview_identifier(&mut sql, 'd', "id", quote);
+                    sql.push_str("::pg_catalog.text");
+                } else {
+                    sql.push_str(", CONCAT('#', ");
+                    push_overview_identifier(&mut sql, 'd', "id", quote);
+                    sql.push(')');
+                }
+                sql.push_str(") AS ");
+                sql.push(quote);
+                sql.push_str(column.output);
+                sql.push(quote);
+            }
+        }
+    }
+    sql
+}
+
+pub(crate) fn overview_select_list_mysql() -> String {
+    render_overview_select('`', false)
+}
+
+pub(crate) fn overview_select_list_postgres() -> String {
+    render_overview_select('"', true)
+}
+
 /// One-stop status: every definition with its per-target state. The definitions table is
 /// qualified: it may live in the definitions schema, the view itself is created in the service's
 /// own schema next to the status tables.
-fn create_overview(defs_schema: &str) -> String {
+pub(crate) fn create_overview(defs_schema: &str) -> String {
     format!(
         "CREATE OR REPLACE SQL SECURITY INVOKER VIEW `_lazyview_overview` AS
-SELECT d.`id`, COALESCE(d.`name`, s.`name`, CONCAT('#', d.`id`)) AS `name`, s.`target`, d.`enabled`, s.`state`, s.`mode`,
-       s.`detail`, s.`route`, s.`access`, s.`last_error`, s.`failed_indexes`, s.`refreshed_at`, d.`updated_at` AS `definition_updated_at`, d.`definition`
-FROM {} d LEFT JOIN `_lazyview_state` s ON s.`definition_id` = d.`id`",
-        defs_table(defs_schema)
+SELECT {}
+FROM {} d LEFT JOIN `{}` s ON s.`definition_id` = d.`id`",
+        overview_select_list_mysql(),
+        defs_table(defs_schema),
+        STATE
     )
 }
 
@@ -431,7 +627,7 @@ pub fn fence_unavailable(e: &anyhow::Error, fallback: &str) -> String {
 /// the operations run only checks for it (`verify` below). The DDL text mirrors the private
 /// `create_sql` in `src/fence.rs`; that file owns the fence table's DDL, so the copy `setup`
 /// writes is kept in sync here (unit test: `fence_create_sql_matches`).
-fn create_fence() -> String {
+pub(crate) fn create_fence() -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS `{}` (`id` VARCHAR(64) NOT NULL PRIMARY KEY, \
          `n` BIGINT UNSIGNED NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -2417,6 +2613,22 @@ mod tests {
         )));
         assert!(sql.contains("`id` VARCHAR(64) NOT NULL PRIMARY KEY"));
         assert!(sql.contains("`n` BIGINT UNSIGNED NOT NULL"));
+    }
+
+    /// The structured column list must not change either dialect's established view text.
+    #[test]
+    fn overview_sql_is_byte_identical_to_golden() {
+        let mysql = r#"CREATE OR REPLACE SQL SECURITY INVOKER VIEW `_lazyview_overview` AS
+SELECT d.`id`, COALESCE(d.`name`, s.`name`, CONCAT('#', d.`id`)) AS `name`, s.`target`, d.`enabled`, s.`state`, s.`mode`,
+       s.`detail`, s.`route`, s.`access`, s.`last_error`, s.`failed_indexes`, s.`refreshed_at`, d.`updated_at` AS `definition_updated_at`, d.`definition`
+FROM `app`.`_lazyview` d LEFT JOIN `_lazyview_state` s ON s.`definition_id` = d.`id`"#;
+        assert_eq!(create_overview("app"), mysql);
+
+        let pg = r#"CREATE OR REPLACE VIEW "app"."_lazyview_overview" AS
+SELECT d."id", COALESCE(d."name", s."name", '#' || d."id"::pg_catalog.text) AS "name", s."target", d."enabled", s."state", s."mode",
+       s."detail", s."route", s."access", s."last_error", s."failed_indexes", s."refreshed_at", d."updated_at" AS "definition_updated_at", d."definition"
+FROM "app"."_lazyview" d LEFT JOIN "app"."_lazyview_state" s ON s."definition_id" = d."id""#;
+        assert_eq!(postgres::create_overview("app", "app"), pg);
     }
 
     /// The definitions table is always named with its schema (the service account may have SELECT
