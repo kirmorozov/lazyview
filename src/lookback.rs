@@ -1466,7 +1466,7 @@ mod tests {
             let small_image = key(&[7, 99, 0]);
             let large_image = key(&[8, 99, 0]);
             let mut link = Vec::new();
-            let hit = |image: &Key, expected: usize| {
+            let mut hit = |image: &Key, expected: usize| {
                 let mut units = UnitSet::default();
                 work::take_visits();
                 let result = serve(&answers, pv, image, &mut link, &mut units);
