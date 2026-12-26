@@ -615,14 +615,19 @@ impl ViewDirty {
     /// cannot start its build yet or when a build hands its debt to the next version.
     #[inline]
     pub fn inherit_rebuild(&mut self, other: &ViewDirty) {
-        self.rebuild |= other.rebuild;
-        self.rebuild_reasons |= other.rebuild_reasons;
+        if other.rebuild {
+            self.rebuild = true;
+            self.rebuild_reasons |= other.reasons_for_build();
+        }
     }
 
     /// Reasons to report for a build. A legacy boolean with no sidecar is explicitly `unknown`,
-    /// never silently relabelled as a row-level cause.
+    /// never silently relabelled as a row-level cause. A buffer with no rebuild owes no reason,
+    /// even if an older propagation path left a sidecar behind.
     pub fn reasons_for_build(&self) -> RebuildReasons {
-        if self.rebuild && self.rebuild_reasons.is_empty() {
+        if !self.rebuild {
+            RebuildReasons::default()
+        } else if self.rebuild_reasons.is_empty() {
             RebuildReasons::one(RebuildReason::Unknown)
         } else {
             self.rebuild_reasons

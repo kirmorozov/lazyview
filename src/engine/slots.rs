@@ -188,8 +188,9 @@ impl Engine {
             };
             let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
             let (decls, pk, refused, ignored) = index_decls(&def);
+            let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
             let s = &mut self.slots[idx];
-            if d.rebuild != s.rebuild_served && s.rebuild_asked.is_none() {
+            if rebuild_requested && s.rebuild_asked.is_none() {
                 s.rebuild_asked = Some(self.boundary.to_position());
                 s.rebuild_ack = Some(d.rebuild);
             }
@@ -250,6 +251,9 @@ impl Engine {
                 info!(view = %name, "definition changed; building the new version online (current version stays live)");
             }
             let mut reasons = RebuildReasons::one(RebuildReason::DefinitionChange);
+            if rebuild_requested {
+                reasons.insert(RebuildReason::OperatorRequest);
+            }
             if let Some(l) = self.slots[idx].live.as_ref() {
                 reasons |= l.dirty.reasons_for_build();
             }

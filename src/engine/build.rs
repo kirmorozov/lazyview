@@ -106,16 +106,20 @@ impl Engine {
         kind: BuildKind,
         mut reasons: RebuildReasons,
     ) {
+        let replacing = matches!(kind, BuildKind::Replace);
         // Starting a replacement can abort the build already in this slot. Keep the causes owed by
         // either version alongside the new request: the new build may be the one that reports the
-        // routine rebuild, and dropping the sidecar would make that rebuild invisible again.
-        if let Some(l) = self.slots[idx].live.as_ref() {
-            reasons |= l.dirty.reasons_for_build();
+        // routine rebuild, and dropping the sidecar would make that rebuild invisible again. A
+        // rejoin or lag catch-up does not replace that build, so it must not inherit its debt.
+        if replacing {
+            if let Some(l) = self.slots[idx].live.as_ref() {
+                reasons |= l.dirty.reasons_for_build();
+            }
+            if let Some(n) = self.slots[idx].next.as_ref() {
+                reasons |= n.dirty.reasons_for_build();
+            }
         }
-        if let Some(n) = self.slots[idx].next.as_ref() {
-            reasons |= n.dirty.reasons_for_build();
-        }
-        let partial = !matches!(kind, BuildKind::Replace);
+        let partial = !replacing;
         // A build rewrites this view's table from a fresh read of the source, so a whole-view
         // sweep in flight over the old one is nothing's future any more: end it and its cursors.
         // (What the build's own apply owes the view is `n.dirty`, and `Engine::refresh` starts a
@@ -279,18 +283,26 @@ impl Engine {
             read_check,
             test_read_check_misread,
         ));
-        let reasons = if matches!(kind, BuildKind::Replace) && reasons.is_empty() {
+        let reasons = if replacing && reasons.is_empty() {
             // A legacy caller that only set the boolean must still be visible. All production
             // callers pass a typed set; this is a defensive alarm, not a guessed row cause.
             RebuildReasons::one(RebuildReason::Unknown)
         } else {
             reasons
         };
-        let reason_codes = reasons.labels();
+        let reason_codes = if replacing {
+            reasons.labels()
+        } else {
+            String::new()
+        };
         if routine {
             debug!(view = %name, reason = %reason_codes, "rebuilding");
         } else {
-            info!(view = %name, targets = %targets.join(","), mode = %plan.mode, tracing = %plan.tracing(), reason = %reason_codes, "building");
+            if replacing {
+                info!(view = %name, targets = %targets.join(","), mode = %plan.mode, tracing = %plan.tracing(), reason = %reason_codes, "building");
+            } else {
+                info!(view = %name, targets = %targets.join(","), mode = %plan.mode, tracing = %plan.tracing(), "building");
+            }
             let ap = crate::access::AccessPlan::of(&plan);
             info!(view = %name, route = %ap.route_name(), fp = %ap.fingerprint, "access plan\n{ap}");
             for o in &ap.occurrences {
@@ -317,12 +329,18 @@ impl Engine {
         };
         // A lag catch-up adds a target to the live version: nothing is replaced and no row
         // changed, so it is a build (`stats::built`'s `false`), not a whole refresh. Both other
-        // kinds keep main's counting exactly.
+        // kinds keep main's counting exactly. Only Replace has typed dirty-buffer causes; a
+        // rejoin is not being mislabeled with an unrelated incremental rebuild reason.
         let replaces_live =
             !matches!(kind, BuildKind::LagCatchUp) && self.slots[idx].live.is_some();
+        let counted_reasons = if replacing {
+            reasons
+        } else {
+            RebuildReasons::default()
+        };
         self.slots[idx]
             .stats
-            .built_with_reasons(replaces_live, reason, reasons);
+            .built_with_reasons(replaces_live, reason, counted_reasons);
         self.slots[idx].last_full = Some(Instant::now());
         // Building again: views waiting for this one no longer show its error.
         let unblocked =

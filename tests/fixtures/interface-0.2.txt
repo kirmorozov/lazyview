@@ -415,7 +415,7 @@ metric|lazyview_view_images_marked_total|type=counter;labels=view
 metric|lazyview_view_last_flush_timestamp_seconds|type=gauge;labels=view
 metric|lazyview_view_lookup_queries_total|type=counter;labels=view
 metric|lazyview_view_pending_indexes|type=gauge;labels=view
-metric|lazyview_view_rebuild_reason_total|type=counter;labels=view,reason
+metric|lazyview_view_rebuild_reason_total|type=counter;labels=reason,view
 metric|lazyview_view_refresh_failures|type=gauge;labels=view
 metric|lazyview_view_rows_deleted_total|type=counter;labels=view
 metric|lazyview_view_rows_inserted_total|type=counter;labels=view

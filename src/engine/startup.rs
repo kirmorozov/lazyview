@@ -1108,6 +1108,7 @@ impl Engine {
             .await?;
         let mut rebuild_all =
             matches!(e.cfg.start_mode, StartMode::Rebuild | StartMode::Once) || stored.is_none();
+        let mut rebuild_all_reason = RebuildReason::Startup;
         let mut start = match &stored {
             Some(p) if !rebuild_all => p.clone(),
             // A PostgreSQL stream starts where its slot does: the admission below answers it.
@@ -1271,6 +1272,11 @@ impl Engine {
                 MissingBinlog::Rebuild => {
                     warn!("{why}; rebuilding all views");
                     rebuild_all = true;
+                    rebuild_all_reason = if gone {
+                        RebuildReason::BinlogPurged
+                    } else {
+                        RebuildReason::BinlogIncident
+                    };
                     start =
                         Cursor::from_position(e.flavor, &e.stream_role().current_position().await?);
                     // The rebuild anchors at this server's own position: nothing adopted is left.
@@ -1387,7 +1393,7 @@ impl Engine {
             .meta
             .run(async |c| meta::load_definitions(c, &e.defs_schema).await)
             .await?;
-        e.load_slots(defs, !rebuild_all).await?;
+        e.load_slots(defs, !rebuild_all, rebuild_all_reason).await?;
         e.rebuild_routes();
 
         if e.slots.is_empty() {
@@ -1769,7 +1775,12 @@ impl Engine {
     /// `_lazyview_state` — per start, never per definition reload or binlog event. The read is
     /// never defaulted: a failure to read the service's own rows must not look like "nothing
     /// served" and turn every acknowledged request into an unasked rebuild (guard R1 of #320).
-    pub(super) async fn load_slots(&mut self, defs: Vec<meta::DefRow>, resume: bool) -> Result<()> {
+    pub(super) async fn load_slots(
+        &mut self,
+        defs: Vec<meta::DefRow>,
+        resume: bool,
+        startup_reason: RebuildReason,
+    ) -> Result<()> {
         let defs: Vec<meta::DefRow> = defs.into_iter().filter(|d| d.enabled).collect();
         self.index_definitions(&defs);
         // One read of the service's own state rows feeds the name fallback and the served
@@ -1828,9 +1839,13 @@ impl Engine {
             self.slots[idx].rebuild_served = served_sofar(&states, d.id, &plan.name, &d.targets);
             let mut build = d.targets.clone();
             let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
-            let mut build_reason = RebuildReason::Startup;
+            let mut build_reasons = if resume {
+                RebuildReasons::default()
+            } else {
+                RebuildReasons::one(startup_reason)
+            };
             if rebuild_requested {
-                build_reason = RebuildReason::OperatorRequest;
+                build_reasons.insert(RebuildReason::OperatorRequest);
                 info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                 self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                 self.slots[idx].rebuild_ack = Some(d.rebuild);
@@ -1838,11 +1853,11 @@ impl Engine {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
                     Err(e) if read::is_read_position_refused(&e) => {
-                        build_reason = RebuildReason::BuildFailure;
+                        build_reasons.insert(RebuildReason::BuildFailure);
                         debug!(view = %plan.name, "cannot resume, rebuilding: {e:#}")
                     }
                     Err(e) => {
-                        build_reason = RebuildReason::BuildFailure;
+                        build_reasons.insert(RebuildReason::BuildFailure);
                         warn!(view = %plan.name, "cannot resume, rebuilding: {e:#}")
                     }
                 }
@@ -1850,18 +1865,15 @@ impl Engine {
             if build.is_empty() {
                 continue;
             }
+            if build_reasons.is_empty() {
+                // A partial resume still needs a first build for the targets it did not find.
+                build_reasons.insert(RebuildReason::Startup);
+            }
             let name = plan.name.clone();
             if self.slots[idx].live.is_none() {
                 // Nothing was resumed: the view's first build.
-                self.start_next(
-                    idx,
-                    plan,
-                    name,
-                    build,
-                    BuildKind::Replace,
-                    RebuildReasons::one(build_reason),
-                )
-                .await;
+                self.start_next(idx, plan, name, build, BuildKind::Replace, build_reasons)
+                    .await;
                 continue;
             }
             // What resume did not find live is built onto the live version once it answers
