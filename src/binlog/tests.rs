@@ -679,6 +679,7 @@ fn transaction_payload_positions() {
     t.map_event(payload(900, 120, 20)).unwrap();
     let err = t.map_event(xid(1000)).unwrap_err();
     let m = err.to_string();
+    assert!(m.contains("not expanded"), "{m}");
     assert!(m.contains(&format!("event type {}", ty::XID)), "{m}");
     assert!(m.contains("event size"), "{m}");
 }
@@ -710,6 +711,7 @@ fn rotation_and_table_map_retention() {
         .unwrap();
     let err = t.decoded_rows(3, &rows).unwrap_err();
     let m = err.to_string();
+    assert!(m.contains("no TABLE_MAP"), "{m}");
     assert!(m.contains("table id 3"), "{m}");
     assert!(m.contains("event size"), "{m}");
     // Heartbeats do not move the position.
@@ -786,6 +788,7 @@ fn unsupported_and_ignored_events() {
     for et in 165..=171u8 {
         let err = t.map_event(ev(et, 100, &[0; 8])).unwrap_err();
         let m = err.to_string();
+        assert!(m.contains("log_bin_compress"), "{m}");
         assert!(m.contains(&format!("event type {et}")), "{m}");
         assert!(m.contains("event size"), "{m}");
     }
@@ -882,6 +885,7 @@ fn mariadb_partial_rows_reassembled() {
     // A fragment that does not continue a rows event, and a length that does not add up.
     let err = t.map_event(partial_rows(3, 2, None, &[0; 4])).unwrap_err();
     let m = err.to_string();
+    assert!(m.contains("does not continue"), "{m}");
     assert!(m.contains("event type"), "{m}");
     assert!(m.contains("event size"), "{m}");
     t.map_event(partial_rows(2, 1, Some(100), &inner[..10]))
@@ -890,6 +894,7 @@ fn mariadb_partial_rows_reassembled() {
         .map_event(partial_rows(2, 2, None, &inner[10..]))
         .unwrap_err();
     let m = err.to_string();
+    assert!(m.contains("the rows event has 100"), "{m}");
     assert!(m.contains("event type"), "{m}");
     assert!(m.contains("event size"), "{m}");
 }
@@ -1350,6 +1355,7 @@ fn undecodable_rows_event_names_kind_table_position() {
     );
     assert!(m.contains("table id 7"), "{m}");
     assert!(m.contains("binlog.000001:240"), "{m}");
+    assert!(m.contains("no TABLE_MAP"), "{m}");
     assert!(m.contains("event type"), "{m}");
     assert!(m.contains("event size"), "{m}");
 }
@@ -1369,6 +1375,7 @@ fn undecodable_rows_event_names_the_table() {
     assert!(m.contains("table `shop`.`items`"), "{m}");
     assert!(m.contains("binlog.000001:320"), "{m}");
     assert!(m.contains("table id 9"), "{m}");
+    assert!(m.contains("not 9"), "{m}");
 }
 
 /// A mapping failure of the event itself (an event type this build refuses to read) is tagged too,
@@ -1391,6 +1398,7 @@ fn undecodable_map_failure_names_kind_and_position() {
         )),
         "{m}"
     );
+    assert!(m.contains("log_bin_compress"), "{m}");
     assert!(m.contains("event type"), "{m}");
     assert!(m.contains("event size"), "{m}");
 }
