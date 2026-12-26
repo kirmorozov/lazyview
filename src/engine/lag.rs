@@ -349,8 +349,8 @@ pub(super) fn source_was_away(slots: &mut [Slot], away: Duration, now: Instant) 
 }
 
 /// Lowers `floor` to `p` when that is a known position older than it. The copy goes into the
-existing floor with `clone_from`: its file-name `String` keeps its allocation when it has capacity,
-so lowering pins do not allocate a fresh `Position` in steady state.
+/// existing floor with `clone_from`: its file-name `String` keeps its allocation when it has capacity,
+/// so lowering pins do not allocate a fresh `Position` in steady state.
 pub(super) fn lower_pos(floor: &mut Position, p: Option<&Position>) {
     if let Some(p) = p.filter(|p| !p.file.is_empty()) {
         #[cfg(test)]
