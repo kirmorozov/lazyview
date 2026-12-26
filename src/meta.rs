@@ -1155,33 +1155,57 @@ pub async fn load_state<'a>(
     }
 }
 
-/// The MySQL arm of [`load_state`].
-async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
-    #[allow(clippy::type_complexity)]
-    let rows: Vec<(
-        String,
-        String,
-        u64,
-        String,
-        String,
-        i64,
-        Option<String>,
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = conn
-        .query(
-            "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, \
-             `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
-             CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR), \
-             CAST(`carry_indexes` AS CHAR) \
-             FROM `_lazyview_state`",
-        )
-        .await?;
-    Ok(rows
-        .into_iter()
+/// The state rows of one definition's current name.
+///
+/// `start_next` needs only the rows it looks up by `(name, target)`. Filtering on `name` uses the
+/// leftmost part of the table's primary key instead of scanning every definition; the caller still
+/// checks the row's `definition_id`, exactly as it did with the whole-table read. Startup keeps
+/// [`load_state`], which needs the other definitions' rows too.
+pub async fn load_state_for_definition<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    name: &str,
+) -> Result<HashMap<(String, String), StateRow>> {
+    match conn.into() {
+        MetaConn::Mysql(c) => load_state_mysql_where(c, Some(name)).await,
+        MetaConn::Postgres { client, schema } => {
+            postgres::load_state_for_definition(client, schema, name).await
+        }
+    }
+}
+
+const STATE_SELECT_MYSQL: &str =
+    "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, \
+     `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
+     CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR), \
+     CAST(`carry_indexes` AS CHAR) \
+     FROM `_lazyview_state`";
+
+#[allow(clippy::type_complexity)]
+type StateRowTuple = (
+    String,
+    String,
+    u64,
+    String,
+    String,
+    i64,
+    Option<String>,
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn state_select_mysql(for_definition: bool) -> String {
+    let mut sql = STATE_SELECT_MYSQL.to_string();
+    if for_definition {
+        sql.push_str(" WHERE `name` = ?");
+    }
+    sql
+}
+
+fn map_state_rows(rows: Vec<StateRowTuple>) -> HashMap<(String, String), StateRow> {
+    rows.into_iter()
         .map(
             |(n, t, id, hash, state, managed, access, served, pending, failed, built, carried)| {
                 state_row(
@@ -1200,7 +1224,24 @@ async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), S
                 )
             },
         )
-        .collect())
+        .collect()
+}
+
+/// The MySQL arm of [`load_state`].
+async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
+    load_state_mysql_where(conn, None).await
+}
+
+async fn load_state_mysql_where(
+    conn: &mut Conn,
+    name: Option<&str>,
+) -> Result<HashMap<(String, String), StateRow>> {
+    let sql = state_select_mysql(name.is_some());
+    let rows: Vec<StateRowTuple> = match name {
+        Some(name) => conn.exec(sql.as_str(), (name,)).await?,
+        None => conn.query(sql.as_str()).await?,
+    };
+    Ok(map_state_rows(rows))
 }
 
 /// One `_lazyview_state` row as the engine sees it — the one mapping both families'
@@ -2401,6 +2442,21 @@ mod tests {
                 .iter()
                 .any(|(t, c, _)| *t == STATE && *c == "rebuild_served"),
             "rebuild_served must arrive as an additive migration"
+        );
+    }
+
+    #[test]
+    fn state_reads_keep_the_whole_read_and_narrow_by_name() {
+        let all = state_select_mysql(false);
+        let one = state_select_mysql(true);
+        assert!(
+            !all.contains(" WHERE "),
+            "startup must keep the whole read: {all}"
+        );
+        assert_eq!(
+            one,
+            format!("{all} WHERE `name` = ?"),
+            "the definition read must add only the primary-key name predicate: {one}"
         );
     }
 
