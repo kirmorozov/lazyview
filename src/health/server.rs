@@ -35,6 +35,21 @@ pub const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 /// A health endpoint whose bind failed is tried again this often; it never stops the engine.
 pub const REBIND_EVERY: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The router's complete path table. The contract test reads this same table, so a route cannot
+/// disappear or be added without appearing in the outer-interface fixture. `Ctx::respond`'s
+/// lookup walks at most these seven entries: at most seven `&str` comparisons, no allocation in
+/// the lookup, and no query.
+pub(crate) const ENDPOINTS: &[(&str, Option<Probe>)] = &[
+    ("/", None),
+    ("/livez", Some(Probe::Live)),
+    ("/healthz", Some(Probe::Live)),
+    ("/startupz", Some(Probe::Startup)),
+    ("/readyz", Some(Probe::Ready)),
+    ("/metrics", None),
+    ("/stats", None),
+];
+
 const BUSY: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
@@ -384,13 +399,13 @@ impl Ctx {
     }
 
     fn respond(&self, req: &Request) -> Response {
-        let probe = match req.path.as_str() {
-            "/livez" | "/healthz" => Some(Probe::Live),
-            "/readyz" => Some(Probe::Ready),
-            "/startupz" => Some(Probe::Startup),
-            "/metrics" | "/" | "/stats" => None,
-            _ => return Response::text(404, "not found\n"),
+        let Some((_, probe)) = ENDPOINTS
+            .iter()
+            .find(|endpoint| endpoint.0 == req.path.as_str())
+        else {
+            return Response::text(404, "not found\n");
         };
+        let probe = *probe;
         if let Some(token) = &self.token {
             // `/metrics` and `/stats` describe the workload and its shape; with
             // LAZYVIEW_HEALTH_TOKEN set they answer only to `Authorization: Bearer <token>`.

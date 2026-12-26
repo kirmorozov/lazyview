@@ -1003,7 +1003,7 @@ impl Default for Registry {
 
 impl Registry {
     /// Swaps in the aggregator's latest snapshot.
-    fn publish(&self, s: Snapshot) {
+    pub(crate) fn publish(&self, s: Snapshot) {
         *lock(&self.published) = Arc::new(s);
     }
 
