@@ -28,6 +28,7 @@ pub(crate) mod decls;
 mod expr;
 pub(crate) mod follow;
 mod parse;
+mod pg_types;
 mod plan;
 mod routes;
 mod vocab;
