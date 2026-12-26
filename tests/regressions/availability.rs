@@ -1269,6 +1269,15 @@ fn view_builds(eng: &Engine, view: &str) -> usize {
         .count()
 }
 
+/// The ERROR reports of the re-plan panic hook, one per caught panic.
+fn replan_panics(eng: &Engine) -> usize {
+    std::fs::read_to_string(&eng.log_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("ERROR") && l.contains("hook panicked the replan of"))
+        .count()
+}
+
 /// Whether any build of `view` in this run read the table in full mode: the mode a view that is
 /// maintained incrementally is never supposed to fall into.
 fn built_in_full_mode(eng: &Engine, view: &str) -> bool {
@@ -1287,17 +1296,13 @@ async fn row_ids(c: &mut mysql_async::Conn, table: &str) -> Result<Vec<i64>> {
     Ok(rows.into_iter().map(|t| t.0).collect())
 }
 
-/// P-01: a `panic!` inside one view's refresh is THAT view's failure, not the service's. The flush's
-/// boundary catches it at the op and funnels it into the path the view's other failures already use:
-/// one ERROR naming the panic, the existing `error` state rows with their `last_error`, and the
-/// existing re-plan backoff whose re-plan rebuilds the view from the source (the round's buffer went
-/// with the unwound frame, so the re-read is what pays for it). What must not happen is everything
-/// else: the other view of the same source keeps applying changes while this one waits its backoff
-/// out, the process stays up, and the binlog loop is never restarted — no reconnect, no lost
-/// position, no second view disturbed. `LAZYVIEW_TEST_PANIC_VIEW=<marker>:refresh` arms the view's
-/// refresh op on the route its changes actually take (the supervisor's round, the sequential path's,
-/// or one job of the refresh core), `skip` lets the start's own rounds through and `fire` of 1 makes
-/// it one panic: the round after the rebuild is unhooked.
+/// P-01: a `panic!` inside one view's refresh halts THAT view immediately, not the service. The
+/// boundary writes one ERROR and `error` rows whose `last_error` names the panic and the documented
+/// operator rebuild. There is no automatic re-plan or rebuild: the other view keeps applying, the
+/// process and binlog loop stay up, and only an explicit `_lazyview.rebuild` increment brings the
+/// halted view back after the one-shot hook has fired. `LAZYVIEW_TEST_PANIC_VIEW=<marker>:refresh`
+/// arms the route its changes actually take; `skip` lets startup rounds through and `fire` of 1 makes
+/// it one panic, so the operator rebuild is unhooked.
 #[test]
 fn reg_panic_in_one_view_leaves_the_other_running() {
     scenario("reg_panic_view", |ctx| async move {
@@ -1316,7 +1321,6 @@ fn reg_panic_in_one_view_leaves_the_other_running() {
         let ov = [("LAZYVIEW_TEST_PANIC_VIEW", "/*boom*/:refresh:12")];
         let (db, mut eng) = setup(&ctx, "reg_panic_view", ENTITIES, &specs, &ov).await?;
         let mut c = db.conn().await?;
-        let before = eng.snapshot();
         // The startup stream: the count every later assertion is compared to.
         let opened = binlog_opens(&eng);
         ensure!(
@@ -1336,7 +1340,7 @@ fn reg_panic_in_one_view_leaves_the_other_running() {
         // and the round that applied the seed each call the op, and how many a start makes is not
         // what this test measures. Every row inserted below is one more round for the view, so the
         // armed call arrives while the loop is watching: the error row is caught as it appears,
-        // rather than after the view has recovered from it (a caught panic waits one backoff).
+        // rather than after an automatic recovery (there is none after a panic).
         let mut ids = 100u32;
         let t = std::time::Instant::now();
         let row = 'watch: loop {
@@ -1384,6 +1388,7 @@ fn reg_panic_in_one_view_leaves_the_other_running() {
             "one panic was reported as {named} ERROR lines: log {}",
             eng.log_path.display()
         );
+        let builds_at_halt = view_builds(&eng, "r_boom");
 
         // The other view of the same source is untouched by it: the change the panicking round lost
         // reached its own target, and the run is still alive.
@@ -1406,42 +1411,195 @@ fn reg_panic_in_one_view_leaves_the_other_running() {
             eng.log_path.display()
         );
 
-        // The view the panic stopped recovers by itself: the re-plan rebuilds it, and the rows are
-        // the oracle's — including the change its own round never applied.
-        wait_ready_tolerant(&mut c, &mut eng, &["r_boom"], t_catchup()).await?;
-        verify(&ctx, &mut eng, &db, &specs, "after the rebuild").await?;
-        eng.check_alive()?;
-        let d = eng.snapshot().since(&before);
-        // The recovery IS a rebuild of the one view: the round the panic unwound left a buffer of
-        // changes no one holds and a chunk of unknown shape, so the re-read is what pays for the
-        // round (the rule "a change the engine can trace is never rebuilt" answers a target that
-        // refused a write, not an op that died partway through one). It is one view's rebuild, and
-        // an incremental view is never downgraded to reading the whole table in full mode.
+        // No automatic re-plan or rebuild is allowed after the caught panic. This is a bounded
+        // condition wait for the old behaviour, not a fixed sleep: the old engine's backoff would
+        // produce another build and fail here.
+        let extra_build = wait_until(
+            "an automatic rebuild after the panic",
+            Duration::from_secs(15),
+            || async { Ok(view_builds(&eng, "r_boom") > builds_at_halt) },
+        )
+        .await
+        .is_ok();
         ensure!(
-            d.full_rebuilds >= 1,
-            "the view the panic stopped never rebuilt to recover: {}",
-            fmt_snapshot(&d)
+            !extra_build,
+            "the panic started an automatic rebuild: log {}",
+            eng.log_path.display()
         );
         ensure!(
-            d.full_rebuilds <= 2,
-            "one view's panic started {} builds: the recovery is that view's own re-plan (and the \
-             catch-up of what it buffered), nothing else: {}",
-            d.full_rebuilds,
-            fmt_snapshot(&d)
+            view_builds(&eng, "r_boom") == builds_at_halt,
+            "the halted view's build counter moved without an operator request: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|e| e
+                    .contains("UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'r_boom'")),
+            "the error row does not document the operator rebuild: {row:?}"
+        );
+        // The neighbour still applies while the halted view remains untouched.
+        exec(&mut c, "INSERT INTO entities VALUES (22, 5, 'paid')").await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &[specs[1].clone()],
+            "while the panic halt remains",
+        )
+        .await?;
+        ensure!(
+            binlog_opens(&eng) == opened,
+            "a view's panic restarted the binlog loop: log {}",
+            eng.log_path.display()
+        );
+
+        // The explicit operator trigger is the only way out. The one-shot hook no longer panics,
+        // so this rebuild brings the view back and the source rows become the oracle's again.
+        request_rebuild(&mut c, "r_boom").await?;
+        wait_ready_tolerant(&mut c, &mut eng, &["r_boom"], t_catchup()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the operator rebuild").await?;
+        eng.check_alive()?;
+        ensure!(
+            view_builds(&eng, "r_boom") > builds_at_halt,
+            "the operator rebuild did not build the halted view: log {}",
+            eng.log_path.display()
         );
         ensure!(
             view_builds(&eng, "r_quiet") == quiet_builds,
-            "one view's panic rebuilt the other view too: log {}",
+            "the operator rebuild of one view rebuilt the other too: log {}",
             eng.log_path.display()
         );
         ensure!(
             !built_in_full_mode(&eng, "r_boom"),
-            "a panic pushed the incremental view r_boom into a full-mode build: log {}",
+            "the operator rebuild pushed the incremental view into full mode: log {}",
             eng.log_path.display()
         );
         ensure!(
             binlog_opens(&eng) == opened,
-            "a view's panic restarted the binlog loop across the whole run: log {}",
+            "the operator rebuild restarted the binlog loop: log {}",
+            eng.log_path.display()
+        );
+        eng.stop().await
+    });
+}
+
+/// P-01b: one panic in the re-plan itself halts the view. The one-shot hook fires once; the old
+/// automatic re-plan would build on its next call, while the halted engine must stay in `error`
+/// until a second, explicit operator rebuild. `r_quiet` keeps applying throughout.
+#[test]
+fn reg_panic_replan_halts_until_operator_rebuild() {
+    scenario("reg_panic_replan_halt", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "r_boom",
+                Kind::Incremental,
+                "SELECT id, grp, status FROM entities /*boom*/",
+            ),
+            ViewSpec::new(
+                "r_quiet",
+                Kind::Incremental,
+                "SELECT id, grp FROM entities WHERE status = 'paid'",
+            ),
+        ];
+        let ov = [("LAZYVIEW_TEST_PANIC_VIEW", "/*boom*/:replan:0:1")];
+        let (db, mut eng) = setup(&ctx, "reg_panic_replan_halt", ENTITIES, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let opened = binlog_opens(&eng);
+
+        // The first explicit request reaches replan_slot and panics before planning. The old
+        // engine would re-plan again after its backoff; the halted engine must not build at all.
+        let builds_before_panic = view_builds(&eng, "r_boom");
+        request_rebuild(&mut c, "r_boom").await?;
+        wait_until("one re-plan panic", t_catchup(), || async {
+            Ok(replan_panics(&eng) == 1)
+        })
+        .await?;
+        eng.check_alive()?;
+
+        // Wait on the old engine's next-build condition with a bound; a timeout is the proof that
+        // the halted engine did not start the automatic re-plan's build.
+        let extra_build = wait_until(
+            "an automatic re-plan build after the panic",
+            Duration::from_secs(15),
+            || async { Ok(view_builds(&eng, "r_boom") > builds_before_panic) },
+        )
+        .await
+        .is_ok();
+        eng.check_alive()?;
+        ensure!(
+            !extra_build,
+            "the deterministic panic started another rebuild: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            view_builds(&eng, "r_boom") == builds_before_panic,
+            "the rebuild counter moved after the bound: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            replan_panics(&eng) == 1,
+            "the panic counter is {} instead of 1: log {}",
+            replan_panics(&eng),
+            eng.log_path.display()
+        );
+        let row = wait_state(&mut c, &mut eng, "r_boom", "error", t_ready()).await?;
+        ensure!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("hook panicked the replan of")),
+            "the halted view's error row does not name the panic: {row:?}"
+        );
+        // The neighbour is independent of the halted view, and the binlog loop was not restarted.
+        exec(&mut c, "INSERT INTO entities VALUES (200, 5, 'paid')").await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &[specs[1].clone()],
+            "while the re-plan panic halt remains",
+        )
+        .await?;
+        ensure!(binlog_opens(&eng) == opened, "the binlog loop restarted");
+        // New source work must not wake the terminal episode either: the neighbour's verification
+        // above is the event that would otherwise feed the halted view's old routes.
+        let states = view_state(&mut c, "r_boom").await?;
+        ensure!(
+            states.iter().any(|r| r.state == "error"),
+            "the halted view left its error state after new work: {states:?}"
+        );
+        ensure!(
+            replan_panics(&eng) == 1,
+            "the panic counter moved after the bound: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            view_builds(&eng, "r_boom") == builds_before_panic,
+            "new source work rebuilt the halted view: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|e| e
+                    .contains("UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'r_boom'")),
+            "the re-plan error row does not document the operator rebuild: {row:?}"
+        );
+        // The hook has fired once, so a second explicit request is the allowed way out.
+        request_rebuild(&mut c, "r_boom").await?;
+        wait_ready_tolerant(&mut c, &mut eng, &["r_boom"], t_catchup()).await?;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after the operator re-plan rebuild",
+        )
+        .await?;
+        ensure!(
+            view_builds(&eng, "r_boom") > builds_before_panic,
+            "the operator rebuild did not bring the view back: log {}",
             eng.log_path.display()
         );
         eng.stop().await
@@ -1454,9 +1612,10 @@ fn reg_panic_in_one_view_leaves_the_other_running() {
 /// a defect in the write loop would leave. What must hold in that state is #399's rule, the same one
 /// any stopped unit obeys — the upserts come first and the vanished keys are deleted last, so a
 /// round stopped between two statements holds its old rows or its new ones, never neither and never
-/// something invented — and the redo after the view's error writes the round again, so the table
-/// ends as the oracle's exactly: no row applied twice, none missing. The engine runs unsupervised;
-/// the op the boundary wraps is [`Engine::refresh`], the read-and-write both its callers run.
+/// something invented — and the explicit operator rebuild re-reads the source, so the table ends as
+/// the oracle's exactly: no row applied twice, none missing. There is no automatic redo after the
+/// error. The engine runs unsupervised; the op the boundary wraps is [`Engine::refresh`], the
+/// read-and-write both its callers run.
 #[test]
 fn reg_panic_half_way_through_the_writes_is_written_again() {
     scenario("reg_panic_write", |ctx| async move {
@@ -1509,20 +1668,19 @@ fn reg_panic_half_way_through_the_writes_is_written_again() {
              {want:?} (log {})",
             eng.log_path.display()
         );
+        // The half-written round is recovered only by the documented explicit rebuild.
+        request_rebuild(&mut c, "r_boom").await?;
         wait_ready_tolerant(&mut c, &mut eng, &["r_boom"], t_catchup()).await?;
-        verify(&ctx, &mut eng, &db, &specs, "after the half-written round").await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the operator rebuild").await?;
         eng.stop().await
     });
 }
 
-/// P-03: a `panic!` inside a view's build — its own task, off the binlog loop — ends as that build's
-/// failure rather than a task that died quietly. Without the boundary the version is left with no
-/// report and the round that owns it has to find its task finished twice (`Engine::lost_build_report`)
-/// before anything is rebuilt, with no message to say what died; with it the report carries the
-/// panic's text, the view's state rows say `error` with it, and the retried build is the ordinary
-/// one. The initial build is let through (`build:1`): the request below is the second call of the
-/// op for this view, and the version the panic abandoned cannot rename its shadow (the task goes
-/// with the version, `VersionTask`'s `Drop`).
+/// P-03: a `panic!` inside a view's build — its own task, off the binlog loop — is reported as that
+/// view's panic and halts it rather than leaving a task that died quietly. The initial build is let
+/// through (`build:1`): the request below is the second call of the op, and the version the panic
+/// abandoned cannot rename its shadow. No automatic retry follows; a second explicit operator
+/// rebuild is unhooked and brings the view back.
 #[test]
 fn reg_panic_in_a_build_is_that_builds_failure() {
     scenario("reg_panic_build", |ctx| async move {
@@ -1543,9 +1701,28 @@ fn reg_panic_in_a_build_is_that_builds_failure() {
             "the error row of the view whose build panicked does not name the panic: {row:?}"
         );
         eng.check_alive()?;
+        let builds_at_halt = view_builds(&eng, "r_boom");
+        let extra_build = wait_until(
+            "an automatic build retry after the build panic",
+            Duration::from_secs(15),
+            || async { Ok(view_builds(&eng, "r_boom") > builds_at_halt) },
+        )
+        .await
+        .is_ok();
+        ensure!(
+            !extra_build,
+            "the build panic started an automatic retry: log {}",
+            eng.log_path.display()
+        );
+        request_rebuild(&mut c, "r_boom").await?;
         wait_ready_tolerant(&mut c, &mut eng, &["r_boom"], t_catchup()).await?;
-        verify(&ctx, &mut eng, &db, &specs, "after the build was retried").await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the operator rebuild").await?;
         eng.check_alive()?;
+        ensure!(
+            view_builds(&eng, "r_boom") > builds_at_halt,
+            "the operator rebuild did not bring the build back: log {}",
+            eng.log_path.display()
+        );
         eng.stop().await
     });
 }

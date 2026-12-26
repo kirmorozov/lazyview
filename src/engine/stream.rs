@@ -2177,7 +2177,8 @@ impl Engine {
                                 // drain loop feeds no rows meanwhile), then this map's rows
                                 // flow to the core under the new registration. Nothing is
                                 // lost, so no rebuild.
-                                self.flush_dedup().await;
+                                // One heap future for the whole due-job loop, not one Box per job.
+                                on_heap(|| self.flush_dedup()).await;
                                 let mut synced = self.dedup.advance_replacements();
                                 self.restore_lost_caches(&mut synced);
                                 self.move_core_caches(&synced);

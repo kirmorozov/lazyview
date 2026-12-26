@@ -38,11 +38,28 @@ pub(super) const REFRESH_ERROR_SHOWN_AFTER: u32 = 3;
 /// refresh, the apply of what it built, the re-plan that retries it — and each hands the `Err` to
 /// the funnel that view's failures already use.
 ///
-/// `catch_unwind` on a future is the whole cost: one per view per flush, never per binlog event
-/// (the same shape the leadership beat, [`crate::engine::fence::run_lock_beat`], and an asked
-/// target's connect, [`Engine::ask_target`], already take). Callers hand the op through
-/// [`super::on_heap`], so the flush's own frame stays the size of a pointer rather than the size of
-/// the op's future — these ops are the engine's largest.
+/// `catch_unwind` runs once per invocation, never once per binlog event. It allocates nothing on
+/// the success path; a caught panic allocates its error and message. The per-site cost is:
+///
+/// * `flush_dedup` → `run_dedup_job`: one boundary per due job, with no per-job `on_heap` Box on
+///   this path (the whole due-job loop is boxed once per flush at its caller). `due` returns at most one job per core
+///   target, and the loop continues until no job is due; the bound is pending core work/chunks, not
+///   a fixed number of jobs. The job's own statements remain chunk-bounded.
+/// * `build_task`: one boundary and one `Box::pin` per build task, off the binlog loop. The build
+///   semaphore bounds concurrent builds; source/target chunk and target-list bounds bound the work.
+/// * `swap_task`: one boundary and one `Box::pin` per target rename, bounded by the build's target
+///   list and the target timeout/lock-wait bounds.
+/// * `buffered_task`: one boundary and one `Box::pin` per catch-up task, with one task per version
+///   and the supervisor's chunk/pools bounds.
+/// * sequential `retry_lag`: one boundary and one `on_heap` Box per due target group, at most one
+///   group per target per pass; supervised detached lag runs are bounded by their claims.
+/// * the flush's re-plan, swap and refresh arms, and `refresh_all_live`'s prepare/run/live-end
+///   arms: one boundary and one `on_heap` Box per wrapped view op. Their collections are the slot
+///   list and the caller's due work, not a collection walked by `view_op` itself.
+///
+/// Thus the general claim is one catch per wrapped op, not one per view per flush. Callers that
+/// need the large future off the stack use [`super::on_heap`]; the dedup loop is boxed once per
+/// flush at its caller, so its per-job path adds no second allocation.
 ///
 /// `AssertUnwindSafe` is honest here, and the reason is the reason the boundary can exist at all: a
 /// panic unwinds in the middle of this view's bookkeeping, so what its state means is exactly what
@@ -51,13 +68,10 @@ pub(super) const REFRESH_ERROR_SHOWN_AFTER: u32 = 3;
 /// had completed.
 pub(super) async fn view_op<T>(
     op: &'static str,
-    fut: impl std::future::Future<Output = T> + std::marker::Unpin,
+    fut: impl std::future::Future<Output = T>,
 ) -> Result<T> {
     AssertUnwindSafe(fut).catch_unwind().await.map_err(|p| {
-        anyhow!(
-            "{op} panicked: {}",
-            crate::engine::fence::panic_text(p.as_ref())
-        )
+        crate::engine::panic_error(op, crate::engine::fence::panic_text(p.as_ref()).to_string())
     })
 }
 
@@ -107,76 +121,100 @@ impl Engine {
         }
     }
 
-    /// A panic inside one view's op was caught ([`view_op`]): this is what it becomes. The same three
-    /// things a per-view failure already costs, and nothing else in the run is disturbed.
+    /// Whether this slot has been halted by a caught panic. Cost (guard R3): one slot lookup and
+    /// one boolean read, O(1), with no collection walk; this predicate is on automatic-work paths,
+    /// never on a per-event route.
+    pub(super) fn panic_halted(&self, i: usize) -> bool {
+        self.slots.get(i).is_some_and(|s| s.panic_halt)
+    }
+
+    /// Start a new panic episode after a definition change or an explicit operator rebuild.
+    pub(super) fn clear_panic_halt(&mut self, def_id: u64) {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
+            s.panic_halt = false;
+        }
+    }
+
+    /// Stop the automatic work of a panicking view and suppress both its live and next-version
+    /// routes. `n` is a version already taken out by a build-report failure; otherwise the slot's
+    /// current `next` is taken here. The abandoned buffer is deliberately not turned into
+    /// `dirty.rebuild` or `dirty.all`: an explicit operator rebuild reads the source and is the only
+    /// recovery, so no automatic rebuild debt is created by the panic itself.
     ///
-    /// * one ERROR with what the panic said — [`Self::slot_error`]'s `error!` line, which is also how
-    ///   a build that panicked in its task reaches it (its report carries the error, and the
-    ///   version's failure path is the same `slot_error`);
-    /// * the existing error row: state `error` with `last_error` on every target of the view, so
-    ///   `_lazyview_state` shows an operator a stale view and the stall alerts see a view to act on.
-    ///   Deliberately not the `ready` row with `last_error` that a *failed refresh* keeps after
-    ///   [`REFRESH_ERROR_SHOWN_AFTER`] tries: that path waits out a backoff and retries the SAME
-    ///   round from the SAME buffer, which is right for a server that was briefly unreachable and
-    ///   wrong for a round a panic unwound partway through (see the first bullet below);
-    /// * the existing re-plan backoff ([`Self::schedule_replan`] with `retry`): the same capped
-    ///   [`crate::supervisor::backoff`] a failed build or re-plan waits out, and the re-plan that
-    ///   follows rebuilds the view from the source — which is what makes a round the panic left
-    ///   unfinished safe to abandon.
+    /// Cost (guard R3): once per caught panic, never per event. Taking/cancelling the version is
+    /// O(1); `drop_shadow` is at most one best-effort target DDL per uns swapped target
+    /// (`src/engine/build.rs:84-93`), and `rebuild_routes` walks the slot/route collections
+    /// (`src/engine/routes.rs:117-325`), O(routes). No target state write happens in this helper;
+    /// `slot_error` owns those writes.
+    async fn halt_panicked_view(&mut self, i: usize, n: Option<Next>) {
+        let def_id = self.slots[i].def_id;
+        self.replan.remove(&def_id);
+        self.failures.remove(&def_id);
+        let n = match n {
+            Some(n) => Some(n),
+            None => self.slots[i].next.take(),
+        };
+        if let Some(l) = self.slots[i].live.as_mut() {
+            l.frozen = true;
+        }
+        self.slots[i].sweep = None;
+        self.slots[i].retry_at = None;
+        self.slots[i].asked.clear();
+        self.slots[i].replan_after = false;
+        // Suppress routes before any target cleanup can await. The next version was taken above;
+        // the halted-live filter in rebuild_routes also covers a late route rebuild.
+        self.rebuild_routes();
+        let Some(n) = n else {
+            return;
+        };
+        n.task.abort();
+        for t in &n.targets {
+            if !n.swapped.contains(t) {
+                self.drop_shadow(t, &n.name).await;
+            }
+        }
+        // Do not merge n.dirty here and do not set rebuild/all on the live version. The view is
+        // halted, and the documented operator rebuild is what re-reads every source change.
+    }
+
+    /// The common panic funnel, with an optional already-taken version for `next_failed`.
+    /// Cost (guard R3): once per caught panic, never per event. It performs one `slot_error`
+    /// (O(targets) state writes) and one `halt_panicked_view` cleanup; it schedules no re-plan.
+    async fn view_panic_with_next(&mut self, i: usize, e: &anyhow::Error, n: Option<Next>) {
+        if self.panic_halted(i) {
+            return;
+        }
+        self.slots[i].panic_halt = true;
+        let name = self.slots[i].name.replace('\'', "''");
+        let msg = format!(
+            "{e:#}; view halted after a caught panic; no automatic re-plan or rebuild will run; \
+             after fixing the panic, request an explicit operator rebuild with \
+             UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = '{name}'"
+        );
+        let halted = anyhow!(msg);
+        self.slot_error(i, &halted).await;
+        self.halt_panicked_view(i, n).await;
+    }
+
+    /// A panic inside one view's op was caught ([`view_op`]): halt that view immediately. The
+    /// funnel writes one ERROR and `error` state rows whose `last_error` names the panic site and
+    /// gives the operator rebuild command. It does not schedule a re-plan or mark rebuild/all debt;
+    /// an explicit `UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = ...` is the recovery.
     ///
     /// Every other view keeps running: this writes slot `i` and nothing else, and the flush that
     /// caught the panic goes on with the slots after it. The binlog loop is not restarted, the
-    /// leadership lock is not touched, and no saved position moves.
+    /// leadership lock is not touched, and no automatic work of the halted view is left armed.
+    /// A half-written chunk remains subject to the same idempotent write ordering; the operator
+    /// rebuild re-reads the source rather than retrying the unwound round. A dedup job is answered
+    /// and retired when its view is halted, so its routes cannot keep it retrying behind the error.
     ///
-    /// What a panic leaves in an unknown state, and where each of them is answered:
-    ///
-    /// * **The round's buffered changes.** [`Engine::live_begin`] takes them out of the live version,
-    ///   and a round that unwinds never reaches the fold that gives them back. The caller that still
-    ///   holds them merges them back first (the supervised flush keeps each view's round in its own
-    ///   frame, and `refresh_all_live` does that before calling this); a caller that unwound *with*
-    ///   them — a panic inside `live_begin`, before any round existed to hold them — leaves them to
-    ///   the rebuild this arms, which re-derives the whole view from the source at a position at or
-    ///   after every change the buffer held. That is the argument [`Engine::apply_build_report`]
-    ///   already makes for an abandoned build's buffer, and the reason a caught panic re-plans where
-    ///   a failed refresh only backs off: the re-read is what pays for a buffer nobody can hand back.
-    ///   No change is simply dropped either way, which is the rule those two sites name.
-    /// * **A half-written chunk.** The #399 write order means no statement that commits on its own
-    ///   can remove the last materialized row of a unit before the rows that replace it are written
-    ///   (see [`crate::mv::Diff`]: the upserts, then the vanished keys deleted last), so a round that
-    ///   stopped between statements leaves each unit with its old rows or with its new ones, never
-    ///   with neither. The redo writes the same units with the same idempotent statements, which is
-    ///   what makes it a redo and not a second copy of the world; the leg that puts the panic between
-    ///   two committed chunks is `reg_panic_half_way_through_the_writes_is_written_again`.
-    /// * **A chunk the refresh core was holding in flight.** The core's executor answers every job it
-    ///   took, so a job whose frame unwound is answered by the boundary that caught it
-    ///   ([`Engine::run_dedup_job`]): `JobResult::failed`, which puts the chunk back to pending for
-    ///   the lane's own backoff. Its items were never the unwound frame's to lose, so the chunk is
-    ///   neither dropped nor applied twice — and the rebuild this funnels to re-derives the rows the
-    ///   half-run chunk may have written.
-    /// * **A version mid-swap.** A build still in the slot goes to [`Self::next_failed`] (the swap
-    ///   arm's caller), which aborts its task, hands its changes back to the live version and drops
-    ///   the shadow it was writing. A version a task owns rather than the loop is answered by the rule
-    ///   that already holds there: the report is what ends a version, and the round that finds the
-    ///   task over without one abandons it as a failed build ([`Engine::lost_build_report`]) — with
-    ///   the panic's own message now, because the task's boundary puts it in the report.
-    /// * **The leadership lock.** No per-view op holds it: the lock belongs to the beat task, which
-    ///   has its own boundary ([`crate::engine::fence::run_lock_beat`]) that closes the write gates
-    ///   and ends the writes in flight before the session goes. A view op that unwinds after a write
-    ///   the fence released leaves that write to the fence's rules, exactly as a failed statement
-    ///   does; the gates stay as the beat left them, and the next beat is the one that speaks.
-    /// * **The view's holds.** [`Self::slot_error`] clears `stale_since` and sets `blocked` to 0,
-    ///   which is the rule an errored view has always had: it stops holding back the instance's saved
-    ///   position, because its rows are stale by the state the operator is being told about. The
-    ///   rebuild the third bullet arms re-derives the table from the source rather than from the
-    ///   round that was lost, so nothing resumes *from* the half-round.
+    /// Cost (guard R3): once per caught panic, rare and never per binlog event. `view_panic` delegates
+    /// to `view_panic_with_next`; `slot_error` clones the view's name/hash/targets/plan once and writes
+    /// one state row per target (`src/engine/state.rs:298-322`), `halt_panicked_view` drops at most
+    /// one shadow per uns swapped target and rebuilds routes (`src/engine/refresh.rs:138-178`), and
+    /// `panic_halted` is the O(1) guard used by the automatic-work paths.
     pub(super) async fn view_panic(&mut self, i: usize, e: &anyhow::Error) {
-        let def_id = self.slots[i].def_id;
-        let frozen = self.slots[i].live.as_ref().is_some_and(|l| l.frozen);
-        self.slot_error(i, e).await;
-        // The retry the view is left waiting for. Nothing else re-plans an errored view until its
-        // definition changes, so without this the caught panic would have traded an outage for a view
-        // frozen in `error` for the rest of the run.
-        self.schedule_replan(def_id, frozen, true);
+        self.view_panic_with_next(i, e, None).await;
     }
 
     /// Shows (`Some`) or clears (`None`) the error of a live view whose refreshes keep failing, in
@@ -258,6 +296,9 @@ impl Engine {
     pub(super) fn retry_down(&mut self) {
         let now = Instant::now();
         for i in 0..self.slots.len() {
+            if self.panic_halted(i) {
+                continue;
+            }
             let s = &self.slots[i];
             if s.next.is_some() || s.waiting.is_some() || self.replan.contains_key(&s.def_id) {
                 continue;
@@ -286,6 +327,12 @@ impl Engine {
     /// retry the build with backoff (so a short target/DB outage never freezes a view forever).
     /// The retry is the re-plan: nothing else may start a rebuild of this view before it.
     pub(super) async fn next_failed(&mut self, i: usize, mut n: Next, e: anyhow::Error) {
+        // A task has already converted a caught panic into its report. Halt before the ordinary
+        // failure path can merge a buffer or arm a rebuild; the version is owned by this call.
+        if crate::engine::panic_parts(&e).is_some() {
+            self.view_panic_with_next(i, &e, Some(n)).await;
+            return;
+        }
         // A version whose apply task holds its buffer (N-03) cannot hand that buffer back from
         // here: the task owns it until it reports, and it is not the engine's to wait for. What
         // keeps the rule "a buffered change is never simply dropped" is the build that replaces
@@ -409,6 +456,11 @@ impl Engine {
     /// targets themselves are the caller's step (`retry_lag`, `refresh_all_live`).
     /// None: nothing to refresh now.
     pub(super) async fn live_begin(&mut self, i: usize) -> Option<LiveRefresh> {
+        // A panicking view is left in `error`; no automatic round may clear that state or fire the
+        // same defect again. Only an explicit definition/operator rebuild clears the halt.
+        if self.panic_halted(i) {
+            return None;
+        }
         // A routine rebuild is being swapped in: changes wait for it (see `finish_next`).
         if self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
             return None;
@@ -743,15 +795,17 @@ impl Engine {
     /// ones this refresh failed on and the ones `lagging` names, so a refresh after the target came
     /// back finds the whole set it is owed. A target the bound reported `shed` is passed over — see
     /// [`hand_kept_keys`], which is where that rule lives and where its test is.
-    pub(super) fn note_refresh(
+    pub(super) fn note_refresh<'a, I>(
         &mut self,
         i: usize,
         name: &str,
         mut r: Refreshed,
-        lagging: &[String],
+        lagging: I,
         floor: Position,
         targets: &[String],
-    ) {
+    ) where
+        I: IntoIterator<Item = &'a String> + Clone,
+    {
         // #278 (owner 2026-12-01: "a later violation drops the index"): a write a declared UNIQUE
         // refused is noted, not judged — a unique value can move between rows of two chunks of
         // this flush, and the target's retry after the flush is where a collision is real
@@ -782,7 +836,7 @@ impl Engine {
             for t in unread.drain(..) {
                 l.stands_alone(&t);
             }
-            l.left_unanswered(targets, lagging);
+            l.left_unanswered(targets, lagging.clone());
         }
         // Targets that missed this refresh (or earlier ones) get the units later.
         for (t, e) in &r.failed {
@@ -853,7 +907,7 @@ impl Engine {
         // A target written from a read of its own is owed the keys the refresh looked up as well,
         // also when they named no unit on the targets that were asked (#811).
         let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty) || r.all;
-        for t in lagging {
+        for t in lagging.clone() {
             let owes = carried || !r.looked_up.is_empty() && l.own_reads.contains_key(t.as_str());
             if !owes || l.lag.contains_key(t.as_str()) {
                 continue; // nothing to owe, or the owed group the feed below extends is there
@@ -1776,6 +1830,8 @@ impl Engine {
             // never been ill, and the binlog loop is none the wiser. If the panic came after
             // `live_begin` had taken the round's buffer, the buffer unwound with the round and the
             // rebuild `view_panic` arms pays for it (its first bullet names the rule).
+            // Cost: one catch_unwind and one on_heap Box per prepared view, bounded by the slot
+            // list and that view's lookup/chunk work, never per binlog event.
             let prepared = view_op("refresh", on_heap(|| self.prepare_round(i))).await;
             match prepared {
                 Err(e) => {
@@ -1795,6 +1851,8 @@ impl Engine {
             // `Some(Ok(..))`: the run answered. `Some(Err(..))`: it unwound, with what it said.
             // `None`: nothing to run (its prepare had answered with an error, which `live_end` below
             // folds as the round's failure, as it always did).
+            // Cost: one catch_unwind and one on_heap Box per started view run, bounded by
+            // `started` (the prepared slot list) and the supervisor's chunk/pools bounds.
             let outs =
                 futures_util::future::join_all(started.iter_mut().map(|(_, _, p)| async move {
                     match p {
@@ -1879,6 +1937,8 @@ impl Engine {
                 // buffer holds is already settled by `finish_refresh` above — a round that answered
                 // cleared it, one that failed is merged back here — so a panic in the fold has only
                 // the view's row and its rebuild left to answer, which is `view_panic`.
+                // Cost: one catch_unwind and one on_heap Box per live-end fold, bounded by the
+                // started view list and that view's target/lag maps, never per binlog event.
                 if let Err(e) = view_op("refresh", on_heap(|| self.live_end(i, st, r))).await {
                     self.view_panic(i, &e).await;
                 }

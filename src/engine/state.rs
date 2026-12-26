@@ -295,6 +295,12 @@ impl Engine {
 
     /// The whole view is in error (state `error` on every target, keeping the mode of its latest
     /// plan); it no longer holds back the saved position.
+    ///
+    /// Cost (guard R3): a whole-view error, including a caught panic, runs once per error rather
+    /// than per event. The tuple at `src/engine/state.rs:310-316` clones name/hash/targets/plan once
+    /// (O(targets) for the target names), then `set_state` performs one metadata write per target
+    /// (`src/engine/state.rs:317-320`); `update_blocked` is one further metadata write. There is no
+    /// per-event state write on this path.
     pub(super) async fn slot_error(&mut self, idx: usize, err: &anyhow::Error) {
         let msg = format!("{err:#}");
         if read::is_read_position_refused(err) {

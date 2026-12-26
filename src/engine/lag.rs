@@ -94,7 +94,10 @@ impl Version {
     /// the plan's cascades and allocates its name ([`Self::own_read`]); after that nothing is
     /// allocated. Both lists hold targets of the view, fixed by its definition, and the cascades are
     /// fixed by its plan: none of it grows with rows or changes.
-    pub(super) fn left_unanswered(&mut self, asked: &[String], excluded: &[String]) {
+    pub(super) fn left_unanswered<'a, I>(&mut self, asked: &[String], excluded: I)
+    where
+        I: IntoIterator<Item = &'a String>,
+    {
         if asked.iter().all(|t| self.own_reads.contains_key(t)) {
             for t in excluded {
                 self.stands_alone(t);
@@ -611,12 +614,15 @@ fn copy_units(
 /// copies them in at once ([`Lag::settle`]): at most one share and one refresh, once per share's worth
 /// handed, so what the bound and the gauge read ([`lag_entry_held`]) never runs ahead of what the
 /// target holds by more than that.
-pub(super) fn hand_kept_keys(
+pub(super) fn hand_kept_keys<'a, I>(
     l: &mut Version,
     r: &mut Refreshed,
-    lagging: &[String],
+    lagging: I,
     budget: usize,
-) -> Vec<String> {
+) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a String>,
+{
     let mut over = Vec::new();
     let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty);
     let mut fed: Option<Arc<Fed>> = None;
@@ -1945,7 +1951,7 @@ impl Engine {
     /// view goes to [`Self::lag_build`] (the streamed build) instead, in either maintenance mode
     /// — a lag catch-up is never the whole-view read of `prepare_refresh` (guard R1).
     pub(super) async fn retry_lag(&mut self, i: usize) {
-        if self.lag_retries_held(i) {
+        if self.panic_halted(i) || self.lag_retries_held(i) {
             return;
         }
         for g in self.lag_due(i, true) {
@@ -1969,17 +1975,15 @@ impl Engine {
             // TAKEN the group out of the lag map: a panic that unwound the retry unwound the debt
             // with it, so the arm below re-arms it rather than let the target answer for rows no
             // one wrote.
-            let (t, name, plan) = (g.t.clone(), g.name.clone(), g.plan.clone());
+            // Cost: one catch_unwind and one on_heap Box per due target group, at most one group
+            // per target per pass; the group's units and the configured chunk/target bounds bound
+            // the work, and supervised detached retries are bounded by their claims instead.
             if let Err(e) = view_op("lag catch-up", on_heap(|| self.retry_lag_one(g))).await {
-                error!(view = %name, target = %t, "lag catch-up panicked: {e:#}");
-                // Whole-view debt for a maintained target of a Full-mode view (its next catch-up is
-                // the streamed build, which re-reads the view); a target that owes units of a
-                // delta-maintained view goes down, and `retry_down` rebuilds it onto when it
-                // answers. Both arms are the ones a failed build of the same version takes (see
-                // `next_failed`), so a panic costs a target's catch-up and nothing else.
-                if !self.lag_after_build_fail(i, &t, &plan) {
-                    self.target_down(i, &name, &t, Some(&plan), &e).await;
-                }
+                // A caught panic halts the whole view, not just this target. Do not log a second
+                // ERROR here or turn the unwound group into rebuild debt; the common funnel writes
+                // the one error row and suppresses all of this view's routes.
+                self.view_panic(i, &e).await;
+                return;
             }
         }
     }
@@ -2868,6 +2872,9 @@ impl Engine {
             None => return,
         };
         for i in 0..self.slots.len() {
+            if self.panic_halted(i) {
+                continue;
+            }
             if self.lag_retries_held(i) {
                 continue;
             }

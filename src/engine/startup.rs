@@ -1938,6 +1938,7 @@ impl Engine {
             live: None,
             next: None,
             error: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,

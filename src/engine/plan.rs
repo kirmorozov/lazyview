@@ -408,7 +408,7 @@ impl Engine {
                 self.refuse_for_source(&plan)?;
                 Ok(plan)
             }
-            Ok(Err(_)) => Err(anyhow!("planning failed: the planner panicked")),
+            Ok(Err(_)) => Err(crate::engine::planner_panic_error()),
             Err(_) => {
                 Metrics::add(&self.metrics.plans_timed_out, 1);
                 Err(PlanTimedOut(self.cfg.plan_timeout).into())
@@ -700,10 +700,16 @@ impl Engine {
     }
 
     pub(super) async fn replan_slot(&mut self, i: usize, freeze: bool) -> Result<()> {
+        // A panic halt has no automatic re-plan left. Only an explicit operator rebuild (or a
+        // changed definition) clears the episode before scheduling this call; an automatic
+        // non-retry re-plan must not keep planning behind the error row.
+        if self.panic_halted(i) {
+            return Ok(());
+        }
         // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:replan` hook: the view's re-plan is the op that
         // retries it after a caught panic, so a panic inside the planner or the build it starts is
-        // the case that must not end the run — and must not leave the view without a next try
-        // either, which is what `view_panic`'s `schedule_replan` answers.
+        // the case that must not end the run. The panic funnel halts this view and leaves its
+        // recovery to the documented operator rebuild.
         self.test_panic(i, crate::config::TestPanicOp::Replan);
         let (def, targets, id) = {
             let s = &self.slots[i];
@@ -747,6 +753,12 @@ impl Engine {
                 }
                 self.start_next(i, plan, name, targets, BuildKind::Replace)
                     .await;
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // A planner-thread panic is the same untrusted view state as a panic caught by
+                // view_op. Route it through the halt funnel instead of the ordinary infinite
+                // re-plan retry; initial planning still uses plan_failed and keeps its old text.
+                self.view_panic(i, &e).await;
             }
             Err(e)
                 if e.downcast_ref::<WaitingFor>().is_some()

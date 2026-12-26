@@ -367,6 +367,9 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildRepo
     // has. Without it the panic would only end the task, and the version would wait for a report
     // that never comes until the round that owns it notices twice (`Engine::lost_build_report`),
     // with no message to say what died.
+    // Cost: one catch_unwind and one Box::pin per catch-up task, off the binlog loop. There is one
+    // task per version; its lookups and chunked runs are bounded by the supervisor pools and the
+    // configured chunk/target bounds, not by a fixed number of binlog events.
     let ran = view_op("catch-up", Box::pin(ctx.run())).await;
     let report = match ran {
         Ok(Ok(r)) => r,
