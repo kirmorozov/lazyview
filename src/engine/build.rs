@@ -20,7 +20,7 @@ use crate::engine::refresh::view_op;
 use crate::engine::*;
 use crate::engine::{
     BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier,
-    ReadCheck, ReadDiffers, Slot, Version,
+    ReadCheck, ReadDiffers, Slot, Version, START_WHOLE_READ,
 };
 use crate::lookback::Lookback;
 use crate::meta::{self, SOURCE_TARGET};
@@ -105,7 +105,7 @@ impl Engine {
         targets: Vec<String>,
         kind: BuildKind,
     ) {
-        let partial = !matches!(kind, BuildKind::Replace);
+        let partial = matches!(kind, BuildKind::Rejoin | BuildKind::LagCatchUp);
         // A build rewrites this view's table from a fresh read of the source, so a whole-view
         // sweep in flight over the old one is nothing's future any more: end it and its cursors.
         // (What the build's own apply owes the view is `n.dirty`, and `Engine::refresh` starts a
@@ -287,6 +287,7 @@ impl Engine {
             // build is never counted as a whole refresh, so it never reaches that check.
             BuildKind::LagCatchUp => "lagging target owes the whole view: it is built for it",
             BuildKind::Rejoin => "build on a target that was down",
+            BuildKind::Start => START_WHOLE_READ,
             BuildKind::Replace if !routine => {
                 "new version: definition, targets or source schema changed, or rebuild requested"
             }

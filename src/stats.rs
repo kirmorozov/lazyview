@@ -225,6 +225,8 @@ pub struct Flush {
     /// to be read whole, which is what a bound's repair cost is measured in.
     whole_reads: u64,
     last_whole: Option<(&'static str, u64)>,
+    /// Reason and unix time of the last build that replaced no live version ([`Flush::built`]).
+    last_build: Option<(&'static str, u64)>,
     last_refresh_unix: u64,
 }
 
@@ -262,6 +264,7 @@ impl Flush {
             self.last_whole = Some((reason, unix_now()));
         } else {
             self.builds += 1;
+            self.last_build = Some((reason, unix_now()));
         }
     }
 
@@ -517,6 +520,7 @@ struct ViewStats {
     /// [`Flush::whole_reads`]): the gap-window fallback's refresh among them.
     whole_reads: u64,
     last_whole: Option<(&'static str, u64)>,
+    last_build: Option<(&'static str, u64)>,
     last_refresh_unix: u64,
     /// Consecutive failed refreshes, as the engine last reported them (a successful refresh
     /// reports 0; see [`Fold::refresh_failures`]).
@@ -581,6 +585,9 @@ impl ViewStats {
         if flush.last_whole.is_some() {
             self.last_whole = flush.last_whole;
         }
+        if flush.last_build.is_some() {
+            self.last_build = flush.last_build;
+        }
         self.last_refresh_unix = self.last_refresh_unix.max(flush.last_refresh_unix);
         // The streak of failed refreshes, not a tally: the value the engine held at hand-over
         // (every flush re-publishes it, so a dropped fold cannot skew it like a lost count).
@@ -618,6 +625,7 @@ impl ViewStats {
             sweep_max_chunk_rows: self.sweep_max_chunk_rows,
             last_whole_view_refresh: self.last_whole.map(|(why, at)| (why.to_string(), at)),
             builds: self.builds,
+            last_build: self.last_build.map(|(why, at)| (why.to_string(), at)),
             source_queries: self.work.source_queries,
             lookup_queries: self.work.lookup_queries,
             flushes: self.refreshes,
@@ -732,6 +740,10 @@ macro_rules! view_snapshot_fields {
             /// First builds (no live version yet).
             builds: u64, json "builds",
                 series ("builds", "First builds of the view.", true);
+            /// Reason and unix time of the last of those builds: a start's whole read of a view kept
+            /// in full mode says so here.
+            last_build: Option<(String, u64)>, json "last_build",
+                object ("reason", "unix");
             source_queries: u64, json "source_queries",
                 series ("source_queries", "Source reads of the view's refreshes.", true);
             lookup_queries: u64, json "lookup_queries",

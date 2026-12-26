@@ -1406,6 +1406,7 @@ pub(super) mod tests {
                 definition_id,
                 hash: "h".into(),
                 state: "ready".into(),
+                mode: "incremental".into(),
                 managed: true,
                 access: None,
                 rebuild_served,

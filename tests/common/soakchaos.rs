@@ -1542,9 +1542,10 @@ const BUILDS_PER_OUTAGE: u64 = 1;
 /// An event is over for a user once the views have it, while the writers go on: every view has every
 /// change up to the place where the server stands now, except a view in `full` mode whose refresh slot
 /// defers it (for up to one `LAZYVIEW_FULL_REFRESH_MS` and its rebuild, by design; the views' own
-/// `since` in `/stats`, [`super::soakengine::ViewsNow::standing`]). Such a view holds the saved
-/// position at its oldest change, so the saved position passing that place says the same once no
-/// full-mode view holds it. On 2026-12-17 an engine kept two views in an endless rebuild after a lost
+/// `since` in `/stats`, [`super::soakengine::ViewsNow::standing`]). The saved position does not wait
+/// for such a view (a start rebuilds it from a whole read), so it passing that place says nothing
+/// about the full-mode views: the views' own `since`, from a hand-over made after the engine read
+/// past that place, is what says the event is over. On 2026-12-17 an engine kept two views in an endless rebuild after a lost
 /// connection: every row was right, no line of the log warned, and the saved position stood still from
 /// then on. No check saw it, because a check pauses the writers, and the first quiet moment ends such a
 /// loop.
@@ -1553,7 +1554,7 @@ const BUILDS_PER_OUTAGE: u64 = 1;
 /// engine can account for, when a full-mode view is deferred past that bound, or when a view is built
 /// again and again meanwhile. A view in `full` mode is built all the time by design and only counted.
 async fn wait_settled<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) -> Result<String> {
-    // Under load a view in `full` mode holds the saved position for up to one interval.
+    // Under load a view in `full` mode defers its changes for up to one interval and its rebuild.
     let stall = eng.position_hold(eng.target_timeout());
     let mut c = src.conn().await?;
     let over = server_position(&mut c).await?;
@@ -1577,14 +1578,9 @@ async fn wait_settled<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) 
             saved.as_ref().map_or("none".to_string(), |p| p.to_string()),
             moved.elapsed(),
         );
-        if saved.as_ref().is_some_and(|p| *p >= over) {
-            return Ok(format!(
-                "settled after {:.1} s under load (the saved position passed {over}), built \
-                 meanwhile: {builds}",
-                began.elapsed().as_secs_f64()
-            ));
-        }
-        // An engine that does not answer `/stats` for a moment only spends the time.
+        // An engine that does not answer `/stats` for a moment only spends the time. Its views are
+        // judged only from a hand-over made after it read past `over`: one made before it lists
+        // positions that cannot have the event yet, and one before the first lists no view at all.
         if let Ok(views) = eng.views().await {
             let st = views.standing(&over, unix_now(), stall, FullViews::Defer);
             let interval = eng.full_refresh_interval();
@@ -1594,7 +1590,7 @@ async fn wait_settled<E: SoakEngine>(eng: &mut E, src: &Db, specs: &[ViewSpec]) 
                 began.elapsed(),
                 Standing::lines(&st.overdue, specs, interval, "past the bound").join("; ")
             );
-            if st.done() {
+            if st.done() && views.read.as_ref().is_some_and(|r| *r >= over) {
                 return Ok(format!(
                     "settled after {:.1} s under load (every view passed {over}{}), built \
                      meanwhile: {builds}",

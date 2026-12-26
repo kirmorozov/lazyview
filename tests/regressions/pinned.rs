@@ -2527,11 +2527,11 @@ fn reg_cascade_refusal_seed_replay() {
         let ids =
             crate::common::soakwork::setup_soak(&db, SEED, crate::common::workload::Sizes::tiny())
                 .await?;
-        // This replays a soak seed, so its initial engine must use the same service defaults as
-        // `ChaosRun::start_engine` uses for the restart. `start_with_views` uses the suite's test
-        // defaults instead; mixing the two changes the instance id and turns the resume into a
-        // seed read, which produces the whole-view refresh this replay is meant to exclude.
-        let (mut eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &[]).await?;
+        // Keep ChaosRun's service defaults; mixing them changes the instance id and causes a seed
+        // read. Use the suite's short full-refresh cadence for full-mode waits, not ten minutes.
+        let full_refresh_ms = crate::common::test_full_refresh_ms().to_string();
+        let ov = [("LAZYVIEW_FULL_REFRESH_MS", full_refresh_ms.as_str())];
+        let (mut eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &ov).await?;
         let n_writers = crate::common::soakwork::soak_writers();
         let per_writer =
             ((crate::common::soakwork::soak_rate() as usize) / n_writers).max(1) as u32;
@@ -2575,7 +2575,7 @@ fn reg_cascade_refusal_seed_replay() {
                     targets: &targets,
                     specs: &specs,
                     writers: &mut writers,
-                    ov: &[],
+                    ov: &ov,
                     logs: &mut logs,
                     lives: &mut Vec::new(),
                     approved: &mut approved,
@@ -2777,8 +2777,11 @@ fn reg_cascade_window_seed_replay() {
             crate::common::soakwork::setup_soak(&db, SEED, crate::common::workload::Sizes::tiny())
                 .await?;
         // Keep the initial engine on the soak's service defaults, matching the restart in
-        // `ChaosRun::start_engine`; see the companion refusal replay above.
-        let (eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &[]).await?;
+        // `ChaosRun::start_engine`; see the companion refusal replay above. The cadence is the
+        // suite's short test setting, not the production default these replays used to inherit.
+        let full_refresh_ms = crate::common::test_full_refresh_ms().to_string();
+        let ov = [("LAZYVIEW_FULL_REFRESH_MS", full_refresh_ms.as_str())];
+        let (eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &ov).await?;
         // The smoke's writers: same count, same TPS split, same derived seeds.
         let n = crate::common::soakwork::soak_writers();
         let per = ((crate::common::soakwork::soak_rate() as usize) / n).max(1) as u32;
@@ -2806,7 +2809,7 @@ fn reg_cascade_window_seed_replay() {
             targets: &targets,
             specs: &specs,
             writers: &mut writers,
-            ov: &[],
+            ov: &ov,
             logs: &mut logs,
             lives: &mut Vec::new(),
             approved: &mut approved,

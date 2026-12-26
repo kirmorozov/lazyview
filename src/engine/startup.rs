@@ -1,6 +1,6 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
 use crate::accumulate::{KeySet, ViewDirty};
-use crate::analyze::{self, ViewPlan};
+use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
@@ -11,7 +11,7 @@ use crate::engine::connect::{
     with_access_hint, HealBackoff, RoleConn, SourceConn, SourceConnection,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
-use crate::engine::plan::mode_name;
+use crate::engine::plan::{mode_name, FULL_MODE};
 use crate::engine::*;
 use crate::engine::{
     BuildKind, CatalogFailures, Engine, ImageRefusals, LeaderState, LeaderWriteGate,
@@ -1643,10 +1643,28 @@ impl Engine {
             // rebuild on every start (guard R1 of #320).
             self.slots[idx].rebuild_served = served_sofar(&states, d.id, &plan.name, &d.targets);
             let mut build = d.targets.clone();
+            // A table kept in full mode is never resumed: by this plan, or by the last run whatever
+            // the plan is now (its rows' `mode`, e.g. a source DDL while the engine was stopped made
+            // the definition incremental). The changes such a table deferred to its refresh slot
+            // are not in the saved position: the engine's floor leaves a maintained full-mode
+            // version's own buffer out (`lag::engine_floor_skips`), so no replay from that
+            // position has them and a resumed table would miss them for good. A whole read has
+            // them ([`BuildKind::Start`]).
+            let kept_full = matches!(plan.mode, Mode::Full(_))
+                || d.targets.iter().any(|t| {
+                    states
+                        .get(&(plan.name.clone(), t.clone()))
+                        .is_some_and(|r| r.mode == FULL_MODE)
+                });
+            let mut start_read = false;
             if d.rebuild != self.slots[idx].rebuild_served {
                 info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                 self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                 self.slots[idx].rebuild_ack = Some(d.rebuild);
+            } else if resume && kept_full {
+                info!(view = %plan.name, "kept in full mode: built from a whole read at the start, \
+                      not resumed (the changes it deferred are not in the saved position)");
+                start_read = true;
             } else if resume {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
@@ -1662,8 +1680,12 @@ impl Engine {
             let name = plan.name.clone();
             if self.slots[idx].live.is_none() {
                 // Nothing was resumed: the view's first build.
-                self.start_next(idx, plan, name, build, BuildKind::Replace)
-                    .await;
+                let kind = if start_read {
+                    BuildKind::Start
+                } else {
+                    BuildKind::Replace
+                };
+                self.start_next(idx, plan, name, build, kind).await;
                 continue;
             }
             // What resume did not find live is built onto the live version once it answers
@@ -1913,11 +1935,18 @@ impl Engine {
     /// Existing tables are reused per target: a ready state with the same definition hash and a
     /// table whose columns match the plan's layout. Returns the targets that still need a build
     /// (unreachable ones included: they are built once they answer).
+    ///
+    /// Never for a table kept in full mode, by the plan or by the last run's rows: `load_slots`
+    /// builds those from a whole read ([`BuildKind::Start`] says why).
     pub(super) async fn try_resume(
         &mut self,
         idx: usize,
         plan: &Arc<ViewPlan>,
     ) -> Result<Vec<String>> {
+        debug_assert!(
+            !matches!(plan.mode, Mode::Full(_)),
+            "a full-mode view is built at a start, never resumed"
+        );
         let s = &self.slots[idx];
         let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
         // #471: the hashes this view's own statement may have been saved under (a one-statement

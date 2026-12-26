@@ -11,6 +11,8 @@ macro_rules! counters {
         pub struct Metrics {
             $(pub $name: AtomicU64,)*
             applied: Mutex<Option<Position>>,
+            /// [`Metrics::views_applied`].
+            views_applied: Mutex<Option<Position>>,
             pub gauges: Gauges,
             /// Per-pool supervisor gauges (one entry per connection pool).
             pub pools: Mutex<Vec<Arc<PoolGauges>>>,
@@ -1126,13 +1128,36 @@ impl Metrics {
         record();
     }
 
-    /// Binlog position up to which every change has been applied to the views.
+    /// Binlog position up to which every change has been applied to the views kept incrementally
+    /// (the engine's floor): a full-mode view may still defer changes before it to its next
+    /// refresh slot, which its own `/stats` `since` shows, and every start rebuilds such a view
+    /// from a whole read instead of replaying them.
     pub fn applied(&self) -> Option<Position> {
         lock(&self.applied).clone()
     }
 
     pub fn set_applied(&self, p: Position) {
         *lock(&self.applied) = Some(p);
+    }
+
+    /// Binlog position up to which every change has been applied to EVERY view, full-mode ones
+    /// included: [`Self::applied`] lowered by the changes a full-mode view still defers to its
+    /// refresh slot. What `applied` meant before those stopped holding it.
+    pub fn views_applied(&self) -> Option<Position> {
+        lock(&self.views_applied).clone()
+    }
+
+    /// Moves [`Self::views_applied`] up to `p`, never down. Called once per transaction boundary
+    /// (`Engine::after_boundary`): one lock and one compare; a move copies into the position it
+    /// already holds (`Position::clone_from` reuses the file name's buffer), so only the first value
+    /// and a longer file name allocate.
+    pub fn raise_views_applied(&self, p: &Position) {
+        let mut at = lock(&self.views_applied);
+        match at.as_mut() {
+            Some(a) if *a >= *p => {}
+            Some(a) => a.clone_from(p),
+            None => *at = Some(p.clone()),
+        }
     }
 }
 

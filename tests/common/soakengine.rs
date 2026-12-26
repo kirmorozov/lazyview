@@ -325,13 +325,15 @@ pub trait SoakEngine: Sized + Send + Sync {
     /// engine that stands still; one that gains goes on ([`CatchUp`], issue #248), and one that
     /// stands still longer than [`Self::position_hold`] fails.
     ///
-    /// A round is over once the reported position has passed the source's position, or, with
-    /// [`FullViews::Defer`], once every view has ([`ViewsNow::standing`]) except the full-mode views
-    /// their refresh slot defers within that bound: those hold the reported position at their oldest
-    /// change by design, for up to one `LAZYVIEW_FULL_REFRESH_MS` and their rebuild. One deferred past
-    /// the bound fails the wait. Returns where the views stood when the last round ended: every
-    /// view not in [`Standing::deferred`] is exact at that round's position. With
-    /// [`FullViews::Wait`] the catch-up is the wait for their rebuild, and nothing is deferred.
+    /// A round is over once every view has the source's position ([`ViewsNow::standing`], from a
+    /// `/stats` hand-over made after the engine read past it), or, with [`FullViews::Defer`], every
+    /// view but the full-mode views their refresh slot (or their whole read at a start) defers
+    /// within that bound: those keep their oldest change in their own `since` by design, for up to
+    /// one `LAZYVIEW_FULL_REFRESH_MS` and their rebuild, and the reported position no longer
+    /// waits for them. One deferred past the bound fails the wait. Returns where the views stood
+    /// when the last round ended: every view not in [`Standing::deferred`] is exact at that
+    /// round's position. With [`FullViews::Wait`] the catch-up is the wait for their rebuild, and
+    /// nothing is deferred.
     fn catch_up(
         &mut self,
         src: &mut Conn,
@@ -357,11 +359,15 @@ pub trait SoakEngine: Sized + Send + Sync {
                     self.check_alive()?;
                     let now = self.reading().await;
                     let applied = now.as_ref().ok().and_then(|r| r.applied.as_ref());
-                    if applied.is_some_and(|p| *p >= target) {
-                        last = Standing::default();
-                        break;
-                    }
-                    if full == FullViews::Defer {
+                    // The reported position is the engine's floor, which does not wait for what a
+                    // maintained full-mode view defers to its refresh slot (nor for its whole read
+                    // at a start): past the target it ends no round by itself. The round is over
+                    // once a `/stats` hand-over made after the engine read past the target shows
+                    // every view with it, or, with [`FullViews::Defer`], deferred within the bound.
+                    // The hand-over is what makes the view list whole: an engine that has not
+                    // handed any over shows no view, and an empty list is not "every view".
+                    let passed = applied.is_some_and(|p| *p >= target);
+                    if passed || full == FullViews::Defer {
                         // An engine that does not answer `/stats` for a moment only spends the time.
                         if let Ok(views) = self.views().await {
                             let st = views.standing(&target, unix_now(), stall, full);
@@ -378,7 +384,7 @@ pub trait SoakEngine: Sized + Send + Sync {
                                 .join("; "),
                                 self.log_path().display()
                             );
-                            if st.done() {
+                            if st.done() && views.read.as_ref().is_some_and(|r| *r >= target) {
                                 last = st;
                                 break;
                             }

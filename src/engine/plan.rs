@@ -49,12 +49,15 @@ pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
         + u64::from(d.all && matches!(plan.mode, Mode::Global))
 }
 
+/// The `mode` a full-mode view's state row and `/stats` show ([`mode_name`]).
+pub(super) const FULL_MODE: &str = "full";
+
 pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
     match &plan.mode {
         Mode::Spj => ("incremental", Some("spj".into())),
         Mode::Grouped => ("incremental", Some("grouped".into())),
         Mode::Global => ("incremental", Some("global".into())),
-        Mode::Full(r) => ("full", Some(r.chars().take(255).collect())),
+        Mode::Full(r) => (FULL_MODE, Some(r.chars().take(255).collect())),
     }
 }
 

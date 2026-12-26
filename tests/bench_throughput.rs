@@ -23,10 +23,11 @@
 //!
 //! Knobs (all optional, all printed in the run header): `LAZYVIEW_TEST_BENCH_ROWS` (row budget per
 //! window), `_REPS` (windows per shape), `_WRITERS` (concurrent connections), `_SHAPES` (comma list
-//! filter), `_FULL_MS` (`LAZYVIEW_FULL_REFRESH_MS` for the engine: `0`, the default, refreshes a
-//! full-mode view as soon as it is dirty — raise it to measure the cadence-bound rate the plan's
-//! item 19 wants), `_PIN` (a `taskset` cpu list, e.g. `2-3`: pins this process, so the engine and
-//! the writers inherit it; off by default because a shared host has no reserved cores), `_JSON`
+//! filter), `_FULL_MS` (`LAZYVIEW_TEST_BENCH_FULL_MS`, defaulting to `test_full_refresh_ms()`:
+//! `0` refreshes a full-mode view as soon as it is dirty — raise it to measure the cadence-bound
+//! rate the plan's item 19 wants), `_PIN` (a `taskset` cpu list, e.g. `2-3`: pins this process,
+//! so the engine and the writers inherit it; off by default because a shared host has no reserved
+//! cores), `_JSON`
 //! (write the rows as JSON to that path, for PR4's CI artifact).
 //!
 //! The second test is the same table with the views on a PostgreSQL target — the PostgreSQL leg
@@ -142,7 +143,12 @@ impl Config {
             only: std::env::var("LAZYVIEW_TEST_BENCH_SHAPES")
                 .ok()
                 .map(|v| v.split(',').map(|s| s.trim().to_lowercase()).collect()),
-            full_ms: num("LAZYVIEW_TEST_BENCH_FULL_MS", 0, 0, 600_000) as u64,
+            full_ms: num(
+                "LAZYVIEW_TEST_BENCH_FULL_MS",
+                test_full_refresh_ms() as usize,
+                0,
+                600_000,
+            ) as u64,
             pin: std::env::var("LAZYVIEW_TEST_BENCH_PIN")
                 .ok()
                 .map(|v| v.trim().to_string())

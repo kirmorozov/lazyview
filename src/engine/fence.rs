@@ -988,7 +988,7 @@ impl Engine {
     }
 
     /// Saves the position replay must restart from: never past a change still pending (see
-    /// [`Self::pending_floor`]) or an open prepared XA transaction (its rows must be re-read
+    /// [`crate::engine::lag::pending_floor_of`]) or an open prepared XA transaction (its rows must be re-read
     /// after a restart to be applied at XA COMMIT), unless that one stayed unresolved for
     /// longer than [`XA_PIN_MAX`]. The boundary is a real resume point (`Cursor::is_some`), so
     /// it needs no guard here; [`meta::load_position`] is the one place that can hand back no
