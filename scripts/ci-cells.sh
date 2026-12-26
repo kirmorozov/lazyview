@@ -489,6 +489,9 @@ src/datum.rs                             base groups pg
 # job could see a TRUNCATE during a build. Rule 2 of the self-test asks a file to route the units
 # of the legs its own tests are, and the cells lose the filter to --skips by that row.
 src/engine/stream.rs                     base lts slow chaos2 supoff cluster soak pg pgsrc
+# M1b of #57: the live legs of the engine-built PostgreSQL metadata store and lock, the rows
+# `lib engine::meta_live::` of scripts/pgsrc-legs.d/26-meta-engine.sh, unit pgsrc (rule 2, as above).
+src/engine/meta_live.rs                  base lts slow chaos2 supoff cluster soak pg pgsrc
 src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
 src/engine/*                             base lts slow chaos2 supoff cluster soak pg
 src/supervisor.rs                        base lts slow chaos2 supoff soak pg
@@ -919,6 +922,7 @@ soak                soak_long                                       none the loc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
 pgsrc_meta_twin     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence pg
+pgsrc_meta_twin     pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres pg
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster

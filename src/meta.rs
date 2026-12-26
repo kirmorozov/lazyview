@@ -49,6 +49,8 @@ pub const SOURCE_TARGET: &str = "source";
 /// the one behind the target's [`crate::target::postgres::PgConn`] — plus the schema
 /// holding the tables, because a PostgreSQL DSN selects a database, not a schema. The
 /// family that decides is the **META** connection's (decision D7), never the source's.
+/// A PostgreSQL arm that writes is awaited boxed: the accessor's future keeps the MySQL arm's
+/// size (`clippy.toml`), and the MySQL path allocates nothing for it.
 pub enum MetaConn<'a> {
     /// The MySQL-family arm, unchanged from before #57 S4a.
     Mysql(&'a mut mysql_async::Conn),
@@ -66,7 +68,7 @@ impl<'a> From<&'a mut mysql_async::Conn> for MetaConn<'a> {
 }
 
 /// The connection the engine's metadata role owns, in the family of its endpoint. Every accessor
-/// borrows it as a [`MetaConn`]. Nothing opens the PostgreSQL one yet.
+/// borrows it as a [`MetaConn`]. The family is the endpoint's: `engine::connect::connect_meta`.
 pub enum MetaStore {
     Mysql(mysql_async::Conn),
     Postgres {
@@ -88,11 +90,6 @@ impl MetaStore {
     pub(crate) fn is_postgres(&self) -> bool {
         matches!(self, MetaStore::Postgres { .. })
     }
-}
-
-/// The answer of an accessor that has no PostgreSQL statement yet.
-fn no_twin<T>(accessor: &str) -> Result<T> {
-    anyhow::bail!("{accessor} is not written for a PostgreSQL metadata connection yet")
 }
 
 pub mod postgres;
@@ -1223,7 +1220,17 @@ pub async fn serve_rebuild<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("serve_rebuild"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::serve_rebuild(
+                client,
+                schema,
+                definition_id,
+                name,
+                targets,
+                served,
+            ))
+            .await;
+        }
     };
     if targets.is_empty() {
         return Ok(());
@@ -1493,7 +1500,12 @@ pub async fn set_failed_indexes<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_failed_indexes"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_failed_indexes(
+                client, schema, name, target, list,
+            ))
+            .await;
+        }
     };
     let rendered = render_failed_indexes(list);
     conn.exec_drop(
@@ -1532,7 +1544,9 @@ pub struct StateUpdate<'a> {
 pub async fn set_state<'a>(conn: impl Into<MetaConn<'a>>, u: StateUpdate<'_>) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_state"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_state(client, schema, u)).await;
+        }
     };
     let refreshed = u.state == "ready";
     conn.exec_drop(
@@ -1577,7 +1591,9 @@ pub async fn set_state<'a>(conn: impl Into<MetaConn<'a>>, u: StateUpdate<'_>) ->
 pub async fn mark_all_error<'a>(conn: impl Into<MetaConn<'a>>, reason: &str) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("mark_all_error"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::mark_all_error(client, schema, reason)).await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `state` = 'error', `last_error` = ?",
@@ -1601,7 +1617,12 @@ pub async fn set_last_error<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_last_error"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_last_error(
+                client, schema, name, target, error,
+            ))
+            .await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `last_error` = ? WHERE `name` = ? AND `target` = ? AND `state` = 'ready'",
@@ -1665,7 +1686,12 @@ pub async fn set_pending_indexes<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_pending_indexes"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_pending_indexes(
+                client, schema, name, target, list,
+            ))
+            .await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `pending_indexes` = ? WHERE `name` = ? AND `target` = ?",
@@ -1729,7 +1755,12 @@ pub async fn set_built_indexes<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_built_indexes"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_built_indexes(
+                client, schema, name, target, list,
+            ))
+            .await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `built_indexes` = ? WHERE `name` = ? AND `target` = ?",
@@ -1823,7 +1854,12 @@ pub async fn set_carry_indexes<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("set_carry_indexes"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_carry_indexes(
+                client, schema, name, target, list,
+            ))
+            .await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_state` SET `carry_indexes` = ? WHERE `name` = ? AND `target` = ?",
@@ -1849,7 +1885,15 @@ pub async fn delete_stale_state<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("delete_stale_state"),
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::delete_stale_state(
+                client,
+                schema,
+                definition_id,
+                keep_name,
+            ))
+            .await;
+        }
     };
     conn.exec_drop(
         "DELETE FROM `_lazyview_state` WHERE `definition_id` = ? AND `name` <> ? AND `managed` = 0",
@@ -1991,7 +2035,12 @@ pub async fn load_position_row<'a>(
 ) -> Result<(Option<Cursor>, crate::binlog::Position)> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("load_position_row"),
+        MetaConn::Postgres { client, schema } => {
+            let (text, at) =
+                Box::pin(postgres::load_position_row(client, schema, instance)).await?;
+            let cursor = text.map(|t| saved_cursor(flavor, &t)).transpose()?;
+            return Ok((cursor, at));
+        }
     };
     let row: Option<(String, u64, Option<String>)> = conn
         .exec_first(
@@ -2235,7 +2284,13 @@ pub async fn save_position_pair<'a>(
 ) -> Result<()> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { .. } => return no_twin("save_position_pair"),
+        MetaConn::Postgres { client, schema } => {
+            let epoch = i64::try_from(epoch).context("the leadership epoch is past a BIGINT")?;
+            return Box::pin(postgres::save_position_pair(
+                client, schema, instance, epoch,
+            ))
+            .await;
+        }
     };
     conn.exec_drop(
         "UPDATE `_lazyview_status` SET `binlog_file` = ?, `binlog_pos` = ? WHERE `instance_id` = ? AND `epoch` = ?",
@@ -2887,43 +2942,6 @@ FROM "app"."_lazyview" d LEFT JOIN "app"."_lazyview_state" s ON s."definition_id
         assert_eq!(
             state_text("last_error", MAX_ERROR_BYTES, Some(&quoted)).unwrap(),
             quoted
-        );
-    }
-
-    /// A PostgreSQL store refuses what it has no statement for by name, and sends nothing.
-    #[tokio::test]
-    async fn a_postgresql_store_refuses_by_name_what_it_cannot_answer() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let (ours, mut server) = tokio::io::duplex(4096);
-        // AuthenticationOk and ReadyForQuery: the whole of a server's side of this session.
-        server
-            .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
-            .await
-            .unwrap();
-        let (client, session) = tokio_postgres::Config::new()
-            .user("lv")
-            .connect_raw(ours, tokio_postgres::NoTls)
-            .await
-            .unwrap();
-        let session = tokio::spawn(session);
-        let mut store = MetaStore::Postgres {
-            client,
-            schema: "lv".into(),
-        };
-        let e = set_last_error(&mut store, "v", "source", None)
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("set_last_error"), "{e}");
-
-        drop(store);
-        session.await.unwrap().unwrap();
-        let mut sent = Vec::new();
-        server.read_to_end(&mut sent).await.unwrap();
-        let startup = u32::from_be_bytes(sent[..4].try_into().unwrap()) as usize;
-        assert_eq!(
-            &sent[startup..],
-            b"X\0\0\0\x04",
-            "only the goodbye follows the startup message"
         );
     }
 }

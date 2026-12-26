@@ -43,6 +43,8 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
+#[cfg(all(test, feature = "service"))]
+mod meta_live;
 mod plan;
 mod read;
 mod reconcile;
@@ -1994,8 +1996,7 @@ enum Beat {
 }
 
 /// [`coord::LockSession`] seen as the two calls the beat task makes, for any lock backend: the
-/// MySQL named lock today, the control store's PostgreSQL advisory lock (`open_control_store`)
-/// once it is wired in. Generic so that every backend's session is beaten by [`run_lock_beat`],
+/// MySQL named lock or the PostgreSQL store's advisory lock (`open_control_store`). Generic so that every backend's session is beaten by [`run_lock_beat`],
 /// the one driver, and keeps its rules — the lock goes at the engine's `stop`, never at the
 /// shutdown signal, and a panic in the beat closes the gates and ends the writes before the
 /// session goes (#438, #444). A second driver for a second backend is where those would be lost.
