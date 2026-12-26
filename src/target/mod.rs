@@ -15,6 +15,10 @@ use crate::metrics::Metrics;
 use crate::mv::{Layout, MvCol, Upsert, WriteOpts};
 use crate::supervisor::{Timeout, CONNECT_TIMEOUT};
 
+/// One bounded batch of materialized unit rows. The target hands each batch to the caller and
+/// drops its driver rows before asking for the next one; no whole result is returned to the caller.
+pub(crate) type MaterializedSink<'a> = dyn FnMut(Vec<Vec<Value>>) -> Result<()> + 'a;
+
 pub(crate) mod decls;
 pub mod mysql;
 pub mod postgres;
@@ -463,22 +467,32 @@ impl Conn {
         }
     }
 
-    /// The lookup paths' read of a materialized table (M-02's fourth arm): `SELECT DISTINCT`
-    /// over the layout's unit columns, filtered by [`MvFilter`], as the values `crate::mv`
-    /// compares. Dispatched once per statement; each family renders its own SQL, so the MySQL
-    /// quoting of a plan's own predicate never reaches a PostgreSQL target. One statement per
-    /// chunk of the lookup, never per row, and the allocation is the statement's own (the SQL
-    /// text and the rows): the same the MySQL arm already paid before this dispatch existed.
+    /// The lookup paths' read of a materialized table (M-02's fourth arm): the distinct unit
+    /// columns over [`MvFilter`], as the values `crate::mv` compares. Each family renders its own
+    /// SQL, so the MySQL quoting of a plan's own predicate never reaches a PostgreSQL target.
+    /// `batch` is the lookup's `query_chunk` bound (clamped to the keyset parameter budget).
+    /// The target hands at most `batch` rows to `sink` at a time and returns the total row count;
+    /// `metrics` counts the statements actually answered. Neither driver rows nor output vectors
+    /// grow with the whole result.
     pub(crate) async fn read_materialized(
         &mut self,
         schema: &str,
         table: &str,
         layout: &Layout,
         filter: MvFilter<'_>,
-    ) -> Result<Vec<Vec<Value>>> {
+        batch: usize,
+        metrics: &Metrics,
+        sink: &mut MaterializedSink<'_>,
+    ) -> Result<usize> {
         match self {
-            Conn::Mysql(c) => mysql::read_materialized(c, schema, table, layout, filter).await,
-            Conn::Postgres(c) => c.read_materialized(schema, table, layout, filter).await,
+            Conn::Mysql(c) => {
+                mysql::read_materialized(c, schema, table, layout, filter, batch, metrics, sink)
+                    .await
+            }
+            Conn::Postgres(c) => {
+                c.read_materialized(schema, table, layout, filter, batch, metrics, sink)
+                    .await
+            }
         }
     }
 

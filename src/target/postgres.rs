@@ -394,6 +394,17 @@ fn keyset_after(
     after: &[Datum],
     types: &[&MvCol],
 ) -> (String, Vec<Option<String>>) {
+    keyset_after_from(cols, after, types, 1)
+}
+
+/// As [`keyset_after`], but the first placeholder is `first`: a materialized read already has
+/// the lookup filter's parameters before the resume predicate.
+fn keyset_after_from(
+    cols: &[String],
+    after: &[Datum],
+    types: &[&MvCol],
+    first: usize,
+) -> (String, Vec<Option<String>>) {
     // The placeholder of each cursor value: values are introduced by the term that turns on
     // their column, in ascending column order, so numbering them here is numbering them in
     // statement order. A NULL value belongs to no placeholder (its tests are `IS NULL`/absent).
@@ -408,7 +419,7 @@ fn keyset_after(
         match t {
             Some(s) => {
                 params.push(Some(s.clone()));
-                slot.push(params.len());
+                slot.push(first + params.len() - 1);
             }
             None => slot.push(0),
         }

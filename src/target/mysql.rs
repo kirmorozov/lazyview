@@ -373,16 +373,20 @@ pub(crate) fn layout_matches(layout: &Layout, existing: &[(String, String)]) -> 
 
 /// The lookup paths' read of the materialized table (the MySQL arm of
 /// [`crate::target::Conn::read_materialized`]): the unit columns of the rows a chunk of keys (or
-/// a pinned cascade child's presence column) selects. One statement per chunk of a lookup, never
-/// per row; the SQL text and the returned rows are the only allocation, the ones this read cost
-/// before the family dispatch existed.
+/// a pinned cascade child's presence column) selects. The open result set is the cursor, as in
+/// [`crate::mv::fill`]: rows are filled into one buffer of at most `batch` and handed to `sink`,
+/// so neither the driver answer nor the output grows to the whole DISTINCT result. One cursor
+/// statement answers the read; `metrics` counts that statement once.
 pub(crate) async fn read_materialized(
     conn: &mut Conn,
     schema: &str,
     table: &str,
     layout: &Layout,
     filter: MvFilter<'_>,
-) -> Result<Vec<Vec<Value>>> {
+    batch: usize,
+    metrics: &crate::metrics::Metrics,
+    sink: &mut crate::target::MaterializedSink<'_>,
+) -> Result<usize> {
     let list = layout.unit_cols().join(", ");
     let (f, params) = match filter {
         MvFilter::Keys { chunk, cols } => {
@@ -396,10 +400,35 @@ pub(crate) async fn read_materialized(
         q(schema),
         q(table)
     );
-    let rows: Vec<mysql_async::Row> = conn.exec(sql, params).await?;
+    let per = crate::mv::chunk_limit(layout.unit_pos.len(), batch);
+    let mut res = conn.exec_iter(sql, params).await?;
+    crate::metrics::Metrics::add(&metrics.mv_queries, 1);
     // `Row::unwrap` as `crate::mv::read_old` does: a row of a `SELECT DISTINCT` of the layout's
-    // own columns has no value that fails to convert.
-    Ok(rows.into_iter().map(|r| r.unwrap()).collect())
+    // own columns has no value that fails to convert. Keep only one batch of rows and output.
+    let mut buf: Vec<Vec<Value>> = Vec::with_capacity(per);
+    let mut total = 0usize;
+    loop {
+        let done = async {
+            while buf.len() < per {
+                let Some(r) = res.next().await? else {
+                    return Ok(true);
+                };
+                buf.push(r.unwrap());
+            }
+            Ok::<bool, anyhow::Error>(false)
+        }
+        .await?;
+        if !buf.is_empty() {
+            let n = buf.len();
+            let rows = std::mem::replace(&mut buf, Vec::with_capacity(per));
+            sink(rows)?;
+            total += n;
+        }
+        if done {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 /// Creates the shadow table with an ownership marker (see [`crate::target::marker`]) as the
