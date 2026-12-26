@@ -36,7 +36,7 @@ fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
 fn planned(sql: &str, family: Family) -> ViewPlan {
     let d = parse_definition(&format!("CREATE VIEW v AS {sql}"))
         .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-    plan_for(&d, "db", &catalog(), family).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    plan_for_reparse(&d, "db", &catalog(), family).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
 }
 
 /// The family's answer as one comparable line: the exact refusal reason, or the refresh SELECT.

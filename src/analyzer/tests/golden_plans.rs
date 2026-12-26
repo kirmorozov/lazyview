@@ -247,20 +247,6 @@ fn golden_catalog(dir: &Path) -> HashMap<TableRef, Arc<TableInfo>> {
     cat
 }
 
-/// Plan an already parsed definition without reading its source text again. The golden corpus is
-/// MySQL-written: its PostgreSQL dump keeps that tree and changes only the planner family, while
-/// the differential tests' `plan_for` is the cross-family parser test.
-fn plan_written(
-    def: &ParsedDef,
-    default_schema: &str,
-    tables: &HashMap<TableRef, Arc<TableInfo>>,
-    family: Family,
-) -> anyhow::Result<ViewPlan> {
-    let mut def = def.clone();
-    def.family = family;
-    super::analyzer_plan(&def, default_schema, tables)
-}
-
 /// One definition's block: `parse-error` / `plan-error`, or the `ViewPlan`
 /// Debug, the `AccessPlan` Display and the Full reason; on success the plan
 /// and the output column names as far as they can be named statically (the
@@ -272,7 +258,7 @@ fn dump(
 ) -> (String, Option<(ViewPlan, Vec<String>)>) {
     match parse_definition(def) {
         Err(e) => (format!("parse-error: {e:#}\n"), None),
-        Ok(d) => match plan_written(&d, "db", cat, family) {
+        Ok(d) => match plan_for(&d, "db", cat, family) {
             Err(e) => (format!("plan-error: {e:#}\n"), None),
             Ok(p) => {
                 let mut s = String::new();

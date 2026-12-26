@@ -19,7 +19,7 @@ use sqlparser::ast::{BinaryOperator, Expr, Ident};
 
 use super::super::build::lateral_refusal;
 use super::super::normalize::{output_alias, AliasClause};
-use super::{canonical_shape, plan_for};
+use super::{canonical_shape, plan_for_reparse};
 use crate::analyze::{parse_definition, Mode};
 use crate::catalog::test_catalog::{table, wide_catalog};
 use crate::catalog::{TableInfo, TableRef};
@@ -30,7 +30,7 @@ use crate::dialect::{scoping, Family, Scoping};
 fn shape(sql: &str, family: Family) -> String {
     let d = parse_definition(&format!("CREATE VIEW v AS {sql}"))
         .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-    let p = plan_for(&d, "db", &wide_catalog(), family).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    let p = plan_for_reparse(&d, "db", &wide_catalog(), family).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
     match &p.mode {
         Mode::Full(why) => format!("FULL: {why}"),
         m => format!("{m:?}: {}", p.select_sql(&[], None)),
@@ -229,7 +229,7 @@ fn only_the_primary_key_opens_the_rule_and_nothing_beside_it() {
     tables.insert(tref, info);
     let mode = |sql: &str, family: Family| {
         let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-        match &plan_for(&d, "db", &tables, family)
+        match &plan_for_reparse(&d, "db", &tables, family)
             .unwrap_or_else(|e| panic!("{sql}: {e:#}"))
             .mode
         {

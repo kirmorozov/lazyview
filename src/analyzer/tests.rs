@@ -29,7 +29,8 @@ fn p(sql: &str) -> ViewPlan {
     analyzer_plan(&d, "db", &wide_catalog()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
 }
 
-/// `def` planned as if a server of `family` had given it.
+/// `def` planned as if a server of `family` had given it, while its source text keeps the family
+/// it was read in. The golden corpus uses this cross-family view of the same MySQL-written tree.
 fn plan_for(
     def: &ParsedDef,
     default_schema: &str,
@@ -37,14 +38,26 @@ fn plan_for(
     family: Family,
 ) -> anyhow::Result<ViewPlan> {
     let mut def = def.clone();
+    def.text_family = def.family;
+    def.family = family;
+    analyzer_plan(&def, default_schema, tables)
+}
+
+/// `def` planned after reading its source text on `family`'s profile. The differential tests use
+/// this when they deliberately ask for a construct that the source parse profile rejects earlier.
+fn plan_for_reparse(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    family: Family,
+) -> anyhow::Result<ViewPlan> {
+    let mut def = def.clone();
     if def.family != family {
-        // A family change is a new query parse, not just a marker change. Use the source parser
-        // here rather than the definition entry point: these tests deliberately ask the planner
-        // for its own refusal of constructs the parse profile rejects earlier.
         let Some((query, _)) = super::source::parse_query_in(family, &def.query_sql) else {
             return Err(anyhow::anyhow!("cannot reparse the query as {family:?}"));
         };
         def.query = query;
+        def.text_family = family;
     }
     def.family = family;
     analyzer_plan(&def, default_schema, tables)
@@ -332,7 +345,7 @@ fn planner_minted_if_stays_incremental_on_postgres() {
     let sql = "CREATE VIEW v AS SELECT o.id, c.name, c.present \
                FROM orders o LEFT JOIN (SELECT id, name, 1 AS present FROM customers) c \
                ON c.id = o.customer_id";
-    let plan = plan_for(
+    let plan = plan_for_reparse(
         &parse_definition(sql).unwrap(),
         "db",
         &wide_catalog(),
@@ -348,7 +361,7 @@ fn planner_minted_if_stays_incremental_on_postgres() {
 
 #[test]
 fn user_written_if_is_unknown_on_postgres() {
-    let plan = plan_for(
+    let plan = plan_for_reparse(
         &parse_definition("CREATE VIEW v AS SELECT IF(id, 1, 0) FROM orders").unwrap(),
         "db",
         &wide_catalog(),
