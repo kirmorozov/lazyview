@@ -284,8 +284,10 @@ pub(crate) enum CommitStep {
 /// (Percona reaches it through here; per issue #57 it must never reach PostgreSQL). The caches
 /// ([`crate::source::FenceState`]) belong to the engine; the WARN texts name the caller's
 /// `fallback` wait, and a failed probe's error is handed back as it is (`probe_failed`) for the
-/// caller to word. `Err` is a transient connection failure (the caller heals and retries); a
-/// ruled-out fence caches why and answers [`CommitStep::RuledOut`].
+/// caller to word. `Err` is a transient failure: a lost connection (the caller heals and retries),
+/// or a lock conflict the server answered, which a held metadata lock on the fence table answers
+/// too (#1005: the caller repeats it on the same connection and never heals for it); a ruled-out
+/// fence caches why and answers [`CommitStep::RuledOut`].
 ///
 /// Cost (per fence attempt, i.e. per flush): one query (commit) with the probe cached, or four
 /// or five queries (probe / commit, including table creation when needed) on the first successful

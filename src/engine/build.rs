@@ -1,7 +1,7 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
 use crate::accumulate::{self, KeySet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::{self, Position};
+use crate::binlog::Position;
 use crate::cascade;
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
@@ -1059,7 +1059,7 @@ impl Engine {
             let rest = std::mem::take(&mut b.rest);
             let rest_since = if rest.is_empty() { None } else { handed };
             if let Some(e) = b.err.take() {
-                if binlog::is_transient(&e) {
+                if supervisor::transient_conn(&e) {
                     self.heal_src().await;
                 }
                 n.dirty.merge(rest);
@@ -1257,7 +1257,7 @@ impl Engine {
                     }
                 }
                 Err(e) => {
-                    if binlog::is_transient(&e) {
+                    if supervisor::transient_conn(&e) {
                         self.heal_src().await;
                     }
                     n.dirty.merge(dirty);

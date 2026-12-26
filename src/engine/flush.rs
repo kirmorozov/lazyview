@@ -1,6 +1,6 @@
 //! flushes: when the buffers go out, what a flush still owes, and the dedup job it hands work to.
 use crate::accumulate::{UnitSet, ViewDirty};
-use crate::binlog::{self, Item, Position};
+use crate::binlog::{Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::fence::is_leader_hold;
@@ -1217,7 +1217,7 @@ impl Engine {
                     answers = a;
                 }
                 Err(e) => {
-                    if binlog::is_transient(&e) {
+                    if supervisor::transient_conn(&e) {
                         self.heal_src().await;
                     }
                     // Counted as the failed batch attempt it is, exactly as the `refresh` arm below
@@ -1332,7 +1332,7 @@ impl Engine {
                 // Never `schedule_replan`, never a rebuild (F9 b: executor (a) retries failed
                 // jobs with backoff). The shared failure counter still shows the error in
                 // `_lazyview_state` after `REFRESH_ERROR_SHOWN_AFTER` attempts, as (b) does.
-                if binlog::is_transient(&e) {
+                if supervisor::transient_conn(&e) {
                     self.heal_src().await;
                 }
                 let delay = self.dedup.backoff(def_id, true);
