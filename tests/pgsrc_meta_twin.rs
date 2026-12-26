@@ -24,7 +24,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result};
 use common::pg;
@@ -455,6 +455,28 @@ async fn run_sequence(fam: &mut Fam<'_>) -> Result<String> {
     snapshot(fam).await
 }
 
+/// The definition-scoped read through the same family dispatch the engine uses.
+async fn load_for_definition(
+    fam: &mut Fam<'_>,
+    name: &str,
+) -> Result<HashMap<(String, String), StateRow>> {
+    match fam {
+        Fam::Mysql { conn, .. } => {
+            meta::load_state_for_definition(MetaConn::Mysql(conn), name).await
+        }
+        Fam::Pg { client, schema } => {
+            meta::load_state_for_definition(
+                MetaConn::Postgres {
+                    client,
+                    schema: schema.as_str(),
+                },
+                name,
+            )
+            .await
+        }
+    }
+}
+
 /// Reads the whole `_lazyview_state` back through the shared mapper and renders it as sorted
 /// snapshot lines, so two families that did the same thing produce the same string.
 async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
@@ -468,6 +490,21 @@ async fn snapshot(fam: &mut Fam<'_>) -> Result<String> {
             .await?
         }
     };
+    let narrowed = load_for_definition(fam, NAME).await?;
+    let render = |rows: &HashMap<(String, String), StateRow>| {
+        let mut lines = rows
+            .iter()
+            .filter(|((name, _), _)| name.as_str() == NAME)
+            .map(|((name, target), r)| line(name, target, r, false, false, &None))
+            .collect::<Vec<_>>();
+        lines.sort();
+        lines
+    };
+    assert_eq!(
+        render(&narrowed),
+        render(&rows),
+        "the definition-scoped read must return the same rows the build looks up"
+    );
     let mut lines = BTreeMap::new();
     for ((name, target), r) in rows {
         let (refreshed_set, updated_set, last_error) = fam.probe(&name, &target).await?;
