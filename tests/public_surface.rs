@@ -30,6 +30,9 @@
 //! `Undecodable::tag` is the one of the seven that is not `testkit`-only: lazywf builds it to
 //! assert what the engine logs. The crate's own reader uses `tag_with_metadata` on every event it
 //! cannot decode (`src/binlog/stream.rs`); both entry points are product API, not test helpers.
+//! Lazyview's own refusals use the additive `DecodeRefusal` type: its fixed reason and optional
+//! action survive downcasting, while arbitrary third-party error text does not. `tag` keeps its
+//! original signature; `tag_with_metadata` and `DecodeRefusal` are additive.
 //!
 //! A ninth item joined them on lv-super's ruling of 2026-12-07, after lwf-super reported that
 //! lazy-wire-fire's #612 migration calls `binlog::ImageMap::of(&[u16] ordinals)` from the host:
@@ -69,7 +72,7 @@ use lazyview::catalog::HEX_PARAM;
 use lazyview::dedup::buffer::{Buffer, IdSet};
 use lazyview::dedup::key::SpaceId;
 use lazyview::source::mysql::{gtid_missing, GtidSet};
-use lazyview::source::{Flavor, GtidState, Position, Undecodable};
+use lazyview::source::{DecodeRefusal, Flavor, GtidState, Position, Undecodable};
 
 /// `HEX_PARAM` is the marker a bytes column's parameter carries, and four host files compare
 /// against that exact SQL text; pinning the text here is what keeps the host from needing its own
@@ -197,6 +200,32 @@ fn the_undecodable_tag_is_the_one_line_the_log_gets() {
         notable.starts_with("cannot decode XID(16) at mysql-bin.000002:194:"),
         "{notable}"
     );
+}
+
+/// A dependent can author a fixed refusal without changing the original `tag` signature. The
+/// downcast crosses an outer context, but that context and any other error text stay out of the
+/// operator line; only the typed reason and its remediation are retained.
+#[test]
+fn the_undecodable_tag_accepts_a_typed_refusal() {
+    use anyhow::Context as _;
+
+    let at = Position {
+        file: "mysql-bin.000002".to_owned(),
+        pos: 194,
+    };
+    let refusal = anyhow::Error::new(DecodeRefusal::new(
+        "unsupported event",
+        Some("replace lazyview with a build that supports it"),
+    ))
+    .context("outer decoder context");
+    let tagged = Undecodable::tag(refusal, "rows(WRITE_ROWS_V1)(23)".to_owned(), None, &at);
+    let line = tagged.to_string();
+    assert!(line.contains("unsupported event"), "{line}");
+    assert!(
+        line.contains("replace lazyview with a build that supports it"),
+        "{line}"
+    );
+    assert!(!line.contains("outer decoder context"), "{line}");
 }
 
 /// The `testkit` seam lazy-wire-fire's row tests build on (its issue #612), reached the way its

@@ -414,7 +414,9 @@ impl ColumnMap {
 
         let n = columns.len();
         if n == 0 {
-            return Err(DecodeRefusal::from_kind(DecodeRefusalKind::TableMapNoColumns, None).into());
+            return Err(
+                DecodeRefusal::from_kind(DecodeRefusalKind::TableMapNoColumns, None).into(),
+            );
         }
         for name in std::iter::once(schema)
             .chain(std::iter::once(table))
@@ -1862,10 +1864,11 @@ impl Tracker {
     /// decoder's own — the event arrived and this build cannot read it — so it becomes an
     /// [`Undecodable`] naming the kind and the position. The engine then backs off instead of
     /// reconnecting every 200 ms, and the fatal path logs this one line.
-    /// Cost per event: two reads of fields of the already-parsed header (no allocation, no
-    /// syscall); the label, position and metadata detail are built only where an event failed.
+    /// Cost per event: three O(1) reads of fields of the already-parsed header (no allocation,
+    /// no syscall); the label, position and metadata detail are allocated only in the refusal
+    /// closure, where an event has already failed.
     pub(super) fn map_event(&mut self, ev: Event) -> Result<Item> {
-        // Both are fields of the header the connection has already parsed. Nothing else is built
+        // All three are fields of the header the connection has already parsed. Nothing else is built
         // before the call: `Position` holds a `String`, so it is made in the closure below, where
         // an event has already failed. Reading it there is still the
         // event's own position: `advance` moves `pos` to this event's end and only `on_rotate`
@@ -2042,11 +2045,9 @@ fn rotate_target(ev: &Event, artificial: bool) -> Result<(String, u64)> {
         DecodeRefusal::from_kind(DecodeRefusalKind::RotateFileNameNotUtf8 { source }, None)
     })?;
     if file.is_empty() {
-        return Err(DecodeRefusal::from_kind(
-            DecodeRefusalKind::RotateMissingFileName,
-            None,
-        )
-        .into());
+        return Err(
+            DecodeRefusal::from_kind(DecodeRefusalKind::RotateMissingFileName, None).into(),
+        );
     }
     Ok((file.to_string(), pos))
 }

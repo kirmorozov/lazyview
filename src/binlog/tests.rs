@@ -1243,6 +1243,89 @@ fn gtid_dump_sids_wire_shape() {
 
 // ---- A-02: an event this build cannot decode is tagged, and is not a network fault
 
+/// Capture the operator line and the DEBUG chain emitted while an event is refused. The subscriber
+/// is thread-local, so this does not change the test harness's global logging filter.
+fn capture_refusal_logs(f: impl FnOnce()) -> String {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<Mutex<String>>);
+
+    impl Write for LogLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let cap = LogLines::default();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer({
+            let cap = cap.clone();
+            move || cap.clone()
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[test]
+fn decode_tag_keeps_lazyview_refusal_in_warn_and_debug_chain() {
+    let t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    let log = capture_refusal_logs(|| {
+        let err = t.decoded_rows(7, &write_rows(240, 7, 1)).unwrap_err();
+        tracing::warn!("binlog reader: {err:#}");
+    });
+    let warn = log
+        .lines()
+        .find(|line| line.contains("WARN") && line.contains("binlog reader:"))
+        .unwrap_or_else(|| panic!("no WARN line in {log}"));
+    assert!(warn.contains("no TABLE_MAP seen for table id 7"), "{warn}");
+    assert!(
+        log.lines().any(|line| {
+            line.contains("DEBUG") && line.contains("binlog rows event decode failed")
+        }),
+        "{log}"
+    );
+}
+
+#[test]
+fn map_tag_keeps_lazyview_refusal_in_warn_and_debug_chain() {
+    let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    let et = ty::PRE_GA_WRITE_ROWS;
+    let log = capture_refusal_logs(|| {
+        let err = t.map_event(ev(et, 240, &[0; 8])).unwrap_err();
+        tracing::warn!("binlog event cannot be decoded: {err:#}");
+    });
+    let warn = log
+        .lines()
+        .find(|line| line.contains("WARN") && line.contains("binlog event cannot be decoded"))
+        .unwrap_or_else(|| panic!("no WARN line in {log}"));
+    assert!(
+        warn.contains(&format!("unsupported pre-GA rows event (type {et})")),
+        "{warn}"
+    );
+    assert!(
+        warn.contains("replace lazyview with a build that supports pre-GA rows events"),
+        "{warn}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| { line.contains("DEBUG") && line.contains("binlog event mapping failed") }),
+        "{log}"
+    );
+}
+
 /// The family the review names: a rows event whose `TABLE_MAP` was never seen. The error has to
 /// name the kind, the table and the position (the owner's ruling of 2026-11-16 keeps this fatal,
 /// so the one ERROR line is the whole record), and it must classify as undecodable rather than

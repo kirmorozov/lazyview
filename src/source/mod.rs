@@ -1041,30 +1041,79 @@ pub struct DecodeRefusal {
 #[derive(Debug)]
 pub(crate) enum DecodeRefusalKind {
     Message(&'static str),
-    UnsupportedPreGaRows { event_type: u8 },
-    MissingTableMap { table_id: u64 },
-    ImageColumnOutOfRange { columns: usize, column: usize },
-    ImageOrdinalsNotAscending { previous: usize, column: usize },
-    ImageColumnOrdinalTooLarge { column: usize },
-    NotRowsEvent { event_type: u8 },
-    RowsEventDidNotParse { event_type: u8 },
-    RowsTableMismatch { actual: u64, expected: u64 },
-    PayloadNotExpanded { remaining: u64 },
-    RotateTooShort { bytes: usize },
-    RotateFileNameNotUtf8 { source: std::str::Utf8Error },
+    UnsupportedPreGaRows {
+        event_type: u8,
+    },
+    MissingTableMap {
+        table_id: u64,
+    },
+    ImageColumnOutOfRange {
+        columns: usize,
+        column: usize,
+    },
+    ImageOrdinalsNotAscending {
+        previous: usize,
+        column: usize,
+    },
+    ImageColumnOrdinalTooLarge {
+        column: usize,
+    },
+    NotRowsEvent {
+        event_type: u8,
+    },
+    RowsEventDidNotParse {
+        event_type: u8,
+    },
+    RowsTableMismatch {
+        actual: u64,
+        expected: u64,
+    },
+    PayloadNotExpanded {
+        remaining: u64,
+    },
+    RotateTooShort {
+        bytes: usize,
+    },
+    RotateFileNameNotUtf8 {
+        source: std::str::Utf8Error,
+    },
     RotateMissingFileName,
-    CompressedEvent { event_type: u8 },
-    MalformedXaPrepare { bytes: usize },
-    ColumnCountTooLarge { columns: u64 },
-    DecodeTwinUnavailable { columns: usize },
-    TableMapTooManyColumns { columns: u64 },
+    CompressedEvent {
+        event_type: u8,
+    },
+    MalformedXaPrepare {
+        bytes: usize,
+    },
+    ColumnCountTooLarge {
+        columns: u64,
+    },
+    DecodeTwinUnavailable {
+        columns: usize,
+    },
+    TableMapTooManyColumns {
+        columns: u64,
+    },
     TableMapNoColumns,
-    TableMapNameTooLong { length: usize },
-    MariaDbPartialRowsMalformed { bytes: usize },
-    MariaDbPartialRowsSequence { sequence: u32, total: u32 },
-    MariaDbPartialRowsLength { actual: usize, expected: u64 },
-    MariaDbRowsTooLarge { bytes: usize },
-    MariaDbGtidTooShort { bytes: usize },
+    TableMapNameTooLong {
+        length: usize,
+    },
+    MariaDbPartialRowsMalformed {
+        bytes: usize,
+    },
+    MariaDbPartialRowsSequence {
+        sequence: u32,
+        total: u32,
+    },
+    MariaDbPartialRowsLength {
+        actual: usize,
+        expected: u64,
+    },
+    MariaDbRowsTooLarge {
+        bytes: usize,
+    },
+    MariaDbGtidTooShort {
+        bytes: usize,
+    },
     MariaDbXaIdMalformed {
         domain: u32,
         server_id: u32,
@@ -1102,9 +1151,10 @@ impl std::fmt::Display for DecodeRefusal {
             DecodeRefusalKind::MissingTableMap { table_id } => {
                 write!(f, "no TABLE_MAP seen for table id {table_id}")?
             }
-            DecodeRefusalKind::ImageColumnOutOfRange { columns, column } => {
-                write!(f, "an image of a {columns}-column table names column {column}")?
-            }
+            DecodeRefusalKind::ImageColumnOutOfRange { columns, column } => write!(
+                f,
+                "an image of a {columns}-column table names column {column}"
+            )?,
             DecodeRefusalKind::ImageOrdinalsNotAscending { previous, column } => {
                 write!(
                     f,
@@ -1112,9 +1162,10 @@ impl std::fmt::Display for DecodeRefusal {
                      bitmap's ones are the rank of each value, not a set"
                 )?;
             }
-            DecodeRefusalKind::ImageColumnOrdinalTooLarge { column } => {
-                write!(f, "column {column} is past the last column an image can name")?
-            }
+            DecodeRefusalKind::ImageColumnOrdinalTooLarge { column } => write!(
+                f,
+                "column {column} is past the last column an image can name"
+            )?,
             DecodeRefusalKind::NotRowsEvent { event_type } => {
                 write!(f, "event type {event_type} is not a rows event")?
             }
@@ -1265,8 +1316,8 @@ impl UndecodableMetadata {
 /// runs. That is the difference from a source that is unreachable or has lost the file
 /// ([`MissingBinlog`]) — one waits for the source, the other waits for a deploy, and only the
 /// first is a network fault. The owner's ruling (2026-11-16) keeps a decode failure that exits
-/// the process fatal, so the fields below are what the one ERROR line has to name: kind, table,
-/// position and typed event metadata.
+/// the process fatal, so the fields below are what the operator line has to name: kind, table,
+/// position, typed event metadata and, for a lazyview refusal, its reason and remediation.
 #[derive(Debug)]
 pub struct Undecodable {
     /// The event kind with its raw code, e.g. `rows(UPDATE_ROWS_V1)(31)` or `TABLE_MAP(19)`.
@@ -1329,8 +1380,9 @@ impl Undecodable {
 
 impl std::fmt::Display for Undecodable {
     /// The one line an operator of a crashing instance gets (the owner's ruling of 2026-11-16
-    /// keeps a decode failure fatal): kind, position, table when the bytes name one, and typed
-    /// event metadata. The engine logs it as it is, so no prefix of its own repeats these words.
+    /// keeps a decode failure fatal): kind, position, table when the bytes name one, typed event
+    /// metadata, and a lazyview refusal's reason and remediation when present. The engine logs it
+    /// as it is, so no prefix of its own repeats these words.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.table {
             Some(t) => write!(
