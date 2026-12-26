@@ -25,7 +25,7 @@ use mysql_async::Conn;
 use mysql_async::Value;
 
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo, TableRef};
-use crate::source::SourceCaps;
+use crate::source::{DecodeRefusal, DecodeRefusalKind, SourceCaps};
 
 /// The MySQL/Aurora commit-order fence. `src/fence.rs` is its own copy-set file; the MySQL
 /// family reaches it through these lines (Percona through here), so `fence.rs` has one
@@ -593,7 +593,12 @@ fn xid_from_sql(s: &str) -> (String, &str) {
 /// XA_PREPARE_LOG_EVENT body (MySQL and MariaDB): one_phase u8, formatID u32, gtrid_length u32,
 /// bqual_length u32, gtrid + bqual. Returns `(one_phase, xid)`.
 pub(crate) fn xa_prepare_event(data: &[u8]) -> Result<(bool, String)> {
-    let bad = || anyhow!("malformed XA_PREPARE event ({} bytes)", data.len());
+    let bad = || {
+        DecodeRefusal::from_kind(
+            DecodeRefusalKind::MalformedXaPrepare { bytes: data.len() },
+            None,
+        )
+    };
     let u32_at = |i: usize| {
         data.get(i..i + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -724,12 +729,13 @@ pub(crate) fn decode_twin_bare(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Op
 }
 
 fn twin_of(ev: &Event, tme: &TableMapEvent<'_>, bare: bool) -> Result<Option<DecodeTwin>> {
-    let Ok(n) = usize::try_from(tme.columns_count()) else {
-        bail!(
-            "the column count of {} does not fit this platform; its TIME(1)/TIME(2) columns \
-             cannot be decoded",
-            tme_name(tme)
-        );
+    let columns = tme.columns_count();
+    let Ok(n) = usize::try_from(columns) else {
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::ColumnCountTooLarge { columns },
+            None,
+        )
+        .into());
     };
     let cols: Vec<usize> = (0..n)
         .filter(|&i| {
@@ -742,11 +748,11 @@ fn twin_of(ev: &Event, tme: &TableMapEvent<'_>, bare: bool) -> Result<Option<Dec
     match decode_twin_body(ev, tme, &cols, bare) {
         Some(twin) => Ok(Some(DecodeTwin { tme: twin, cols })),
         None if cols.is_empty() => Ok(None),
-        None => bail!(
-            "cannot build the TIME(1)/TIME(2) decode twin of {}; negative values with a fraction \
-             would be misread",
-            tme_name(tme)
-        ),
+        None => Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::DecodeTwinUnavailable { columns: n },
+            None,
+        )
+        .into()),
     }
 }
 

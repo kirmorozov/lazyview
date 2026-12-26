@@ -16,7 +16,7 @@ use mysql_async::prelude::Queryable;
 use mysql_async::Conn;
 
 use crate::catalog::TableInfo;
-use crate::source::{mysql, Position, SourceCaps, Step};
+use crate::source::{mysql, DecodeRefusal, DecodeRefusalKind, Position, SourceCaps, Step};
 
 /// MariaDB `GTID_EVENT`: `domain-server-seq`, with the XA flags [`gtid`] reads.
 pub const MARIA_GTID: u8 = 162;
@@ -75,9 +75,9 @@ pub(crate) fn partial_rows(
 ) -> Result<Option<Event>> {
     let data = ev.data();
     let bad = || {
-        anyhow!(
-            "malformed MariaDB Partial_rows event at {at} ({} bytes)",
-            data.len()
+        DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbPartialRowsMalformed { bytes: data.len() },
+            None,
         )
     };
     let u32_at = |i: usize| {
@@ -104,9 +104,14 @@ pub(crate) fn partial_rows(
         .as_mut()
         .filter(|p| p.next == seq && p.total == total)
     else {
-        bail!(
-            "MariaDB Partial_rows fragment {seq} of {total} at {at} does not continue a rows event"
-        );
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbPartialRowsSequence {
+                sequence: seq,
+                total,
+            },
+            None,
+        )
+        .into());
     };
     p.buf.extend_from_slice(payload);
     p.next += 1;
@@ -115,12 +120,19 @@ pub(crate) fn partial_rows(
     }
     let Partial { len, mut buf, .. } = partial.take().expect("checked above");
     if buf.len() as u64 != len || buf.len() < 19 {
-        bail!(
-            "MariaDB Partial_rows fragments ending at {at} hold {} bytes, the rows event has {len}",
-            buf.len()
-        );
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbPartialRowsLength {
+                actual: buf.len(),
+                expected: len,
+            },
+            None,
+        )
+        .into());
     }
-    let size = u32::try_from(buf.len()).context("reassembled rows event over 4 GiB")?;
+    let bytes = buf.len();
+    let size = u32::try_from(bytes).map_err(|_| {
+        DecodeRefusal::from_kind(DecodeRefusalKind::MariaDbRowsTooLarge { bytes }, None)
+    })?;
     buf[9..13].copy_from_slice(&size.to_le_bytes());
     let mut footer = ev.fde().footer();
     footer.set_checksum_enabled(false);
@@ -133,11 +145,14 @@ pub(crate) fn partial_rows(
 /// The error for a compressed MariaDB binlog event (types 165–171): preflight demanded
 /// `log_bin_compress=OFF`, but events written while it was ON cannot be read. `Tracker`'s
 /// other `(flavor, code)` arm reports it.
-pub(crate) fn compressed_event_error(et: u8, at: &Position) -> anyhow::Error {
-    anyhow!(
-        "MariaDB compressed binlog event (type {et}) at {at} is not supported; \
-         set log_bin_compress=OFF on the server (events already written compressed cannot be read)",
+pub(crate) fn compressed_event_error(et: u8, _at: &Position) -> anyhow::Error {
+    DecodeRefusal::from_kind(
+        DecodeRefusalKind::CompressedEvent { event_type: et },
+        Some(
+            "set log_bin_compress=OFF on the server (events already written compressed cannot be read)",
+        ),
     )
+    .into()
 }
 
 /// MariaDB GTID_EVENT body (little endian): seq_no u64, domain_id u32, flags2 u8,
@@ -149,7 +164,11 @@ pub(crate) fn gtid(server_id: u32, data: &[u8]) -> Result<(String, Option<String
     const FL_PREPARED_XA: u8 = 0x40;
     const FL_COMPLETED_XA: u8 = 0x80;
     if data.len() < 12 {
-        bail!("MariaDB GTID event too short ({} bytes)", data.len());
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbGtidTooShort { bytes: data.len() },
+            None,
+        )
+        .into());
     }
     let seq = u64::from_le_bytes(data[0..8].try_into().expect("8 bytes"));
     let domain = u32::from_le_bytes(data[8..12].try_into().expect("4 bytes"));
@@ -164,7 +183,16 @@ pub(crate) fn gtid(server_id: u32, data: &[u8]) -> Result<(String, Option<String
         } else {
             0
         };
-    let bad = || anyhow!("malformed XA id in MariaDB GTID event {gtid}");
+    let bad = || {
+        DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbXaIdMalformed {
+                domain,
+                server_id,
+                sequence: seq,
+            },
+            None,
+        )
+    };
     let format_id = data.get(i..i + 4).ok_or_else(bad)?;
     let format_id = i32::from_le_bytes(format_id.try_into().expect("4 bytes"));
     let (g, q) = (
