@@ -140,6 +140,37 @@ fn the_resumed_gtid_set_round_trips_through_the_three_calls() {
     assert_eq!(lazyview::source::parse_set(Flavor::MySql, &text), set);
 }
 
+/// Host-built sets use the same invariant as parser-built sets: empty interval lists are dropped
+/// by every public construction path, rather than becoming entries that a render must walk.
+#[test]
+fn host_built_gtid_sets_drop_empty_interval_lists() {
+    let mut set = GtidSet::new();
+    set.insert("empty".to_string(), Vec::new());
+    assert!(set.is_empty());
+    set.insert("full".to_string(), vec![(3, 3), (1, 2), (2, 2), (8, 7)]);
+    assert_eq!(set.get("full").map(Vec::as_slice), Some(&[(1, 3)][..]));
+
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("empty".to_string(), Vec::new());
+    map.insert("full".to_string(), vec![(1, 1)]);
+    let from_map = GtidSet::from(map);
+    assert_eq!(from_map.len(), 1);
+    assert!(!from_map.contains_key("empty"));
+
+    let collected = vec![
+        ("empty".to_string(), Vec::new()),
+        ("full".to_string(), vec![(2, 2)]),
+    ]
+    .into_iter()
+    .collect::<GtidSet>();
+    assert_eq!(collected.len(), 1);
+    assert!(!collected.contains_key("empty"));
+
+    let mut extended = GtidSet::new();
+    extended.extend(vec![("empty".to_string(), Vec::new())]);
+    assert!(extended.is_empty());
+}
+
 /// `gtid_missing` is the difference `/status` names — the part the first set has that the second
 /// does not, with the bounds kept, and empty when the first is covered by the second. The safety
 /// bar it serves is "name both sides, never a silent wrong resume".
