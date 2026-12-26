@@ -34,8 +34,10 @@ pub(crate) use ast::{
     and_all, binary, call, cast, exists, function_name, has_subquery, is_in, number,
     object_table_ref, one_when, table_factor,
 };
+#[cfg(test)]
+pub(crate) use names::has_comment_in;
 pub(crate) use normalize::AGGREGATES;
-pub(crate) use source::{tokenize, Text};
+pub(crate) use source::Text;
 
 /// The block planner's reason for a group key on the NULL side of a LEFT JOIN.
 const NULL_SIDE_KEY: &str = "group key on the NULL side of a LEFT JOIN";
@@ -152,7 +154,7 @@ fn analyze_block(
         return plan_as_written();
     }
     // Spans must point into the text the item names are taken from.
-    let Some((mut query, tokens)) = source::parse_query(&def.query_sql) else {
+    let Some((mut query, tokens)) = source::parse_query_in(def.text_family, &def.query_sql) else {
         return plan_as_written();
     };
     // Every CTE reference is inlined as a copy: bound the size of each flat join block before
@@ -185,7 +187,7 @@ fn analyze_block(
         star_expanded = analyze::expand_star_over_using(s, default_schema, tables)?;
     }
     let joins_changed = joins::normalize(&mut query, default_schema, tables) || star_expanded;
-    let text = source::Text::new(&def.query_sql, tokens);
+    let text = source::Text::new_in(def.text_family, &def.query_sql, tokens);
     let bld = build::Builder {
         schema: default_schema,
         tables,

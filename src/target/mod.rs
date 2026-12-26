@@ -583,17 +583,14 @@ fn side_name(name: &str, suffix: &str) -> String {
     }
 }
 
-/// The quoted form of one identifier of one family. The MySQL family answers through the
-/// copyable dialect ([`mysql::quote_ident`](crate::dialect::mysql::quote_ident)), PostgreSQL
-/// through this module's own [`postgres::quote_ident`]. One dispatch per plan / per connect,
-/// never per row. `HandMade::wanted` calls this seam for carried index declarations; the
+/// The quoted form of one identifier of one family: the dialect's one quoting rule per family
+/// ([`crate::dialect::quote_ident`]), which the AST constructors ask too. MySQL answers through
+/// the copyable dialect and PostgreSQL through the same dispatch. One dispatch per plan / per
+/// connect, never per row. `HandMade::wanted` calls this seam for carried index declarations; the
 /// family-local renderers (this module, `crate::fence`, `crate::analyzer::rename`) fold into it as
 /// their callers land.
 pub(crate) fn quote_ident(kind: Kind, id: &str) -> String {
-    match kind {
-        Kind::Mysql => crate::dialect::mysql::quote_ident(id),
-        Kind::Postgres => postgres::quote_ident(id),
-    }
+    crate::dialect::quote_ident(kind, id)
 }
 
 /// The multi-row INSERT of `n` rows into `table`, upserting by the row key with `upsert`.

@@ -21,13 +21,20 @@
 //! DSN rules and the cross-family quoting dispatch live on the target's `Kind`, a re-export of
 //! [`Family`] (see `src/target/mod.rs`).
 
+use std::ops::ControlFlow;
+
+use sqlparser::ast::{Ident, VisitMut, VisitorMut};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::TokenWithSpan;
 
 pub mod mysql;
+pub mod param;
 pub mod postgres;
 pub(crate) mod postgres_signatures;
+pub mod rewrite;
 pub mod text;
+
+pub use rewrite::Unsupported;
 
 /// The family of one server, source or target. The target module (`src/target/mod.rs`)
 /// re-exports this enum as its `Kind` and owns the host-side answers about it (the DSN rules,
@@ -57,15 +64,76 @@ pub(crate) fn tokenize_view(family: Family, sql: &str) -> anyhow::Result<Vec<Tok
     }
 }
 
+/// Fold the names in a parsed tree as `family`'s server reads them. PostgreSQL folds an unquoted
+/// identifier to lower case (a double-quoted one is exactly what was written); the MySQL family's
+/// names stay as written. This is an AST walk, not a token rewrite: SQL keywords are tokens, not
+/// `Ident` nodes, and must keep their meaning and spelling. The walk covers nested queries,
+/// aliases, CTEs, function names and table-factor arguments; spans are untouched, so source text
+/// lookups still use the original tokens.
+pub(crate) fn fold_names<N: VisitMut>(family: Family, node: &mut N) {
+    if family != Family::Postgres {
+        return;
+    }
+    struct Fold;
+    impl VisitorMut for Fold {
+        type Break = ();
+
+        fn pre_visit_ident(&mut self, i: &mut Ident) -> ControlFlow<()> {
+            if i.quote_style.is_none() && !text::holds_place(&i.value) {
+                i.value = postgres::fold_name(std::mem::take(&mut i.value), false);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = node.visit(&mut Fold);
+}
+
 /// A query parser over tokens with locations on `family`'s parse profile ([`mysql::new_parser`],
 /// [`postgres::new_parser`]: sqlparser's `MySqlDialect` and `PostgreSqlDialect`).
 pub(crate) fn new_parser(
     family: Family,
     tokens: Vec<TokenWithSpan>,
 ) -> anyhow::Result<Parser<'static>> {
+    Ok(parser(family, tokens))
+}
+
+/// [`new_parser`], for a caller with nothing to propagate.
+pub(crate) fn parser(family: Family, tokens: Vec<TokenWithSpan>) -> Parser<'static> {
     match family {
-        Family::Mysql => Ok(mysql::new_parser(tokens)),
-        Family::Postgres => Ok(postgres::new_parser(tokens)),
+        Family::Mysql => mysql::new_parser(tokens),
+        Family::Postgres => postgres::new_parser(tokens),
+    }
+}
+
+/// Tokens of a text of `family` that is not a definition of its own (a part of one already read,
+/// a follow-up statement, a generated column's expression): `family`'s profile without the
+/// definition's refusals ([`tokenize_view`]), no unescaping. `None`: the text does not tokenize.
+pub(crate) fn tokenize(family: Family, sql: &str) -> Option<Vec<TokenWithSpan>> {
+    let tokens = match family {
+        Family::Mysql => mysql::tokenize(sql),
+        Family::Postgres => postgres::tokenize(sql),
+    }?;
+    Some(tokens)
+}
+
+/// The quoted form of one identifier of `family`: `` `a``b` `` on the MySQL family
+/// ([`mysql::quote_ident`]), `"a""b"` on PostgreSQL ([`postgres::quote_ident`]). The one quoting
+/// rule of each family: the target's DDL (`crate::target::quote_ident`) and the AST constructors
+/// ([`qident`]) both ask it.
+pub(crate) fn quote_ident(family: Family, id: &str) -> String {
+    match family {
+        Family::Mysql => mysql::quote_ident(id),
+        Family::Postgres => postgres::quote_ident(id),
+    }
+}
+
+/// [`quote_ident`] as an AST identifier: the value keeps the doubled quote character a name needs
+/// inside quotes, as each family's tokenizer leaves it, so a constructed name and a parsed one
+/// hold the same value.
+pub(crate) fn qident(family: Family, id: &str) -> sqlparser::ast::Ident {
+    match family {
+        Family::Mysql => mysql::qident(id),
+        Family::Postgres => postgres::ast_ident(id),
     }
 }
 

@@ -9,12 +9,13 @@ use sqlparser::ast::{BinaryOperator, Expr, InTarget, SetExpr};
 
 use crate::analyze::follow;
 use crate::analyze::{
-    definition_hash, int_sql, is_create_statement, parse_definition, parse_select, quote_ident,
-    referenced_tables, ConstFilter, Edge, Mode, ParsedDef, ViewPlan,
+    definition_hash, int_sql, is_create_statement_in, parse_definition_in, parse_select_in,
+    quote_ident, referenced_tables, ConstFilter, Edge, Mode, ParsedDef, ViewPlan,
 };
 use crate::catalog::{ColKind, Column, FkAction, TableInfo, TableRef};
 use crate::datum::Datum;
 use crate::dialect::text::{keys_place, Template};
+use crate::dialect::Family;
 
 /// The view's unit, by expression.
 #[derive(Debug, Clone, PartialEq)]
@@ -180,13 +181,13 @@ pub struct Planned {
     pub access: AccessPlan,
 }
 
-/// `sql` (a bare SELECT, or a CREATE VIEW) as a definition with `id`'s outputs, and the expression of
-/// the removed keys-marker conjunct.
-fn parsed(sql: &str, id: IdSpec<'_>) -> anyhow::Result<(ParsedDef, Option<Expr>)> {
-    let mut def = if is_create_statement(sql) {
-        parse_definition(sql)?
+/// `sql` (a bare SELECT, or a CREATE VIEW, in `family`'s SQL) as a definition with `id`'s outputs,
+/// and the expression of the removed keys-marker conjunct.
+fn parsed(family: Family, sql: &str, id: IdSpec<'_>) -> anyhow::Result<(ParsedDef, Option<Expr>)> {
+    let mut def = if is_create_statement_in(family, sql) {
+        parse_definition_in(family, sql)?
     } else {
-        parse_select(sql, "select")?
+        parse_select_in(family, sql, "select")?
     };
     let IdSpec::Outputs { names, keys_marker } = id else {
         return Ok((def, None));
@@ -280,7 +281,19 @@ pub fn plan_access(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> anyhow::Result<Planned> {
-    let (def, marker) = parsed(sql, id)?;
+    plan_access_in(Family::Mysql, sql, id, default_schema, tables)
+}
+
+/// [`plan_access`] for `sql` written in `family`'s SQL: parsed and planned as that family's server
+/// reads it.
+pub fn plan_access_in(
+    family: Family,
+    sql: &str,
+    id: IdSpec<'_>,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> anyhow::Result<Planned> {
+    let (def, marker) = parsed(family, sql, id)?;
     let plan = crate::analyzer::plan(&def, default_schema, tables)?;
     let access = AccessPlan::of(&plan);
     let bad = marker
@@ -298,7 +311,20 @@ pub fn access_tables(
     id: IdSpec<'_>,
     default_schema: &str,
 ) -> anyhow::Result<Vec<TableRef>> {
-    Ok(referenced_tables(&parsed(sql, id)?.0.query, default_schema))
+    access_tables_in(Family::Mysql, sql, id, default_schema)
+}
+
+/// [`access_tables`] for `sql` written in `family`'s SQL.
+pub fn access_tables_in(
+    family: Family,
+    sql: &str,
+    id: IdSpec<'_>,
+    default_schema: &str,
+) -> anyhow::Result<Vec<TableRef>> {
+    Ok(referenced_tables(
+        &parsed(family, sql, id)?.0.query,
+        default_schema,
+    ))
 }
 
 /// One occurrence per source-table use of the view.

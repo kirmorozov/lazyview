@@ -1230,12 +1230,6 @@ pub(crate) fn unescape_generation_expression(text: &str) -> String {
     out
 }
 
-/// How a JSON value binds as a parameter on the MySQL family: the server needs the type, so
-/// the answer is the cast (MariaDB's answer, a plain string, is in `maria.rs`).
-pub(crate) fn json_param() -> String {
-    "CAST(? AS JSON)".to_string()
-}
-
 /// Ordinals of the columns a generated column's expression reads (parsed with the MySQL
 /// dialect; `None` if the text does not parse).
 pub(crate) fn generated_deps(expr: &str, names: &[String]) -> Option<Vec<usize>> {
@@ -1270,7 +1264,7 @@ pub(crate) fn generated_deps(expr: &str, names: &[String]) -> Option<Vec<usize>>
 /// The collation `CAST(... AS CHAR CHARACTER SET charset)` yields on this server (its default for
 /// the charset). None if unknown. The MariaDB answer, which its `character_set_collations` can
 /// override, is the flavor's own [`crate::source::maria::default_collation`]. The question is asked
-/// in the shape [`crate::catalog::TEXT_PARAM_PREFIX`] binds a string in, so the answer is the
+/// in the shape [`crate::dialect::param::MYSQL_TEXT_PREFIX`] binds a string in, so the answer is the
 /// collation a bound value of this charset actually carries; `CONVERT(... USING charset)` is the
 /// conversion, not the reinterpretation, and the two can differ.
 pub(crate) async fn default_collation(conn: &mut Conn, charset: &str) -> Result<Option<String>> {

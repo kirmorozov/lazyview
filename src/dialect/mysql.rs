@@ -787,10 +787,17 @@ pub(crate) fn tokenize_view(sql: &str) -> anyhow::Result<Vec<TokenWithSpan>> {
             "the definition contains an executable comment (`/*!` or `/*M!`): the server would run its content; write the SQL without it"
         ));
     }
+    tokenize(sql).ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))
+}
+
+/// Tokens of any text of this family with locations, without unescaping and without the
+/// definition's refusals: a part of a definition already read (a select item, a follow-up
+/// statement), a generated column's expression.
+pub(crate) fn tokenize(sql: &str) -> Option<Vec<TokenWithSpan>> {
     Tokenizer::new(&PROFILE, sql)
         .with_unescape(false)
         .tokenize_with_location()
-        .map_err(|_| anyhow!("tokenize: the text does not tokenize"))
+        .ok()
 }
 
 /// A query parser over tokens with locations on the MySQL-family profile: the

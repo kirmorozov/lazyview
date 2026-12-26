@@ -30,7 +30,8 @@ fn p(sql: &str) -> ViewPlan {
     analyzer_plan(&d, "db", &wide_catalog()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
 }
 
-/// `def` planned as if a server of `family` had given it.
+/// `def` planned as if a server of `family` had given it, while its source text keeps the family
+/// it was read in. The golden corpus uses this cross-family view of the same MySQL-written tree.
 fn plan_for(
     def: &ParsedDef,
     default_schema: &str,
@@ -38,8 +39,65 @@ fn plan_for(
     family: Family,
 ) -> anyhow::Result<ViewPlan> {
     let mut def = def.clone();
+    def.text_family = def.family;
     def.family = family;
     analyzer_plan(&def, default_schema, tables)
+}
+
+/// `def` planned after reading its source text on `family`'s profile. The differential tests use
+/// this when they deliberately ask for a construct that the source parse profile rejects earlier.
+fn plan_for_reparse(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    family: Family,
+) -> anyhow::Result<ViewPlan> {
+    let mut def = def.clone();
+    if def.family != family {
+        let Some((query, _)) = super::source::parse_query_in(family, &def.query_sql) else {
+            return Err(anyhow::anyhow!("cannot reparse the query as {family:?}"));
+        };
+        def.query = query;
+        def.text_family = family;
+    }
+    def.family = family;
+    analyzer_plan(&def, default_schema, tables)
+}
+
+/// The plan shapes compared by the family differential tests, with call-name case canonicalized.
+/// Parsing a PostgreSQL definition folds an unquoted function name just like any other identifier;
+/// those tests are about the planner's shape, not about preserving the source's function spelling.
+/// Tokenizing both rendered shapes keeps every other difference (names, literals and quoting) strict.
+fn canonical_shape(shape: &str) -> Vec<String> {
+    let sql = ["Grouped: ", "Global: ", "Spj: "]
+        .iter()
+        .find_map(|prefix| shape.strip_prefix(prefix))
+        .unwrap_or(shape);
+    let Some(tokens) = crate::dialect::tokenize(Family::Mysql, sql) else {
+        return vec![shape.to_string()];
+    };
+    let tokens: Vec<_> = tokens
+        .into_iter()
+        .filter(|t| !matches!(&t.token, sqlparser::tokenizer::Token::Whitespace(_)))
+        .collect();
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mut token = t.token.clone();
+            if let sqlparser::tokenizer::Token::Word(w) = &mut token {
+                if w.quote_style.is_none()
+                    && tokens.get(i + 1).is_some_and(|next| {
+                        matches!(&next.token, sqlparser::tokenizer::Token::LParen)
+                    })
+                {
+                    w.value = w.value.to_uppercase();
+                    w.keyword = sqlparser::keywords::Keyword::NoKeyword;
+                }
+            }
+            format!("{token:?}")
+        })
+        .collect()
 }
 
 fn reason(sql: &str) -> String {
@@ -288,7 +346,7 @@ fn planner_minted_if_stays_incremental_on_postgres() {
     let sql = "CREATE VIEW v AS SELECT o.id, c.name, c.present \
                FROM orders o LEFT JOIN (SELECT id, name, 1 AS present FROM customers) c \
                ON c.id = o.customer_id";
-    let plan = plan_for(
+    let plan = plan_for_reparse(
         &parse_definition(sql).unwrap(),
         "db",
         &wide_catalog(),
@@ -304,7 +362,7 @@ fn planner_minted_if_stays_incremental_on_postgres() {
 
 #[test]
 fn user_written_if_is_unknown_on_postgres() {
-    let plan = plan_for(
+    let plan = plan_for_reparse(
         &parse_definition("CREATE VIEW v AS SELECT IF(id, 1, 0) FROM orders").unwrap(),
         "db",
         &wide_catalog(),

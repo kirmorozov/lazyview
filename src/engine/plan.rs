@@ -113,7 +113,9 @@ impl Engine {
         own_def: Option<u64>,
         pinned: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> Result<(ViewPlan, ReadCheck)> {
-        let mut parsed = analyze::parse_definition(definition)?;
+        // The definition is SQL of the source's family: parsed, named and planned as that
+        // family's server reads it.
+        let mut parsed = analyze::parse_definition_in(self.cfg.source_family, definition)?;
         // Names are matched as this source matches them (its `lower_case_table_names`, its CTE
         // rule): the tables loaded below are the ones the analyzer then resolves (#979, #980).
         parsed.names = self.names;

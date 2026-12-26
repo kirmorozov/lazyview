@@ -80,11 +80,11 @@ fn labels() {
 #[test]
 fn params_and_families() {
     let b = Column::new("b", "binary", "binary(4)", None, None, Some(4), false);
-    assert_eq!(b.param, "CAST(UNHEX(?) AS BINARY(4))");
+    assert_eq!(b.param.mysql(), "CAST(UNHEX(?) AS BINARY(4))");
     let vb = Column::new("b", "varbinary", "varbinary(4)", None, None, Some(4), false);
-    assert_eq!(vb.param, "UNHEX(?)");
+    assert_eq!(vb.param.mysql(), "UNHEX(?)");
     let bit = Column::new("f", "bit", "bit(3)", None, None, None, false);
-    assert_eq!(bit.param, "CAST(? AS UNSIGNED)");
+    assert_eq!(bit.param.mysql(), "CAST(? AS UNSIGNED)");
     assert_eq!(bit.family(), TypeFamily::Bit);
     let a = Column::new(
         "a",
@@ -128,7 +128,7 @@ fn opaque_types_and_default_collations() {
         let c = Column::new("c", dt, ct, None, None, Some(16), true);
         assert_eq!(c.kind, ColKind::Opaque, "{dt}");
         assert!(!c.exact_key(), "{dt}");
-        assert_eq!(c.param, "?");
+        assert_eq!(c.param.mysql(), "?");
     }
     for dt in ["int", "varchar", "decimal", "date", "datetime", "time"] {
         assert!(Column::simple("c", dt).exact_key(), "{dt}");
@@ -143,23 +143,28 @@ fn opaque_types_and_default_collations() {
         false,
     );
     assert_eq!(
-        s.param,
+        s.param.mysql(),
         "CAST(UNHEX(?) AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_0900_ai_ci"
     );
     assert_eq!(
         s.clone()
             .with_default_collation(Some("utf8mb4_0900_ai_ci"))
-            .param,
+            .param
+            .mysql(),
         "CAST(UNHEX(?) AS CHAR CHARACTER SET utf8mb4)"
     );
     assert_eq!(
         s.clone()
             .with_default_collation(Some("utf8mb4_general_ci"))
-            .param,
-        s.param,
+            .param
+            .mysql(),
+        s.param.mysql(),
         "a non-default collation stays explicit"
     );
-    assert_eq!(s.clone().with_default_collation(None).param, s.param);
+    assert_eq!(
+        s.clone().with_default_collation(None).param.mysql(),
+        s.param.mysql()
+    );
     // A non-UTF8 charset: the bytes of the row image are reinterpreted, never converted (MariaDB
     // turned a byte invalid in the connection's utf8mb4 into `?` inside `CONVERT(... USING ...)`),
     // and they arrive as hex (#394, see `byte_images_bind_as_hex`).
@@ -173,19 +178,23 @@ fn opaque_types_and_default_collations() {
         false,
     );
     assert_eq!(
-        l.param,
+        l.param.mysql(),
         "CAST(UNHEX(?) AS CHAR CHARACTER SET latin1) COLLATE latin1_swedish_ci"
     );
     assert_eq!(
         l.clone()
             .with_default_collation(Some("latin1_swedish_ci"))
-            .param,
+            .param
+            .mysql(),
         "CAST(UNHEX(?) AS CHAR CHARACTER SET latin1)",
         "the probe's answer drops the collation of a non-UTF8 column too"
     );
     assert!(!l.exact_key(), "latin1 binlog bytes are not unit keys");
     let i = Column::simple("i", "int");
-    assert_eq!(i.clone().with_default_collation(Some("x")).param, i.param);
+    assert_eq!(
+        i.clone().with_default_collation(Some("x")).param.mysql(),
+        i.param.mysql()
+    );
     let e = Column::new(
         "e",
         "enum",
@@ -196,7 +205,9 @@ fn opaque_types_and_default_collations() {
         false,
     );
     assert_eq!(
-        e.with_default_collation(Some("utf8mb4_general_ci")).param,
+        e.with_default_collation(Some("utf8mb4_general_ci"))
+            .param
+            .mysql(),
         "?"
     );
 }
@@ -243,10 +254,10 @@ fn byte_images_bind_as_hex() {
     }
     for c in &bytes_cols {
         assert!(
-            c.hex && c.param.contains(HEX_PARAM),
+            c.hex && c.param.mysql().contains(HEX_PARAM),
             "{}: {}",
             c.column_type,
-            c.param
+            c.param.mysql()
         );
         for v in &values {
             match c.bind(&Datum::Bytes(v.clone())) {
@@ -293,10 +304,10 @@ fn byte_images_bind_as_hex() {
     ];
     for (c, d) in &others {
         assert!(
-            !c.hex && !c.param.contains(HEX_PARAM),
+            !c.hex && !c.param.mysql().contains(HEX_PARAM),
             "{}: {}",
             c.column_type,
-            c.param
+            c.param.mysql()
         );
         assert_eq!(c.bind(d), d.to_value(), "{}", c.column_type);
     }
@@ -305,14 +316,18 @@ fn byte_images_bind_as_hex() {
 /// A bound string loses its `COLLATE`; a param that has none, or is no bound string, is as it was.
 #[test]
 fn a_param_loses_only_its_collate() {
-    let of = |param: &str| {
+    let of = |param: Param| {
         let mut c = Column::simple("c", "varchar");
-        c.param = param.into();
-        c.param_without_collate().to_string()
+        c.param = param;
+        c.param_without_collate().mysql().into_owned()
+    };
+    let text = |co: Option<&str>| Param::Text {
+        charset: "latin1".into(),
+        collation: co.map(Into::into),
     };
     let bound = "CAST(UNHEX(?) AS CHAR CHARACTER SET latin1)";
-    assert_eq!(of(&format!("{bound} COLLATE latin1_bin")), bound);
-    for same in [bound, "?", "CAST(? AS DECIMAL(10,2)) COLLATE utf8mb4_bin"] {
-        assert_eq!(of(same), same);
+    assert_eq!(of(text(Some("latin1_bin"))), bound);
+    for same in [text(None), Param::Plain, Param::Decimal] {
+        assert_eq!(of(same.clone()), same.mysql());
     }
 }

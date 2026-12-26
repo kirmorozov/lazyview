@@ -390,6 +390,7 @@ pub(crate) fn virtual_expansion(
     fn size(
         t: &TableInfo,
         c: usize,
+        family: Family,
         memo: &mut HashMap<usize, Option<usize>>,
         depth: usize,
     ) -> Option<usize> {
@@ -400,7 +401,8 @@ pub(crate) fn virtual_expansion(
         let n = if depth > 16 {
             None
         } else {
-            parse_sql(&g.expr, |p| p.parse_expr()).and_then(|e| {
+            parse_sql_in(family, &g.expr, |p| p.parse_expr()).and_then(|mut e| {
+                crate::dialect::fold_names(family, &mut e);
                 let mut n = 0usize;
                 let mut ok = true;
                 let _ = visit_expressions(&e, |x: &Expr| {
@@ -411,7 +413,7 @@ pub(crate) fn virtual_expansion(
                     };
                     if let Some(i) = name.and_then(|n| t.col_index(&n)) {
                         let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                        match nested.then(|| size(t, i, memo, depth + 1)) {
+                        match nested.then(|| size(t, i, family, memo, depth + 1)) {
                             Some(Some(k)) => n = n.saturating_add(k),
                             Some(None) => ok = false,
                             None => n = n.saturating_add(1),
@@ -425,7 +427,7 @@ pub(crate) fn virtual_expansion(
         memo.insert(c, n);
         n
     }
-    if let Some(n) = size(t, c, &mut HashMap::new(), 0) {
+    if let Some(n) = size(t, c, family, &mut HashMap::new(), 0) {
         if n > VIRTUAL_BUDGET {
             return Err(format!(
                 "VIRTUAL generated column `{}`.`{}` expands to {n} base-column references (budget {VIRTUAL_BUDGET}): its nested VIRTUAL columns are copied per reference",
@@ -451,7 +453,8 @@ pub(crate) fn virtual_expansion(
         if g.deps.is_none() || depth > 16 {
             return Err(unreadable());
         }
-        let mut e = parse_sql(&g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
+        let mut e = parse_sql_in(family, &g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
+        crate::dialect::fold_names(family, &mut e);
         let kind = value_kind(&e, t, family);
         let mut converted = virtual_conversion(col, kind).ok_or_else(|| {
             format!(

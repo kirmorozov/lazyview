@@ -13,7 +13,7 @@
 use sqlparser::ast::{Expr, Ident, UnaryOperator, Value};
 use sqlparser::tokenizer::{Token, Whitespace};
 
-use super::source::tokenize;
+use super::source::tokenize_in;
 use crate::dialect::Family;
 
 /// The name of an identifier has one owner, `crate::analyze` (it reads the same names off the raw
@@ -54,8 +54,9 @@ impl Name {
 }
 
 /// Name of a projection item on the MySQL family's name rules: `alias` (from `AS`), else derived
-/// from `expr` and its source text. The analyzer plans the MySQL family today (a `postgres://`
-/// source is refused at connect); [`item_name_for`] takes the family.
+/// from `expr` and its source text ([`item_name_for`], which takes the family; the planner calls
+/// that one with its block's family).
+#[cfg(test)]
 pub(crate) fn item_name(expr: &Expr, alias: Option<&Ident>, text: Option<&str>) -> Name {
     item_name_for(crate::dialect::Family::Mysql, expr, alias, text)
 }
@@ -118,7 +119,7 @@ pub(crate) fn item_name_for(
         Some(t) => Name::new(
             t,
             NameKind::Generated {
-                certain: !has_comment(t),
+                certain: !has_comment_in(family, t),
             },
         ),
         None => uncertain(expr, text),
@@ -138,9 +139,10 @@ fn named(family: Family, i: &Ident) -> String {
     crate::dialect::fold_name(family, ident_name(i), i.quote_style.is_some())
 }
 
-/// Whether SQL text contains a comment token.
-pub(crate) fn has_comment(sql: &str) -> bool {
-    match tokenize(sql) {
+/// Whether SQL text of `family` contains a comment token (each family has its own comment
+/// syntax: `#` starts one on the MySQL family only).
+pub(crate) fn has_comment_in(family: Family, sql: &str) -> bool {
+    match tokenize_in(family, sql) {
         Some(tokens) => tokens.iter().any(|t| {
             matches!(
                 t.token,
@@ -188,6 +190,7 @@ fn valid_column_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::source::tokenize;
     use super::*;
     use sqlparser::ast::SelectItem;
     use sqlparser::dialect::MySqlDialect;
