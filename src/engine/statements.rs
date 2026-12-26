@@ -218,7 +218,7 @@ fn lookups(p: &ViewPlan, out: &mut Vec<(&'static str, String)>) {
         }
         let of = |images: &'_ [KeySet]| -> Vec<(String, Vec<Value>)> {
             let set = plain.iter().enumerate().filter(|(b, _)| m >> b & 1 == 1);
-            let parts: Vec<_> = set.map(|(_, &a)| (a, &images[a])).collect();
+            let parts: Vec<_> = set.map(|(_, &a)| (a, &images[a], &[][..])).collect();
             LookupRun::new(p, &parts, usize::MAX).unwrap().collect()
         };
         for rows in [1, 3] {
