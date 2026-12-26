@@ -10,7 +10,7 @@ use crate::source::mysql::{
 };
 use crate::source::{
     is_duplicate_server_id_error, maria, missing_binlog_message, position_rule, server_identity,
-    ServerChanged, Skip, Step, Undecodable, ACCESS_DENIED_CODES,
+    ServerChanged, Skip, Step, Undecodable, UndecodableMetadata, ACCESS_DENIED_CODES,
 };
 use mysql_async::binlog::events::OptionalMetadataField;
 
@@ -1571,11 +1571,16 @@ impl Tracker {
                 file: self.pos.file.clone(),
                 pos: u64::from(event.header().log_pos()),
             };
-            Undecodable::tag(
+            Undecodable::tag_with_metadata(
                 e,
                 kind_label(event.header().event_type_raw()),
                 Some(table),
                 &at,
+                UndecodableMetadata {
+                    event_type: Some(event.header().event_type_raw()),
+                    table_id: Some(table_id),
+                    event_size: Some(u64::from(event.header().event_size())),
+                },
             )
         })
     }
@@ -1817,7 +1822,7 @@ impl Tracker {
     /// [`Undecodable`] naming the kind and the position. The engine then backs off instead of
     /// reconnecting every 200 ms, and the fatal path logs this one line.
     /// Cost per event: two reads of fields of the already-parsed header (no allocation, no
-    /// syscall); the label, the position and the message are built only where an event failed.
+    /// syscall); the label, position and metadata detail are built only where an event failed.
     pub(super) fn map_event(&mut self, ev: Event) -> Result<Item> {
         // Both are fields of the header the connection has already parsed. Nothing else is built
         // before the call: `Position` holds a `String`, so it is made in the closure below, where
@@ -1826,12 +1831,23 @@ impl Tracker {
         // replaces the file, which it does after its own error points have run.
         let et = ev.header().event_type_raw();
         let log_pos = u64::from(ev.header().log_pos());
+        let event_size = u64::from(ev.header().event_size());
         self.map_event_inner(ev).map_err(|e| {
             let at = Position {
                 file: self.pos.file.clone(),
                 pos: log_pos,
             };
-            Undecodable::tag(e, kind_label(et), None, &at)
+            Undecodable::tag_with_metadata(
+                e,
+                kind_label(et),
+                None,
+                &at,
+                UndecodableMetadata {
+                    event_type: Some(et),
+                    table_id: None,
+                    event_size: Some(event_size),
+                },
+            )
         })
     }
 

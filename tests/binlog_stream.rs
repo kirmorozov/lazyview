@@ -982,7 +982,7 @@ async fn stream_scenario(dsn: String) -> Result<()> {
         .decoded_rows(0x00ab_cdef, &ev)
         .expect_err("decoding with an unknown table id must fail");
     ensure!(
-        err.to_string().contains("TABLE_MAP"),
+        err.to_string().contains("table id"),
         "unexpected error: {err:#}"
     );
 

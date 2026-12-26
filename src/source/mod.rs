@@ -1025,13 +1025,48 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
         })
 }
 
+/// Typed event metadata that is safe to include in an [`Undecodable`]'s detail.
+///
+/// An error's `Display` can contain row values, SQL literals, JSON, or server-provided text. These
+/// fields are deliberately numeric: the caller supplies what the event header and table map already
+/// know, rather than asking the error to describe itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UndecodableMetadata {
+    /// The raw event type code, when the event header supplied it.
+    pub event_type: Option<u8>,
+    /// The numeric table id, when one is known.
+    pub table_id: Option<u64>,
+    /// The total event size in bytes, when the header supplied it.
+    pub event_size: Option<u64>,
+}
+
+impl UndecodableMetadata {
+    fn detail(self) -> String {
+        let mut fields = Vec::new();
+        if let Some(event_type) = self.event_type {
+            fields.push(format!("event type {event_type}"));
+        }
+        if let Some(table_id) = self.table_id {
+            fields.push(format!("table id {table_id}"));
+        }
+        if let Some(event_size) = self.event_size {
+            fields.push(format!("event size {event_size} bytes"));
+        }
+        if fields.is_empty() {
+            "no additional metadata".to_owned()
+        } else {
+            fields.join("; ")
+        }
+    }
+}
+
 /// A binlog event this build cannot map (review A-02): the bytes arrived and the decoder refused
 /// them, so reading again from the saved position fails on the same bytes until a fixed build
 /// runs. That is the difference from a source that is unreachable or has lost the file
 /// ([`MissingBinlog`]) — one waits for the source, the other waits for a deploy, and only the
 /// first is a network fault. The owner's ruling (2026-11-16) keeps a decode failure that exits
 /// the process fatal, so the fields below are what the one ERROR line has to name: kind, table,
-/// position.
+/// position and typed event metadata.
 #[derive(Debug)]
 pub struct Undecodable {
     /// The event kind with its raw code, e.g. `rows(UPDATE_ROWS_V1)(31)` or `TABLE_MAP(19)`.
@@ -1043,32 +1078,46 @@ pub struct Undecodable {
     pub table: Option<String>,
     /// Where the event sits in the binlog file: the position the reader keeps coming back to.
     pub position: Position,
-    /// What the decoder said.
+    /// Typed event metadata, never an error's `Display` or `Debug`.
     detail: String,
 }
 
 impl Undecodable {
     /// Tags an error of the mapper with what the event was. Called only where an event failed,
-    /// never on the hot path; the message of `e` is kept whole in [`Undecodable::detail`].
+    /// never on the hot path. The error is deliberately not formatted or retained: its message can
+    /// contain row data. Use [`Undecodable::tag_with_metadata`] when the caller has additional
+    /// typed metadata to include.
     pub fn tag(
         e: anyhow::Error,
         kind: String,
         table: Option<String>,
         at: &Position,
     ) -> anyhow::Error {
+        Self::tag_with_metadata(e, kind, table, at, UndecodableMetadata::default())
+    }
+
+    /// Tags an error with caller-supplied typed metadata. The original error is dropped rather
+    /// than copied into `detail`; a full chain can be logged at DEBUG by the caller before tagging.
+    pub fn tag_with_metadata(
+        _e: anyhow::Error,
+        kind: String,
+        table: Option<String>,
+        at: &Position,
+        metadata: UndecodableMetadata,
+    ) -> anyhow::Error {
         anyhow::Error::new(Self {
             kind,
             table,
             position: at.clone(),
-            detail: format!("{e:#}"),
+            detail: metadata.detail(),
         })
     }
 }
 
 impl std::fmt::Display for Undecodable {
     /// The one line an operator of a crashing instance gets (the owner's ruling of 2026-11-16
-    /// keeps a decode failure fatal): kind, position, table when the bytes name one, and what the
-    /// decoder said. The engine logs it as it is, so no prefix of its own repeats these words.
+    /// keeps a decode failure fatal): kind, position, table when the bytes name one, and typed
+    /// event metadata. The engine logs it as it is, so no prefix of its own repeats these words.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.table {
             Some(t) => write!(
@@ -1805,11 +1854,89 @@ pub(crate) fn is_duplicate_server_id_error(se: &mysql_async::ServerError) -> boo
 mod tests {
     use std::cmp::Ordering;
 
-    use super::{maria, mysql, Cursor, Flavor, Reader, ReaderArm};
+    use super::{
+        maria, mysql, Cursor, Flavor, Position, Reader, ReaderArm, Undecodable, UndecodableMetadata,
+    };
 
     /// parse → cursor → `Display`: the text the metadata tables would hold again.
     fn round_trip(flavor: Flavor, text: &str) -> String {
         flavor.parse_cursor(text).expect("parses").to_string()
+    }
+
+    #[test]
+    fn undecodable_detail_is_metadata_only() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct LogLines(Arc<Mutex<String>>);
+
+        impl Write for LogLines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_str(&String::from_utf8_lossy(buf));
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        const SECRET: &str = "SECRET-ROW-VALUE";
+        let at = Position {
+            file: "mysql-bin.000002".to_owned(),
+            pos: 194,
+        };
+        let tagged = Undecodable::tag_with_metadata(
+            anyhow::Error::new(std::io::Error::other(SECRET)),
+            "rows(UPDATE_ROWS_V1)(31)".to_owned(),
+            Some("shop.items".to_owned()),
+            &at,
+            UndecodableMetadata {
+                event_type: Some(31),
+                table_id: Some(7),
+                event_size: Some(128),
+            },
+        );
+        let detail = tagged
+            .downcast_ref::<Undecodable>()
+            .expect("the tag is an Undecodable")
+            .detail
+            .clone();
+        assert!(!detail.contains(SECRET), "{detail}");
+        assert!(detail.contains("event type 31"), "{detail}");
+        assert!(detail.contains("table id 7"), "{detail}");
+        assert!(detail.contains("event size 128 bytes"), "{detail}");
+        assert!(!format!("{tagged:?}").contains(SECRET));
+
+        // The original public entry point remains safe for lazywf as well.
+        let compatible = Undecodable::tag(
+            anyhow::Error::new(std::io::Error::other(SECRET)),
+            "XID(16)".to_owned(),
+            None,
+            &at,
+        );
+        assert!(!format!("{compatible:#}").contains(SECRET));
+        assert!(!format!("{compatible:?}").contains(SECRET));
+
+        let cap = LogLines::default();
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_ansi(false)
+            .with_writer({
+                let cap = cap.clone();
+                move || cap.clone()
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("binlog reader: {tagged:#}");
+            tracing::warn!("compatible reader: {compatible:#}");
+        });
+        let log = cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(!log.contains(SECRET), "{log}");
+        assert!(log.contains("cannot decode"), "{log}");
     }
 
     /// What a server may be called, lower-cased: the check runs against lower-cased text.
