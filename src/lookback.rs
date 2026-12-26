@@ -116,7 +116,10 @@ impl HeldImages {
 ///
 /// A branch's total has a weak link to its parent's total, so remember, prune and extend
 /// propagate a delta without walking the branch vector or the heap. The parent owns the branch;
-/// the reverse link is weak.
+/// the reverse link is weak. A nonzero delta does O(1) local work and then O(D) ancestor updates,
+/// where D is the UNION nesting depth of this view (the number of parent links to its root). D is
+/// fixed by the plan at planning time, not by held entries or other data. The parent walk allocates
+/// nothing.
 #[derive(Debug, Default)]
 struct LookbackTotals {
     count: AtomicUsize,
@@ -152,6 +155,8 @@ impl LookbackTotals {
                 .fetch_sub(delta.unsigned_abs(), AtomicOrdering::Relaxed);
         }
         if let Some(parent) = self.parent() {
+            #[cfg(test)]
+            work::propagation();
             parent.adjust(delta);
         }
     }
@@ -300,11 +305,14 @@ impl Lookback {
     /// Remembers the new `images` of `aliases`, looked up against a state in which every visible
     /// change is before `until`; `from` is the replay position of the oldest change among them.
     ///
-    /// Cost: expected O(I + P + K + log H) work and O(K) allocations, for K new images (each
+    /// Cost: expected O(I + P + K + log H + D) work and O(K) allocations, for K new images (each
     /// counted into its alias's [`HeldImages`], and copied once when no entry holds it yet), P =
     /// `aliases.len()`, and H held entries (the heap push). I = `images.len()` is the plan's
     /// alias count (`ViewPlan::aliases`, fixed when the plan is built); the per-alias sets are
-    /// sized to it once per version, so the I term is paid by the first remember only.
+    /// sized to it once per version, so the I term is paid by the first remember only. The totals
+    /// adjustment is O(1) local work + O(D) ancestor updates, where D is the UNION nesting depth
+    /// of this view (fixed at planning time, not data); its parent walk allocates nothing. The
+    /// O(K) allocations above belong to the new images and heap entry.
     pub fn remember(
         &mut self,
         until: Position,
@@ -342,15 +350,17 @@ impl Lookback {
     /// change they could see has been combined with them. Only expired entries are removed; the
     /// first retained entry (or the empty heap) is the one final frontier check.
     ///
-    /// Cost: with H held entries, D expired entries and E images in them, expected
-    /// O(D log H + E) work at one Lookback: the frontier `peek` is O(1), each of the D pops sifts
-    /// down in O(log H), and each of the E images is uncounted from its alias's [`HeldImages`] in
-    /// expected O(1). An entry lists its images with their aliases, so no alias slot is scanned;
-    /// nothing is allocated. The recursive UNION housekeeping pass adds one O(1) frontier check
-    /// per visited branch node. For A UNION arms, B = A + 1 including the synthetic root, an
-    /// unexpired prune is at most B O(1) frontier checks; nested UNION nodes add their own
-    /// plan-fixed nodes to B. B is fixed by the plan, never by H or D, and a branch-local prune
-    /// walks no siblings.
+    /// Cost: with H held entries, X expired entries and E images in them, expected
+    /// O(X log H + E) local work at one Lookback: the frontier `peek` is O(1), each of the X pops
+    /// sifts down in O(log H), and each of the E images is uncounted from its alias's
+    /// [`HeldImages`] in expected O(1). An entry lists its images with their aliases, so no alias
+    /// slot is scanned; nothing is allocated. Each nonzero totals adjustment at a node is O(1)
+    /// local work + O(D) ancestor updates, where D is the UNION nesting depth of this view (fixed
+    /// at planning time, not data); the parent walk allocates nothing. The recursive UNION
+    /// housekeeping pass adds one O(1) frontier check per visited branch node and applies the same
+    /// per-node bound. For A UNION arms, B = A + 1 including the synthetic root, an unexpired
+    /// prune is at most B O(1) frontier checks; nested UNION nodes add their own plan-fixed nodes
+    /// to B. B is fixed by the plan, never by H or X, and a branch-local prune walks no siblings.
     pub fn prune(&mut self, read: &Position) {
         let mut removed = 0usize;
         while let Some(h) = self.held.peek() {
@@ -406,7 +416,11 @@ impl Lookback {
     /// Adds `other`'s entries (a new target joined the live version): each image is counted
     /// into this version's [`HeldImages`] and shares its copy where one is held already. Once per
     /// target join, O(E) for `other`'s E images plus a heap push per entry. UNION branches merge
-    /// by branch number, recursively moving their entries without recounting their heaps.
+    /// by branch number, recursively moving their entries without recounting their heaps. Each
+    /// node's nonzero totals adjustment is O(1) local work + O(D) ancestor updates, where D is the
+    /// UNION nesting depth of this view (fixed at planning time, not data); the parent walk
+    /// allocates nothing. The recursive branch pass is plan-fixed and does not make that walk
+    /// depend on E or H.
     pub fn extend(&mut self, mut other: Lookback) {
         // Detach first: if the incoming node was a branch, its old parent must lose the whole
         // subtree before the destination adds those entries to its own tree.
@@ -414,24 +428,26 @@ impl Lookback {
         self.extend_detached(detached);
     }
 
-    /// Moves a subtree whose root has already been detached from its old parent. Each moved entry
-    /// applies its aggregate delta immediately; no recursive recount is needed.
+    /// Moves a subtree whose root has already been detached from its old parent. Each node applies
+    /// one aggregate delta after moving its local entries; no recursive recount is needed.
     fn extend_detached(&mut self, other: Lookback) {
         if self.images.len() < other.images.len() {
             self.images
                 .resize_with(other.images.len(), HeldImages::default);
         }
         let source_totals = other.totals.clone();
+        let mut added = 0usize;
         for Reverse(mut entry) in other.held {
-            let added = entry.images.len();
+            added += entry.images.len();
             for (a, key) in &mut entry.images {
                 let shared = key.clone();
                 *key = self.images[*a].add(key, || shared);
             }
             self.held.push(Reverse(entry));
-            self.totals.adjust(added as isize);
-            source_totals.adjust(-(added as isize));
         }
+        // One aggregate adjustment per node keeps ancestor propagation independent of E.
+        self.totals.adjust(added as isize);
+        source_totals.adjust(-(added as isize));
         self.ensure_branches(other.branches.len());
         for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
             mine.extend(theirs);
@@ -440,7 +456,9 @@ impl Lookback {
     }
 
     /// Takes this node out of its parent. The old parent loses exactly this subtree; the
-    /// replacement stays linked to that parent with an empty total.
+    /// replacement stays linked to that parent with an empty total. The parent adjustment is O(1)
+    /// local work + O(D) ancestor updates for the plan-fixed UNION nesting depth D, and allocates
+    /// nothing; dropping the moved subtree's owned entries is separate from that parent walk.
     pub fn take(&mut self) -> Lookback {
         let parent = self.totals.parent();
         let count = self.totals.value();
@@ -454,9 +472,9 @@ impl Lookback {
     }
 }
 
-/// Test-only counts of heap comparisons, image visits and frontier checks on the measured paths.
-/// Each counter is per test thread, so the two sizes can be checked without timing or sharing a
-/// global counter.
+/// Test-only counts of heap comparisons, image visits, frontier checks and totals propagation on
+/// the measured paths. Each counter is per test thread, so the two sizes can be checked without
+/// timing or sharing a global counter.
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
@@ -465,6 +483,7 @@ pub(crate) mod work {
         static COMPARISONS: Cell<u64> = const { Cell::new(0) };
         static VISITS: Cell<u64> = const { Cell::new(0) };
         static FRONTIERS: Cell<u64> = const { Cell::new(0) };
+        static PROPAGATIONS: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn compare() {
@@ -490,6 +509,15 @@ pub(crate) mod work {
 
     pub(crate) fn take_frontiers() -> u64 {
         FRONTIERS.with(|v| v.replace(0))
+    }
+
+    /// One parent-link propagation step, excluding the local atomic update.
+    pub(crate) fn propagation() {
+        PROPAGATIONS.with(|v| v.set(v.get() + 1));
+    }
+
+    pub(crate) fn take_propagations() -> u64 {
+        PROPAGATIONS.with(|v| v.replace(0))
     }
 }
 
@@ -984,5 +1012,70 @@ mod tests {
             measured[0], measured[1],
             "prune work depends on B, not held entries"
         );
+    }
+
+    fn nested_leaf_mut(lb: &mut Lookback, depth: usize) -> &mut Lookback {
+        match depth {
+            0 => lb,
+            _ => nested_leaf_mut(lb.branch_mut(0), depth - 1),
+        }
+    }
+
+    /// A delta at a leaf crosses exactly D parent links, at D = 1 and D = 2. The held window is
+    /// 1 000 or 10 000 entries; only the leaf has entries, so the root prune has one nonzero
+    /// adjustment and its propagation count is D rather than a walk over the held entries.
+    #[test]
+    fn totals_propagation_is_plan_depth_at_two_depths_and_held_sizes() {
+        for depth in [1usize, 2] {
+            let mut measured = [(0, 0); 2];
+            for (i, held) in [1_000usize, 10_000].into_iter().enumerate() {
+                let mut root = Lookback::default();
+                {
+                    let leaf = nested_leaf_mut(&mut root, depth);
+                    for k in 0..held {
+                        leaf.remember(
+                            pos(k as u64 + 1),
+                            pos(k as u64),
+                            &[0],
+                            &imgs(&[&[k as i64]]),
+                        );
+                    }
+                }
+
+                work::take_propagations();
+                {
+                    let leaf = nested_leaf_mut(&mut root, depth);
+                    leaf.remember(
+                        pos(held as u64 + 2),
+                        pos(held as u64 + 1),
+                        &[0],
+                        &imgs(&[&[held as i64]]),
+                    );
+                }
+                let remembered = work::take_propagations();
+                assert_eq!(
+                    remembered, depth as u64,
+                    "remember propagation at D={depth}, H={held}"
+                );
+                assert_eq!(root.key_count(), held + 1);
+
+                work::take_propagations();
+                root.prune(&pos(1));
+                let pruned = work::take_propagations();
+                assert_eq!(
+                    pruned, depth as u64,
+                    "prune propagation at D={depth}, H={held}"
+                );
+                assert_eq!(root.key_count(), held);
+                measured[i] = (remembered, pruned);
+                println!(
+                    "D={depth} H={held}: remember propagation={remembered} prune propagation={pruned}"
+                );
+            }
+            assert_eq!(
+                measured[0], measured[1],
+                "totals propagation must not grow with held entries at D={depth}"
+            );
+        }
     }
 }
