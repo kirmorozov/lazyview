@@ -1854,13 +1854,38 @@ pub(crate) fn render_set(set: &GtidSet) -> String {
 /// `GtidSet` invariant means there is no empty-entry skip or charge here: every visited entry has
 /// at least one real interval, including the dirty-save caller in `ExecutedRenders`.
 pub(super) fn render_set_counted(set: &GtidSet, work: &mut super::RenderWork) -> String {
+    render_set_counted_bounded(set, work, usize::MAX).expect("usize::MAX cannot be exceeded")
+}
+
+/// The same single walk as [`render_set_counted`], stopping before the output exceeds `limit`.
+/// `None` is the over-bound answer; the work counters describe only the visits already made.
+pub(super) fn render_set_counted_bounded(
+    set: &GtidSet,
+    work: &mut super::RenderWork,
+    limit: usize,
+) -> Option<String> {
     let mut out = String::new();
     for (sid, ivals) in set {
         debug_assert!(!ivals.is_empty(), "GtidSet values are non-empty");
         work.entries_rendered += 1;
         for (lo, hi) in ivals {
             work.tokens_rendered += 1;
-            if !out.is_empty() {
+            let separator = usize::from(!out.is_empty());
+            let token_len = sid
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_add(decimal_len(*lo)))
+                .and_then(|n| n.checked_add(if *hi > *lo { 1 + decimal_len(*hi) } else { 0 }))
+                .and_then(|n| n.checked_add(separator));
+            let Some(token_len) = token_len else {
+                work.bytes_rendered = out.len();
+                return None;
+            };
+            if out.len().checked_add(token_len).is_none_or(|n| n > limit) {
+                work.bytes_rendered = out.len();
+                return None;
+            }
+            if separator != 0 {
                 out.push(',');
             }
             out.push_str(sid);
@@ -1873,7 +1898,7 @@ pub(super) fn render_set_counted(set: &GtidSet, work: &mut super::RenderWork) ->
         }
     }
     work.bytes_rendered = out.len();
-    out
+    Some(out)
 }
 
 pub(crate) fn decimal_len(mut n: u64) -> usize {

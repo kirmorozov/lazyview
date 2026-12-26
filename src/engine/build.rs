@@ -228,6 +228,7 @@ impl Engine {
         // endpoint builds no barrier at all below, so it renders no text for it either.
         let rb_target = self
             .executed_wait_text_owned(self.read_role.is_some())
+            .map_err(|e| anyhow!(e))?
             .or_else(|| self.last_gtid.clone())
             .filter(|t| !t.is_empty());
         let rb = self.read_role.as_ref().map(|rr| ReadBarrier {
