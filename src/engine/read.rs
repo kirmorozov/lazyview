@@ -524,6 +524,9 @@ impl Engine {
         let mut last = None;
         // Whether one of those that answer for each other has.
         let mut answered = false;
+        let mut answered_any = false;
+        let metrics = self.metrics.clone();
+        let batch_size = self.cfg.query_chunk;
         for &(alone, _, t) in &order {
             if answered && !alone {
                 continue;
@@ -538,12 +541,29 @@ impl Engine {
             let ts = self.targets[t.as_str()].schema.clone();
             let timeout = self.cfg.target_timeout;
             let mut dialled = self.targets[t.as_str()].conn.is_none();
+            let mut handed = false;
             let r = loop {
                 let r = match self.target_conn(t).await {
                     Ok(c) => {
+                        let mut target_sink = |batch: UnitSet| {
+                            handed = true;
+                            match got.as_mut() {
+                                Some(all) => all.extend(batch),
+                                None => got = Some(batch),
+                            }
+                            Ok::<(), anyhow::Error>(())
+                        };
                         match tokio::time::timeout(
                             timeout,
-                            c.read_materialized(&ts, table, layout, filter),
+                            c.read_materialized(
+                                &ts,
+                                table,
+                                layout,
+                                filter,
+                                batch_size,
+                                &metrics,
+                                &mut target_sink,
+                            ),
                         )
                         .await
                         {
@@ -553,7 +573,6 @@ impl Engine {
                     }
                     Err(e) => Err(e),
                 };
-                Metrics::add(&self.metrics.mv_queries, 1);
                 // What cut the target's writes cut this session too, before the target came back:
                 // dialled anew once, because no other target can answer for this one.
                 let cut = alone && !dialled && r.as_ref().is_err_and(supervisor::is_conn_lost);
@@ -564,12 +583,14 @@ impl Engine {
                 dialled = true;
             };
             match r {
-                Ok(rows) => {
+                Ok(_) => {
+                    answered_any = true;
                     answered |= !alone;
-                    match got.as_mut() {
-                        Some(all) => all.extend(rows),
-                        None => got = Some(rows),
-                    }
+                }
+                Err(e) if handed => {
+                    // A fallback target cannot undo batches already delivered from this one. Fail
+                    // the lookup rather than combine a partial target with another target's rows.
+                    return Err(e.context(format!("reading the materialized table on target {t}")));
                 }
                 Err(e)
                     if (every || !alone)
@@ -590,15 +611,17 @@ impl Engine {
             }
         }
         // Only targets that answer for themselves did: none of the others was asked for its rows.
-        if got.is_some() && !answered {
+        if answered_any && !answered {
             for &(_, _, t) in order.iter().filter(|(alone, ..)| !alone) {
                 self.note_unread(table, t);
             }
         }
-        got.ok_or_else(|| {
-            last.unwrap_or_else(|| anyhow!("no target"))
-                .context("reading the materialized table: no target answered")
-        })
+        if !answered_any {
+            return Err(last
+                .unwrap_or_else(|| anyhow!("no target"))
+                .context("reading the materialized table: no target answered"));
+        }
+        Ok(got.unwrap_or_default())
     }
 
     /// The targets a refresh of `table` reads the materialized rows of (#393): the ones it writes,

@@ -719,6 +719,8 @@ impl BufferedCtx {
         order.extend((0..self.targets.len()).filter(|k| self.targets[*k].name != SOURCE_TARGET));
         let table = self.table.clone();
         let layout = self.layout.clone();
+        let metrics = self.metrics.clone();
+        let batch_size = self.query_chunk;
         let mut last: Option<anyhow::Error> = None;
         for k in order {
             if self.targets[k].unread {
@@ -732,11 +734,26 @@ impl BufferedCtx {
             let timeout = self.target_timeout;
             let ts = self.targets[k].schema.clone();
             let name = self.targets[k].name.clone();
+            let mut out = UnitSet::default();
+            let mut handed = false;
             let r = match &mut self.targets[k].conn {
                 Some(c) => {
+                    let mut target_sink = |batch: UnitSet| {
+                        handed = true;
+                        out.extend(batch);
+                        Ok::<(), anyhow::Error>(())
+                    };
                     match tokio::time::timeout(
                         timeout,
-                        c.read_materialized(&ts, &table, &layout, filter),
+                        c.read_materialized(
+                            &ts,
+                            &table,
+                            &layout,
+                            filter,
+                            batch_size,
+                            &metrics,
+                            &mut target_sink,
+                        ),
                     )
                     .await
                     {
@@ -746,9 +763,13 @@ impl BufferedCtx {
                 }
                 None => unreachable!("checked above"),
             };
-            Metrics::add(&self.metrics.mv_queries, 1);
             match r {
-                Ok(rows) => return Ok(rows),
+                Ok(_) => return Ok(out),
+                Err(e) if handed => {
+                    return Err(
+                        e.context(format!("reading the materialized table on target {name}"))
+                    );
+                }
                 Err(e) => {
                     if binlog::is_transient(&e) || binlog::is_duplicate_server_id(&e) {
                         self.targets[k].conn = None;
