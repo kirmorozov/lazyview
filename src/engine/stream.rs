@@ -1392,20 +1392,18 @@ impl Engine {
     /// `LAZYVIEW_ON_MISSING_BINLOG` decides what it costs; on one that does not, nothing policy-wise
     /// explains it and only a fail is honest.
     ///
-    /// Cost (guard R3), adopted-cursor arm: at most once per stream session: the event arm's Some(Err)
-    /// always ends the session (stream.rs:1004); a refused connect waits Policy::CONNECT.cap before
-    /// the next attempt (stream.rs:788); so at most one handler run per CONNECT.cap.
-    /// On this refusal path the session start renders once only when the set changed and clones
-    /// once; `session_set` reuses that text, so the handler adds zero renders and zero clones. An
-    /// allocation-free length check rejects an over-bound set before either. Tokens rendered and
-    /// bytes cloned are counted at 1x/10x. `set_refused` then calls `dump_state_unnamed`, which scans
-    /// saved and node-state tokens once each, O(T_saved + T_node). The saved cursor column is
-    /// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses a cursor above
-    /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). The shortest accepted
-    /// positive MariaDB token is `0-0-1` (5 bytes, `src/source/maria.rs:409-431`), so
-    /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`; commas and cursor overhead only reduce it.
-    /// Oversized in-memory sets are refused before this scan (`src/engine/startup.rs:1383-1390`).
-    /// There is no interval merging, vector, or sort, and no collection grows per event or row.
+    /// Cost (guard R3), adopted-cursor arm: once per missing-binlog refusal, event-driven rather
+    /// than per event or row. On this refusal path the session start renders once only when the set
+    /// changed and clones once; `session_set` reuses that text, so the handler adds zero renders
+    /// and zero clones. An allocation-free length check rejects an over-bound set before either.
+    /// Tokens rendered and bytes cloned are counted at 1x/10x. `set_refused` then calls
+    /// `dump_state_unnamed`, which scans every saved token and every node-state token once,
+    /// O(T_saved + D_node). `node_state` has one token per GTID domain-server pair reported by the
+    /// server, a server-configuration bound rather than a data bound. The scan allocates one
+    /// `String` per successfully parsed domain token plus the saved `HashSet` and its storage;
+    /// duplicate tokens can allocate transient strings. The saved cursor is schema-bounded by
+    /// `MAX_CURSOR_BYTES`; oversized in-memory sets are refused before this scan. There is no
+    /// interval merging, vector, or sort.
     pub(super) async fn on_missing_binlog(
         &mut self,
         e: &anyhow::Error,

@@ -675,13 +675,14 @@ pub(crate) struct DumpStateWork {
 
 /// The implementation behind [`dump_state_unnamed`], shared with the crate's counted refusal-path
 /// test. The counter is stack-only; production supplies a dummy through the public wrapper.
-/// Cost (guard R3): the engine callers refuse `saved.len() > MAX_CURSOR_BYTES` before this walk;
-/// it runs at most once per stream session: the event `Some(Err)` always ends the session
-/// (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before the next
-/// attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`. The session
-/// start renders once only when the set changed and clones once; the handler reuses that text.
-/// Thus `saved_pairs <= 16,252,927 / 5 = 3,250,585` (five-byte shortest token), and the node-state
-/// scan is the only other linear input.
+/// Cost (guard R3): every call scans every saved token and every node-state token once,
+/// O(T_saved + D_node). `node_state` has one token per GTID domain-server pair reported by the
+/// server, a server-configuration bound rather than a data/row bound. The engine callers refuse
+/// `saved.len() > MAX_CURSOR_BYTES` before this walk. The scan allocates one `String` per
+/// successfully parsed domain token plus the saved `HashSet` and its storage; duplicate tokens can
+/// allocate transient strings. `Engine::set_refused` calls it once per missing-binlog refusal,
+/// event-driven rather than per event or row; the ordinary stream connect precheck calls it once
+/// per that connect.
 pub(crate) fn dump_state_unnamed_counted(
     node_state: &str,
     saved: &str,
@@ -734,20 +735,20 @@ pub(crate) fn dump_state_unnamed_counted(
 /// domain. Public because the rule is the engine's own: a test that expects one anchor or the other
 /// asks the product, rather than reading `sql_repl.cc` and writing its own copy of the check.
 ///
-/// Cost when called by `Engine::set_refused` (guard R3): at most once per stream session: the event
-/// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
-/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
-/// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
-/// clones once; the handler reuses that text. Both inputs are scanned once, O(T_saved + T_node),
-/// with no interval merging, vector, or sort. The saved cursor column is
+/// Cost when called by `Engine::set_refused` (guard R3): once per missing-binlog refusal,
+/// event-driven rather than per event or row. Each call scans both inputs once, O(T_saved + D_node),
+/// where `node_state` has one token per GTID domain-server pair reported by the server (a
+/// server-configuration bound, not a data bound). It allocates one `String` per successfully
+/// parsed domain token plus the saved `HashSet` and its storage; duplicate tokens can allocate
+/// transient strings. There is no interval merging, vector, or sort. The saved cursor column is
 /// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above `MAX_CURSOR_BYTES =
 /// 16,252,927` (`src/meta.rs:100-126,1914-1916`) — the stricter cursor sibling of #600's
 /// `state_text` guard (`src/meta.rs:205-220`). The shortest accepted positive MariaDB token is
 /// `0-0-1` (5 bytes, `src/source/maria.rs:409-431`), so `saved_pairs <= 16,252,927 / 5 =
 /// 3,250,585`; commas and cursor overhead only reduce it. Engine callers refuse an oversized
-/// in-memory set before this scan (`src/engine/startup.rs`, `src/engine/stream.rs`), so the walk is
-/// bounded by that schema limit. The companion render/cache leg has the same session frequency,
-/// never per event or row.
+/// in-memory set before this scan (`src/engine/startup.rs`, `src/engine/stream.rs`), so the saved
+/// walk is bounded by that schema limit. The ordinary stream connect precheck also calls this once
+/// per connect.
 pub fn dump_state_unnamed(node_state: &str, saved: &str) -> Option<String> {
     let mut work = DumpStateWork::default();
     dump_state_unnamed_counted(node_state, saved, &mut work)

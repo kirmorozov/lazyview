@@ -1353,21 +1353,25 @@ impl Engine {
     /// coordinates, so it fails the start with [`source::ServerChanged`] and the next start decides
     /// again.
     ///
-    /// Cost: one dump connection, opened and closed once per adopted start, on the start path (and
-    /// one state read after a refusal, to name the pair).
+    /// Cost: at most `Policy::CONNECT.attempts + 1` connection attempts per adopted start
+    /// (`Policy::CONNECT.attempts = 5` retries, hence six attempts; `src/supervisor.rs:85-91,1693-1714`).
+    /// Each attempt opens at most one connection and pays for the connect-time query/request it
+    /// sends. This is the startup/adoption path only, never per event; a final refused dump adds
+    /// one state read to name the pair.
     ///
-    /// Cost (guard R3): once for the final adopted-dump refusal under the start's connect policy;
-    /// the stream arm is at most once per stream session: the event `Some(Err)` always ends the
-    /// session (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before
-    /// the next attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`.
-    /// The stream session renders once only when the set changed and clones once; its refusal
-    /// handler reuses that text. `set_refused` below scans the saved and node-state GTID
-    /// tokens once each, O(T_saved + T_node). The saved cursor column is `MEDIUMTEXT`
-    /// (`src/meta.rs:275`), and `save_position` refuses above `MAX_CURSOR_BYTES = 16,252,927`
-    /// (`src/meta.rs:100-126,1914-1916`). With the shortest accepted positive token `0-0-1`
-    /// (5 bytes, `src/source/maria.rs:409-431`), `saved_pairs <= 16,252,927 / 5 = 3,250,585`.
-    /// The stream arm's render/cache leg has that same session frequency; its tokens rendered and
-    /// bytes cloned are counted at 1x/10x. There is no interval merging, vector, or sort.
+    /// Cost (guard R3): the stream arm runs once per missing-binlog refusal, event-driven rather
+    /// than per event or row. The session start renders once only when the set changed and clones
+    /// once; its refusal handler reuses that text. `set_refused` below scans every saved token and
+    /// every node-state token once, O(T_saved + D_node). `node_state` has one token per GTID
+    /// domain-server pair reported by the server, a server-configuration bound rather than a data
+    /// bound. The scan allocates one `String` per successfully parsed domain token plus the saved
+    /// `HashSet` and its storage; duplicate tokens can allocate transient strings. The saved cursor
+    /// column is `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above
+    /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). With the shortest accepted
+    /// positive token `0-0-1` (5 bytes, `src/source/maria.rs:409-431`),
+    /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`. The stream arm's render/cache leg has that same
+    /// refusal frequency; its tokens rendered and bytes cloned are counted at 1x/10x. There is no
+    /// interval merging, vector, or sort.
     pub(super) async fn adopted_start(&mut self, start: &Cursor) -> Result<Adopted> {
         let Some(set) = start.gtid().map(str::to_string) else {
             return Ok(Adopted::Unknown);
@@ -1433,20 +1437,21 @@ impl Engine {
     ///
     /// Cost: at most one state read, after a refused dump, on the stop's path.
     ///
-    /// Cost (guard R3): at most once per stream session: the event `Some(Err)` always ends the
-    /// session (`src/engine/stream.rs:1004`); a refused connect waits `Policy::CONNECT.cap` before
-    /// the next attempt (`src/engine/stream.rs:788`); so at most one handler run per `CONNECT.cap`.
-    /// The stream session renders once only when the set changed and clones once; its refusal
-    /// handler reuses that text. The startup caller runs once for its final adopted-dump refusal
-    /// under `supervisor::retrying`, never per event or row. `dump_state_unnamed` scans the
-    /// saved and node-state tokens once each, O(T_saved + T_node). The saved cursor column is
-    /// `MEDIUMTEXT` (`src/meta.rs:275`), and `save_position` refuses above
+    /// Cost (guard R3): once for this final adopted-dump refusal; the stream caller runs once per
+    /// missing-binlog refusal, event-driven rather than per event or row. The stream session
+    /// renders once only when the set changed and clones once; its refusal handler reuses that
+    /// text. `dump_state_unnamed` scans every saved token and every node-state token once,
+    /// O(T_saved + D_node). `node_state` has one token per GTID domain-server pair reported by the
+    /// server, a server-configuration bound rather than a data bound. The scan allocates one
+    /// `String` per successfully parsed domain token plus the saved `HashSet` and its storage;
+    /// duplicate tokens can allocate transient strings. The saved cursor column is `MEDIUMTEXT`
+    /// (`src/meta.rs:275`), and `save_position` refuses above
     /// `MAX_CURSOR_BYTES = 16,252,927` (`src/meta.rs:100-126,1914-1916`). The shortest accepted
     /// positive MariaDB token is `0-0-1` (5 bytes, `src/source/maria.rs:409-431`), so
     /// `saved_pairs <= 16,252,927 / 5 = 3,250,585`; commas and cursor overhead only reduce it.
     /// Oversized in-memory sets are refused before this scan (the check at the start of this
     /// function). The stream arm's `executed_gtid_text` -> `set_text` -> `render_set` leg has the
-    /// same session frequency; its dirty render and cache clone are O(tokens + text), with tokens
+    /// same refusal frequency; its dirty render and cache clone are O(tokens + text), with tokens
     /// rendered and bytes cloned counted at 1x/10x. The startup arm uses the saved cursor text
     /// directly. There is no interval merging, vector, or sort.
     pub(super) async fn set_refused(&mut self, set: &str, err: &anyhow::Error) -> String {
