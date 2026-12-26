@@ -5082,7 +5082,7 @@ mod live {
         peak: usize,
         batches: usize,
         rows: usize,
-        statements: usize,
+        statements: u64,
     }
 
     /// The counted two-size proof: the sink sees each batch before it is folded into the result,
