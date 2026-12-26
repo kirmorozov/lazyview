@@ -379,6 +379,27 @@ pub(crate) fn render_wait(flavor: Flavor, set: &mysql::GtidSet) -> String {
     }
 }
 
+/// The wait render with a byte/work bound and stack-only work counters. The bounded
+/// implementations are the same walks as the ordinary renderers, not a second interval
+/// representation: MySQL stops at the rendered byte limit, and MariaDB charges each interval's
+/// cursor-form token while finding its high water mark. The unlimited compatibility path keeps
+/// the original renderer; the dirty-cache path always supplies the finite schema bound.
+pub(crate) fn render_wait_bounded(
+    flavor: Flavor,
+    set: &mysql::GtidSet,
+    work: &mut RenderWork,
+    limit: usize,
+) -> Option<String> {
+    if limit == usize::MAX {
+        return Some(render_wait(flavor, set));
+    }
+    match flavor {
+        Flavor::MySql | Flavor::Percona => mysql::render_set_counted_bounded(set, work, limit),
+        Flavor::MariaDb => maria::high_water_counted_bounded(set, work, limit),
+        Flavor::Postgres => Some(String::new()),
+    }
+}
+
 /// The set this server has written to its binlog, in the field the flavor fills:
 /// `@@GLOBAL.gtid_executed` for the MySQL family, `@@GLOBAL.gtid_binlog_state` for MariaDB, where
 /// the former is NULL. Every question of the form "what does this server have" — the seed of the

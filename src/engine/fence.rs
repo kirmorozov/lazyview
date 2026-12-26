@@ -3,7 +3,6 @@ use crate::accumulate::RebuildReason;
 use crate::binlog::{self, Position};
 use crate::catalog::TableRef;
 use crate::coord;
-use crate::engine::read::read_wait_target;
 use crate::engine::*;
 use crate::engine::{Beat, LeaderState, LeaderWriteGate, LockSessionBeat, Writes, XaTxn};
 use crate::metrics::Metrics;
@@ -770,14 +769,7 @@ impl Engine {
         // reader: a failed wait fails the reads of this flush (everything stays buffered for
         // the next one), it never answers from rows the reader has not applied.
         if self.read_role.is_some() {
-            let t = read_wait_target(
-                true,
-                // Inside the read-role check: the wait is going to run, so the render is wanted.
-                self.executed_wait_text(true).as_deref(),
-                self.last_gtid.as_deref(),
-            );
-            let Some(g) = t else { return Ok(true) };
-            match self.read_wait_on(&g).await {
+            match self.read_wait_on().await {
                 Ok(()) => return Ok(true),
                 Err(e) => {
                     if supervisor::transient_conn(&e) {
@@ -1059,9 +1051,20 @@ impl Engine {
     /// default — is answered `None` **before any rendering**: no walk of the set, no `String`,
     /// nothing per flush. A caller that holds the endpoint (the flush's own fence, a read
     /// endpoint's build) passes `true`.
-    pub(super) fn executed_wait_text(&mut self, ask: bool) -> Option<String> {
+    pub(super) fn executed_wait_text(&mut self, ask: bool) -> Result<Option<&str>, &'static str> {
         self.executed_renders
             .wait_text(ask, self.flavor, &self.executed, self.gtid_seed_unproven)
+    }
+
+    /// The owned form needed by a build task, which outlives the engine borrow that produced the
+    /// cached text. The read barrier borrows [`ExecutedRenders::wait_text`] directly and does not
+    /// pay for this copy. An over-bound set is an error, never an empty wait target.
+    pub(super) fn executed_wait_text_owned(
+        &mut self,
+        ask: bool,
+    ) -> Result<Option<String>, &'static str> {
+        self.executed_wait_text(ask)
+            .map(|text| text.map(str::to_string))
     }
 }
 
@@ -1081,6 +1084,9 @@ pub(super) struct ExecutedRenders {
     /// [`Engine::executed_wait_text`]: MariaDB's `MASTER_GTID_WAIT` refuses the interval form).
     wait: Option<String>,
     wait_dirty: bool,
+    /// A latched over-bound wait render. Once the current set exceeds the render bound, later
+    /// read items return the error without walking or allocating again; `reset` starts a new set.
+    wait_error: Option<&'static str>,
     /// The set as it was when the stream stood at an earlier boundary, waiting for the saved
     /// position to get there ([`ExecutedRenders::marked`]).
     mark: Option<(Position, String)>,
@@ -1097,6 +1103,7 @@ impl ExecutedRenders {
             set_dirty: true,
             wait: None,
             wait_dirty: true,
+            wait_error: None,
             mark: None,
             renders: 0,
         }
@@ -1110,12 +1117,29 @@ impl ExecutedRenders {
         self.wait_dirty = true;
     }
 
+    /// One committed transaction's GTID `g` joins `executed`, the set these texts render (the
+    /// engine's `consume_gtid`, once per transaction): the flavor's in-place merge, then
+    /// [`Self::changed`] when it took. This is the only way a consumed transaction re-arms a render,
+    /// so "a render happens only after a transaction was consumed" is this method's call, counted
+    /// in the unit tests below rather than read off the engine.
+    pub(super) fn merge(
+        &mut self,
+        flavor: crate::binlog::Flavor,
+        executed: &mut mysql::GtidSet,
+        g: &str,
+    ) {
+        if source::merge_gtid(flavor, executed, g) {
+            self.changed();
+        }
+    }
+
     /// The consumed set was **replaced** (a re-anchor at a snapshot, the start's seeding): the
     /// texts of the old set are not merely stale but describe a set this run no longer has, so
     /// both caches go with it.
     pub(super) fn reset(&mut self) {
         self.set = None;
         self.wait = None;
+        self.wait_error = None;
         self.mark = None;
         self.changed();
     }
@@ -1196,26 +1220,73 @@ impl ExecutedRenders {
 
     /// See [`Engine::executed_wait_text`]. The `ask` check runs **before** the cache, so the run
     /// that has no one to ask does not even look at the set.
+    ///
+    /// Cost, per read item while a reader is asked: O(1) when the cache is clean — two flag checks
+    /// and a borrow of the cached `String`, no walk, no allocation, no copy. Once per **change** of
+    /// the set (a [`Self::merge`] or [`Self::reset`] since the last render, never per item while
+    /// the cache is clean): one bounded walk through
+    /// [`source::render_wait_bounded`]. MySQL charges the rendered bytes; MariaDB charges
+    /// each interval's cursor-form token while finding its high water mark. The cap is
+    /// [`crate::meta::MAX_CURSOR_BYTES`], and an over-bound set latches an error instead of
+    /// rendering, cloning, or falling back to one transaction. PR #956's non-empty-interval
+    /// invariant means every visited entry has real work; it does not by itself bound an unsaved
+    /// set, so this explicit render cap is the bound for the current set as well.
     pub(super) fn wait_text(
         &mut self,
         ask: bool,
         flavor: crate::binlog::Flavor,
         executed: &mysql::GtidSet,
         unproven: bool,
-    ) -> Option<String> {
+    ) -> Result<Option<&str>, &'static str> {
+        let mut work = crate::source::RenderWork::default();
+        self.wait_text_counted(
+            ask,
+            flavor,
+            executed,
+            unproven,
+            &mut work,
+            crate::meta::MAX_CURSOR_BYTES,
+        )
+    }
+
+    /// The counted, explicitly limited form used by the two-size dirty-cache proof. The public
+    /// wrapper supplies the schema bound; tests can use a small bound without a large fixture.
+    pub(super) fn wait_text_counted(
+        &mut self,
+        ask: bool,
+        flavor: crate::binlog::Flavor,
+        executed: &mysql::GtidSet,
+        unproven: bool,
+        work: &mut crate::source::RenderWork,
+        limit: usize,
+    ) -> Result<Option<&str>, &'static str> {
         if !ask {
-            return None;
+            return Ok(None);
+        }
+        if let Some(error) = self.wait_error {
+            return Err(error);
         }
         if self.wait_dirty {
             self.wait = if executed.is_empty() || unproven {
                 None
             } else {
                 self.renders += 1;
-                Some(source::render_wait(flavor, executed))
+                match source::render_wait_bounded(flavor, executed, work, limit) {
+                    Some(text) => Some(text),
+                    None => {
+                        self.wait_error =
+                            Some("the consumed GTID set exceeds the cursor schema bound");
+                        None
+                    }
+                }
             };
             self.wait_dirty = false;
         }
-        self.wait.clone()
+        if let Some(error) = self.wait_error {
+            Err(error)
+        } else {
+            Ok(self.wait.as_deref())
+        }
     }
 }
 
@@ -1223,6 +1294,7 @@ impl ExecutedRenders {
 mod render_cache_tests {
     use super::*;
     use crate::binlog::Flavor;
+    use crate::engine::read::read_wait_target;
 
     /// The one mark of the consumed set (#844): it counts from the moment the saved position reaches
     /// its boundary, only one waits at a time, and it goes with the set it was taken from.
@@ -1274,7 +1346,11 @@ mod render_cache_tests {
             !executed.is_empty(),
             "the set must hold something for a render to be due"
         );
-        assert_eq!(r.wait_text(false, Flavor::MariaDb, &executed, false), None);
+        assert_eq!(
+            r.wait_text(false, Flavor::MariaDb, &executed, false)
+                .unwrap(),
+            None
+        );
         assert_eq!(
             r.renders, 0,
             "a run with no read endpoint built no text at all"
@@ -1295,7 +1371,10 @@ mod render_cache_tests {
         let executed = source::parse_set(Flavor::MySql, &format!("{uuid}:1-9"));
         for _ in 0..2 {
             assert!(r.set_text(Flavor::MySql, &executed, false).is_some());
-            assert!(r.wait_text(true, Flavor::MySql, &executed, false).is_some());
+            assert!(r
+                .wait_text(true, Flavor::MySql, &executed, false)
+                .unwrap()
+                .is_some());
         }
         assert_eq!(
             r.renders, 2,
@@ -1303,7 +1382,10 @@ mod render_cache_tests {
         );
         r.changed();
         assert!(r.set_text(Flavor::MySql, &executed, false).is_some());
-        assert!(r.wait_text(true, Flavor::MySql, &executed, false).is_some());
+        assert!(r
+            .wait_text(true, Flavor::MySql, &executed, false)
+            .unwrap()
+            .is_some());
         assert_eq!(
             r.renders, 4,
             "a changed set re-renders both texts, once each"
@@ -1311,13 +1393,102 @@ mod render_cache_tests {
         let mut unproven = ExecutedRenders::new();
         assert_eq!(unproven.set_text(Flavor::MySql, &executed, true), None);
         assert_eq!(
-            unproven.wait_text(true, Flavor::MySql, &executed, true),
+            unproven
+                .wait_text(true, Flavor::MySql, &executed, true)
+                .unwrap(),
             None
         );
         assert_eq!(
             unproven.renders, 0,
             "an unproven set renders no text in either grammar"
         );
+    }
+
+    /// `n` read items in a row with no transaction between them, each asking the cache and
+    /// selecting its wait target the way `Engine::read_wait_on` does. Every item must get the
+    /// cache's own buffer (the same pointer), never a copy of it; the text is returned once.
+    fn read_items(
+        r: &mut ExecutedRenders,
+        flavor: Flavor,
+        executed: &mysql::GtidSet,
+        n: usize,
+    ) -> String {
+        let mut seen: Option<(*const u8, String)> = None;
+        for _ in 0..n {
+            let target = read_wait_target(
+                true,
+                r.wait_text(true, flavor, executed, false)
+                    .expect("the wait render is within its bound"),
+                None,
+            )
+            .expect("a consumed set to wait on");
+            match &seen {
+                None => seen = Some((target.as_ptr(), target.to_string())),
+                Some((at, _)) => assert_eq!(
+                    target.as_ptr(),
+                    *at,
+                    "a read item got a copy of the cached wait text instead of a borrow"
+                ),
+            }
+        }
+        seen.expect("at least one read item").1
+    }
+
+    /// The read wait's frequency, counted (PR #946): read items between two consumed transactions
+    /// cost one render, then one borrow each, and a render runs again only after `merge` (the
+    /// engine's `consume_gtid`) took a transaction. Both wait grammars: the MySQL family waits on
+    /// its set text, MariaDB on one high-water line per pair.
+    #[test]
+    fn read_items_borrow_one_render_per_consumed_transaction() {
+        const ITEMS: usize = 1000;
+        let uuid = "3e123456-1111-1111-1111-111111111111";
+        let (my1, my2, my4) = (
+            format!("{uuid}:1"),
+            format!("{uuid}:2"),
+            format!("{uuid}:4"),
+        );
+        let (my_before, my_after) = (format!("{uuid}:1-2"), format!("{uuid}:1-2,{uuid}:4"));
+        let cases: [(Flavor, [&str; 3], &str, &str); 2] = [
+            (Flavor::MySql, [&my1, &my2, &my4], &my_before, &my_after),
+            (
+                Flavor::MariaDb,
+                ["0-1-1", "0-1-2", "0-1-4"],
+                "0-1-2",
+                "0-1-4",
+            ),
+        ];
+        for (flavor, [first, second, later], before, after) in cases {
+            let mut r = ExecutedRenders::new();
+            let mut executed = mysql::GtidSet::new();
+            r.merge(flavor, &mut executed, first);
+            r.merge(flavor, &mut executed, second);
+            assert_eq!(r.renders, 0, "{flavor:?}: the event path renders nothing");
+            assert_eq!(read_items(&mut r, flavor, &executed, ITEMS), before);
+            assert_eq!(
+                r.renders, 1,
+                "{flavor:?}: {ITEMS} read items with no transaction between them: one render"
+            );
+            r.merge(flavor, &mut executed, later);
+            assert_eq!(
+                r.renders, 1,
+                "{flavor:?}: a consumed transaction only arms the render"
+            );
+            assert_eq!(
+                read_items(&mut r, flavor, &executed, ITEMS),
+                after,
+                "{flavor:?}: the items after a transaction wait for it"
+            );
+            assert_eq!(
+                r.renders, 2,
+                "{flavor:?}: one render per consumed transaction, none per item"
+            );
+            r.merge(flavor, &mut executed, "not-a-gtid");
+            assert_eq!(read_items(&mut r, flavor, &executed, ITEMS), after);
+            assert_eq!(
+                r.renders, 2,
+                "{flavor:?}: a token the flavor cannot merge changes nothing and re-arms nothing"
+            );
+        }
     }
 
     fn render_input(flavor: Flavor, pairs: usize) -> crate::source::mysql::GtidSet {
@@ -1330,6 +1501,47 @@ mod render_cache_tests {
             .collect::<Vec<_>>()
             .join(",");
         source::parse_set(flavor, &text)
+    }
+
+    #[test]
+    fn dirty_wait_render_is_capped_and_latched_at_two_sizes() {
+        for flavor in [Flavor::MySql, Flavor::MariaDb] {
+            let small = render_input(flavor, 4);
+            let large = render_input(flavor, 40);
+            let limit = source::render_set_len_bounded(flavor, &small, usize::MAX)
+                .expect("the small fixture has a finite cursor length");
+
+            let mut small_cache = ExecutedRenders::new();
+            let mut small_work = crate::source::RenderWork::default();
+            let small_text = small_cache
+                .wait_text_counted(true, flavor, &small, false, &mut small_work, limit)
+                .expect("the small set fits")
+                .expect("the small set renders")
+                .to_string();
+            assert_eq!(small_work.entries_rendered, 4);
+            assert_eq!(small_work.tokens_rendered, 4);
+            assert_eq!(small_work.bytes_rendered, small_text.len());
+
+            let mut large_cache = ExecutedRenders::new();
+            let mut large_work = crate::source::RenderWork::default();
+            let error = large_cache
+                .wait_text_counted(true, flavor, &large, false, &mut large_work, limit)
+                .expect_err("the large set exceeds the small bound");
+            assert!(error.contains("exceeds"));
+            assert!(large_work.entries_rendered <= limit);
+            assert!(large_work.tokens_rendered <= limit);
+            assert!(large_work.bytes_rendered <= limit);
+            let renders = large_cache.renders;
+
+            let mut again_work = crate::source::RenderWork::default();
+            large_cache
+                .wait_text_counted(true, flavor, &large, false, &mut again_work, limit)
+                .expect_err("the over-bound error stays latched");
+            assert_eq!(again_work.entries_rendered, 0);
+            assert_eq!(again_work.tokens_rendered, 0);
+            assert_eq!(again_work.bytes_rendered, 0);
+            assert_eq!(large_cache.renders, renders, "no second walk");
+        }
     }
 
     /// The saved state has two tokens per distinct pair; the node state has one missing token per

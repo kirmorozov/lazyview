@@ -617,22 +617,74 @@ pub(crate) fn dump_gtid_list(text: &str) -> Result<String> {
 /// Collapsing a pair to its highest seq is the safe direction for a wait: waiting for the high
 /// water mark waits for everything below it, so it can over-wait, never under-wait.
 pub(crate) fn high_water(set: &mysql::GtidSet) -> String {
+    high_water_counted_bounded(set, &mut super::RenderWork::default(), usize::MAX)
+        .expect("usize::MAX cannot be exceeded")
+}
+
+/// The high-water render in one bounded walk. `cursor_bytes` charges the interval-form token that
+/// the same entry would occupy in [`render_list_counted`], so the walk stops at the cursor byte
+/// bound even before the shorter high-water text is built. `None` is the over-bound answer.
+pub(super) fn high_water_counted_bounded(
+    set: &mysql::GtidSet,
+    work: &mut super::RenderWork,
+    limit: usize,
+) -> Option<String> {
     let mut out = String::new();
+    let mut cursor_bytes = 0usize;
+    let mut first = true;
     for (pair, ranges) in set {
-        // The key is the `domain-server` of a well-formed entry (see [`parse_gtid_set`]), so the
-        // rendered line is digits and dashes only — safe to put in the statement below.
-        let hi = ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
-        if hi == 0 {
+        debug_assert!(!ranges.is_empty(), "GtidSet values are non-empty");
+        work.entries_rendered += 1;
+        let mut high = 0;
+        for &(lo, hi) in ranges {
+            work.tokens_rendered += 1;
+            let separator = usize::from(!first);
+            let token_len = pair
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_add(mysql::decimal_len(lo)))
+                .and_then(|n| n.checked_add(1 + mysql::decimal_len(hi)))
+                .and_then(|n| n.checked_add(separator));
+            let Some(token_len) = token_len else {
+                work.bytes_rendered = out.len();
+                return None;
+            };
+            cursor_bytes = match cursor_bytes.checked_add(token_len) {
+                Some(n) if n <= limit => n,
+                _ => {
+                    work.bytes_rendered = out.len();
+                    return None;
+                }
+            };
+            first = false;
+            high = high.max(hi);
+        }
+        if high == 0 {
             continue; // seq 0 names no transaction
         }
-        if !out.is_empty() {
+        let separator = usize::from(!out.is_empty());
+        let line_len = pair
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(mysql::decimal_len(high)))
+            .and_then(|n| n.checked_add(separator));
+        let Some(line_len) = line_len else {
+            work.bytes_rendered = out.len();
+            return None;
+        };
+        if out.len().checked_add(line_len).is_none_or(|n| n > limit) {
+            work.bytes_rendered = out.len();
+            return None;
+        }
+        if separator != 0 {
             out.push(',');
         }
         out.push_str(pair);
         out.push('-');
-        out.push_str(&hi.to_string());
+        out.push_str(&high.to_string());
     }
-    out
+    work.bytes_rendered = out.len();
+    Some(out)
 }
 
 /// The GTID list of the batch wait (see [`high_water`]): what `MASTER_GTID_WAIT` can parse.
@@ -810,10 +862,7 @@ pub(crate) async fn gtid_wait(
     ceil_s: u64,
 ) -> Result<Option<Option<i64>>> {
     Ok(conn
-        .exec_first(
-            "SELECT MASTER_GTID_WAIT(?, ?)",
-            (list.to_string(), ceil_s as i64),
-        )
+        .exec_first("SELECT MASTER_GTID_WAIT(?, ?)", (list, ceil_s as i64))
         .await?)
 }
 
