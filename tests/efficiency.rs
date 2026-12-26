@@ -19,7 +19,7 @@
 //! The PostgreSQL leg prints one `PG-LEG` line per case that reached a real server
 //! (`common::pg::leg_ran`), the pin of `tests/indexes.rs`. The CI step `efficiency (postgres
 //! target)` of `integration-pg` (mysql84 next to pg17, `LAZYVIEW_TEST_REQUIRE_PG=1`,
-//! `LAZYVIEW_TEST_STRICT=efficiency_`) requires the six names by name and fails when that count is
+//! `LAZYVIEW_TEST_STRICT=efficiency_`) requires the nine names by name and fails when that count is
 //! zero, so the leg cannot pass vacuously — see [`both_families`] for the three shapes a run can
 //! take.
 
@@ -147,7 +147,7 @@ impl Leg {
 }
 
 /// The PostgreSQL target of this run, or `None` after a note (never a `SKIP` line: the ordinary
-/// `integration` cells run these six names too, and their skip guard of #285 reads a `SKIP` as a
+/// `integration` cells run these nine names too, and their skip guard of #285 reads a `SKIP` as a
 /// red with no allowlist — the same reason and the same wording as `tests/indexes.rs:1197`
 /// `pg_target_or_note`). Where the leg HAS its subject — the `integration-pg` step
 /// `efficiency (postgres target)`, which sets `LAZYVIEW_TEST_REQUIRE_PG=1` — a missing server
@@ -274,13 +274,13 @@ fn source_only_upstreams(specs: &[ViewSpec]) -> HashSet<String> {
 /// the source, the views move to the PostgreSQL target (except a chain's upstream, which the
 /// engine requires on the source — [`source_only_upstreams`]), and each leg that reaches a real
 /// server prints one `PG-LEG` line past libtest's capture (`common::pg::leg_ran`). So a run of one of the
-/// six names takes exactly one of three shapes, and only two of them are green:
+/// nine names takes exactly one of three shapes, and only two of them are green:
 ///
 /// * cells (no `LAZYVIEW_TEST_PG_DSNS`): MySQL leg for real, PostgreSQL leg prints the note of
 ///   [`pg_target_or_note`] — a note, not a `SKIP`, because the cells' skip guard reads a `SKIP` as
 ///   a red and this binary runs there for its MySQL proof;
 /// * `integration-pg` (`LAZYVIEW_TEST_PG_DSNS` + `LAZYVIEW_TEST_REQUIRE_PG=1`): both legs for real,
-///   six `PG-LEG` lines for the step to count;
+///   nine `PG-LEG` lines for the step to count;
 /// * a `LAZYVIEW_TEST_REQUIRE_PG=1` run with no server: a panic, never a pass.
 ///
 /// The corpus is the same on both legs (the same `ctx.sub_seed("seed")`), so the two deltas a run
@@ -307,7 +307,7 @@ where
     let pgdb = pg::new_pg_db(&server, &format!("{tag}_pg")).await?;
     // One PG-LEG line per case that reached a real PostgreSQL server: the pin of
     // tests/indexes.rs, and the count the CI step of this suite's PostgreSQL leg refuses zero of
-    // (it names the six of them, so a case whose target vanished cannot leave a green run).
+    // (it names the nine of them, so a case whose target vanished cannot leave a green run).
     pg::leg_ran(&ctx.test, "pg-target", &server);
     let r = match start_leg(
         ctx,
@@ -386,7 +386,7 @@ fn hammer_statements(order: i64, line_base: i64, pay_base: i64) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The six cases. Each is the body of one leg, run twice by `both_families`; the `#[test]` fn
+// The nine both-family cases. Each is the body of one leg, run twice by `both_families`; the `#[test]` fn
 // beside it is the setup both families share (views, sizes, engine overrides).
 // ---------------------------------------------------------------------------------------------
 
@@ -987,6 +987,432 @@ async fn full_refresh_cadence(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
         total.as_secs_f64(),
         fmt_snapshot(&d)
     );
+    leg.eng.stop().await?;
+    Ok(())
+}
+
+fn union_neutral_schema() -> [&'static str; 2] {
+    [
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, entity_id INT, state VARCHAR(16) NOT NULL, created_at DATETIME(6) NOT NULL)",
+        "CREATE TABLE entities (id INT PRIMARY KEY, grp INT, name VARCHAR(64) NOT NULL)",
+    ]
+}
+
+#[test]
+fn efficiency_union_all_branch_exact() {
+    scenario("efficiency_union_all_branch_exact", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "u_all",
+            Kind::Incremental,
+            "SELECT i.id, i.entity_id FROM items i WHERE i.state = 'active' \
+             UNION ALL \
+             SELECT e.id AS id, e.id AS entity_id FROM entities e GROUP BY e.id WITH ROLLUP \
+             UNION ALL \
+             SELECT i.entity_id, COUNT(*) FROM items i GROUP BY i.entity_id \
+             UNION ALL \
+             SELECT COUNT(*), MAX(i.id) FROM items i",
+        )];
+        let mut pre = union_neutral_schema().to_vec();
+        pre.extend([
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (980001, 1, 'active', '2024-01-01 00:00:00')",
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (980002, 1, 'idle', '2024-01-01 00:00:00')",
+            "INSERT INTO entities (id, grp, name) VALUES (980003, 1, 'initial entity')",
+        ]);
+        both_families(
+            &ctx,
+            "union_all_branches",
+            &specs,
+            Sizes::tiny(),
+            &pre,
+            &[
+                ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
+                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+                ("LAZYVIEW_FULL_REFRESH_MS", "0"),
+            ],
+            union_all_branch_exact_body,
+        )
+        .await
+    });
+}
+
+/// One UNION ALL with incremental, Full, grouped and Global branches. The items table feeds
+/// three branches, the entities table feeds the Full branch, and two active items with one
+/// entity deliberately produce duplicate output rows across branches.
+async fn union_all_branch_exact_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
+    leg.verify(&ctx, "initial UNION ALL build").await?;
+    let mut c = leg.db.conn().await?;
+    let states = view_state(&mut c, "u_all").await?;
+    ensure!(
+        !states.is_empty()
+            && states
+                .iter()
+                .all(|s| s.mode.as_deref() == Some("incremental")),
+        "UNION ALL did not become incremental: {states:?}"
+    );
+    let detail: Option<String> = scalar(
+        &mut c,
+        "SELECT detail FROM _lazyview_state WHERE name = 'u_all' LIMIT 1",
+    )
+    .await?;
+    ensure!(
+        detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("union all:")),
+        "UNION ALL state detail does not name its branches: {detail:?}"
+    );
+
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (990001, 1, 'active', '2024-01-01 00:00:00')",
+            "INSERT INTO entities (id, grp, name) VALUES (990003, 1, 'union full branch')",
+        ],
+        "insert on incremental, Full, grouped and Global branches",
+    )
+    .await?;
+
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "UPDATE items SET state = 'idle', entity_id = 2 WHERE id = 990001",
+            "UPDATE entities SET name = 'changed full branch' WHERE id = 990003",
+        ],
+        "update keys on incremental, Full, grouped and Global branches",
+    )
+    .await?;
+
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "UPDATE items SET state = 'active', entity_id = 1 WHERE id = 990001",
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (990002, 1, 'active', '2024-01-01 00:00:00')",
+            "UPDATE entities SET grp = 2 WHERE id = 990003",
+        ],
+        "duplicate rows across branches",
+    )
+    .await?;
+
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "DELETE FROM items WHERE id = 990001",
+            "DELETE FROM entities WHERE id = 990003",
+        ],
+        "delete on incremental, Full, grouped and Global branches",
+    )
+    .await?;
+
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &["DELETE FROM items WHERE id = 990002"],
+        "delete the duplicate branch row",
+    )
+    .await?;
+    assert_ready(&mut c, &["u_all"]).await?;
+    leg.eng.stop().await?;
+    c.disconnect().await.ok();
+    Ok(())
+}
+
+/// Apply one UNION ALL workload through the normal convergence wait and pin the one thing the
+/// branch refresh must never do: turn a branch-local Full or Global result into a whole-UNION
+/// streamed rebuild.
+async fn union_all_step(leg: &mut Leg, ctx: &Ctx, statements: &[&str], what: &str) -> Result<()> {
+    let statements: Vec<String> = statements.iter().map(|s| (*s).to_string()).collect();
+    let d = measure_writes(leg, &statements, false).await?;
+    ensure!(
+        d.full_rebuilds == 0,
+        "{what}: branch-local refresh caused a whole-UNION rebuild: {}",
+        fmt_snapshot(&d)
+    );
+    ctx.log(format!(
+        "{what} on the {}: {}",
+        leg.family.label(),
+        fmt_snapshot(&d)
+    ));
+    leg.verify(ctx, what).await
+}
+
+/// A failed target write keeps only the branch's owed keys. The retry deletes that one key, not
+/// the branch, and never turns the incremental UNION into a full rebuild.
+#[test]
+fn efficiency_union_all_target_failure_retries_only_owed_keys() {
+    scenario(
+        "efficiency_union_all_target_failure_retries_only_owed_keys",
+        |ctx| async move {
+            let specs = vec![ViewSpec::new(
+                "u_retry",
+                Kind::Incremental,
+                "SELECT id FROM items WHERE state = 'active' UNION ALL SELECT id FROM entities",
+            )];
+            let mut pre = union_neutral_schema().to_vec();
+            pre.push("INSERT INTO items (id, entity_id, state, created_at) VALUES (990001, 1, 'active', '2024-01-01 00:00:00')");
+            let mut leg = start_leg(
+                &ctx,
+                "union_all_target_failure",
+                &specs,
+                Sizes::tiny(),
+                &pre,
+                &[("LAZYVIEW_BATCH_WINDOW_MS", "200")],
+                Family::Mysql,
+                None,
+            )
+            .await?;
+            leg.verify(&ctx, "initial UNION ALL target-failure build")
+                .await?;
+            let mut c = leg.db.conn().await?;
+            exec(
+                &mut c,
+                "CREATE TRIGGER u_retry_delete BEFORE DELETE ON u_retry FOR EACH ROW \
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'injected union delete failure'",
+            )
+            .await?;
+            exec(&mut c, "UPDATE items SET state = 'idle' WHERE id = 990001").await?;
+            let state_db = leg.db.clone();
+            wait_until(
+                "the UNION branch target failure to be recorded",
+                t_catchup(),
+                || {
+                    let db = state_db.clone();
+                    async move {
+                        let mut c = db.conn().await?;
+                        let states = view_state(&mut c, "u_retry").await?;
+                        Ok(states.iter().any(|s| {
+                            s.last_error
+                                .as_deref()
+                                .is_some_and(|e| e.contains("injected union delete failure"))
+                        }))
+                    }
+                },
+            )
+            .await?;
+            let before_retry = leg.eng.snapshot();
+            exec(&mut c, "DROP TRIGGER u_retry_delete").await?;
+            leg.converge(&ctx, "retry only the owed UNION branch key", t_catchup())
+                .await?;
+            let d = leg.eng.snapshot().since(&before_retry);
+            ensure!(
+                d.full_rebuilds == 0,
+                "target failure caused a full rebuild: {}",
+                fmt_snapshot(&d)
+            );
+            ensure!(
+                d.mv_rows_deleted == 1,
+                "the retry must delete exactly the one owed key, not the branch: {}",
+                fmt_snapshot(&d)
+            );
+            leg.verify(&ctx, "UNION branch converged after key-only retry")
+                .await?;
+            leg.eng.stop().await?;
+            c.disconnect().await.ok();
+            Ok(())
+        },
+    );
+}
+
+/// Equivalent UNION ALL key shapes are refreshed through the same branch executor. The fixture
+/// uses neutral tables and covers composite keys, an omitted key component, a branch that omits the
+/// id beside one that keeps it, expression group keys, and signed/unsigned/width-mixed integer keys.
+#[test]
+fn efficiency_union_all_equivalent_shapes() {
+    scenario("efficiency_union_all_equivalent_shapes", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "u_pair",
+                Kind::Incremental,
+                "SELECT a, b FROM pair UNION ALL SELECT a AS a, b AS b FROM pair",
+            ),
+            ViewSpec::new(
+                "u_partial",
+                Kind::Incremental,
+                "SELECT a FROM pair UNION ALL SELECT b FROM pair",
+            ),
+            ViewSpec::new(
+                "u_mixed",
+                Kind::Incremental,
+                "SELECT id AS k, v FROM signed_entity UNION ALL SELECT v AS k, v FROM signed_entity",
+            ),
+            ViewSpec::new(
+                "u_expr",
+                Kind::Incremental,
+                "SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY a + 0 \
+                 UNION ALL SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY a + 0",
+            ),
+            ViewSpec::new(
+                "u_types",
+                Kind::Incremental,
+                "SELECT id AS k FROM signed_entity UNION ALL SELECT id AS k FROM unsigned_entity \
+                 UNION ALL SELECT id AS k FROM small_entity UNION ALL SELECT id AS k FROM big_entity",
+            ),
+        ];
+        let pre = [
+            "CREATE TABLE pair (a INT, b INT, v INT, PRIMARY KEY (a, b))",
+            "CREATE TABLE signed_entity (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE unsigned_entity (id BIGINT UNSIGNED PRIMARY KEY, v INT)",
+            "CREATE TABLE small_entity (id SMALLINT PRIMARY KEY, v INT)",
+            "CREATE TABLE big_entity (id BIGINT PRIMARY KEY, v INT)",
+            "INSERT INTO pair VALUES (1, 2, 10), (3, 4, 20)",
+            "INSERT INTO signed_entity VALUES (1, 10), (3, 20)",
+            "INSERT INTO unsigned_entity VALUES (1, 10), (3, 20)",
+            "INSERT INTO small_entity VALUES (1, 10), (3, 20)",
+            "INSERT INTO big_entity VALUES (1, 10), (3, 20)",
+        ];
+        both_families(
+            &ctx,
+            "union_all_equivalent_shapes",
+            &specs,
+            Sizes::tiny(),
+            &pre,
+            &[
+                ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
+                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+                ("LAZYVIEW_FULL_REFRESH_MS", "600000"),
+            ],
+            union_all_equivalent_shapes_body,
+        )
+        .await
+    });
+}
+
+async fn union_all_equivalent_shapes_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
+    leg.verify(&ctx, "initial equivalent-shape UNION ALL build")
+        .await?;
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "INSERT INTO pair VALUES (5, 6, 30)",
+            "INSERT INTO signed_entity VALUES (5, 30)",
+            "INSERT INTO unsigned_entity VALUES (5, 30)",
+            "INSERT INTO small_entity VALUES (5, 30)",
+            "INSERT INTO big_entity VALUES (5, 30)",
+        ],
+        "insert into every equivalent key shape",
+    )
+    .await?;
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "UPDATE pair SET v = 11 WHERE a = 1 AND b = 2",
+            "UPDATE signed_entity SET v = 11 WHERE id = 1",
+            "UPDATE unsigned_entity SET v = 11 WHERE id = 1",
+            "UPDATE small_entity SET v = 11 WHERE id = 1",
+            "UPDATE big_entity SET v = 11 WHERE id = 1",
+        ],
+        "update every equivalent key shape",
+    )
+    .await?;
+    union_all_step(
+        &mut leg,
+        &ctx,
+        &[
+            "DELETE FROM pair WHERE a = 3 AND b = 4",
+            "DELETE FROM signed_entity WHERE id = 3",
+            "DELETE FROM unsigned_entity WHERE id = 3",
+            "DELETE FROM small_entity WHERE id = 3",
+            "DELETE FROM big_entity WHERE id = 3",
+        ],
+        "delete from every equivalent key shape",
+    )
+    .await?;
+    leg.eng.stop().await?;
+    Ok(())
+}
+
+#[test]
+fn efficiency_union_all_branch_cost() {
+    scenario("efficiency_union_all_branch_cost", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "u_cost",
+            Kind::Incremental,
+            "SELECT id FROM items WHERE state = 'active' \
+             UNION ALL \
+             SELECT id FROM items WHERE state = 'idle' \
+             UNION ALL \
+             SELECT name FROM entities",
+        )];
+        let mut pre = union_neutral_schema().to_vec();
+        pre.extend([
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (981001, 1, 'active', '2024-01-01 00:00:00')",
+            "INSERT INTO entities (id, grp, name) VALUES (981003, 1, 'initial entity')",
+        ]);
+        both_families(
+            &ctx,
+            "union_all_cost",
+            &specs,
+            Sizes::tiny(),
+            &pre,
+            &[
+                ("LAZYVIEW_BATCH_WINDOW_MS", "200"),
+                ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+            ],
+            union_all_branch_cost_body,
+        )
+        .await
+    });
+}
+
+/// Cost is O(1) per branch that reads the changed table, not O(branches) for every event and
+/// never a whole-UNION fallback. The three branches are active, idle, and entities respectively;
+/// the last branch also makes the union column a VARCHAR while the first two yield INTs.
+/// String constant filters are not in the planner's integer-only optimization, so an items
+/// event dirties both item branches; an entities event dirties only its one branch.
+async fn union_all_branch_cost_body(ctx: Arc<Ctx>, mut leg: Leg) -> Result<()> {
+    leg.verify(&ctx, "initial UNION ALL cost build").await?;
+    let cases = [
+        (
+            "INSERT INTO items (id, entity_id, state, created_at) VALUES (991001, 1, 'active', '2024-01-01 00:00:00')",
+            "both item branches (string filters are not optimized)",
+            2,
+        ),
+        (
+            "UPDATE items SET state = 'idle' WHERE id = 991001",
+            "two branches after the state move",
+            2,
+        ),
+        (
+            "INSERT INTO entities (id, grp, name) VALUES (991003, 1, 'cost branch')",
+            "one entity branch",
+            1,
+        ),
+    ];
+    for (sql, what, expected) in cases {
+        let statements = [sql.to_string()];
+        let d = measure_writes(&mut leg, &statements, false).await?;
+        ctx.log(format!(
+            "{what} on the {}: {}",
+            leg.family.label(),
+            fmt_snapshot(&d)
+        ));
+        ensure!(
+            d.units_refreshed == expected,
+            "{what}: units_refreshed = {} (expected {expected}), {}",
+            d.units_refreshed,
+            fmt_snapshot(&d)
+        );
+        ensure!(
+            d.source_queries <= SOURCE_QUERIES_PER_VIEW_MAX * expected,
+            "{what}: source queries exceed the per-dirty-branch budget: {}",
+            fmt_snapshot(&d)
+        );
+        ensure!(
+            d.mv_queries <= MV_QUERIES_PER_VIEW_MAX * expected,
+            "{what}: MV queries exceed the per-dirty-branch budget: {}",
+            fmt_snapshot(&d)
+        );
+        ensure!(
+            d.full_rebuilds == 0,
+            "{what}: whole-UNION rebuild: {}",
+            fmt_snapshot(&d)
+        );
+        leg.verify(&ctx, what).await?;
+    }
     leg.eng.stop().await?;
     Ok(())
 }

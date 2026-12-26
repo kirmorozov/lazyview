@@ -29,7 +29,9 @@ pub struct Statements {
 
 impl Statements {
     pub(crate) fn of(v: &ViewPlan) -> Statements {
-        if !v.is_incremental() {
+        // A synthetic UNION has no single flat SELECT for the ordinary lookup templates. Its
+        // branch plans carry their own statements; the synthetic plan only probes the whole UNION.
+        if v.branches.is_some() || !v.is_incremental() {
             return Statements::default();
         }
         Statements {

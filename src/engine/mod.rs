@@ -6,7 +6,7 @@
 //!   the background into shadow tables. Changes arriving meanwhile are buffered for it, applied
 //!   once the build finishes, and then the shadow is swapped in atomically (`RENAME TABLE`).
 
-use crate::accumulate::{UnitSet, ViewDirty};
+use crate::accumulate::{UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
@@ -37,6 +37,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 mod build;
+#[doc(hidden)]
+pub use build::seed_cache as seed_cache_for_test;
 mod catchup;
 pub(crate) mod connect;
 mod fence;
@@ -55,6 +57,7 @@ mod state;
 #[cfg(test)]
 mod statements;
 mod stream;
+mod union;
 // `pub(crate)` for two readers outside the engine, both of them about the same fact this file owns:
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
 pub(crate) mod sweep;
@@ -292,6 +295,12 @@ struct Lag {
     /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
     /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
     fed: lag::Unfolded,
+    /// UNION branch key debt for this target. Ordinary plans leave it empty; a branch-scoped
+    /// retry never turns it into an unscoped whole-view `all` debt.
+    branch_dirty: BTreeMap<usize, ViewDirty>,
+    /// Changes fed to a UNION target after its current claim started. These overlap `branch_dirty`
+    /// and are merged back only after the claim's keys are subtracted.
+    branch_posted: BTreeMap<usize, ViewDirty>,
 }
 
 /// What a round of the engine owed to a target it did not write to, handed over by
@@ -471,7 +480,18 @@ impl Next {
     /// in the new table before the table is swapped in, and from then on ([`Self::parked`]) the live
     /// version holds every change itself.
     fn images_floor(&self) -> Option<&Position> {
-        read::plain_lookups(&self.plan).nth(1)?;
+        // A synthetic UNION has no aliases of its own; its branches decide whether any lookup
+        // needs remembering. The ordinary path is unchanged.
+        let needs_lookback = read::plain_lookups(&self.plan).nth(1).is_some()
+            || self.plan.branches.as_ref().is_some_and(|union| {
+                union
+                    .plans
+                    .iter()
+                    .any(|p| read::plain_lookups(p).nth(1).is_some())
+            });
+        if !needs_lookback {
+            return None;
+        }
         let handed = self.catch.as_ref().and_then(|c| c.since.as_ref());
         let held = [self.since.as_ref(), handed, self.recent.floor()];
         held.into_iter().flatten().min()
@@ -770,6 +790,16 @@ enum RouteKind {
     Cascade(usize),
     /// Child of a cascade whose rows the cascade map keeps (plan cascade index).
     MapChild(usize),
+    /// One alias of UNION ALL branch `0`, alias `1`.
+    UnionAlias(usize, usize),
+    /// A Full branch `0`, reading table `1`: refresh just that branch.
+    UnionFull(usize, usize),
+    /// A Global branch `0`, alias `1`: recompute just that branch.
+    UnionGlobal(usize, usize),
+    /// Parent of cascade `1` in UNION ALL branch `0`: feed only that branch.
+    UnionCascade(usize, usize),
+    /// Child of cascade `1` in UNION ALL branch `0`: feed only that branch.
+    UnionMapChild(usize, usize),
 }
 
 /// A table's short-image guard (review C-02), built with its `RouteT`s and aligned with them.
@@ -1846,6 +1876,9 @@ struct Engine {
     /// attributed holder lines). A block is reprinted when what it names measurably changes (a holder
     /// appeared, vanished, or its bytes moved) or after a second, so `behind_for` keeps aging on screen.
     lag_holders_logged: (usize, usize, Instant),
+    /// [`Engine::feed_rows`]' per-route "blind" flags, reused from one rows event to the next so
+    /// the hot path allocates nothing once it has seen its longest route (guard R3).
+    feed_blind: Vec<bool>,
     /// Indexed by slot — one map per entry of [`Self::slots`], grown on the first claim of a
     /// slot — so a read on the scheduler path ([`Self::lag_schedules`]) takes `&str` and
     /// allocates nothing: the `(slot, String)` key it replaces had to hash an owned copy of the
@@ -2054,6 +2087,18 @@ struct Refreshed {
     looked_up: ViewDirty,
     /// A write of it may have reached a table ([`supervisor::Outcome::reached`]).
     reached: bool,
+    /// Resolved keys per UNION branch, before the ordinary aggregate result is folded. Shared so
+    /// several excluded targets do not each clone the branch's resolved set at this boundary.
+    branch_units: BTreeMap<usize, Arc<ViewDirty>>,
+    /// Exact key debt owed to a failed target, keyed by `(target, branch)`. A target failure never
+    /// turns this into a branch-wide delete; an allowed whole-branch cause stays in the branch buffer.
+    /// Incremental failures hold the failed batch only; the Arc is shared by targets that failed
+    /// the same batch.
+    branch_debt: BTreeMap<(String, usize), Arc<ViewDirty>>,
+    /// The failed unit chunk for each target, shared with the other targets of that chunk. `None`
+    /// means the target failed before a chunk was available (for example, its own rows did not
+    /// answer); whole-view results do not use this map.
+    failed_batches: BTreeMap<String, Arc<Option<UnitChunk>>>,
 }
 
 /// A live refresh between [`Engine::live_begin`] and [`Engine::live_end`].
@@ -2102,12 +2147,19 @@ struct LagRetry {
     plan: Arc<ViewPlan>,
     layout: Layout,
     dirty: ViewDirty,
-    /// The units the group owed when the retry claimed it (a snapshot of its `dirty`): the
-    /// retry writes exactly these, and a success clears only these from the group — a flush
-    /// may have added more to it while a detached retry ran (`note_refresh`, #214).
+    /// The units the group owed when the retry claimed it (a bounded snapshot of its `dirty`, at
+    /// most one `query_chunk`): the retry writes exactly these, and a success clears only these
+    /// from the group — a flush may have added more to it while a detached retry ran
+    /// (`note_refresh`, #214). There is no second full copy of the pending debt.
     claimed_units: UnitSet,
     claimed_partial: Vec<UnitSet>,
     claimed_all: bool,
+    /// Whether an ordinary claim left entries beyond this retry chunk. Such a claim must be
+    /// followed by another target-local retry; the unclaimed remainder is not handed to the live
+    /// buffer by the hot-source hand-back rule.
+    claim_capped: bool,
+    /// Branch-scoped claim snapshot for a UNION retry; empty for an ordinary plan.
+    claimed_branches: BTreeMap<usize, ViewDirty>,
     look: Lookback,
     kept: Option<Lag>,
     p: Option<Result<PendingRefresh>>,
@@ -2135,6 +2187,9 @@ struct PendingRefresh {
     rebuild: bool,
     /// Targets that failed before the run.
     failed: Vec<(String, anyhow::Error)>,
+    /// Whether this is one UNION branch. A failed incremental branch keeps its original buffer so
+    /// later chunks skipped for a failed target remain owed by the next healthy round.
+    branch: bool,
     /// Lookups done so far (the run adds its reads and writes).
     work: crate::stats::Work,
 }

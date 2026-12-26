@@ -22,8 +22,9 @@ use crate::otel;
 use crate::source::Cursor;
 use crate::supervisor::{self, Supervisor};
 use crate::target;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures_util::FutureExt;
+use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,6 +33,26 @@ use tracing::{debug, info, warn};
 /// Consecutive failed refreshes of a live view after which its state rows show the error (it is
 /// retried with backoff all the same, never re-planned or rebuilt).
 pub(super) const REFRESH_ERROR_SHOWN_AFTER: u32 = 3;
+
+/// Feeds the resolved UNION branches to targets that were excluded from this refresh.
+///
+/// The chunk size stays at this boundary, but resolved sets are handed whole: none of them is
+/// split back into the live version's branch buffer for the healthy targets to refresh again.
+pub(super) fn feed_union_refresh(
+    l: &mut Version,
+    r: &mut Refreshed,
+    lagging: &[String],
+    _chunk_size: usize,
+) {
+    for t in lagging {
+        let Some(g) = l.lag.get_mut(t) else {
+            continue;
+        };
+        for (branch, resolved) in &r.branch_units {
+            g.feed_union_resolved(*branch, resolved);
+        }
+    }
+}
 
 /// One view's op, run behind the engine's panic boundary: what it returned, or `Err` with what its
 /// panic said. The callers are the per-view ops of the flush ([`Engine::view_panic`]) — one view's
@@ -430,7 +451,7 @@ impl Engine {
         // images all still in place ([`sweep::admit_whole_read`], review R-2'1). A round that also
         // owes a rebuild is not a whole-read round: the rebuild is served by the streamed build, whose
         // bytes the BUILD budget bounds, and `dirty.all` on such a round is paid by the rebuild.
-        let owes_all = l.dirty.all && !l.dirty.rebuild;
+        let owes_all = l.dirty.all && l.plan.branches.is_none() && !l.dirty.rebuild;
         let dirty = l.dirty.take();
         // C-01 (#7), R1: this round IS the re-read a refused row image was answered with, so
         // the latch of every table it reads opens again: rows refused from here on are changes
@@ -776,6 +797,67 @@ impl Engine {
             return;
         };
         self.flush_wrote.push((i, targets.to_vec()));
+        if l.plan.branches.is_some() {
+            // UNION target debt is branch-scoped. Keep the ordinary lag map as the scheduler and
+            // target-exclusion mechanism, but store only branch-local keys in each entry.
+            let chunk_size = self.cfg.query_chunk.max(1);
+            for (t, e) in &r.failed {
+                if is_leader_hold(e) {
+                    debug!(view = %name, target = %t,
+                           "write held by the leadership lock: {e:#}; the branch is owed it");
+                } else if supervisor::is_target_lost(e) {
+                    note_target_write_err(&self.targets, &self.metrics, t, e);
+                    if let Some(x) = self.targets.get_mut(t) {
+                        x.outage.lost(s.def_id, e);
+                    }
+                } else {
+                    note_target_write_err(&self.targets, &self.metrics, t, e);
+                    warn!(view = %name, target = %t, "write failed: {e:#}; retrying the branch");
+                }
+                l.behind.remove(t.as_str());
+                let (failures, lock_waits, wait) = first_failure(e);
+                for ((debt_target, branch), debt) in &r.branch_debt {
+                    if debt_target != t {
+                        continue;
+                    }
+                    let g = l.lag.entry(t.clone()).or_insert(Lag {
+                        units: UnitSet::default(),
+                        partial: Vec::new(),
+                        all: false,
+                        since: floor.clone(),
+                        failures,
+                        lock_waits,
+                        retry_at: Instant::now() + wait,
+                        down: false,
+                        held_since: Instant::now(),
+                        last_try: false,
+                        shed: false,
+                        keys_shed: false,
+                        posted: UnitSet::default(),
+                        posted_partial: Vec::new(),
+                        posted_all: false,
+                        fed: Default::default(),
+                        branch_dirty: BTreeMap::new(),
+                        branch_posted: BTreeMap::new(),
+                    });
+                    g.feed_union_branch(*branch, debt.clone_keys_bounded(chunk_size), false);
+                    g.feed_union_branch(*branch, debt.clone_keys_bounded(chunk_size), true);
+                }
+            }
+            // A target already behind also owes what this round resolved (and wrote to every
+            // healthy target), by `hand_kept_keys`' rule for an ordinary view: the resolved branch
+            // set as its debt and as its #214 posted marks (`Lag::feed_union_resolved`). O(R) per
+            // lagging target for the R resolved entries, never a walk of its existing debt; the
+            // shared sets are only read here. Nothing goes back to the live buffer, so the healthy
+            // targets never refresh these keys again. A whole-branch read is owed as the branch's
+            // `all` flag, which the target's own retry pays with a branch-scoped streamed read.
+            feed_union_refresh(l, &mut r, lagging, chunk_size);
+            if !r.failed.is_empty() {
+                s.retry_at = Some(Instant::now() + connect_retry_delay(1));
+            }
+            s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
+            return;
+        }
         // Outside the replay window a target that did not answer is owed the keys it was asked for
         // (#811), which [`hand_kept_keys`] keeps for a target that answers for itself.
         if !replayed {
@@ -822,6 +904,8 @@ impl Engine {
                 posted_partial: Vec::new(),
                 posted_all: false,
                 fed: Default::default(),
+                branch_dirty: BTreeMap::new(),
+                branch_posted: BTreeMap::new(),
             });
         }
         // Owed-set accounting (#214, lv-super ruling 2026-11-22): every target this refresh
@@ -883,6 +967,8 @@ impl Engine {
                     posted_partial: Vec::new(),
                     posted_all: false,
                     fed: Default::default(),
+                    branch_dirty: BTreeMap::new(),
+                    branch_posted: BTreeMap::new(),
                 },
             );
         }
@@ -916,12 +1002,17 @@ impl Engine {
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.
+    ///
+    /// Cost (guard R3): one pass over the refresh's target/failure lists and, for a UNION round,
+    /// one merge of its branch buffers. Both are bounded by the plan-time target and analyzer-branch
+    /// lists, never by source rows or pending keys; dirty key/byte/pending totals are O(1) cached
+    /// reads. Error reporting and statistics do not add a per-event collection walk.
     pub(super) async fn live_end(&mut self, i: usize, st: LiveRefresh, r: Result<Refreshed>) {
         let LiveRefresh {
             plan,
             layout: _,
             name,
-            dirty,
+            mut dirty,
             targets,
             lagging,
             recent,
@@ -1022,6 +1113,11 @@ impl Engine {
                     .since
                     .clone()
                     .unwrap_or_else(|| self.boundary.to_position());
+                if plan.branches.is_some() {
+                    // Only branch buffers return here. The root tally/cache belong to the live
+                    // version and must not be merged a second time after a successful refresh.
+                    l.dirty.merge_branch_buffers(&mut dirty);
+                }
                 self.note_refresh(i, &name, r, &lagging, floor, &targets);
                 let s = &mut self.slots[i];
                 let Some(l) = s.live.as_mut() else {
@@ -1209,6 +1305,21 @@ impl Engine {
         since: Option<&Position>,
         hold_is_error: bool,
     ) -> Result<Refreshed> {
+        if plan.branches.is_some() {
+            return self
+                .refresh_union(
+                    i,
+                    plan,
+                    layout,
+                    dirty,
+                    targets,
+                    table,
+                    recent,
+                    since,
+                    hold_is_error,
+                )
+                .await;
+        }
         // A swept round can clear `all` before its unit writes. Remember the ask so an early
         // leadership hold puts it back with the rest of the batch.
         let was_all = dirty.all;
@@ -1252,6 +1363,8 @@ impl Engine {
             return finish_refresh(dirty, p, out, hold_is_error);
         }
         let mut failed: Vec<(String, anyhow::Error)> = Vec::new();
+        let mut failed_batches: BTreeMap<String, Arc<Option<UnitChunk>>> = BTreeMap::new();
+        let mut first_batch: Option<Arc<Option<UnitChunk>>> = None;
         let mut work = crate::stats::Work::default();
         // The unsupervised form of the whole-view read: `dirty.all` is exactly the two branches
         // below (a global view without it returns without reading), so this is the once-per-
@@ -1291,7 +1404,7 @@ impl Engine {
             let new = mv::prepare(layout, rows);
             Metrics::add(&self.metrics.units_refreshed, 1);
             for t in targets {
-                match self.apply_target(t, table, layout, None, &new).await {
+                match self.apply_target(t, table, layout, plan, None, &new).await {
                     Ok(a) => work.rows.applied(&a),
                     Err(e) => {
                         if hold_is_error && is_leader_hold(&e) {
@@ -1380,13 +1493,7 @@ impl Engine {
                     // unit path once the sweep ends, so a completion never drops it as "subsumed"
                     // (the chunks read the source at *their* time, not at this round's).
                     if let Some(l) = self.slots[i].live.as_mut() {
-                        let rest = std::mem::replace(
-                            dirty,
-                            ViewDirty {
-                                rebuild: dirty.rebuild,
-                                ..Default::default()
-                            },
-                        );
+                        let rest = dirty.take_and_clear();
                         l.dirty.merge(rest);
                     }
                     return Ok(Refreshed {
@@ -1440,7 +1547,7 @@ impl Engine {
                 let new = mv::prepare(layout, rows);
                 Metrics::add(&self.metrics.units_refreshed, 1);
                 for t in targets {
-                    match self.apply_target(t, table, layout, None, &new).await {
+                    match self.apply_target(t, table, layout, plan, None, &new).await {
                         Ok(a) => work.rows.applied(&a),
                         Err(e) => {
                             if hold_is_error && is_leader_hold(&e) {
@@ -1451,13 +1558,8 @@ impl Engine {
                         }
                     }
                 }
-                let n = dirty.images.len();
                 let rebuild = dirty.rebuild;
-                *dirty = ViewDirty {
-                    images: vec![KeySet::default(); n],
-                    rebuild,
-                    ..Default::default()
-                };
+                dirty.reset_after_whole_refresh(rebuild);
                 // The whole read that the sweep could not serve: one answered whole-view ask.
                 self.slots[i].stats.whole_read();
                 return Ok(Refreshed {
@@ -1533,6 +1635,12 @@ impl Engine {
             );
         }
         for chunk in chunks {
+            // Share the batch itself, not a copy of its keys, with every target that can fail it.
+            let chunk = Arc::new(Some(chunk));
+            let chunk_ref = chunk.as_ref().as_ref();
+            if first_batch.is_none() {
+                first_batch = Some(chunk.clone());
+            }
             self.metrics.beat();
             // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:write` hook: one chunk of this view's rows, on
             // the inline (unsupervised) write loop. Its `skip` is what makes the round half-written
@@ -1548,7 +1656,7 @@ impl Engine {
             let fresh = self.caps.fresh_snapshot;
             let rows = self
                 .src
-                .read_source(plan, layout, Some(&chunk), &self.metrics, fresh)
+                .read_source(plan, layout, chunk_ref, &self.metrics, fresh)
                 .await?;
             work.source_queries += 1;
             // One conversion per chunk, shared by the chunk's targets (see `mv::apply_prepared`).
@@ -1558,7 +1666,7 @@ impl Engine {
                     continue;
                 }
                 match self
-                    .apply_target(t, table, layout, Some(&chunk), &new)
+                    .apply_target(t, table, layout, plan, chunk_ref, &new)
                     .await
                 {
                     Ok(a) => work.rows.applied(&a),
@@ -1568,11 +1676,31 @@ impl Engine {
                             return Err(e);
                         }
                         failed.push((t.clone(), e));
+                        failed_batches
+                            .entry(t.clone())
+                            .or_insert_with(|| chunk.clone());
                     }
                 }
             }
         }
-        let looked_up = take_looked_up(dirty, rebuild);
+        if let Some(batch) = &first_batch {
+            // A target that failed before its first write still gets the first batch as its
+            // bounded debt; the retained branch buffer covers any later skipped chunks.
+            for (target, _) in &failed {
+                failed_batches
+                    .entry(target.clone())
+                    .or_insert_with(|| batch.clone());
+            }
+        }
+        let looked_up = if plan.branch.is_some() && !failed.is_empty() {
+            // Keep the branch's original buffer when an incremental target failed. Chunks after
+            // the failed one were skipped for that target; leaving them in the live branch buffer
+            // makes the next healthy round feed them to the lagging target, while `branch_debt`
+            // itself remains exactly the failed batch. No whole-branch clone is needed.
+            ViewDirty::default()
+        } else {
+            take_looked_up(dirty, rebuild)
+        };
         Ok(Refreshed {
             units,
             partial,
@@ -1581,10 +1709,12 @@ impl Engine {
             // refreshed here, in the same round, so nothing of the view waits for a later wake-up.
             all: swept,
             failed,
+            failed_batches,
             work,
             looked_up,
             // Not told apart here: a key looked up twice costs a lookup.
             reached: true,
+            ..Default::default()
         })
     }
 
@@ -1611,9 +1741,13 @@ impl Engine {
         since: Option<&Position>,
         detached: bool,
     ) -> Result<PendingRefresh> {
+        if plan.branches.is_some() {
+            bail!("internal: a UNION ALL refresh must go through refresh_union")
+        }
         let mut p = PendingRefresh {
             global: matches!(plan.mode, Mode::Global),
             rebuild: dirty.rebuild,
+            branch: plan.branch.is_some(),
             ..Default::default()
         };
         if p.global {
@@ -1884,7 +2018,7 @@ impl Engine {
                 }
             }
         }
-        self.lag_service().await;
+        Box::pin(self.lag_service()).await;
     }
 
     /// One view's part of a supervised flush round up to the point its run is dispatched: what
@@ -1898,6 +2032,35 @@ impl Engine {
         // the same place in [`Engine::refresh_live`], and the counters are the view's per-op ones,
         // so a run arms one of the two.
         self.test_panic(i, crate::config::TestPanicOp::Refresh);
+        if st.plan.branches.is_some() {
+            // UNION branches are run by refresh_union, which prepares and runs each branch
+            // with its own plan and layout. Do not hand the synthetic plan to the ordinary
+            // supervisor job builder. This whole per-view operation stays inside prepare_round's
+            // panic boundary, just as the ordinary prepare does.
+            let mut span = self.otel_refresh_span(i, &st);
+            let r = self
+                .refresh(
+                    i,
+                    &st.plan,
+                    &st.layout,
+                    &mut st.dirty,
+                    &st.targets,
+                    &st.name,
+                    &mut st.recent,
+                    st.since.as_ref(),
+                    true,
+                )
+                .await;
+            if let Some(s) = span.as_mut() {
+                match &r {
+                    Ok(x) if x.failed.is_empty() => s.ok(),
+                    Ok(_) => s.fail("target"),
+                    Err(_) => s.fail("refresh"),
+                }
+            }
+            self.live_end(i, st, r).await;
+            return None;
+        }
         let p = self
             .prepare_refresh(
                 &st.plan,
@@ -1920,6 +2083,7 @@ impl Engine {
         t: &str,
         table: &str,
         layout: &Layout,
+        plan: &ViewPlan,
         chunk: Option<&UnitChunk>,
         new: &mv::Prepared,
     ) -> Result<mv::Applied> {
@@ -1978,7 +2142,7 @@ impl Engine {
             .expect("target_conn filled the write settings with the connection");
         let r = match tokio::time::timeout(
             timeout,
-            mv::apply_prepared_on(c, &ts, table, layout, chunk, new, &w, &metrics, gate),
+            mv::apply_prepared_on(c, &ts, table, layout, plan, chunk, new, &w, &metrics, gate),
         )
         .await
         {
@@ -2080,6 +2244,14 @@ pub(super) fn finish_refresh(
         }
     }
     failed.extend(out.failed);
+    let mut failed_batches = out.failed_batches;
+    if let Some(batch) = out.first_batch {
+        for (target, _) in &failed {
+            failed_batches
+                .entry(target.clone())
+                .or_insert_with(|| batch.clone());
+        }
+    }
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
     work.rows = out.rows;
@@ -2098,12 +2270,7 @@ pub(super) fn finish_refresh(
         // The whole-view read and apply of the run covered every buffered unit, so the
         // buffer clears with it (a failed target is retried as a whole refresh by
         // `retry_lag`); a pending rebuild survives, as on the unit path.
-        let n = dirty.images.len();
-        *dirty = ViewDirty {
-            images: vec![KeySet::default(); n],
-            rebuild: p.rebuild,
-            ..Default::default()
-        };
+        dirty.reset_after_whole_refresh(p.rebuild);
         return Ok(Refreshed {
             units: UnitSet::default(),
             partial: Vec::new(),
@@ -2113,15 +2280,23 @@ pub(super) fn finish_refresh(
             ..Default::default()
         });
     }
-    let looked_up = take_looked_up(dirty, p.rebuild);
+    let looked_up = if p.branch && !failed.is_empty() {
+        // As in the unsupervised branch path, retain the original branch buffer for chunks that
+        // were skipped after this target failed. The target's own debt is still only its batch.
+        ViewDirty::default()
+    } else {
+        take_looked_up(dirty, p.rebuild)
+    };
     Ok(Refreshed {
         units: p.units.unwrap_or_default(),
         partial: p.partial,
         all: false,
         failed,
+        failed_batches,
         work,
         looked_up,
         reached: out.reached,
+        ..Default::default()
     })
 }
 
@@ -2129,18 +2304,15 @@ pub(super) fn finish_refresh(
 /// refresh looked up in the materialized rows: they move, nothing is copied.
 fn take_looked_up(dirty: &mut ViewDirty, rebuild: bool) -> ViewDirty {
     let n = dirty.images.len();
-    let done = std::mem::replace(
-        dirty,
-        ViewDirty {
-            images: vec![KeySet::default(); n],
-            rebuild,
-            ..Default::default()
-        },
-    );
-    ViewDirty {
+    let done = dirty.take_and_clear();
+    dirty.images = vec![KeySet::default(); n];
+    dirty.rebuild = rebuild;
+    let mut looked_up = ViewDirty {
         images: done.images,
         marks: done.marks,
         name_pending: done.name_pending,
         ..Default::default()
-    }
+    };
+    looked_up.rebalance();
+    looked_up
 }

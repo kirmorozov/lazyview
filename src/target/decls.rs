@@ -2338,6 +2338,7 @@ mod tests {
             key_budget: MY_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -3376,6 +3377,7 @@ mod tests {
             let (d, _) = plan_pk("orders", Some(&pk(Some("pk_orders"), cols)), &l);
             Layout {
                 decl_pk: d,
+                union: None,
                 ..l.clone()
             }
         };
@@ -3437,6 +3439,7 @@ mod tests {
         let (d, _) = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &l);
         let l = Layout {
             decl_pk: d,
+            union: None,
             ..l.clone()
         };
         let mut u = decl("u_key", &["id", "shop"]);

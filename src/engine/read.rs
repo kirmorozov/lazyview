@@ -1,5 +1,5 @@
 //! the read endpoint: the barrier, the position a read must see, and the lookups a refresh asks it.
-use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{self, KeySet, MarkSet, NamePendingSet, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
@@ -438,7 +438,7 @@ impl Engine {
         &mut self,
         plan: &ViewPlan,
         layout: &Layout,
-        (marks, holds): (&[(usize, Datum)], &[(usize, Datum)]),
+        (marks, holds): (&MarkSet, &MarkSet),
         (targets, table): (&[String], &str),
         units: &mut UnitSet,
     ) -> Result<()> {
@@ -457,7 +457,7 @@ impl Engine {
         &mut self,
         plan: &ViewPlan,
         layout: &Layout,
-        pending: &[(usize, Key)],
+        pending: &NamePendingSet,
         (targets, table): (&[String], &str),
         units: &mut UnitSet,
     ) -> Result<()> {
@@ -906,13 +906,13 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
             Some(Err(why)) => {
                 warn!(view = %plan.name, table = %t.name, reason = %why,
                     "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
-                dirty.derive[site].clear();
+                dirty.clear_derive(site);
                 dirty.rebuild = true;
                 continue;
             }
         };
         let per = (MAX_FILTER_PARAMS / d.cols.len().max(1)).clamp(1, r.query_chunk());
-        let set = std::mem::take(&mut dirty.derive[site]);
+        let set = dirty.take_derive_set(site);
         let mut it = set.into_iter();
         let mut chunk = Vec::with_capacity(per);
         while fill_key_chunk(&mut it, &mut chunk, per) {
@@ -921,8 +921,8 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                 Ok(out) => out,
                 Err(e) => {
                     // Put the current chunk and everything not visited back for the retry.
-                    dirty.derive[site].extend(chunk);
-                    dirty.derive[site].extend(it);
+                    dirty.extend_derive_iter(site, chunk);
+                    dirty.extend_derive_iter(site, it);
                     return Err(e.context(format!(
                         "computing the generated values of `{}` for view `{}`",
                         t.name, plan.name
@@ -933,13 +933,10 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                 let key: Key = row.unwrap().into_iter().map(Datum::from_value).collect();
                 match sink {
                     accumulate::DeriveSink::Units => {
-                        dirty.units.insert(key);
+                        dirty.insert_unit(key);
                     }
                     accumulate::DeriveSink::Images(a) => {
-                        if dirty.images.len() <= a {
-                            dirty.images.resize(plan.aliases.len(), KeySet::default());
-                        }
-                        dirty.images[a].insert(key);
+                        dirty.insert_image(a, key);
                     }
                 }
             }
@@ -955,7 +952,7 @@ pub(super) async fn presence_lookups<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
     layout: &Layout,
-    (marks, holds): (&[(usize, Datum)], &[(usize, Datum)]),
+    (marks, holds): (&MarkSet, &MarkSet),
     (targets, table): (&[String], &str),
     units: &mut UnitSet,
 ) -> Result<()> {
@@ -989,7 +986,7 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
     metrics: &Metrics,
     plan: &ViewPlan,
     layout: &Layout,
-    pending: &[(usize, Key)],
+    pending: &NamePendingSet,
     (targets, table): (&[String], &str),
     units: &mut UnitSet,
 ) -> Result<()> {
@@ -1106,7 +1103,7 @@ pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<mysql_async::
 /// possible replay window, the task's own sessions outside one).
 pub(super) fn name_lookup_chunks<'a>(
     plan: &'a ViewPlan,
-    pending: &[(usize, Key)],
+    pending: &NamePendingSet,
     query_chunk: usize,
 ) -> Vec<(UnitChunk, &'a [String])> {
     // Group by route so a flush with many windows pays one chunked read per route, not per key.

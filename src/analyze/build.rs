@@ -3,15 +3,69 @@ use super::{columns::*, expr::*, follow::Statements, parse::*, plan::*, routes::
 use crate::analyzer::and_all;
 use crate::dialect::text;
 
-/// Plans a definition: the query analyzer resolves CTEs, derived tables and subqueries and
-/// normalizes them into flat blocks it plans with [`plan_block`] (see `crate::analyzer`).
-/// `tables` must contain metadata for every table [`referenced_tables`] lists.
-pub fn plan(
+/// The legacy analyzer planning path. It remains the fallback for definitions for which the
+/// engine cannot build branch plans, and for the analyzer's own differential tests.
+fn plan_legacy(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
     crate::analyzer::plan(def, default_schema, tables)
+}
+
+/// Plans a definition for the engine. Ordinary definitions keep the existing analyzer path;
+/// a UNION ALL chain asks the analyzer for its branch plans and wraps them in one synthetic
+/// plan. The synthetic plan's ordinary fields come from the old Full plan so catalog dependence,
+/// naming and state reporting keep their existing shape.
+pub fn plan(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
+    plan_engine(def, default_schema, tables)
+}
+
+/// The engine's planning entry point. This is kept as a named entry point for callers that want
+/// to make the engine choice explicit; [`plan`] is the same operation.
+pub fn plan_engine(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
+    if !matches!(def.query.body.as_ref(), SetExpr::SetOperation { .. }) {
+        return plan_legacy(def, default_schema, tables);
+    }
+    let outcome = match crate::analyzer::analyze(
+        def,
+        default_schema,
+        tables,
+        &crate::analyzer::Options {
+            branch_plans: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(outcome) => outcome,
+        // An unsupported set operation is still a Full view, not a definition that fails to
+        // plan. Ask the legacy planner for its established reason and diagnostics.
+        Err(_) => return plan_legacy(def, default_schema, tables),
+    };
+    match outcome {
+        crate::analyzer::Outcome::Branches(branches) => {
+            let mut base = plan_legacy(def, default_schema, tables)?;
+            base.mode = Mode::Spj;
+            base.branches = Some(crate::analyze::UnionBranches {
+                probe_sql: branches.probe_sql,
+                plans: branches.plans,
+            });
+            base.branch = None;
+            Ok(base)
+        }
+        // OTHER set operations and UNION ALL branches that cannot be planned keep the legacy
+        // result. In particular, do not let the branch-enabled analyzer rewrite their plan.
+        crate::analyzer::Outcome::Plan(_) | crate::analyzer::Outcome::NeedsInternal(_) => {
+            plan_legacy(def, default_schema, tables)
+        }
+    }
 }
 
 /// The block planner: plans one flat block (no CTE references or derived tables left).
@@ -114,6 +168,8 @@ fn plan_block_impl(
         lookup_where: None,
         semis: Vec::new(),
         sql: Statements::default(),
+        branches: None,
+        branch: None,
         alias_filters: Vec::new(),
         partial: PartialUnits::default(),
         presence: Vec::new(),
@@ -1178,6 +1234,8 @@ fn plan_block_impl(
         unit_refs: unit_refs_cols,
         has_explicit_collate,
         sql: Statements::default(),
+        branches: None,
+        branch: None,
     };
     plan.sql = Statements::of(&plan);
     Ok(plan)

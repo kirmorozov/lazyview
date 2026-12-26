@@ -134,6 +134,7 @@ async fn probe(
         key_budget: 3072,
         declared_unique: Vec::new(),
         decl_pk: None,
+        union: None,
     })
 }
 

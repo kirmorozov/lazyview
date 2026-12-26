@@ -32,8 +32,8 @@ use crate::source::pgtext::{
     bit_cell, bytes, float_cell, int_cell, parse_bytea, parse_date_text, parse_time_text,
 };
 use crate::target::{
-    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, KeyPart,
-    KeyPlan, Kind, MvFilter, RowIndex, MARKER_PREFIX, PG_KEY_BYTES,
+    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, union_unit_indexes,
+    unit_index, KeyPart, KeyPlan, Kind, MvFilter, RowIndex, MARKER_PREFIX, PG_KEY_BYTES,
 };
 
 mod connect;
@@ -230,6 +230,16 @@ fn filter_bind(
     types: &[&MvCol],
     first: usize,
 ) -> (String, Vec<Option<String>>) {
+    if let UnitChunk::Branch(branch, inner) = chunk {
+        let (filter, params) = match inner {
+            Some(inner) => filter_bind(inner, cols, _kinds, types, first),
+            None => ("TRUE".to_string(), Vec::new()),
+        };
+        return (
+            format!("({filter}) AND ({} = {branch})", quote_ident("_lv_branch")),
+            params,
+        );
+    }
     if let UnitChunk::Partial(at, c) = chunk {
         // Only these positions are constrained (`src/accumulate.rs:241-248`); the callers pass one
         // column per position, so the two lists stay parallel here.
@@ -324,7 +334,7 @@ fn filter_bind(
             }
             parts
         }
-        UnitChunk::Partial(..) => unreachable!("rendered above"),
+        UnitChunk::Partial(..) | UnitChunk::Branch(..) => unreachable!("rendered above"),
     };
     (or_join(parts), params)
 }
@@ -1616,7 +1626,9 @@ pub(crate) fn create_table_sql(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let null = if primary && layout.unit_pos.contains(&i) {
+            let null = if (primary && layout.unit_pos.contains(&i))
+                || crate::mv::union_branch_col(layout) == Some(i)
+            {
                 " NOT NULL"
             } else {
                 " NULL"
@@ -1632,24 +1644,36 @@ pub(crate) fn create_table_sql(
     if let Some(RowIndex::Unique(parts)) = &row {
         batch.push(create_index(table, &t, "lv_row", parts, true));
     }
-    match &unit {
-        Some((true, parts)) => defs.push(format!("PRIMARY KEY ({parts})")),
-        Some((false, parts)) => batch.push(create_index(table, &t, "lv_unit", parts, false)),
-        None => {}
-    }
-    for (name, parts) in lineage_indexes(layout, &plan)
-        .into_iter()
-        .chain(partial_indexes(layout, &plan))
-    {
-        // The planner names them `_lv_a<k>` / `_lv_p<k>`; here the table's name goes in front,
-        // because a PostgreSQL index name is schema-wide (D7).
-        batch.push(create_index(
-            table,
-            &t,
-            name.trim_start_matches('_'),
-            &parts,
-            false,
-        ));
+    if crate::mv::union_branch_col(layout).is_some() {
+        for (name, parts) in union_unit_indexes(layout, &plan) {
+            batch.push(create_index(
+                table,
+                &t,
+                name.trim_start_matches('_'),
+                &parts,
+                false,
+            ));
+        }
+    } else {
+        match &unit {
+            Some((true, parts)) => defs.push(format!("PRIMARY KEY ({parts})")),
+            Some((false, parts)) => batch.push(create_index(table, &t, "lv_unit", parts, false)),
+            None => {}
+        }
+        for (name, parts) in lineage_indexes(layout, &plan)
+            .into_iter()
+            .chain(partial_indexes(layout, &plan))
+        {
+            // The planner names them `_lv_a<k>` / `_lv_p<k>`; here the table's name goes in front,
+            // because a PostgreSQL index name is schema-wide (D7).
+            batch.push(create_index(
+                table,
+                &t,
+                name.trim_start_matches('_'),
+                &parts,
+                false,
+            ));
+        }
     }
     let mut sql = format!("CREATE TABLE {t} (\n  {}\n);", defs.join(",\n  "));
     for statement in batch {
@@ -3806,6 +3830,7 @@ mod tests {
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -4927,6 +4952,7 @@ mod live {
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -5381,6 +5407,7 @@ mod live {
                     pos: vec![1],
                 }],
                 decl_pk: None,
+                union: None,
             };
             for t in ["wd", "we"] {
                 db.exec(&[
@@ -5808,6 +5835,7 @@ mod live {
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
                 decl_pk: None,
+                union: None,
             };
             db.exec(&[&create_table_sql(&keyed, &s, "wk", None)])
                 .await
@@ -5971,6 +5999,7 @@ mod live {
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
                 decl_pk: None,
+                union: None,
             };
             db.exec(&[
                 &create_table_sql(&read, &s, "wr", None),

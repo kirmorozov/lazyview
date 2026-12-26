@@ -220,6 +220,7 @@ fn keyed_layout() -> Layout {
         key_budget: PG_KEY_BYTES,
         declared_unique: Vec::new(),
         decl_pk: None,
+        union: None,
     }
 }
 

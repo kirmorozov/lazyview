@@ -4231,7 +4231,7 @@ jobs:
           # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_HEALTH_ADDR: "off"
-        # --color never: the greps below read these files as plain text. --exact with the six names:
+        # --color never: the greps below read these files as plain text. --exact with the nine names:
         # only this suite's budget cases run, so no other test of the binary can put a line into the
         # files the step reads. The run writes stdout and stderr to SEPARATE files, never a merged
         # 2>&1 tee — the reason is the one the throughput step above gives: libtest prints the
@@ -4257,6 +4257,9 @@ jobs:
             efficiency_output_neutral_updates_write_nothing \
             efficiency_big_transaction \
             efficiency_full_refresh_cadence \
+            efficiency_union_all_branch_exact \
+            efficiency_union_all_branch_cost \
+            efficiency_union_all_equivalent_shapes \
             >"$log" 2>"$eff" || rc=$?
           cat "$log" "$eff"   # the step's console output: both streams, one after the other
           # Required by name, the gate of the XA and throughput steps above: REQUIRE_PG plus STRICT
@@ -4272,7 +4275,10 @@ jobs:
                    efficiency_one_row_fans_out_once_per_view \
                    efficiency_output_neutral_updates_write_nothing \
                    efficiency_big_transaction \
-                   efficiency_full_refresh_cadence; do
+                   efficiency_full_refresh_cadence \
+                   efficiency_union_all_branch_exact \
+                   efficiency_union_all_branch_cost \
+                   efficiency_union_all_equivalent_shapes; do
             grep -qF "SKIP $t:" "$log" "$eff" \
               && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=efficiency_ must fail, not skip (see $log, $eff)"; exit 1; }
             grep -q "^test $t \.\.\. ok\$" "$log" \
@@ -4280,8 +4286,8 @@ jobs:
           done
           # The libtest summary beside the by-name greps: every case passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
-          grep -q 'test result: ok\. 6 passed; 0 failed; 0 ignored' "$log" \
-            || { echo "::error::the budget cases of this step did not all pass (no 'test result: ok. 6 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+          grep -q 'test result: ok\. 9 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the budget cases of this step did not all pass (no 'test result: ok. 9 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
           # server. Zero means the target was never there; fewer than the names above means the
           # case measured its budgets against its MySQL leg alone — the vacuous green the P4 finding
@@ -4292,7 +4298,7 @@ jobs:
             printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$legs"
           echo "efficiency (postgres target): ${n} PostgreSQL leg(s) executed"
-          [ "$n" -eq 6 ] || { echo "::error::efficiency (postgres target): ${n} PG-LEG line(s), not one per case of this step (LAZYVIEW_TEST_PG_DSNS lost?) (see $eff)"; exit 1; }
+          [ "$n" -eq 9 ] || { echo "::error::efficiency (postgres target): ${n} PG-LEG line(s), not one per case of this step (LAZYVIEW_TEST_PG_DSNS lost?) (see $eff)"; exit 1; }
           exit "$rc"
       # pg-parity inventory row 9 (V2, 2026-12-14): the supervisor's own suite with the views on a
       # PostgreSQL target, for real. Before row 9 nothing in tests/supervisor.rs named a PostgreSQL

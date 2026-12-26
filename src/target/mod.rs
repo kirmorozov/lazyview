@@ -1195,6 +1195,39 @@ pub(crate) fn fit_key_prefixed(cols: &[(&MvCol, KeyPart)], plan: &KeyPlan) -> Op
     Some(parts.join(", "))
 }
 
+/// One non-unique `(_lv_branch, branch-unit...)` index per UNION ALL branch. The common layout
+/// has no single unit list, so the ordinary `unit_index` is not used for this shape.
+pub(crate) fn union_unit_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String, String)> {
+    let Some(branch_col) = crate::mv::union_branch_col(layout) else {
+        return Vec::new();
+    };
+    crate::mv::union_branches(layout)
+        .into_iter()
+        .filter_map(|branch| {
+            let mut parts = vec![(
+                &layout.cols[branch_col],
+                plan.part(&layout.cols[branch_col]),
+            )];
+            for p in crate::mv::union_unit_positions(layout, branch) {
+                if parts.len() >= MAX_KEY_PARTS {
+                    break;
+                }
+                let part = plan.part(&layout.cols[p]);
+                if part == KeyPart::None {
+                    break;
+                }
+                parts.push((&layout.cols[p], part));
+            }
+            // A JSON or over-wide unit must not remove the branch index itself. Try the longest
+            // indexable prefix first, then the `_lv_branch`-only fallback.
+            (1..=parts.len()).rev().find_map(|n| {
+                fit_key_prefixed(&parts[..n], plan)
+                    .map(|parts| (format!("_lv_unit_b{branch}"), parts))
+            })
+        })
+        .collect()
+}
+
 /// The unit index as `(primary, key parts)`: the PRIMARY KEY when the unit is unique and its
 /// columns fit the plan, otherwise a non-unique index over as many leading unit columns as fit
 /// (long strings as prefixes, which only the MySQL family has). None when not even the first unit
@@ -1206,6 +1239,9 @@ pub(crate) fn fit_key_prefixed(cols: &[(&MvCol, KeyPart)], plan: &KeyPlan) -> Op
 /// everything that renders the key — [`row_index`] here, `row_index_name` and the inline
 /// `PRIMARY KEY (...)` of both families' `create_table_sql` — follows it.
 pub(crate) fn unit_index(layout: &Layout, plan: &KeyPlan) -> Option<(bool, String)> {
+    if crate::mv::union_branch_col(layout).is_some() {
+        return None;
+    }
     let parts: Vec<(&MvCol, KeyPart)> = layout
         .unit_pos
         .iter()
@@ -1428,11 +1464,61 @@ mod tests {
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
             decl_pk: None,
+            union: None,
         };
         let plan = KeyPlan::for_layout(&layout, Kind::Mysql);
         assert_eq!(plan.widths, Kind::Postgres);
         assert_eq!(plan.dialect, Kind::Mysql);
         assert_eq!(plan.budget, PG_KEY_BYTES);
+    }
+
+    #[test]
+    fn union_branches_have_scoped_indexes_and_a_non_null_branch_column() {
+        let col = |name: &str, column_type: &str| crate::mv::MvCol {
+            name: name.into(),
+            src_name: name.into(),
+            column_type: column_type.into(),
+            data_type: column_type.split('(').next().unwrap().into(),
+            charset: None,
+            collation: None,
+            nullable: false,
+        };
+        let mut branch = col("_lv_branch", "tinyint unsigned");
+        branch.data_type = "tinyint".into();
+        let layout = Layout {
+            cols: vec![col("id", "int"), branch],
+            n_visible: 1,
+            hidden: Vec::new(),
+            unit_pos: Vec::new(),
+            primary: false,
+            lineage: Vec::new(),
+            epoch: Vec::new(),
+            reads: Default::default(),
+            identity: Vec::new(),
+            partial: Vec::new(),
+            key_budget: MY_KEY_BYTES,
+            declared_unique: Vec::new(),
+            decl_pk: None,
+            union: Some(crate::mv::UnionLayout {
+                branch_col: 1,
+                branch_count: 2,
+                columns: Vec::new(),
+            }),
+        };
+        let indexes = union_unit_indexes(&layout, &KeyPlan::for_layout(&layout, Kind::Mysql));
+        assert_eq!(
+            indexes.len(),
+            2,
+            "every branch needs an index, even without units"
+        );
+        assert!(indexes.iter().all(|(_, parts)| parts == "`_lv_branch`"));
+        let mysql = layout.create_sql(Kind::Mysql, "db", "v");
+        assert!(
+            mysql.contains("`_lv_branch` tinyint unsigned NOT NULL"),
+            "{mysql}"
+        );
+        let pg = layout.create_sql(Kind::Postgres, "db", "v");
+        assert!(pg.contains("\"_lv_branch\" smallint NOT NULL"), "{pg}");
     }
 
     /// E11 (c): a declared key the engine's own key budget cannot hold is refused *before* anything is
@@ -1484,6 +1570,7 @@ mod tests {
                 key_budget: budget,
                 declared_unique: Vec::new(),
                 decl_pk: None,
+                union: None,
             };
             (KeyPlan::for_layout(&layout, Kind::Mysql), layout)
         };
@@ -1642,6 +1729,7 @@ mod tests {
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
                 decl_pk: None,
+                union: None,
             };
             let plan = KeyPlan::for_layout(&layout, Kind::Postgres);
             let parts: Vec<(&MvCol, KeyPart)> =

@@ -619,6 +619,8 @@ impl Engine {
         )
     }
 
+    /// Cost (guard R3): one cached total read per live slot, bounded by the configured view list;
+    /// no dirty collection is walked. Each `ViewDirty::key_count` is an atomic load.
     pub(super) fn key_count(&self) -> usize {
         self.slots
             .iter()

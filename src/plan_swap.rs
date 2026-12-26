@@ -89,7 +89,16 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         // The text of what is compared here.
         unit_exprs: _,
         sql: _,
+        branches: _,
+        branch: _,
     } = old;
+    if old.branches.is_some()
+        || new.branches.is_some()
+        || old.branch.is_some()
+        || new.branch.is_some()
+    {
+        return Err("UNION ALL branch plans require an online rebuild".into());
+    }
     eq("server family", family, &new.family)?;
     eq("schema", schema, &new.schema)?;
     eq("name", name, &new.name)?;

@@ -1193,7 +1193,7 @@ impl Engine {
         let catch_up = !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty();
         if catch_up {
             let pending: Vec<String> = n.targets.clone();
-            if self.sup.is_some() {
+            if self.sup.is_some() && n.plan.branches.is_none() {
                 // N-03 (review work list #9): the apply goes to a task of its own, the way the
                 // build and the swap already did. It owns the buffer, the lookback and the
                 // layout, dials its own source and target sessions, and reports on the build
@@ -2568,11 +2568,16 @@ pub(super) async fn prepare_target(
 /// cascade after this read is in the binlog this version replays, so none falls between the
 /// two reads. Plain reads, no transaction: the caller reads the binlog position AFTER the seed,
 /// so the gap window covers every change the seed may have seen (replay re-derives the rest).
-pub(super) async fn seed_cache(
+pub async fn seed_cache(
     conn: &mut Conn,
     plan: &ViewPlan,
     skipped: &mut Vec<bool>,
 ) -> Result<cascade::Cache> {
+    if plan.branches.is_some() {
+        // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+        // cache shared by differently shaped branch plans.
+        return Ok(cascade::Cache::default());
+    }
     let mut cache = cascade::Cache::default();
     // The byte budget (R-01, budget PR M4): the seed read keeps rows only while they fit it,
     // cumulatively over the routes, so a build of a view over a huge child table cannot fill
@@ -2902,13 +2907,19 @@ pub(super) async fn build_task(
             }
         }
         let mut seed_gap = Vec::new();
-        let cache = on_source(
-            &src_peer,
-            every,
-            m,
-            seed_cache(&mut src, &plan, &mut seed_gap),
-        )
-        .await?;
+        let cache = if plan.branches.is_some() {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+            // cache shared by differently shaped branch plans.
+            cascade::Cache::default()
+        } else {
+            on_source(
+                &src_peer,
+                every,
+                m,
+                seed_cache(&mut src, &plan, &mut seed_gap),
+            )
+            .await?
+        };
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -2949,18 +2960,34 @@ pub(super) async fn build_task(
                     kind: spec.kind,
                 });
             }
-            let filled = mv::fill(
-                &mut src,
-                &src_peer,
-                &layout,
-                &mut bt,
-                &name,
-                batch.0,
-                target_timeout,
-                &metrics,
-                &hold,
-            )
-            .await?;
+            let filled = if plan.branches.is_some() {
+                mv::fill_union(
+                    &mut src,
+                    &src_peer,
+                    &plan,
+                    &layout,
+                    &mut bt,
+                    &name,
+                    batch.0,
+                    target_timeout,
+                    &metrics,
+                    &hold,
+                )
+                .await?
+            } else {
+                mv::fill(
+                    &mut src,
+                    &src_peer,
+                    &layout,
+                    &mut bt,
+                    &name,
+                    batch.0,
+                    target_timeout,
+                    &metrics,
+                    &hold,
+                )
+                .await?
+            };
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
             // #278 (D6, owner 2026-12-01): the declared indexes are built on the filled shadow
@@ -3517,7 +3544,7 @@ pub(super) mod tests {
 
         let mut l = live(&p, false, Some(pos("binlog.000002", 7)));
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         l.take_back(owed, Some(at.clone()));
         assert_eq!(
             l.since,
@@ -3525,7 +3552,7 @@ pub(super) mod tests {
             "the version's older position stands: it is owed something even earlier"
         );
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         let mut l = live(&p, false, Some(at.clone()));
         l.take_back(owed, Some(pos("binlog.000001", 5)));
         assert_eq!(
@@ -3631,10 +3658,10 @@ pub(super) mod tests {
         // 5:500. The reader fed that change to BOTH versions — `rebuild_routes` gives a table's rows to
         // the live version and to the one in flight — which is the premise the abandonment leans on.
         let mut l = live(&p, false, Some(owed.clone()));
-        l.dirty.units.insert_int(7);
+        l.dirty.insert_unit_int(7);
         let mut n = next(&p, pos("binlog.000006", 600), Some(owed.clone()));
         n.generation = 41;
-        n.dirty.units.insert_int(7);
+        n.dirty.insert_unit_int(7);
         let mut slots = [slot(Some(l), Some(n))];
 
         // The source DDL's re-plan, as `replan_slot(freeze)` + `start_next` leave the slot: the live

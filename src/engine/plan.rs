@@ -45,11 +45,28 @@ pub(super) fn columns_changed<'a, R: accumulate::FeedRow<'a>>(
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
 /// row.
 pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
+    if let Some(branches) = &plan.branches {
+        return d.pending_for_branches(&branches.plans);
+    }
     (d.units.len() + d.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
         + u64::from(d.all && matches!(plan.mode, Mode::Global))
 }
 
 pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
+    if let Some(branches) = &plan.branches {
+        let detail = branches
+            .plans
+            .iter()
+            .map(|p| match &p.mode {
+                Mode::Spj => "spj".to_string(),
+                Mode::Grouped => "grouped".to_string(),
+                Mode::Global => "global".to_string(),
+                Mode::Full(reason) => format!("full({reason})"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return ("incremental", Some(format!("union all: {detail}")));
+    }
     match &plan.mode {
         Mode::Spj => ("incremental", Some("spj".into())),
         Mode::Grouped => ("incremental", Some("grouped".into())),
@@ -396,7 +413,7 @@ impl Engine {
                 if let Some(d) = delay {
                     std::thread::sleep(d);
                 }
-                let _ = tx.send(analyze::plan(&parsed, &schema, &infos));
+                let _ = tx.send(analyze::plan_engine(&parsed, &schema, &infos));
             })
             .context("starting the planner thread")?;
         self.metrics.beat();
@@ -426,6 +443,12 @@ impl Engine {
     /// #7): the reader maps an image of any logged width by name and the planner inlines the
     /// VIRTUAL column to its exact declared form, so such a plan is maintained like any other.
     pub(super) fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
+        if let Some(branches) = &plan.branches {
+            for branch in &branches.plans {
+                self.refuse_for_source(branch)?;
+            }
+            return Ok(());
+        }
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
         }
@@ -619,6 +642,31 @@ impl Engine {
             RouteKind::Cascade(c) => Some(plan.cascades[c].parent.columns.len()),
             RouteKind::MapChild(c) => Some(plan.cascades[c].child_table.columns.len()),
             RouteKind::All(ti) => plan.table_columns[ti].as_ref().map(Vec::len),
+            RouteKind::UnionAlias(b, a) | RouteKind::UnionGlobal(b, a) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.aliases.get(a))
+                .map(|a| a.table.columns.len()),
+            RouteKind::UnionFull(b, ti) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.table_columns.get(ti))
+                .and_then(|c| c.as_ref())
+                .map(Vec::len),
+            RouteKind::UnionCascade(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.parent.columns.len()),
+            RouteKind::UnionMapChild(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.child_table.columns.len()),
             RouteKind::Any => None,
         };
         let mismatch =
@@ -814,5 +862,66 @@ pub(super) mod tests {
             &base(1, 2),
             &[false, false, true, false]
         ));
+    }
+
+    #[test]
+    fn union_pending_counts_are_independent_at_two_sizes() {
+        use crate::accumulate::dirty_work;
+        use crate::catalog::test_catalog::linked_catalog;
+        use crate::datum::Datum;
+        use std::hint::black_box;
+
+        const BRANCHES: usize = 2;
+        for size in [1_000usize, 10_000] {
+            let sql = format!(
+                "CREATE VIEW v AS {}",
+                (0..BRANCHES)
+                    .map(|i| format!("SELECT id FROM items WHERE id > {i}"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            );
+            let def = crate::analyze::parse_definition(&sql).unwrap();
+            let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
+            assert!(plan.branches.is_some(), "{sql}");
+            let mut dirty = ViewDirty::for_plan(&plan);
+            dirty_work::take();
+            for b in 0..BRANCHES {
+                for k in 0..size / BRANCHES {
+                    dirty
+                        .branch_mut(b, 0)
+                        .mark(vec![Datum::Int(k as i64)].into());
+                }
+            }
+            assert_eq!(
+                dirty_work::take(),
+                size as u64,
+                "one visited key per inserted pending id at {size}"
+            );
+            assert_eq!(pending_ids(&dirty, &plan), size as u64);
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(pending_ids(&dirty, &plan));
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "pending checks walked keys at {size}"
+            );
+            dirty
+                .branch_mut(0, 0)
+                .mark(vec![Datum::Int(999_999)].into());
+            assert_eq!(pending_ids(&dirty, &plan), size as u64 + 1);
+        }
+
+        let def = crate::analyze::parse_definition(
+            "CREATE VIEW v AS SELECT id FROM items UNION ALL SELECT id FROM kinds",
+        )
+        .unwrap();
+        let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        for i in 0..10 {
+            dirty.branch_mut(0, 0).mark(vec![Datum::Int(i)].into());
+        }
+        assert_eq!(pending_ids(&dirty, &plan), 10);
     }
 }

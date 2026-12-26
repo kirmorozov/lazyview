@@ -264,7 +264,16 @@ pub struct SemiJoin {
     pub on: Option<Expr>,
 }
 
+/// The branch plans of one UNION ALL view. A synthetic [`ViewPlan`] carries this value; each
+/// branch plan used by the engine also carries its zero-based `branch` number.
 #[derive(Debug, Clone)]
+pub struct UnionBranches {
+    /// The statement used to probe the visible columns of the whole UNION.
+    pub probe_sql: String,
+    pub plans: Vec<ViewPlan>,
+}
+
+#[derive(Clone)]
 pub struct ViewPlan {
     /// The server family the statements of this plan are for: the definition's.
     pub family: crate::dialect::Family,
@@ -328,11 +337,59 @@ pub struct ViewPlan {
     pub has_explicit_collate: bool,
     /// The finished statements of the refreshes.
     pub sql: Statements,
+    /// `Some` on the synthetic plan of a UNION ALL maintained as branch plans.
+    pub branches: Option<UnionBranches>,
+    /// The zero-based branch of a plan borrowed from [`Self::branches`]. Ordinary plans and the
+    /// synthetic UNION plan have `None`; a branch clone has `Some(branch)`.
+    pub branch: Option<usize>,
+}
+
+/// The debug shape is the upstream shape for ordinary plans. UNION metadata is appended only when
+/// present, so a non-UNION golden dump remains byte-identical to the base planner.
+impl std::fmt::Debug for ViewPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("ViewPlan");
+        debug
+            .field("family", &self.family)
+            .field("schema", &self.schema)
+            .field("name", &self.name)
+            .field("hash", &self.hash)
+            .field("mode", &self.mode)
+            .field("tables", &self.tables)
+            .field("table_columns", &self.table_columns)
+            .field("aliases", &self.aliases)
+            .field("query", &self.query)
+            .field("written", &self.written)
+            .field("full_select", &self.full_select)
+            .field("units", &self.units)
+            .field("unit_exprs", &self.unit_exprs)
+            .field("unit_in_projection", &self.unit_in_projection)
+            .field("unit_unique", &self.unit_unique)
+            .field("lineage", &self.lineage)
+            .field("cascades", &self.cascades)
+            .field("output_names", &self.output_names)
+            .field("lookup_where", &self.lookup_where)
+            .field("semis", &self.semis)
+            .field("alias_filters", &self.alias_filters)
+            .field("partial", &self.partial)
+            .field("presence", &self.presence)
+            .field("edges", &self.edges)
+            .field("unit_refs", &self.unit_refs)
+            .field("has_explicit_collate", &self.has_explicit_collate)
+            .field("sql", &self.sql);
+        if self.branches.is_some() {
+            debug.field("branches", &self.branches);
+        }
+        if self.branch.is_some() {
+            debug.field("branch", &self.branch);
+        }
+        debug.finish()
+    }
 }
 
 impl ViewPlan {
     pub fn is_incremental(&self) -> bool {
-        matches!(self.mode, Mode::Spj | Mode::Grouped)
+        self.branches.is_some() || matches!(self.mode, Mode::Spj | Mode::Grouped)
     }
 
     /// The one SELECT of an incremental plan.

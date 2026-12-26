@@ -95,6 +95,11 @@ impl IntSet {
         self.set.len() as u64
     }
 
+    /// Iterates the keys without building a sorted copy of the set.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.set.iter().copied()
+    }
+
     /// Whether the set has no elements.
     pub fn is_empty(&self) -> bool {
         self.set.is_empty()
@@ -222,6 +227,11 @@ impl IntSet {
     /// The number of elements.
     pub fn len(&self) -> u64 {
         self.set.len()
+    }
+
+    /// Iterates the keys without building a sorted copy of the set.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.set.iter()
     }
 
     /// Whether the set has no elements.

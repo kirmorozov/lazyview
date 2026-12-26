@@ -1,7 +1,8 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, KeySet, UnitSet, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, ViewDirty,
 };
+pub(super) use crate::accumulate::{INT_KEY_BYTES, KEY_BYTES};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::catalog::TableRef;
@@ -11,7 +12,7 @@ use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::{lag_retry_due, source_was_away};
 use crate::engine::plan::columns_changed;
-use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
+use crate::engine::routes::{agree, answer_refusal, plan_reads_table, route_scan};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
 use crate::engine::*;
 use crate::engine::{
@@ -268,12 +269,6 @@ pub(super) const DRAIN_MAX_EVENTS: usize = 100_000;
 
 /// Queue slots kept once a drained queue is empty again (a larger queue is shrunk to this).
 pub(super) const DRAIN_KEEP_SLOTS: usize = 1024;
-
-/// Estimated memory of one buffered integer id, and of any other key, row image or mark (hash
-/// slot, boxed datums and a short value; wide images count low).
-pub(super) const INT_KEY_BYTES: usize = 16;
-
-pub(super) const KEY_BYTES: usize = 96;
 
 impl SourceClock {
     /// The source's clock, right now: the local clock shifted by the measured offset (so a
@@ -1091,7 +1086,7 @@ impl Engine {
                     if self.lag_any() {
                         // Claims and folds at their scheduled time (see `lag_wake`), even
                         // when no slot is due; when one is, the flush already did this.
-                        self.lag_service().await;
+                        Box::pin(self.lag_service()).await;
                     }
                     if self.idx_busy() {
                         // The reconcile turns' reports and the jobs that waited for a target's
@@ -1709,8 +1704,9 @@ impl Engine {
     ///   [`Engine::feed_rows`]' per-route match. `mark_any` is per row because **a pgoutput event is
     ///   one row**: the MySQL arm calls it once per rows event, which may hold a thousand rows, so one
     ///   walk of this table's route list per event is the same call at the same granularity for both
-    ///   families — a filter over the plan-time route list with one `version_of` read per element,
-    ///   bounded by the plans of one table, allocating nothing. Hoisting it to once per transaction
+    ///   families — a filter over this table's route list with one `version_of` read per element,
+    ///   bounded by the views reading that table and rebuilt with the routes on definition/plan
+    ///   changes, allocating nothing. Hoisting it to once per transaction
     ///   would be a rule the binlog family does not have, so it stays where the events are.
     /// - Once per **transaction**, at its first row of a relation (the cache miss): one
     ///   `Reader::relation` lookup — a `HashMap` probe in the reader's relation cache — and the two
@@ -3348,10 +3344,27 @@ impl Engine {
     }
 
     /// Routes that need no row image: any row marks the version stale.
+    ///
+    /// Cost (guard R3): one scan of this table's `route` slice per non-row event, bounded by the
+    /// views reading that table (O(routes of this table)). The slice is the `TableRef` entry of
+    /// `Engine::routes`, rebuilt in `routes.rs` when definitions or plans change; it contains no
+    /// views on other tables. Each `Any` route does one version lookup and, for a UNION, at most one
+    /// branch-buffer grow per analyzer branch. No row collection is walked or allocated here;
+    /// `first_dirty` reads the clock only while it is unset.
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
-        for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
+        for (_, r) in route_scan(route) {
+            if r.kind != RouteKind::Any {
+                continue;
+            }
             if let Some((plan, d, s)) = self.version_of(*r) {
-                if plan.is_incremental() {
+                if let Some(branches) = &plan.branches {
+                    // UNION routes are branch-scoped at construction. This defensive arm is only
+                    // for a non-row event with no branch coordinate: answer it with branch-local
+                    // refreshes, never by setting the synthetic plan's whole-view rebuild flag.
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        d.branch_mut(b, bp.aliases.len()).all = true;
+                    }
+                } else if plan.is_incremental() {
                     d.rebuild = true;
                 } else {
                     d.all = true;
@@ -3364,6 +3377,14 @@ impl Engine {
 
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
     /// where a replay re-reads the row (the start of its transaction).
+    ///
+    /// Cost (guard R3): one scan of this table's `route` slice per rows event to classify the blind
+    /// routes (two map lookups per cascade/map route) into a reused scratch vector, so no allocation
+    /// once the longest route was seen, then O(rows × routes of this table) feed work: one version
+    /// lookup and one feed per (row, route). The slice is the `TableRef` entry of `Engine::routes`,
+    /// rebuilt in `routes.rs` when definitions or plans change; views on other tables are not in it.
+    /// No source-row-sized vector is built. Dirty-set growth is limited to the branches actually
+    /// fed, and each feed's key insertion is counted at its mutation site.
     pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         route: &[RouteT],
@@ -3377,19 +3398,23 @@ impl Engine {
         // rows are gone, so a cascaded or mapped child row cannot be resolved from the parent -
         // such a change marks the view for a rebuild instead (the rebuild reads the source and
         // seeds the map afresh) rather than being applied blind.
-        let blind: Vec<bool> = route
-            .iter()
-            .map(|r| {
-                matches!(r.kind, RouteKind::Cascade(_) | RouteKind::MapChild(_))
-                    && self.cache_with_core(r.slot, r.next)
-            })
-            .collect();
+        let mut blind = std::mem::take(&mut self.feed_blind);
+        blind.clear();
+        blind.extend(route_scan(route).map(|(_, r)| {
+            matches!(
+                r.kind,
+                RouteKind::Cascade(_)
+                    | RouteKind::MapChild(_)
+                    | RouteKind::UnionCascade(..)
+                    | RouteKind::UnionMapChild(..)
+            ) && self.cache_with_core(r.slot, r.next)
+        }));
         for (before, after) in rows {
             // One wrap per side, at the top of the loop: from here the feeds see the row as the
             // core's image, whichever family it came from (`crate::accumulate::FeedRow`).
             let (before, after) = (before.map(|r| r.image()), after.map(|r| r.image()));
             seen += 1;
-            for (ri, r) in route.iter().enumerate() {
+            for (ri, r) in route_scan(route) {
                 let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
                     continue;
                 };
@@ -3429,6 +3454,86 @@ impl Engine {
                             Fed::Recorded
                         }
                     },
+                    RouteKind::UnionAlias(b, a) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        feed_with_image(
+                            bp,
+                            a,
+                            dirty.branch_mut(b, bp.aliases.len()),
+                            before,
+                            after,
+                            image,
+                        )
+                    }
+                    RouteKind::UnionFull(b, ti) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        match (before, after, &bp.table_columns[ti]) {
+                            (Some(b), Some(a), Some(cols))
+                                if !columns_changed(b, a, cols, image) =>
+                            {
+                                Fed::Skipped
+                            }
+                            _ => {
+                                dirty.branch_mut(b, 0).all = true;
+                                Fed::Recorded
+                            }
+                        }
+                    }
+                    RouteKind::UnionGlobal(b, a) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        feed_with_image(
+                            bp,
+                            a,
+                            dirty.branch_mut(b, bp.aliases.len()),
+                            before,
+                            after,
+                            image,
+                        )
+                    }
+                    RouteKind::UnionCascade(b, ci) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        let bd = dirty.branch_mut(b, bp.aliases.len());
+                        if blind[ri] {
+                            // The branch cache is missing, so this branch owes a fresh read of
+                            // itself. It is not a reason to rebuild every UNION branch.
+                            bd.all = true;
+                            ver_since.get_or_insert_with(|| since.clone());
+                            Fed::Recorded
+                        } else {
+                            feed_cascade_with_image(bp, ci, bd, before, after, image)
+                        }
+                    }
+                    RouteKind::UnionMapChild(b, ci) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        let bd = dirty.branch_mut(b, bp.aliases.len());
+                        if blind[ri] {
+                            bd.all = true;
+                            ver_since.get_or_insert_with(|| since.clone());
+                            Fed::Recorded
+                        } else {
+                            feed_map_with_image(bp, ci, bd, before, after, image)
+                        }
+                    }
                     RouteKind::Any => continue,
                 };
                 dirty.tally.row(fed == Fed::Skipped);
@@ -3440,6 +3545,7 @@ impl Engine {
                 }
             }
         }
+        self.feed_blind = blind;
         self.first_dirty.get_or_insert_with(Instant::now);
         Metrics::add(&self.metrics.rows_seen, seen);
         Metrics::add(&self.metrics.rows_skipped, skipped);
@@ -3568,6 +3674,60 @@ impl Engine {
         since: &Position,
     ) -> Result<()> {
         Self::count_short_image(&self.metrics, key, kind, since);
+        if let Some(route) = route {
+            // This table's route slice is fixed when routes are rebuilt. Short images are rare, but
+            // even that rare path gets an explicit bound: no unbounded walk over routed views.
+            const MAX_SHORT_IMAGE_ROUTES: usize = 4096;
+            if route.len() > MAX_SHORT_IMAGE_ROUTES {
+                bail!(
+                    "short image has {} routes, over the plan-time bound {MAX_SHORT_IMAGE_ROUTES}",
+                    route.len()
+                );
+            }
+            let is_union = route
+                .iter()
+                .any(|r| self.plan_of(*r).is_some_and(|p| p.branches.is_some()));
+            if is_union {
+                // A short image cannot be decoded positionally for a branch plan. Mark only the
+                // affected branch for a fresh branch read; a cascade or mapped child keeps its
+                // own distrust fact as well. Never guess which unit the missing columns belonged
+                // to and never turn this into a synthetic whole-UNION rebuild.
+                for r in route {
+                    let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
+                        continue;
+                    };
+                    let Some(branches) = &plan.branches else {
+                        continue;
+                    };
+                    match r.kind {
+                        RouteKind::UnionAlias(b, _) | RouteKind::UnionGlobal(b, _) => {
+                            let bp = &branches.plans[b];
+                            dirty.branch_mut(b, bp.aliases.len()).mark_all(bp);
+                        }
+                        RouteKind::UnionFull(b, _) => {
+                            dirty.branch_mut(b, 0).all = true;
+                        }
+                        RouteKind::UnionCascade(b, _) | RouteKind::UnionMapChild(b, _) => {
+                            let bp = &branches.plans[b];
+                            let bd = dirty.branch_mut(b, bp.aliases.len());
+                            bd.short_image();
+                            bd.cache.distrust = true;
+                            bd.all = true;
+                        }
+                        _ => {
+                            // No UNION route should reach this arm. If an old route does, keep
+                            // the debt branch-local rather than rebuilding the synthetic plan.
+                            for (b, bp) in branches.plans.iter().enumerate() {
+                                dirty.branch_mut(b, bp.aliases.len()).all = true;
+                            }
+                        }
+                    }
+                    ver_since.get_or_insert_with(|| since.clone());
+                }
+                self.first_dirty.get_or_insert_with(Instant::now);
+                return Ok(());
+            }
+        }
         // The event's own present-column bitmaps, copied out (the parse of the event does not
         // outlive the arm that reads it) with whether it writes that side at all. Rare path: an
         // image short of FULL only.
@@ -3617,14 +3777,8 @@ impl Engine {
             let bucket = if a.direct_unit.is_some() {
                 Bucket::Units
             } else if let Some((set, _)) = plan.partial_of(ai) {
-                if dirty.partial.len() <= set {
-                    dirty.partial.resize_with(set + 1, UnitSet::default);
-                }
                 Bucket::Partial(set)
             } else {
-                if dirty.images.len() <= ai {
-                    dirty.images.resize(plan.aliases.len(), KeySet::default());
-                }
                 Bucket::Images
             };
             for (row, side, want) in [(before, bits(0), has_b), (after, bits(1), has_a)] {
@@ -3644,11 +3798,11 @@ impl Engine {
                 match bucket {
                     Bucket::Units => dirty.mark(key),
                     Bucket::Partial(set) => {
-                        let fresh = dirty.partial[set].insert(key);
+                        let fresh = dirty.insert_partial(set, key);
                         dirty.tally.id(fresh);
                     }
                     Bucket::Images => {
-                        let fresh = dirty.images[ai].insert(key);
+                        let fresh = dirty.insert_image(ai, key);
                         dirty.tally.image(fresh);
                     }
                 }
@@ -3786,7 +3940,11 @@ impl Engine {
             return false;
         };
         match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
-            Some(l) => !self.dedup.is_refused(def_id) && self.dedup.plan_matches(def_id, &l.plan),
+            Some(l) => {
+                l.plan.branches.is_none()
+                    && !self.dedup.is_refused(def_id)
+                    && self.dedup.plan_matches(def_id, &l.plan)
+            }
             None => false,
         }
     }

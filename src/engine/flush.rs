@@ -21,7 +21,6 @@ use crate::pgsrc::stream::PgItem;
 use crate::source::liveness::Liveness;
 use crate::source::{mysql, Reader, SourceItem};
 use anyhow::{anyhow, Result};
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -106,15 +105,10 @@ fn named(tables: &[TableRef]) -> String {
         .join(", ")
 }
 
-/// Estimated memory of a change buffer, from the sizes of its sets (no walk over the keys).
+/// Estimated memory of a change buffer. `ViewDirty` maintains this total on every insert, remove,
+/// take and bulk merge, so a flush check is one atomic load rather than a recursive walk.
 pub(super) fn buffer_bytes(d: &ViewDirty) -> usize {
-    units_bytes(&d.units, &d.partial)
-        + (d.images.iter().map(HashSet::len).sum::<usize>()
-            + d.derive.iter().map(HashSet::len).sum::<usize>()
-            + d.marks.len()
-            + d.holds.len()
-            + d.name_pending.len())
-            * KEY_BYTES
+    d.buffer_bytes()
 }
 
 impl Engine {
@@ -1391,14 +1385,13 @@ pub(super) mod tests {
                 0 => kept.rebuild = true,
                 1 => kept.all = true,
                 2 => {
-                    kept.units.insert_int(3);
+                    kept.insert_unit_int(3);
                 }
                 3 => {
-                    kept.images[0].insert(Key::from([Datum::Int(7), Datum::Null]));
+                    kept.insert_image(0, Key::from([Datum::Int(7), Datum::Null]));
                 }
                 _ => {
-                    kept.partial.push(UnitSet::default());
-                    kept.partial[0].insert_int(3);
+                    kept.insert_partial_int(0, 3);
                 }
             }
             assert!(
@@ -1418,13 +1411,12 @@ pub(super) mod tests {
     pub(crate) fn buffer_bytes_by_kind() {
         let mut d = ViewDirty::for_aliases(1);
         assert_eq!(buffer_bytes(&d), 0);
-        d.units.insert_int(1);
-        d.units.insert_int(2);
-        d.units.insert(Key::from([Datum::Bytes(b"k".to_vec())]));
-        d.images[0].insert(Key::from([Datum::Int(7), Datum::Null]));
-        d.partial.push(UnitSet::default());
-        d.partial[0].insert_int(3);
-        d.marks.push((0, Datum::Int(1)));
+        d.insert_unit_int(1);
+        d.insert_unit_int(2);
+        d.insert_unit(Key::from([Datum::Bytes(b"k".to_vec())]));
+        d.insert_image(0, Key::from([Datum::Int(7), Datum::Null]));
+        d.insert_partial_int(0, 3);
+        d.push_mark((0, Datum::Int(1)));
         assert_eq!(buffer_bytes(&d), 3 * INT_KEY_BYTES + 3 * KEY_BYTES);
         // With no container limit the budgets are the constants the engine carried before the
         // total existed (the property `crate::mem` exists to keep).
@@ -1439,6 +1431,36 @@ pub(super) mod tests {
             64 << 20,
             "the catch-up hold is a quarter of the build hold"
         );
+    }
+
+    #[test]
+    fn union_buffer_bytes_scale_with_branches_and_keys() {
+        use crate::accumulate::dirty_work;
+        use std::hint::black_box;
+
+        const BRANCHES: usize = 10;
+        for size in [1_000usize, 10_000] {
+            let mut dirty = ViewDirty::for_aliases(0);
+            dirty_work::take();
+            for b in 0..BRANCHES {
+                for k in 0..size / BRANCHES {
+                    dirty
+                        .branch_mut(b, 0)
+                        .insert_unit_int((b * (size / BRANCHES) + k) as i64);
+                }
+            }
+            assert_eq!(dirty_work::take(), size as u64, "inserts at {size}");
+            assert_eq!(buffer_bytes(&dirty), size * INT_KEY_BYTES);
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(buffer_bytes(&dirty));
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "byte checks walked buffered keys at {size}"
+            );
+        }
     }
 
     // ---- the per-flush catalog re-check of the PostgreSQL source (PR S3d) ------------------------

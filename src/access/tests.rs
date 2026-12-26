@@ -50,6 +50,29 @@ fn lineage_alias_is_viewplan() {
 }
 
 #[test]
+fn union_all_uses_the_branch_plan_route() {
+    let d = parse_definition(
+        "CREATE VIEW v AS SELECT i.id, i.owner_id FROM items i WHERE i.kind_id = 1 \
+         UNION ALL SELECT k.id, k.name FROM kinds k",
+    )
+    .unwrap();
+    let p = crate::analyze::plan(&d, "db", &linked_catalog()).unwrap();
+    assert!(p.branches.is_some(), "UNION ALL did not get branch plans");
+    let ap = AccessPlan::of(&p);
+    match &ap.route {
+        Route::ViewPlan { reason } => assert_eq!(reason, "branch plans"),
+        other => panic!("UNION ALL route: {other:?}"),
+    }
+    assert_eq!(ap.occurrences.len(), 2, "{ap}");
+    assert!(
+        ap.occurrences
+            .iter()
+            .all(|o| o.alias.starts_with("b0:") || o.alias.starts_with("b1:")),
+        "{ap}"
+    );
+}
+
+#[test]
 fn full_view_is_whole() {
     let ap = AccessPlan::of(&plan("SELECT DISTINCT kind_id FROM items"));
     match &ap.route {
@@ -310,6 +333,8 @@ fn partial_plan() -> ViewPlan {
         ],
         unit_refs: vec![vec![(0, 0)], vec![(2, 0)]],
         has_explicit_collate: false,
+        branches: None,
+        branch: None,
     }
 }
 
@@ -478,6 +503,8 @@ fn three_alias_plan(
         edges,
         unit_refs,
         has_explicit_collate: false,
+        branches: None,
+        branch: None,
     }
 }
 
