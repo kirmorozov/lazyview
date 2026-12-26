@@ -8,8 +8,9 @@
 //! The commit-order fence lives in [`crate::fence`], reached through these lines; per issue #57
 //! it must never be ported to PostgreSQL.
 
+use std::collections::btree_map::Entry as BtreeEntry;
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -1374,12 +1375,213 @@ pub(crate) fn parse(text: &str) -> Option<(crate::source::Position, Option<Strin
 /// flavors spell the text differently — each `parse_gtid_set` owns its grammar and fills this
 /// shared shape — but the subset question is the same intervals either way, so MariaDB reaches
 /// [`gtid_subset`] through here rather than copying it.
-pub type GtidSet = std::collections::BTreeMap<String, Vec<(u64, u64)>>;
+///
+/// **Type invariant:** every map value is non-empty. The map is private and there is deliberately
+/// no `DerefMut`: host code can build a set through `new`, `insert`, `FromIterator`, `Extend`, or
+/// `From<BTreeMap>`, but every one of those paths drops an empty interval list (an empty insertion
+/// removes the key). Mutable interval vectors and raw map entries are crate-private, so a host
+/// cannot clear a value after insertion and make a walk meet an empty entry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GtidSet {
+    entries: BTreeMap<String, Vec<(u64, u64)>>,
+}
+
+impl GtidSet {
+    /// An empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts a non-empty interval list, canonicalizing its ordering and coalescing overlaps or
+    /// adjacency in place. An empty list (or one containing only reversed ranges) names no
+    /// transaction, so it is dropped: any previous value for `key` is removed and returned instead
+    /// of storing an empty value.
+    ///
+    /// Cost, with n supplied intervals and K existing keys: normalization is O(n log n)
+    /// (`retain` O(n), unstable sort O(n log n), coalescing O(n)), and the map insertion is
+    /// O(log K). Normalization reuses the supplied Vec and allocates nothing. The vacant-key
+    /// per-transaction callers `mysql::merge_gtid` and `maria::merge_gtid` supply ONE interval, so
+    /// that normalization is O(1); it runs only for a new source id (normally once per new server
+    /// UUID), not for each later transaction on an existing key. That vacant merge explicitly
+    /// allocates one owned key `String` and one first-interval `Vec` buffer
+    /// (`Vec::with_capacity(1)`); `BTreeMap` insertion can additionally allocate a node when its
+    /// leaf grows. The multi-interval public routes are `Extend::extend`,
+    /// `FromIterator::from_iter` (including `From<BTreeMap>` via `collect`), and `gtid_missing`;
+    /// they are host/startup/status paths, not the per-transaction known-key merge.
+    pub fn insert(&mut self, key: String, intervals: Vec<(u64, u64)>) -> Option<Vec<(u64, u64)>> {
+        self.insert_impl(key, intervals, normalize_intervals)
+    }
+
+    fn insert_impl(
+        &mut self,
+        key: String,
+        intervals: Vec<(u64, u64)>,
+        normalize: impl FnOnce(Vec<(u64, u64)>) -> Vec<(u64, u64)>,
+    ) -> Option<Vec<(u64, u64)>> {
+        let intervals = normalize(intervals);
+        if intervals.is_empty() {
+            return self.entries.remove(&key);
+        }
+        self.entries.insert(key, intervals)
+    }
+
+    /// The counted form of `insert`, sharing the production normalization and map-insertion code.
+    /// `NormalizationWork` counts interval visits and comparisons, not BTreeMap key probes.
+    #[cfg(test)]
+    pub(crate) fn insert_counted(
+        &mut self,
+        key: String,
+        intervals: Vec<(u64, u64)>,
+        work: &mut NormalizationWork,
+    ) -> Option<Vec<(u64, u64)>> {
+        self.insert_impl(key, intervals, |intervals| {
+            normalize_intervals_counted(intervals, work)
+        })
+    }
+
+    /// Removes a source id. Removal cannot violate the non-empty-value invariant.
+    pub fn remove(&mut self, key: &str) -> Option<Vec<(u64, u64)>> {
+        self.entries.remove(key)
+    }
+
+    /// Crate-internal mutation for the parsers and transaction merge. The caller removes the key
+    /// if it clears the last interval; no public mutable access to the map is exposed.
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Vec<(u64, u64)>> {
+        self.entries.get_mut(key)
+    }
+
+    /// Crate-internal parser entry. Both arms of the parsers remove or decline an empty result.
+    pub(crate) fn entry(&mut self, key: String) -> BtreeEntry<'_, String, Vec<(u64, u64)>> {
+        self.entries.entry(key)
+    }
+}
+
+/// Canonicalizes a host-supplied interval vector in place. Public insertion therefore preserves
+/// the sorted, disjoint, coalesced precondition used by the binary-search merge, not just the
+/// non-empty-value invariant. Reversed ranges name no transaction and are dropped.
+///
+/// For n intervals this is O(n log n), dominated by the unstable sort, and allocates no new Vec.
+/// The vacant-key merge callers pass one interval, making the retain, sort and coalescing passes
+/// O(1); the caller allocates the owned key and first interval Vec, while map-node growth is a
+/// separate `BTreeMap` concern. Normalization itself allocates nothing.
+fn normalize_intervals(intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    normalize_intervals_impl(intervals, |_| {})
+}
+
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NormalizationWork {
+    pub(crate) visits: usize,
+    pub(crate) comparisons: usize,
+}
+
+#[derive(Clone, Copy)]
+enum NormalizationEvent {
+    Visit,
+    Compare,
+}
+
+#[cfg(test)]
+fn normalize_intervals_counted(
+    intervals: Vec<(u64, u64)>,
+    work: &mut NormalizationWork,
+) -> Vec<(u64, u64)> {
+    normalize_intervals_impl(intervals, |event| match event {
+        NormalizationEvent::Visit => work.visits += 1,
+        NormalizationEvent::Compare => work.comparisons += 1,
+    })
+}
+
+fn normalize_intervals_impl(
+    mut intervals: Vec<(u64, u64)>,
+    mut step: impl FnMut(NormalizationEvent),
+) -> Vec<(u64, u64)> {
+    intervals.retain(|(lo, hi)| {
+        step(NormalizationEvent::Visit);
+        step(NormalizationEvent::Compare);
+        lo <= hi
+    });
+    intervals.sort_unstable_by(|a, b| {
+        step(NormalizationEvent::Compare);
+        a.cmp(b)
+    });
+    let mut read = 0;
+    let mut write = 0;
+    while read < intervals.len() {
+        step(NormalizationEvent::Visit);
+        let (mut lo, mut hi) = intervals[read];
+        read += 1;
+        while read < intervals.len() {
+            step(NormalizationEvent::Visit);
+            step(NormalizationEvent::Compare);
+            let (next_lo, next_hi) = intervals[read];
+            if next_lo > hi.saturating_add(1) {
+                break;
+            }
+            read += 1;
+            lo = lo.min(next_lo);
+            hi = hi.max(next_hi);
+        }
+        intervals[write] = (lo, hi);
+        write += 1;
+    }
+    intervals.truncate(write);
+    intervals
+}
+
+impl std::ops::Deref for GtidSet {
+    type Target = BTreeMap<String, Vec<(u64, u64)>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl IntoIterator for GtidSet {
+    type Item = (String, Vec<(u64, u64)>);
+    type IntoIter = std::collections::btree_map::IntoIter<String, Vec<(u64, u64)>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a GtidSet {
+    type Item = (&'a String, &'a Vec<(u64, u64)>);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Vec<(u64, u64)>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl Extend<(String, Vec<(u64, u64)>)> for GtidSet {
+    fn extend<T: IntoIterator<Item = (String, Vec<(u64, u64)>)>>(&mut self, iter: T) {
+        for (key, intervals) in iter {
+            self.insert(key, intervals);
+        }
+    }
+}
+
+impl FromIterator<(String, Vec<(u64, u64)>)> for GtidSet {
+    fn from_iter<T: IntoIterator<Item = (String, Vec<(u64, u64)>)>>(iter: T) -> Self {
+        let mut set = Self::new();
+        set.extend(iter);
+        set
+    }
+}
+
+impl From<BTreeMap<String, Vec<(u64, u64)>>> for GtidSet {
+    fn from(entries: BTreeMap<String, Vec<(u64, u64)>>) -> Self {
+        entries.into_iter().collect()
+    }
+}
 
 /// The MySQL/Percona set grammar: comma-separated `uuid:interval[:interval…]` groups (the same
 /// uuid may recur across groups, so its intervals merge), each `interval` a single `n` or a range
-/// `n-m`. Empty text, blank groups and blank intervals contribute nothing (a `uuid:` group is a
-/// uuid with no transactions); a non-numeric interval is dropped, never guessed.
+/// `n-m`. Empty text, blank groups and blank intervals contribute nothing; a `uuid:` group and
+/// intervals dropped by `merge_interval` therefore do not create an empty entry. A non-numeric
+/// interval is dropped, never guessed.
 pub(crate) fn parse_gtid_set(text: &str) -> GtidSet {
     let mut set = GtidSet::new();
     for group in text.split(',') {
@@ -1395,10 +1597,30 @@ pub(crate) fn parse_gtid_set(text: &str) -> GtidSet {
         if sid.is_empty() {
             continue;
         }
-        let entry = set.entry(sid).or_default();
-        for iv in parts {
-            if let Some((lo, hi)) = parse_interval(iv) {
-                merge_interval(entry, lo, hi);
+        match set.entry(sid) {
+            BtreeEntry::Occupied(mut entry) => {
+                {
+                    let intervals = entry.get_mut();
+                    for iv in parts {
+                        if let Some((lo, hi)) = parse_interval(iv) {
+                            merge_interval(intervals, lo, hi);
+                        }
+                    }
+                }
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            BtreeEntry::Vacant(entry) => {
+                let mut intervals = Vec::new();
+                for iv in parts {
+                    if let Some((lo, hi)) = parse_interval(iv) {
+                        merge_interval(&mut intervals, lo, hi);
+                    }
+                }
+                if !intervals.is_empty() {
+                    entry.insert(intervals);
+                }
             }
         }
     }
@@ -1419,42 +1641,80 @@ fn parse_interval(iv: &str) -> Option<(u64, u64)> {
 
 /// Inserts the inclusive range `[lo, hi]` into a sorted, disjoint interval list, coalescing with
 /// any range it overlaps or touches (so consecutive transactions stay one range).
+///
+/// Cost, with I = the intervals in `v`: a range in or next to the last interval (the sequential
+/// case) is O(1) with no search. Otherwise two `partition_point` binary searches over the I
+/// intervals (O(log I): ceil(log2 I) + 1 probes each) find the run of intervals the range touches,
+/// and the merged bounds come from that run's first and last interval in O(1). Only a change in
+/// the interval count moves the tail, in place and O(I): a new gap (`Vec::insert`, no allocation
+/// apart from capacity growth) or a closed gap (the range bridges neighbours and the absorbed
+/// intervals are drained). There is no new `Vec` and no rebuild.
 pub(crate) fn merge_interval(v: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
+    merge_interval_impl(v, lo, hi, || {});
+}
+
+/// Counted entry point for the two-size non-sequential merge test. The callback counts binary
+/// search probes; the return value is the number of existing intervals coalesced (zero for a new
+/// gap), so the test can distinguish a constant neighbour merge from the old O(I) walk.
+#[cfg(test)]
+pub(crate) fn merge_interval_counted(
+    v: &mut Vec<(u64, u64)>,
+    lo: u64,
+    hi: u64,
+    search_steps: &mut usize,
+) -> usize {
+    merge_interval_impl(v, lo, hi, || *search_steps += 1)
+}
+
+fn merge_interval_impl(
+    v: &mut Vec<(u64, u64)>,
+    lo: u64,
+    hi: u64,
+    mut search_step: impl FnMut(),
+) -> usize {
     if lo > hi {
-        return;
+        return 0;
     }
-    // Hot path (the engine merges one transaction number per committed transaction, ruling 6):
-    // a number that lands in or is adjacent to the last range — the sequential case — extends
-    // it in place: no vector rebuild, no allocation. Everything else takes the general walk.
+    // Keep the sequential transaction fast path: it is the common hot path and needs no search.
     if let Some(last) = v.last_mut() {
         if lo >= last.0 && lo <= last.1.saturating_add(1) {
             if hi > last.1 {
                 last.1 = hi;
             }
-            return;
+            return 1;
         }
     }
-    let (mut lo, mut hi) = (lo, hi);
-    let mut res: Vec<(u64, u64)> = Vec::with_capacity(v.len() + 1);
-    let mut inserted = false;
-    for &(a, b) in v.iter() {
-        if b.saturating_add(1) < lo {
-            res.push((a, b)); // whole range is below and not adjacent
-        } else if a > hi.saturating_add(1) {
-            if !inserted {
-                res.push((lo, hi));
-                inserted = true;
-            }
-            res.push((a, b)); // whole range is above and not adjacent
+
+    // First interval not wholly below and non-adjacent to [lo, hi].
+    let start = v.partition_point(|&(_, end)| {
+        search_step();
+        end.saturating_add(1) < lo
+    });
+    if start == v.len() || v[start].0 > hi.saturating_add(1) {
+        // A new gap, before the first interval or after the last one.
+        v.insert(start, (lo, hi));
+        return 0;
+    }
+
+    // Last interval whose start is within the new range's adjacency bound. Since the existing
+    // intervals are disjoint and coalesced, the touched run is exactly start..end; its last end
+    // is the greatest end, so computing the merged bounds is O(1).
+    let end = v.partition_point(|&(start, _)| {
+        search_step();
+        start <= hi.saturating_add(1)
+    });
+    debug_assert!(start < end);
+    let merged = (lo.min(v[start].0), hi.max(v[end - 1].1));
+    v[start] = merged;
+    if end > start + 1 {
+        if end == v.len() {
+            v.truncate(start + 1);
         } else {
-            lo = lo.min(a); // overlaps or is adjacent: absorb
-            hi = hi.max(b);
+            // No replacement Vec: draining the absorbed run shifts only the existing tail.
+            drop(v.drain(start + 1..end));
         }
     }
-    if !inserted {
-        res.push((lo, hi));
-    }
-    *v = res;
+    end - start
 }
 
 /// Whether every transaction number in the inclusive range `[lo, hi]` lies in one of `src`'s
@@ -1531,10 +1791,17 @@ pub fn gtid_missing(saved: &GtidSet, source: &GtidSet) -> GtidSet {
 /// Merges one transaction's GTID (`uuid:gno`, or `uuid:tag:gno` for a tagged event) into the
 /// set the reader has **consumed**: the engine's call per `Item::Gtid`, once per committed
 /// transaction. The last `:` separates the number (the tag sits before it), the source id is
-/// everything up to the first `:`. A known source id costs no allocation (map lookup + the
-/// in-place fast path of [`merge_interval`]); only a first-time id allocates its key. Text that
-/// is not a well-formed `sid:number` returns `false` and changes nothing — dropped, never
-/// guessed (the caller keeps its older set, which under-claims and so stays safe).
+/// everything up to the first `:`. Cost for a known, normalised source id with I intervals:
+/// O(log K) borrowed lookup + O(log I) search + O(1) merge ([`merge_interval`]; the sequential
+/// case skips the search). The tail moves in place, O(I), only when the interval count changes:
+/// a new gap (`Vec::insert`, no allocation apart from capacity growth) or a closed gap (the
+/// number bridges its two neighbours). A known key allocates no key `String`. A vacant id
+/// explicitly allocates one owned key `String` and its first interval `Vec` buffer (capacity 1);
+/// `BTreeMap` insertion can additionally allocate a node on growth. Its ONE-interval normalization
+/// is O(1) and allocation-free. That vacant arm runs only for a new source id, not for each later
+/// transaction once the key exists. Text that is not a well-formed `sid:number` returns `false`
+/// and changes nothing — dropped, never guessed (the caller keeps its older set, which under-claims
+/// and so stays safe).
 pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
     let Some((head, gno)) = gtid.rsplit_once(':') else {
         return false;
@@ -1543,19 +1810,27 @@ pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
         return false;
     };
     let sid = match head.split(':').next() {
-        Some(s) => s.trim().to_ascii_lowercase(),
+        Some(s) => s.trim(),
         None => return false,
     };
-    if sid.is_empty() || uuid_bytes(&sid).is_none() {
+    let Some(key) = uuid_key(sid) else {
         return false;
-    }
-    match set.get_mut(sid.as_str()) {
-        Some(ivals) => merge_interval(ivals, gno, gno),
-        None => {
-            let mut ivals = Vec::with_capacity(1);
-            merge_interval(&mut ivals, gno, gno);
-            set.insert(sid, ivals);
+    };
+    let key = key.as_str();
+    if let Some(ivals) = set.get_mut(key) {
+        merge_interval(ivals, gno, gno);
+        if ivals.is_empty() {
+            set.remove(key);
         }
+        return true;
+    }
+
+    // The borrowed stack key missed: this is the one place a key String is allocated.
+    let key = key.to_owned();
+    let mut ivals = Vec::with_capacity(1);
+    merge_interval(&mut ivals, gno, gno);
+    if !ivals.is_empty() {
+        set.insert(key, ivals);
     }
     true
 }
@@ -1563,10 +1838,28 @@ pub(crate) fn merge_gtid(set: &mut GtidSet, gtid: &str) -> bool {
 /// The set as canonical MySQL/Percona text (`uuid:1-5:10,uuid2:3` — the spelling
 /// `@@GLOBAL.gtid_executed` prints): the [`Cursor`](crate::source::Cursor) `[g=…]` render, the
 /// inverse of [`parse_gtid_set`] up to interval spelling. std only (the copy-set rule).
+/// On the adopted-cursor refusal path this is at most once per stream session: the event
+/// `Some(Err)` always ends the session (`src/engine/stream.rs:1004`); a refused connect waits
+/// `Policy::CONNECT.cap` before the next attempt (`src/engine/stream.rs:788`); so at most one
+/// handler run per `CONNECT.cap`. The session start renders once only when the set changed and
+/// clones once; the handler reuses that text, adding zero renders/clones. The counted inner render
+/// and cache clone have 1x/10x evidence.
 pub(crate) fn render_set(set: &GtidSet) -> String {
+    let mut work = super::RenderWork::default();
+    render_set_counted(set, &mut work)
+}
+
+/// The counted render behind [`render_set`]. One token and one map-entry visit are counted per
+/// rendered interval and real entry respectively; the counter itself allocates nothing. The
+/// `GtidSet` invariant means there is no empty-entry skip or charge here: every visited entry has
+/// at least one real interval, including the dirty-save caller in `ExecutedRenders`.
+pub(super) fn render_set_counted(set: &GtidSet, work: &mut super::RenderWork) -> String {
     let mut out = String::new();
     for (sid, ivals) in set {
+        debug_assert!(!ivals.is_empty(), "GtidSet values are non-empty");
+        work.entries_rendered += 1;
         for (lo, hi) in ivals {
+            work.tokens_rendered += 1;
             if !out.is_empty() {
                 out.push(',');
             }
@@ -1579,27 +1872,125 @@ pub(crate) fn render_set(set: &GtidSet) -> String {
             }
         }
     }
+    work.bytes_rendered = out.len();
     out
 }
 
+pub(crate) fn decimal_len(mut n: u64) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+/// The shared bounded-length walk for both GTID render grammars. It charges exactly the bytes
+/// that the renderer will emit: key and separator for every real interval, plus the comma between
+/// tokens. `GtidSet` guarantees non-empty values, so there is no speculative charge for an empty
+/// entry and no separate work length to maintain. The walk allocates nothing and stops as soon as
+/// the next token would exceed `limit`.
+pub(super) fn render_len_bounded_impl<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
+    limit: usize,
+    interval_numbers_len: impl Fn(u64, u64) -> usize,
+    mut visits: Option<&mut usize>,
+) -> Option<usize> {
+    let mut rendered_len = 0usize;
+    let mut first = true;
+    for (key, ivals) in entries {
+        debug_assert!(!ivals.is_empty(), "GtidSet values are non-empty");
+        if let Some(count) = visits.as_deref_mut() {
+            *count += 1;
+        }
+        let key_len = key.len().checked_add(1)?;
+        for &(lo, hi) in ivals.iter() {
+            let numbers_len = interval_numbers_len(lo, hi);
+            let separator = usize::from(!first);
+            let token_len = key_len.checked_add(numbers_len)?.checked_add(separator)?;
+            rendered_len = rendered_len.checked_add(token_len)?;
+            if rendered_len > limit {
+                return None;
+            }
+            first = false;
+        }
+    }
+    Some(rendered_len)
+}
+
+fn render_set_len_bounded_impl<'a>(
+    entries: impl Iterator<Item = (&'a String, &'a Vec<(u64, u64)>)>,
+    limit: usize,
+    visits: Option<&mut usize>,
+) -> Option<usize> {
+    render_len_bounded_impl(
+        entries,
+        limit,
+        |lo, hi| decimal_len(lo) + if hi > lo { 1 + decimal_len(hi) } else { 0 },
+        visits,
+    )
+}
+
+/// The byte length of [`render_set`] without building its string. `None` means the rendered length
+/// exceeds `limit`; the walk stops there and allocates nothing. Because `GtidSet` values are
+/// non-empty, every visited map entry is a real render entry and no empty-entry charge is needed.
+pub(super) fn render_set_len_bounded(set: &GtidSet, limit: usize) -> Option<usize> {
+    render_set_len_bounded_impl(set.iter(), limit, None)
+}
+
+#[cfg(test)]
+pub(super) fn render_set_len_bounded_counted(
+    set: &GtidSet,
+    limit: usize,
+    visits: &mut usize,
+) -> Option<usize> {
+    render_set_len_bounded_impl(set.iter(), limit, Some(visits))
+}
+
+/// The borrowed, lower-case key used by [`merge_gtid`]. A UUID has 32 hex digits and at most the
+/// four conventional hyphens, so 36 bytes are enough for the stack key. The validation pass is
+/// allocation-free as well; no temporary `Vec` is needed on the per-transaction path.
+fn uuid_key(text: &str) -> Option<super::StackKey<36>> {
+    let mut key = super::StackKey::new();
+    for byte in text.bytes() {
+        if byte != b'-' && !byte.is_ascii_hexdigit() {
+            return None;
+        }
+        if !key.push_byte(byte.to_ascii_lowercase()) {
+            return None;
+        }
+    }
+    uuid_bytes(text)?;
+    Some(key)
+}
+
 /// `xxxxxxxx-xxxx-…` (32 hex digits, hyphens optional, either case) → the 16 wire bytes; `None`
-/// for anything that is not a uuid. std only — the dump request must not drag a uuid crate into
-/// the copy set for one hex decode.
+/// for anything that is not a uuid. This is a stack-only decoder: the dump request must not drag
+/// a uuid crate or a temporary vector into the copy set for one hex decode.
 fn uuid_bytes(text: &str) -> Option<[u8; 16]> {
-    let digits: Option<Vec<u32>> = text
-        .chars()
-        .filter(|c| *c != '-')
-        .map(|c| c.to_digit(16))
-        .collect();
-    let digits = digits?;
-    if digits.len() != 32 {
-        return None;
-    }
     let mut out = [0u8; 16];
-    for (i, pair) in digits.chunks(2).enumerate() {
-        out[i] = ((pair[0] << 4) | pair[1]) as u8;
+    let mut digits = 0usize;
+    let mut high = 0u8;
+    for c in text.chars() {
+        if c == '-' {
+            continue;
+        }
+        if digits == 32 {
+            return None;
+        }
+        let digit = c.to_digit(16)? as u8;
+        if digits.is_multiple_of(2) {
+            high = digit;
+        } else {
+            out[digits / 2] = (high << 4) | digit;
+        }
+        digits += 1;
     }
-    Some(out)
+    if digits == 32 {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// The SID blocks of a MySQL-family GTID dump (`COM_BINLOG_DUMP_GTID`) from the cursor's

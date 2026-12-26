@@ -43,6 +43,8 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
+#[cfg(all(test, feature = "service"))]
+mod meta_live;
 mod plan;
 mod read;
 mod reconcile;
@@ -1694,8 +1696,10 @@ struct Engine {
     /// the server whose binlog it names. Compared with this server's positions it is above or
     /// below them by the accident of file numbering, so nothing may compare it with them. The
     /// start normally clears this at once ([`Self::adopted_start`] puts the cursor into this
-    /// server's coordinates before anything reads it). It stays set only when the set cannot
-    /// anchor a dump here, and then it keeps the identity owed and the #393 window open.
+    /// server's coordinates before anything reads it, and stops the start when this server refuses
+    /// the set, #568). It stays set only when the start learned nothing from the server (no answer
+    /// within the connect policy), and then it keeps the identity owed and the #393 window open;
+    /// the stream's dump is then anchored on the set alone, never on that file and position.
     foreign_start: bool,
     /// This server's identity, owed to the status row after an adopted start until the row holds
     /// a position in this server's own coordinates: saved right after the first whole save of
@@ -1994,8 +1998,7 @@ enum Beat {
 }
 
 /// [`coord::LockSession`] seen as the two calls the beat task makes, for any lock backend: the
-/// MySQL named lock today, the control store's PostgreSQL advisory lock (`open_control_store`)
-/// once it is wired in. Generic so that every backend's session is beaten by [`run_lock_beat`],
+/// MySQL named lock or the PostgreSQL store's advisory lock (`open_control_store`). Generic so that every backend's session is beaten by [`run_lock_beat`],
 /// the one driver, and keeps its rules — the lock goes at the engine's `stop`, never at the
 /// shutdown signal, and a panic in the beat closes the gates and ends the writes before the
 /// session goes (#438, #444). A second driver for a second backend is where those would be lost.

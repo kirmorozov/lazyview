@@ -611,6 +611,7 @@ fn plan_block_impl(
     };
     let unit_refs: Vec<Expr> = match mode {
         _ if chosen.is_some() => {
+            // The match guard establishes `chosen.is_some()`; `chosen` is not mutated before this clone.
             let c = chosen.clone().unwrap();
             for e in &c {
                 for (a, col) in col_refs(e, &scope) {
@@ -837,6 +838,8 @@ fn plan_block_impl(
             unit_cols
                 .iter()
                 .map(|u| {
+                    // The enclosing `else` is entered only when `unit_cols` is nonempty and
+                    // contains no `None`; `unit_cols` is not mutated in this loop.
                     let u = u.unwrap();
                     if !aliases[u.0].1.columns[u.1].exact_key() {
                         return None;
