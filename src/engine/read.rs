@@ -7,7 +7,7 @@ use crate::engine::connect::{server_code, server_gone, ReadTimedOut, SourceConne
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
-use crate::lookback::Lookback;
+use crate::lookback::{HeldKey, Lookback};
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
 use crate::mv::Layout;
@@ -836,15 +836,18 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
         // One statement per fresh alias, and the single-alias path neither remembers nor prunes:
         // there is no combination whose visibility a snapshot would have to cover.
         for &a in plain.iter().filter(|&&a| fresh(a)) {
-            lookup(r, plan, &[(a, &images[a])], units).await?;
+            lookup(r, plan, &[(a, &images[a], &[][..])], units).await?;
         }
         return Ok(());
     }
     let combos = recent.combinations(&plain, images);
     for set in combos.sets() {
-        let parts: Vec<(usize, &KeySet)> = match set.as_slice() {
-            [a] => vec![(*a, &images[*a])],
-            _ => set.iter().map(|&a| (a, &combos.all[a])).collect(),
+        let parts: Vec<LookupInput<'_>> = match set.as_slice() {
+            [a] => vec![(*a, &images[*a], &[][..])],
+            _ => set
+                .iter()
+                .map(|&a| (a, &images[a], recent.held(a)))
+                .collect(),
         };
         lookup(r, plan, &parts, units).await?;
     }
@@ -1057,20 +1060,21 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     Ok(())
 }
 
-/// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk
-/// of images per alias, from the shared [`LookupRun`] (see [`Engine::lookup`]).
+/// One alias of a combination lookup: the alias, its new images, and its remembered ones (none
+/// when it is looked up with its new images alone), all borrowed.
+pub(super) type LookupInput<'a> = (usize, &'a KeySet, &'a [HeldKey]);
+
+/// The combination lookup of `parts` on any [`Reads`]: the statements of the shared
+/// [`LookupRun`], each with a chunk of new images (see [`Engine::lookup`]).
 ///
-/// Cost (guard R3): per flush/lookup run, setup walks P parts and their K input keys and the
-/// iterator emits one statement per combination of chunk indexes. It allocates the run's part,
-/// key and column vectors plus each statement's SQL/parameter vectors and each returned row key;
-/// it issues one source query per returned statement. P and the plan-time column counts bound the
-/// setup; each statement count is the product of ceil(K_i/per_i), with per_i clamped by
-/// query_chunk and MAX_FILTER_PARAMS/(P*columns_i), and each walk is bounded by those input-key
-/// counts and chunk/plan-time sizes.
+/// Cost (guard R3): per lookup run, the setup of [`LookupRun::new`], which visits no remembered
+/// image, then per statement its binding (bounded by query_chunk and MAX_FILTER_PARAMS) and one
+/// source query, allocating each returned row key. How many statements, and why they bind
+/// remembered images: [`LookupRun`].
 pub(super) async fn lookup<R: Reads + ?Sized>(
     r: &mut R,
     plan: &ViewPlan,
-    parts: &[(usize, &KeySet)],
+    parts: &[LookupInput<'_>],
     units: &mut UnitSet,
 ) -> Result<()> {
     let run = LookupRun::new(plan, parts, r.query_chunk())?;
@@ -1125,31 +1129,82 @@ pub(super) fn name_lookup_chunks<'a>(
     out
 }
 
-/// One alias of a combination lookup: its keys and the chunk bound of its statement.
+/// One alias of a combination lookup: its images in chunks of `per`, the new ones first (chunks
+/// `0..fresh_chunks()`), then the remembered ones, sliced where the lookback holds them.
 struct LookupPart<'a> {
     alias: usize,
-    keys: Vec<&'a Key>,
+    fresh: Vec<&'a Key>,
+    held: &'a [HeldKey],
     per: usize,
     /// The image columns, which bind the keys' values ([`crate::catalog::Column::bind`]).
     cols: Vec<&'a crate::catalog::Column>,
 }
 
+impl LookupPart<'_> {
+    fn fresh_chunks(&self) -> usize {
+        self.fresh.len().div_ceil(self.per)
+    }
+
+    fn held_chunks(&self) -> usize {
+        self.held.len().div_ceil(self.per)
+    }
+}
+
+/// One chunk of a part's images, borrowed.
+#[derive(Clone, Copy)]
+enum Chunk<'a> {
+    Fresh(&'a [&'a Key]),
+    Held(&'a [HeldKey]),
+}
+
+impl Chunk<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Fresh(keys) => keys.len(),
+            Self::Held(keys) => keys.len(),
+        }
+    }
+}
+
 /// The combination lookup of [`Engine::lookup`]: the statements of a run, one per combination of
-/// one chunk of images per alias (an odometer over the chunk indexes), with their parameters.
+/// one chunk of images per alias with at least one chunk of new images, with their parameters.
 /// Both readers of it — the engine's `lookup` on the loop and `catchup::BufferedCtx::lookup` on a
 /// task — run the same statements with the same parameters, and differ only in whose session
 /// executes them and whose counters the query costs. That is the reason this is shared code
 /// rather than a second copy: the two copies drifted once already (the target settings of #601),
 /// and a statement that differed between them would be a refresh and a catch-up answering
 /// differently for the same data.
+///
+/// A combination of remembered chunks only is not run: each of its image combinations was looked
+/// up in the flush where the newest of them was new ([`crate::lookback`]). Each statement that is
+/// run is handed out once, by its lead: the first part on a chunk of new images, every part
+/// before it on a remembered chunk (an odometer per lead over those chunk ranges). With f_i new
+/// and h_i remembered chunks per part, that is prod(f_i + h_i) - prod(h_i) statements: with
+/// nothing remembered every combination, as before; otherwise each new chunk of a part with the
+/// remembered chunks of the others.
+///
+/// Those remembered chunks are necessary work, not a walk to avoid. Example, `v = SELECT b.g,
+/// COUNT(*) FROM a JOIN b ON a.b_id = b.id GROUP BY b.g`, neither table with lineage: row
+/// a1 (b_id 5) joins b5 (g 'x'). `UPDATE b SET g = 'y' WHERE id = 5`, then `UPDATE a SET b_id = 7
+/// WHERE id = 1` commits before flush k's lookups run. Flush k reads only b's change: b's image
+/// (5, 'x') against the current a finds no row (a1 is at 7), so unit 'x' is not found, and the
+/// image is remembered. Flush k+1 reads a's change: a's image (1, 5) against the current b finds
+/// b5 at 'y', not unit 'x'. Only a's new image with b's remembered (5, 'x') finds 'x'. Which of
+/// b's remembered images join a's new one is decided by the view's join condition, evaluated by
+/// the server, so the statements bind all of them: per new chunk, ceil(U_b / per) statements for
+/// U_b remembered images of b. Nothing else of the window is walked or copied: the remembered
+/// chunks are slices of [`crate::lookback::HeldImages`].
 pub(super) struct LookupRun<'a> {
     plan: &'a ViewPlan,
     parts: Vec<LookupPart<'a>>,
-    /// Statements per alias, so the odometer knows when each wheel has run out.
-    counts: Vec<usize>,
-    /// The odometer: the chunk index of each alias.
+    /// The parts that can lead, in order: those with new chunks, up to and including the first
+    /// part without remembered ones (no later part can have remembered chunks before it all).
+    leads: Vec<usize>,
+    /// The index in `leads` of the current lead.
+    lead: usize,
+    /// The odometer: the chunk index of each part, within its `range` for the lead.
     at: Vec<usize>,
-    /// The odometer wrapped: the last statement was handed out.
+    /// The last statement was handed out.
     done: bool,
 }
 
@@ -1157,18 +1212,21 @@ impl<'a> LookupRun<'a> {
     /// One part per alias of `parts`. An alias whose image columns name no membership column
     /// cannot be looked up at all, which is the refusal both readers made identically.
     ///
-    /// Cost (guard R3): once per lookup run, this walks P parts, K input keys and C plan-time
-    /// image columns, allocating the subs/key-reference/column-reference vectors and the counts
-    /// and at vectors (O(P + K + C) entries); it issues no query. P, K and C are bounded by the
-    /// plan aliases, changed KeySets and plan columns; per is computed from query_chunk and
-    /// MAX_FILTER_PARAMS/(P*C_i), so the subsequent walks are bounded by those sizes and chunks.
+    /// Cost (guard R3): once per lookup run, this walks P parts, their F new images and C
+    /// plan-time image columns, allocating the subs/key-reference/column-reference vectors and
+    /// the at and leads vectors (O(P + F + C) entries); a part's remembered images are a borrowed
+    /// slice, neither visited nor copied, and their chunk count is arithmetic. The leads are one
+    /// O(P) pass over the parts. It issues no query. P is the parts of the run, an alias set of
+    /// `Combinations::sets` and so at most the plan's plain lookup aliases (`plain_lookups`); P
+    /// and C are fixed by the plan, F is this flush's new images, and per is computed from
+    /// query_chunk and MAX_FILTER_PARAMS/(P*C_i).
     pub(super) fn new(
         plan: &'a ViewPlan,
-        parts: &[(usize, &'a KeySet)],
+        parts: &[LookupInput<'a>],
         query_chunk: usize,
     ) -> Result<Self> {
         let mut subs = Vec::new();
-        for &(alias, images) in parts {
+        for &(alias, fresh, held) in parts {
             let a = &plan.aliases[alias];
             let cols: Vec<&crate::catalog::Column> =
                 a.image_cols.iter().map(|&c| &a.table.columns[c]).collect();
@@ -1180,41 +1238,90 @@ impl<'a> LookupRun<'a> {
                     a.table.name
                 );
             }
+            let fresh: Vec<&Key> = fresh.iter().collect();
+            #[cfg(test)]
+            crate::lookback::work::visit(fresh.len() as u64);
             subs.push(LookupPart {
                 alias,
-                keys: images.iter().collect(),
+                fresh,
+                held,
                 per: (MAX_FILTER_PARAMS / (parts.len() * cols.len())).clamp(1, query_chunk),
                 cols,
             });
         }
-        let counts: Vec<usize> = subs.iter().map(|p| p.keys.len().div_ceil(p.per)).collect();
-        let at = vec![0usize; subs.len()];
-        Ok(Self {
+        let mut leads = Vec::new();
+        // A part with no chunk at all has none for any lead: then the run has no statement.
+        if subs.iter().all(|p| p.fresh_chunks() + p.held_chunks() > 0) {
+            for (j, p) in subs.iter().enumerate() {
+                if p.fresh_chunks() > 0 {
+                    leads.push(j);
+                }
+                if p.held_chunks() == 0 {
+                    break;
+                }
+            }
+        }
+        let mut run = Self {
             plan,
+            at: vec![0; subs.len()],
             parts: subs,
-            counts,
-            at,
+            leads,
+            lead: 0,
             done: false,
-        })
+        };
+        run.done = !run.start(0);
+        Ok(run)
+    }
+
+    /// The chunk indexes part `p` takes while `lead` leads: remembered ones before the lead, new
+    /// ones at it, any after it.
+    fn range(&self, lead: usize, p: usize) -> std::ops::Range<usize> {
+        let part = &self.parts[p];
+        let (f, h) = (part.fresh_chunks(), part.held_chunks());
+        match p.cmp(&lead) {
+            std::cmp::Ordering::Less => f..f + h,
+            std::cmp::Ordering::Equal => 0..f,
+            std::cmp::Ordering::Greater => 0..f + h,
+        }
+    }
+
+    /// Moves to lead `k` of `leads`, the odometer at the start of each range; `false` past the
+    /// last lead. O(P): every range of a lead in `leads` is non-empty, so nothing is searched.
+    fn start(&mut self, k: usize) -> bool {
+        let Some(&lead) = self.leads.get(k) else {
+            return false;
+        };
+        self.lead = k;
+        for p in 0..self.parts.len() {
+            self.at[p] = self.range(lead, p).start;
+        }
+        true
+    }
+
+    /// The chunk part `p` is on: a slice, nothing copied.
+    fn chunk(&self, p: usize) -> Chunk<'_> {
+        let part = &self.parts[p];
+        let span = |len: usize, i: usize| i * part.per..((i + 1) * part.per).min(len);
+        let (i, f) = (self.at[p], part.fresh_chunks());
+        if i < f {
+            Chunk::Fresh(&part.fresh[span(part.fresh.len(), i)])
+        } else {
+            Chunk::Held(&part.held[span(part.held.len(), i - f)])
+        }
     }
 
     /// The statement of the odometer's current position and its parameters. Each value as its
     /// column's placeholder takes it (bytes as hex text, #394).
     ///
-    /// Cost (guard R3): once per emitted chunk, this builds P slice/set entries and then does
-    /// `Lookup::fill`'s O(P*Q + S) work; P is the plan alias count, Q the changed set, and S the
-    /// fixed printed statement. Parameter binding visits each key/column in the chunk, repeating a
-    /// one-row chunk when `fill` repeated its derived row. The chunks/set/order vectors, SQL string
-    /// and params vector are bounded by P, the plan-time column count, query_chunk and
-    /// MAX_FILTER_PARAMS. It issues no query itself; the iterator caller executes one source query
-    /// for this statement.
+    /// Cost (guard R3): once per emitted chunk, this builds P borrowed chunk/set entries and then
+    /// does `Lookup::fill`'s O(P*Q + S) work; P is the plan alias count, Q the changed set, and S
+    /// the fixed printed statement. Parameter binding visits each key/column in the chunks,
+    /// repeating a one-row chunk when `fill` repeated its derived row. The chunks/set/order
+    /// vectors, SQL string and params vector are bounded by P, the plan-time column count,
+    /// query_chunk and MAX_FILTER_PARAMS. It issues no query itself; the iterator caller executes
+    /// one source query for this statement.
     fn statement(&self) -> (String, Vec<Value>) {
-        let chunks: Vec<&[&Key]> = self
-            .parts
-            .iter()
-            .zip(&self.at)
-            .map(|(p, &i)| &p.keys[i * p.per..((i + 1) * p.per).min(p.keys.len())])
-            .collect();
+        let chunks: Vec<Chunk<'_>> = (0..self.parts.len()).map(|p| self.chunk(p)).collect();
         let set: Vec<(usize, usize)> = self
             .parts
             .iter()
@@ -1222,32 +1329,31 @@ impl<'a> LookupRun<'a> {
             .map(|(p, chunk)| (p.alias, chunk.len()))
             .collect();
         let (sql, order) = self.plan.sql.lookup.fill(&set);
-        let params: Vec<Value> = order
-            .iter()
-            .flat_map(|&k| {
-                let cols = &self.parts[k].cols;
-                chunks[k]
-                    .iter()
-                    .flat_map(move |key| key.iter().zip(cols).map(|(d, c)| c.bind(d)))
-            })
-            .collect();
+        let mut params = Vec::new();
+        for &k in &order {
+            let cols = &self.parts[k].cols;
+            let mut bind = |key: &Key| params.extend(key.iter().zip(cols).map(|(d, c)| c.bind(d)));
+            match chunks[k] {
+                Chunk::Fresh(keys) => keys.iter().for_each(|&key| bind(key)),
+                Chunk::Held(keys) => keys.iter().for_each(|key| bind(key)),
+            }
+        }
         (sql, params)
     }
 
-    /// Moves the odometer on; `false` when it wrapped, which ends the run.
+    /// Moves the odometer on, to the next lead when it wrapped; `false` after the last lead, which
+    /// ends the run.
     fn advance(&mut self) -> bool {
-        let mut d = 0;
-        loop {
-            if d == self.at.len() {
-                return false;
-            }
+        let lead = self.leads[self.lead];
+        for d in 0..self.at.len() {
+            let range = self.range(lead, d);
             self.at[d] += 1;
-            if self.at[d] < self.counts[d] {
+            if self.at[d] < range.end {
                 return true;
             }
-            self.at[d] = 0;
-            d += 1;
+            self.at[d] = range.start;
         }
+        self.start(self.lead + 1)
     }
 }
 
@@ -1255,10 +1361,11 @@ impl Iterator for LookupRun<'_> {
     type Item = (String, Vec<Value>);
 
     /// Cost (guard R3): once per chunk/statement, `next` calls `statement` once (cost above) and
-    /// advances the odometer through at most P plan-alias entries. It adds no allocation beyond
-    /// `statement`'s vectors and strings and issues no query itself; the caller executes one source
-    /// query per returned item. P is plan-time, and each chunk is bounded by query_chunk and
-    /// MAX_FILTER_PARAMS.
+    /// advances the odometer through at most P parts, plus, when it wrapped, the O(P) `start` of
+    /// the next lead (an index into `leads`, not a search): O(P) at worst. It adds no allocation
+    /// beyond `statement`'s vectors and strings and issues no query itself; the caller executes
+    /// one source query per returned item. P is fixed by the plan (`LookupRun::new`), and each
+    /// chunk is bounded by query_chunk and MAX_FILTER_PARAMS.
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
@@ -1274,6 +1381,7 @@ impl Iterator for LookupRun<'_> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::lookback::work;
 
     /// Counted at N and 10N pending keys: the reusable chunk is the only key Vec, and its live
     /// capacity stays at most `per` at both sizes. Every key is visited exactly once.
@@ -1351,5 +1459,142 @@ pub(super) mod tests {
         assert!(note_read_ask(&streak, &Ok::<(), anyhow::Error>(()))
             .recovery
             .is_none());
+    }
+
+    /// A grouped view over three tables none of which has lineage, its two plain lookup aliases
+    /// with image columns, and a key of `alias` of the width of its image columns.
+    fn two_plain_aliases() -> (ViewPlan, usize, usize) {
+        let p = crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.kind_id, COUNT(*) AS n FROM items i \
+             JOIN owners o ON o.id = i.owner_id JOIN item_links l ON l.parent_id = o.id \
+             GROUP BY i.kind_id",
+        );
+        let plain: Vec<usize> = plain_lookups(&p)
+            .filter(|&a| !p.aliases[a].image_cols.is_empty())
+            .collect();
+        assert!(plain.len() >= 2, "the fixture has two plain lookup aliases");
+        let (a, b) = (plain[0], plain[1]);
+        (p, a, b)
+    }
+
+    fn image(p: &ViewPlan, alias: usize, i: i64) -> Key {
+        (0..p.aliases[alias].image_cols.len())
+            .map(|_| Datum::Int(i))
+            .collect()
+    }
+
+    fn at(p: u64) -> Position {
+        Position {
+            file: "binlog.000001".into(),
+            pos: p,
+        }
+    }
+
+    /// #1002: the setup of a lookup run visits this flush's new images and allocates the same
+    /// at H = 1 000 and 10 000 remembered images per alias (counters reset right before it): the
+    /// remembered images are slices of the lookback. The statements then pair the new chunk with
+    /// each remembered chunk of the other alias, each remembered image bound once - ceil(H/per)
+    /// statements, the necessary work (`LookupRun`) - and never two remembered chunks alone,
+    /// which would be ceil(H/per)^2 more.
+    #[test]
+    fn lookup_run_setup_does_not_grow_with_held_window() {
+        const PER: usize = 100;
+        let (p, a, b) = two_plain_aliases();
+        let mut setup = [(0, 0); 2];
+        for (i, n) in [1_000usize, 10_000].into_iter().enumerate() {
+            let mut lb = Lookback::default();
+            for k in 0..n {
+                let mut images = vec![KeySet::default(); p.aliases.len()];
+                images[a].insert(image(&p, a, k as i64));
+                images[b].insert(image(&p, b, k as i64));
+                lb.remember(at(k as u64 + 1), at(k as u64), &[a, b], &images);
+            }
+            let mut fresh = vec![KeySet::default(); p.aliases.len()];
+            fresh[a].insert(image(&p, a, -1));
+            let parts: [LookupInput<'_>; 2] =
+                [(a, &fresh[a], lb.held(a)), (b, &fresh[b], lb.held(b))];
+
+            work::take_visits();
+            let (mut run, allocs) = crate::alloc_measure::count(|| {
+                std::hint::black_box(LookupRun::new(&p, &parts, PER).unwrap())
+            });
+            setup[i] = (work::take_visits(), allocs);
+            assert_eq!(setup[i].0, 1, "only the new image is visited at H={n}");
+            assert!(run.parts.iter().all(|part| part.per == PER));
+
+            let (mut statements, mut held_bound) = (0, 0);
+            while !run.done {
+                assert!(matches!(run.chunk(0), Chunk::Fresh(keys) if keys.len() == 1));
+                let Chunk::Held(keys) = run.chunk(1) else {
+                    panic!("the other alias has remembered images only");
+                };
+                held_bound += keys.len();
+                assert!(run.next().is_some());
+                statements += 1;
+            }
+            assert_eq!((statements, held_bound), (n.div_ceil(PER), n), "at H={n}");
+            println!(
+                "H={n}: setup visits={} allocations={allocs}; statements={statements} \
+                 remembered images bound={held_bound}",
+                setup[i].0
+            );
+        }
+        assert!(setup[0].1 > 0, "the measurement includes the setup");
+        assert_eq!(setup[0], setup[1]);
+    }
+
+    /// New and remembered images on both aliases, one image a chunk: the run hands out every
+    /// chunk pair with a new chunk in it once, and none of remembered chunks only -
+    /// (2 + 3) * (1 + 2) - 3 * 2 = 9 statements. With nothing remembered it runs every pair, in
+    /// the odometer's order, as before. The leads are found once, when the run is made.
+    #[test]
+    fn lookup_run_pairs_every_new_chunk_and_no_remembered_only_one() {
+        let (p, a, b) = two_plain_aliases();
+        let mut images = vec![KeySet::default(); p.aliases.len()];
+        images[a].extend([10, 11, 12].map(|i| image(&p, a, i)));
+        images[b].extend([20, 21].map(|i| image(&p, b, i)));
+        let mut lb = Lookback::default();
+        lb.remember(at(9), at(1), &[a, b], &images);
+        let mut fresh = vec![KeySet::default(); p.aliases.len()];
+        fresh[a].extend([1, 2].map(|i| image(&p, a, i)));
+        fresh[b].insert(image(&p, b, 3));
+
+        let walk = |parts: &[LookupInput<'_>], leads: &[usize]| {
+            let mut run = LookupRun::new(&p, parts, 1).unwrap();
+            assert_eq!(run.leads, leads);
+            let mut seen = Vec::new();
+            while !run.done {
+                seen.push((run.at[0], run.at[1]));
+                assert!(run.next().is_some());
+            }
+            assert!(run.next().is_none());
+            seen
+        };
+        let mut seen = walk(
+            &[(a, &fresh[a], lb.held(a)), (b, &fresh[b], lb.held(b))],
+            &[0, 1],
+        );
+        // a: chunks 0..2 new, 2..5 remembered; b: chunk 0 new, 1..3 remembered.
+        let mut expected: Vec<(usize, usize)> = (0..5)
+            .flat_map(|x| (0..3).map(move |y| (x, y)))
+            .filter(|&(x, y)| x < 2 || y < 1)
+            .collect();
+        seen.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
+
+        let nothing = Lookback::default();
+        let seen = walk(
+            &[
+                (a, &fresh[a], nothing.held(a)),
+                (b, &fresh[b], nothing.held(b)),
+            ],
+            &[0],
+        );
+        assert_eq!(seen, [(0, 0), (1, 0)]);
+        // b with nothing new and nothing remembered: no lead has a chunk of it, no statement.
+        let none = KeySet::default();
+        let seen = walk(&[(a, &fresh[a], lb.held(a)), (b, &none, &[][..])], &[]);
+        assert!(seen.is_empty());
     }
 }
