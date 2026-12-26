@@ -355,7 +355,7 @@ pub(super) fn lower_pos(floor: &mut Position, p: Option<&Position>) {
     if let Some(p) = p.filter(|p| !p.file.is_empty()) {
         #[cfg(test)]
         crate::metrics::work::position_compare();
-        if **p < *floor {
+        if *p < *floor {
             floor.clone_from(p);
         }
     }
