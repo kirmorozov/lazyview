@@ -1553,6 +1553,54 @@ where
     Ok(rows)
 }
 
+/// Runs a source statement and hands each row to `on_row` as it arrives. Unlike
+/// [`exec_source`], this does not collect the result set: the hop-answer cache uses it to keep
+/// only its bounded input chunk and the cache entries admitted by the byte pot.
+///
+/// With `fresh`, the prepared statement stays open until the stream is exhausted and is closed
+/// afterwards, preserving MariaDB's fresh-statement rule. A stream error is returned after the
+/// statement close; the connection's other bounded-read error handling remains unchanged.
+pub async fn exec_source_rows<F>(
+    src: &mut Conn,
+    sql: String,
+    params: Vec<Value>,
+    fresh: bool,
+    mut on_row: F,
+) -> Result<()>
+where
+    F: FnMut(Row),
+{
+    if !fresh {
+        let mut result = src.exec_iter(sql, params).await?;
+        while let Some(row) = result.next().await? {
+            on_row(row);
+        }
+        return Ok(());
+    }
+
+    let stmt = src.prep(sql).await?;
+    let mut result = match src.exec_iter(&stmt, params).await {
+        Ok(result) => result,
+        Err(e) => {
+            let closed = src.close(stmt).await;
+            closed?;
+            return Err(e.into());
+        }
+    };
+    let streamed = async {
+        while let Some(row) = result.next().await? {
+            on_row(row);
+        }
+        Ok::<(), mysql_async::Error>(())
+    }
+    .await;
+    drop(result);
+    let closed = src.close(stmt).await;
+    streamed?;
+    closed?;
+    Ok(())
+}
+
 /// Current source rows matching `filter` (any predicate over the view's FROM clause, with
 /// `params`), in the form [`diff`] and [`insert_rows`] expect (see [`Layout::normalize_source`]).
 pub async fn read_source_filtered(

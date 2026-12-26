@@ -34,7 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::access::{AccessPlan, Hop, Path};
 use crate::accumulate::{KeySet, UnitSet};
@@ -42,8 +42,7 @@ use crate::analyze::ViewPlan;
 use crate::binlog::Position;
 use crate::catalog::TableRef;
 use crate::datum::{Datum, Key};
-use crate::dedup::hop::{HopPlan, Hops};
-use crate::dedup::{HopId, Key as Id, SpaceId};
+use crate::dedup::Key as Id;
 
 /// Remembered images of one view version, and its hop answers.
 #[derive(Default)]
@@ -205,13 +204,39 @@ impl Lookback {
     }
 }
 
+/// One cached unit id. Tuple payloads are shared with the `UnitSet` that serves them; integer
+/// ids stay inline and allocate nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum SharedId {
+    Int(u64),
+    Tuple(Arc<[Datum]>),
+}
+
+impl SharedId {
+    fn from_id(id: Id) -> SharedId {
+        match id {
+            Id::Int(v) => Self::Int(v),
+            Id::Tuple(key) => Self::Tuple(Arc::from(key)),
+        }
+    }
+}
+
+/// The result of projecting one image's link and looking up its kept answer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HopServe<'a> {
+    Hit(&'a [SharedId]),
+    Miss,
+    NoLink,
+}
+
 /// The hop of an alias whose changed rows the version's lookups resolve from kept answers.
 struct HopUse {
-    id: HopId,
     hop: Hop,
     /// Where each link column sits in the alias's images (`AliasPlan::image_cols` order).
     at: Box<[usize]>,
 }
+
+type AnswerMap = HashMap<Key, Vec<SharedId>, foldhash::fast::RandomState>;
 
 /// The hop answers of one view version (#330). The access plan names, for an alias that is
 /// neither a unit nor a partial unit of its own, the hop its units come through: the link columns
@@ -234,7 +259,15 @@ pub(crate) struct HopAnswers {
     plan: String,
     /// Per alias of the plan.
     uses: Vec<Option<HopUse>>,
-    cache: Hops,
+    /// Per alias, link -> the shared ids answered for it.
+    cache: Vec<AnswerMap>,
+    hop_bytes: Vec<usize>,
+    entries: usize,
+    bytes: usize,
+    #[cfg(test)]
+    peak_bytes: usize,
+    #[cfg(test)]
+    cache_writes: usize,
     /// What this version charged to the pot ([`hop_held_gauge`]).
     held: u64,
     /// A chain changed since the answers were kept.
@@ -243,30 +276,22 @@ pub(crate) struct HopAnswers {
 
 impl HopAnswers {
     fn new(plan: &ViewPlan) -> HopAnswers {
-        let mut cache = Hops::new(usize::MAX);
-        let uses = hop_uses(plan)
+        let uses: Vec<Option<HopUse>> = hop_uses(plan)
             .into_iter()
-            .enumerate()
-            .map(|(alias, u)| {
-                u.map(|(hop, at)| HopUse {
-                    id: cache.add(HopPlan {
-                        target: 0,
-                        plan: 0,
-                        alias,
-                        space: SpaceId::FULL,
-                        link_cols: hop.link_cols.clone(),
-                        chain: hop.aliases.clone(),
-                        partner: None,
-                    }),
-                    hop,
-                    at,
-                })
-            })
+            .map(|u| u.map(|(hop, at)| HopUse { hop, at }))
             .collect();
+        let n = uses.len();
         HopAnswers {
             plan: plan.hash.clone(),
             uses,
-            cache,
+            cache: (0..n).map(|_| HashMap::default()).collect(),
+            hop_bytes: vec![0; n],
+            entries: 0,
+            bytes: 0,
+            #[cfg(test)]
+            peak_bytes: 0,
+            #[cfg(test)]
+            cache_writes: 0,
             held: 0,
             stale: false,
         }
@@ -277,78 +302,66 @@ impl HopAnswers {
         self.uses.get(alias)?.as_ref().map(|u| &u.hop)
     }
 
-    /// The link of `image` (an image of `alias`) into `link`, and its kept answer's units added
-    /// to `units`: `Some(true)` when one is kept, `Some(false)` when not, `None` when the image
-    /// has no such link (never, by the plan; the caller then asks for the images as before).
-    /// Reuses `link`'s buffer: an integer link allocates nothing.
-    pub(crate) fn serve(
-        &self,
+    /// Projects `image`'s link into the reused `link` buffer and borrows its kept answer.
+    /// `Miss` asks for that link; `NoLink` is the plan's fallback case. No id is cloned here.
+    pub(crate) fn serve<'a>(
+        &'a self,
         alias: usize,
         image: &[Datum],
         link: &mut Vec<Datum>,
-        units: &mut UnitSet,
-    ) -> Option<bool> {
-        let u = self.uses.get(alias)?.as_ref()?;
+    ) -> HopServe<'a> {
+        let Some(u) = self.uses.get(alias).and_then(Option::as_ref) else {
+            return HopServe::NoLink;
+        };
         link.clear();
         for &i in u.at.iter() {
-            link.push(image.get(i)?.clone());
+            let Some(d) = image.get(i) else {
+                return HopServe::NoLink;
+            };
+            link.push(d.clone());
         }
-        Some(match self.cache.get(u.id, link.as_slice()) {
-            Some(ids) => {
-                add_ids(units, ids);
-                true
-            }
-            None => false,
-        })
+        match self.cache[alias].get(link.as_slice()) {
+            Some(ids) => HopServe::Hit(ids),
+            None => HopServe::Miss,
+        }
     }
 
-    /// The answer of one hop statement over `links`: every unit it names joins `units`, and each
-    /// link's units are kept while the pot has room. A row naming no link of `links` keeps nothing
-    /// of the statement (its units are still used).
-    pub(crate) fn answer(
-        &mut self,
-        alias: usize,
-        links: &[Key],
-        pairs: Vec<(Key, Id)>,
-        units: &mut UnitSet,
-    ) {
-        for (_, id) in &pairs {
-            add_ids(units, std::slice::from_ref(id));
-        }
-        let Some(h) = self.uses.get(alias).and_then(Option::as_ref).map(|u| u.id) else {
-            return;
-        };
-        let gauge = hop_held_gauge();
-        if gauge.held() >= HOP_BUDGET.load(Ordering::Relaxed) {
-            gauge.decide_n(1);
-            return;
-        }
-        let mut by_link: HashMap<Key, Vec<Id>> =
-            links.iter().map(|l| (l.clone(), Vec::new())).collect();
-        for (l, id) in pairs {
-            match by_link.get_mut(&l) {
-                Some(ids) => ids.push(id),
-                None => return,
-            }
-        }
-        for (l, ids) in by_link {
-            self.cache.taken(h, &l);
-            self.cache.answer(h, l, ids);
-        }
-        self.settle();
+    /// Starts one bounded statement fill. The link index and started flags are at most
+    /// `query_chunk`; no returned-row collection is made.
+    pub(crate) fn fill<'a>(&'a mut self, alias: usize, links: &'a [Key]) -> HopFill<'a> {
+        assert!(
+            alias < self.cache.len(),
+            "hop alias {alias} is out of range"
+        );
+        HopFill::new(self, alias, links)
     }
 
     /// Every kept answer goes.
     fn clear(&mut self) {
-        for u in self.uses.iter().flatten() {
-            self.cache.clear(u.id);
+        for map in &mut self.cache {
+            map.clear();
         }
+        self.hop_bytes.fill(0);
+        self.entries = 0;
+        self.bytes = 0;
         self.settle();
     }
 
     /// Brings the pot to what the cache holds now (once per statement or clear, never per link).
     fn settle(&mut self) {
-        let now = self.cache.bytes() as u64;
+        debug_assert_eq!(
+            self.entries,
+            self.cache.iter().map(HashMap::len).sum::<usize>()
+        );
+        for (alias, map) in self.cache.iter().enumerate() {
+            let bytes = map
+                .iter()
+                .map(|(link, ids)| shared_entry_bytes(link, ids))
+                .sum::<usize>();
+            debug_assert_eq!(self.hop_bytes[alias], bytes);
+        }
+        debug_assert_eq!(self.bytes, self.hop_bytes.iter().sum::<usize>());
+        let now = self.bytes as u64;
         let gauge = hop_held_gauge();
         if now > self.held {
             gauge.charge(now - self.held);
@@ -356,6 +369,105 @@ impl HopAnswers {
             gauge.release(self.held - now);
         }
         self.held = now;
+    }
+
+    /// The signed byte delta of one row's first or subsequent cache insertion.
+    fn row_cost(&self, alias: usize, link: &Key, first: bool) -> Option<i64> {
+        let map = &self.cache[alias];
+        if first {
+            let old = map.get(link).map_or(0, |ids| shared_entry_bytes(link, ids));
+            Some((48 + 40 * link.len() + 24) as i64 - old as i64)
+        } else {
+            map.get(link)?;
+            Some(24)
+        }
+    }
+
+    /// The signed byte delta of caching an empty answer for `link`.
+    fn empty_cost(&self, alias: usize, link: &Key) -> i64 {
+        let old = self.cache[alias]
+            .get(link)
+            .map_or(0, |ids| shared_entry_bytes(link, ids));
+        (48 + 40 * link.len()) as i64 - old as i64
+    }
+
+    /// Checks the process pot including this cache's un-settled row insertions.
+    fn can_cache(&self, gauge: &crate::metrics::HeldGauge, cost: i64) -> bool {
+        let other = gauge.held().saturating_sub(self.held) as i128;
+        let projected = other + self.bytes as i128 + cost as i128;
+        projected <= HOP_BUDGET.load(Ordering::Relaxed) as i128
+    }
+
+    fn adjust_bytes(&mut self, alias: usize, old: usize, new: usize) {
+        if new >= old {
+            let delta = new - old;
+            self.bytes += delta;
+            self.hop_bytes[alias] += delta;
+        } else {
+            let delta = old - new;
+            self.bytes -= delta;
+            self.hop_bytes[alias] -= delta;
+        }
+        #[cfg(test)]
+        {
+            self.peak_bytes = self.peak_bytes.max(self.bytes);
+        }
+    }
+
+    /// Replaces or creates one complete/partial entry, accounting for its old bytes first.
+    fn put_entry(&mut self, alias: usize, link: Key, ids: Vec<SharedId>) {
+        let (old, new, vacant) = {
+            let map = &mut self.cache[alias];
+            match map.entry(link) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    let old = shared_entry_bytes(e.key(), e.get());
+                    let new = shared_entry_bytes(e.key(), &ids);
+                    e.insert(ids);
+                    (old, new, false)
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let new = shared_entry_bytes(e.key(), &ids);
+                    e.insert(ids);
+                    (0, new, true)
+                }
+            }
+        };
+        if vacant {
+            self.entries += 1;
+        }
+        #[cfg(test)]
+        {
+            self.cache_writes += 1;
+        }
+        self.adjust_bytes(alias, old, new);
+    }
+
+    /// Appends one id to an entry started earlier in this fill.
+    fn append_entry(&mut self, alias: usize, link: &Key, id: SharedId) {
+        #[cfg(test)]
+        {
+            self.cache_writes += 1;
+        }
+        let (old, new) = {
+            let ids = self.cache[alias]
+                .get_mut(link)
+                .expect("a started hop answer has an entry");
+            let old = shared_entry_bytes(link, ids);
+            ids.push(id);
+            let new = shared_entry_bytes(link, ids);
+            (old, new)
+        };
+        self.adjust_bytes(alias, old, new);
+    }
+
+    fn remove_entry(&mut self, alias: usize, link: &Key) {
+        let Some(ids) = self.cache[alias].remove(link) else {
+            return;
+        };
+        let bytes = shared_entry_bytes(link, &ids);
+        self.entries -= 1;
+        self.bytes -= bytes;
+        self.hop_bytes[alias] -= bytes;
     }
 }
 
@@ -365,14 +477,130 @@ impl Drop for HopAnswers {
     }
 }
 
-fn add_ids(units: &mut UnitSet, ids: &[Id]) {
+/// One statement's row-by-row cache fill. A budget refusal during rows makes the chunk
+/// incomplete, so `finish` discards every partial entry rather than serving a partial answer.
+pub(crate) struct HopFill<'a> {
+    answers: &'a mut HopAnswers,
+    links: &'a [Key],
+    alias: usize,
+    at: HashMap<Key, usize>,
+    started: Vec<bool>,
+    caching: bool,
+    incomplete: bool,
+    invalid: bool,
+}
+
+impl<'a> HopFill<'a> {
+    fn new(answers: &'a mut HopAnswers, alias: usize, links: &'a [Key]) -> Self {
+        let gauge = hop_held_gauge();
+        let caching = gauge.held() < HOP_BUDGET.load(Ordering::Relaxed);
+        if !caching {
+            gauge.decide_n(1);
+        }
+        let mut at = HashMap::default();
+        for (i, link) in links.iter().enumerate() {
+            at.entry(link.clone()).or_insert(i);
+        }
+        Self {
+            answers,
+            links,
+            alias,
+            at,
+            started: vec![false; links.len()],
+            caching,
+            incomplete: false,
+            invalid: false,
+        }
+    }
+
+    /// Uses one streamed row for the current units and, while the pot allows it, for the cache.
+    pub(crate) fn row(&mut self, link: Key, id: Id, units: &mut UnitSet) {
+        let Some(&i) = self.at.get(&link) else {
+            self.invalid = true;
+            self.caching = false;
+            units.insert_id(id);
+            return;
+        };
+        if self.invalid || !self.caching {
+            units.insert_id(id);
+            return;
+        }
+        let first = !self.started[i];
+        let Some(cost) = self.answers.row_cost(self.alias, &link, first) else {
+            self.invalid = true;
+            self.caching = false;
+            units.insert_id(id);
+            return;
+        };
+        let gauge = hop_held_gauge();
+        if !self.answers.can_cache(gauge, cost) {
+            self.caching = false;
+            self.incomplete = true;
+            gauge.decide_n(1);
+            units.insert_id(id);
+            return;
+        }
+        let shared = SharedId::from_id(id);
+        add_shared_ids(units, std::slice::from_ref(&shared));
+        if first {
+            self.answers.put_entry(self.alias, link, vec![shared]);
+            self.started[i] = true;
+        } else {
+            self.answers.append_entry(self.alias, &link, shared);
+        }
+    }
+
+    /// Abandons a fill whose source read failed, dropping every partial entry and settling the pot.
+    pub(crate) fn abort(mut self) {
+        self.invalid = true;
+        self.finish();
+    }
+
+    /// Completes empty answers within the pot, or drops a partial/invalid chunk. The gauge is
+    /// settled once here, as before; every individual mutation was budget-checked before it ran.
+    pub(crate) fn finish(mut self) {
+        if self.invalid || self.incomplete {
+            for (i, link) in self.links.iter().enumerate() {
+                if self.started[i] {
+                    self.answers.remove_entry(self.alias, link);
+                }
+            }
+            self.answers.settle();
+            return;
+        }
+        if self.caching {
+            let gauge = hop_held_gauge();
+            for i in 0..self.links.len() {
+                if self.started[i] {
+                    continue;
+                }
+                let cost = self.answers.empty_cost(self.alias, &self.links[i]);
+                if !self.answers.can_cache(gauge, cost) {
+                    self.caching = false;
+                    gauge.decide_n(1);
+                    break;
+                }
+                self.answers
+                    .put_entry(self.alias, self.links[i].clone(), Vec::new());
+            }
+        }
+        self.answers.settle();
+    }
+}
+
+fn shared_entry_bytes(link: &[Datum], ids: &[SharedId]) -> usize {
+    48 + 40 * link.len() + 24 * ids.len()
+}
+
+/// Adds a borrowed cached answer to the output set. Tuple payloads are shared, not cloned.
+pub(crate) fn add_shared_ids(units: &mut UnitSet, ids: &[SharedId]) {
     for id in ids {
         match id {
-            Id::Int(v) => {
+            SharedId::Int(v) => {
                 units.ints.insert(*v);
             }
-            Id::Tuple(t) => {
-                units.keys.insert(t.clone());
+            SharedId::Tuple(key) => {
+                units.insert_shared(key.clone());
             }
         }
     }
@@ -469,6 +697,8 @@ fn hop_held_gauge() -> &'static crate::metrics::HeldGauge {
 mod tests {
     use super::*;
 
+    static HOP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn pos(p: u64) -> Position {
         Position {
             file: "binlog.000001".into(),
@@ -545,10 +775,25 @@ mod tests {
         v.iter().map(|&i| Datum::Int(i)).collect()
     }
 
+    fn serve<'a>(
+        h: &'a HopAnswers,
+        alias: usize,
+        image: &[Datum],
+        link: &mut Vec<Datum>,
+        units: &mut UnitSet,
+    ) -> HopServe<'a> {
+        let result = h.serve(alias, image, link);
+        if let HopServe::Hit(ids) = &result {
+            add_shared_ids(units, ids);
+        }
+        result
+    }
+
     /// #330: the hop alias's answers are kept, served to the next change, dropped once a chain
     /// table changed, charged to the process's pot while kept, and not kept past it.
     #[test]
     fn hop_answers_are_kept_until_a_chain_changes() {
+        let _guard = HOP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let plan = crate::dedup::testkit::plan(HOP_VIEW);
         let pv = plan.aliases.iter().position(|a| a.name == "pv").unwrap();
         assert!(
@@ -570,7 +815,7 @@ mod tests {
         // An image of `pv` is its primary key (item_id, key_id, scope_id); the link is item_id.
         let image = key(&[7, 99, 0]);
         let (mut link, mut units) = (Vec::new(), UnitSet::default());
-        assert_eq!(h.serve(pv, &image, &mut link, &mut units), Some(false));
+        assert_eq!(serve(h, pv, &image, &mut link, &mut units), HopServe::Miss);
         assert_eq!(link, [Datum::Int(7)]);
         // The statement for links 7 and 8: 7 reaches units 70 and 71, 8 none.
         let links = [key(&[7]), key(&[8])];
@@ -579,15 +824,26 @@ mod tests {
                 .map(|&u| (key(&[7]), Id::from_parts(key(&[u]))))
                 .collect()
         };
-        h.answer(pv, &links, pairs(&[70, 71]), &mut units);
+        {
+            let mut fill = h.fill(pv, &links);
+            for (link, id) in pairs(&[70, 71]) {
+                fill.row(link, id, &mut units);
+            }
+            fill.finish();
+        }
         assert_eq!(units.len(), 2);
         assert!(gauge.held() > held0, "kept answers are charged to the pot");
         let mut again = UnitSet::default();
-        assert_eq!(h.serve(pv, &image, &mut link, &mut again), Some(true));
+        assert!(matches!(
+            serve(h, pv, &image, &mut link, &mut again),
+            HopServe::Hit(_)
+        ));
         assert_eq!(again.len(), 2);
-        assert_eq!(
-            h.serve(pv, &key(&[8, 99, 0]), &mut link, &mut again),
-            Some(true),
+        assert!(
+            matches!(
+                serve(h, pv, &key(&[8, 99, 0]), &mut link, &mut again),
+                HopServe::Hit(_)
+            ),
             "an empty answer is kept too"
         );
         assert_eq!(again.len(), 2);
@@ -597,21 +853,121 @@ mod tests {
         let h = lb.hop_answers(&plan);
         assert_eq!(gauge.held(), held0);
         let mut none = UnitSet::default();
-        assert_eq!(h.serve(pv, &image, &mut link, &mut none), Some(false));
+        assert_eq!(serve(h, pv, &image, &mut link, &mut none), HopServe::Miss);
 
         // A full pot keeps nothing more and counts the decision; the answer is still used.
         set_hop_budget(0);
         let decided = gauge.decisions();
         let mut used = UnitSet::default();
-        h.answer(pv, &links[..1], pairs(&[70]), &mut used);
+        {
+            let mut fill = h.fill(pv, &links[..1]);
+            for (link, id) in pairs(&[70]) {
+                fill.row(link, id, &mut used);
+            }
+            fill.finish();
+        }
         assert_eq!((used.len(), gauge.decisions() - decided), (1, 1));
-        assert_eq!(h.serve(pv, &image, &mut link, &mut none), Some(false));
+        assert_eq!(serve(h, pv, &image, &mut link, &mut none), HopServe::Miss);
 
         // What a version keeps goes back to the pot with its answers.
         set_hop_budget(1 << 20);
-        h.answer(pv, &links[..1], pairs(&[70]), &mut used);
+        {
+            let mut fill = h.fill(pv, &links[..1]);
+            for (link, id) in pairs(&[70]) {
+                fill.row(link, id, &mut used);
+            }
+            fill.finish();
+        }
         assert!(gauge.held() > held0);
         lb.drop_hops();
         assert_eq!(gauge.held(), held0);
+    }
+
+    #[test]
+    fn hop_cache_shares_tuple_payloads() {
+        let _guard = HOP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_hop_budget(1 << 20);
+        let plan = crate::dedup::testkit::plan(HOP_VIEW);
+        let pv = plan.aliases.iter().position(|a| a.name == "pv").unwrap();
+        let mut lb = Lookback::default();
+        let h = lb.hop_answers(&plan);
+        let links = [key(&[7])];
+        let mut units = UnitSet::default();
+        {
+            let mut fill = h.fill(pv, &links);
+            fill.row(links[0].clone(), Id::from_parts(key(&[70, 71])), &mut units);
+            fill.finish();
+        }
+        assert_eq!(units.len(), 1);
+
+        let image = key(&[7, 99, 0]);
+        let mut link = Vec::new();
+        let mut again = UnitSet::default();
+        let HopServe::Hit(ids) = h.serve(pv, &image, &mut link) else {
+            panic!("the filled answer was not served");
+        };
+        let SharedId::Tuple(cached) = &ids[0] else {
+            panic!("the fixture needs a tuple id");
+        };
+        let ptr = std::sync::Arc::as_ptr(cached);
+        add_shared_ids(&mut again, ids);
+        assert!(again.contains(&key(&[70, 71])));
+        assert!(again.keys.iter().any(|key| {
+            match key {
+                crate::accumulate::UnitKey::Shared(shared) => {
+                    std::ptr::addr_eq(std::sync::Arc::as_ptr(shared), ptr)
+                }
+                _ => false,
+            }
+        }));
+    }
+
+    #[test]
+    fn hop_cache_budget_is_checked_before_each_row() {
+        let _guard = HOP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = crate::dedup::testkit::plan(HOP_VIEW);
+        let pv = plan.aliases.iter().position(|a| a.name == "pv").unwrap();
+        let gauge = hop_held_gauge();
+        for n in [1_000usize, 10_000] {
+            let mut lb = Lookback::default();
+            let h = lb.hop_answers(&plan);
+            let held0 = gauge.held();
+            let links = [key(&[7])];
+            let first_bytes = 48 + 40 * links[0].len() + 24;
+            set_hop_budget(held0 + first_bytes as u64);
+            let decided = gauge.decisions();
+            let mut units = UnitSet::default();
+            {
+                let mut fill = h.fill(pv, &links);
+                for i in 0..n {
+                    // The first entry exactly fills the pot; every later append is refused before it runs.
+                    fill.row(
+                        links[0].clone(),
+                        Id::from_parts(key(&[70 + i as i64])),
+                        &mut units,
+                    );
+                }
+                fill.finish();
+            }
+            assert_eq!(
+                units.len(),
+                n,
+                "every streamed row still answers the refresh"
+            );
+            assert_eq!(h.peak_bytes, first_bytes);
+            assert_eq!(h.cache_writes, 1, "only the first row was cached at {n}");
+            assert!(held0 + h.peak_bytes as u64 <= HOP_BUDGET.load(Ordering::Relaxed));
+            assert_eq!(h.bytes, 0, "the incomplete answer is not cached");
+            assert_eq!(gauge.held(), held0);
+            assert_eq!(gauge.decisions() - decided, 1);
+            let image = key(&[7, 99, 0]);
+            let mut link = Vec::new();
+            let mut none = UnitSet::default();
+            assert_eq!(serve(h, pv, &image, &mut link, &mut none), HopServe::Miss);
+            println!(
+                "rows={n}: cache writes={}, peak={}, budget={}",
+                h.cache_writes, h.peak_bytes, first_bytes
+            );
+        }
     }
 }

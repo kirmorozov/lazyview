@@ -1,7 +1,10 @@
 //! Buffered, de-duplicated change sets per view (hot path: hash/bitmap inserts only).
 
+use std::borrow::Borrow;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use crate::analyze::follow::{derive_cols, Derivation};
@@ -20,12 +23,65 @@ use mysql_async::binlog::row::BinlogRow;
 /// Hash set of non-integer keys (and row images): std HashSet with the foldhash hasher.
 pub type KeySet = HashSet<Key, foldhash::fast::RandomState>;
 
+/// A unit key owns its tuple, or shares the tuple kept by a hop-answer cache.
+///
+/// The ordinary owned arm is the hot path's existing representation. The shared arm lets a
+/// cached answer be handed to a `UnitSet` by cloning only an `Arc`, never the tuple payload.
+#[derive(Debug, Clone)]
+pub enum UnitKey {
+    Owned(Key),
+    Shared(Arc<[Datum]>),
+}
+
+impl UnitKey {
+    fn as_slice(&self) -> &[Datum] {
+        match self {
+            Self::Owned(key) => key,
+            Self::Shared(key) => key,
+        }
+    }
+
+    fn owned(&self) -> Key {
+        match self {
+            Self::Owned(key) => key.clone(),
+            Self::Shared(key) => key.as_ref().to_vec().into_boxed_slice(),
+        }
+    }
+
+    fn into_owned(self) -> Key {
+        match self {
+            Self::Owned(key) => key,
+            Self::Shared(key) => key.as_ref().to_vec().into_boxed_slice(),
+        }
+    }
+}
+
+impl PartialEq for UnitKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for UnitKey {}
+
+impl Hash for UnitKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Borrow<[Datum]> for UnitKey {
+    fn borrow(&self) -> &[Datum] {
+        self.as_slice()
+    }
+}
+
 /// Unit keys. Single-column integer keys live in an `IntSet` (src/intset.rs), everything else
-/// in a `KeySet`.
+/// in a set of owned or shared tuple keys.
 #[derive(Default, Debug, Clone)]
 pub struct UnitSet {
     pub ints: IntSet,
-    pub keys: KeySet,
+    pub keys: HashSet<UnitKey, foldhash::fast::RandomState>,
 }
 
 impl UnitSet {
@@ -34,7 +90,24 @@ impl UnitSet {
         if let [Datum::Int(i)] = &*key {
             self.ints.insert(intset::from_i64(*i))
         } else {
-            self.keys.insert(key)
+            self.keys.insert(UnitKey::Owned(key))
+        }
+    }
+
+    /// Adds a dedup id, moving a tuple into this set when it is not shared already.
+    pub(crate) fn insert_id(&mut self, id: crate::dedup::Key) -> bool {
+        match id {
+            crate::dedup::Key::Int(v) => self.ints.insert(v),
+            crate::dedup::Key::Tuple(key) => self.insert(key),
+        }
+    }
+
+    /// Adds a tuple shared with a hop-answer cache without cloning its payload.
+    pub(crate) fn insert_shared(&mut self, key: Arc<[Datum]>) -> bool {
+        if let [Datum::Int(i)] = &*key {
+            self.ints.insert(intset::from_i64(*i))
+        } else {
+            self.keys.insert(UnitKey::Shared(key))
         }
     }
 
@@ -47,7 +120,7 @@ impl UnitSet {
     pub fn insert_datum(&mut self, d: Datum) -> bool {
         match d {
             Datum::Int(i) => self.insert_int(i),
-            d => self.keys.insert(Key::from([d])),
+            d => self.keys.insert(UnitKey::Owned(Key::from([d]))),
         }
     }
 
@@ -68,7 +141,7 @@ impl UnitSet {
     pub fn extend_from(&mut self, other: &UnitSet) {
         self.ints.union_from(&other.ints);
         for k in &other.keys {
-            if !self.keys.contains(k) {
+            if !self.keys.contains(k.as_slice()) {
                 self.keys.insert(k.clone());
             }
         }
@@ -95,7 +168,7 @@ impl UnitSet {
         if !cur.is_empty() {
             out.push(UnitChunk::Ints(cur));
         }
-        let keys: Vec<Key> = self.keys.iter().cloned().collect();
+        let keys: Vec<Key> = self.keys.iter().map(UnitKey::owned).collect();
         for c in keys.chunks(n) {
             out.push(UnitChunk::Keys(c.to_vec()));
         }
@@ -108,7 +181,7 @@ impl From<crate::dedup::IdSet> for UnitSet {
     fn from(s: crate::dedup::IdSet) -> UnitSet {
         UnitSet {
             ints: s.ints,
-            keys: s.keys,
+            keys: s.keys.into_iter().map(UnitKey::Owned).collect(),
         }
     }
 }
@@ -117,7 +190,7 @@ impl From<UnitSet> for crate::dedup::IdSet {
     fn from(u: UnitSet) -> crate::dedup::IdSet {
         crate::dedup::IdSet {
             ints: u.ints,
-            keys: u.keys,
+            keys: u.keys.into_iter().map(UnitKey::into_owned).collect(),
         }
     }
 }
@@ -127,7 +200,7 @@ impl From<UnitSet> for crate::dedup::IdSet {
 /// sorted integer keys first, then the other keys.
 pub struct ChunkCursor {
     ints: IntSet,
-    keys: std::iter::Peekable<std::collections::hash_set::IntoIter<Key>>,
+    keys: std::iter::Peekable<std::collections::hash_set::IntoIter<UnitKey>>,
     left: usize,
 }
 
@@ -160,7 +233,12 @@ impl ChunkCursor {
             return Some(UnitChunk::Ints(v));
         }
         if self.keys.peek().is_some() {
-            let v: Vec<Key> = self.keys.by_ref().take(n).collect();
+            let v: Vec<Key> = self
+                .keys
+                .by_ref()
+                .take(n)
+                .map(UnitKey::into_owned)
+                .collect();
             self.left -= v.len();
             return Some(UnitChunk::Keys(v));
         }
@@ -3077,10 +3155,7 @@ mod tests {
         feed_with_image(&p, 0, &mut dirty, None, Some(&row("a", 1)), None);
         assert_eq!((dirty.tally.ids_marked, dirty.tally.ids_absorbed), (1, 0));
         assert!(dirty.units.ints.is_empty());
-        assert!(dirty
-            .units
-            .keys
-            .contains(&Key::from([Datum::Bytes(b"a".to_vec())])));
+        assert!(dirty.units.contains(&[Datum::Bytes(b"a".to_vec())]));
     }
 
     /// Rows failing an alias's constant filters are not its rows: a change with both sides

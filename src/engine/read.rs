@@ -7,7 +7,7 @@ use crate::engine::connect::{server_code, server_gone, ReadTimedOut, SourceConne
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
-use crate::lookback::Lookback;
+use crate::lookback::{add_shared_ids, HopAnswers, HopServe, Lookback};
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
 use crate::mv::Layout;
@@ -15,7 +15,7 @@ use crate::source;
 use crate::target;
 use anyhow::{anyhow, bail, Result};
 use mysql_async::{Conn, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use tracing::{debug, info, warn};
 
 impl ReadRole {
@@ -709,6 +709,10 @@ impl Engine {
 pub(super) type RowsFut<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<mysql_async::Row>>> + Send + 'a>>;
 
+/// A source statement consumed row by row, without collecting its result set.
+pub(super) type SourceRowsFut<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
 /// The layout's unit rows that a read of a materialized table answered (see [`Reads::mv_read`]).
 pub(super) type MvFut<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<Value>>>> + Send + 'a>>;
@@ -746,6 +750,23 @@ pub(super) trait Reads {
     /// One statement on a source session, counted as a lookup query of whoever runs it (and beat
     /// by the loop, which owns the liveness gauge — see [`Reads for Engine`]).
     fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_>;
+    /// One statement consumed row by row. The default keeps the existing buffered implementation
+    /// for readers that cannot keep hop answers; the engine overrides it with a real stream.
+    fn source_rows<'a>(
+        &'a mut self,
+        sql: String,
+        params: Vec<Value>,
+        on_row: &'a mut (dyn FnMut(mysql_async::Row) + Send + 'a),
+    ) -> SourceRowsFut<'a> {
+        let rows = self.source(sql, params);
+        Box::pin(async move {
+            let rows = rows.await?;
+            for row in rows {
+                on_row(row);
+            }
+            Ok(())
+        })
+    }
     /// The binlog position every change the lookups above could see is in the binlog before.
     fn snapshot(&mut self) -> PosFut<'_>;
     /// The chunk bound of the lookup statements (`Config::query_chunk`).
@@ -792,6 +813,25 @@ impl Reads for Engine {
             let rows = self.read_lookup(sql, params).await?;
             Metrics::add(&metrics.lookup_queries, 1);
             Ok(rows)
+        })
+    }
+
+    fn source_rows<'a>(
+        &'a mut self,
+        sql: String,
+        params: Vec<Value>,
+        on_row: &'a mut (dyn FnMut(mysql_async::Row) + Send + 'a),
+    ) -> SourceRowsFut<'a> {
+        let metrics = self.metrics.clone();
+        self.metrics.beat();
+        Box::pin(async move {
+            let fresh = self.caps.fresh_snapshot;
+            self.read_statement(async move |c| {
+                c.exec_source_rows(sql, params, fresh, on_row).await
+            })
+            .await?;
+            Metrics::add(&metrics.lookup_queries, 1);
+            Ok(())
         })
     }
 
@@ -846,9 +886,11 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
         if plan.lineage_of(a).is_some() {
             // The old rows always come from the materialized table; the current ones from the
             // hop's answers when the alias has a hop, else from the source by the lineage key.
-            let served = keeps
-                && recent.hop_answers(plan).hop(a).is_some()
-                && hop_lookup(r, plan, recent, a, &images[a], units).await?;
+            let served = if keeps && recent.hop_answers(plan).hop(a).is_some() {
+                hop_lookup(r, recent.hop_answers(plan), a, &images[a], units).await?
+            } else {
+                false
+            };
             let current = !served;
             lineage_lookup(
                 r,
@@ -868,9 +910,11 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
         // One statement per fresh alias, and the single-alias path neither remembers nor prunes:
         // there is no combination whose visibility a snapshot would have to cover.
         for &a in plain.iter().filter(|&&a| fresh(a)) {
-            let served = keeps
-                && recent.hop_answers(plan).hop(a).is_some()
-                && hop_lookup(r, plan, recent, a, &images[a], units).await?;
+            let served = if keeps && recent.hop_answers(plan).hop(a).is_some() {
+                hop_lookup(r, recent.hop_answers(plan), a, &images[a], units).await?
+            } else {
+                false
+            };
             if !served {
                 lookup(r, plan, &[(a, &images[a])], units).await?;
             }
@@ -1097,49 +1141,121 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     Ok(())
 }
 
+/// Missing links of one hop lookup, held only up to the statement chunk bound.
+struct MissingLinks {
+    set: KeySet,
+    per: usize,
+}
+
+impl MissingLinks {
+    fn new(per: usize) -> Self {
+        Self {
+            set: KeySet::default(),
+            per: per.max(1),
+        }
+    }
+
+    /// Adds one miss and returns a full chunk when the bound is reached.
+    fn push(&mut self, link: &[Datum]) -> Option<Vec<Key>> {
+        #[cfg(test)]
+        hop_work::visit(1);
+        self.set.insert(link.into());
+        (self.set.len() == self.per).then(|| self.set.drain().collect())
+    }
+
+    fn finish(&mut self) -> Option<Vec<Key>> {
+        (!self.set.is_empty()).then(|| self.set.drain().collect())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+}
+
+#[cfg(test)]
+mod hop_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn visit(n: usize) {
+        VISITS.with(|v| v.set(v.get() + n as u64));
+    }
+
+    pub(super) fn take() -> u64 {
+        VISITS.with(|v| v.replace(0))
+    }
+}
+
 /// The units of `alias`'s changed rows from the version's hop answers (#330): each image's link
 /// value served from the answer kept for it, and the links no answer is kept for asked together,
 /// one statement per chunk of `query_chunk` links, over the hop's chain tables alone
-/// ([`crate::exec::Dedup::hop_sql`], the dedup core's statement). The answers to those are kept
-/// for the next change ([`crate::lookback::HopAnswers::answer`]). `false`: an image carries no
+/// ([`crate::exec::Dedup::hop_sql`], the dedup core's statement). `false`: an image carries no
 /// such link (the plan says never) and nothing was asked; the caller's own statement answers.
 ///
-/// Cost: per image, one projection of its link columns into a reused buffer and one hash lookup;
-/// a settled repeat change of the same link values runs no statement. Only the misses allocate
-/// (their link, once each).
+/// Cost: per image, one projection of its link columns into a reused buffer and one hash lookup.
+/// A hit walks its U units per link by reference; inserting those units into `UnitSet` clones only
+/// an `Arc` for a tuple, never its payload. A miss inserts into one chunk-local set of at most
+/// `query_chunk` links; each full set is drained into one statement chunk and the source rows are
+/// streamed, so neither the whole missing set nor the whole source result is held.
 async fn hop_lookup<R: Reads + ?Sized>(
     r: &mut R,
-    plan: &ViewPlan,
-    recent: &mut Lookback,
+    answers: &mut HopAnswers,
     alias: usize,
     images: &KeySet,
     units: &mut UnitSet,
 ) -> Result<bool> {
-    let answers = recent.hop_answers(plan);
+    let Some(hop) = answers.hop(alias).cloned() else {
+        return Ok(false);
+    };
+    let per = r.query_chunk().max(1);
     let mut link: Vec<Datum> = Vec::new();
-    let mut missing: HashSet<Key> = HashSet::new();
+    let mut missing = MissingLinks::new(per);
     for image in images {
-        match answers.serve(alias, image, &mut link, units) {
-            Some(true) => {}
-            Some(false) => {
-                missing.insert(link.as_slice().into());
+        match answers.serve(alias, image, &mut link) {
+            HopServe::Hit(ids) => add_shared_ids(units, ids),
+            HopServe::Miss => {
+                if let Some(chunk) = missing.push(&link) {
+                    hop_chunk(r, answers, &hop, alias, &chunk, units).await?;
+                }
             }
-            None => return Ok(false),
+            HopServe::NoLink => return Ok(false),
         }
     }
-    let missing: Vec<Key> = missing.into_iter().collect();
-    for chunk in missing.chunks(r.query_chunk().max(1)) {
-        let answers = recent.hop_answers(plan);
-        let Some(hop) = answers.hop(alias) else {
-            bail!("internal: alias {alias} of `{}` lost its hop", plan.name);
-        };
-        let (sql, params) = crate::exec::Dedup::hop_sql(hop, chunk);
-        let partner = hop.partner.len();
-        let rows = r.source(sql, params).await?;
-        let pairs = crate::exec::HopStatement::rows(chunk, partner, rows);
-        recent.hop_answers(plan).answer(alias, chunk, pairs, units);
+    if let Some(chunk) = missing.finish() {
+        hop_chunk(r, answers, &hop, alias, &chunk, units).await?;
     }
     Ok(true)
+}
+
+/// One bounded hop statement: parse and answer each streamed row directly into `HopFill`.
+async fn hop_chunk<R: Reads + ?Sized>(
+    r: &mut R,
+    answers: &mut HopAnswers,
+    hop: &crate::access::Hop,
+    alias: usize,
+    chunk: &[Key],
+    units: &mut UnitSet,
+) -> Result<()> {
+    let (sql, params) = crate::exec::Dedup::hop_sql(hop, chunk);
+    let parser = crate::exec::HopStatement::row_parser(chunk, hop.partner.len());
+    let mut fill = answers.fill(alias, chunk);
+    let result = r
+        .source_rows(sql, params, &mut |row| {
+            if let Some((link, id)) = parser.row(row) {
+                fill.row(link, id, units);
+            }
+        })
+        .await;
+    if let Err(e) = result {
+        fill.abort();
+        return Err(e);
+    }
+    fill.finish();
+    Ok(())
 }
 
 /// The combination lookup of `parts` on any [`Reads`]: one statement per combination of one chunk
@@ -1359,6 +1475,37 @@ impl Iterator for LookupRun<'_> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// The hop miss path holds one statement chunk at 1,000 and 10,000 changed images, and does
+    /// one counted visit per input image at both sizes.
+    #[test]
+    fn hop_missing_chunks_bound_live_images_at_two_sizes() {
+        const PER: usize = 1_000;
+        for n in [1_000usize, 10_000] {
+            hop_work::take();
+            let mut missing = MissingLinks::new(PER);
+            let mut largest = 0;
+            let mut chunks = 0;
+            for i in 0..n {
+                let key = Key::from([Datum::Int(i as i64)]);
+                if let Some(chunk) = missing.push(&key) {
+                    assert!(chunk.len() <= PER);
+                    largest = largest.max(chunk.len());
+                    chunks += 1;
+                }
+                largest = largest.max(missing.len());
+            }
+            if let Some(chunk) = missing.finish() {
+                assert!(chunk.len() <= PER);
+                largest = largest.max(chunk.len());
+                chunks += 1;
+            }
+            assert!(largest <= PER, "live images {largest} exceed {PER} at {n}");
+            assert_eq!(chunks, n.div_ceil(PER));
+            assert_eq!(hop_work::take(), n as u64, "visit count at {n}");
+            println!("images={n}: largest chunk={largest}, statements={chunks}, visits={n}");
+        }
+    }
 
     /// Counted at N and 10N pending keys: the reusable chunk is the only key Vec, and its live
     /// capacity stays at most `per` at both sizes. Every key is visited exactly once.
