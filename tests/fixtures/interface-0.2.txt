@@ -277,6 +277,9 @@ json|/stats.views.<view>.ids_pending|number
 json|/stats.views.<view>.images_absorbed|number
 json|/stats.views.<view>.images_marked|number
 json|/stats.views.<view>.last_flush_unix|number
+json|/stats.views.<view>.last_build.reason|string
+json|/stats.views.<view>.last_build.unix|number
+json|/stats.views.<view>.last_build|object
 json|/stats.views.<view>.last_whole_view_refresh.reason|string
 json|/stats.views.<view>.last_whole_view_refresh.unix|number
 json|/stats.views.<view>.last_whole_view_refresh|object
