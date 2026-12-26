@@ -30,7 +30,8 @@ use crate::dialect::{scoping, Family, Scoping};
 fn shape(sql: &str, family: Family) -> String {
     let d = parse_definition(&format!("CREATE VIEW v AS {sql}"))
         .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-    let p = plan_for_reparse(&d, "db", &wide_catalog(), family).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+    let p = plan_for_reparse(&d, "db", &wide_catalog(), family)
+        .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
     match &p.mode {
         Mode::Full(why) => format!("FULL: {why}"),
         m => format!("{m:?}: {}", p.select_sql(&[], None)),
