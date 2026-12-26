@@ -25,10 +25,10 @@ fn names(q: &Query) -> Vec<(String, bool)> {
 /// and its items' texts are kept as written.
 #[test]
 fn a_postgres_definition_has_the_servers_names() {
-    let def = r#"CREATE VIEW Totals AS SELECT "Owner", o.Amount AS Total, (SELECT MAX(X.Id) FROM Extra X) AS Top FROM Orders o WHERE "Owner" IS NOT NULL"#;
+    let def = r#"CREATE VIEW Alpha AS SELECT "Name", e.Beta AS Gamma, (SELECT MAX(X.Delta) FROM Items X) AS Epsilon FROM Entities e WHERE "Name" IS NOT NULL"#;
     let p = parse_definition_in(Family::Postgres, def).unwrap();
     assert_eq!(p.family, Family::Postgres);
-    assert_eq!(p.name, "totals");
+    assert_eq!(p.name, "alpha");
     let got = names(&p.query);
     for (name, quoted) in &got {
         assert!(
@@ -36,9 +36,9 @@ fn a_postgres_definition_has_the_servers_names() {
             "{got:?}"
         );
     }
-    assert!(got.contains(&("Owner".to_string(), true)), "{got:?}");
+    assert!(got.contains(&("Name".to_string(), true)), "{got:?}");
     for folded in [
-        "amount", "total", "max", "x", "id", "extra", "top", "orders", "o",
+        "beta", "gamma", "max", "x", "delta", "items", "epsilon", "entities", "e",
     ] {
         assert!(
             got.contains(&(folded.to_string(), false)),
@@ -47,19 +47,19 @@ fn a_postgres_definition_has_the_servers_names() {
     }
     assert_eq!(
         p.query.to_string(),
-        r#"SELECT "Owner", o.amount AS total, (SELECT max(x.id) FROM extra x) AS top FROM orders o WHERE "Owner" IS NOT NULL"#
+        r#"SELECT "Name", e.beta AS gamma, (SELECT max(x.delta) FROM items x) AS epsilon FROM entities e WHERE "Name" IS NOT NULL"#
     );
     assert_eq!(
         p.query_sql,
-        r#"SELECT "Owner", o.Amount AS Total, (SELECT MAX(X.Id) FROM Extra X) AS Top FROM Orders o WHERE "Owner" IS NOT NULL"#
+        r#"SELECT "Name", e.Beta AS Gamma, (SELECT MAX(X.Delta) FROM Items X) AS Epsilon FROM Entities e WHERE "Name" IS NOT NULL"#
     );
-    assert_eq!(p.item_sql[0].as_deref(), Some(r#""Owner""#));
+    assert_eq!(p.item_sql[0].as_deref(), Some(r#""Name""#));
 }
 
 /// The MySQL short form is the MySQL family's entry point, unchanged: no name is folded.
 #[test]
 fn the_mysql_short_form_is_the_mysql_family() {
-    let def = "CREATE VIEW Totals AS SELECT `Owner`, o.Amount AS Total FROM Orders o";
+    let def = "CREATE VIEW Alpha AS SELECT `Name`, e.Beta AS Gamma FROM Entities e";
     let (a, b) = (
         parse_definition(def).unwrap(),
         parse_definition_in(Family::Mysql, def).unwrap(),
@@ -70,10 +70,10 @@ fn the_mysql_short_form_is_the_mysql_family() {
         (&b.name, &b.query, &b.query_sql)
     );
     assert_eq!(a.item_sql, b.item_sql);
-    assert_eq!(a.name, "Totals");
+    assert_eq!(a.name, "Alpha");
     assert_eq!(
         a.query.to_string(),
-        "SELECT `Owner`, o.Amount AS Total FROM Orders o"
+        "SELECT `Name`, e.Beta AS Gamma FROM Entities e"
     );
 }
 

@@ -335,14 +335,27 @@ fn a_key_determines_its_own_items_columns_and_no_ones_else() {
 
 #[test]
 fn a_having_alias_resolves_only_where_the_server_resolves_it() {
-    let sql = "SELECT x.status AS g, COUNT(*) AS n FROM (SELECT id, status FROM orders) x \
+    let (tref, info) = table("entities", &[("id", "int"), ("name", "varchar")], &[0]);
+    let mut catalog = wide_catalog();
+    catalog.insert(tref, info);
+    let shape = |sql: &str, family: Family| {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}"))
+            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        let p = plan_for_reparse(&d, "db", &catalog, family)
+            .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        match &p.mode {
+            Mode::Full(why) => format!("FULL: {why}"),
+            m => format!("{m:?}: {}", p.select_sql(&[], None)),
+        }
+    };
+    let sql = "SELECT x.name AS g, COUNT(*) AS n FROM (SELECT id, name FROM entities) x \
                GROUP BY g HAVING g <> 'new'";
     // The MySQL plan, byte for byte: both clauses resolved, exactly as this analyzer has always
     // rendered such a view.
     assert_eq!(
         shape(sql, Family::Mysql),
-        "Grouped: SELECT `orders`.status AS `g`, COUNT(*) AS n FROM orders \
-         GROUP BY `orders`.status HAVING `orders`.status <> 'new'"
+        "Grouped: SELECT `entities`.name AS `g`, COUNT(*) AS n FROM entities \
+         GROUP BY `entities`.name HAVING `entities`.name <> 'new'"
     );
     // PostgreSQL resolves the alias where its server resolves it — in `GROUP BY` — and leaves the name
     // in `HAVING` as the plain reference its server would look for among the FROM columns (`42703` for
@@ -350,13 +363,13 @@ fn a_having_alias_resolves_only_where_the_server_resolves_it() {
     // resolution the server does not perform.
     assert_eq!(
         shape(sql, Family::Postgres),
-        "Grouped: SELECT `orders`.status AS `g`, count(*) AS n FROM orders \
-         GROUP BY `orders`.status HAVING g <> 'new'"
+        "Grouped: SELECT `entities`.name AS `g`, count(*) AS n FROM entities \
+         GROUP BY `entities`.name HAVING g <> 'new'"
     );
     // A qualified reference is not the flag's: it means the same on both servers, and the plan is
     // therefore the same on both families.
-    let qualified = "SELECT x.status AS g, COUNT(*) AS n FROM (SELECT id, status FROM orders) x \
-                     GROUP BY g HAVING x.status <> 'new'";
+    let qualified = "SELECT x.name AS g, COUNT(*) AS n FROM (SELECT id, name FROM entities) x \
+                     GROUP BY g HAVING x.name <> 'new'";
     assert_eq!(
         canonical_shape(&shape(qualified, Family::Mysql)),
         canonical_shape(&shape(qualified, Family::Postgres))
