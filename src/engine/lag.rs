@@ -616,7 +616,7 @@ fn copy_units(
 /// target holds by more than that.
 pub(super) fn hand_kept_keys<'a, I>(
     l: &mut Version,
-    r: &'a mut Refreshed,
+    r: &mut Refreshed,
     lagging: I,
     budget: usize,
 ) -> Vec<String>
