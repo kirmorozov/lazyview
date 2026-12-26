@@ -1514,7 +1514,7 @@ mod tests {
         assert!(indexes.iter().all(|(_, parts)| parts == "`_lv_branch`"));
         let mysql = layout.create_sql(Kind::Mysql, "db", "v");
         assert!(
-            mysql.contains("`_lv_branch` tinyint unsigned NOT NULL"),
+            mysql.contains("`_lv_branch` tinyint unsigned NOT NULL DEFAULT 0 INVISIBLE"),
             "{mysql}"
         );
         let pg = layout.create_sql(Kind::Postgres, "db", "v");

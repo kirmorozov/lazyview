@@ -111,6 +111,11 @@ pub(crate) fn create_sql_marked(
             } else {
                 " NULL"
             });
+            // MariaDB requires a default on every NOT NULL INVISIBLE column. The branch value is
+            // always written by UNION ALL, so zero is only a DDL fallback, never a row value.
+            if branch {
+                d.push_str(" DEFAULT 0");
+            }
             if i >= layout.n_visible {
                 d.push_str(" INVISIBLE");
             }
