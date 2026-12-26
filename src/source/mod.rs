@@ -379,6 +379,27 @@ pub(crate) fn render_wait(flavor: Flavor, set: &mysql::GtidSet) -> String {
     }
 }
 
+/// The wait render with a byte/work bound and stack-only work counters. The bounded
+/// implementations are the same walks as the ordinary renderers, not a second interval
+/// representation: MySQL stops at the rendered byte limit, and MariaDB charges each interval's
+/// cursor-form token while finding its high water mark. The unlimited compatibility path keeps
+/// the original renderer; the dirty-cache path always supplies the finite schema bound.
+pub(crate) fn render_wait_bounded(
+    flavor: Flavor,
+    set: &mysql::GtidSet,
+    work: &mut RenderWork,
+    limit: usize,
+) -> Option<String> {
+    if limit == usize::MAX {
+        return Some(render_wait(flavor, set));
+    }
+    match flavor {
+        Flavor::MySql | Flavor::Percona => mysql::render_set_counted_bounded(set, work, limit),
+        Flavor::MariaDb => maria::high_water_counted_bounded(set, work, limit),
+        Flavor::Postgres => Some(String::new()),
+    }
+}
+
 /// The set this server has written to its binlog, in the field the flavor fills:
 /// `@@GLOBAL.gtid_executed` for the MySQL family, `@@GLOBAL.gtid_binlog_state` for MariaDB, where
 /// the former is NULL. Every question of the form "what does this server have" — the seed of the
@@ -1090,6 +1111,9 @@ pub(crate) struct FenceReport {
 /// Transient: this connection, or the server, is going away — repeat an idempotent call.
 /// Classification is by server error code and `io::ErrorKind` only. The one documented exception
 /// is the TLS pre-handshake case, which has no code and stays in `engine::connect::is_tls_error`.
+/// Cost: at most two finite chain passes: `server_errors` for the fixed 14-code list, then one
+/// chain walk for the five transient IO kinds and the closed-driver arm. Each link is inspected
+/// with fixed-size downcasts/comparisons; classification allocates nothing.
 pub fn is_transient(e: &anyhow::Error) -> bool {
     const TRANSIENT_CODES: [u16; 14] = [
         1040, 1053, 1203, 1205, 1213, 1290, 1317, 1927, 1969, 2006, 2013, 3024, 3169, 4031,

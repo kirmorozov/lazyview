@@ -702,7 +702,7 @@ impl BufferedCtx {
     /// ([`BufferedCtx::shadow_in_window`], asked on the loop that owns the slots) and a `Some`
     /// here is an internal error: reading the shadow from the first target that answers would
     /// then be a quiet wrong answer, which is the one outcome this function must not have.
-    async fn shadow_read(&mut self, filter: MvFilter<'_>) -> Result<Vec<Vec<Value>>> {
+    async fn shadow_read(&mut self, filter: MvFilter<'_>) -> Result<UnitSet> {
         if self.shadow_in_window {
             Metrics::add(&self.metrics.shadow_reads_in_window, 1);
             bail!(

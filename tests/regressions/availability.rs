@@ -1083,11 +1083,51 @@ async fn undecodable_rounds(ctx: &Ctx, tag: &str, persist_ms: Option<&str>) -> R
         "the hook fired before any row of the view's table was written: {:?}",
         (s0.events_undecodable, s0.stream_reconnect_undecodable)
     );
-    // The saved position while the reader is stuck must be the one it is stuck at: captured
-    // here so the stuck rounds can be compared with it.
-    let pinned = eng.applied().context("no applied position at ready")?;
     let t0 = std::time::Instant::now();
     exec(&mut c, "INSERT INTO entities VALUES (20, 4, 'new')").await?;
+    let field = |line: &str, key: &str| -> Option<String> {
+        line.split(key)
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(|v| v.trim_matches('"').to_string())
+    };
+    // Wait for the first refusal's report, not just its counter: the report names the boundary
+    // from which the next round reads. Earlier status-save and apply work can still be settling
+    // when setup returns, so pin only after that work has reached this boundary.
+    let refusal = loop {
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        if let Some(line) = log
+            .lines()
+            .find(|l| l.contains("binlog event cannot be decoded"))
+        {
+            break line.to_string();
+        }
+        ensure!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the reader never reported an undecodable round — log {}",
+            eng.log_path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let stuck = field(&refusal, "position=")
+        .with_context(|| format!("the refusal line names no position: {refusal}"))?;
+    let (file, pos) = stuck
+        .rsplit_once(':')
+        .with_context(|| format!("the refusal position is not file:pos: {stuck}"))?;
+    let stuck_at = lazyview::source::Position {
+        file: file.to_string(),
+        pos: pos
+            .parse()
+            .with_context(|| format!("the refusal position has no offset: {stuck}"))?,
+    };
+    eng.wait_applied(&stuck_at, t_catchup()).await?;
+    let pinned = eng
+        .applied()
+        .context("no applied position at the refusal")?;
+    ensure!(
+        pinned == stuck_at,
+        "the applied position passed the refusal point: {pinned} != {stuck_at}"
+    );
     // The three injected rounds: each ends at the same position and backs off, so the last
     // one lands no earlier than the first two steps of the ladder (≥ 0.5 s and ≥ 1 s).
     let three = loop {
@@ -1159,19 +1199,11 @@ async fn undecodable_rounds(ctx: &Ctx, tag: &str, persist_ms: Option<&str>) -> R
     // and a line naming that position says the reader is stuck where it never resumes from —
     // keyed on it, the next round thought it was somewhere new, printed the line again and
     // started the ladder over (#449's shard-B red).
-    let field = |line: &str, key: &str| -> Option<String> {
-        line.split(key)
-            .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
-            .map(|v| v.trim_matches('"').to_string())
-    };
-    let stuck = field(named[0], "position=").with_context(|| {
-        format!(
-            "the line names no position: {}\nlog {}",
-            named[0],
-            eng.log_path.display()
-        )
-    })?;
+    ensure!(
+        field(named[0], "position=").as_deref() == Some(stuck.as_str()),
+        "the refusal position changed while the rounds ran: log {}",
+        eng.log_path.display()
+    );
     ensure!(
         field(named[0], "read_to=").is_some(),
         "the line dropped how far the reader read: {}\nlog {}",
