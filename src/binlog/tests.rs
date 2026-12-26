@@ -1276,7 +1276,8 @@ fn capture_refusal_logs(f: impl FnOnce()) -> String {
         })
         .finish();
     tracing::subscriber::with_default(subscriber, f);
-    cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    let log = cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    log
 }
 
 #[test]

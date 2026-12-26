@@ -10,7 +10,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use mysql_async::binlog::events::{BinlogEventHeader, Event};
 use mysql_async::prelude::Queryable;
 use mysql_async::Conn;

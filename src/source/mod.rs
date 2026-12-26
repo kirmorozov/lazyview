@@ -1047,14 +1047,17 @@ pub(crate) enum DecodeRefusalKind {
     MissingTableMap {
         table_id: u64,
     },
+    #[cfg(any(test, feature = "testkit"))]
     ImageColumnOutOfRange {
         columns: usize,
         column: usize,
     },
+    #[cfg(any(test, feature = "testkit"))]
     ImageOrdinalsNotAscending {
         previous: usize,
         column: usize,
     },
+    #[cfg(any(test, feature = "testkit"))]
     ImageColumnOrdinalTooLarge {
         column: usize,
     },
@@ -1093,7 +1096,9 @@ pub(crate) enum DecodeRefusalKind {
     TableMapTooManyColumns {
         columns: u64,
     },
+    #[cfg(any(test, feature = "testkit"))]
     TableMapNoColumns,
+    #[cfg(any(test, feature = "testkit"))]
     TableMapNameTooLong {
         length: usize,
     },
@@ -1151,10 +1156,12 @@ impl std::fmt::Display for DecodeRefusal {
             DecodeRefusalKind::MissingTableMap { table_id } => {
                 write!(f, "no TABLE_MAP seen for table id {table_id}")?
             }
+            #[cfg(any(test, feature = "testkit"))]
             DecodeRefusalKind::ImageColumnOutOfRange { columns, column } => write!(
                 f,
                 "an image of a {columns}-column table names column {column}"
             )?,
+            #[cfg(any(test, feature = "testkit"))]
             DecodeRefusalKind::ImageOrdinalsNotAscending { previous, column } => {
                 write!(
                     f,
@@ -1162,6 +1169,7 @@ impl std::fmt::Display for DecodeRefusal {
                      bitmap's ones are the rank of each value, not a set"
                 )?;
             }
+            #[cfg(any(test, feature = "testkit"))]
             DecodeRefusalKind::ImageColumnOrdinalTooLarge { column } => write!(
                 f,
                 "column {column} is past the last column an image can name"
@@ -1219,9 +1227,11 @@ impl std::fmt::Display for DecodeRefusal {
                     "TABLE_MAP declares more columns than a table holds ({columns} columns)"
                 )?;
             }
+            #[cfg(any(test, feature = "testkit"))]
             DecodeRefusalKind::TableMapNoColumns => {
                 f.write_str("a table map of no columns maps no table")?
             }
+            #[cfg(any(test, feature = "testkit"))]
             DecodeRefusalKind::TableMapNameTooLong { length } => {
                 write!(
                     f,
