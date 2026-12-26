@@ -1109,9 +1109,8 @@ async fn undecodable_rounds(ctx: &Ctx, tag: &str, persist_ms: Option<&str>) -> R
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let stuck = field(&refusal, "position=").with_context(|| {
-        format!("the refusal line names no position: {refusal}")
-    })?;
+    let stuck = field(&refusal, "position=")
+        .with_context(|| format!("the refusal line names no position: {refusal}"))?;
     let (file, pos) = stuck
         .rsplit_once(':')
         .with_context(|| format!("the refusal position is not file:pos: {stuck}"))?;
@@ -1122,7 +1121,9 @@ async fn undecodable_rounds(ctx: &Ctx, tag: &str, persist_ms: Option<&str>) -> R
             .with_context(|| format!("the refusal position has no offset: {stuck}"))?,
     };
     eng.wait_applied(&stuck_at, t_catchup()).await?;
-    let pinned = eng.applied().context("no applied position at the refusal")?;
+    let pinned = eng
+        .applied()
+        .context("no applied position at the refusal")?;
     ensure!(
         pinned == stuck_at,
         "the applied position passed the refusal point: {pinned} != {stuck_at}"
