@@ -152,7 +152,7 @@ fn environment_settings() -> Vec<EnvSetting> {
         ),
         setting!("LAZYVIEW_DROP_REMOVED", "bool", "bool=true"),
         setting!("LAZYVIEW_BUILD_CONCURRENCY", "number", "number=2"),
-        setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=600000"),
         setting!("LAZYVIEW_TARGET_TIMEOUT_MS", "number", "number=60000"),
         setting!("LAZYVIEW_TARGET_LOCK_WAIT_MS", "number", "number=5000"),
         setting!("LAZYVIEW_PLAN_TIMEOUT_MS", "number", "number=10000"),

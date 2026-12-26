@@ -2527,13 +2527,8 @@ fn reg_cascade_refusal_seed_replay() {
         let ids =
             crate::common::soakwork::setup_soak(&db, SEED, crate::common::workload::Sizes::tiny())
                 .await?;
-        // This replays a soak seed, so its initial engine must use the same service defaults as
-        // `ChaosRun::start_engine` uses for the restart. `start_with_views` uses the suite's test
-        // defaults instead; mixing the two changes the instance id and turns the resume into a
-        // seed read, which produces the whole-view refresh this replay is meant to exclude.
-        // Keep those service defaults, but use the suite's short full-refresh cadence: these
-        // replays wait for every view, including full-mode ones, and must not inherit the
-        // production ten-minute floor.
+        // Keep ChaosRun's service defaults; mixing them changes the instance id and causes a seed
+        // read. Use the suite's short full-refresh cadence for full-mode waits, not ten minutes.
         let full_refresh_ms = crate::common::test_full_refresh_ms().to_string();
         let ov = [("LAZYVIEW_FULL_REFRESH_MS", full_refresh_ms.as_str())];
         let (mut eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &ov).await?;
