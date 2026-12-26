@@ -238,8 +238,17 @@ impl Engine {
             } else {
                 info!(view = %name, "definition changed; building the new version online (current version stays live)");
             }
-            self.start_next(idx, plan, name, d.targets.clone(), BuildKind::Replace)
-                .await;
+            self.start_next(
+                idx,
+                plan,
+                name,
+                d.targets.clone(),
+                BuildKind::Replace,
+                crate::accumulate::RebuildReasons::one(
+                    crate::accumulate::RebuildReason::DefinitionChange,
+                ),
+            )
+            .await;
         }
         self.rebuild_routes();
         Ok(())

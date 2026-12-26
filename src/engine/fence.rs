@@ -1,4 +1,5 @@
 //! fencing: the leadership lock, the write gate, and what an instance that lost both must not do.
+use crate::accumulate::RebuildReason;
 use crate::binlog::{self, Position};
 use crate::catalog::TableRef;
 use crate::coord;
@@ -670,7 +671,7 @@ impl Engine {
                         // transaction did not hand it, only its build can, so the debt rides the
                         // flag the swap hands on (today's rule for the unrouted case below, whose
                         // views are exactly this shape: defined while the transaction was prepared).
-                        n.dirty.rebuild = true;
+                        n.dirty.mark_rebuild(RebuildReason::XaRowBudget);
                         n.dirty.all = true;
                         n.since.get_or_insert_with(|| xa.start.to_position());
                         marked += 1;
@@ -707,7 +708,7 @@ impl Engine {
                     });
                 if reads {
                     warn!(view = %s.name, xid, "a view defined while this XA transaction was prepared reads a table whose rows were dropped; rebuilding it");
-                    d.rebuild = true;
+                    d.mark_rebuild(RebuildReason::XaTableDrop);
                     d.all = true;
                     since.get_or_insert_with(|| xa.start.to_position());
                 }

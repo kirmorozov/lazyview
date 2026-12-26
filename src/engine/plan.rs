@@ -1,5 +1,5 @@
 //! the plan: parse, validate, replan, and the shape checks a version must pass before it serves.
-use crate::accumulate::{self, UnitSet, ViewDirty};
+use crate::accumulate::{self, RebuildReason, RebuildReasons, UnitSet, ViewDirty};
 use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{ImageMap, Position};
 use crate::catalog::{TableInfo, TableRef};
@@ -719,7 +719,7 @@ impl Engine {
             // let it finish and re-plan once more afterwards instead of restarting it.
             let since = self.slots[i].stale_since.clone();
             if let Some(n) = self.slots[i].next.as_mut() {
-                n.dirty.rebuild = true;
+                n.dirty.mark_rebuild(RebuildReason::InFlightReplan);
                 if let Some(p) = since {
                     n.since.get_or_insert(p);
                 }
@@ -745,8 +745,19 @@ impl Engine {
                 if freeze {
                     info!(view = %name, "source schema changed; rebuilding online");
                 }
-                self.start_next(i, plan, name, targets, BuildKind::Replace)
-                    .await;
+                self.start_next(
+                    i,
+                    plan,
+                    name,
+                    targets,
+                    BuildKind::Replace,
+                    RebuildReasons::one(if freeze {
+                        RebuildReason::SourceSchemaChange
+                    } else {
+                        RebuildReason::UpstreamReplaced
+                    }),
+                )
+                .await;
             }
             Err(e)
                 if e.downcast_ref::<WaitingFor>().is_some()

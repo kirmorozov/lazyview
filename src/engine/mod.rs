@@ -2133,6 +2133,8 @@ struct PendingRefresh {
     /// A global view without changes: nothing to do.
     idle: bool,
     rebuild: bool,
+    /// Typed causes of `rebuild`, carried beside the boolean through the supervised run.
+    rebuild_reasons: crate::accumulate::RebuildReasons,
     /// Targets that failed before the run.
     failed: Vec<(String, anyhow::Error)>,
     /// Lookups done so far (the run adds its reads and writes).

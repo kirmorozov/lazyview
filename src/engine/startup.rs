@@ -1662,8 +1662,17 @@ impl Engine {
             let name = plan.name.clone();
             if self.slots[idx].live.is_none() {
                 // Nothing was resumed: the view's first build.
-                self.start_next(idx, plan, name, build, BuildKind::Replace)
-                    .await;
+                self.start_next(
+                    idx,
+                    plan,
+                    name,
+                    build,
+                    BuildKind::Replace,
+                    crate::accumulate::RebuildReasons::one(
+                        crate::accumulate::RebuildReason::Startup,
+                    ),
+                )
+                .await;
                 continue;
             }
             // What resume did not find live is built onto the live version once it answers

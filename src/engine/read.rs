@@ -1,5 +1,5 @@
 //! the read endpoint: the barrier, the position a read must see, and the lookups a refresh asks it.
-use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{self, KeySet, RebuildReason, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
@@ -910,7 +910,7 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                 warn!(view = %plan.name, table = %t.name, reason = %why,
                     "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
                 dirty.derive[site].clear();
-                dirty.rebuild = true;
+                dirty.mark_rebuild(RebuildReason::DerivationFailure);
                 continue;
             }
         };

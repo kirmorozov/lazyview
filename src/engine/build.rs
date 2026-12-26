@@ -1,5 +1,5 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
-use crate::accumulate::{self, KeySet, ViewDirty};
+use crate::accumulate::{self, KeySet, RebuildReason, RebuildReasons, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::cascade;
@@ -104,6 +104,7 @@ impl Engine {
         name: String,
         targets: Vec<String>,
         kind: BuildKind,
+        reasons: RebuildReasons,
     ) {
         let partial = !matches!(kind, BuildKind::Replace);
         // A build rewrites this view's table from a fresh read of the source, so a whole-view
@@ -269,8 +270,16 @@ impl Engine {
             read_check,
             test_read_check_misread,
         ));
+        let reasons = if matches!(kind, BuildKind::Replace) && reasons.is_empty() {
+            // A legacy caller that only set the boolean must still be visible. All production
+            // callers pass a typed set; this is a defensive alarm, not a guessed row cause.
+            RebuildReasons::one(RebuildReason::Unknown)
+        } else {
+            reasons
+        };
         if routine {
-            debug!(view = %name, "rebuilding");
+            let reason = reasons.labels();
+            debug!(view = %name, reason = %reason, "rebuilding");
         } else {
             info!(view = %name, targets = %targets.join(","), mode = %plan.mode, tracing = %plan.tracing(), "building");
             let ap = crate::access::AccessPlan::of(&plan);
@@ -302,7 +311,9 @@ impl Engine {
         // kinds keep main's counting exactly.
         let replaces_live =
             !matches!(kind, BuildKind::LagCatchUp) && self.slots[idx].live.is_some();
-        self.slots[idx].stats.built(replaces_live, reason);
+        self.slots[idx]
+            .stats
+            .built_with_reasons(replaces_live, reason, reasons);
         self.slots[idx].last_full = Some(Instant::now());
         // Building again: views waiting for this one no longer show its error.
         let unblocked =
@@ -1491,7 +1502,7 @@ impl Engine {
                                     // at the `LAZYVIEW_FULL_REFRESH_MS` cadence: the loop wakes
                                     // for it (`flush_deadline`) and `refresh_live` starts it, and
                                     // that build swaps off the loop once the reader is gone.
-                                    incoming.rebuild = true;
+                                    incoming.mark_rebuild(RebuildReason::SwapLockWait);
                                 }
                                 l.take_back(incoming, since);
                             }
@@ -2151,7 +2162,8 @@ impl Engine {
                 }
             }
         }
-        self.start_next(i, plan, name, targets, kind).await;
+        self.start_next(i, plan, name, targets, kind, RebuildReasons::default())
+            .await;
     }
 
     /// `once` mode: waits for all builds and swaps them in.

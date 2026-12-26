@@ -1,6 +1,7 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, KeySet, UnitSet, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, KeySet, RebuildReason,
+    UnitSet, ViewDirty,
 };
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, ImageMap, ImageRead, Item, Position};
@@ -2157,7 +2158,8 @@ impl Engine {
                                         .and_then(|sl| sl.live.as_mut())
                                         .filter(|l| !l.frozen)
                                     {
-                                        l.dirty.rebuild = true;
+                                        l.dirty
+                                            .mark_rebuild(RebuildReason::ShapeStaleReplacement);
                                         if l.since.is_none() {
                                             let b = self.boundary.to_position();
                                             l.since = Some(b);
@@ -2195,7 +2197,8 @@ impl Engine {
                                             .and_then(|sl| sl.live.as_mut())
                                             .filter(|l| !l.frozen)
                                         {
-                                            l.dirty.rebuild = true;
+                                            l.dirty
+                                                .mark_rebuild(RebuildReason::ShapeStaleReplacement);
                                             if l.since.is_none() {
                                                 let b = self.boundary.to_position();
                                                 l.since = Some(b);
@@ -3352,7 +3355,7 @@ impl Engine {
         for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
             if let Some((plan, d, s)) = self.version_of(*r) {
                 if plan.is_incremental() {
-                    d.rebuild = true;
+                    d.mark_rebuild(RebuildReason::UntracedChange);
                 } else {
                     d.all = true;
                 }
@@ -3406,7 +3409,7 @@ impl Engine {
                         if !blind[ri] {
                             feed_cascade_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            dirty.rebuild = true;
+                            dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         }
@@ -3415,7 +3418,7 @@ impl Engine {
                         if !blind[ri] {
                             feed_map_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            dirty.rebuild = true;
+                            dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         }
@@ -3875,7 +3878,7 @@ impl Engine {
                     continue;
                 };
                 if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
-                    l.dirty.rebuild = true;
+                    l.dirty.mark_rebuild(RebuildReason::CoreUnknown);
                     if l.since.is_none() {
                         let b = self.boundary.to_position();
                         l.since = Some(b);
