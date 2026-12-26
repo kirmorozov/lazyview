@@ -4566,12 +4566,7 @@ pub(super) mod tests {
             crate::metrics::work::take_position_compares();
 
             let (left_out, allocations) = crate::alloc_measure::count(|| {
-                std::hint::black_box(pending_floors_into(
-                    &mut floor,
-                    &slots,
-                    |_| None,
-                    false,
-                ))
+                std::hint::black_box(pending_floors_into(&mut floor, &slots, |_| None, false))
             });
             let compares = crate::metrics::work::take_position_compares();
             measured[i] = (compares as usize, allocations);
