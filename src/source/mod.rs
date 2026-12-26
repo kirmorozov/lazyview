@@ -1025,13 +1025,248 @@ pub fn is_transient(e: &anyhow::Error) -> bool {
         })
 }
 
+/// A decode refusal authored by lazyview, rather than by a decoder dependency.
+///
+/// The reason and the optional remediation are fixed text. Event-specific values are numeric
+/// metadata, never an error's `Display` or `Debug`: `Undecodable` can therefore retain an
+/// operator-actionable reason without admitting row values, SQL literals, JSON, or server text.
+/// Use [`DecodeRefusal::new`] for a host's own fixed refusal; the binlog reader uses the typed
+/// variants internally so their metadata stays structured.
+#[derive(Debug)]
+pub struct DecodeRefusal {
+    kind: DecodeRefusalKind,
+    action: Option<&'static str>,
+}
+
+#[derive(Debug)]
+pub(crate) enum DecodeRefusalKind {
+    Message(&'static str),
+    UnsupportedPreGaRows { event_type: u8 },
+    MissingTableMap { table_id: u64 },
+    ImageColumnOutOfRange { columns: usize, column: usize },
+    ImageOrdinalsNotAscending { previous: usize, column: usize },
+    ImageColumnOrdinalTooLarge { column: usize },
+    NotRowsEvent { event_type: u8 },
+    RowsEventDidNotParse { event_type: u8 },
+    RowsTableMismatch { actual: u64, expected: u64 },
+    PayloadNotExpanded { remaining: u64 },
+    RotateTooShort { bytes: usize },
+    RotateFileNameNotUtf8 { source: std::str::Utf8Error },
+    RotateMissingFileName,
+    CompressedEvent { event_type: u8 },
+    MalformedXaPrepare { bytes: usize },
+    ColumnCountTooLarge { columns: u64 },
+    DecodeTwinUnavailable { columns: usize },
+    TableMapTooManyColumns { columns: u64 },
+    TableMapNoColumns,
+    TableMapNameTooLong { length: usize },
+    MariaDbPartialRowsMalformed { bytes: usize },
+    MariaDbPartialRowsSequence { sequence: u32, total: u32 },
+    MariaDbPartialRowsLength { actual: usize, expected: u64 },
+    MariaDbRowsTooLarge { bytes: usize },
+    MariaDbGtidTooShort { bytes: usize },
+    MariaDbXaIdMalformed {
+        domain: u32,
+        server_id: u32,
+        sequence: u64,
+    },
+}
+
+impl DecodeRefusal {
+    /// Build a refusal from fixed reason and remediation text. No error text is accepted here:
+    /// callers must pass metadata they have structured themselves, not format an arbitrary error.
+    pub fn new(reason: &'static str, action: Option<&'static str>) -> Self {
+        Self {
+            kind: DecodeRefusalKind::Message(reason),
+            action,
+        }
+    }
+
+    pub(crate) fn from_kind(kind: DecodeRefusalKind, action: Option<&'static str>) -> Self {
+        Self { kind, action }
+    }
+
+    /// The fixed remediation, when lazyview knows what the operator should do.
+    pub fn action(&self) -> Option<&'static str> {
+        self.action
+    }
+}
+
+impl std::fmt::Display for DecodeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.kind {
+            DecodeRefusalKind::Message(reason) => f.write_str(reason)?,
+            DecodeRefusalKind::UnsupportedPreGaRows { event_type } => {
+                write!(f, "unsupported pre-GA rows event (type {event_type})")?
+            }
+            DecodeRefusalKind::MissingTableMap { table_id } => {
+                write!(f, "no TABLE_MAP seen for table id {table_id}")?
+            }
+            DecodeRefusalKind::ImageColumnOutOfRange { columns, column } => {
+                write!(f, "an image of a {columns}-column table names column {column}")?
+            }
+            DecodeRefusalKind::ImageOrdinalsNotAscending { previous, column } => {
+                write!(
+                    f,
+                    "an image's ordinals ascend ({previous} then {column}): the present-columns \
+                     bitmap's ones are the rank of each value, not a set"
+                )?;
+            }
+            DecodeRefusalKind::ImageColumnOrdinalTooLarge { column } => {
+                write!(f, "column {column} is past the last column an image can name")?
+            }
+            DecodeRefusalKind::NotRowsEvent { event_type } => {
+                write!(f, "event type {event_type} is not a rows event")?
+            }
+            DecodeRefusalKind::RowsEventDidNotParse { event_type } => {
+                write!(f, "event type {event_type} did not parse as a rows event")?
+            }
+            DecodeRefusalKind::RowsTableMismatch { actual, expected } => {
+                write!(f, "rows event is for table id {actual}, not {expected}")?
+            }
+            DecodeRefusalKind::PayloadNotExpanded { remaining } => {
+                write!(
+                    f,
+                    "transaction payload was not expanded ({remaining} bytes of inner events missing)"
+                )?;
+            }
+            DecodeRefusalKind::RotateTooShort { bytes } => {
+                write!(f, "ROTATE event too short ({bytes} bytes)")?
+            }
+            DecodeRefusalKind::RotateFileNameNotUtf8 { .. } => {
+                f.write_str("ROTATE event with a non-UTF-8 file name")?
+            }
+            DecodeRefusalKind::RotateMissingFileName => {
+                f.write_str("ROTATE event without a file name")?
+            }
+            DecodeRefusalKind::CompressedEvent { event_type } => {
+                write!(
+                    f,
+                    "MariaDB compressed binlog event (type {event_type}) is not supported"
+                )?;
+            }
+            DecodeRefusalKind::MalformedXaPrepare { bytes } => {
+                write!(f, "malformed XA_PREPARE event ({bytes} bytes)")?
+            }
+            DecodeRefusalKind::ColumnCountTooLarge { columns } => {
+                write!(
+                    f,
+                    "the table map's column count ({columns}) does not fit this platform; its \
+                     TIME(1)/TIME(2) columns cannot be decoded"
+                )?;
+            }
+            DecodeRefusalKind::DecodeTwinUnavailable { columns } => {
+                write!(
+                    f,
+                    "cannot build the TIME(1)/TIME(2) decode twin for {columns} columns; negative \
+                     values with a fraction would be misread"
+                )?;
+            }
+            DecodeRefusalKind::TableMapTooManyColumns { columns } => {
+                write!(
+                    f,
+                    "TABLE_MAP declares more columns than a table holds ({columns} columns)"
+                )?;
+            }
+            DecodeRefusalKind::TableMapNoColumns => {
+                f.write_str("a table map of no columns maps no table")?
+            }
+            DecodeRefusalKind::TableMapNameTooLong { length } => {
+                write!(
+                    f,
+                    "a TABLE_MAP name is longer than one length byte can carry ({length} bytes)"
+                )?;
+            }
+            DecodeRefusalKind::MariaDbPartialRowsMalformed { bytes } => {
+                write!(f, "malformed MariaDB Partial_rows event ({bytes} bytes)")?
+            }
+            DecodeRefusalKind::MariaDbPartialRowsSequence { sequence, total } => {
+                write!(
+                    f,
+                    "MariaDB Partial_rows fragment {sequence} of {total} does not continue a rows event"
+                )?;
+            }
+            DecodeRefusalKind::MariaDbPartialRowsLength { actual, expected } => {
+                write!(
+                    f,
+                    "MariaDB Partial_rows fragments hold {actual} bytes, the rows event has {expected}"
+                )?;
+            }
+            DecodeRefusalKind::MariaDbRowsTooLarge { bytes } => {
+                write!(f, "reassembled rows event over 4 GiB ({bytes} bytes)")?
+            }
+            DecodeRefusalKind::MariaDbGtidTooShort { bytes } => {
+                write!(f, "MariaDB GTID event too short ({bytes} bytes)")?
+            }
+            DecodeRefusalKind::MariaDbXaIdMalformed {
+                domain,
+                server_id,
+                sequence,
+            } => {
+                write!(
+                    f,
+                    "malformed XA id in MariaDB GTID event {domain}-{server_id}-{sequence}"
+                )?;
+            }
+        }
+        if let Some(action) = self.action {
+            write!(f, "; {action}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DecodeRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            DecodeRefusalKind::RotateFileNameNotUtf8 { source } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// Typed event metadata that is safe to include in an [`Undecodable`]'s detail.
+///
+/// An error's `Display` can contain row values, SQL literals, JSON, or server-provided text. These
+/// fields are deliberately numeric: the caller supplies what the event header and table map already
+/// know, rather than asking the error to describe itself.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UndecodableMetadata {
+    /// The raw event type code, when the event header supplied it.
+    pub event_type: Option<u8>,
+    /// The numeric table id, when one is known.
+    pub table_id: Option<u64>,
+    /// The total event size in bytes, when the header supplied it.
+    pub event_size: Option<u64>,
+}
+
+impl UndecodableMetadata {
+    fn detail(self) -> Option<String> {
+        let mut fields = Vec::new();
+        if let Some(event_type) = self.event_type {
+            fields.push(format!("event type {event_type}"));
+        }
+        if let Some(table_id) = self.table_id {
+            fields.push(format!("table id {table_id}"));
+        }
+        if let Some(event_size) = self.event_size {
+            fields.push(format!("event size {event_size} bytes"));
+        }
+        if fields.is_empty() {
+            None
+        } else {
+            Some(fields.join("; "))
+        }
+    }
+}
+
 /// A binlog event this build cannot map (review A-02): the bytes arrived and the decoder refused
 /// them, so reading again from the saved position fails on the same bytes until a fixed build
 /// runs. That is the difference from a source that is unreachable or has lost the file
 /// ([`MissingBinlog`]) — one waits for the source, the other waits for a deploy, and only the
 /// first is a network fault. The owner's ruling (2026-11-16) keeps a decode failure that exits
 /// the process fatal, so the fields below are what the one ERROR line has to name: kind, table,
-/// position.
+/// position and typed event metadata.
 #[derive(Debug)]
 pub struct Undecodable {
     /// The event kind with its raw code, e.g. `rows(UPDATE_ROWS_V1)(31)` or `TABLE_MAP(19)`.
@@ -1043,32 +1278,59 @@ pub struct Undecodable {
     pub table: Option<String>,
     /// Where the event sits in the binlog file: the position the reader keeps coming back to.
     pub position: Position,
-    /// What the decoder said.
+    /// Typed event metadata and, for a [`DecodeRefusal`], its fixed reason and remediation.
+    /// Never an arbitrary error's `Display` or `Debug`.
     detail: String,
 }
 
 impl Undecodable {
     /// Tags an error of the mapper with what the event was. Called only where an event failed,
-    /// never on the hot path; the message of `e` is kept whole in [`Undecodable::detail`].
+    /// never on the hot path. A [`DecodeRefusal`] in the chain contributes its fixed reason and
+    /// action; every other error is deliberately not formatted or retained because its message can
+    /// contain row data. Use [`Undecodable::tag_with_metadata`] for additional typed metadata.
     pub fn tag(
         e: anyhow::Error,
         kind: String,
         table: Option<String>,
         at: &Position,
     ) -> anyhow::Error {
+        Self::tag_with_metadata(e, kind, table, at, UndecodableMetadata::default())
+    }
+
+    /// Tags an error with caller-supplied typed metadata. The original error is dropped rather
+    /// than copied into `detail`; a full chain can be logged at DEBUG by the caller before tagging.
+    /// Only a typed [`DecodeRefusal`] is recognized, by downcasting the chain, so dependency and
+    /// I/O error text remains metadata-only.
+    pub fn tag_with_metadata(
+        e: anyhow::Error,
+        kind: String,
+        table: Option<String>,
+        at: &Position,
+        metadata: UndecodableMetadata,
+    ) -> anyhow::Error {
+        let reason = e
+            .chain()
+            .find_map(|c| c.downcast_ref::<DecodeRefusal>())
+            .map(|r| r.to_string());
+        let detail = match (metadata.detail(), reason) {
+            (Some(metadata), Some(reason)) => format!("{metadata}; {reason}"),
+            (Some(metadata), None) => metadata,
+            (None, Some(reason)) => reason,
+            (None, None) => "no additional metadata".to_owned(),
+        };
         anyhow::Error::new(Self {
             kind,
             table,
             position: at.clone(),
-            detail: format!("{e:#}"),
+            detail,
         })
     }
 }
 
 impl std::fmt::Display for Undecodable {
     /// The one line an operator of a crashing instance gets (the owner's ruling of 2026-11-16
-    /// keeps a decode failure fatal): kind, position, table when the bytes name one, and what the
-    /// decoder said. The engine logs it as it is, so no prefix of its own repeats these words.
+    /// keeps a decode failure fatal): kind, position, table when the bytes name one, and typed
+    /// event metadata. The engine logs it as it is, so no prefix of its own repeats these words.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.table {
             Some(t) => write!(
@@ -1805,11 +2067,89 @@ pub(crate) fn is_duplicate_server_id_error(se: &mysql_async::ServerError) -> boo
 mod tests {
     use std::cmp::Ordering;
 
-    use super::{maria, mysql, Cursor, Flavor, Reader, ReaderArm};
+    use super::{
+        maria, mysql, Cursor, Flavor, Position, Reader, ReaderArm, Undecodable, UndecodableMetadata,
+    };
 
     /// parse → cursor → `Display`: the text the metadata tables would hold again.
     fn round_trip(flavor: Flavor, text: &str) -> String {
         flavor.parse_cursor(text).expect("parses").to_string()
+    }
+
+    #[test]
+    fn undecodable_detail_is_metadata_only() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct LogLines(Arc<Mutex<String>>);
+
+        impl Write for LogLines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_str(&String::from_utf8_lossy(buf));
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        const SECRET: &str = "SECRET-ROW-VALUE";
+        let at = Position {
+            file: "mysql-bin.000002".to_owned(),
+            pos: 194,
+        };
+        let tagged = Undecodable::tag_with_metadata(
+            anyhow::Error::new(std::io::Error::other(SECRET)),
+            "rows(UPDATE_ROWS_V1)(31)".to_owned(),
+            Some("shop.items".to_owned()),
+            &at,
+            UndecodableMetadata {
+                event_type: Some(31),
+                table_id: Some(7),
+                event_size: Some(128),
+            },
+        );
+        let detail = tagged
+            .downcast_ref::<Undecodable>()
+            .expect("the tag is an Undecodable")
+            .detail
+            .clone();
+        assert!(!detail.contains(SECRET), "{detail}");
+        assert!(detail.contains("event type 31"), "{detail}");
+        assert!(detail.contains("table id 7"), "{detail}");
+        assert!(detail.contains("event size 128 bytes"), "{detail}");
+        assert!(!format!("{tagged:?}").contains(SECRET));
+
+        // The original public entry point remains safe for lazywf as well.
+        let compatible = Undecodable::tag(
+            anyhow::Error::new(std::io::Error::other(SECRET)),
+            "XID(16)".to_owned(),
+            None,
+            &at,
+        );
+        assert!(!format!("{compatible:#}").contains(SECRET));
+        assert!(!format!("{compatible:?}").contains(SECRET));
+
+        let cap = LogLines::default();
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_ansi(false)
+            .with_writer({
+                let cap = cap.clone();
+                move || cap.clone()
+            })
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("binlog reader: {tagged:#}");
+            tracing::warn!("compatible reader: {compatible:#}");
+        });
+        let log = cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert!(!log.contains(SECRET), "{log}");
+        assert!(log.contains("cannot decode"), "{log}");
     }
 
     /// What a server may be called, lower-cased: the check runs against lower-cased text.

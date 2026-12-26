@@ -10,9 +10,11 @@ use crate::source::mysql::{
 };
 use crate::source::{
     is_duplicate_server_id_error, maria, missing_binlog_message, position_rule, server_identity,
-    ServerChanged, Skip, Step, Undecodable, ACCESS_DENIED_CODES,
+    DecodeRefusal, DecodeRefusalKind, ServerChanged, Skip, Step, Undecodable, UndecodableMetadata,
+    ACCESS_DENIED_CODES,
 };
 use mysql_async::binlog::events::OptionalMetadataField;
+use tracing::debug;
 
 // Raw event type codes (MariaDB's are not in mysql_common's `EventType`).
 pub(super) mod ty {
@@ -283,13 +285,14 @@ pub struct ColumnMap {
 impl ColumnMap {
     fn new(tme: TableMapEvent<'static>, body: &[u8]) -> Result<ColumnMap> {
         use std::fmt::Write as _;
-        let n = usize::try_from(tme.columns_count())
+        let columns = tme.columns_count();
+        let n = usize::try_from(columns)
             .ok()
             .filter(|&n| n <= usize::from(u16::MAX) + 1)
             .ok_or_else(|| {
-                anyhow!(
-                    "{} declares more columns than a table holds",
-                    tme_name(&tme)
+                DecodeRefusal::from_kind(
+                    DecodeRefusalKind::TableMapTooManyColumns { columns },
+                    None,
                 )
             })?;
         let mut names = String::new();
@@ -411,14 +414,18 @@ impl ColumnMap {
 
         let n = columns.len();
         if n == 0 {
-            anyhow::bail!("a table map of no columns maps no table");
+            return Err(DecodeRefusal::from_kind(DecodeRefusalKind::TableMapNoColumns, None).into());
         }
         for name in std::iter::once(schema)
             .chain(std::iter::once(table))
             .chain(columns.iter().copied())
         {
             if name.len() > 250 {
-                anyhow::bail!("{name:?} is longer than one length byte can carry");
+                return Err(DecodeRefusal::from_kind(
+                    DecodeRefusalKind::TableMapNameTooLong { length: name.len() },
+                    None,
+                )
+                .into());
             }
         }
         // The post-header and body, field by field, as the server writes them (the module's own
@@ -553,21 +560,34 @@ impl ImageColumns {
         let mut last: Option<usize> = None;
         for o in ordinals {
             if o >= map.len() {
-                anyhow::bail!("an image of a {}-column table names column {o}", map.len());
+                return Err(DecodeRefusal::from_kind(
+                    DecodeRefusalKind::ImageColumnOutOfRange {
+                        columns: map.len(),
+                        column: o,
+                    },
+                    None,
+                )
+                .into());
             }
             if let Some(p) = last {
                 if o <= p {
-                    anyhow::bail!(
-                        "an image's ordinals ascend ({p} then {o}): the present-columns bitmap's \
-                         ones are the rank of each value, not a set"
-                    );
+                    return Err(DecodeRefusal::from_kind(
+                        DecodeRefusalKind::ImageOrdinalsNotAscending {
+                            previous: p,
+                            column: o,
+                        },
+                        None,
+                    )
+                    .into());
                 }
             }
             last = Some(o);
-            seen.push(
-                u16::try_from(o)
-                    .map_err(|_| anyhow!("column {o} is past the last column an image can name"))?,
-            );
+            seen.push(u16::try_from(o).map_err(|_| {
+                DecodeRefusal::from_kind(
+                    DecodeRefusalKind::ImageColumnOrdinalTooLarge { column: o },
+                    None,
+                )
+            })?);
         }
         // Strictly ascending, every one a column of the map, and as many as the table has: that is
         // exactly `0..len`, the image every full row carries — which the map hands out shared.
@@ -1561,6 +1581,9 @@ impl Tracker {
 
     fn decode(&self, table_id: u64, event: &Event, bare: bool) -> Result<DecodedRows> {
         self.rows_inner(table_id, event, bare).map_err(|e| {
+            // One full chain per refused event, at the tagging site. It is DEBUG-only: the tagged
+            // error keeps just the metadata and any typed lazyview refusal below.
+            debug!("binlog rows event decode failed: {e:#}");
             let table = self
                 .tables
                 .get(&table_id)
@@ -1571,11 +1594,16 @@ impl Tracker {
                 file: self.pos.file.clone(),
                 pos: u64::from(event.header().log_pos()),
             };
-            Undecodable::tag(
+            Undecodable::tag_with_metadata(
                 e,
                 kind_label(event.header().event_type_raw()),
                 Some(table),
                 &at,
+                UndecodableMetadata {
+                    event_type: Some(event.header().event_type_raw()),
+                    table_id: Some(table_id),
+                    event_size: Some(u64::from(event.header().event_size())),
+                },
             )
         })
     }
@@ -1586,23 +1614,30 @@ impl Tracker {
     // the event row count, fixed table column count, and image width bound those walks.
     fn rows_inner(&self, table_id: u64, event: &Event, bare: bool) -> Result<DecodedRows> {
         let TableEntry { map, bare: b, .. } = self.tables.get(&table_id).ok_or_else(|| {
-            anyhow!("cannot decode rows event: no TABLE_MAP seen for table id {table_id}")
+            DecodeRefusal::from_kind(DecodeRefusalKind::MissingTableMap { table_id }, None)
         })?;
         let tme = &map.tme;
         let data = event
             .read_data()
             .with_context(|| format!("parsing rows event for {}", tme_name(tme)))?;
         let Some(EventData::RowsEvent(re)) = data else {
-            bail!(
-                "event type {} is not a rows event",
-                event.header().event_type_raw()
-            );
+            return Err(DecodeRefusal::from_kind(
+                DecodeRefusalKind::NotRowsEvent {
+                    event_type: event.header().event_type_raw(),
+                },
+                None,
+            )
+            .into());
         };
         if re.table_id() != table_id {
-            bail!(
-                "rows event is for table id {}, not {table_id}",
-                re.table_id()
-            );
+            return Err(DecodeRefusal::from_kind(
+                DecodeRefusalKind::RowsTableMismatch {
+                    actual: re.table_id(),
+                    expected: table_id,
+                },
+                None,
+            )
+            .into());
         }
         let mut rows = re
             .rows(b.as_ref().map_or(tme, |t| t.tme()))
@@ -1655,17 +1690,26 @@ impl Tracker {
             ty::WRITE_ROWS_V1 | ty::WRITE_ROWS => RowsKind::Insert,
             ty::DELETE_ROWS_V1 | ty::DELETE_ROWS => RowsKind::Delete,
             ty::UPDATE_ROWS_V1 | ty::UPDATE_ROWS | ty::PARTIAL_UPDATE_ROWS => RowsKind::Update,
-            _ => bail!("event type {et} at {} is not a rows event", self.pos),
+            _ => {
+                return Err(DecodeRefusal::from_kind(
+                    DecodeRefusalKind::NotRowsEvent { event_type: et },
+                    None,
+                )
+                .into())
+            }
         };
         let table_id = match ev
             .read_data()
             .with_context(|| format!("parsing rows event at {}", self.pos))?
         {
             Some(EventData::RowsEvent(re)) => re.table_id(),
-            _ => bail!(
-                "event type {et} at {} did not parse as a rows event",
-                self.pos
-            ),
+            _ => {
+                return Err(DecodeRefusal::from_kind(
+                    DecodeRefusalKind::RowsEventDidNotParse { event_type: et },
+                    None,
+                )
+                .into())
+            }
         };
         Ok(if table_id == DUMMY_TABLE_ID {
             Item::Other
@@ -1692,11 +1736,13 @@ impl Tracker {
                 if log_pos != 0 && log_pos > self.pos.pos {
                     // An event from the file itself while inner events were still expected:
                     // mysql_async silently skips payloads it fails to decompress.
-                    bail!(
-                        "transaction payload ending at {} was not expanded ({} bytes of inner events missing)",
-                        self.pos,
-                        p.remaining
-                    );
+                    return Err(DecodeRefusal::from_kind(
+                        DecodeRefusalKind::PayloadNotExpanded {
+                            remaining: p.remaining,
+                        },
+                        None,
+                    )
+                    .into());
                 }
                 if p.consume(size) {
                     self.payload = None;
@@ -1817,7 +1863,7 @@ impl Tracker {
     /// [`Undecodable`] naming the kind and the position. The engine then backs off instead of
     /// reconnecting every 200 ms, and the fatal path logs this one line.
     /// Cost per event: two reads of fields of the already-parsed header (no allocation, no
-    /// syscall); the label, the position and the message are built only where an event failed.
+    /// syscall); the label, position and metadata detail are built only where an event failed.
     pub(super) fn map_event(&mut self, ev: Event) -> Result<Item> {
         // Both are fields of the header the connection has already parsed. Nothing else is built
         // before the call: `Position` holds a `String`, so it is made in the closure below, where
@@ -1826,12 +1872,26 @@ impl Tracker {
         // replaces the file, which it does after its own error points have run.
         let et = ev.header().event_type_raw();
         let log_pos = u64::from(ev.header().log_pos());
+        let event_size = u64::from(ev.header().event_size());
         self.map_event_inner(ev).map_err(|e| {
+            // One full chain per refused event, never one per row. As in `decode`, DEBUG is the
+            // only place the original dependency chain is formatted.
+            debug!("binlog event mapping failed: {e:#}");
             let at = Position {
                 file: self.pos.file.clone(),
                 pos: log_pos,
             };
-            Undecodable::tag(e, kind_label(et), None, &at)
+            Undecodable::tag_with_metadata(
+                e,
+                kind_label(et),
+                None,
+                &at,
+                UndecodableMetadata {
+                    event_type: Some(et),
+                    table_id: None,
+                    event_size: Some(event_size),
+                },
+            )
         })
     }
 
@@ -1873,7 +1933,11 @@ impl Tracker {
                 }
             }
             ty::PRE_GA_WRITE_ROWS..=ty::PRE_GA_DELETE_ROWS => {
-                bail!("unsupported pre-GA rows event (type {et}) at {}", self.pos)
+                return Err(DecodeRefusal::from_kind(
+                    DecodeRefusalKind::UnsupportedPreGaRows { event_type: et },
+                    Some("replace lazyview with a build that supports pre-GA rows events"),
+                )
+                .into())
             }
             ty::XID => Item::Commit {
                 pos: self.boundary_here(),
@@ -1951,7 +2015,11 @@ impl Tracker {
 fn rotate_target(ev: &Event, artificial: bool) -> Result<(String, u64)> {
     let data = ev.data();
     if data.len() < 8 {
-        bail!("ROTATE event too short ({} bytes)", data.len());
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::RotateTooShort { bytes: data.len() },
+            None,
+        )
+        .into());
     }
     let pos = u64::from_le_bytes(data[..8].try_into().expect("8 bytes"));
     let mut name = &data[8..];
@@ -1970,9 +2038,15 @@ fn rotate_target(ev: &Event, artificial: bool) -> Result<(String, u64)> {
             name = &body[8..];
         }
     }
-    let file = std::str::from_utf8(name).context("ROTATE event with a non-UTF-8 file name")?;
+    let file = std::str::from_utf8(name).map_err(|source| {
+        DecodeRefusal::from_kind(DecodeRefusalKind::RotateFileNameNotUtf8 { source }, None)
+    })?;
     if file.is_empty() {
-        bail!("ROTATE event without a file name");
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::RotateMissingFileName,
+            None,
+        )
+        .into());
     }
     Ok((file.to_string(), pos))
 }

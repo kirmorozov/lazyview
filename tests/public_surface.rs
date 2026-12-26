@@ -25,11 +25,11 @@
 //! | [`lazyview::source::render_set`] | writes the resumed set back to the status row |
 //! | [`lazyview::source::mysql::GtidSet`] | the type of the host's resumed-set field |
 //! | [`lazyview::source::mysql::gtid_missing`] | what `/status` reports: the set one side is still missing |
-//! | [`lazyview::source::Undecodable::tag`] | its `undecodable` unit test builds the crate's own log tag to assert what gets logged |
+//! | [`lazyview::source::Undecodable::tag`] | its `undecodable` unit test builds the crate's own log tag to assert what gets logged; the reader uses `tag_with_metadata` |
 //!
-//! `Undecodable::tag` is the one of the seven that is not `testkit`-only: the crate's own reader
-//! calls it (`src/binlog/stream.rs`) on every event it cannot decode, so it is product code with a
-//! test caller, not a test helper.
+//! `Undecodable::tag` is the one of the seven that is not `testkit`-only: lazywf builds it to
+//! assert what the engine logs. The crate's own reader uses `tag_with_metadata` on every event it
+//! cannot decode (`src/binlog/stream.rs`); both entry points are product API, not test helpers.
 //!
 //! A ninth item joined them on lv-super's ruling of 2026-12-07, after lwf-super reported that
 //! lazy-wire-fire's #612 migration calls `binlog::ImageMap::of(&[u16] ordinals)` from the host:
@@ -161,7 +161,8 @@ fn the_named_difference_is_what_the_other_side_lacks() {
 
 /// The tag the reader puts on a decode failure — `Undecodable::tag` — is one line an operator of a
 /// crashing instance gets, and lazywf's `engine_undecodable_tests` builds it to assert what the
-/// engine logs. `kind`, position, table and the decoder's own words, in that order.
+/// engine logs. `kind`, position, table and typed event metadata, in that order; the error's own
+/// text is not part of the line.
 #[test]
 fn the_undecodable_tag_is_the_one_line_the_log_gets() {
     let at = Position {
@@ -180,7 +181,7 @@ fn the_undecodable_tag_is_the_one_line_the_log_gets() {
     let line = tagged.to_string();
     assert_eq!(
         line,
-        "cannot decode rows(UPDATE_ROWS_V1)(31) at mysql-bin.000002:194: table shop.items, short read",
+        "cannot decode rows(UPDATE_ROWS_V1)(31) at mysql-bin.000002:194: table shop.items, no additional metadata",
         "the engine logs this line as it is, so its words and their order are the surface"
     );
     // The branch with no table named (a TABLE_MAP never seen for the id) still names kind and
