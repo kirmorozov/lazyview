@@ -919,6 +919,11 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                 warn!(view = %plan.name, table = %t.name, reason = %why,
                     "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
                 dirty.derive[site].clear();
+                // Cost (guard R3): clearing this site's K pending keys is the existing O(K) buffer
+                // teardown; the changed reason marking is O(1) (Copy enum + u64 bit OR), with no
+                // allocation, query, or collection walk for the fixed-size sidecar. No source query
+                // is issued for this failed site. The enclosing flush bound is D derivation sites,
+                // their pending K keys, and the existing per-chunk query/row bound.
                 dirty.mark_rebuild(RebuildReason::DerivationFailure);
                 continue;
             }

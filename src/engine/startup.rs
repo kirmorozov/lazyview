@@ -931,7 +931,7 @@ impl Engine {
             state_check: false,
             shown: HashMap::new(),
             owed_rows: BTreeSet::new(),
-            replan: HashMap::new(),
+            replan: ReplanQueue::default(),
             failures: HashMap::new(),
             defs_recheck: None,
             // Freshness (review O-01): before the first connect the engine is believed at the

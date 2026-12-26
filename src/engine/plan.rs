@@ -481,6 +481,11 @@ impl Engine {
 
     /// As [`Self::schedule_replan`]; unless it is a retry (the view is in error then), readers
     /// see a stale view from `since` on until a rebuild started after it is swapped in.
+    ///
+    /// Cost (guard R3): the reason bit itself is O(1) (a Copy enum and one u64 bit OR), with no
+    /// label allocation or query. `ReplanQueue::schedule` maintains the deadline index in O(log R)
+    /// once per scheduling event; a non-retry can clone one `since` Position for the affected slot.
+    /// No buffered replan collection is walked by the reason marking.
     pub(super) fn schedule_replan_at(
         &mut self,
         def_id: u64,
@@ -499,13 +504,7 @@ impl Engine {
             Duration::ZERO
         };
         let due = Instant::now() + delay;
-        let e = self
-            .replan
-            .entry(def_id)
-            .or_insert((due, freeze, RebuildReasons::one(reason)));
-        e.0 = e.0.min(due);
-        e.1 |= freeze;
-        e.2.insert(reason);
+        self.replan.schedule(def_id, due, freeze, reason);
         if !retry {
             if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
                 if s.live.is_some() || s.next.is_some() {

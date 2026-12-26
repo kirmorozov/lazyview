@@ -718,6 +718,11 @@ impl ViewDirty {
     }
 
     /// Marks an incremental whole-view rebuild and records its cause.
+    ///
+    /// Cost (guard R3): O(1) at every call site — one boolean store and one shift/bit-OR in the
+    /// fixed `u64` sidecar. `RebuildReason` is a Copy enum, so passing it allocates nothing; the
+    /// marking itself issues no query and walks no collection. The enclosing feed's row/key work
+    /// and its plan-time collection bounds are stated at that site, not hidden in this helper.
     #[inline]
     pub fn mark_rebuild(&mut self, reason: RebuildReason) {
         self.rebuild = true;
@@ -1461,6 +1466,10 @@ fn underivable(plan: &ViewPlan, table: &str, dirty: &mut ViewDirty) -> Fed {
             "a row image left out a column the view reads that cannot be computed from the columns it carries (issue #7; a table altered under a live view): rebuilding the view from the source until it is planned again"
         );
     });
+    // Cost (guard R3): one throttled-WARN check and O(1) reason marking (a Copy enum plus one
+    // u64 bit OR). The marking allocates nothing, issues no query, and walks no collection; WARN
+    // formatting, when due, is the existing log path. The caller's image/column work is bounded by
+    // the plan's columns and the current row, not by the number of buffered keys.
     dirty.mark_rebuild(RebuildReason::DerivationFailure);
     Fed::Recorded
 }
@@ -1673,6 +1682,10 @@ pub(crate) fn feed_cascade_with_image(
         if c.map.is_some() {
             return feed_mapped_cascade(plan, c, ci, action, dirty, b, after, image);
         }
+        // Cost (guard R3): the enclosing key/action checks are bounded by the plan's parent key
+        // and pinned-value lists and the current old/new row. This arm adds only O(1) reason
+        // marking (Copy enum + u64 bit OR): zero allocation, zero queries, and no collection walk
+        // for the fixed-size sidecar; child/unit refresh work is deferred to flush.
         dirty.mark_rebuild(RebuildReason::CascadingForeignKey);
         return Fed::Recorded;
     };
@@ -1797,6 +1810,10 @@ fn feed_derived_cascade(
         // new uses until the whole-view refresh lands: path-to-green step 1c, the owner's rule).
         partial_parent_image(&plan.name, &c.parent.name);
         dirty.short_image();
+        // Cost (guard R3): beyond the existing short-image/WARN path, this arm adds O(1) reason
+        // marking (Copy enum + u64 bit OR), with no allocation, query, or collection walk for the
+        // sidecar. The enclosing per-parent-event bounds above cover the plan-fixed key, pinned,
+        // and partial lists and the old/new row keys; refresh SQL remains deferred to flush.
         dirty.mark_rebuild(RebuildReason::UnreadableImage);
         return Fed::Recorded;
     }
@@ -1909,6 +1926,10 @@ fn feed_mapped_cascade(
         if worst == Readable::Short {
             partial_parent_image(&plan.name, &c.parent.name);
             dirty.short_image();
+            // Cost (guard R3): the existing short-image/distrust updates plus O(1) reason marking
+            // (Copy enum + u64 bit OR) are the only added work here: the reason allocates nothing,
+            // issues no query, and walks no collection. The enclosing cost note above bounds the
+            // cache/gap/row work by the plan route and current parent/kept rows; SQL is deferred.
             dirty.mark_rebuild(RebuildReason::UnreadableImage);
             return Fed::Recorded;
         }
@@ -2010,6 +2031,10 @@ fn feed_mapped_cascade(
     // cache says, so the view is rebuilt (the streamed answer, as on main; the marks and
     // expansions above stand). Rebuilding seeds the cache again, which heals the distrust.
     if distrust {
+        // Cost (guard R3): after the bounded cache/expand work described above, this arm adds one
+        // Copy-enum pass and one u64 bit OR. The reason sidecar allocates nothing, queries nothing,
+        // and walks no collection; cache/row collections remain bounded by the plan route and the
+        // current parent/kept rows, with refresh SQL deferred to flush.
         dirty.mark_rebuild(RebuildReason::CascadeCacheDistrust);
         return Fed::Recorded;
     }
@@ -2678,6 +2703,11 @@ fn expand(
             // rebuild is both the answer and that seeding (as on main; see the derived-cascade
             // site for why `mark_all` is closed to new uses until step 1c).
             dirty.cache.distrust = true;
+            // Cost (guard R3): per incomplete kept row, the existing warning/short-image path plus
+            // O(1) reason marking (Copy enum + u64 bit OR); the reason allocates nothing, issues
+            // no query, and walks no collection. `expand` is bounded by its input rows and the
+            // plan's replay routes; complete-row replay allocations are per returned row, and SQL
+            // is deferred to flush.
             dirty.mark_rebuild(RebuildReason::UnreadableImage);
             fed = Fed::Recorded;
             continue;
@@ -2755,6 +2785,10 @@ pub(crate) fn feed_map_with_image(
         incomplete_cascade_row(&plan.name, &c.child.1);
         dirty.short_image();
         dirty.cache.distrust = true;
+        // Cost (guard R3): this arm adds the existing short-image/distrust updates and O(1) reason
+        // marking (Copy enum + u64 bit OR), with no allocation, query, or collection walk for the
+        // sidecar. The enclosing per-child-row-side work is bounded by `m.key`, `c.child_cols`, and
+        // `m.cols` (plan-fixed); kept-row allocations are described above and no SQL is issued here.
         dirty.mark_rebuild(RebuildReason::UnreadableImage);
         return Fed::Recorded;
     }
@@ -2776,6 +2810,9 @@ pub(crate) fn feed_map_with_image(
             .chain(m.key.iter())
             .any(|&k| im.slot_of(k).is_none())
         {
+            // Cost (guard R3): the preceding slot check walks only the plan-fixed `c.child_cols`
+            // and `m.key` lists. This arm adds O(1) reason marking (Copy enum + u64 bit OR), with
+            // zero allocation, zero queries, and no collection walk for the fixed-size sidecar.
             dirty.mark_rebuild(RebuildReason::CascadeLayout);
             return Fed::Recorded;
         }
@@ -2788,6 +2825,10 @@ pub(crate) fn feed_map_with_image(
         if m.cols.iter().any(|&k| im.slot_of(k).is_none()) {
             incomplete_cascade_row(&plan.name, &c.child.1);
             dirty.cache.distrust = true;
+            // Cost (guard R3): the preceding slot check walks only the plan-fixed `m.cols` list;
+            // the existing warning/distrust path is unchanged. The reason marking is O(1) (Copy
+            // enum + u64 bit OR), allocates nothing, issues no query, and walks no collection;
+            // the enclosing child-row work remains bounded by the plan's map columns.
             dirty.mark_rebuild(RebuildReason::CascadeLayout);
             return Fed::Recorded;
         }
