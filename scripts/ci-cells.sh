@@ -489,6 +489,9 @@ src/datum.rs                             base groups pg
 # job could see a TRUNCATE during a build. Rule 2 of the self-test asks a file to route the units
 # of the legs its own tests are, and the cells lose the filter to --skips by that row.
 src/engine/stream.rs                     base lts slow chaos2 supoff cluster soak pg pgsrc
+# M1b of #57: the live legs of the engine-built PostgreSQL metadata store and lock, the rows
+# `lib engine::meta_live::` of scripts/pgsrc-legs.d/26-meta-engine.sh, unit pgsrc (rule 2, as above).
+src/engine/meta_live.rs                  base lts slow chaos2 supoff cluster soak pg pgsrc
 src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
 src/engine/*                             base lts slow chaos2 supoff cluster soak pg
 src/supervisor.rs                        base lts slow chaos2 supoff soak pg
@@ -640,11 +643,11 @@ src/lib.rs                               base lts
 # 47493182175's mariadb D, advisory D and supervisor-off D). All four are cluster legs, pairing
 # each test with the topology job that filters it -- the manifest audit of 'build test binaries'
 # reads the filters a job holds, so a leg nobody's job selects is an error (run 47493182175:
-# "3 test(s) belong to [cluster], but no job of those units selects them"). Three of the four
-# steps are gated off with `if: false` while their issues block them (#568 galera, #945 pxc --
-# #569 was its lock, whose lease leg failover_pxc_lease_standby runs --, #570 gr; the mysql84
-# promote leg runs again since the #576 fix) -- blocked legs, recorded as
-# such in ci.yml, not passing ones; one line each re-arms them when the issues land.
+# "3 test(s) belong to [cluster], but no job of those units selects them"). Two of the four
+# steps are gated off with `if: false` while their issues block them (#945 pxc -- #569 was its
+# lock, whose lease leg failover_pxc_lease_standby runs --, #570 gr; the mysql84 promote leg runs
+# again since the #576 fix, and the galera and mariadb114 promote legs since #568) -- blocked legs,
+# recorded as such in ci.yml, not passing ones; one line each re-arms them when the issues land.
 # failover_endpoint_ (#684) is a fifth cluster leg of the same kind: it moves one endpoint name from
 # the async pair's writer to its promoted reader under a running engine, so it needs the pair too.
 #
@@ -919,6 +922,7 @@ soak                soak_long                                       none the loc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
 pgsrc_meta_twin     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence pg
+pgsrc_meta_twin     pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres pg
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster

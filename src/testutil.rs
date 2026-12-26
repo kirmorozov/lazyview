@@ -14,6 +14,12 @@
 //! engine's `connect::server_gone` asks whether a failed rebuild should only be waited for (the
 //! same answer: it is a server that is there, so yes — wait, do not fail). One fake, one shape,
 //! both questions.
+//!
+//! The second fake, `fakes::pg_scripted`, is the in-memory session for a test that proves what a
+//! client sends without a server. Its server side ends with its script: the first request it has no
+//! answer for closes the session, so the request fails at once. A test whose premise has changed
+//! (the code under test now sends a statement the script never expected) then fails in
+//! milliseconds rather than waiting forever for an answer.
 
 // The fake sits in a `#[cfg(test)]` module of its own (so the mechanical guard reads its
 // canned-wire bytes as a fixture, not as product code) and is re-exported here for the callers. The
@@ -113,5 +119,125 @@ pub(crate) mod fakes {
         server.abort();
         // The context a target write carries, so the chain under test is the one `write_op` sees.
         anyhow::Error::from(e).context("write op")
+    }
+
+    /// How long [`pg_scripted`]'s server waits for the client's next message before it closes the
+    /// session: a fake its test stopped talking to ends by itself instead of parking its task.
+    const SCRIPT_IDLE: Duration = Duration::from_secs(30);
+
+    /// A PostgreSQL session over an in-memory pipe whose server side is a script.
+    ///
+    /// The server completes the startup handshake. It then answers each request the client
+    /// completes, a simple `Query` (`Q`) or an extended-protocol batch ended by `Sync` (`S`), with
+    /// the next of `replies`, written verbatim as backend bytes.
+    ///
+    /// Once the script is used up, the next request closes the pipe. The request under test then
+    /// fails at once with a closed-connection error instead of waiting forever for an answer the
+    /// script never had.
+    ///
+    /// The client's goodbye (`Terminate`, `X`) ends the session as well. The handle yields, in
+    /// order, the tag of every message the client sent after its startup packet.
+    pub(crate) async fn pg_scripted(
+        replies: Vec<Vec<u8>>,
+    ) -> (tokio_postgres::Client, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        async fn read(s: &mut DuplexStream, buf: &mut [u8]) -> std::io::Result<()> {
+            match tokio::time::timeout(SCRIPT_IDLE, s.read_exact(buf)).await {
+                Ok(r) => r.map(drop),
+                Err(_) => Err(std::io::ErrorKind::TimedOut.into()),
+            }
+        }
+        let (ours, mut server) = tokio::io::duplex(64 * 1024);
+        let heard = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            // The startup packet: a length that counts itself, then a body not examined here.
+            let mut len = [0u8; 4];
+            if read(&mut server, &mut len).await.is_err() {
+                return heard;
+            }
+            let mut startup = vec![0u8; (u32::from_be_bytes(len) as usize).saturating_sub(4)];
+            if read(&mut server, &mut startup).await.is_err() {
+                return heard;
+            }
+            let handshake = [
+                b'R', 0, 0, 0, 8, 0, 0, 0, 0, // AuthenticationOk
+                b'K', 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 1, // BackendKeyData
+                b'Z', 0, 0, 0, 5, b'I', // ReadyForQuery, idle
+            ];
+            if server.write_all(&handshake).await.is_err() {
+                return heard;
+            }
+            let mut replies = replies.into_iter();
+            loop {
+                let mut hdr = [0u8; 5];
+                if read(&mut server, &mut hdr).await.is_err() {
+                    break;
+                }
+                heard.push(hdr[0]);
+                let len = u32::from_be_bytes(hdr[1..5].try_into().expect("a 4-byte length"));
+                let mut body = vec![0u8; (len as usize).saturating_sub(4)];
+                if read(&mut server, &mut body).await.is_err() {
+                    break;
+                }
+                match hdr[0] {
+                    b'X' => break,
+                    // A request is complete: the script answers it, or, used up, closes the pipe
+                    // (the server end drops when this task returns).
+                    b'Q' | b'S' => {
+                        let Some(reply) = replies.next() else {
+                            break;
+                        };
+                        if server.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Parse, Bind, Describe, Execute: parts of a batch its `Sync` completes.
+                    _ => {}
+                }
+            }
+            heard
+        });
+        let (client, session) = tokio_postgres::Config::new()
+            .user("lv")
+            .connect_raw(ours, tokio_postgres::NoTls)
+            .await
+            .expect("the scripted handshake completes a session");
+        tokio::spawn(async move {
+            let _ = session.await;
+        });
+        (client, heard)
+    }
+
+    /// The script's own promise. A scripted request is answered, and the first request past the
+    /// end of the script fails at once, closed rather than left waiting. The record names every
+    /// message the client sent.
+    #[tokio::test]
+    async fn pg_scripted_answers_its_script_and_fails_fast_past_its_end() {
+        // How long a request past the script may take to fail: far above the microseconds the
+        // close takes, far below `SCRIPT_IDLE`, so a close by the idle bound would fail this test.
+        const BOUND: Duration = Duration::from_secs(5);
+        // CommandComplete("SELECT 0") then ReadyForQuery: the whole answer to one simple query.
+        let answer = b"C\0\0\0\x0dSELECT 0\0Z\0\0\0\x05I".to_vec();
+        let (client, heard) = pg_scripted(vec![answer]).await;
+        client
+            .batch_execute("SELECT 1")
+            .await
+            .expect("the scripted request is answered");
+        let past = tokio::time::timeout(BOUND, client.batch_execute("SELECT 2"))
+            .await
+            .expect("a request past the script fails at once, it is not left waiting");
+        let e = past.expect_err("the script has no answer for a second request");
+        assert!(e.is_closed(), "the session closes under the request: {e}");
+        drop(client);
+        assert_eq!(
+            heard.await.unwrap(),
+            b"QQ",
+            "two statements and nothing else"
+        );
+
+        // A client that asks nothing sends only its goodbye.
+        let (client, heard) = pg_scripted(Vec::new()).await;
+        drop(client);
+        assert_eq!(heard.await.unwrap(), b"X");
     }
 }
