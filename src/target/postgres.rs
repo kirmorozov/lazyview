@@ -33,8 +33,8 @@ use crate::source::pgtext::{
     bit_cell, bytes, float_cell, int_cell, parse_bytea, parse_date_text, parse_time_text,
 };
 use crate::target::{
-    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, KeyPart,
-    KeyPlan, Kind, MvFilter, RowIndex, MARKER_PREFIX, PG_KEY_BYTES,
+    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, ColumnInfo,
+    KeyPart, KeyPlan, Kind, MvFilter, RowIndex, TableColumn, MARKER_PREFIX, PG_KEY_BYTES,
 };
 
 mod connect;
@@ -1762,13 +1762,12 @@ pub(crate) fn key_part(col: &MvCol) -> KeyPart {
 /// the case of a quoted identifier, which is how lazyview writes them) and the types against the
 /// string [`pg_type`] gives for the source column - `format_type` spells `double precision` and
 /// `numeric(10,2)` the same way (T3.3), so a mismatch is a real difference and never a spelling.
-pub(crate) fn layout_matches(layout: &Layout, existing: &[(String, String)]) -> bool {
+pub(crate) fn layout_matches<C: ColumnInfo>(layout: &Layout, existing: &[C]) -> bool {
     layout.cols.len() == existing.len()
-        && layout
-            .cols
-            .iter()
-            .zip(existing)
-            .all(|(c, (n, t))| &c.name == n && pg_type(c).eq_ignore_ascii_case(t.trim()))
+        && layout.cols.iter().zip(existing).all(|(c, existing)| {
+            c.name == existing.name()
+                && pg_type(c).eq_ignore_ascii_case(existing.column_type().trim())
+        })
 }
 
 /// One index of one table as `pg_index` reports it, before it is bucketed by table
@@ -1854,14 +1853,10 @@ impl PgConn {
             }))
     }
 
-    /// Visible and hidden columns as `(name, format_type)`, in order: the strings [`pg_type`]
+    /// Visible and hidden columns as [`TableColumn`] values, in order: the strings [`pg_type`]
     /// renders for the source types, so [`layout_matches`] compares them verbatim (T3.3).
     /// Reached through `target::Conn::table_columns` (the engine's resume check, M-02).
-    pub(crate) async fn table_columns(
-        &self,
-        schema: &str,
-        name: &str,
-    ) -> Result<Vec<(String, String)>> {
+    pub(crate) async fn table_columns(&self, schema: &str, name: &str) -> Result<Vec<TableColumn>> {
         let rows = self
             .client
             .query(
@@ -1874,15 +1869,15 @@ impl PgConn {
             )
             .await?;
         rows.iter()
-            .map(|r| {
-                Ok((
+            .map(|r| -> Result<TableColumn> {
+                Ok(TableColumn::new(
                     r.try_get::<_, String>(0)
                         .context("reading pg_attribute.attname")?,
                     r.try_get::<_, String>(1)
                         .context("reading format_type(a.atttypid, a.atttypmod)")?,
                 ))
             })
-            .collect::<Result<Vec<_>>>()
+            .collect()
     }
 
     /// Whether `table` has the unique index its rows are upserted by, found by its column list
