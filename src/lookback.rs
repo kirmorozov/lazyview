@@ -1470,7 +1470,10 @@ mod tests {
                 let mut units = UnitSet::default();
                 work::take_visits();
                 let result = serve(&answers, pv, image, &mut link, &mut units);
-                assert!(matches!(result, HopServe::Hit(_)), "image was not a cache hit");
+                assert!(
+                    matches!(result, HopServe::Hit(_)),
+                    "image was not a cache hit"
+                );
                 let visits = work::take_visits();
                 assert_eq!(visits, expected as u64, "visits for U={expected}");
                 assert_eq!(units.len(), expected, "output ids for U={expected}");
