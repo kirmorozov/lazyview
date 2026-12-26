@@ -590,7 +590,7 @@ impl Engine {
         if self.defs_dirty {
             due.push(now);
         }
-        due.extend(self.replan.values().map(|(t, _)| *t));
+        due.extend(self.replan.values().map(|(t, _, _)| *t));
         due.extend(self.defs_recheck);
         for (i, s) in self.slots.iter().enumerate() {
             // A whole-view sweep in flight wakes the loop (R-02): its chunks are applied one round
@@ -822,11 +822,11 @@ impl Engine {
             }
         }
         let now = Instant::now();
-        let mut ready: Vec<(u64, bool)> = self
+        let mut ready: Vec<(u64, bool, crate::accumulate::RebuildReasons)> = self
             .replan
             .iter()
-            .filter(|(_, (t, _))| *t <= now)
-            .map(|(id, (_, f))| (*id, *f))
+            .filter(|(_, (t, _, _))| *t <= now)
+            .map(|(id, (_, f, reasons))| (*id, *f, *reasons))
             .collect();
         ready.sort();
         // Changes buffered for building versions stay until their build is applied (never a
@@ -849,7 +849,7 @@ impl Engine {
             // Not visible yet: everything stays buffered for the next flush.
             self.first_dirty = Some(Instant::now());
         } else {
-            for (id, freeze) in ready {
+            for (id, freeze, reasons) in ready {
                 self.replan.remove(&id);
                 if let Some(i) = self.idx_of(id) {
                     // The re-plan is one view's op behind the panic boundary (see
@@ -859,7 +859,8 @@ impl Engine {
                     // one with its backoff in its place, so the view is neither retried hot nor left
                     // without a retry. The inner `Result` keeps main's ordinary error propagation;
                     // only the outer `Err` is a caught panic.
-                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze))).await {
+                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze, reasons))).await
+                    {
                         Ok(result) => result?,
                         Err(e) => self.view_panic(i, &e).await,
                     }

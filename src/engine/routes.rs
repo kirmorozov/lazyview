@@ -519,7 +519,17 @@ impl Engine {
                 continue;
             }
             let from = self.stale_from(id, since, tables);
-            self.schedule_replan_at(id, freeze, false, &from);
+            self.schedule_replan_at(
+                id,
+                freeze,
+                false,
+                &from,
+                if freeze {
+                    RebuildReason::SourceSchemaChange
+                } else {
+                    RebuildReason::UpstreamReplaced
+                },
+            );
         }
         if !swapped.is_empty() {
             // A same-reads swap changes the layout used for replay. Save past this DDL only after

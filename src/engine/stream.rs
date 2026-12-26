@@ -1432,7 +1432,7 @@ impl Engine {
                 self.set_pending = true;
                 let ids: Vec<u64> = self.slots.iter().map(|s| s.def_id).collect();
                 for id in ids {
-                    self.schedule_replan(id, false, false);
+                    self.schedule_replan(id, false, false, RebuildReason::BinlogPurged);
                 }
                 Ok(())
             }
@@ -2132,7 +2132,12 @@ impl Engine {
                             && !self.replan.contains_key(&id)
                         {
                             warn!(table = %key.1, "table definition differs from the view's plan; re-planning");
-                            self.schedule_replan(id, true, false);
+                            self.schedule_replan(
+                                id,
+                                true,
+                                false,
+                                RebuildReason::SourceSchemaChange,
+                            );
                         }
                         if self.dedup.replacing(id) {
                             let prefix = self.core_hold_prefix(id);
@@ -2158,8 +2163,7 @@ impl Engine {
                                         .and_then(|sl| sl.live.as_mut())
                                         .filter(|l| !l.frozen)
                                     {
-                                        l.dirty
-                                            .mark_rebuild(RebuildReason::ShapeStaleReplacement);
+                                        l.dirty.mark_rebuild(RebuildReason::ShapeStaleReplacement);
                                         if l.since.is_none() {
                                             let b = self.boundary.to_position();
                                             l.since = Some(b);

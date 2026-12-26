@@ -73,6 +73,24 @@ fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err:
     }
 }
 
+/// Defers a non-freezing re-plan while `slot.next` is running. This is the state transition used by
+/// `replan_slot(!freeze)`; keeping it pure makes the in-flight regression testable without a server.
+fn defer_replan(slot: &mut Slot, reasons: RebuildReasons) -> bool {
+    let since = slot.stale_since.clone();
+    let Some(n) = slot.next.as_mut() else {
+        return false;
+    };
+    n.dirty.mark_rebuild(RebuildReason::InFlightReplan);
+    for reason in reasons.iter() {
+        n.dirty.mark_rebuild(reason);
+    }
+    if let Some(p) = since {
+        n.since.get_or_insert(p);
+    }
+    slot.replan_after = true;
+    true
+}
+
 impl Engine {
     // ---------------------------------------------------------------- definitions & planning
 
@@ -450,9 +468,15 @@ impl Engine {
     /// Queues a re-plan + rebuild. `retry` applies exponential backoff (failed attempts);
     /// `freeze` stops maintaining the live version meanwhile (its plan no longer matches the
     /// source schema).
-    pub(super) fn schedule_replan(&mut self, def_id: u64, freeze: bool, retry: bool) {
+    pub(super) fn schedule_replan(
+        &mut self,
+        def_id: u64,
+        freeze: bool,
+        retry: bool,
+        reason: RebuildReason,
+    ) {
         let at = self.boundary.to_position();
-        self.schedule_replan_at(def_id, freeze, retry, &at);
+        self.schedule_replan_at(def_id, freeze, retry, &at, reason);
     }
 
     /// As [`Self::schedule_replan`]; unless it is a retry (the view is in error then), readers
@@ -463,6 +487,7 @@ impl Engine {
         freeze: bool,
         retry: bool,
         since: &Position,
+        reason: RebuildReason,
     ) {
         let delay = if retry {
             let n = self.failures.entry(def_id).or_insert(0);
@@ -474,9 +499,13 @@ impl Engine {
             Duration::ZERO
         };
         let due = Instant::now() + delay;
-        let e = self.replan.entry(def_id).or_insert((due, freeze));
+        let e = self
+            .replan
+            .entry(def_id)
+            .or_insert((due, freeze, RebuildReasons::one(reason)));
         e.0 = e.0.min(due);
         e.1 |= freeze;
+        e.2.insert(reason);
         if !retry {
             if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
                 if s.live.is_some() || s.next.is_some() {
@@ -650,7 +679,7 @@ impl Engine {
         for id in outdated {
             if !self.replan.contains_key(&id) {
                 warn!(table = %key.1, "table definition differs from the view's plan; re-planning");
-                self.schedule_replan(id, true, false);
+                self.schedule_replan(id, true, false, RebuildReason::SourceSchemaChange);
             }
         }
         Ok(Arc::new(kept))
@@ -699,7 +728,12 @@ impl Engine {
             }
     }
 
-    pub(super) async fn replan_slot(&mut self, i: usize, freeze: bool) -> Result<()> {
+    pub(super) async fn replan_slot(
+        &mut self,
+        i: usize,
+        freeze: bool,
+        reasons: RebuildReasons,
+    ) -> Result<()> {
         // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:replan` hook: the view's re-plan is the op that
         // retries it after a caught panic, so a panic inside the planner or the build it starts is
         // the case that must not end the run — and must not leave the view without a next try
@@ -714,16 +748,19 @@ impl Engine {
             debug!(view = %self.slots[i].name, "not re-planned: planning timed out before");
             return Ok(());
         }
+        // A re-plan inherits any rebuild already owed by either version. The request's own reason
+        // is additive: a definition change does not erase an earlier unknown-row cause.
+        let mut reasons = reasons;
+        if let Some(l) = self.slots[i].live.as_ref() {
+            reasons |= l.dirty.reasons_for_build();
+        }
+        if let Some(n) = self.slots[i].next.as_ref() {
+            reasons |= n.dirty.reasons_for_build();
+        }
         if !freeze {
             // Upstream data replaced / retry of a failed build: if a build is already running,
             // let it finish and re-plan once more afterwards instead of restarting it.
-            let since = self.slots[i].stale_since.clone();
-            if let Some(n) = self.slots[i].next.as_mut() {
-                n.dirty.mark_rebuild(RebuildReason::InFlightReplan);
-                if let Some(p) = since {
-                    n.since.get_or_insert(p);
-                }
-                self.slots[i].replan_after = true;
+            if defer_replan(&mut self.slots[i], reasons) {
                 return Ok(());
             }
         } else if let Some(l) = self.slots[i].live.as_mut() {
@@ -745,19 +782,8 @@ impl Engine {
                 if freeze {
                     info!(view = %name, "source schema changed; rebuilding online");
                 }
-                self.start_next(
-                    i,
-                    plan,
-                    name,
-                    targets,
-                    BuildKind::Replace,
-                    RebuildReasons::one(if freeze {
-                        RebuildReason::SourceSchemaChange
-                    } else {
-                        RebuildReason::UpstreamReplaced
-                    }),
-                )
-                .await;
+                self.start_next(i, plan, name, targets, BuildKind::Replace, reasons)
+                    .await;
             }
             Err(e)
                 if e.downcast_ref::<WaitingFor>().is_some()
@@ -772,7 +798,7 @@ impl Engine {
                     self.slot_error(i, &e).await;
                 }
                 // Transient causes (connection loss, table briefly missing) heal on retry.
-                self.schedule_replan(id, freeze, true);
+                self.schedule_replan(id, freeze, true, RebuildReason::PlanRetry);
             }
         }
         Ok(())
@@ -825,5 +851,38 @@ pub(super) mod tests {
             &base(1, 2),
             &[false, false, true, false]
         ));
+    }
+
+    /// A non-freezing re-plan that arrives during a build must not silently turn into an incremental
+    /// resume. The current state machine owes another whole-view rebuild and records why; this is
+    /// the focused #1014 witness (the fix itself is deliberately left for lv-super).
+    #[test]
+    fn in_flight_replan_defers_a_reasoned_whole_view_rebuild() {
+        let p = Arc::new(crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id FROM items i",
+        ));
+        let stale = crate::engine::slots::tests::pos("binlog.000005", 500);
+        let n = crate::engine::slots::tests::next(
+            &p,
+            crate::engine::slots::tests::pos("binlog.000002", 200),
+            None,
+        );
+        let mut s = crate::engine::slots::tests::slot(
+            Some(crate::engine::slots::tests::live(&p, false, None)),
+            Some(n),
+        );
+        s.stale_since = Some(stale.clone());
+
+        assert!(defer_replan(
+            &mut s,
+            RebuildReasons::one(RebuildReason::UpstreamReplaced),
+        ));
+        assert!(s.replan_after);
+        let n = s.next.as_ref().expect("the build stays in flight");
+        assert!(n.dirty.rebuild, "the follow-up is a whole-view rebuild");
+        let reasons = n.dirty.reasons_for_build();
+        assert!(reasons.contains(RebuildReason::InFlightReplan));
+        assert!(reasons.contains(RebuildReason::UpstreamReplaced));
+        assert_eq!(n.since, Some(stale));
     }
 }

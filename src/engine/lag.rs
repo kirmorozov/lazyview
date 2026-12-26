@@ -5839,7 +5839,8 @@ pub(super) mod tests {
             assert!(
                 s.next.as_ref().is_some_and(|n| {
                     n.dirty.rebuild
-                        && n.dirty.rebuild_reasons
+                        && n.dirty
+                            .rebuild_reasons
                             .contains(RebuildReason::UntracedChange)
                         && n.dirty
                             .rebuild_reasons

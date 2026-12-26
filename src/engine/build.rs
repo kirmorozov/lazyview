@@ -277,11 +277,11 @@ impl Engine {
         } else {
             reasons
         };
+        let reason_codes = reasons.labels();
         if routine {
-            let reason = reasons.labels();
-            debug!(view = %name, reason = %reason, "rebuilding");
+            debug!(view = %name, reason = %reason_codes, "rebuilding");
         } else {
-            info!(view = %name, targets = %targets.join(","), mode = %plan.mode, tracing = %plan.tracing(), "building");
+            info!(view = %name, targets = %targets.join(","), mode = %plan.mode, tracing = %plan.tracing(), reason = %reason_codes, "building");
             let ap = crate::access::AccessPlan::of(&plan);
             info!(view = %name, route = %ap.route_name(), fp = %ap.fingerprint, "access plan\n{ap}");
             for o in &ap.occurrences {
@@ -524,7 +524,7 @@ impl Engine {
             match history {
                 None => {
                     warn!(view = %name, "the view's table was {how} outside lazyview; rebuilding it online");
-                    self.schedule_replan_at(id, false, false, since);
+                    self.schedule_replan_at(id, false, false, since, RebuildReason::ViewTableLost);
                 }
                 // Said once per such statement, on a restart's re-read only: the operator who sees a
                 // DROP in the binlog and no build after it reads here why the view kept its table.
@@ -591,7 +591,7 @@ impl Engine {
                 newer += 1;
             } else {
                 rebuilt += 1;
-                self.schedule_replan_at(id, false, false, at);
+                self.schedule_replan_at(id, false, false, at, RebuildReason::BinlogIncident);
             }
         }
         if rebuilt == 0 && newer > 0 {
@@ -1518,7 +1518,7 @@ impl Engine {
                             .is_some_and(|l| Arc::ptr_eq(&l.plan, &n.plan))
                         {
                             let def_id = self.slots[i].def_id;
-                            self.schedule_replan(def_id, false, true);
+                            self.schedule_replan(def_id, false, true, RebuildReason::SwapLockWait);
                         }
                         for t in &n.targets {
                             if !n.swapped.contains(t) {
@@ -1872,7 +1872,7 @@ impl Engine {
         self.reseed_core_cache(def_id);
         if replan_after {
             // The upstream data changed during this build: build once more from a new plan.
-            self.schedule_replan(def_id, false, false);
+            self.schedule_replan(def_id, false, false, RebuildReason::InFlightReplan);
         }
         self.rebuild_routes();
         let on_source = self.slots[i]

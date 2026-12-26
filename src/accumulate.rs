@@ -364,6 +364,8 @@ fn or_join(parts: Vec<String>) -> String {
 /// The boolean `ViewDirty::rebuild` remains the fast path used by the refresh and floor code. This
 /// sidecar records the cause without changing that decision: it is a small bit set, so marking or
 /// merging a reason is O(1), and a buffer can retain more than one cause when events coalesce.
+/// There is no lookup-overflow variant on this revision: lookup bounds are answered by chunking,
+/// and no production setter turns one into `ViewDirty::rebuild`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RebuildReason {
     CascadingForeignKey,
@@ -472,7 +474,7 @@ impl std::fmt::Display for RebuildReason {
 }
 
 /// A constant-size set of [`RebuildReason`] values.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RebuildReasons(u64);
 
 impl RebuildReasons {

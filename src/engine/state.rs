@@ -1,5 +1,5 @@
 //! `_lazyview_state`: the rows lazyview writes about itself, the saved position, and the published figures.
-use crate::accumulate::{KeySet, UnitSet};
+use crate::accumulate::{KeySet, RebuildReason, UnitSet};
 use crate::analyze::ViewPlan;
 use crate::binlog::Position;
 use crate::engine::connect::{server_gone, RoleConn};
@@ -476,7 +476,7 @@ impl Engine {
             .map(|s| s.def_id)
             .collect();
         for id in ids {
-            self.schedule_replan(id, false, false);
+            self.schedule_replan(id, false, false, RebuildReason::UpstreamReplaced);
         }
     }
 

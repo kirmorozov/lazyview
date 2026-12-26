@@ -1,5 +1,5 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
-use crate::accumulate::{KeySet, ViewDirty};
+use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
@@ -1643,7 +1643,10 @@ impl Engine {
             // rebuild on every start (guard R1 of #320).
             self.slots[idx].rebuild_served = served_sofar(&states, d.id, &plan.name, &d.targets);
             let mut build = d.targets.clone();
-            if d.rebuild != self.slots[idx].rebuild_served {
+            let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
+            let mut build_reason = RebuildReason::Startup;
+            if rebuild_requested {
+                build_reason = RebuildReason::OperatorRequest;
                 info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                 self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                 self.slots[idx].rebuild_ack = Some(d.rebuild);
@@ -1651,9 +1654,13 @@ impl Engine {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
                     Err(e) if read::is_read_position_refused(&e) => {
+                        build_reason = RebuildReason::BuildFailure;
                         debug!(view = %plan.name, "cannot resume, rebuilding: {e:#}")
                     }
-                    Err(e) => warn!(view = %plan.name, "cannot resume, rebuilding: {e:#}"),
+                    Err(e) => {
+                        build_reason = RebuildReason::BuildFailure;
+                        warn!(view = %plan.name, "cannot resume, rebuilding: {e:#}")
+                    }
                 }
             }
             if build.is_empty() {
@@ -1668,9 +1675,7 @@ impl Engine {
                     name,
                     build,
                     BuildKind::Replace,
-                    crate::accumulate::RebuildReasons::one(
-                        crate::accumulate::RebuildReason::Startup,
-                    ),
+                    RebuildReasons::one(build_reason),
                 )
                 .await;
                 continue;

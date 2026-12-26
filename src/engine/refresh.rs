@@ -1,7 +1,5 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
-use crate::accumulate::{
-    KeySet, RebuildReason, RebuildReasons, UnitChunk, UnitSet, ViewDirty,
-};
+use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
@@ -178,7 +176,7 @@ impl Engine {
         // The retry the view is left waiting for. Nothing else re-plans an errored view until its
         // definition changes, so without this the caught panic would have traded an outage for a view
         // frozen in `error` for the rest of the run.
-        self.schedule_replan(def_id, frozen, true);
+        self.schedule_replan(def_id, frozen, true, RebuildReason::BuildFailure);
     }
 
     /// Shows (`Some`) or clears (`None`) the error of a live view whose refreshes keep failing, in
@@ -363,7 +361,7 @@ impl Engine {
         } else {
             self.slot_error(i, &e).await;
         }
-        self.schedule_replan(def_id, frozen, true);
+        self.schedule_replan(def_id, frozen, true, RebuildReason::BuildFailure);
     }
 
     pub(super) async fn refresh_live(&mut self, i: usize) {
@@ -625,15 +623,10 @@ impl Engine {
                     l.behind.remove(t.as_str());
                     owe_excluded_target(l, t, &debt, &since, now);
                 }
-                self.start_next(
-                    i,
-                    plan,
-                    name,
-                    all,
-                    BuildKind::Replace,
-                    RebuildReasons::one(RebuildReason::FullModeCadence),
-                )
-                .await;
+                let mut reasons = RebuildReasons::one(RebuildReason::FullModeCadence);
+                reasons |= dirty.reasons_for_build();
+                self.start_next(i, plan, name, all, BuildKind::Replace, reasons)
+                    .await;
             } else {
                 // Not due yet: stay stale until the next refresh slot (see flush_deadline).
                 l.dirty.all = true;
@@ -1037,11 +1030,13 @@ impl Engine {
                     return;
                 };
                 if dirty.rebuild {
+                    let rebuild_reasons = dirty.reasons_for_build();
                     let live_since = l.since.clone();
                     if s.next.is_some() {
-                        hand_rebuild_to_build(s, live_since, dirty.reasons_for_build());
+                        hand_rebuild_to_build(s, live_since, rebuild_reasons);
                     } else if full_due && !replan_pending {
-                        debug!(view = %name, "affected rows unknown (cascading FK / overflow); rebuilding online");
+                        let reason = rebuild_reasons.labels();
+                        debug!(view = %name, reason = %reason, "affected rows unknown; rebuilding online");
                         // #214 (target isolation): the targets this round excludes are not
                         // written by the rebuild either — handed the whole list, every attempt
                         // paid the black-holed target's connect timeout until the build failed
@@ -1099,8 +1094,15 @@ impl Engine {
                             // in (it starts at the boundary, past the change, so its swap releases
                             // the pin): the in-flight arm's rule ([`hand_rebuild_to_build`], #507).
                             stale_from(&mut self.slots[i].stale_since, live_since);
-                            self.start_next(i, plan, name, all, BuildKind::Replace)
-                                .await;
+                            self.start_next(
+                                i,
+                                plan,
+                                name,
+                                all,
+                                BuildKind::Replace,
+                                rebuild_reasons,
+                            )
+                            .await;
                         }
                     } else {
                         l.dirty.inherit_rebuild(&dirty);

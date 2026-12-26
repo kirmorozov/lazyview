@@ -6,7 +6,7 @@
 //!   the background into shadow tables. Changes arriving meanwhile are buffered for it, applied
 //!   once the build finishes, and then the shadow is swapped in atomically (`RENAME TABLE`).
 
-use crate::accumulate::{UnitSet, ViewDirty};
+use crate::accumulate::{RebuildReasons, UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
@@ -1568,7 +1568,7 @@ struct Engine {
     /// The loop's next look at the turns ([`Engine::idx_tick`]).
     idx_poll_at: Instant,
     /// Definitions to re-plan and rebuild: def_id → (due, freeze the live version).
-    replan: HashMap<u64, (Instant, bool)>,
+    replan: HashMap<u64, (Instant, bool, RebuildReasons)>,
     /// Consecutive failures per definition (exponential retry backoff).
     failures: HashMap<u64, u32>,
     /// Re-read `_lazyview` once more after this (no exact visibility fence available).
