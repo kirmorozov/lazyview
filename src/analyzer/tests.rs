@@ -21,6 +21,7 @@ mod internal_views;
 mod json_units;
 mod jsonb_units;
 mod naming;
+mod pg_determinism;
 mod semi_joins;
 mod virtuals;
 

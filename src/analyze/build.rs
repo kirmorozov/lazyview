@@ -1,3 +1,4 @@
+use super::pg_types::CallTypes;
 use super::*;
 use super::{columns::*, expr::*, follow::Statements, parse::*, plan::*, routes::*, vocab::*};
 use crate::analyzer::and_all;
@@ -462,7 +463,10 @@ fn plan_block_impl(
     // aggregate inputs) are read columns, whether or not they are projected (L1).
     let order_usage = order_by.clone();
     let top_n = top_n_limit;
-    let (reason, has_agg, windows) = scan_exprs_with_options(select, def.family, check_functions);
+    // The flat scope types a PostgreSQL call's arguments (`pg_types`); MySQL's answers are by name.
+    let types = (def.family == Family::Postgres).then_some(&scope as &dyn CallTypes);
+    let (reason, has_agg, windows) =
+        scan_exprs_with_options(select, def.family, check_functions, types);
     if let Some(r) = reason {
         return Ok(full(&r));
     }
@@ -489,7 +493,7 @@ fn plan_block_impl(
             }
             if check_functions {
                 if let Expr::Function(f) = e {
-                    if let Some(r) = function_determinism_reason(f, def.family, true) {
+                    if let Some(r) = function_determinism_reason(f, def.family, true, types) {
                         why = Some(r);
                         return ControlFlow::Break(());
                     }
@@ -663,6 +667,7 @@ fn plan_block_impl(
     };
     let unit_refs: Vec<Expr> = match mode {
         _ if chosen.is_some() => {
+            // The match guard establishes `chosen.is_some()`; `chosen` is not mutated before this clone.
             let c = chosen.clone().unwrap();
             for e in &c {
                 for (a, col) in col_refs(e, &scope) {
@@ -889,6 +894,8 @@ fn plan_block_impl(
             unit_cols
                 .iter()
                 .map(|u| {
+                    // The enclosing `else` is entered only when `unit_cols` is nonempty and
+                    // contains no `None`; `unit_cols` is not mutated in this loop.
                     let u = u.unwrap();
                     if !aliases[u.0].1.columns[u.1].exact_key() {
                         return None;

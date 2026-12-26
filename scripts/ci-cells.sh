@@ -489,6 +489,9 @@ src/datum.rs                             base groups pg
 # job could see a TRUNCATE during a build. Rule 2 of the self-test asks a file to route the units
 # of the legs its own tests are, and the cells lose the filter to --skips by that row.
 src/engine/stream.rs                     base lts slow chaos2 supoff cluster soak pg pgsrc
+# M1b of #57: the live legs of the engine-built PostgreSQL metadata store and lock, the rows
+# `lib engine::meta_live::` of scripts/pgsrc-legs.d/26-meta-engine.sh, unit pgsrc (rule 2, as above).
+src/engine/meta_live.rs                  base lts slow chaos2 supoff cluster soak pg pgsrc
 src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
 src/engine/*                             base lts slow chaos2 supoff cluster soak pg
 src/supervisor.rs                        base lts slow chaos2 supoff soak pg
@@ -496,6 +499,9 @@ src/coord.rs                             base lts slow chaos2 cluster soak pg
 src/mem.rs                               base lts slow chaos2 soak pg
 src/config.rs                            base lts slow cluster soak pg e2e
 src/main.rs                              base lts e2e
+src/cli.rs                               base lts e2e
+# The outer-interface contract is a no-server lib and unit-job check.
+src/interface.rs                         base
 # what the soak and the health suite read
 src/health/*                             base lts slow soak
 src/metrics.rs                           base lts slow soak
@@ -916,6 +922,7 @@ soak                soak_long                                       none the loc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
 pgsrc_meta_twin     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence pg
+pgsrc_meta_twin     pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres pg
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster
@@ -927,6 +934,7 @@ failover_source     *                                               cells cluste
 read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 public_surface      *                                               base
+interface_contract  *                                               base
 json_table          json_table_subquery_tracks_its_argument_table     cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
