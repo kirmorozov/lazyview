@@ -1818,6 +1818,7 @@ jobs:
                  host_built_gtid_sets_drop_empty_interval_lists
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
+                 the_undecodable_tag_accepts_a_typed_refusal
                  the_impls_the_host_builds_on_are_the_ones_it_calls
                  the_image_map_a_dependent_builds_reads_back_both_ways
                  the_gtid_state_edge_is_public_at_the_binlog_edge
@@ -2227,6 +2228,7 @@ jobs:
                  host_built_gtid_sets_drop_empty_interval_lists
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
+                 the_undecodable_tag_accepts_a_typed_refusal
                  the_impls_the_host_builds_on_are_the_ones_it_calls
                  the_testkit_seam_hands_a_short_image_to_a_dependent
                  the_image_map_a_dependent_builds_reads_back_both_ways
