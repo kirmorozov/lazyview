@@ -39,7 +39,8 @@
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, Weak};
 
 use foldhash::fast::RandomState;
 
@@ -111,8 +112,52 @@ impl HeldImages {
     }
 }
 
+/// Running aggregate for one Lookback node and its UNION descendants.
+///
+/// A branch's total has a weak link to its parent's total, so remember, prune and extend
+/// propagate a delta without walking the branch vector or the heap. The parent owns the branch;
+/// the reverse link is weak.
+#[derive(Debug, Default)]
+struct LookbackTotals {
+    count: AtomicUsize,
+    parent: Mutex<Weak<LookbackTotals>>,
+}
+
+impl LookbackTotals {
+    fn parent(&self) -> Option<Arc<LookbackTotals>> {
+        self.parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+    }
+
+    fn set_parent(&self, parent: Option<&Arc<LookbackTotals>>) {
+        *self.parent.lock().unwrap_or_else(|e| e.into_inner()) =
+            parent.map_or_else(Weak::new, Arc::downgrade);
+    }
+
+    fn value(&self) -> usize {
+        self.count.load(AtomicOrdering::Relaxed)
+    }
+
+    fn adjust(&self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        if delta > 0 {
+            self.count
+                .fetch_add(delta as usize, AtomicOrdering::Relaxed);
+        } else {
+            self.count
+                .fetch_sub(delta.unsigned_abs(), AtomicOrdering::Relaxed);
+        }
+        if let Some(parent) = self.parent() {
+            parent.adjust(delta);
+        }
+    }
+}
+
 /// Remembered images of one view version.
-#[derive(Default)]
 pub struct Lookback {
     // `extend` merges independently produced sequences, so insertion order does not order
     // `until`. The heap keeps the expiry frontier at the front without scanning retained entries.
@@ -122,6 +167,20 @@ pub struct Lookback {
     /// Independent lookbacks for UNION ALL arms. Ordinary plans leave this empty; each element is
     /// a complete Lookback, so aliases and remembered images never mix between branches.
     branches: Vec<Lookback>,
+    /// Running total of this node and its UNION branches. Every node has its own total and a weak
+    /// parent link, so `key_count` is an atomic load on a root, branch, or nested branch alike.
+    totals: Arc<LookbackTotals>,
+}
+
+impl Default for Lookback {
+    fn default() -> Self {
+        Self {
+            held: BinaryHeap::new(),
+            images: Vec::new(),
+            branches: Vec::new(),
+            totals: Arc::new(LookbackTotals::default()),
+        }
+    }
 }
 
 struct Held {
@@ -220,12 +279,21 @@ impl Lookback {
         }
     }
 
-    /// The independent lookback of UNION ALL branch `branch`, creating it on first use. Selecting
-    /// a branch is O(1); ordinary plans never allocate a branch.
-    pub fn branch_mut(&mut self, branch: usize) -> &mut Lookback {
-        if self.branches.len() <= branch {
-            self.branches.resize_with(branch + 1, Lookback::default);
+    fn ensure_branches(&mut self, count: usize) {
+        if self.branches.len() < count {
+            let first = self.branches.len();
+            self.branches.resize_with(count, Lookback::default);
+            for branch in &mut self.branches[first..] {
+                branch.totals.set_parent(Some(&self.totals));
+            }
         }
+    }
+
+    /// The independent lookback of UNION ALL branch `branch`, creating it on first use. Selecting
+    /// a branch is O(1); ordinary plans never allocate a branch. The caller supplies an arm of the
+    /// current plan, so the branch vector is bounded by that plan rather than by held entries.
+    pub fn branch_mut(&mut self, branch: usize) -> &mut Lookback {
+        self.ensure_branches(branch + 1);
         &mut self.branches[branch]
     }
 
@@ -260,11 +328,13 @@ impl Lookback {
             }
         }
         if !kept.is_empty() {
+            let added = kept.len();
             self.held.push(Reverse(Held {
                 until,
                 from,
                 images: kept,
             }));
+            self.totals.adjust(added as isize);
         }
     }
 
@@ -273,26 +343,39 @@ impl Lookback {
     /// first retained entry (or the empty heap) is the one final frontier check.
     ///
     /// Cost: with H held entries, D expired entries and E images in them, expected
-    /// O(D log H + E) work: the frontier `peek` is O(1), each of the D pops sifts down in
-    /// O(log H), and each of the E images is uncounted from its alias's [`HeldImages`] in
+    /// O(D log H + E) work at one Lookback: the frontier `peek` is O(1), each of the D pops sifts
+    /// down in O(log H), and each of the E images is uncounted from its alias's [`HeldImages`] in
     /// expected O(1). An entry lists its images with their aliases, so no alias slot is scanned;
-    /// nothing is allocated. An unexpired prune is the O(1) frontier check alone.
+    /// nothing is allocated. The recursive UNION housekeeping pass adds one O(1) frontier check
+    /// per visited branch node. For A UNION arms, B = A + 1 including the synthetic root, an
+    /// unexpired prune is B O(1) frontier checks; nested UNION nodes add their own plan-fixed
+    /// nodes to B. B is fixed by the plan, never by H or D, and a branch-local prune walks no
+    /// siblings.
     pub fn prune(&mut self, read: &Position) {
+        let mut removed = 0usize;
         while let Some(h) = self.held.peek() {
+            #[cfg(test)]
+            work::frontier();
             if h.0.until > *read {
                 break;
             }
             let Some(Reverse(expired)) = self.held.pop() else {
                 unreachable!("the frontier was just present")
             };
+            removed += expired.images.len();
             for (a, key) in &expired.images {
                 // An image several held entries hold stays until the last of them is dropped.
                 self.images[*a].remove(key);
             }
         }
+        #[cfg(test)]
+        if self.held.is_empty() {
+            work::frontier();
+        }
+        self.totals.adjust(-(removed as isize));
         // A UNION event refreshes one branch through `branch_mut`, so its remember and prune use
         // main's bound for that one Lookback and never walk its siblings. This recursive pass is
-        // only the synthetic root's housekeeping prune; branch-local calls stay per branch.
+        // only the synthetic root's housekeeping prune; its cost is the plan-bounded B above.
         for branch in &mut self.branches {
             branch.prune(read);
         }
@@ -308,52 +391,72 @@ impl Lookback {
             .min()
     }
 
-    /// Derived from main's heap entries and each branch's own `key_count`; there is no parallel
-    /// cached subtree total to keep in sync.
+    /// Number of remembered images in this node and its UNION branches. The aggregate is
+    /// maintained by remember, prune and extend and propagated through weak parent links, so this
+    /// is one atomic load: O(1), independent of held entries and branch count.
     pub fn key_count(&self) -> usize {
-        self.held.iter().map(|h| h.0.images.len()).sum::<usize>()
-            + self.branches.iter().map(Lookback::key_count).sum::<usize>()
+        self.totals.value()
     }
 
+    /// O(1): the maintained aggregate is zero exactly when no images are held.
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.branches.iter().all(Lookback::is_empty)
+        self.key_count() == 0
     }
 
     /// Adds `other`'s entries (a new target joined the live version): each image is counted
     /// into this version's [`HeldImages`] and shares its copy where one is held already. Once per
     /// target join, O(E) for `other`'s E images plus a heap push per entry. UNION branches merge
-    /// by branch number, recursively using the same main implementation for each branch.
-    pub fn extend(&mut self, other: Lookback) {
+    /// by branch number, recursively moving their entries without recounting their heaps.
+    pub fn extend(&mut self, mut other: Lookback) {
+        // Detach first: if the incoming node was a branch, its old parent must lose the whole
+        // subtree before the destination adds those entries to its own tree.
+        let detached = other.take();
+        self.extend_detached(detached);
+    }
+
+    /// Moves a subtree whose root has already been detached from its old parent. Each moved entry
+    /// applies its aggregate delta immediately; no recursive recount is needed.
+    fn extend_detached(&mut self, other: Lookback) {
         if self.images.len() < other.images.len() {
             self.images
                 .resize_with(other.images.len(), HeldImages::default);
         }
+        let source_totals = other.totals.clone();
         for Reverse(mut entry) in other.held {
+            let added = entry.images.len();
             for (a, key) in &mut entry.images {
                 let shared = key.clone();
                 *key = self.images[*a].add(key, || shared);
             }
             self.held.push(Reverse(entry));
+            self.totals.adjust(added as isize);
+            source_totals.adjust(-(added as isize));
         }
-        if self.branches.len() < other.branches.len() {
-            self.branches
-                .resize_with(other.branches.len(), Lookback::default);
-        }
+        self.ensure_branches(other.branches.len());
         for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
             mine.extend(theirs);
         }
+        debug_assert_eq!(source_totals.value(), 0, "the moved subtree is empty");
     }
 
-    /// Takes this node out of its parent. Main's heap and [`HeldImages`] own every count, and the
-    /// UNION root derives its totals from those branches, so no weak-parent accounting or second
-    /// cached counter is needed when a branch is detached.
+    /// Takes this node out of its parent. The old parent loses exactly this subtree; the
+    /// replacement stays linked to that parent with an empty total.
     pub fn take(&mut self) -> Lookback {
-        std::mem::take(self)
+        let parent = self.totals.parent();
+        let count = self.totals.value();
+        let out = std::mem::take(self);
+        if let Some(parent) = &parent {
+            parent.adjust(-(count as isize));
+        }
+        out.totals.set_parent(None);
+        self.totals.set_parent(parent.as_ref());
+        out
     }
 }
 
-/// Test-only counts of heap comparisons and image visits on the measured paths. Each counter is
-/// per test thread, so the two sizes can be checked without timing or sharing a global counter.
+/// Test-only counts of heap comparisons, image visits and frontier checks on the measured paths.
+/// Each counter is per test thread, so the two sizes can be checked without timing or sharing a
+/// global counter.
 #[cfg(test)]
 pub(crate) mod work {
     use std::cell::Cell;
@@ -361,6 +464,7 @@ pub(crate) mod work {
     thread_local! {
         static COMPARISONS: Cell<u64> = const { Cell::new(0) };
         static VISITS: Cell<u64> = const { Cell::new(0) };
+        static FRONTIERS: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn compare() {
@@ -378,6 +482,14 @@ pub(crate) mod work {
 
     pub(crate) fn take_visits() -> u64 {
         VISITS.with(|v| v.replace(0))
+    }
+
+    pub(crate) fn frontier() {
+        FRONTIERS.with(|v| v.set(v.get() + 1));
+    }
+
+    pub(crate) fn take_frontiers() -> u64 {
+        FRONTIERS.with(|v| v.replace(0))
     }
 }
 
@@ -802,5 +914,75 @@ mod tests {
             assert_eq!(lb.branch_mut(0).key_count(), 0);
             assert_eq!(lb.branch_mut(1).key_count(), sibling_size);
         }
+    }
+
+    #[test]
+    fn union_prune_frontier_work_is_plan_bounded_at_two_sizes() {
+        const ARMS: usize = 3;
+        const B: u64 = ARMS as u64 + 1; // synthetic root plus UNION arms
+        let mut measured = [(0, 0, 0); 2];
+
+        for (i, n) in [1_000usize, 10_000].into_iter().enumerate() {
+            let mut lb = Lookback::default();
+            for b in 0..ARMS {
+                for k in 0..n {
+                    lb.branch_mut(b).remember(
+                        pos(1_000 + k as u64),
+                        pos(k as u64),
+                        &[0],
+                        &imgs(&[&[k as i64]]),
+                    );
+                }
+            }
+            assert_eq!(lb.key_count(), ARMS * n);
+
+            // Counts and emptiness are atomic aggregate reads, not heap or branch walks.
+            work::take();
+            work::take_visits();
+            work::take_frontiers();
+            for _ in 0..10 {
+                std::hint::black_box(lb.key_count());
+                std::hint::black_box(lb.is_empty());
+            }
+            assert_eq!(work::take(), 0);
+            assert_eq!(work::take_visits(), 0);
+            assert_eq!(work::take_frontiers(), 0);
+
+            // Every entry is after read: one frontier check at the root and at each arm.
+            work::take();
+            work::take_visits();
+            work::take_frontiers();
+            lb.prune(&pos(0));
+            let frontiers = work::take_frontiers();
+            let comparisons = work::take();
+            let visits = work::take_visits();
+            assert_eq!(
+                frontiers,
+                B,
+                "root plus {ARMS} UNION arms at H={}",
+                ARMS * n
+            );
+            assert_eq!(
+                visits,
+                0,
+                "unexpired prune visited images at H={}",
+                ARMS * n
+            );
+            measured[i] = (frontiers, comparisons, visits);
+            println!(
+                "H={}: B={B} unexpired prune frontiers={frontiers} comparisons={comparisons} visits={visits}",
+                ARMS * n
+            );
+            assert_eq!(lb.key_count(), ARMS * n);
+            assert!(!lb.is_empty());
+
+            lb.prune(&pos(u64::MAX));
+            assert!(lb.is_empty());
+            assert_eq!(lb.key_count(), 0);
+        }
+        assert_eq!(
+            measured[0], measured[1],
+            "prune work depends on B, not held entries"
+        );
     }
 }
