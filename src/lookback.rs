@@ -348,9 +348,9 @@ impl Lookback {
     /// expected O(1). An entry lists its images with their aliases, so no alias slot is scanned;
     /// nothing is allocated. The recursive UNION housekeeping pass adds one O(1) frontier check
     /// per visited branch node. For A UNION arms, B = A + 1 including the synthetic root, an
-    /// unexpired prune is B O(1) frontier checks; nested UNION nodes add their own plan-fixed
-    /// nodes to B. B is fixed by the plan, never by H or D, and a branch-local prune walks no
-    /// siblings.
+    /// unexpired prune is at most B O(1) frontier checks; nested UNION nodes add their own
+    /// plan-fixed nodes to B. B is fixed by the plan, never by H or D, and a branch-local prune
+    /// walks no siblings.
     pub fn prune(&mut self, read: &Position) {
         let mut removed = 0usize;
         while let Some(h) = self.held.peek() {

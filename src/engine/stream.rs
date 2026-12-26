@@ -2873,13 +2873,11 @@ impl Engine {
                 // dirty.images.iter().all (lag.rs:1213) checks at most A_v sets with O(1)
                 // is_empty calls, short-circuits, never visits pending keys, and allocates and
                 // queries nothing. If recent is nonempty and all sets are empty, recent.prune
-                // (lag.rs:1214 -> lookback.rs:138-140) visits H_v = recent.held.len() batches.
-                // H_v is DATA-SIZED: a refresh of a view with two or more plain lookup aliases
-                // and fresh images pushes one batch (read.rs:848-852), kept until the reader
-                // passes that refresh's server snapshot position, so while the reader trails
-                // the server (a catch-up backlog) every refresh stays held and H_v grows with
-                // the refreshes of the window. retain allocates nothing and issues no query;
-                // expired batches drop their owned image keys (each batch dropped once).
+                // expires heap entries in O(D log H + E) work at one Lookback. A UNION root's
+                // unexpired prune instead makes at most B O(1) frontier checks, where B is the
+                // synthetic root plus its plan-fixed UNION arms (nested arms included), not H_v. Prune
+                // allocates nothing and issues no query; expired entries drop their owned image
+                // keys (each entry dropped once).
                 //
                 // Unless defs_dirty, pending_floor(false) (lag.rs:1222,697-705) clones the
                 // boundary and floor_pins_of walks the V slots (lag.rs:548-617). With held =
@@ -2900,8 +2898,9 @@ impl Engine {
                 // O(K*(1+A+sum_v(...))) scan, the optional lost-table scan and this boundary
                 // work; an affected DDL adds the nested product and the per-todo work above.
                 // Per transaction (COMMIT/XID) the boundary work is O(sum_v (A_v + G_v + 4))
-                // plan/config-bounded plus the data-sized O(sum_v H_v) lookback prune; that
-                // prune is reported for its own issue, not redesigned here.
+                // plan/config-bounded plus data-sized expired-entry lookback work and the
+                // plan-bounded UNION frontier checks; that prune is reported for its own issue,
+                // not redesigned here.
                 self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }
