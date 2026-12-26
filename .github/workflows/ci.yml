@@ -545,16 +545,9 @@ jobs:
           cargo test --locked --test failover_source -- --test-threads=1 --color never \
             failover_async_promote_and_resume 2>&1 | tee failover-promote-mysql84a.log
           grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mysql84a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mysql84a/mysql84b pair"; exit 1; }
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # mariadb114a/mariadb114b promote step, same scenario as the mysql84 step above it but on
-      # the MariaDB pair.
-      # The scenario is honest-red on the host (tmp/out/lv-worker-gtid-f/r2, run 2026-12-04T21:45Z):
-      # the promoted replica's own domain-0 bootstrap leaves a `0-33415` pair in its
-      # gtid_binlog_state that the saved set never saw, the stream's fourth condition holds the
-      # GTID anchor back to the old writer's file/pos, and the dump dies with ERROR 1236 "Could not
-      # find first log file name in binary log index file" -- issue #568. The step returns when
-      # #568 is fixed; the scenario in tests/failover_source.rs stays and simply skips without the
-      # pair's roles, so nothing here hides a regression the fix should re-prove.
+      # The same scenario on the mariadb114 pair runs further down, right before the endpoint-switch
+      # step (#568): it promotes mariadb114b, and the read-endpoint step on that pair needs it
+      # still a replica.
       - name: read the mysql84a writer's rows on the mysql84b replica
         timeout-minutes: 25
         env:
@@ -679,11 +672,32 @@ jobs:
             echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
             exit 1; }
           [ "$rc" = 0 ] || exit "$rc"
+      # The promote scenario of the mysql84 step above, on the MariaDB pair. Out of the lane from
+      # PR #558 round 2 until #568: the promoted node's GTID state carries a `domain-server` pair
+      # of its own (`held_back_pair="0-33415"` in the engine's log, run of 2026-12-22T04:37Z) that
+      # the writer's saved set never saw, the stream's fourth condition held the GTID anchor back to the
+      # writer's file/pos, and the dump died with ERROR 1236 "Could not find first log file name in
+      # binary log index file". An adopted cursor is now asked for by its set alone (a refusal is a
+      # clean stop naming the pair). Here, not beside the mysql84 step: the pair's read-endpoint
+      # step above needs mariadb114b still a replica, and the scenario's last leg re-pairs the
+      # family (`repair_pair`) for the endpoint-switch step below.
+      - name: promote the reader and resume the engine on it (mariadb114 pair)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: mariadb114a=mysql://lv:lv@127.0.0.1:33414/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: mariadb114b=mysql://lv:lv@127.0.0.1:33415/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_async_promote_and_resume 2>&1 | tee failover-promote-mariadb114a.log
+          grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" failover-promote-mariadb114a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mariadb114a/mariadb114b pair"; exit 1; }
       # #684: the server behind ONE endpoint name changes under a running engine (a VIP or DNS
       # failover, no restart). The scenario puts its own name in front of each pair (a loopback
       # relay inside the test process) and moves it from the writer to the promoted reader: the run
-      # must end before it asks the new server anything, and on mysql84 the restart through the same
-      # name resumes there by the set, exact (on mariadb114 the resume is #568's, gated above). Last
+      # must end before it asks the new server anything, and the restart through the same name
+      # resumes there by the set, exact, on both pairs (on mariadb114 since #568). Last
       # in the lane on purpose: it promotes both readers and writes on both nodes of the mysql84
       # pair, which no re-pair to the writer's state can undo, so nothing may run on the pairs after it.
       - name: move one endpoint name from the writer to the promoted reader mid-run (both pairs)
@@ -837,34 +851,6 @@ jobs:
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
             grep -q "^test $t \.\.\. ok$" galera-tests.log || { echo "::error::$t did not run and pass on galera114-1"; exit 1; }
           done
-      # What stood here before, and why it cannot stand yet (PR #558 round 2, 2026-12-05): the
-      # `lose node 1 and resume the engine on node 2 (galera114)` step, the plan's §3.3 blocking
-      # proof. The scenario is honest-red on the host (tmp/out/lvs-gtid/tests-failover-clusters,
-      # run 2026-12-04T21:35Z): node 2's own domain-0 bootstrap leaves a `0-33511` pair in its
-      # gtid_binlog_state that node 1's saved set never saw, the stream's fourth condition
-      # (src/engine/stream.rs) holds the GTID anchor back to node 1's file/pos, and the dump dies
-      # with ERROR 1236 "log event entry exceeded max_allowed_packet" at
-      # mariadb-bin.000004:171599 -- issue #568. The step returns when #568 is fixed; the
-      # scenario in tests/failover_source.rs stays and simply skips without the role's DSN.
-      # Restored below gated off with `if: false` (#568): the leg is blocked by that
-      # issue, not passing -- but the filter must stay visible in this job, because the
-      # manifest audit of 'build test binaries' reads the filters a job holds to decide
-      # what its unit selects (scripts/ci-cells.sh invocations), and a commented-out step
-      # hid the pairing (run 47493182175: "3 test(s) belong to [cluster], but no job of
-      # those units selects them"). Uncommenting is one line when the issue lands.
-      - name: lose node 1 and resume the engine on node 2 (galera114)
-        if: false
-        timeout-minutes: 15
-        env:
-          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
-          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
-          LAZYVIEW_HEALTH_ADDR: "off"
-          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
-          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
-        run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
-            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
-          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: read one member's rows on another (the read endpoint on Galera)
         timeout-minutes: 25
         env:
@@ -900,6 +886,23 @@ jobs:
             echo "::error::the filtered run did not pass whole (want $n passed, 0 failed, 0 ignored)"
             exit 1; }
           [ "$rc" = 0 ] || exit "$rc"
+      # The plan's §3.3 blocking proof, deliberately LAST in this job. The scenario shuts node 1
+      # down with SQL SHUTDOWN and the compose service has restart: "no"; it is not a temporary
+      # stop. The read-endpoint step above therefore runs while all three members can answer, and
+      # no later test step depends on node 1. This avoids restoring a member that the scenario
+      # intentionally leaves down; the family is torn down immediately afterwards.
+      - name: lose node 1 and resume the engine on node 2 (galera114)
+        timeout-minutes: 15
+        env:
+          LAZYVIEW_TEST_DSNS: galera114=mysql://lv:lv@127.0.0.1:33511/lvtest
+          LAZYVIEW_TEST_FAILOVER_DSNS: galera114-2=mysql://lv:lv@127.0.0.1:33512/lvtest
+          LAZYVIEW_HEALTH_ADDR: "off"
+          LAZYVIEW_TEST_REQUIRE_MULTI: "0"
+          LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
+        run: |
+          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+            failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
+          grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: collect server logs
         if: failure()
         run: |
@@ -1795,7 +1798,9 @@ jobs:
         # tests/public_surface.rs, BY NAME (the C4 rule again: a suite no step names can go green
         # while running nothing). It is the compile-and-call pin on the items lazy-wire-fire
         # reaches and the trait impls it builds on — its header lists them and what the host does
-        # with each, the tenth (`binlog::gtid_state`, lv-super's ruling of 2026-12-08) among them
+        # with each, the eleventh (`host_built_gtid_sets_drop_empty_interval_lists`: a host-built
+        # `GtidSet` drops empty interval lists, the invariant lazy-wire-fire meets when it builds a
+        # set) among them
         # — and it is a separate crate on purpose: inside `src/` a `pub(crate)` item
         # compiles exactly as a `pub` one does, so only a `tests/` file can fail when an item stops
         # being public. The same suite runs again in `nodefault`, in the shape lazy-wire-fire really
@@ -1810,6 +1815,7 @@ jobs:
             | tee "$log"
           tests=(the_hex_marker_is_the_text_the_host_compares_against
                  the_resumed_gtid_set_round_trips_through_the_three_calls
+                 host_built_gtid_sets_drop_empty_interval_lists
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
@@ -2218,6 +2224,7 @@ jobs:
             | tee "$log"
           tests=(the_hex_marker_is_the_text_the_host_compares_against
                  the_resumed_gtid_set_round_trips_through_the_three_calls
+                 host_built_gtid_sets_drop_empty_interval_lists
                  the_named_difference_is_what_the_other_side_lacks
                  the_undecodable_tag_is_the_one_line_the_log_gets
                  the_impls_the_host_builds_on_are_the_ones_it_calls
