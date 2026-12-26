@@ -508,7 +508,7 @@ impl Engine {
         table: &str,
         layout: &Layout,
         filter: target::MvFilter<'_>,
-    ) -> Result<Vec<Vec<Value>>> {
+    ) -> Result<UnitSet> {
         // A live version's table only: a new version's shadow table was built by this run on
         // every target, so its targets cannot have been left apart.
         let every = self.replay_live(table).is_some();
@@ -520,7 +520,7 @@ impl Engine {
             .map(|t| (alone(t), *t != SOURCE_TARGET, t))
             .collect();
         order.sort_by_key(|&(alone, far, _)| (alone, far));
-        let mut got: Option<Vec<Vec<Value>>> = None;
+        let mut got: Option<UnitSet> = None;
         let mut last = None;
         // Whether one of those that answer for each other has.
         let mut answered = false;
@@ -711,7 +711,7 @@ pub(super) type RowsFut<'a> =
 
 /// The layout's unit rows that a read of a materialized table answered (see [`Reads::mv_read`]).
 pub(super) type MvFut<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<Value>>>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<UnitSet>> + Send + 'a>>;
 
 /// The binlog position that contains everything a run could have read (see [`Reads::snapshot`]).
 pub(super) type PosFut<'a> =
@@ -974,7 +974,7 @@ pub(super) async fn presence_lookups<R: Reads + ?Sized>(
                 },
             )
             .await?;
-        units_add_rows(units, rows);
+        units.extend(rows);
     }
     for (k, v) in holds {
         let sql = plan.key_lookup_sql(&plan.presence[*k].holds(v));
@@ -1009,7 +1009,7 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
             )
             .await?;
         Metrics::add(&metrics.cascade_children_named, rows.len() as u64);
-        units_add_rows(units, rows);
+        units.extend(rows);
     }
     Ok(())
 }
@@ -1051,7 +1051,7 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
                 },
             )
             .await?;
-        units_add_rows(units, rows);
+        units.extend(rows);
         // New rows: the current rows that contain them.
         let (f, p) = chunk.filter(&k.exprs);
         let rows = r.source(plan.key_lookup_sql(&f), p).await?;
@@ -1083,15 +1083,6 @@ pub(super) async fn lookup<R: Reads + ?Sized>(
         units_add_source_rows(units, rows);
     }
     Ok(())
-}
-
-/// The units of the rows a read of the materialized table answered: every row is a unit, in the
-/// layout's unit columns. Shared by the engine's lookups and the catch-up task's (their reads
-/// differ in the session and in the window they consult, never in what an answer means).
-pub(super) fn units_add_rows(units: &mut UnitSet, rows: Vec<Vec<Value>>) {
-    for r in rows {
-        units.insert(r.into_iter().map(Datum::from_value).collect());
-    }
 }
 
 /// The units of the rows a source read answered: `Row`'s outer `Option` is the row itself (the

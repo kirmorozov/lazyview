@@ -1,7 +1,7 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
 use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::{self, Position};
+use crate::binlog::Position;
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
@@ -952,7 +952,7 @@ impl Engine {
                 debug!(view = %name, "write held by the leadership lock: {e:#}; the batch stays buffered");
             }
             Err(e) => {
-                if binlog::is_transient(&e) {
+                if supervisor::transient_conn(&e) {
                     self.heal_src().await;
                 }
                 // Keep the changes for the next attempt, after a backoff, however often it fails: a
@@ -1542,7 +1542,7 @@ impl Engine {
             chunks.extend(
                 keys.chunks(per(at.len()))
                     .into_iter()
-                    .map(|c| UnitChunk::Partial(at.clone(), Box::new(c))),
+                    .map(|c| UnitChunk::partial(at.clone(), c)),
             );
         }
         for chunk in chunks {
@@ -2099,6 +2099,7 @@ pub(super) fn finish_refresh(
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
     work.rows = out.rows;
+    work.lock_conflicts += out.lock_conflicts;
     if p.global {
         dirty.all = false;
         return Ok(Refreshed {

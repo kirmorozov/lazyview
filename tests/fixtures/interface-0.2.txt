@@ -280,6 +280,7 @@ json|/stats.views.<view>.last_flush_unix|number
 json|/stats.views.<view>.last_whole_view_refresh.reason|string
 json|/stats.views.<view>.last_whole_view_refresh.unix|number
 json|/stats.views.<view>.last_whole_view_refresh|object
+json|/stats.views.<view>.lock_conflicts_retried|number
 json|/stats.views.<view>.lookup_queries|number
 json|/stats.views.<view>.mode|string
 json|/stats.views.<view>.pending_index_count|number
@@ -341,6 +342,7 @@ metric|lazyview_leader_beat_failures_total|type=counter;labels=
 metric|lazyview_leader_fenced_total|type=counter;labels=
 metric|lazyview_leader_uncertain_total|type=counter;labels=
 metric|lazyview_liveness_limit_seconds|type=gauge;labels=
+metric|lazyview_lock_conflicts_retried_total|type=counter;labels=
 metric|lazyview_lookup_queries_total|type=counter;labels=
 metric|lazyview_mv_queries_total|type=counter;labels=
 metric|lazyview_mv_rows_deleted_total|type=counter;labels=
@@ -413,6 +415,7 @@ metric|lazyview_view_ids_pending|type=gauge;labels=view
 metric|lazyview_view_images_absorbed_total|type=counter;labels=view
 metric|lazyview_view_images_marked_total|type=counter;labels=view
 metric|lazyview_view_last_flush_timestamp_seconds|type=gauge;labels=view
+metric|lazyview_view_lock_conflicts_retried_total|type=counter;labels=view
 metric|lazyview_view_lookup_queries_total|type=counter;labels=view
 metric|lazyview_view_pending_indexes|type=gauge;labels=view
 metric|lazyview_view_rebuild_reason_total|type=counter;labels=reason,view
