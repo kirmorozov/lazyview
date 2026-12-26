@@ -104,8 +104,17 @@ impl Engine {
         name: String,
         targets: Vec<String>,
         kind: BuildKind,
-        reasons: RebuildReasons,
+        mut reasons: RebuildReasons,
     ) {
+        // Starting a replacement can abort the build already in this slot. Keep the causes owed by
+        // either version alongside the new request: the new build may be the one that reports the
+        // routine rebuild, and dropping the sidecar would make that rebuild invisible again.
+        if let Some(l) = self.slots[idx].live.as_ref() {
+            reasons |= l.dirty.reasons_for_build();
+        }
+        if let Some(n) = self.slots[idx].next.as_ref() {
+            reasons |= n.dirty.reasons_for_build();
+        }
         let partial = !matches!(kind, BuildKind::Replace);
         // A build rewrites this view's table from a fresh read of the source, so a whole-view
         // sweep in flight over the old one is nothing's future any more: end it and its cursors.

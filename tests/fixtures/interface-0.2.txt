@@ -288,6 +288,7 @@ json|/stats.views.<view>.pending_indexes[].since_unix|number
 json|/stats.views.<view>.pending_indexes[].target|string
 json|/stats.views.<view>.pending_indexes[]|object
 json|/stats.views.<view>.pending_indexes|array
+json|/stats.views.<view>.rebuild_reasons|object
 json|/stats.views.<view>.refresh_failures|number
 json|/stats.views.<view>.rows_deleted|number
 json|/stats.views.<view>.rows_inserted|number
@@ -414,6 +415,7 @@ metric|lazyview_view_images_marked_total|type=counter;labels=view
 metric|lazyview_view_last_flush_timestamp_seconds|type=gauge;labels=view
 metric|lazyview_view_lookup_queries_total|type=counter;labels=view
 metric|lazyview_view_pending_indexes|type=gauge;labels=view
+metric|lazyview_view_rebuild_reason_total|type=counter;labels=view,reason
 metric|lazyview_view_refresh_failures|type=gauge;labels=view
 metric|lazyview_view_rows_deleted_total|type=counter;labels=view
 metric|lazyview_view_rows_inserted_total|type=counter;labels=view
