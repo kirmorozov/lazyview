@@ -1505,7 +1505,7 @@ fn log_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     line.split_whitespace().find_map(|token| {
         token
             .strip_prefix(&prefix)
-            .map(|value| value.trim_end_matches(|c| c == ',' || c == ';' || c == '\r'))
+            .map(|value| value.trim_end_matches([',', ';', '\r']))
     })
 }
 
