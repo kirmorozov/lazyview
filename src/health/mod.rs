@@ -199,6 +199,90 @@ pub(super) fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
+/// The paths accepted by the HTTP router, in router order.
+pub(crate) fn endpoint_names() -> Vec<&'static str> {
+    server::ENDPOINTS
+        .iter()
+        .map(|endpoint| endpoint.0)
+        .collect()
+}
+
+fn contract_observed() -> Observed {
+    Observed {
+        now: 200,
+        heartbeat: 100,
+        streaming: true,
+        starting: false,
+        standby: false,
+        views: 1,
+        views_ready: 1,
+        views_building: 0,
+        views_error: 0,
+        stream_seen: 200,
+        since: 0,
+        applied_changed: 150,
+    }
+}
+
+/// Render each probe's JSON document without opening a socket. The returned paths are the
+/// outer-interface names; the documents are the production `render_json` output.
+pub(crate) fn json_contract() -> Vec<(String, String)> {
+    [Probe::Live, Probe::Ready, Probe::Startup]
+        .into_iter()
+        .map(|probe| {
+            let report = probes::Report {
+                probe,
+                ok: true,
+                role: "active",
+                checks: vec![probes::Check {
+                    name: "engine",
+                    ok: true,
+                    detail: "ok".into(),
+                }],
+                ignored_errors: 0,
+                ignored_building: 0,
+            };
+            (
+                format!("/{}", probe.name()),
+                probes::render_json(&report, &contract_observed(), &Settings::default()),
+            )
+        })
+        .collect()
+}
+
+/// Render a populated Prometheus document without opening a socket. Registering one of each
+/// conditional family makes the contract include label names as well as metric names.
+pub(crate) fn metrics_contract_text() -> String {
+    let m = Metrics::default();
+    let view = crate::stats::ViewSnapshot {
+        last_whole_view_refresh: Some(("contract".into(), 1)),
+        since: Some(("0/1".into(), 1)),
+        failed_indexes: vec![crate::stats::FailedIndex::default()],
+        pending_indexes: vec![crate::stats::PendingIndex::default()],
+        built_indexes: vec![crate::stats::BuiltIndex::default()],
+        covered_keys: vec![crate::stats::CoveredKey::default()],
+        ..Default::default()
+    };
+    m.view_stats.publish(crate::stats::Snapshot {
+        views: std::collections::BTreeMap::from([("contract.view".to_string(), view)]),
+        read_position: Some("0/1".into()),
+        ..Default::default()
+    });
+    let pool = std::sync::Arc::new(
+        crate::metrics::PoolGauges::new("write", "contract-target").owns_connections(),
+    );
+    m.register_pool(pool);
+    let _ = crate::metrics::held_gauge("cascade");
+    let _ = crate::metrics::held_gauge(crate::metrics::XA_HELD_KIND);
+    m.set_target_down("contract-target", true, "reset");
+    let _ = m.read_endpoint("contract-reader").refused();
+    m.set_applied(crate::binlog::Position {
+        file: "binlog.000001".into(),
+        pos: 42,
+    });
+    prometheus::prometheus(&m, &contract_observed(), &Settings::default())
+}
+
 // ------------------------------------------------------------------------------------ state
 
 /// One reading of everything the probes depend on: the engine's gauges plus what the health

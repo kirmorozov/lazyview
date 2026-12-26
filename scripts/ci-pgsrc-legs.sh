@@ -161,6 +161,7 @@ PGSRC_LEGS_PINNED=(
   generic
   harness-selftest
   items
+  meta-engine
   meta-twin
   metrics
   pg-source-tests
