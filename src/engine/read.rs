@@ -1144,12 +1144,14 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
 /// ([`crate::exec::Dedup::hop_sql`], the dedup core's statement). `false`: an image carries no
 /// such link (the plan says never) and nothing was asked; the caller's own statement answers.
 ///
-/// Cost: per image, one projection of its link columns into a reused buffer and one hash lookup.
-/// A hit walks its U units per link by reference; inserting those units into `UnitSet` clones only
-/// an `Arc` for a tuple, never its payload. A miss is counted in a temporary [`HeldImages`] set of
-/// at most `query_chunk` links; `take_chunk` borrows no whole window and returns one owned statement
-/// chunk, and the source rows are streamed. The ordinary combination path keeps using the new
-/// [`LookupInput`]/`LookupRun` slices unchanged.
+/// Cost: per image, one projection of its link columns into a reused buffer and one O(1) hash
+/// lookup. A hit then does O(U) inserts into `UnitSet`, where U = `ids.len()` is the number of
+/// answer ids cached for this image's projected link and returned by `serve`. Each tuple id
+/// contributes one `Arc` refcount clone, never a payload copy; neither other images nor the whole
+/// cache are walked. A miss is counted in a temporary [`HeldImages`] set of at most `query_chunk`
+/// links; `take_chunk` borrows no whole window and returns one owned statement chunk, and the source
+/// rows are streamed. The ordinary combination path keeps using the new [`LookupInput`]/`LookupRun`
+/// slices unchanged.
 async fn hop_lookup<R: Reads + ?Sized>(
     r: &mut R,
     answers: &mut HopAnswers,

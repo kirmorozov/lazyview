@@ -761,8 +761,15 @@ fn shared_entry_bytes(link: &[Datum], ids: &[SharedId]) -> usize {
 }
 
 /// Adds a borrowed cached answer to the output set. Tuple payloads are shared, not cloned.
+///
+/// Per cache hit this is O(U) output-set inserts after `HopAnswers::serve`'s O(1) hash lookup.
+/// U = `ids.len()` comes from the answer ids cached for this image's projected link. Each tuple id
+/// contributes one `Arc` refcount clone and no payload copy; neither other images nor the whole
+/// cache are walked.
 pub(crate) fn add_shared_ids(units: &mut UnitSet, ids: &[SharedId]) {
     for id in ids {
+        #[cfg(test)]
+        work::visit(1);
         match id {
             SharedId::Int(v) => {
                 units.ints.insert(*v);
@@ -876,7 +883,7 @@ pub(crate) mod work {
         COMPARISONS.with(|v| v.set(v.get() + 1));
     }
 
-    /// One alias slot or one image visited.
+    /// One alias slot, image, or cached answer id visited.
     pub(crate) fn visit(n: u64) {
         VISITS.with(|v| v.set(v.get() + n));
     }
@@ -1427,5 +1434,58 @@ mod tests {
                 h.cache_writes, h.peak_bytes, first_bytes
             );
         }
+    }
+
+    /// A hit visits exactly the ids in its own cached answer, never other images in the cache.
+    /// Each cache holds both a small answer and a ten-times-larger one beside many other images.
+    #[test]
+    fn hop_hit_visits_track_answer_ids_not_cache_size() {
+        const SMALL: usize = 2;
+        const LARGE: usize = 10 * SMALL;
+        let plan = crate::dedup::testkit::plan(HOP_VIEW);
+        let pv = plan.aliases.iter().position(|a| a.name == "pv").unwrap();
+        let ids = |start: u64, n: usize| {
+            (0..n)
+                .map(|i| SharedId::Int(start + i as u64))
+                .collect::<Vec<_>>()
+        };
+        let mut measured = [(0u64, 0u64); 2];
+
+        for (i, other_images) in [1_000usize, 10_000].into_iter().enumerate() {
+            let mut answers = HopAnswers::new(&plan);
+            answers.put_entry(pv, key(&[7]), ids(0, SMALL));
+            answers.put_entry(pv, key(&[8]), ids(1_000, LARGE));
+            for other in 0..other_images {
+                answers.put_entry(
+                    pv,
+                    key(&[10_000 + other as i64]),
+                    vec![SharedId::Int(100_000 + other as u64)],
+                );
+            }
+
+            let small_image = key(&[7, 99, 0]);
+            let large_image = key(&[8, 99, 0]);
+            let mut link = Vec::new();
+            let hit = |image: &Key, expected: usize| {
+                let mut units = UnitSet::default();
+                work::take_visits();
+                let result = serve(&answers, pv, image, &mut link, &mut units);
+                assert!(matches!(result, HopServe::Hit(_)), "image was not a cache hit");
+                let visits = work::take_visits();
+                assert_eq!(visits, expected as u64, "visits for U={expected}");
+                assert_eq!(units.len(), expected, "output ids for U={expected}");
+                visits
+            };
+            let small = hit(&small_image, SMALL);
+            let large = hit(&large_image, LARGE);
+            measured[i] = (small, large);
+            println!(
+                "other_images={other_images}: small U={SMALL} visits={small}, large U={LARGE} visits={large}"
+            );
+        }
+        assert_eq!(
+            measured[0], measured[1],
+            "per-hit visits must not grow with other cached images"
+        );
     }
 }
