@@ -73,6 +73,7 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         unit_in_projection,
         full_select,
         unit_unique,
+        unique_proof,
         lineage,
         cascades,
         output_names,
@@ -102,6 +103,7 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
     eq("units", unit_in_projection, &new.unit_in_projection)?;
     eq("full rebuild statement", full_select, &new.full_select)?;
     eq("unit uniqueness", unit_unique, &new.unit_unique)?;
+    eq("query uniqueness proof", unique_proof, &new.unique_proof)?;
     eq("lineage", lineage, &new.lineage)?;
     eq("output names", output_names, &new.output_names)?;
     eq("lookup WHERE", lookup_where, &new.lookup_where)?;

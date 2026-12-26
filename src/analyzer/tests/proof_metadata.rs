@@ -1,0 +1,150 @@
+use crate::analyze::{parse_definition, Mode, ViewPlan};
+use crate::catalog::test_catalog::wide_catalog;
+use crate::mv::{layout_from, MvCol};
+
+fn analyzed_def(sql: &str) -> ViewPlan {
+    let def = parse_definition(sql).unwrap();
+    super::analyzer_plan(&def, "db", &wide_catalog()).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+}
+
+fn analyzed(select: &str) -> ViewPlan {
+    analyzed_def(&format!("CREATE VIEW v AS {select}"))
+}
+
+fn direct(select: &str) -> ViewPlan {
+    let def = parse_definition(&format!("CREATE VIEW v AS {select}")).unwrap();
+    crate::analyze::plan_block(&def, "db", &wide_catalog())
+        .unwrap_or_else(|e| panic!("{select}: {e:#}"))
+}
+
+fn proof(plan: &ViewPlan) -> Vec<Vec<usize>> {
+    plan.unique_proof.alternatives.clone()
+}
+
+#[test]
+fn distinct_keeps_its_complete_tuple_after_group_normalization() {
+    let distinct = analyzed("SELECT DISTINCT o.id, o.note FROM orders o");
+    assert!(
+        matches!(distinct.mode, Mode::Grouped),
+        "{:?}",
+        distinct.mode
+    );
+    assert_eq!(proof(&distinct), vec![vec![0, 1]]);
+
+    let grouped =
+        analyzed("SELECT o.id, o.note, COUNT(*) AS n FROM orders o GROUP BY o.id, o.note");
+    assert!(matches!(grouped.mode, Mode::Grouped), "{:?}", grouped.mode);
+    // The written cover and the existing whole-key reduction are both retained. DISTINCT must not
+    // inherit the reduced [0] alternative merely because normalization made the same GROUP BY.
+    assert_eq!(proof(&grouped), vec![vec![0], vec![0, 1]]);
+
+    let hidden_written = analyzed("SELECT id, COUNT(*) AS n FROM orders GROUP BY id, note");
+    assert_eq!(proof(&hidden_written), vec![vec![0]]);
+}
+
+#[test]
+fn group_cover_resolves_aliases_ordinals_and_computed_outputs() {
+    let aliased =
+        analyzed("SELECT status AS s, note AS n, COUNT(*) AS c FROM orders GROUP BY 1, n");
+    assert_eq!(proof(&aliased), vec![vec![0, 1]]);
+
+    let computed = analyzed(
+        "SELECT UPPER(status) AS normalized, note, COUNT(*) AS c FROM orders GROUP BY normalized, note",
+    );
+    assert_eq!(proof(&computed), vec![vec![0, 1]]);
+
+    let renamed = analyzed_def(
+        "CREATE VIEW v (x, y, z) AS SELECT status AS s, note AS n, COUNT(*) AS c FROM orders GROUP BY 1, n",
+    );
+    assert_eq!(proof(&renamed), vec![vec![0, 1]]);
+}
+
+#[test]
+fn cte_and_derived_flattening_keep_the_outer_proof_shape() {
+    for select in [
+        "WITH x AS (SELECT status, note FROM orders) SELECT status, note, COUNT(*) AS n FROM x GROUP BY status, note",
+        "SELECT status, note, COUNT(*) AS n FROM (SELECT status, note FROM orders) x GROUP BY status, note",
+        "SELECT DISTINCT status, note FROM (SELECT status, note FROM orders) x",
+    ] {
+        let plan = analyzed(select);
+        assert_eq!(proof(&plan), vec![vec![0, 1]], "{select}: {:?}", plan.mode);
+    }
+
+    // A DISTINCT inside a derived relation does not make the outer plain projection unique.
+    let nested = analyzed("SELECT status, note FROM (SELECT DISTINCT status, note FROM orders) x");
+    assert!(nested.unique_proof.is_empty(), "{:?}", proof(&nested));
+}
+
+#[test]
+fn full_and_incremental_distinct_plans_have_the_same_tuple_proof() {
+    let full = direct("SELECT DISTINCT id, note FROM orders");
+    assert!(matches!(full.mode, Mode::Full(_)), "{:?}", full.mode);
+    assert_eq!(proof(&full), vec![vec![0, 1]]);
+
+    let incremental = analyzed("SELECT DISTINCT id, note FROM orders");
+    assert!(matches!(incremental.mode, Mode::Grouped));
+    assert_eq!(proof(&incremental), proof(&full));
+
+    let full_star = direct("SELECT DISTINCT * FROM orders");
+    assert!(matches!(full_star.mode, Mode::Full(_)));
+    assert_eq!(proof(&full_star), vec![vec![0, 1, 2, 3, 4]]);
+
+    let constant = direct("SELECT DISTINCT 1 AS x");
+    assert!(matches!(constant.mode, Mode::Full(_)));
+    assert_eq!(proof(&constant), vec![vec![0]]);
+}
+
+#[test]
+fn full_grouped_plan_keeps_its_visible_written_cover() {
+    let plan =
+        direct("SELECT CONVERT(JSON_UNQUOTE(doc), JSON) AS k, COUNT(*) AS n FROM docs GROUP BY k");
+    assert!(matches!(plan.mode, Mode::Full(_)), "{:?}", plan.mode);
+    assert_eq!(proof(&plan), vec![vec![0]]);
+}
+
+#[test]
+fn hidden_groups_and_unknown_shapes_have_no_proof() {
+    for select in [
+        "SELECT COUNT(*) AS n FROM orders GROUP BY status",
+        "SELECT COUNT(*) AS n FROM orders GROUP BY id, note",
+        "SELECT id, status FROM orders",
+        "SELECT id FROM orders UNION SELECT id FROM customers",
+        "SELECT status, note FROM (SELECT DISTINCT status, note FROM orders) x",
+    ] {
+        let plan = analyzed(select);
+        assert!(plan.unique_proof.is_empty(), "{select}: {:?}", proof(&plan));
+    }
+}
+
+#[test]
+fn layout_copies_proof_for_nullable_group_outputs_and_column_list() {
+    let plan = analyzed_def(
+        "CREATE VIEW v (x, y, z) AS SELECT status, note, COUNT(*) AS n FROM orders GROUP BY status, note",
+    );
+    let cols = ["x", "y", "z"]
+        .into_iter()
+        .map(|name| MvCol {
+            name: name.into(),
+            src_name: name.into(),
+            column_type: "int".into(),
+            data_type: "int".into(),
+            charset: None,
+            collation: None,
+            nullable: true,
+        })
+        .collect();
+    let layout = layout_from(&plan, cols).unwrap();
+    assert!(
+        !layout.primary,
+        "nullable group outputs must not need a real PK"
+    );
+    assert_eq!(layout.unique_proof, plan.unique_proof);
+    assert_eq!(
+        layout
+            .cols
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>(),
+        ["x", "y", "z"]
+    );
+}

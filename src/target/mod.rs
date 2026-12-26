@@ -1427,6 +1427,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
+            unique_proof: Default::default(),
             decl_pk: None,
         };
         let plan = KeyPlan::for_layout(&layout, Kind::Mysql);
@@ -1483,6 +1484,7 @@ mod tests {
                 partial: Vec::new(),
                 key_budget: budget,
                 declared_unique: Vec::new(),
+                unique_proof: Default::default(),
                 decl_pk: None,
             };
             (KeyPlan::for_layout(&layout, Kind::Mysql), layout)
@@ -1641,6 +1643,7 @@ mod tests {
                 partial: Vec::new(),
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
+                unique_proof: Default::default(),
                 decl_pk: None,
             };
             let plan = KeyPlan::for_layout(&layout, Kind::Postgres);
