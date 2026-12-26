@@ -207,8 +207,6 @@ fn the_undecodable_tag_is_the_one_line_the_log_gets() {
 /// operator line; only the typed reason and its remediation are retained.
 #[test]
 fn the_undecodable_tag_accepts_a_typed_refusal() {
-    use anyhow::Context as _;
-
     let at = Position {
         file: "mysql-bin.000002".to_owned(),
         pos: 194,
