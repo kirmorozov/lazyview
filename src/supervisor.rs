@@ -2311,13 +2311,16 @@ async fn vanished_op(
 /// answered; the PostgreSQL pool still checks the backend, [`Endpoint::recycle_pg`]).
 ///
 /// Cost per op and per retry: `Policy::STATEMENTS.attempts = 3` means at most four tries (the
-/// initial try plus three retries). Every try calls `write_once` once and re-sends the whole chunk:
-/// one `mv::read_old` SELECT, one `diff` over that chunk's old and prepared rows, and one
-/// `mv::write_diff` over that chunk's diff. A lock-conflict retry keeps its connection and permit;
-/// other retries acquire a connection as before. If `R_old` is the rows selected by the chunk
-/// filter and `R_new` the prepared rows for it, the read/diff/write storage and walks are bounded
-/// by `R_old + R_new` and the resulting chunk diff (including the existing parameter/byte batch
-/// limits), never by another chunk, the whole view, or the event stream.
+/// initial try plus three retries). Every try calls `write_once` once and re-sends the whole chunk.
+/// The MySQL arm makes one `mv::read_old` SELECT, one `diff`, and one `mv::write_diff`; the
+/// PostgreSQL arm makes the corresponding `PgConn::read_old` SELECT, the same `diff`, and one
+/// `PgConn::write_tx` (whose helpers only batch the resulting diff). A lock-conflict retry keeps
+/// its connection and permit; other retries acquire a connection as before. If `R_old` is the rows
+/// selected by this operation's filter and `R_new` the prepared rows for it, each arm's read/diff/write
+/// storage and walks are bounded by `R_old + R_new` and the resulting diff, including the existing
+/// parameter/byte batch limits. For `Some(chunk)`, the filter binds only that chunk's keys; `None`
+/// is the explicitly separate whole-view fallback, whose `R_old` is that fallback's source row
+/// count, not a claim of a chunk bound. No retry walks another chunk or the event stream.
 async fn write_op(
     run: &Run,
     t: usize,
@@ -2379,12 +2382,16 @@ impl WriteConn {
 /// `None`; on return it holds the connection this try leaves to the next one, which [`fenced`]
 /// decides, and `None` for every other end. A try the write gate refuses never takes it.
 ///
-/// One try's called path is chunk-bounded: `mv::read_old` returns only `R_old` rows for this
-/// chunk; `diff` groups and sorts only those rows plus the `R_new` prepared rows (worst-case
-/// comparison work is the corresponding sort, with diff keys/ops allocated for this chunk, or
-/// offloaded above `OFFLOAD_ROWS`/`OFFLOAD_DATUMS` with the same input bound); `mv::write_diff`
-/// visits each resulting diff group once and issues only its batched statements. Thus a retry
-/// repeats at most the same chunk-bounded work, not a whole-view walk.
+/// One try's called path is bounded by this operation's inputs. On MySQL, `mv::read_old` returns
+/// `R_old` rows for this chunk; on PostgreSQL, `PgConn::read_old` does the same for its decoded
+/// text rows. `diff` groups and sorts only those rows plus the `R_new` prepared rows (worst-case
+/// comparison work is the corresponding sort, with diff keys/ops allocated for this operation, or
+/// offloaded above `OFFLOAD_ROWS`/`OFFLOAD_DATUMS` with the same input bound). `mv::write_diff` and
+/// `PgConn::write_tx` each visit the resulting diff groups once and issue only their batched
+/// statements; PostgreSQL's move, delete and deferred-write helpers allocate only their current
+/// batch or diff item. Thus a retry repeats at most the same input-bounded work, not another chunk
+/// or the event stream. The `None` whole-view fallback is the separate whole-read case described
+/// on `write_op`, not a chunk-bounded operation.
 async fn write_once(
     run: &Run,
     target: &TargetJob,
