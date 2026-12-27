@@ -4221,7 +4221,11 @@ pub(super) mod tests {
                 "claim or fold visited the pending total at size {size}"
             );
             let left = g.units.len() + g.partial.iter().map(UnitSet::len).sum::<usize>();
-            assert_eq!(left, pending - CHUNK, "the fold removed more than its claim");
+            assert_eq!(
+                left,
+                pending - CHUNK,
+                "the fold removed more than its claim"
+            );
             work.push(visited);
         }
         assert_eq!(
