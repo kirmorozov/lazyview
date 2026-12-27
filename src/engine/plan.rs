@@ -75,20 +75,39 @@ fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err:
 
 /// Defers a non-freezing re-plan while `slot.next` is running. This is the state transition used by
 /// `replan_slot(!freeze)`; keeping it pure makes the in-flight regression testable without a server.
-fn defer_replan(slot: &mut Slot, reasons: RebuildReasons) -> bool {
-    let since = slot.stale_since.clone();
+/// Deferral records a pending request, not rebuild debt: the running build keeps its buffered
+/// changes and the request retains the reasons and floor for the later plan comparison.
+fn defer_replan_at(slot: &mut Slot, reasons: RebuildReasons, due: Instant) -> bool {
     let Some(n) = slot.next.as_mut() else {
         return false;
     };
-    n.dirty.mark_rebuild(RebuildReason::InFlightReplan);
-    for reason in reasons.iter() {
-        n.dirty.mark_rebuild(reason);
+    let since = slot.stale_since.clone();
+    if let Some(p) = since.as_ref() {
+        if n.since.as_ref().is_none_or(|old| p < old) {
+            n.since = Some(p.clone());
+        }
     }
-    if let Some(p) = since {
-        n.since.get_or_insert(p);
-    }
-    slot.replan_after = true;
+    let mut reasons = reasons;
+    reasons.insert(RebuildReason::InFlightReplan);
+    let mut pending = slot.pending_replan.take().unwrap_or(PendingReplan {
+        freeze: false,
+        reasons: RebuildReasons::default(),
+        due,
+        since: None,
+    });
+    pending.reasons |= reasons;
+    pending.due = pending.due.min(due);
+    pending.since = match (pending.since, since) {
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+        (a, b) => a.or(b),
+    };
+    slot.pending_replan = Some(pending);
     true
+}
+
+#[cfg(test)]
+fn defer_replan(slot: &mut Slot, reasons: RebuildReasons) -> bool {
+    defer_replan_at(slot, reasons, Instant::now())
 }
 
 impl Engine {
@@ -515,6 +534,30 @@ impl Engine {
         self.first_dirty.get_or_insert_with(Instant::now);
     }
 
+    /// Requeues a request deferred by `defer_replan_at` after its build finishes. The old floor
+    /// remains in the build buffer; as with `schedule_replan`, the new queue entry starts at the
+    /// current boundary rather than resurrecting a floor that build already consumed.
+    pub(super) fn schedule_pending_replan(&mut self, def_id: u64, pending: PendingReplan) {
+        let PendingReplan {
+            freeze,
+            reasons,
+            due,
+            since: _,
+        } = pending;
+        let mut reasons = reasons;
+        reasons.insert(RebuildReason::InFlightReplan);
+        for reason in reasons.iter() {
+            self.replan.schedule(def_id, due, freeze, reason);
+        }
+        let since = self.boundary.to_position();
+        if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
+            if s.live.is_some() || s.next.is_some() {
+                s.stale_since.get_or_insert(since);
+            }
+        }
+        self.first_dirty.get_or_insert_with(Instant::now);
+    }
+
     /// The source's binlog position now (right after a catalog read: every DDL that read saw is
     /// before it); `None` if it cannot be read.
     pub(super) async fn catalog_head(&mut self) -> Result<Option<Position>> {
@@ -730,6 +773,7 @@ impl Engine {
     pub(super) async fn replan_slot(
         &mut self,
         i: usize,
+        due: Instant,
         freeze: bool,
         reasons: RebuildReasons,
     ) -> Result<()> {
@@ -756,6 +800,9 @@ impl Engine {
         if let Some(n) = self.slots[i].next.as_ref() {
             reasons |= n.dirty.reasons_for_build();
         }
+        if let Some(pending) = self.slots[i].pending_replan.as_ref() {
+            reasons |= pending.reasons;
+        }
         // Its targets refused its table for want of a primary key (#570, #945): not again until
         // the definition changes or a rebuild is asked for.
         if self.slots[i].key_refused.as_ref() == Some(&self.slots[i].hash) {
@@ -764,14 +811,13 @@ impl Engine {
         }
         if !freeze {
             // Upstream data replaced / retry of a failed build: if a build is already running,
-            // let it finish and re-plan once more afterwards instead of restarting it.
-            if defer_replan(&mut self.slots[i], reasons) {
+            // let it finish and keep a pending request instead of restarting it or marking debt.
+            if defer_replan_at(&mut self.slots[i], reasons, due) {
                 return Ok(());
             }
         } else if let Some(l) = self.slots[i].live.as_mut() {
             l.frozen = true;
         }
-        self.slots[i].replan_after = false;
         self.rebuild_routes();
         match self
             .plan_and_read(&def, &targets, Some(id), &HashMap::new())
@@ -787,6 +833,9 @@ impl Engine {
                 if freeze {
                     info!(view = %name, "source schema changed; rebuilding online");
                 }
+                // The request has been carried into this explicit re-plan. If planning failed,
+                // leave it pending so its reasons and floor are not lost.
+                self.slots[i].pending_replan = None;
                 self.start_next(i, plan, name, targets, BuildKind::Replace, reasons)
                     .await;
             }
@@ -858,11 +907,10 @@ pub(super) mod tests {
         ));
     }
 
-    /// A non-freezing re-plan that arrives during a build must not silently turn into an incremental
-    /// resume. The current state machine owes another whole-view rebuild and records why; this is
-    /// the focused #1014 witness (the fix itself is deliberately left for lv-super).
+    /// A non-freezing re-plan that arrives during a build is a request to reconsider the plan,
+    /// not a reason to mark the build's change buffer as a whole-view rebuild.
     #[test]
-    fn in_flight_replan_defers_a_reasoned_whole_view_rebuild() {
+    fn in_flight_same_reads_replan_does_not_mark_rebuild() {
         let p = Arc::new(crate::engine::slots::tests::plan(
             "CREATE VIEW v AS SELECT i.id FROM items i",
         ));
@@ -882,12 +930,53 @@ pub(super) mod tests {
             &mut s,
             RebuildReasons::one(RebuildReason::UpstreamReplaced),
         ));
-        assert!(s.replan_after);
         let n = s.next.as_ref().expect("the build stays in flight");
-        assert!(n.dirty.rebuild, "the follow-up is a whole-view rebuild");
-        let reasons = n.dirty.reasons_for_build();
-        assert!(reasons.contains(RebuildReason::InFlightReplan));
-        assert!(reasons.contains(RebuildReason::UpstreamReplaced));
+        assert!(!n.dirty.rebuild, "deferral must not invent rebuild debt");
         assert_eq!(n.since, Some(stale));
+    }
+
+    /// Repeated deferrals coalesce into one request without dropping its action, reasons, earliest
+    /// deadline or oldest floor.
+    #[test]
+    fn deferred_replan_retains_pending_request_metadata() {
+        let p = Arc::new(crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id FROM items i",
+        ));
+        let first = crate::engine::slots::tests::pos("binlog.000005", 500);
+        let earlier = crate::engine::slots::tests::pos("binlog.000005", 400);
+        let n = crate::engine::slots::tests::next(
+            &p,
+            crate::engine::slots::tests::pos("binlog.000002", 200),
+            None,
+        );
+        let mut s = crate::engine::slots::tests::slot(
+            Some(crate::engine::slots::tests::live(&p, false, None)),
+            Some(n),
+        );
+        s.stale_since = Some(first);
+        let first_due = Instant::now();
+        let second_due = first_due + Duration::from_secs(1);
+        assert!(defer_replan_at(
+            &mut s,
+            RebuildReasons::one(RebuildReason::UpstreamReplaced),
+            first_due,
+        ));
+        s.stale_since = Some(earlier.clone());
+        assert!(defer_replan_at(
+            &mut s,
+            RebuildReasons::one(RebuildReason::PlanRetry),
+            second_due,
+        ));
+
+        let pending = s.pending_replan.as_ref().expect("a pending request");
+        assert!(!pending.freeze);
+        assert_eq!(pending.due, first_due);
+        assert!(pending.reasons.contains(RebuildReason::InFlightReplan));
+        assert!(pending.reasons.contains(RebuildReason::UpstreamReplaced));
+        assert!(pending.reasons.contains(RebuildReason::PlanRetry));
+        assert_eq!(pending.since, Some(earlier.clone()));
+        let n = s.next.as_ref().expect("the build stays in flight");
+        assert!(!n.dirty.rebuild);
+        assert_eq!(n.since, Some(earlier));
     }
 }

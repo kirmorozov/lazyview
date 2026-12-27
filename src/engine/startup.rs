@@ -2098,7 +2098,7 @@ impl Engine {
             test_panics: Default::default(),
             whole_refusals: 0,
             loud_global_read: false,
-            replan_after: false,
+            pending_replan: None,
             rebuild_asked: None,
             // The value that decides a rebuild request is set after the plan (load_slots,
             // `served_sofar`); a slot without a plan never asks, and `reload_definitions`

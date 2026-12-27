@@ -853,7 +853,9 @@ impl Engine {
             self.first_dirty = Some(Instant::now());
         } else {
             for (id, freeze, reasons) in ready {
-                self.replan.remove(&id);
+                let Some((due, _, _)) = self.replan.remove(&id) else {
+                    continue;
+                };
                 if let Some(i) = self.idx_of(id) {
                     // The re-plan is one view's op behind the panic boundary (see
                     // [`Engine::view_panic`]): a panic while the view is planned, or while its new
@@ -862,7 +864,8 @@ impl Engine {
                     // one with its backoff in its place, so the view is neither retried hot nor left
                     // without a retry. The inner `Result` keeps main's ordinary error propagation;
                     // only the outer `Err` is a caught panic.
-                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze, reasons))).await
+                    match view_op("re-plan", on_heap(|| self.replan_slot(i, due, freeze, reasons)))
+                        .await
                     {
                         Ok(result) => result?,
                         Err(e) => self.view_panic(i, &e).await,

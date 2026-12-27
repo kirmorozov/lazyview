@@ -541,6 +541,22 @@ struct Catch {
     since: Option<Position>,
 }
 
+/// A re-plan requested while another version is being built. This is a request to
+/// reconsider and, when the reads are unchanged, adopt a plan after that build; it is
+/// deliberately not a `ViewDirty::rebuild` debt.
+#[derive(Debug, Clone)]
+struct PendingReplan {
+    /// The queued action: `freeze` stops maintaining the live version while it is re-planned.
+    freeze: bool,
+    /// All reasons accumulated for this request, including `InFlightReplan`.
+    reasons: RebuildReasons,
+    /// The queued request's deadline. A deferred request is already due, so its follow-up is
+    /// immediate once the build in flight finishes.
+    due: Instant,
+    /// The oldest position held back by the request, if one was already known.
+    since: Option<Position>,
+}
+
 struct Slot {
     def_id: u64,
     name: String,
@@ -612,8 +628,9 @@ struct Slot {
     /// (a test, a canary, a restart in place) and each of them owes the line to its own operator
     /// again; per view, because the frequency is the counters' job and this line is the fact.
     loud_global_read: bool,
-    /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
-    replan_after: bool,
+    /// A non-freezing re-plan deferred while `next` is running. The request keeps its action,
+    /// reasons, due time and floor until the build finishes and the plan can be reconsidered.
+    pending_replan: Option<PendingReplan>,
     /// A rebuild was asked for when the binlog was here: cleared once a build started at or
     /// after this position is live.
     rebuild_asked: Option<Position>,

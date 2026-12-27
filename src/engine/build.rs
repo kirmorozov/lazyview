@@ -1862,7 +1862,7 @@ impl Engine {
             live_dirty.merge(back);
             lower_since(&mut since, Some(n.started.clone()));
         }
-        let replan_after = std::mem::take(&mut self.slots[i].replan_after);
+        let pending_replan = std::mem::take(&mut self.slots[i].pending_replan);
         let recent = std::mem::take(&mut n.recent);
         // Ids the live version's buffer receives from the build (and of those already pending).
         let mut carried = (pending_ids(&live_dirty, &n.plan), 0);
@@ -1921,9 +1921,9 @@ impl Engine {
         self.slots[i].sync_declared_keys();
         // The build seeded a cascade cache for this version: a target on the core runs with it.
         self.reseed_core_cache(def_id);
-        if replan_after {
-            // The upstream data changed during this build: build once more from a new plan.
-            self.schedule_replan(def_id, false, false, RebuildReason::InFlightReplan);
+        if let Some(pending) = pending_replan {
+            // The source data changed during this build: reconsider the plan after it becomes live.
+            self.schedule_pending_replan(def_id, pending);
         }
         self.rebuild_routes();
         let on_source = self.slots[i]
