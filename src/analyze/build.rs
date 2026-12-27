@@ -69,6 +69,13 @@ impl ProofState {
 
 /// The existing block planner's expression-to-projection matching, factored so both the written
 /// GROUP BY cover and its reduced alternative use exactly the same resolution rules.
+///
+/// Cost: the `.position` matching pass makes at most E*n candidate checks for E input expressions
+/// and n projection entries. Counting each scope resolution or expression-key comparison as one
+/// operation, that is O(E*n), not O(n); if R bounds one resolution/key computation, the matching
+/// cost is O(E*n*R). The initial E resolutions and result collection are additional, with each
+/// resolution retaining its own cost. `visible_projection_positions` only adds the O(E) collection
+/// after `projection_positions` returns.
 fn projection_positions(
     expressions: &[Expr],
     projection: &[(&Expr, Option<String>)],
@@ -104,6 +111,19 @@ fn visible_projection_positions(
 /// flattening a relation. Explicit output lists need no catalog work, even for a Full plan; a
 /// wildcard over base tables uses the same star expansion as the block planner. Unsupported
 /// derived/CTE wildcards return `None`, never a guessed tuple width.
+///
+/// Cost: count catalog lookups and name comparisons as unit-cost operations. Let S bound the
+/// original query's AST/name work, P its original projection items, J its joins, and C bound the
+/// number of aliases, every table's total catalog columns, every accumulated/visible column
+/// vector, and every USING/NATURAL key list. For one join with L accumulated columns, V right
+/// table catalog columns and K keys, expansion costs O(L*V + K*(L+V) + L+V+K): NATURAL discovery
+/// is the L*V term, while key lookups and both key filters are K*(L+V). Thus all joins cost
+/// O(J*C^2), and expanding the original projection costs O(P + P*C). After expansion, an
+/// unexpanded unqualified wildcard rescans all A aliases and their catalog columns (O(A*C) per
+/// item), while a qualified wildcard searches aliases and counts one table's columns (O(A+C)).
+/// Including cloning and the top-select/projection scans, the whole count is
+/// O(S + P + J + J*C^2 + P*C^2); the last term covers the wildcard rescans and expanded walk.
+/// An explicit projection without a wildcard is O(S + P).
 fn distinct_output_count(
     query: &Query,
     default_schema: &str,
@@ -251,8 +271,11 @@ fn plan_block_impl(
     let full_select = full_select_sql(def, default_schema, tables)?;
     let has_limit = def.query.limit_clause.is_some() || def.query.fetch.is_some();
     // A source-DDL re-plan of an affected view is rare and computes this proof once per re-plan,
-    // never per row event: O(SELECT expressions + candidate keys), no query, no rows read, and
-    // only the small alternatives Vec is retained.
+    // never per row event. With E group/unit expressions and n visible outputs, projection
+    // matching is O(E*n) resolver/key comparisons; DISTINCT wildcard handling is
+    // O(S + P + J + J*C^2 + P*C^2) with the variables defined on `distinct_output_count`.
+    // No query, no rows read, and only the small alternatives Vec is retained; QueryProof::new
+    // canonicalizes those alternatives afterward, separately from these scans.
     let proof = RefCell::new(ProofState {
         distinct_outputs: if shape.was_distinct {
             distinct_output_count(&def.query, default_schema, tables, def.names)
@@ -1491,6 +1514,15 @@ fn bare_column(item: &SelectItem) -> Option<(String, String)> {
 /// right table first); applied join by join along the chain. Only for a FROM of one chain of base tables with
 /// inner / LEFT / RIGHT joins; anything else is left to the caller's fallback. Whether `*` was
 /// expanded.
+///
+/// Cost: count catalog lookups and name comparisons as unit-cost operations. For one join with L
+/// accumulated visible columns, V right table catalog columns and K keys, the cost is
+/// O(L*V + K*(L+V) + L+V+K): NATURAL discovery is the L*V term, key lookups and both `is_key`
+/// filters are K*(L+V), and vector collection/extension is the remaining term. If C bounds every
+/// accumulated/visible vector, key list and catalog table's columns, this is O(C^2) per join. For
+/// J joins, P original projection items and S table-name/AST work, the whole expansion is
+/// O(S + P + J + J*C^2 + P*C), including the initial scans and final wildcard expansion. These are
+/// planning-time catalog/AST walks, not row work.
 pub(crate) fn expand_star_over_using(
     select: &mut Select,
     default_schema: &str,

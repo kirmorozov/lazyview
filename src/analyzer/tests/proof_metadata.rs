@@ -1,5 +1,9 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::analyze::{parse_definition, Mode, ViewPlan};
-use crate::catalog::test_catalog::wide_catalog;
+use crate::catalog::test_catalog::{table, wide_catalog};
+use crate::catalog::{TableInfo, TableRef};
 #[cfg(feature = "service")]
 use crate::mv::{layout_from, MvCol};
 
@@ -18,8 +22,124 @@ fn direct(select: &str) -> ViewPlan {
         .unwrap_or_else(|e| panic!("{select}: {e:#}"))
 }
 
+/// Neutral two/three-table fixture for the wildcard and join formulations. The first two tables
+/// have disjoint output names for ordinary joins; `alpha` shares only `id` with `entities` for
+/// USING/NATURAL expansion.
+fn neutral_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    [
+        table(
+            "entities",
+            &[("id", "int"), ("alpha", "int"), ("entity_note", "int")],
+            &[0],
+        ),
+        table(
+            "items",
+            &[
+                ("item_id", "int"),
+                ("entity_id", "int"),
+                ("item_note", "int"),
+            ],
+            &[0],
+        ),
+        table(
+            "alpha",
+            &[("id", "int"), ("entity_id", "int"), ("alpha_note", "int")],
+            &[0],
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
+fn neutral_analyzed(select: &str) -> ViewPlan {
+    let def = parse_definition(&format!("CREATE VIEW v AS {select}")).unwrap();
+    super::analyzer_plan(&def, "db", &neutral_catalog())
+        .unwrap_or_else(|e| panic!("{select}: {e:#}"))
+}
+
+fn neutral_direct(select: &str) -> ViewPlan {
+    let def = parse_definition(&format!("CREATE VIEW v AS {select}")).unwrap();
+    crate::analyze::plan_block(&def, "db", &neutral_catalog())
+        .unwrap_or_else(|e| panic!("{select}: {e:#}"))
+}
+
 fn proof(plan: &ViewPlan) -> Vec<Vec<usize>> {
     plan.unique_proof.alternatives.clone()
+}
+
+fn assert_neutral_proof(select: &str, expected: &[usize]) {
+    let expected = vec![expected.to_vec()];
+    for plan in [neutral_analyzed(select), neutral_direct(select)] {
+        assert_eq!(proof(&plan), expected, "{select}: {:?}", plan.mode);
+    }
+}
+
+fn assert_neutral_empty(select: &str) {
+    for plan in [neutral_analyzed(select), neutral_direct(select)] {
+        assert_eq!(
+            proof(&plan),
+            Vec::<Vec<usize>>::new(),
+            "{select}: {:?}",
+            plan.mode
+        );
+    }
+}
+
+#[test]
+fn distinct_wildcards_cover_comma_join_and_qualified_permutations() {
+    let all = [0, 1, 2, 3, 4, 5];
+    for select in [
+        "SELECT DISTINCT * FROM entities e, items i",
+        "SELECT DISTINCT * FROM entities e JOIN items i ON e.id = i.entity_id",
+        "SELECT DISTINCT * FROM items i JOIN entities e ON i.entity_id = e.id",
+    ] {
+        assert_neutral_proof(select, &all);
+    }
+
+    // A qualified wildcard proves only its own visible tuple, in either join order and with either
+    // an alias or the table name as its qualifier.
+    for select in [
+        "SELECT DISTINCT e.* FROM entities e, items i",
+        "SELECT DISTINCT e.* FROM entities e JOIN items i ON e.id = i.entity_id",
+        "SELECT DISTINCT entities.* FROM entities JOIN items ON entities.id = items.entity_id",
+        "SELECT DISTINCT i.* FROM items i JOIN entities e ON i.entity_id = e.id",
+    ] {
+        assert_neutral_proof(select, &[0, 1, 2]);
+    }
+
+    let comma = neutral_analyzed("SELECT DISTINCT * FROM entities e, items i");
+    let joined =
+        neutral_analyzed("SELECT DISTINCT * FROM entities e JOIN items i ON e.id = i.entity_id");
+    assert_eq!(proof(&comma), proof(&joined));
+}
+
+#[test]
+fn distinct_using_and_natural_expansion_keeps_the_complete_tuple_proof() {
+    let all = [0, 1, 2, 3, 4];
+    for select in [
+        "SELECT DISTINCT * FROM entities e JOIN alpha a USING (id)",
+        "SELECT DISTINCT * FROM entities e NATURAL JOIN alpha a",
+        "SELECT DISTINCT * FROM alpha a JOIN entities e USING (id)",
+        "SELECT DISTINCT * FROM alpha a NATURAL JOIN entities e",
+    ] {
+        assert_neutral_proof(select, &all);
+    }
+
+    for select in [
+        "SELECT DISTINCT e.* FROM entities e JOIN alpha a USING (id)",
+        "SELECT DISTINCT a.* FROM alpha a NATURAL JOIN entities e",
+    ] {
+        assert_neutral_proof(select, &[0, 1, 2]);
+    }
+}
+
+#[test]
+fn distinct_wildcard_proof_is_empty_when_expansion_is_unavailable() {
+    // A comma-separated FROM prevents the single-chain expansion, and the USING join must not be
+    // counted as though its shared column had already been coalesced.
+    assert_neutral_empty(
+        "SELECT DISTINCT * FROM entities e, items i JOIN alpha a USING (entity_id)",
+    );
 }
 
 #[test]
