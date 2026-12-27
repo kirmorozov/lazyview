@@ -375,7 +375,7 @@ pub(crate) struct Resolver {
     /// The server's rule for matching a qualifier to an alias.
     names: crate::dialect::NameCase,
     /// The source family's function argument vocabulary.
-    family: crate::dialect::Family,
+    pub(crate) family: crate::dialect::Family,
     schemas: Vec<Option<String>>,
     /// Items joined with `USING (…)`: their coalesced column names.
     using: Vec<Vec<String>>,
