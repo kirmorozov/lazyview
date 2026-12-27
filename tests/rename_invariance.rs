@@ -452,7 +452,7 @@ const SERVER_OWN_STATEMENTS: &[&str] = &[
 /// (up to the letter case and quoting of names).
 #[test]
 fn ri_renamer_round_trips_the_suites_statements() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dir = repo_dir().join("tests");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
         .chain(std::fs::read_dir(dir.join("common")).unwrap())
