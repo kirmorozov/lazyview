@@ -768,6 +768,9 @@ impl BufferedCtx {
             match r {
                 Ok(n) => return Ok(n),
                 Err(e) if handed => {
+                    // The streaming cursor may still own this session. Do not leave a partial
+                    // result's connection for the next statement on the run.
+                    self.targets[k].conn = None;
                     return Err(
                         e.context(format!("reading the materialized table on target {name}"))
                     );

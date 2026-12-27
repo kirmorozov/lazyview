@@ -583,7 +583,10 @@ impl Engine {
                 // What cut the target's writes cut this session too, before the target came back:
                 // dialled anew once, because no other target can answer for this one.
                 let cut = alone && !dialled && r.as_ref().is_err_and(supervisor::is_conn_lost);
-                if !cut {
+                // A partial answer cannot be retried on a fresh session: its earlier batches are
+                // already in the caller's sink. Return the error instead of reading the target a
+                // second time and handing duplicate units to the lookup.
+                if handed || !cut {
                     break r;
                 }
                 self.targets.get_mut(t.as_str()).unwrap().conn = None;
@@ -598,6 +601,8 @@ impl Engine {
                 Err(e) if handed => {
                     // A fallback target cannot undo batches already delivered from this one. Fail
                     // the lookup rather than combine a partial target with another target's rows.
+                    // The MySQL cursor may still own the session, so never reuse it after an error.
+                    self.targets.get_mut(t.as_str()).unwrap().conn = None;
                     return Err(e.context(format!("reading the materialized table on target {t}")));
                 }
                 Err(e)
