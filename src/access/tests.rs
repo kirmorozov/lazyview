@@ -1,7 +1,7 @@
 use super::*;
 use crate::analyze::{parse_definition, plan_block};
 use crate::catalog::test_catalog::linked_catalog;
-use crate::catalog::Column;
+use crate::catalog::{Column, TableInfo};
 use std::sync::Arc;
 
 fn plan(sql: &str) -> ViewPlan {
