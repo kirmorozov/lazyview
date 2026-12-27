@@ -787,6 +787,7 @@ mod tests {
                 at: 0x0100_0000,
             }
         );
+        assert!(!verdict(&s, &facts).is_go_on());
         let msg = verdict(&s, &facts).message();
         for want in [
             "7719574348750512156",         // the cluster the cursor names
@@ -837,6 +838,7 @@ mod tests {
                 branch_point: Some(0x0300_0120),
             }
         );
+        assert!(!verdict(&past, &recorded_facts()).is_go_on());
         let msg = verdict(&past, &recorded_facts()).message();
         for want in [
             "0/3000121", // the gone position
@@ -970,7 +972,12 @@ mod tests {
         let s = saved(&cursor).expect("a position, an empty identity");
         assert_eq!(s.system_identifier, None);
         let v = verdict(&s, &recorded_facts());
-        assert!(matches!(v, ServerIdentity::Unproven { .. }), "{v:?}");
+        assert_eq!(
+            v,
+            ServerIdentity::Unproven {
+                why: "cluster identity or database at all".to_string()
+            }
+        );
         assert!(
             !v.is_go_on(),
             "an unverifiable position never passes the guard"
@@ -1123,6 +1130,18 @@ mod tests {
             parse_history("1\t0/9\tsome promoted for a reason").expect("whole line, no newline");
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].reason, "some promoted for a reason");
+    }
+
+    /// The database names the slot, not the cluster: a different database is left to the slot
+    /// gate and must not turn an otherwise identical cluster/timeline identity into a stop.
+    #[test]
+    fn database_is_not_part_of_the_identity_verdict() {
+        let saved = saved_on(0x0300_0400, Some(3));
+        let facts = ServerFacts {
+            database: "another_database".to_string(),
+            ..recorded_facts()
+        };
+        assert_eq!(verdict(&saved, &facts), ServerIdentity::GoOn);
     }
 
     /// `GoOn` is not silence: it says which server it just blessed, so a log line always names
