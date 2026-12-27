@@ -1,7 +1,7 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
-use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::{self, Position};
+use crate::binlog::Position;
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
@@ -176,7 +176,7 @@ impl Engine {
         // The retry the view is left waiting for. Nothing else re-plans an errored view until its
         // definition changes, so without this the caught panic would have traded an outage for a view
         // frozen in `error` for the rest of the run.
-        self.schedule_replan(def_id, frozen, true);
+        self.schedule_replan(def_id, frozen, true, RebuildReason::BuildFailure);
     }
 
     /// Shows (`Some`) or clears (`None`) the error of a live view whose refreshes keep failing, in
@@ -252,6 +252,25 @@ impl Engine {
             .await;
     }
 
+    /// A target that refuses the view's table for want of a primary key ([`target::KeyRefused`],
+    /// #570, #945): state `error` there with the reason, and no retry — the build said the one
+    /// ERROR, and what is missing is the operator's to give (a key in the definition, a grant, a
+    /// server setting). A new definition or a requested rebuild builds the view there again.
+    pub(super) async fn target_refused(
+        &mut self,
+        i: usize,
+        name: &str,
+        t: &str,
+        plan: Option<&ViewPlan>,
+        e: &anyhow::Error,
+    ) {
+        self.slots[i].down.remove(t);
+        let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
+        let msg = format!("{e:#}");
+        self.set_state(name, t, id, &hash, plan, "error", Some(&msg))
+            .await;
+    }
+
     /// Retries the targets a view could not be built on at all: each is asked first, and the one
     /// that answers gets its table by a partial build ([`Self::ask_target`], #789). A target that was
     /// maintained and went down keeps its keys in `Lag` and is caught up by `retry_lag` instead.
@@ -299,7 +318,7 @@ impl Engine {
         // (`Catch::since`): `n.since` is only the position of what arrived while it ran.
         if n.buffering {
             n.task.abort();
-            n.dirty.rebuild = true;
+            n.dirty.mark_rebuild(RebuildReason::BuildFailure);
             if let Some(c) = n.catch.take() {
                 lower_since(&mut n.since, c.since);
             }
@@ -327,7 +346,9 @@ impl Engine {
             // Only some targets of an otherwise live view: those are retried on their own.
             let plan = n.plan.clone();
             for t in &n.targets {
-                if !self.lag_after_build_fail(i, t, &plan) {
+                if target::is_key_refused(&e) {
+                    self.target_refused(i, &n.name, t, Some(&plan), &e).await;
+                } else if !self.lag_after_build_fail(i, t, &plan) {
                     self.target_down(i, &n.name, t, Some(&plan), &e).await;
                 }
             }
@@ -340,6 +361,15 @@ impl Engine {
             .map(|l| l.frozen)
             .unwrap_or(false);
         self.rebuild_routes();
+        if target::is_key_refused(&e) {
+            // #570, #945: every target refused the view's table for want of a primary key. The
+            // build said the one ERROR (`build_task`); the view is in `error` on its targets and is
+            // not tried again until its definition changes or a rebuild is asked for
+            // (`replan_slot`): what is missing is the operator's to give.
+            self.slots[i].key_refused = Some(self.slots[i].hash.clone());
+            self.mark_slot_error(i, format!("{e:#}")).await;
+            return;
+        }
         // A definition the server reads differently (the build's read check) does not heal on a
         // backoff: its one ERROR, and nothing plans it again until the definition changes or a
         // DDL on a table it reads re-plans it (the rule of the plan's own refusals, `plan_failed`).
@@ -361,7 +391,7 @@ impl Engine {
         } else {
             self.slot_error(i, &e).await;
         }
-        self.schedule_replan(def_id, frozen, true);
+        self.schedule_replan(def_id, frozen, true, RebuildReason::BuildFailure);
     }
 
     pub(super) async fn refresh_live(&mut self, i: usize) {
@@ -623,7 +653,9 @@ impl Engine {
                     l.behind.remove(t.as_str());
                     owe_excluded_target(l, t, &debt, &since, now);
                 }
-                self.start_next(i, plan, name, all, BuildKind::Replace)
+                let mut reasons = RebuildReasons::one(RebuildReason::FullModeCadence);
+                reasons |= dirty.reasons_for_build();
+                self.start_next(i, plan, name, all, BuildKind::Replace, reasons)
                     .await;
             } else {
                 // Not due yet: stay stale until the next refresh slot (see flush_deadline).
@@ -950,7 +982,7 @@ impl Engine {
                 debug!(view = %name, "write held by the leadership lock: {e:#}; the batch stays buffered");
             }
             Err(e) => {
-                if binlog::is_transient(&e) {
+                if supervisor::transient_conn(&e) {
                     self.heal_src().await;
                 }
                 // Keep the changes for the next attempt, after a backoff, however often it fails: a
@@ -1028,11 +1060,13 @@ impl Engine {
                     return;
                 };
                 if dirty.rebuild {
+                    let rebuild_reasons = dirty.reasons_for_build();
                     let live_since = l.since.clone();
                     if s.next.is_some() {
-                        hand_rebuild_to_build(s, live_since);
+                        hand_rebuild_to_build(s, live_since, rebuild_reasons);
                     } else if full_due && !replan_pending {
-                        debug!(view = %name, "affected rows unknown (cascading FK / overflow); rebuilding online");
+                        let reason = rebuild_reasons.labels();
+                        debug!(view = %name, reason = %reason, "affected rows unknown; rebuilding online");
                         // #214 (target isolation): the targets this round excludes are not
                         // written by the rebuild either — handed the whole list, every attempt
                         // paid the black-holed target's connect timeout until the build failed
@@ -1050,7 +1084,7 @@ impl Engine {
                             // Nothing to write to and no one to read the current rows from: the
                             // flag stays, and the slot waits for the lagging targets' retry time
                             // rather than rebuilding once per round of the loop.
-                            l.dirty.rebuild = true;
+                            l.dirty.inherit_rebuild(&dirty);
                             self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
                         } else {
                             // #391: what this rebuild re-derives is not knowable per key, so a
@@ -1090,11 +1124,18 @@ impl Engine {
                             // in (it starts at the boundary, past the change, so its swap releases
                             // the pin): the in-flight arm's rule ([`hand_rebuild_to_build`], #507).
                             stale_from(&mut self.slots[i].stale_since, live_since);
-                            self.start_next(i, plan, name, all, BuildKind::Replace)
-                                .await;
+                            self.start_next(
+                                i,
+                                plan,
+                                name,
+                                all,
+                                BuildKind::Replace,
+                                rebuild_reasons,
+                            )
+                            .await;
                         }
                     } else {
-                        l.dirty.rebuild = true;
+                        l.dirty.inherit_rebuild(&dirty);
                     }
                 }
                 // `Version::since` is the replay position of the **oldest change the live version
@@ -1384,6 +1425,7 @@ impl Engine {
                             dirty,
                             ViewDirty {
                                 rebuild: dirty.rebuild,
+                                rebuild_reasons: dirty.rebuild_reasons,
                                 ..Default::default()
                             },
                         );
@@ -1456,6 +1498,7 @@ impl Engine {
                 *dirty = ViewDirty {
                     images: vec![KeySet::default(); n],
                     rebuild,
+                    rebuild_reasons: dirty.rebuild_reasons,
                     ..Default::default()
                 };
                 // The whole read that the sweep could not serve: one answered whole-view ask.
@@ -1529,7 +1572,7 @@ impl Engine {
             chunks.extend(
                 keys.chunks(per(at.len()))
                     .into_iter()
-                    .map(|c| UnitChunk::Partial(at.clone(), Box::new(c))),
+                    .map(|c| UnitChunk::partial(at.clone(), c)),
             );
         }
         for chunk in chunks {
@@ -1572,7 +1615,8 @@ impl Engine {
                 }
             }
         }
-        let looked_up = take_looked_up(dirty, rebuild);
+        let rebuild_reasons = dirty.rebuild_reasons;
+        let looked_up = take_looked_up(dirty, rebuild, rebuild_reasons);
         Ok(Refreshed {
             units,
             partial,
@@ -1614,6 +1658,7 @@ impl Engine {
         let mut p = PendingRefresh {
             global: matches!(plan.mode, Mode::Global),
             rebuild: dirty.rebuild,
+            rebuild_reasons: dirty.rebuild_reasons,
             ..Default::default()
         };
         if p.global {
@@ -1637,6 +1682,7 @@ impl Engine {
             );
             self.derive_pending(plan, dirty).await?;
             p.rebuild |= dirty.rebuild;
+            p.rebuild_reasons |= dirty.rebuild_reasons;
             let mut units = dirty.units.clone();
             // The targets the lookups read (#393): see the same lines in `refresh`.
             self.forget_unread(table);
@@ -2083,6 +2129,7 @@ pub(super) fn finish_refresh(
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
     work.rows = out.rows;
+    work.lock_conflicts += out.lock_conflicts;
     if p.global {
         dirty.all = false;
         return Ok(Refreshed {
@@ -2102,6 +2149,7 @@ pub(super) fn finish_refresh(
         *dirty = ViewDirty {
             images: vec![KeySet::default(); n],
             rebuild: p.rebuild,
+            rebuild_reasons: p.rebuild_reasons,
             ..Default::default()
         };
         return Ok(Refreshed {
@@ -2113,7 +2161,7 @@ pub(super) fn finish_refresh(
             ..Default::default()
         });
     }
-    let looked_up = take_looked_up(dirty, p.rebuild);
+    let looked_up = take_looked_up(dirty, p.rebuild, p.rebuild_reasons);
     Ok(Refreshed {
         units: p.units.unwrap_or_default(),
         partial: p.partial,
@@ -2127,13 +2175,23 @@ pub(super) fn finish_refresh(
 
 /// Empties `dirty` once its refresh is through (a pending rebuild stays) and returns the keys the
 /// refresh looked up in the materialized rows: they move, nothing is copied.
-fn take_looked_up(dirty: &mut ViewDirty, rebuild: bool) -> ViewDirty {
+fn take_looked_up(
+    dirty: &mut ViewDirty,
+    rebuild: bool,
+    rebuild_reasons: RebuildReasons,
+) -> ViewDirty {
     let n = dirty.images.len();
+    let rebuild_reasons = if rebuild && rebuild_reasons.is_empty() {
+        RebuildReasons::one(RebuildReason::Unknown)
+    } else {
+        rebuild_reasons
+    };
     let done = std::mem::replace(
         dirty,
         ViewDirty {
             images: vec![KeySet::default(); n],
             rebuild,
+            rebuild_reasons,
             ..Default::default()
         },
     );

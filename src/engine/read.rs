@@ -1,5 +1,5 @@
 //! the read endpoint: the barrier, the position a read must see, and the lookups a refresh asks it.
-use crate::accumulate::{self, KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{self, KeySet, RebuildReason, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, Position};
 use crate::datum::{Datum, Key};
@@ -47,18 +47,17 @@ pub(super) const READ_KILL_ALLOWANCE_MS: u64 = 1000;
 /// read endpoint (today: the flush's own `fence()` is the only wait and it never runs here) or
 /// nothing has been consumed yet (a build started before the stream carries no position it
 /// could be late for). Pure, so "unset ⇒ no barrier call" is unit-testable.
-pub(super) fn read_wait_target(
+pub(super) fn read_wait_target<'a>(
     read_role: bool,
-    executed: Option<&str>,
-    last_gtid: Option<&str>,
-) -> Option<String> {
+    executed: Option<&'a str>,
+    last_gtid: Option<&'a str>,
+) -> Option<&'a str> {
     if !read_role {
         return None;
     }
     executed
         .filter(|t| !t.is_empty())
         .or_else(|| last_gtid.filter(|t| !t.is_empty()))
-        .map(str::to_string)
 }
 
 /// The bounded set text of an error (PR G §5: "the needed position (set text, bounded)").
@@ -206,24 +205,39 @@ impl Engine {
     /// consumed set nor its `String` per flush (see `ExecutedRenders::wait_text`); with one, the
     /// text is the flush's cached render, borrowed into one prepared statement by the wait itself.
     pub(super) async fn read_barrier(&mut self) -> Result<()> {
-        let wait = self.executed_wait_text(self.read_role.is_some());
-        let Some(t) = read_wait_target(
-            self.read_role.is_some(),
-            wait.as_deref(),
-            self.last_gtid.as_deref(),
-        ) else {
-            return Ok(());
-        };
-        self.read_wait_on(&t).await
+        self.read_wait_on().await
     }
 
-    /// One timed wait on the read connection for the given position. The transient heal rides
-    /// the engine's policy (`heal_src`), as the writer fence's does.
+    /// One timed wait on the read connection for the executed position, falling back to the last
+    /// transaction read. The transient heal rides the engine's policy (`heal_src`), as the writer
+    /// fence's does. The target is selected here so the cached GTID text remains borrowed until the
+    /// driver makes its one owned parameter copy.
     ///
-    /// Cost: O(1) per completed ask — one lock of `ReadEndpointRefusals`, one counter update, and
-    /// conditional logging bounded to one WARN per streak; no allocation. Held turns return before
-    /// that update and send no statement. This runs at every item boundary through the flush fence.
-    pub(super) async fn read_wait_on(&mut self, target: &str) -> Result<()> {
+    /// Cost per read item while a read endpoint is configured: the wait text is the cache's
+    /// borrowed render — O(1) when the set has not changed since the last item, and one bounded
+    /// walk of the changed set otherwise (bound and frequency: `ExecutedRenders::wait_text`). The
+    /// walk is capped at `meta::MAX_CURSOR_BYTES` of cursor-form work: MySQL output bytes, or
+    /// MariaDB interval-form tokens while finding each high water mark. PR #956's non-empty
+    /// invariant excludes empty entries, but does not bound an unsaved set by itself; an over-bound
+    /// current set returns an error and latches it, so later items do not walk or allocate again.
+    /// Then one bounded server wait, whose driver makes the one owned copy of that borrowed text
+    /// (mysql_common binds a `&str` as `Value::Bytes`, a `Vec<u8>`: the rendered bytes the statement
+    /// carries anyway, ≤ the same bound); then one lock + counter update. The wait is at most
+    /// `bound_ms`; the endpoint itself is borrowed from `ReadRole`, never cloned. Held turns return
+    /// before that update, send no statement and copy no text; error formatting and the hold's
+    /// position `String` are confined to error paths. This runs through the flush fence.
+    pub(super) async fn read_wait_on(&mut self) -> Result<()> {
+        let ask = self.read_role.is_some();
+        let target = {
+            let executed = self
+                .executed_renders
+                .wait_text(ask, self.flavor, &self.executed, self.gtid_seed_unproven)
+                .map_err(|e| anyhow!(e))?;
+            read_wait_target(ask, executed, self.last_gtid.as_deref())
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
         // One ask per position per batch window. A wait that comes back failed for this same
         // position cannot be answered sooner by asking again: the reader has not applied more in
         // the meantime. A *timeout* costs the bound's worth of server time anyway, but a server
@@ -267,19 +281,14 @@ impl Engine {
                 .read_role
                 .as_ref()
                 .expect("read barrier asked without a read endpoint");
-            (
-                rr.bound.endpoint.clone(),
-                rr.ceil_s(),
-                rr.bound_ms,
-                rr.wsrep,
-            )
+            (&rr.bound.endpoint, rr.ceil_s(), rr.bound_ms, rr.wsrep)
         };
         self.metrics.beat();
         let flavor = self.flavor;
         self.read_asked = true;
         let r = self
             .src
-            .wait_for_read_position(flavor, wsrep, target, ceil_s, &endpoint, bound_ms)
+            .wait_for_read_position(flavor, wsrep, target, ceil_s, endpoint, bound_ms)
             .await;
         if let Some(rr) = self.read_role.as_ref() {
             let asked = note_read_ask(&rr.refused, &r);
@@ -484,7 +493,8 @@ impl Engine {
     /// Runs a read of the materialized table (see [`target::Conn::read_materialized`]) on the
     /// first target of `targets` that answers, `source` first (they hold the same rows). Each
     /// family renders the statement for its own target: the same read, no MySQL-only path
-    /// (M-02). One statement per chunk of the lookup, never per row.
+    /// (M-02). Each bounded batch is handed to `sink` before the next statement; no whole
+    /// result is collected here.
     ///
     /// Inside the replay window of a resumed run (`replay_until`, #393) the targets may NOT hold
     /// the same rows: a flush that wrote `source` and then lost the process before `t1` was
@@ -508,7 +518,8 @@ impl Engine {
         table: &str,
         layout: &Layout,
         filter: target::MvFilter<'_>,
-    ) -> Result<Vec<Vec<Value>>> {
+        sink: &mut target::MaterializedSink<'_>,
+    ) -> Result<usize> {
         // A live version's table only: a new version's shadow table was built by this run on
         // every target, so its targets cannot have been left apart.
         let every = self.replay_live(table).is_some();
@@ -520,10 +531,13 @@ impl Engine {
             .map(|t| (alone(t), *t != SOURCE_TARGET, t))
             .collect();
         order.sort_by_key(|&(alone, far, _)| (alone, far));
-        let mut got: Option<Vec<Vec<Value>>> = None;
+        let mut total = 0usize;
         let mut last = None;
         // Whether one of those that answer for each other has.
         let mut answered = false;
+        let mut answered_any = false;
+        let metrics = self.metrics.clone();
+        let batch_size = self.cfg.query_chunk;
         for &(alone, _, t) in &order {
             if answered && !alone {
                 continue;
@@ -538,12 +552,25 @@ impl Engine {
             let ts = self.targets[t.as_str()].schema.clone();
             let timeout = self.cfg.target_timeout;
             let mut dialled = self.targets[t.as_str()].conn.is_none();
+            let mut handed = false;
             let r = loop {
                 let r = match self.target_conn(t).await {
                     Ok(c) => {
+                        let mut target_sink = |batch: UnitSet| {
+                            handed = true;
+                            sink(batch)
+                        };
                         match tokio::time::timeout(
                             timeout,
-                            c.read_materialized(&ts, table, layout, filter),
+                            c.read_materialized(
+                                &ts,
+                                table,
+                                layout,
+                                filter,
+                                batch_size,
+                                &metrics,
+                                &mut target_sink,
+                            ),
                         )
                         .await
                         {
@@ -553,23 +580,30 @@ impl Engine {
                     }
                     Err(e) => Err(e),
                 };
-                Metrics::add(&self.metrics.mv_queries, 1);
                 // What cut the target's writes cut this session too, before the target came back:
                 // dialled anew once, because no other target can answer for this one.
                 let cut = alone && !dialled && r.as_ref().is_err_and(supervisor::is_conn_lost);
-                if !cut {
+                // A partial answer cannot be retried on a fresh session: its earlier batches are
+                // already in the caller's sink. Return the error instead of reading the target a
+                // second time and handing duplicate units to the lookup.
+                if handed || !cut {
                     break r;
                 }
                 self.targets.get_mut(t.as_str()).unwrap().conn = None;
                 dialled = true;
             };
             match r {
-                Ok(rows) => {
+                Ok(n) => {
+                    total += n;
+                    answered_any = true;
                     answered |= !alone;
-                    match got.as_mut() {
-                        Some(all) => all.extend(rows),
-                        None => got = Some(rows),
-                    }
+                }
+                Err(e) if handed => {
+                    // A fallback target cannot undo batches already delivered from this one. Fail
+                    // the lookup rather than combine a partial target with another target's rows.
+                    // The MySQL cursor may still own the session, so never reuse it after an error.
+                    self.targets.get_mut(t.as_str()).unwrap().conn = None;
+                    return Err(e.context(format!("reading the materialized table on target {t}")));
                 }
                 Err(e)
                     if (every || !alone)
@@ -590,15 +624,17 @@ impl Engine {
             }
         }
         // Only targets that answer for themselves did: none of the others was asked for its rows.
-        if got.is_some() && !answered {
+        if answered_any && !answered {
             for &(_, _, t) in order.iter().filter(|(alone, ..)| !alone) {
                 self.note_unread(table, t);
             }
         }
-        got.ok_or_else(|| {
-            last.unwrap_or_else(|| anyhow!("no target"))
-                .context("reading the materialized table: no target answered")
-        })
+        if !answered_any {
+            return Err(last
+                .unwrap_or_else(|| anyhow!("no target"))
+                .context("reading the materialized table: no target answered"));
+        }
+        Ok(total)
     }
 
     /// The targets a refresh of `table` reads the materialized rows of (#393): the ones it writes,
@@ -709,9 +745,9 @@ impl Engine {
 pub(super) type RowsFut<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<mysql_async::Row>>> + Send + 'a>>;
 
-/// The layout's unit rows that a read of a materialized table answered (see [`Reads::mv_read`]).
+/// The driver-row count of a materialized read whose bounded batches went to its sink.
 pub(super) type MvFut<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<Value>>>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send + 'a>>;
 
 /// The binlog position that contains everything a run could have read (see [`Reads::snapshot`]).
 pub(super) type PosFut<'a> =
@@ -733,15 +769,17 @@ pub(super) type PosFut<'a> =
 /// settings of #601), and a lookup that read differently on the two paths would be a refresh and
 /// a catch-up giving different answers for the same data.
 pub(super) trait Reads {
-    /// The layout's unit rows of `table`, read from the targets of `targets` under `filter`. All
-    /// of them share one lifetime: the answer is a future over the read's own arguments, and the
-    /// caller awaits it before any of them is gone. Beat by the loop, as [`Reads::source`] is.
+    /// The layout's unit rows of `table`, read from the targets of `targets` under `filter`. Each
+    /// bounded batch goes to `sink` before the next batch is requested; the answer is only the
+    /// driver-row count. All arguments share one lifetime: the caller awaits the future before any
+    /// of them is gone. Beat by the loop, as [`Reads::source`] is.
     fn mv_read<'a>(
         &'a mut self,
         layout: &'a Layout,
         targets: &'a [String],
         table: &'a str,
         filter: target::MvFilter<'a>,
+        sink: &'a mut target::MaterializedSink<'a>,
     ) -> MvFut<'a>;
     /// One statement on a source session, counted as a lookup query of whoever runs it (and beat
     /// by the loop, which owns the liveness gauge — see [`Reads for Engine`]).
@@ -763,9 +801,10 @@ impl Reads for Engine {
         targets: &'a [String],
         table: &'a str,
         filter: target::MvFilter<'a>,
+        sink: &'a mut target::MaterializedSink<'a>,
     ) -> MvFut<'a> {
         self.metrics.beat();
-        Box::pin(self.read_materialized(targets, table, layout, filter))
+        Box::pin(self.read_materialized(targets, table, layout, filter, sink))
     }
 
     /// The engine's source session: the statement, the loop's beat, and the instance's counter.
@@ -910,7 +949,12 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                 warn!(view = %plan.name, table = %t.name, reason = %why,
                     "a row image left out a generated column the view reads, and it cannot be computed from the base columns: rebuilding the view from the source until it is planned again");
                 dirty.derive[site].clear();
-                dirty.rebuild = true;
+                // Cost (guard R3): clearing this site's K pending keys is the existing O(K) buffer
+                // teardown; the changed reason marking is O(1) (Copy enum + u64 bit OR), with no
+                // allocation, query, or collection walk for the fixed-size sidecar. No source query
+                // is issued for this failed site. The enclosing flush bound is D derivation sites,
+                // their pending K keys, and the existing per-chunk query/row bound.
+                dirty.mark_rebuild(RebuildReason::DerivationFailure);
                 continue;
             }
         };
@@ -951,6 +995,15 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
     Ok(())
 }
 
+/// Fold each bounded materialized batch into the lookup's existing unit set. The target has
+/// already dropped its driver rows; this closure is the caller's only accumulation point.
+fn unit_sink(units: &mut UnitSet) -> impl FnMut(UnitSet) -> Result<()> + Send + '_ {
+    |batch| {
+        units.extend(batch);
+        Ok(())
+    }
+}
+
 /// Units of pinned cascade children whose parent key changed, on any [`Reads`] (see
 /// [`Engine::presence_lookups`]).
 #[allow(clippy::type_complexity)] // presence_lookups: marks and holds are ordinal/Datum slices; keep both sides explicit.
@@ -963,18 +1016,18 @@ pub(super) async fn presence_lookups<R: Reads + ?Sized>(
     units: &mut UnitSet,
 ) -> Result<()> {
     for (k, v) in marks {
-        let rows = r
-            .mv_read(
-                layout,
-                targets,
-                table,
-                target::MvFilter::Presence {
-                    p: &plan.presence[*k],
-                    value: v,
-                },
-            )
-            .await?;
-        units_add_rows(units, rows);
+        let mut sink = unit_sink(units);
+        r.mv_read(
+            layout,
+            targets,
+            table,
+            target::MvFilter::Presence {
+                p: &plan.presence[*k],
+                value: v,
+            },
+            &mut sink,
+        )
+        .await?;
     }
     for (k, v) in holds {
         let sql = plan.key_lookup_sql(&plan.presence[*k].holds(v));
@@ -997,19 +1050,24 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
     units: &mut UnitSet,
 ) -> Result<()> {
     for (chunk, cols) in name_lookup_chunks(plan, pending, r.query_chunk()) {
-        let rows = r
-            .mv_read(
-                layout,
-                targets,
-                table,
-                target::MvFilter::Keys {
-                    chunk: &chunk,
-                    cols,
-                },
-            )
-            .await?;
-        Metrics::add(&metrics.cascade_children_named, rows.len() as u64);
-        units_add_rows(units, rows);
+        let mut named = 0usize;
+        let mut sink = |batch: UnitSet| {
+            named += batch.len();
+            units.extend(batch);
+            Ok::<(), anyhow::Error>(())
+        };
+        r.mv_read(
+            layout,
+            targets,
+            table,
+            target::MvFilter::Keys {
+                chunk: &chunk,
+                cols,
+            },
+            &mut sink,
+        )
+        .await?;
+        Metrics::add(&metrics.cascade_children_named, named as u64);
     }
     Ok(())
 }
@@ -1040,18 +1098,19 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         .max(1);
     for chunk in set.chunks(per) {
         // Old rows: the materialized rows that contain them.
-        let rows = r
-            .mv_read(
-                layout,
-                targets,
-                table,
-                target::MvFilter::Keys {
-                    chunk: &chunk,
-                    cols: &k.cols,
-                },
-            )
-            .await?;
-        units_add_rows(units, rows);
+        let mut sink = unit_sink(units);
+        r.mv_read(
+            layout,
+            targets,
+            table,
+            target::MvFilter::Keys {
+                chunk: &chunk,
+                cols: &k.cols,
+            },
+            &mut sink,
+        )
+        .await?;
+        drop(sink);
         // New rows: the current rows that contain them.
         let (f, p) = chunk.filter(&k.exprs);
         let rows = r.source(plan.key_lookup_sql(&f), p).await?;
@@ -1083,15 +1142,6 @@ pub(super) async fn lookup<R: Reads + ?Sized>(
         units_add_source_rows(units, rows);
     }
     Ok(())
-}
-
-/// The units of the rows a read of the materialized table answered: every row is a unit, in the
-/// layout's unit columns. Shared by the engine's lookups and the catch-up task's (their reads
-/// differ in the session and in the window they consult, never in what an answer means).
-pub(super) fn units_add_rows(units: &mut UnitSet, rows: Vec<Vec<Value>>) {
-    for r in rows {
-        units.insert(r.into_iter().map(Datum::from_value).collect());
-    }
 }
 
 /// The units of the rows a source read answered: `Row`'s outer `Option` is the row itself (the

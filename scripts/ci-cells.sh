@@ -20,6 +20,8 @@
 #   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT and
 #                                               LABELS in the environment and the PR's files on stdin
 #   scripts/ci-cells.sh --binaries RUN          the suites a cell shard runs (RUN: a b c d excl chaos)
+#   scripts/ci-cells.sh --bin-groups            the test-binary archives build-tests packs: "<group>\t<suites>"
+#                                               (one per job group; each job downloads test-bins-<group>)
 #   scripts/ci-cells.sh --skips                 the cells' --skip args: the tests another job runs
 #   scripts/ci-cells.sh --explain [BASE HEAD]   units -> check names -> test binaries -> flavors, per event;
 #                                               with a diff, how each of its paths routes
@@ -181,7 +183,7 @@ tests/soak.rs                            base lts slow soak soak30
 tests/targets.rs                         base lts slow multi pgall
 tests/regressions.rs                     base lts slow multi
 tests/regressions/*                      base lts slow multi
-# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): eight of its cases run
+# the supervisor suite itself (pg-parity inventory row 9, V2, 2026-12-14): eleven of its cases run
 # over BOTH target families -- sup_hot_units_converge_without_reordering (the hot-unit convergence
 # case the row names), sup_timed_out_writes_are_fenced (the zombie fence, whose PostgreSQL form
 # is pg_terminate_backend), the two dead-target cases of #789, the two late-row cases of #811,
@@ -489,6 +491,9 @@ src/datum.rs                             base groups pg
 # job could see a TRUNCATE during a build. Rule 2 of the self-test asks a file to route the units
 # of the legs its own tests are, and the cells lose the filter to --skips by that row.
 src/engine/stream.rs                     base lts slow chaos2 supoff cluster soak pg pgsrc
+# M1b of #57: the live legs of the engine-built PostgreSQL metadata store and lock, the rows
+# `lib engine::meta_live::` of scripts/pgsrc-legs.d/26-meta-engine.sh, unit pgsrc (rule 2, as above).
+src/engine/meta_live.rs                  base lts slow chaos2 supoff cluster soak pg pgsrc
 src/engine.rs                            base lts slow chaos2 supoff cluster soak pg
 src/engine/*                             base lts slow chaos2 supoff cluster soak pg
 src/supervisor.rs                        base lts slow chaos2 supoff soak pg
@@ -496,6 +501,9 @@ src/coord.rs                             base lts slow chaos2 cluster soak pg
 src/mem.rs                               base lts slow chaos2 soak pg
 src/config.rs                            base lts slow cluster soak pg e2e
 src/main.rs                              base lts e2e
+src/cli.rs                               base lts e2e
+# The outer-interface contract is a no-server lib and unit-job check.
+src/interface.rs                         base
 # what the soak and the health suite read
 src/health/*                             base lts slow soak
 src/metrics.rs                           base lts slow soak
@@ -637,11 +645,12 @@ src/lib.rs                               base lts
 # 47493182175's mariadb D, advisory D and supervisor-off D). All four are cluster legs, pairing
 # each test with the topology job that filters it -- the manifest audit of 'build test binaries'
 # reads the filters a job holds, so a leg nobody's job selects is an error (run 47493182175:
-# "3 test(s) belong to [cluster], but no job of those units selects them"). Three of the four
-# steps are gated off with `if: false` while their issues block them (#568 galera, #945 pxc --
-# #569 was its lock, whose lease leg failover_pxc_lease_standby runs --, #570 gr; the mysql84
-# promote leg runs again since the #576 fix) -- blocked legs, recorded as
-# such in ci.yml, not passing ones; one line each re-arms them when the issues land.
+# "3 test(s) belong to [cluster], but no job of those units selects them"). One of the four
+# steps is gated off with `if: false` while its issue blocks it (#945 pxc -- #569 was its lock,
+# whose lease leg failover_pxc_lease_standby runs --; the mysql84 promote leg runs again since the
+# #576 fix, the galera and mariadb114 promote legs since #568, and the gr one since the #570 fix) --
+# blocked legs, recorded as such in ci.yml, not passing ones; one line each re-arms them when the
+# issues land.
 # failover_endpoint_ (#684) is a fifth cluster leg of the same kind: it moves one endpoint name from
 # the async pair's writer to its promoted reader under a running engine, so it needs the pair too.
 #
@@ -916,6 +925,7 @@ soak                soak_long                                       none the loc
 pgsrc_meta_ddl      pgsrc_meta_ddl_                                     pg
 pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
 pgsrc_meta_twin     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence pg
+pgsrc_meta_twin     pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres pg
 binlog_stream       *                                               cells cluster
 failover_source     failover_purged_past_stops                    none
 failover_source     failover_async_                    cluster
@@ -927,6 +937,7 @@ failover_source     *                                               cells cluste
 read_endpoint       *                                               cluster
 otel_off_free       *                                               base cells
 public_surface      *                                               base
+interface_contract  *                                               base
 json_table          json_table_subquery_tracks_its_argument_table     cells
 indexes             idx_pg_concurrently_invalid_swept               pg pgall
 indexes             idx_pg_interrupted_index_build_converges_after_restart  pg pgall
@@ -1266,6 +1277,33 @@ binaries() { # run -> suites
   esac
 }
 cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl) $(binaries own) $(binaries d)"; }
+
+# ---- the test-binary archives: one per job group, test-bins-<group> (scripts/ci-pack-bins.sh) -------
+# The integration cells group by run (SHARDS); every other job's suites are its own ci-run-binaries.sh lines.
+CELL_RUNS="a b c d excl chaos"
+ARCHIVE_JOBS="unit golden-plans integration-multi integration-pg integration-pg-multi integration-pgsrc soak-pr"
+cell_archive() { # run -> the suites the integration cells of that run exec
+  case $1 in
+    a|b|c|excl) binaries "$1";;
+    d) echo "$(binaries d) $(binaries own) $(binaries excl)";;   # + own (ddl, indexes), exclusive (matrix.exclusive)
+    chaos) echo "$(binaries chaos) chaos_recovery";;   # + the step "recovery kills (chaos_recovery)"
+    *) die "cell_archive: unknown run '$1' ($CELL_RUNS)";;
+  esac
+}
+job_archive() { # job id [invocations()] -> the suites its steps exec from the artifact
+  case $1 in
+    golden-plans) echo lib;;   # reads the lib manifest line itself
+    *) awk -F'\t' -v j="$1" '$1 == j && $7 == "run" { print $2 }' <<<"${2:-$(invocations)}" | sort -u | tr '\n' ' ' | sed 's/ $//';;
+  esac
+}
+bin_groups() { # "<group>\t<suite> <suite>...", one line per archive build-tests packs
+  local r j inv
+  inv=$(invocations)
+  for r in $CELL_RUNS; do
+    printf 'integration-%s\t%s\n' "$r" "$(cell_archive "$r" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  done
+  for j in $ARCHIVE_JOBS; do printf '%s\t%s\n' "$j" "$(job_archive "$j" "$inv")"; done
+}
 skips() { # the filters of the cells' suites that another job or family cannot run
   local cs; cs=" $(cell_suites) "
   legs | while read -r b t u; do
@@ -1403,7 +1441,7 @@ explain() {
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min, then soak_source_pause, 2 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
-  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eight both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eleven both-family legs of the supervisor's own suite (including the answered-lock-wait and overlapping-chunk cases) (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
   echo "- multi: targets (targets_ minus targets_pg_) + regressions (reg_multi_target_with_one_down) on mysql84 + percona97 + mariadb130"
@@ -1504,7 +1542,7 @@ invocations() { # [FORCED_ID FORCED_FILE] -- one extra file read as ONE step of 
         if (tok == "--exact") { exact = 1; continue }
         if (tok ~ /^-/) continue
         filt = filt (filt == "" ? "" : " ") tok }
-      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\t%s\n", id, bins[k], exact, filt, skip, (lbl != "" ? lbl : stp) }
+      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\t%s\t%s\n", id, bins[k], exact, filt, skip, (lbl != "" ? lbl : stp), mode }
     FNR == 1 { j = 0; id = ""; cont = 0; stp = FILENAME }   # each file starts outside jobs; a script IS one step
     FNR == 1 && forced_file != "" && FILENAME == forced_file { id = forced_id; next }
     /^jobs:/ { j = 1; next }
@@ -2428,6 +2466,44 @@ src/totally_new_module.rs                 | full                                
     || err "$nl's soak job does not forward the box COERCED ('long_soak: \${{ inputs.long_soak == true }}') to $SOAK_YML: the bare \${{ inputs.long_soak }} is null on the schedule, and GitHub then refuses the whole call, so the nightly runs no soak at all (#327, #717)"
   grep -qE '^      long_soak:$' <<<"$on_block" \
     || err "$nl declares no long_soak workflow_dispatch input: $SOAK_YML's box would have nothing to forward, and the legs would be unreachable from a branch"
+  # 12. one upload per archive and none for all; each job downloads its own; every cell run and every
+  #     suite an integration step runs has an archive; with the manifest, every archived suite is built.
+  local bg bgn bgs bdl bup bj bn binv bcell
+  bg=$(bin_groups)
+  bdl=$(awk '/^jobs:/ { j = 1; next }
+    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
+    j && /^[[:space:]]+name:[[:space:]]+test-bins/ { n = $0; sub(/^[[:space:]]+name:[[:space:]]+/, "", n); sub(/[[:space:]]+$/, "", n); print id "\t" n }
+    j && /with: \{name: test-bins/ { n = $0; sub(/.*with: \{name: /, "", n); sub(/,.*/, "", n); print id "\t" n }' "$CI_YML" | sort -u)
+  bup=$(awk -F'\t' '$1 == "build-tests" { print $2 }' <<<"$bdl")
+  while IFS=$'\t' read -r bgn bgs; do
+    [ -n "$bgs" ] || err "the archive test-bins-$bgn holds no suite: --bin-groups names a group whose steps exec nothing from the artifact (drop the group, or its job lost its ci-run-binaries.sh lines)"
+    grep -qxF "test-bins-$bgn" <<<"$bup" || err "build-tests uploads no test-bins-$bgn: its job would wait on an artifact that never comes (one upload-artifact step per archive of --bin-groups)"
+    case $bgn in
+      integration-*) grep -qxF 'integration	test-bins-integration-${{ matrix.run }}' <<<"$bdl" \
+        || err "the integration cells do not download test-bins-integration-\${{ matrix.run }}: the archives of the cells are per run";;
+      *) grep -qxF "$bgn	test-bins-$bgn" <<<"$bdl" || err "job $bgn does not download test-bins-$bgn, its own archive (or it is no job of $CI_YML any more: drop it from ARCHIVE_JOBS)";;
+    esac
+  done <<<"$bg"
+  while IFS=$'\t' read -r bj bn; do
+    [ -n "$bj" ] && [ "$bj" != build-tests ] || continue
+    case $bj in
+      integration) [ "$bn" = 'test-bins-integration-${{ matrix.run }}' ] || err "the integration cells download '$bn': their archive is test-bins-integration-\${{ matrix.run }}";;
+      *) [ "$bn" = "test-bins-$bj" ] && grep -q "^$bj	" <<<"$bg" || err "job $bj downloads '$bn': a job downloads only its own archive, test-bins-<job id>, and its id is in ARCHIVE_JOBS";;
+    esac
+  done <<<"$bdl"
+  grep -qxF test-bins <<<"$bup" && err "build-tests still uploads the one archive for every job (test-bins): each job downloads its own test-bins-<group>"
+  for r in $(cells_json full | grep -oE '"run":"[^"]*"' | cut -d'"' -f4 | sort -u); do
+    case " $CELL_RUNS " in *" $r "*) ;; *) err "the cells have run '$r', which has no archive (CELL_RUNS / cell_archive)";; esac
+  done
+  bcell=" $(awk -F'\t' '$1 ~ /^integration-/ { print $2 }' <<<"$bg" | tr '\n' ' ') "
+  for binv in $(invocations | awk -F'\t' '$1 == "integration" && $7 == "run" { print $2 }' | sort -u); do
+    case $bcell in *" $binv "*) ;; *) err "an integration step runs suite $binv, which no cells' archive holds (cell_archive): that step would refuse it";; esac
+  done
+  if [ -n "$manifest" ] && [ -f "$manifest" ]; then
+    for binv in $(cut -f2 <<<"$bg" | tr ' ' '\n' | grep . | sort -u); do
+      cut -f1 "$manifest" | grep -qxF "$binv" || err "an archive names suite $binv, which the build does not have ($manifest)"
+    done
+  fi
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }
@@ -2442,6 +2518,7 @@ case ${1:-} in
   --required) [ $# -eq 3 ] || die "usage: --required BASE HEAD"; required "$2" "$3";;
   --scope) scope;;
   --binaries) [ $# -eq 2 ] || die "usage: --binaries RUN"; binaries "$2";;
+  --bin-groups) bin_groups;;
   --skips) skips;;
   --explain) shift; explain "$@";;
   --self-test) shift; self_test "$@";;

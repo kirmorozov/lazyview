@@ -1,5 +1,7 @@
 //! lag and floors: what each target still owes, what the saved position may not pass, and what a set write costs.
-use crate::accumulate::{extend_partial, extend_partial_from, KeySet, UnitSet, ViewDirty};
+use crate::accumulate::{
+    extend_partial, extend_partial_from, KeySet, RebuildReason, RebuildReasons, UnitSet, ViewDirty,
+};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::config::LagOverBudget;
@@ -274,13 +276,17 @@ impl Lag {
     /// where none can (guard R1).
     fn hand_back(&mut self, mode: &Mode) -> ViewDirty {
         let by_row_or_build = matches!(mode, Mode::Global | Mode::Full(_));
-        ViewDirty {
+        let rebuild = self.posted_all && !by_row_or_build;
+        let mut out = ViewDirty {
             units: std::mem::take(&mut self.posted),
             partial: std::mem::take(&mut self.posted_partial),
             all: self.posted_all && by_row_or_build,
-            rebuild: self.posted_all && !by_row_or_build,
             ..Default::default()
+        };
+        if rebuild {
+            out.mark_rebuild(RebuildReason::LagHandback);
         }
+        out
     }
 
     /// Whether what is owed after a retry that wrote `units` and `partial` is for another retry.
@@ -1278,11 +1284,20 @@ pub(super) fn stale_from(stale: &mut Option<Position>, since: Option<Position>) 
 /// version, so a build that started before the change, or a partial one, is followed by a routine
 /// rebuild, and that one releases the pin. A build that fails or is dropped hands the flag back
 /// the same way (`take_back`).
-pub(super) fn hand_rebuild_to_build(s: &mut Slot, since: Option<Position>) {
+pub(super) fn hand_rebuild_to_build(
+    s: &mut Slot,
+    since: Option<Position>,
+    reasons: RebuildReasons,
+) {
     let Some(n) = s.next.as_mut() else {
         return;
     };
-    n.dirty.rebuild = true;
+    // The hand-off is itself visible, while the original causes travel with it. A build can thus
+    // report both why the change was unknown and why it could not be applied immediately.
+    n.dirty.mark_rebuild(RebuildReason::InFlightHandoff);
+    for reason in reasons.iter() {
+        n.dirty.mark_rebuild(reason);
+    }
     if let Some(p) = since.clone() {
         n.since.get_or_insert(p);
     }
@@ -1407,7 +1422,14 @@ pub(super) const IDLE_SAVE_MULTIPLIER: u32 = 12;
 pub(super) const IDLE_SAVE_FLOOR: Duration = Duration::from_secs(60);
 
 pub(super) fn idle_save_interval(interval: Duration) -> Duration {
-    (interval * IDLE_SAVE_MULTIPLIER).max(IDLE_SAVE_FLOOR)
+    idle_save_interval_with_floor(interval, IDLE_SAVE_FLOOR)
+}
+
+/// The same cadence with an explicitly supplied floor. The production wrapper above always passes
+/// [`IDLE_SAVE_FLOOR`]; the test-only configuration uses this seam to shorten that floor without
+/// changing the ordinary persist interval or its multiplier.
+pub(super) fn idle_save_interval_with_floor(interval: Duration, floor: Duration) -> Duration {
+    (interval * IDLE_SAVE_MULTIPLIER).max(floor)
 }
 
 /// How long the apply loop may sit **inside** the whole-row save the hold bound sent anyway (#658).
@@ -1809,6 +1831,19 @@ impl Engine {
             };
             warn!(view = %view, target = %target, buffered_mib = held >> 20,
                 "the changes kept for this target exceed their {budget} byte budget; they are kept until it catches up, the saved position waits for them, and {acts}");
+        }
+    }
+
+    /// The idle position-save backstop cadence. Production uses the 60 s floor in
+    /// [`idle_save_interval`]; `LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS` can lower only that floor for a
+    /// test, while the ordinary persist interval and its 12x multiplier stay intact (#853, #1042).
+    /// Cost (guard R3): this method and both helpers use only fixed-size configuration reads and
+    /// Duration arithmetic; they allocate nothing, issue no queries, and walk no collections.
+    pub(super) fn idle_save_interval(&self) -> Duration {
+        let interval = self.cfg.position_persist_interval;
+        match self.cfg.test_idle_save_floor_ms {
+            Some(ms) => idle_save_interval_with_floor(interval, Duration::from_millis(ms)),
+            None => idle_save_interval(interval),
         }
     }
 
@@ -5816,10 +5851,22 @@ pub(super) mod tests {
             ("new version", replacing),
         ] {
             let mut s = slot(Some(live(&p, false, None)), Some(n));
-            hand_rebuild_to_build(&mut s, Some(handed.clone()));
+            hand_rebuild_to_build(
+                &mut s,
+                Some(handed.clone()),
+                RebuildReasons::one(RebuildReason::UntracedChange),
+            );
             assert!(
-                s.next.as_ref().is_some_and(|n| n.dirty.rebuild),
-                "{kind}: the build owes the rebuild"
+                s.next.as_ref().is_some_and(|n| {
+                    n.dirty.rebuild
+                        && n.dirty
+                            .rebuild_reasons
+                            .contains(RebuildReason::UntracedChange)
+                        && n.dirty
+                            .rebuild_reasons
+                            .contains(RebuildReason::InFlightHandoff)
+                }),
+                "{kind}: the build owes the rebuild and both typed reasons"
             );
             let slots = [s];
             assert_eq!(
@@ -5840,7 +5887,11 @@ pub(super) mod tests {
             Some(next(&p, pos("binlog.000002", 200), None)),
         );
         s.stale_since = Some(pos("binlog.000007", 700));
-        hand_rebuild_to_build(&mut s, Some(handed.clone()));
+        hand_rebuild_to_build(
+            &mut s,
+            Some(handed.clone()),
+            RebuildReasons::one(RebuildReason::UntracedChange),
+        );
         assert_eq!(s.stale_since, Some(handed));
     }
 

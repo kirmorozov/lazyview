@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::accumulate::UnitSet;
+use crate::accumulate::{RebuildReason, RebuildReasons, UnitSet};
 use crate::binlog::Position;
 use crate::metrics::{lock, unix_now};
 use crate::mv::Applied;
@@ -183,6 +183,9 @@ pub struct Work {
     pub source_queries: u64,
     pub lookup_queries: u64,
     pub rows: Rows,
+    /// Lock conflicts the target answered on the refresh's writes (a lock wait at its bound, a
+    /// deadlock) that a retry on the same connection won (#1005, `supervisor::Outcome::lock_conflicts`).
+    pub lock_conflicts: u64,
 }
 
 impl Work {
@@ -191,6 +194,7 @@ impl Work {
         self.source_queries += o.source_queries;
         self.lookup_queries += o.lookup_queries;
         self.rows.add(&o.rows);
+        self.lock_conflicts += o.lock_conflicts;
     }
 }
 
@@ -206,6 +210,9 @@ pub struct Flush {
     work: Work,
     builds: u64,
     whole: u64,
+    /// Typed causes of whole-view rebuilds that replaced a live version. A build with several
+    /// coalesced causes increments each reason once; `whole` remains the total build count.
+    rebuild_reasons: BTreeMap<RebuildReason, u64>,
     /// Whole-view refreshes that ran as a sweep (R-02, `src/engine/sweep.rs`): ONE per completed
     /// sweep, never per chunk (see [`Flush::swept`]). Deliberately separate from `whole`, which
     /// is the rebuild alarm (`assert_no_rebuilds`, `scripts/stats-check.sh`): a sweep is a
@@ -257,9 +264,24 @@ impl Flush {
     /// A build of the view started: `whole` when it replaces a live version (a whole-view
     /// refresh), else its first build.
     pub fn built(&mut self, whole: bool, reason: &'static str) {
+        self.built_with_reasons(whole, reason, RebuildReasons::default());
+    }
+
+    /// A build of the view started, with the typed reasons that led to it. The legacy `reason`
+    /// remains in `last_whole_view_refresh` for the existing soak ledger; the reason counter makes
+    /// the individual causes visible instead of forcing them into that one string.
+    pub fn built_with_reasons(
+        &mut self,
+        whole: bool,
+        reason: &'static str,
+        reasons: RebuildReasons,
+    ) {
         if whole {
             self.whole += 1;
             self.last_whole = Some((reason, unix_now()));
+            for reason in reasons.iter() {
+                *self.rebuild_reasons.entry(reason).or_default() += 1;
+            }
         } else {
             self.builds += 1;
         }
@@ -510,6 +532,7 @@ struct ViewStats {
     work: Work,
     builds: u64,
     whole: u64,
+    rebuild_reasons: BTreeMap<RebuildReason, u64>,
     sweeps: u64,
     sweep_chunks: u64,
     sweep_max_chunk_rows: u64,
@@ -572,6 +595,9 @@ impl ViewStats {
         self.work.add(&flush.work);
         self.builds += flush.builds;
         self.whole += flush.whole;
+        for (reason, count) in flush.rebuild_reasons {
+            *self.rebuild_reasons.entry(reason).or_default() += count;
+        }
         self.sweeps += flush.sweeps;
         self.sweep_chunks += flush.sweep_chunks;
         self.whole_reads += flush.whole_reads;
@@ -612,6 +638,11 @@ impl ViewStats {
             rows_deleted: r.deleted,
             rows_unchanged: r.unchanged,
             whole_view_refreshes: self.whole,
+            rebuild_reasons: self
+                .rebuild_reasons
+                .iter()
+                .map(|(reason, count)| (reason.as_str().to_string(), *count))
+                .collect(),
             whole_view_sweeps: self.sweeps,
             whole_view_reads: self.whole_reads,
             sweep_chunks: self.sweep_chunks,
@@ -620,6 +651,7 @@ impl ViewStats {
             builds: self.builds,
             source_queries: self.work.source_queries,
             lookup_queries: self.work.lookup_queries,
+            lock_conflicts_retried: self.work.lock_conflicts,
             flushes: self.refreshes,
             last_flush_unix: self.last_refresh_unix,
             refresh_failures: self.refresh_failures,
@@ -704,6 +736,8 @@ macro_rules! view_snapshot_fields {
                 series ("rows_unchanged", "View rows compared and found unchanged.", true);
             whole_view_refreshes: u64, json "whole_view_refreshes",
                 series ("whole_view_refreshes", "Rebuilds of the whole view that replaced a live version.", true);
+            /// Typed causes of those rebuilds, keyed by the stable reason code.
+            rebuild_reasons: BTreeMap<String, u64>, json "rebuild_reasons";
             /// Whole-view refreshes that walked the view a unit chunk at a time (R-02): one per
             /// sweep, never one per chunk. A sweep is a refresh, not a rebuild, so it is counted
             /// here and not in `whole_view_refreshes`, whose non-zero value on an incremental view
@@ -736,6 +770,13 @@ macro_rules! view_snapshot_fields {
                 series ("source_queries", "Source reads of the view's refreshes.", true);
             lookup_queries: u64, json "lookup_queries",
                 series ("lookup_queries", "Lookup queries of the view's refreshes.", true);
+            /// Lock conflicts the target answered on the view's writes — a lock wait that met
+            /// `LAZYVIEW_TARGET_LOCK_WAIT_MS` (MySQL 1205, PostgreSQL 55P03) or a deadlock (1213,
+            /// 40P01, 40001) — that the statement retry then won on the same connection (#1005).
+            /// Contention, not a fault: each is one INFO line at most (folded per minute); a write
+            /// whose retries are spent is the failed-write WARN instead and is not counted here.
+            lock_conflicts_retried: u64, json "lock_conflicts_retried",
+                series ("lock_conflicts_retried", "Lock conflicts the target answered on the view's writes (a lock wait at its bound, a deadlock) that a retry on the same connection won.", true);
             /// Refreshes of the view (flushes that refreshed it).
             flushes: u64, json "flushes",
                 series ("flushes", "Refreshes of the view.", true);
@@ -930,6 +971,22 @@ impl Snapshot {
                 );
             }
         }
+        let _ = writeln!(
+            out,
+            "# HELP lazyview_view_rebuild_reason_total Whole-view rebuilds that replaced a live version, by typed reason.\n# TYPE lazyview_view_rebuild_reason_total counter"
+        );
+        for (view, s) in &self.views {
+            for reason in RebuildReason::ALL {
+                let count = s.rebuild_reasons.get(reason.as_str()).copied().unwrap_or(0);
+                let _ = writeln!(
+                    out,
+                    "lazyview_view_rebuild_reason_total{{view=\"{}\",reason=\"{}\"}} {}",
+                    escape(view),
+                    reason.as_str(),
+                    count
+                );
+            }
+        }
     }
 }
 
@@ -958,7 +1015,7 @@ impl Default for Registry {
 
 impl Registry {
     /// Swaps in the aggregator's latest snapshot.
-    fn publish(&self, s: Snapshot) {
+    pub(crate) fn publish(&self, s: Snapshot) {
         *lock(&self.published) = Arc::new(s);
     }
 

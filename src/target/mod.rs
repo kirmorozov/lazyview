@@ -7,13 +7,17 @@
 use anyhow::{bail, Result};
 use mysql_async::Value;
 
-use crate::accumulate::{UnitChunk, UnitKind};
+use crate::accumulate::{UnitChunk, UnitKind, UnitSet};
 use crate::analyze::quote_ident as q;
 use crate::analyze::Presence;
 use crate::datum::Datum;
 use crate::metrics::Metrics;
 use crate::mv::{Layout, MvCol, Upsert, WriteOpts};
 use crate::supervisor::{Timeout, CONNECT_TIMEOUT};
+
+/// One bounded batch of materialized units. The target hands each batch to the caller and drops
+/// its driver rows before asking for the next one; no whole result is returned to the caller.
+pub(crate) type MaterializedSink<'a> = dyn FnMut(UnitSet) -> Result<()> + Send + 'a;
 
 pub(crate) mod decls;
 pub mod mysql;
@@ -393,6 +397,85 @@ pub(crate) async fn while_answering<T>(
     crate::supervisor::while_answering(every, CONNECT_TIMEOUT, probe, fut).await
 }
 
+/// One column read back from a target catalog during resume. MySQL also carries the metadata that
+/// distinguishes the server's generated invisible primary key from a user column with the same name
+/// and type; PostgreSQL leaves those fields empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TableColumn {
+    pub(crate) name: String,
+    pub(crate) column_type: String,
+    pub(crate) extra: String,
+    pub(crate) primary: bool,
+    /// The number of columns in the table's PRIMARY index. A generated key is the only part.
+    pub(crate) primary_parts: i64,
+}
+
+impl TableColumn {
+    pub(crate) fn new(name: String, column_type: String) -> Self {
+        Self {
+            name,
+            column_type,
+            extra: String::new(),
+            primary: false,
+            primary_parts: 0,
+        }
+    }
+}
+
+/// The column facts used by the family resume checks. The tuple implementation keeps the pure
+/// comparison tests independent of MySQL's catalog-only metadata.
+pub(crate) trait ColumnInfo {
+    fn name(&self) -> &str;
+    fn column_type(&self) -> &str;
+    fn extra(&self) -> &str {
+        ""
+    }
+    fn primary(&self) -> bool {
+        false
+    }
+    fn primary_parts(&self) -> i64 {
+        0
+    }
+}
+
+impl ColumnInfo for TableColumn {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn column_type(&self) -> &str {
+        &self.column_type
+    }
+
+    fn extra(&self) -> &str {
+        &self.extra
+    }
+
+    fn primary(&self) -> bool {
+        self.primary
+    }
+
+    fn primary_parts(&self) -> i64 {
+        self.primary_parts
+    }
+}
+
+impl ColumnInfo for (String, String) {
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn column_type(&self) -> &str {
+        &self.1
+    }
+}
+
+impl PartialEq<(String, String)> for TableColumn {
+    fn eq(&self, other: &(String, String)) -> bool {
+        self.name == other.0 && self.column_type == other.1
+    }
+}
+
 /// A target connection. One variant per family: no trait object, no allocation, and the
 /// family is chosen here, once, not per statement below this point.
 pub enum Conn {
@@ -422,13 +505,14 @@ impl Conn {
         }
     }
 
-    /// Visible + invisible column names and types of an existing table (the resume check),
-    /// dispatched by family: a PostgreSQL target reads its own catalog on its own connection.
+    /// Visible + invisible column names, types and MySQL key metadata of an existing table (the
+    /// resume check), dispatched by family: a PostgreSQL target reads its own catalog on its own
+    /// connection.
     pub(crate) async fn table_columns(
         &mut self,
         schema: &str,
         name: &str,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<TableColumn>> {
         match self {
             Conn::Mysql(c) => mysql::table_columns(c, schema, name).await,
             Conn::Postgres(c) => c.table_columns(schema, name).await,
@@ -465,20 +549,30 @@ impl Conn {
 
     /// The lookup paths' read of a materialized table (M-02's fourth arm): `SELECT DISTINCT`
     /// over the layout's unit columns, filtered by [`MvFilter`], as the values `crate::mv`
-    /// compares. Dispatched once per statement; each family renders its own SQL, so the MySQL
-    /// quoting of a plan's own predicate never reaches a PostgreSQL target. One statement per
-    /// chunk of the lookup, never per row, and the allocation is the statement's own (the SQL
-    /// text and the rows): the same the MySQL arm already paid before this dispatch existed.
+    /// compares. Each family renders its own SQL, so the MySQL quoting of a plan's own predicate
+    /// never reaches a PostgreSQL target. The target hands at most `batch` units to `sink` at a
+    /// time and returns the number of driver rows answered; `metrics` counts the statements it
+    /// actually answered. Neither family retains a whole result for the caller.
+    #[allow(clippy::too_many_arguments)] // read_materialized: the batch, metrics and sink are its explicit inputs.
     pub(crate) async fn read_materialized(
         &mut self,
         schema: &str,
         table: &str,
         layout: &Layout,
         filter: MvFilter<'_>,
-    ) -> Result<Vec<Vec<Value>>> {
+        batch: usize,
+        metrics: &Metrics,
+        sink: &mut MaterializedSink<'_>,
+    ) -> Result<usize> {
         match self {
-            Conn::Mysql(c) => mysql::read_materialized(c, schema, table, layout, filter).await,
-            Conn::Postgres(c) => c.read_materialized(schema, table, layout, filter).await,
+            Conn::Mysql(c) => {
+                mysql::read_materialized(c, schema, table, layout, filter, batch, metrics, sink)
+                    .await
+            }
+            Conn::Postgres(c) => {
+                c.read_materialized(schema, table, layout, filter, batch, metrics, sink)
+                    .await
+            }
         }
     }
 
@@ -640,12 +734,55 @@ pub(crate) fn create_table_sql(
     }
 }
 
-/// Whether an existing table's columns are the layout's.
-pub(crate) fn layout_matches(kind: Kind, layout: &Layout, existing: &[(String, String)]) -> bool {
+/// What a view's definition can do to give its table a key (owner ruling of 2026-12-22): the
+/// advice of the WARN every view without one gets, and of a refusal ([`KeyRefused`]).
+pub(crate) const HOW_TO_KEY: &str = "select the source key of a single keyed table, or GROUP BY \
+     / DISTINCT the columns its rows are unique by; it may then also declare that key (PRIMARY KEY)";
+
+/// Whether the layout gives the view's table a PRIMARY KEY of its own: the key the view derives (a
+/// unit made of its source keys, its GROUP BY, its DISTINCT) or declares, as [`unit_index`] renders
+/// it. The answer is the view's, not one target's: every target of a view shares the layout's key
+/// budget and with it the widths [`unit_index`] reads (`KeyPlan::part`).
+pub(crate) fn has_primary_key(layout: &Layout) -> bool {
+    let plan = KeyPlan::for_layout(layout, Kind::from_key_budget(layout.key_budget));
+    matches!(unit_index(layout, &plan), Some((true, _)))
+}
+
+/// A view whose table has no primary key of its own, refused on a target that requires one and
+/// cannot add its own (#570, #945, owner ruling of 2026-12-22): the message names the view, the
+/// setting and the fix. The view is not built on that target, and the engine does not try again
+/// until the definition changes or a rebuild is asked for: what is missing is the operator's to
+/// give, so a retry would only repeat the same refusal (owner 2026-12-04: a user mistake is one
+/// ERROR line, and lazyview carries on).
+#[derive(Debug)]
+pub(crate) struct KeyRefused(pub(crate) String);
+
+impl std::fmt::Display for KeyRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeyRefused {}
+
+/// Whether `e` is (or carries, under context) a [`KeyRefused`].
+pub(crate) fn is_key_refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<KeyRefused>().is_some())
+}
+
+/// Whether an existing table's columns are the layout's. MySQL's catalog rows carry the metadata
+/// needed to recognize its generated invisible key; the tuple form is useful to the pure tests.
+pub(crate) fn layout_matches<C: ColumnInfo>(kind: Kind, layout: &Layout, existing: &[C]) -> bool {
     match kind {
         Kind::Mysql => mysql::layout_matches(layout, existing),
         Kind::Postgres => postgres::layout_matches(layout, existing),
     }
+}
+
+/// Fold one decoded materialized row into the lookup's unit set. The row is consumed immediately;
+/// no second row-vector collection is needed by either target family.
+pub(crate) fn insert_materialized_row(out: &mut UnitSet, row: Vec<Value>) {
+    out.insert(row.into_iter().map(Datum::from_value).collect());
 }
 
 /// The lookup paths read a materialized table for the units its rows hold: a chunk of a lineage

@@ -1,6 +1,7 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, KeySet, UnitSet, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, KeySet, RebuildReason,
+    UnitSet, ViewDirty,
 };
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, ImageMap, ImageRead, Item, Position};
@@ -658,11 +659,19 @@ impl Engine {
             // taken anyway, so naming it costs a `&'static str`.
             let mut held_back: Option<&'static str> = None;
             let mut held_back_pair: Option<String> = None;
+            // The schema bound is checked before rendering or cloning; the refusal handler reuses
+            // the text rendered here for this session.
             let mut gtid = if self.gtid_seed_hiw.is_some() {
                 held_back = Some("the seeding read's high-water mark is not consumed through yet");
                 None
             } else {
-                self.executed_gtid_text()
+                match self.executed_gtid_text_for_stream() {
+                    Ok(text) => text,
+                    Err(why) => {
+                        held_back = Some(why);
+                        None
+                    }
+                }
             };
             if gtid.is_none() && held_back.is_none() {
                 held_back = if self.gtid_seed_unproven {
@@ -690,14 +699,15 @@ impl Engine {
                     } else {
                         "the server's purged set could not be read"
                     };
-                    held_back = Some(why);
-                    gtid = None;
                     // Known, not guessed: the same end as a refused dump, reached without asking.
                     if read_ok && !self.foreign_start {
-                        if let Err(e) = self.leave_set_for_position(why).await {
+                        let set = gtid.as_deref().unwrap_or_default();
+                        if let Err(e) = self.leave_set_for_position(why, set).await {
                             debug!("the consumed set could not be read again yet: {e:#}");
                         }
                     }
+                    held_back = Some(why);
+                    gtid = None;
                 }
             } else if gtid.is_some() && self.xa_gap_no_gtid_dump {
                 held_back = Some("an XA commit arrived without its prepared transaction");
@@ -716,7 +726,12 @@ impl Engine {
             // asks the two questions and holds no product test of its own. (Cost note:
             // the same one status read per connect attempt as the purged check above, on the
             // connect path only, and only for the flavor whose answer needs it.)
-            if gtid.is_some() && self.flavor.dump_anchor_needs_state() {
+            // Not for an adopted cursor (`foreign_start`, #568): its file and position name a place
+            // in another server's binlog, so here the file/pos dump is no resume at all (a file
+            // this server lacks, or an offset that is no event boundary in its own: `ERROR 1236`).
+            // The set is the only anchor such a cursor has; a refusal of it is the clean stop of
+            // `on_missing_binlog`, naming the pair.
+            if gtid.is_some() && !self.foreign_start && self.flavor.dump_anchor_needs_state() {
                 let unnamed = match self.stream_role().gtid_state().await {
                     Ok(st) => self.flavor.dump_anchor_gap(
                         st.binlog_state.as_deref().unwrap_or(""),
@@ -807,8 +822,15 @@ impl Engine {
                         break 'reconnect;
                     }
                     if Self::binlog_unusable(&e) {
-                        self.on_missing_binlog(&e).await?;
+                        self.on_missing_binlog(&e, gtid.as_deref().unwrap_or_default())
+                            .await?;
                         pos = self.boundary.to_position();
+                        // A refused connect is a new session, not a tight retry loop: use the same
+                        // connect-cap wait as the other failed connects before the next attempt.
+                        tokio::select! {
+                            _ = tokio::time::sleep(supervisor::Policy::CONNECT.cap) => {}
+                            _ = shutdown.changed() => if *shutdown.borrow() { break 'reconnect; },
+                        }
                         continue 'reconnect;
                     }
                     if binlog::is_duplicate_server_id(&e) && self.reroll_server_id() {
@@ -975,9 +997,10 @@ impl Engine {
                             if source::is_undecodable(&e) {
                                 // A-02, the owner's ruling: an event the decoder cannot map is a
                                 // bug and the process exits rather than skip it, so this line is
-                                // the whole record the operator needs — kind, table and position
-                                // are in the message (`source::Undecodable`'s own words) — and the
-                                // restart loop is what the alert of the observability plan reads.
+                                // the whole record the operator needs — kind, table, position and
+                                // typed metadata, plus lazyview's own refusal reason and remediation
+                                // when it has one — and the restart loop is what the alert of the
+                                // observability plan reads.
                                 Metrics::add(&self.metrics.events_undecodable, 1);
                                 error!("binlog reader: {e:#}");
                             } else {
@@ -1003,7 +1026,8 @@ impl Engine {
                     }
                     Some(Err(e)) => {
                         if Self::binlog_unusable(&e) {
-                            self.on_missing_binlog(&e).await?;
+                            self.on_missing_binlog(&e, gtid.as_deref().unwrap_or_default())
+                                .await?;
                         } else if binlog::is_duplicate_server_id(&e) {
                             self.reroll_server_id();
                         } else if source::is_undecodable(&e) {
@@ -1147,7 +1171,8 @@ impl Engine {
                         stuck_streak = stuck_streak.saturating_add(1);
                     } else {
                         // Named once per position: another round at the same place says nothing
-                        // new, and the counter is what grows. The decoder's own words ride along:
+                        // new, and the counter is what grows. Typed event metadata and, when
+                        // lazyview authored the refusal, its reason and remediation ride along:
                         // the position alone does not tell an operator what to do, and what the
                         // refused event says (a server switch to turn off, a build to replace) is
                         // said once here instead of once per round of the backoff. `read_to` keeps
@@ -1351,8 +1376,8 @@ impl Engine {
     /// point of its own on the server that wrote it, so the stream goes on from there. The set does
     /// not: between what it names and the boundary it has a hole that nothing fills any more, every
     /// later dump anchored on it would be refused again, and so would a resume on another server.
-    async fn leave_set_for_position(&mut self, why: &str) -> Result<()> {
-        let set = self.executed_gtid_text().unwrap_or_default();
+    /// `set` is the text already rendered for this session; the cache is not asked again.
+    async fn leave_set_for_position(&mut self, why: &str, set: &str) -> Result<()> {
         self.reseed_executed().await?;
         self.boundary = Cursor::from_position(self.flavor, &self.boundary.to_position());
         warn!(
@@ -1369,7 +1394,24 @@ impl Engine {
     /// that drops them on its own ([`SourceCaps::cursor_purgeable`]) this is an expected event and
     /// `LAZYVIEW_ON_MISSING_BINLOG` decides what it costs; on one that does not, nothing policy-wise
     /// explains it and only a fail is honest.
-    pub(super) async fn on_missing_binlog(&mut self, e: &anyhow::Error) -> Result<()> {
+    ///
+    /// Cost (guard R3), adopted-cursor arm: once per missing-binlog refusal, event-driven rather
+    /// than per event or row. On this refusal path the session start renders once only when the set
+    /// changed and clones once; `session_set` reuses that text, so the handler adds zero renders
+    /// and zero clones. An allocation-free length check rejects an over-bound set before either.
+    /// Tokens rendered and bytes cloned are counted at 1x/10x. `set_refused` then calls
+    /// `dump_state_unnamed`, which scans every saved token and every node-state token once,
+    /// O(T_saved + D_node). `node_state` has one token per GTID domain-server pair reported by the
+    /// server, a server-configuration bound rather than a data bound. The scan allocates one
+    /// `String` per successfully parsed domain token plus the saved `HashSet` and its storage;
+    /// duplicate tokens can allocate transient strings. The saved cursor is schema-bounded by
+    /// `MAX_CURSOR_BYTES`; oversized in-memory sets are refused before this scan. There is no
+    /// interval merging, vector, or sort.
+    pub(super) async fn on_missing_binlog(
+        &mut self,
+        e: &anyhow::Error,
+        session_set: &str,
+    ) -> Result<()> {
         if !self.caps.cursor_purgeable {
             bail!(
                 "resume point {} is no longer served by a source that does not lose them: {e:#}",
@@ -1380,10 +1422,29 @@ impl Engine {
         // one try, on the server whose coordinates it is in. The next dump is not anchored on a set
         // (the seed's mark), so a position that is gone too comes back here and meets the policy.
         if self.stream_by_gtid && !self.foreign_start {
-            return self.leave_set_for_position(&format!("{e:#}")).await;
+            return self
+                .leave_set_for_position(&format!("{e:#}"), session_set)
+                .await;
         }
+        // #568: an adopted cursor's dump was anchored on its set, the only anchor it has here (its
+        // file and position name a place in another server's binlog), and this server refused it.
+        // The stop names the pair the server's state carries and the set never saw. Nothing is
+        // marked unusable: the saved file was never this server's to lose, and the right server
+        // back resumes — the start's own refusal (`Adopted::Refused`), met by the stream.
+        let refused = if self.stream_by_gtid && self.foreign_start {
+            Some(self.set_refused(session_set, e).await)
+        } else {
+            None
+        };
         match self.cfg.on_missing_binlog {
             MissingBinlog::Fail => {
+                if let Some(refused) = refused {
+                    bail!(
+                        "binlog position {} was written by another server: {refused}; set \
+                         LAZYVIEW_ON_MISSING_BINLOG=rebuild or LAZYVIEW_START_MODE=rebuild",
+                        self.boundary
+                    );
+                }
                 let msg = format!(
                     "binlog position {} is no longer available: {e:#}",
                     self.boundary
@@ -1396,10 +1457,17 @@ impl Engine {
                 Err(anyhow!(msg))
             }
             MissingBinlog::Rebuild => {
-                warn!(
-                    "binlog position {} purged; rebuilding all views",
-                    self.boundary
-                );
+                match &refused {
+                    Some(refused) => warn!(
+                        "binlog position {} was written by another server: {refused}; rebuilding \
+                         all views",
+                        self.boundary
+                    ),
+                    None => warn!(
+                        "binlog position {} purged; rebuilding all views",
+                        self.boundary
+                    ),
+                }
                 // #577, the runtime twin of the start arm (`startup.rs`'s `MissingBinlog::Rebuild`):
                 // the boundary is the coordinate the dump is opened at, so it belongs to the server
                 // the dump runs on and is asked there. `src` is the query role, which
@@ -1412,6 +1480,8 @@ impl Engine {
                     self.flavor,
                     &self.stream_role().current_position().await?,
                 );
+                // The boundary is this server's own position now: nothing adopted is left (#568).
+                self.foreign_start = false;
                 // A rebuild anchors at the snapshot: the consumed set restarts from there
                 // (resuming by an older set would claim transactions the rebuild covers). The
                 // seed is the state this server reports now — read after the new boundary —
@@ -1431,7 +1501,7 @@ impl Engine {
                 self.set_pending = true;
                 let ids: Vec<u64> = self.slots.iter().map(|s| s.def_id).collect();
                 for id in ids {
-                    self.schedule_replan(id, false, false);
+                    self.schedule_replan(id, false, false, RebuildReason::BinlogPurged);
                 }
                 Ok(())
             }
@@ -2131,7 +2201,12 @@ impl Engine {
                             && !self.replan.contains_key(&id)
                         {
                             warn!(table = %key.1, "table definition differs from the view's plan; re-planning");
-                            self.schedule_replan(id, true, false);
+                            self.schedule_replan(
+                                id,
+                                true,
+                                false,
+                                RebuildReason::SourceSchemaChange,
+                            );
                         }
                         if self.dedup.replacing(id) {
                             let prefix = self.core_hold_prefix(id);
@@ -2157,7 +2232,14 @@ impl Engine {
                                         .and_then(|sl| sl.live.as_mut())
                                         .filter(|l| !l.frozen)
                                     {
-                                        l.dirty.rebuild = true;
+                                        // Cost (guard R3): the enclosing TABLE_MAP path has its
+                                        // cached/current-column check (at most one catalog query on
+                                        // a miss), an O(V) plan-time slot search, and prefix checks
+                                        // bounded by the registered plan lists. This arm adds O(1)
+                                        // reason marking (Copy enum + u64 bit OR), with no allocation,
+                                        // query, or collection walk for the sidecar; at most one
+                                        // Position clone is made when `since` is first set.
+                                        l.dirty.mark_rebuild(RebuildReason::ShapeStaleReplacement);
                                         if l.since.is_none() {
                                             let b = self.boundary.to_position();
                                             l.since = Some(b);
@@ -2195,7 +2277,15 @@ impl Engine {
                                             .and_then(|sl| sl.live.as_mut())
                                             .filter(|l| !l.frozen)
                                         {
-                                            l.dirty.rebuild = true;
+                                            // Cost (guard R3): the enclosing TABLE_MAP path has its
+                                            // cached/current-column check (at most one catalog query
+                                            // on a miss), an O(V) plan-time slot search, and prefix
+                                            // checks bounded by the registered plan lists. This arm
+                                            // adds O(1) reason marking (Copy enum + u64 bit OR), with
+                                            // no allocation, query, or collection walk for the sidecar;
+                                            // at most one Position clone is made when `since` is set.
+                                            l.dirty
+                                                .mark_rebuild(RebuildReason::ShapeStaleReplacement);
                                             if l.since.is_none() {
                                                 let b = self.boundary.to_position();
                                                 l.since = Some(b);
@@ -2943,9 +3033,11 @@ impl Engine {
     pub(super) fn end_txn(&mut self, pos: Position) -> Cursor {
         self.in_txn = false;
         // The commit arrived: the whole transaction was read (the stream is sequential), so
-        // its number joins the consumed set — once per transaction, the in-place fast path of
-        // `mysql::merge_interval`, allocation only for a first-time source id (ruling 6). An
-        // XA transaction's prepared body waits in its `XaTxn` until it is resolved instead.
+        // its number joins the consumed set — once per transaction. A known source id costs
+        // O(log K) borrowed lookup + O(log I) search + O(1) merge in `mysql::merge_interval`; the
+        // tail moves in place, O(I), only when a gap opens (`Vec::insert`) or closes. Only a vacant
+        // id allocates its key and first interval vector, apart from capacity growth (ruling 6).
+        // An XA transaction's prepared body waits in its `XaTxn` until it is resolved instead.
         if let Some(g) = self.pending_gtid.take() {
             if self.in_xa_txn {
                 if let Some((_, xa)) = self.xa_current.as_mut() {
@@ -2964,13 +3056,15 @@ impl Engine {
         std::mem::replace(&mut self.boundary, next)
     }
 
-    /// `g` joins the consumed set (the in-place fast path of `mysql::merge_interval`; ruling 6).
+    /// `g` joins the consumed set. A known key costs O(log K) borrowed lookup + O(log I) search +
+    /// O(1) merge; the tail moves in place, O(I), only when a gap opens (`Vec::insert`) or closes.
+    /// No vector rebuild or key allocation; only a vacant key allocates, apart from capacity growth
+    /// (ruling 6).
     pub(super) fn consume_gtid(&mut self, g: &str) {
-        if source::merge_gtid(self.flavor, &mut self.executed, g) {
-            // The set grew: both render caches are stale (flags only — the render itself waits for
-            // a save or a fence to ask, never the event path; see [`ExecutedRenders`]).
-            self.executed_renders.changed();
-        }
+        // The set grows and both render caches go stale (flags only — the render itself waits for
+        // a save or a fence to ask, never the event path; see [`ExecutedRenders::merge`]).
+        self.executed_renders
+            .merge(self.flavor, &mut self.executed, g);
     }
 
     /// C-01 (#7): a rows event whose image cannot be read at all (its width matches no
@@ -3348,11 +3442,20 @@ impl Engine {
     }
 
     /// Routes that need no row image: any row marks the version stale.
+    ///
+    /// Cost (guard R3): one pass over the plan-time route slice, visiting only `Any` routes;
+    /// `version_of` is one slot index and Option read. Each incremental route pays O(1) reason
+    /// marking (Copy enum + u64 bit OR), with no allocation, query, or collection walk for the
+    /// sidecar. `since.clone()` allocates only when that version has no position yet, at most one
+    /// Position per visited route; no buffered collection is walked and no SQL is issued here.
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
         for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
             if let Some((plan, d, s)) = self.version_of(*r) {
                 if plan.is_incremental() {
-                    d.rebuild = true;
+                    // Cost (guard R3): this site is O(1) for the reason itself (Copy enum + u64
+                    // bit OR), with zero allocation, query, or collection walk; the route/position
+                    // bounds in the function cost note apply unchanged.
+                    d.mark_rebuild(RebuildReason::UntracedChange);
                 } else {
                     d.all = true;
                 }
@@ -3364,6 +3467,13 @@ impl Engine {
 
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
     /// where a replay re-reads the row (the start of its transaction).
+    ///
+    /// Cost (guard R3): one `Vec<bool>` of `route.len()` is built per call (the plan-fixed route
+    /// bound), then each row visits each route once; `version_of` is O(1), and feed-specific work
+    /// and row/key allocations are bounded by the accumulate cost notes for the current row and
+    /// plan lists. No SQL query is issued here. A position clone allocates only when a version
+    /// first records a change; no scheduled-replan or other buffered collection is walked by this
+    /// wrapper.
     pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         route: &[RouteT],
@@ -3406,7 +3516,11 @@ impl Engine {
                         if !blind[ri] {
                             feed_cascade_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            dirty.rebuild = true;
+                            // Cost (guard R3): the blind branch adds O(1) reason marking (Copy
+                            // enum + u64 bit OR), with zero allocation, query, or collection walk
+                            // for the sidecar. The enclosing route/row bounds above and the one
+                            // Position clone when first recorded apply unchanged.
+                            dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         }
@@ -3415,7 +3529,11 @@ impl Engine {
                         if !blind[ri] {
                             feed_map_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            dirty.rebuild = true;
+                            // Cost (guard R3): the blind branch adds O(1) reason marking (Copy
+                            // enum + u64 bit OR), with zero allocation, query, or collection walk
+                            // for the sidecar. The enclosing route/row bounds above and the one
+                            // Position clone when first recorded apply unchanged.
+                            dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         }
@@ -3749,6 +3867,12 @@ impl Engine {
     /// `RouteT` fan-out of live Dedup-route versions (same per-row work, no image kept). `origin`: the replay
     /// position of rows kept until now (an XA transaction's, at its XA COMMIT); `count`: no `RouteT` counted
     /// them in `rows_seen`.
+    ///
+    /// Cost (guard R3): per row, one core `row`/`row_at` call and one counter increment; the core's
+    /// own row/kept collections are bounded by its target plan and pending-row budget, not by this
+    /// wrapper. `core_events` runs once per feed call over the events that core produced, with O(1)
+    /// definition/slot lookups per Unknown event and the reason marking below. No SQL query is
+    /// issued by `feed_core` itself, and no scheduled-replan collection is walked.
     pub(super) fn feed_core<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         s: &crate::dedup::Source,
@@ -3855,6 +3979,12 @@ impl Engine {
     /// be reported yet: no cascade plan reaches the core (D-6T-cascades), the host's
     /// `CoreEvent::CascadeGap` handling lives in `tmp/out/lvs-step6/6t/cg-core-partial.patch`
     /// until cascade-gap-core moves map cascades onto the core.
+    ///
+    /// Cost (guard R3): once per feed call, one pass over the core's event list. Each Unknown event
+    /// does O(1) definition/slot lookups and at most one String clone for its log name; the changed
+    /// reason marking is O(1) (Copy enum + u64 bit OR), with no allocation, query, or collection
+    /// walk for the sidecar. The event bound is the core events produced by that feed, not the
+    /// number of scheduled re-plans.
     pub(super) fn core_events(&mut self) {
         for ev in self.dedup.core.events() {
             // lazyview does not stage XA in the core (F7); other events have no host action.
@@ -3875,7 +4005,10 @@ impl Engine {
                     continue;
                 };
                 if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
-                    l.dirty.rebuild = true;
+                    // Cost (guard R3): this site is O(1) for the reason itself (Copy enum + u64
+                    // bit OR), with zero allocation, query, or collection walk; the Unknown-event
+                    // lookup/name bounds in the function cost note apply unchanged.
+                    l.dirty.mark_rebuild(RebuildReason::CoreUnknown);
                     if l.since.is_none() {
                         let b = self.boundary.to_position();
                         l.since = Some(b);

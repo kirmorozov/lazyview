@@ -678,7 +678,10 @@ fn transaction_payload_positions() {
     let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
     t.map_event(payload(900, 120, 20)).unwrap();
     let err = t.map_event(xid(1000)).unwrap_err();
-    assert!(err.to_string().contains("not expanded"), "{err}");
+    let m = err.to_string();
+    assert!(m.contains("not expanded"), "{m}");
+    assert!(m.contains(&format!("event type {}", ty::XID)), "{m}");
+    assert!(m.contains("event size"), "{m}");
 }
 
 #[test]
@@ -707,7 +710,10 @@ fn rotation_and_table_map_retention() {
     t.map_event(rotate(4, "binlog.000003", 350, false, false))
         .unwrap();
     let err = t.decoded_rows(3, &rows).unwrap_err();
-    assert!(err.to_string().contains("no TABLE_MAP"), "{err}");
+    let m = err.to_string();
+    assert!(m.contains("no TABLE_MAP"), "{m}");
+    assert!(m.contains("table id 3"), "{m}");
+    assert!(m.contains("event size"), "{m}");
     // Heartbeats do not move the position.
     assert!(matches!(
         t.map_event(ev(ty::HEARTBEAT, 9999, b"binlog.000003"))
@@ -781,7 +787,10 @@ fn unsupported_and_ignored_events() {
     let mut t = Tracker::new(Flavor::MariaDb, &pos("mariadb-bin.000001", 4));
     for et in 165..=171u8 {
         let err = t.map_event(ev(et, 100, &[0; 8])).unwrap_err();
-        assert!(err.to_string().contains("log_bin_compress"), "{err}");
+        let m = err.to_string();
+        assert!(m.contains("log_bin_compress"), "{m}");
+        assert!(m.contains(&format!("event type {et}")), "{m}");
+        assert!(m.contains("event size"), "{m}");
     }
     for et in [160u8, 161, 163, 164] {
         assert!(
@@ -875,13 +884,19 @@ fn mariadb_partial_rows_reassembled() {
     }
     // A fragment that does not continue a rows event, and a length that does not add up.
     let err = t.map_event(partial_rows(3, 2, None, &[0; 4])).unwrap_err();
-    assert!(err.to_string().contains("does not continue"), "{err}");
+    let m = err.to_string();
+    assert!(m.contains("does not continue"), "{m}");
+    assert!(m.contains("event type"), "{m}");
+    assert!(m.contains("event size"), "{m}");
     t.map_event(partial_rows(2, 1, Some(100), &inner[..10]))
         .unwrap();
     let err = t
         .map_event(partial_rows(2, 2, None, &inner[10..]))
         .unwrap_err();
-    assert!(err.to_string().contains("the rows event has 100"), "{err}");
+    let m = err.to_string();
+    assert!(m.contains("the rows event has 100"), "{m}");
+    assert!(m.contains("event type"), "{m}");
+    assert!(m.contains("event size"), "{m}");
 }
 
 #[test]
@@ -1233,6 +1248,90 @@ fn gtid_dump_sids_wire_shape() {
 
 // ---- A-02: an event this build cannot decode is tagged, and is not a network fault
 
+/// Capture the operator line and the DEBUG chain emitted while an event is refused. The subscriber
+/// is thread-local, so this does not change the test harness's global logging filter.
+fn capture_refusal_logs(f: impl FnOnce()) -> String {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<Mutex<String>>);
+
+    impl Write for LogLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let cap = LogLines::default();
+    let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer({
+            let cap = cap.clone();
+            move || cap.clone()
+        })
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    let log = cap.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    log
+}
+
+#[test]
+fn decode_tag_keeps_lazyview_refusal_in_warn_and_debug_chain() {
+    let t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    let log = capture_refusal_logs(|| {
+        let err = t.decoded_rows(7, &write_rows(240, 7, 1)).unwrap_err();
+        tracing::warn!("binlog reader: {err:#}");
+    });
+    let warn = log
+        .lines()
+        .find(|line| line.contains("WARN") && line.contains("binlog reader:"))
+        .unwrap_or_else(|| panic!("no WARN line in {log}"));
+    assert!(warn.contains("no TABLE_MAP seen for table id 7"), "{warn}");
+    assert!(
+        log.lines().any(|line| {
+            line.contains("DEBUG") && line.contains("binlog rows event decode failed")
+        }),
+        "{log}"
+    );
+}
+
+#[test]
+fn map_tag_keeps_lazyview_refusal_in_warn_and_debug_chain() {
+    let mut t = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+    let et = ty::PRE_GA_WRITE_ROWS;
+    let log = capture_refusal_logs(|| {
+        let err = t.map_event(ev(et, 240, &[0; 8])).unwrap_err();
+        tracing::warn!("binlog event cannot be decoded: {err:#}");
+    });
+    let warn = log
+        .lines()
+        .find(|line| line.contains("WARN") && line.contains("binlog event cannot be decoded"))
+        .unwrap_or_else(|| panic!("no WARN line in {log}"));
+    assert!(
+        warn.contains(&format!("unsupported pre-GA rows event (type {et})")),
+        "{warn}"
+    );
+    assert!(
+        warn.contains("replace lazyview with a build that supports pre-GA rows events"),
+        "{warn}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| { line.contains("DEBUG") && line.contains("binlog event mapping failed") }),
+        "{log}"
+    );
+}
+
 /// The family the review names: a rows event whose `TABLE_MAP` was never seen. The error has to
 /// name the kind, the table and the position (the owner's ruling of 2026-11-16 keeps this fatal,
 /// so the one ERROR line is the whole record), and it must classify as undecodable rather than
@@ -1257,6 +1356,8 @@ fn undecodable_rows_event_names_kind_table_position() {
     assert!(m.contains("table id 7"), "{m}");
     assert!(m.contains("binlog.000001:240"), "{m}");
     assert!(m.contains("no TABLE_MAP"), "{m}");
+    assert!(m.contains("event type"), "{m}");
+    assert!(m.contains("event size"), "{m}");
 }
 
 /// With a `TABLE_MAP` seen, the line names the table rather than an id an operator cannot read,
@@ -1273,6 +1374,7 @@ fn undecodable_rows_event_names_the_table() {
     let m = format!("{err:#}");
     assert!(m.contains("table `shop`.`items`"), "{m}");
     assert!(m.contains("binlog.000001:320"), "{m}");
+    assert!(m.contains("table id 9"), "{m}");
     assert!(m.contains("not 9"), "{m}");
 }
 
@@ -1297,6 +1399,8 @@ fn undecodable_map_failure_names_kind_and_position() {
         "{m}"
     );
     assert!(m.contains("log_bin_compress"), "{m}");
+    assert!(m.contains("event type"), "{m}");
+    assert!(m.contains("event size"), "{m}");
 }
 
 /// The other half of the rule: nothing that means "the source went away" may read as undecodable,

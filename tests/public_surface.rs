@@ -25,11 +25,14 @@
 //! | [`lazyview::source::render_set`] | writes the resumed set back to the status row |
 //! | [`lazyview::source::mysql::GtidSet`] | the type of the host's resumed-set field |
 //! | [`lazyview::source::mysql::gtid_missing`] | what `/status` reports: the set one side is still missing |
-//! | [`lazyview::source::Undecodable::tag`] | its `undecodable` unit test builds the crate's own log tag to assert what gets logged |
+//! | [`lazyview::source::Undecodable::tag`] | its `undecodable` unit test builds the crate's own log tag to assert what gets logged; the reader uses `tag_with_metadata` |
 //!
-//! `Undecodable::tag` is the one of the seven that is not `testkit`-only: the crate's own reader
-//! calls it (`src/binlog/stream.rs`) on every event it cannot decode, so it is product code with a
-//! test caller, not a test helper.
+//! `Undecodable::tag` is the one of the seven that is not `testkit`-only: lazywf builds it to
+//! assert what the engine logs. The crate's own reader uses `tag_with_metadata` on every event it
+//! cannot decode (`src/binlog/stream.rs`); both entry points are product API, not test helpers.
+//! Lazyview's own refusals use the additive `DecodeRefusal` type: its fixed reason and optional
+//! action survive downcasting, while arbitrary third-party error text does not. `tag` keeps its
+//! original signature; `tag_with_metadata` and `DecodeRefusal` are additive.
 //!
 //! A ninth item joined them on lv-super's ruling of 2026-12-07, after lwf-super reported that
 //! lazy-wire-fire's #612 migration calls `binlog::ImageMap::of(&[u16] ordinals)` from the host:
@@ -69,7 +72,7 @@ use lazyview::catalog::HEX_PARAM;
 use lazyview::dedup::buffer::{Buffer, IdSet};
 use lazyview::dedup::key::SpaceId;
 use lazyview::source::mysql::{gtid_missing, GtidSet};
-use lazyview::source::{Flavor, GtidState, Position, Undecodable};
+use lazyview::source::{DecodeRefusal, Flavor, GtidState, Position, Undecodable};
 
 /// `HEX_PARAM` is the marker a bytes column's parameter carries, and four host files compare
 /// against that exact SQL text; pinning the text here is what keeps the host from needing its own
@@ -140,6 +143,37 @@ fn the_resumed_gtid_set_round_trips_through_the_three_calls() {
     assert_eq!(lazyview::source::parse_set(Flavor::MySql, &text), set);
 }
 
+/// Host-built sets use the same invariant as parser-built sets: empty interval lists are dropped
+/// by every public construction path, rather than becoming entries that a render must walk.
+#[test]
+fn host_built_gtid_sets_drop_empty_interval_lists() {
+    let mut set = GtidSet::new();
+    set.insert("empty".to_string(), Vec::new());
+    assert!(set.is_empty());
+    set.insert("full".to_string(), vec![(3, 3), (1, 2), (2, 2), (8, 7)]);
+    assert_eq!(set.get("full").map(Vec::as_slice), Some(&[(1, 3)][..]));
+
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("empty".to_string(), Vec::new());
+    map.insert("full".to_string(), vec![(1, 1)]);
+    let from_map = GtidSet::from(map);
+    assert_eq!(from_map.len(), 1);
+    assert!(!from_map.contains_key("empty"));
+
+    let collected = vec![
+        ("empty".to_string(), Vec::new()),
+        ("full".to_string(), vec![(2, 2)]),
+    ]
+    .into_iter()
+    .collect::<GtidSet>();
+    assert_eq!(collected.len(), 1);
+    assert!(!collected.contains_key("empty"));
+
+    let mut extended = GtidSet::new();
+    extended.extend(vec![("empty".to_string(), Vec::new())]);
+    assert!(extended.is_empty());
+}
+
 /// `gtid_missing` is the difference `/status` names — the part the first set has that the second
 /// does not, with the bounds kept, and empty when the first is covered by the second. The safety
 /// bar it serves is "name both sides, never a silent wrong resume".
@@ -161,7 +195,8 @@ fn the_named_difference_is_what_the_other_side_lacks() {
 
 /// The tag the reader puts on a decode failure — `Undecodable::tag` — is one line an operator of a
 /// crashing instance gets, and lazywf's `engine_undecodable_tests` builds it to assert what the
-/// engine logs. `kind`, position, table and the decoder's own words, in that order.
+/// engine logs. `kind`, position, table and typed event metadata, in that order; the error's own
+/// text is not part of the line.
 #[test]
 fn the_undecodable_tag_is_the_one_line_the_log_gets() {
     let at = Position {
@@ -180,7 +215,7 @@ fn the_undecodable_tag_is_the_one_line_the_log_gets() {
     let line = tagged.to_string();
     assert_eq!(
         line,
-        "cannot decode rows(UPDATE_ROWS_V1)(31) at mysql-bin.000002:194: table shop.items, short read",
+        "cannot decode rows(UPDATE_ROWS_V1)(31) at mysql-bin.000002:194: table shop.items, no additional metadata",
         "the engine logs this line as it is, so its words and their order are the surface"
     );
     // The branch with no table named (a TABLE_MAP never seen for the id) still names kind and
@@ -196,6 +231,30 @@ fn the_undecodable_tag_is_the_one_line_the_log_gets() {
         notable.starts_with("cannot decode XID(16) at mysql-bin.000002:194:"),
         "{notable}"
     );
+}
+
+/// A dependent can author a fixed refusal without changing the original `tag` signature. The
+/// downcast crosses an outer context, but that context and any other error text stay out of the
+/// operator line; only the typed reason and its remediation are retained.
+#[test]
+fn the_undecodable_tag_accepts_a_typed_refusal() {
+    let at = Position {
+        file: "mysql-bin.000002".to_owned(),
+        pos: 194,
+    };
+    let refusal = anyhow::Error::new(DecodeRefusal::new(
+        "unsupported event",
+        Some("replace lazyview with a build that supports it"),
+    ))
+    .context("outer decoder context");
+    let tagged = Undecodable::tag(refusal, "rows(WRITE_ROWS_V1)(23)".to_owned(), None, &at);
+    let line = tagged.to_string();
+    assert!(line.contains("unsupported event"), "{line}");
+    assert!(
+        line.contains("replace lazyview with a build that supports it"),
+        "{line}"
+    );
+    assert!(!line.contains("outer decoder context"), "{line}");
 }
 
 /// The `testkit` seam lazy-wire-fire's row tests build on (its issue #612), reached the way its

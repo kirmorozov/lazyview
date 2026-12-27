@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use crate::analyze::follow::{derive_cols, Derivation};
@@ -182,7 +183,47 @@ pub enum UnitChunk {
     Ints(Vec<i64>),
     Keys(Vec<Key>),
     /// Keys of some unit positions only (ascending): the chunk is every unit matching one.
-    Partial(Vec<usize>, Box<UnitChunk>),
+    /// The positions are shared by all chunks of one partial set; the inner keys are non-partial,
+    /// so a chunk moves on the stack instead of cloning the positions or boxing the inner chunk.
+    Partial(Arc<Vec<usize>>, UnitChunkKeys),
+}
+
+/// The keys of a non-partial chunk. Keeping this enum non-recursive is what lets a partial chunk
+/// carry its inner keys by value: `UnitChunk::Partial` needs no `Box` (or another allocation).
+#[derive(Debug, Clone)]
+pub enum UnitChunkKeys {
+    /// Sorted ascending.
+    Ints(Vec<i64>),
+    Keys(Vec<Key>),
+}
+
+/// A borrowed view of either non-partial representation, for the shared filter and carry-over
+/// implementations. It borrows the vectors; it never clones them.
+#[derive(Clone, Copy)]
+pub(crate) enum UnitChunkKeysRef<'a> {
+    Ints(&'a [i64]),
+    Keys(&'a [Key]),
+}
+
+impl From<UnitChunkKeys> for UnitChunk {
+    fn from(c: UnitChunkKeys) -> UnitChunk {
+        match c {
+            UnitChunkKeys::Ints(v) => UnitChunk::Ints(v),
+            UnitChunkKeys::Keys(v) => UnitChunk::Keys(v),
+        }
+    }
+}
+
+impl From<UnitChunk> for UnitChunkKeys {
+    fn from(c: UnitChunk) -> UnitChunkKeys {
+        match c {
+            UnitChunk::Ints(v) => UnitChunkKeys::Ints(v),
+            UnitChunk::Keys(v) => UnitChunkKeys::Keys(v),
+            UnitChunk::Partial(..) => {
+                unreachable!("a partial chunk cannot be nested inside another partial chunk")
+            }
+        }
+    }
 }
 
 /// How a unit column's keys must be bound in a filter (see [`UnitChunk::filter_typed`]).
@@ -198,28 +239,35 @@ pub enum UnitKind {
 }
 
 impl UnitChunk {
+    /// Builds a partial chunk, sharing no mutable state: `at` is owned by one `Arc` here, and the
+    /// inner keys move without a box. The supervisor uses the variant directly with an existing
+    /// `Arc` so its per-chunk path does not even allocate that `Arc`.
+    pub(crate) fn partial(at: Vec<usize>, chunk: impl Into<UnitChunkKeys>) -> UnitChunk {
+        UnitChunk::Partial(Arc::new(at), chunk.into())
+    }
+
+    /// The non-partial keys, borrowed without cloning. Partial chunks are handled by their callers
+    /// before this view is requested.
+    pub(crate) fn keys_ref(&self) -> UnitChunkKeysRef<'_> {
+        match self {
+            UnitChunk::Ints(v) => UnitChunkKeysRef::Ints(v),
+            UnitChunk::Keys(v) => UnitChunkKeysRef::Keys(v),
+            UnitChunk::Partial(..) => unreachable!("partial keys are rendered above"),
+        }
+    }
+
     /// Adds the chunk's keys to `set` (carry-over of a failed chunk).
     pub fn insert_into(&self, set: &mut UnitSet) {
         match self {
-            UnitChunk::Ints(v) => {
-                for &i in v {
-                    set.insert_int(i);
-                }
-            }
-            UnitChunk::Keys(v) => {
-                for k in v {
-                    set.insert(k.clone());
-                }
-            }
             UnitChunk::Partial(_, c) => c.insert_into(set),
+            _ => self.keys_ref().insert_into(set),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
-            UnitChunk::Ints(v) => v.len(),
-            UnitChunk::Keys(v) => v.len(),
             UnitChunk::Partial(_, c) => c.len(),
+            _ => self.keys_ref().len(),
         }
     }
 
@@ -228,26 +276,12 @@ impl UnitChunk {
     }
 
     /// Predicate over `exprs` matching exactly the chunk's keys, plus its parameters.
-    /// Integer runs become `BETWEEN` ranges and inline literals (no parameters), NULL key
-    /// components `IS NULL` literals. Every expression is parenthesized: a unit can be `NOT a`,
-    /// `a OR b` or `a BETWEEN b AND c`.
     pub fn filter(&self, exprs: &[String]) -> (String, Vec<mysql_async::Value>) {
         self.filter_typed(exprs, &[])
     }
 
-    /// [`Self::filter`] where `kinds[i]` (default [`UnitKind::Plain`]) tells how the keys of
-    /// `exprs[i]` are bound:
-    ///
-    /// * [`UnitKind::Timestamp`]: the keys are local datetimes of the session's time zone,
-    ///   matched by local time within an hour around the key: in a DST fall-back hour one local
-    ///   time is two instants, and an index lookup of `ts = ?` finds only the first of them (a
-    ///   scan compares local times and finds both).
-    /// * [`UnitKind::Json`]: the keys are JSON texts, bound as `CAST(? AS JSON)`. MySQL groups
-    ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
-    ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
-    ///   MariaDB JSON is LONGTEXT and never of this kind.
-    ///
-    /// A [`UnitChunk::Partial`] constrains only its positions of `exprs`.
+    /// [`Self::filter`] with the unit column kinds. A partial chunk first selects only its shared
+    /// positions, then renders the inner keys with the same implementation as a whole chunk.
     pub fn filter_typed(
         &self,
         exprs: &[String],
@@ -281,6 +315,86 @@ impl UnitChunk {
                 .collect();
             return c.filter_in(family, &exprs, &kinds, first);
         }
+        self.keys_ref().filter_typed(exprs, kinds)
+    }
+}
+
+impl UnitChunkKeys {
+    pub(crate) fn keys_ref(&self) -> UnitChunkKeysRef<'_> {
+        match self {
+            UnitChunkKeys::Ints(v) => UnitChunkKeysRef::Ints(v),
+            UnitChunkKeys::Keys(v) => UnitChunkKeysRef::Keys(v),
+        }
+    }
+
+    pub fn insert_into(&self, set: &mut UnitSet) {
+        self.keys_ref().insert_into(set);
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys_ref().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn filter(&self, exprs: &[String]) -> (String, Vec<mysql_async::Value>) {
+        self.filter_typed(exprs, &[])
+    }
+
+    pub fn filter_typed(
+        &self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
+        self.keys_ref().filter_typed(exprs, kinds)
+    }
+}
+
+impl UnitChunkKeysRef<'_> {
+    /// Adds the chunk's keys to `set` (carry-over of a failed chunk).
+    fn insert_into(self, set: &mut UnitSet) {
+        match self {
+            UnitChunkKeysRef::Ints(v) => {
+                for &i in v {
+                    set.insert_int(i);
+                }
+            }
+            UnitChunkKeysRef::Keys(v) => {
+                for k in v {
+                    set.insert(k.clone());
+                }
+            }
+        }
+    }
+
+    fn len(self) -> usize {
+        match self {
+            UnitChunkKeysRef::Ints(v) => v.len(),
+            UnitChunkKeysRef::Keys(v) => v.len(),
+        }
+    }
+
+    /// Renders the non-partial keys. Integer runs become `BETWEEN` ranges and inline literals (no
+    /// parameters), NULL key components `IS NULL` literals. Every expression is parenthesized: a
+    /// unit can be `NOT a`, `a OR b` or `a BETWEEN b AND c`.
+    ///
+    /// `kinds[i]` (default [`UnitKind::Plain`]) tells how the keys of `exprs[i]` are bound:
+    ///
+    /// * [`UnitKind::Timestamp`]: the keys are local datetimes of the session's time zone,
+    ///   matched by local time within an hour around the key: in a DST fall-back hour one local
+    ///   time is two instants, and an index lookup of `ts = ?` finds only the first of them (a
+    ///   scan compares local times and finds both).
+    /// * [`UnitKind::Json`]: the keys are JSON texts, bound as `CAST(? AS JSON)`. MySQL groups
+    ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
+    ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
+    ///   MariaDB JSON is LONGTEXT and never of this kind.
+    fn filter_typed(
+        self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
         let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
         let local = |i: usize, d: &Datum| {
@@ -294,7 +408,7 @@ impl UnitChunk {
             *next += 1;
         };
         match self {
-            UnitChunk::Ints(v) => {
+            UnitChunkKeysRef::Ints(v) => {
                 let e = &exprs[0];
                 let mut singles = Vec::new();
                 let mut parts = Vec::new();
@@ -316,7 +430,7 @@ impl UnitChunk {
                 }
                 Ok((or_join(parts), Vec::new()))
             }
-            UnitChunk::Keys(keys) => {
+            UnitChunkKeysRef::Keys(keys) => {
                 let mut params = Vec::new();
                 let mut parts = Vec::new();
                 // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
@@ -387,7 +501,6 @@ impl UnitChunk {
                 }
                 Ok((or_join(parts), params))
             }
-            UnitChunk::Partial(..) => unreachable!("rendered above"),
         }
     }
 }
@@ -475,6 +588,162 @@ fn or_join(parts: Vec<String>) -> String {
     }
 }
 
+/// Why an incremental view owes a whole-view rebuild.
+///
+/// The boolean `ViewDirty::rebuild` remains the fast path used by the refresh and floor code. This
+/// sidecar records the cause without changing that decision: it is a small bit set, so marking or
+/// merging a reason is O(1), and a buffer can retain more than one cause when events coalesce.
+/// There is no lookup-overflow variant on this revision: lookup bounds are answered by chunking,
+/// and no production setter turns one into `ViewDirty::rebuild`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RebuildReason {
+    CascadingForeignKey,
+    UnreadableImage,
+    DerivationFailure,
+    CascadeLayout,
+    CascadeCacheDistrust,
+    UntracedChange,
+    BlindCascadeRoute,
+    ShapeStaleReplacement,
+    CoreUnknown,
+    XaRowBudget,
+    XaTableDrop,
+    InFlightReplan,
+    InFlightHandoff,
+    BuildFailure,
+    SwapLockWait,
+    LagHandback,
+    DefinitionChange,
+    SourceSchemaChange,
+    UpstreamReplaced,
+    OperatorRequest,
+    FullModeCadence,
+    Startup,
+    BinlogIncident,
+    BinlogPurged,
+    ViewTableLost,
+    IndexRebuild,
+    PlanRetry,
+    /// Defensive compatibility for a legacy direct boolean write. Production setters use
+    /// [`ViewDirty::mark_rebuild`], so this is an alarm rather than a silently guessed cause.
+    Unknown,
+}
+
+impl RebuildReason {
+    pub const ALL: [RebuildReason; 28] = [
+        RebuildReason::CascadingForeignKey,
+        RebuildReason::UnreadableImage,
+        RebuildReason::DerivationFailure,
+        RebuildReason::CascadeLayout,
+        RebuildReason::CascadeCacheDistrust,
+        RebuildReason::UntracedChange,
+        RebuildReason::BlindCascadeRoute,
+        RebuildReason::ShapeStaleReplacement,
+        RebuildReason::CoreUnknown,
+        RebuildReason::XaRowBudget,
+        RebuildReason::XaTableDrop,
+        RebuildReason::InFlightReplan,
+        RebuildReason::InFlightHandoff,
+        RebuildReason::BuildFailure,
+        RebuildReason::SwapLockWait,
+        RebuildReason::LagHandback,
+        RebuildReason::DefinitionChange,
+        RebuildReason::SourceSchemaChange,
+        RebuildReason::UpstreamReplaced,
+        RebuildReason::OperatorRequest,
+        RebuildReason::FullModeCadence,
+        RebuildReason::Startup,
+        RebuildReason::BinlogIncident,
+        RebuildReason::BinlogPurged,
+        RebuildReason::ViewTableLost,
+        RebuildReason::IndexRebuild,
+        RebuildReason::PlanRetry,
+        RebuildReason::Unknown,
+    ];
+
+    /// Stable label used by logs, `/stats`, and Prometheus reason labels.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RebuildReason::CascadingForeignKey => "cascading-foreign-key",
+            RebuildReason::UnreadableImage => "unreadable-image",
+            RebuildReason::DerivationFailure => "derivation-failure",
+            RebuildReason::CascadeLayout => "cascade-layout",
+            RebuildReason::CascadeCacheDistrust => "cascade-cache-distrust",
+            RebuildReason::UntracedChange => "untraced-change",
+            RebuildReason::BlindCascadeRoute => "blind-cascade-route",
+            RebuildReason::ShapeStaleReplacement => "shape-stale-replacement",
+            RebuildReason::CoreUnknown => "core-unknown",
+            RebuildReason::XaRowBudget => "xa-row-budget",
+            RebuildReason::XaTableDrop => "xa-table-drop",
+            RebuildReason::InFlightReplan => "in-flight-replan",
+            RebuildReason::InFlightHandoff => "in-flight-handoff",
+            RebuildReason::BuildFailure => "build-failure",
+            RebuildReason::SwapLockWait => "swap-lock-wait",
+            RebuildReason::LagHandback => "lag-handback",
+            RebuildReason::DefinitionChange => "definition-change",
+            RebuildReason::SourceSchemaChange => "source-schema-change",
+            RebuildReason::UpstreamReplaced => "upstream-replaced",
+            RebuildReason::OperatorRequest => "operator-request",
+            RebuildReason::FullModeCadence => "full-mode-cadence",
+            RebuildReason::Startup => "startup",
+            RebuildReason::BinlogIncident => "binlog-incident",
+            RebuildReason::BinlogPurged => "binlog-purged",
+            RebuildReason::ViewTableLost => "view-table-lost",
+            RebuildReason::IndexRebuild => "index-rebuild",
+            RebuildReason::PlanRetry => "plan-retry",
+            RebuildReason::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for RebuildReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A constant-size set of [`RebuildReason`] values.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RebuildReasons(u64);
+
+impl RebuildReasons {
+    pub const fn one(reason: RebuildReason) -> Self {
+        Self(1_u64 << reason as u8)
+    }
+
+    pub fn insert(&mut self, reason: RebuildReason) {
+        self.0 |= 1_u64 << reason as u8;
+    }
+
+    pub fn contains(self, reason: RebuildReason) -> bool {
+        self.0 & (1_u64 << reason as u8) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = RebuildReason> {
+        RebuildReason::ALL
+            .into_iter()
+            .filter(move |reason| self.contains(*reason))
+    }
+
+    /// Formatting is done only when a build is started, never on the row hot path.
+    pub fn labels(self) -> String {
+        self.iter()
+            .map(|reason| reason.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+impl std::ops::BitOrAssign for RebuildReasons {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// Buffered changes for one view (one plan version).
 #[derive(Default, Debug)]
 pub struct ViewDirty {
@@ -514,8 +783,11 @@ pub struct ViewDirty {
     pub gap_mark_all: u64,
     /// Full views: rebuild needed. Global views: recompute the single row.
     pub all: bool,
-    /// Incremental views: affected units unknown (cascading FK); rebuild in the background.
+    /// Incremental views: affected units unknown; rebuild in the background.
     pub rebuild: bool,
+    /// The typed causes of `rebuild`. Kept beside the boolean so existing fast-path checks stay
+    /// unchanged; [`Self::mark_rebuild`] is the only production way to set the boolean.
+    pub rebuild_reasons: RebuildReasons,
     /// Marks counted for the view's statistics (stays with the buffer on [`Self::take`], not
     /// carried by [`Self::merge`]; folded and reset once per flush).
     pub tally: Tally,
@@ -558,6 +830,41 @@ impl ViewDirty {
         ViewDirty {
             images: vec![KeySet::default(); aliases],
             ..Default::default()
+        }
+    }
+
+    /// Marks an incremental whole-view rebuild and records its cause.
+    ///
+    /// Cost (guard R3): O(1) at every call site — one boolean store and one shift/bit-OR in the
+    /// fixed `u64` sidecar. `RebuildReason` is a Copy enum, so passing it allocates nothing; the
+    /// marking itself issues no query and walks no collection. The enclosing feed's row/key work
+    /// and its plan-time collection bounds are stated at that site, not hidden in this helper.
+    #[inline]
+    pub fn mark_rebuild(&mut self, reason: RebuildReason) {
+        self.rebuild = true;
+        self.rebuild_reasons.insert(reason);
+    }
+
+    /// Carries an already-owed rebuild without inventing a new cause. This is used when a round
+    /// cannot start its build yet or when a build hands its debt to the next version.
+    #[inline]
+    pub fn inherit_rebuild(&mut self, other: &ViewDirty) {
+        if other.rebuild {
+            self.rebuild = true;
+            self.rebuild_reasons |= other.reasons_for_build();
+        }
+    }
+
+    /// Reasons to report for a build. A legacy boolean with no sidecar is explicitly `unknown`,
+    /// never silently relabelled as a row-level cause. A buffer with no rebuild owes no reason,
+    /// even if an older propagation path left a sidecar behind.
+    pub fn reasons_for_build(&self) -> RebuildReasons {
+        if !self.rebuild {
+            RebuildReasons::default()
+        } else if self.rebuild_reasons.is_empty() {
+            RebuildReasons::one(RebuildReason::Unknown)
+        } else {
+            self.rebuild_reasons
         }
     }
 
@@ -615,6 +922,7 @@ impl ViewDirty {
         extend_once(&mut self.name_pending, other.name_pending);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
+        self.rebuild_reasons |= other.rebuild_reasons;
         self.tally.merge_round(&other.tally);
     }
 
@@ -1274,7 +1582,11 @@ fn underivable(plan: &ViewPlan, table: &str, dirty: &mut ViewDirty) -> Fed {
             "a row image left out a column the view reads that cannot be computed from the columns it carries (issue #7; a table altered under a live view): rebuilding the view from the source until it is planned again"
         );
     });
-    dirty.rebuild = true;
+    // Cost (guard R3): one throttled-WARN check and O(1) reason marking (a Copy enum plus one
+    // u64 bit OR). The marking allocates nothing, issues no query, and walks no collection; WARN
+    // formatting, when due, is the existing log path. The caller's image/column work is bounded by
+    // the plan's columns and the current row, not by the number of buffered keys.
+    dirty.mark_rebuild(RebuildReason::DerivationFailure);
     Fed::Recorded
 }
 
@@ -1486,7 +1798,11 @@ pub(crate) fn feed_cascade_with_image(
         if c.map.is_some() {
             return feed_mapped_cascade(plan, c, ci, action, dirty, b, after, image);
         }
-        dirty.rebuild = true;
+        // Cost (guard R3): the enclosing key/action checks are bounded by the plan's parent key
+        // and pinned-value lists and the current old/new row. This arm adds only O(1) reason
+        // marking (Copy enum + u64 bit OR): zero allocation, zero queries, and no collection walk
+        // for the fixed-size sidecar; child/unit refresh work is deferred to flush.
+        dirty.mark_rebuild(RebuildReason::CascadingForeignKey);
         return Fed::Recorded;
     };
     // The children's FK after the change is NULL (SET NULL, or an update the action does not
@@ -1610,7 +1926,11 @@ fn feed_derived_cascade(
         // new uses until the whole-view refresh lands: path-to-green step 1c, the owner's rule).
         partial_parent_image(&plan.name, &c.parent.name);
         dirty.short_image();
-        dirty.rebuild = true;
+        // Cost (guard R3): beyond the existing short-image/WARN path, this arm adds O(1) reason
+        // marking (Copy enum + u64 bit OR), with no allocation, query, or collection walk for the
+        // sidecar. The enclosing per-parent-event bounds above cover the plan-fixed key, pinned,
+        // and partial lists and the old/new row keys; refresh SQL remains deferred to flush.
+        dirty.mark_rebuild(RebuildReason::UnreadableImage);
         return Fed::Recorded;
     }
     if let (Readable::NoSlot, Some(m)) = (worst, image) {
@@ -1722,7 +2042,11 @@ fn feed_mapped_cascade(
         if worst == Readable::Short {
             partial_parent_image(&plan.name, &c.parent.name);
             dirty.short_image();
-            dirty.rebuild = true;
+            // Cost (guard R3): the existing short-image/distrust updates plus O(1) reason marking
+            // (Copy enum + u64 bit OR) are the only added work here: the reason allocates nothing,
+            // issues no query, and walks no collection. The enclosing cost note above bounds the
+            // cache/gap/row work by the plan route and current parent/kept rows; SQL is deferred.
+            dirty.mark_rebuild(RebuildReason::UnreadableImage);
             return Fed::Recorded;
         }
         // C-01 (#7): a parent key the layout has no slot for (a STORED key column). The map is
@@ -1823,7 +2147,11 @@ fn feed_mapped_cascade(
     // cache says, so the view is rebuilt (the streamed answer, as on main; the marks and
     // expansions above stand). Rebuilding seeds the cache again, which heals the distrust.
     if distrust {
-        dirty.rebuild = true;
+        // Cost (guard R3): after the bounded cache/expand work described above, this arm adds one
+        // Copy-enum pass and one u64 bit OR. The reason sidecar allocates nothing, queries nothing,
+        // and walks no collection; cache/row collections remain bounded by the plan route and the
+        // current parent/kept rows, with refresh SQL deferred to flush.
+        dirty.mark_rebuild(RebuildReason::CascadeCacheDistrust);
         return Fed::Recorded;
     }
     // The budget-gap answer of the note above, in the one routine `drain`'s replay runs too
@@ -2491,7 +2819,12 @@ fn expand(
             // rebuild is both the answer and that seeding (as on main; see the derived-cascade
             // site for why `mark_all` is closed to new uses until step 1c).
             dirty.cache.distrust = true;
-            dirty.rebuild = true;
+            // Cost (guard R3): per incomplete kept row, the existing warning/short-image path plus
+            // O(1) reason marking (Copy enum + u64 bit OR); the reason allocates nothing, issues
+            // no query, and walks no collection. `expand` is bounded by its input rows and the
+            // plan's replay routes; complete-row replay allocations are per returned row, and SQL
+            // is deferred to flush.
+            dirty.mark_rebuild(RebuildReason::UnreadableImage);
             fed = Fed::Recorded;
             continue;
         }
@@ -2568,7 +2901,11 @@ pub(crate) fn feed_map_with_image(
         incomplete_cascade_row(&plan.name, &c.child.1);
         dirty.short_image();
         dirty.cache.distrust = true;
-        dirty.rebuild = true;
+        // Cost (guard R3): this arm adds the existing short-image/distrust updates and O(1) reason
+        // marking (Copy enum + u64 bit OR), with no allocation, query, or collection walk for the
+        // sidecar. The enclosing per-child-row-side work is bounded by `m.key`, `c.child_cols`, and
+        // `m.cols` (plan-fixed); kept-row allocations are described above and no SQL is issued here.
+        dirty.mark_rebuild(RebuildReason::UnreadableImage);
         return Fed::Recorded;
     }
     // C-01 (#7): the layout's own facts — a needed column it has no slot for, the same for every
@@ -2589,7 +2926,10 @@ pub(crate) fn feed_map_with_image(
             .chain(m.key.iter())
             .any(|&k| im.slot_of(k).is_none())
         {
-            dirty.rebuild = true;
+            // Cost (guard R3): the preceding slot check walks only the plan-fixed `c.child_cols`
+            // and `m.key` lists. This arm adds O(1) reason marking (Copy enum + u64 bit OR), with
+            // zero allocation, zero queries, and no collection walk for the fixed-size sidecar.
+            dirty.mark_rebuild(RebuildReason::CascadeLayout);
             return Fed::Recorded;
         }
         // A stored column the map replays that this layout leaves out (a STORED generated
@@ -2601,7 +2941,11 @@ pub(crate) fn feed_map_with_image(
         if m.cols.iter().any(|&k| im.slot_of(k).is_none()) {
             incomplete_cascade_row(&plan.name, &c.child.1);
             dirty.cache.distrust = true;
-            dirty.rebuild = true;
+            // Cost (guard R3): the preceding slot check walks only the plan-fixed `m.cols` list;
+            // the existing warning/distrust path is unchanged. The reason marking is O(1) (Copy
+            // enum + u64 bit OR), allocates nothing, issues no query, and walks no collection;
+            // the enclosing child-row work remains bounded by the plan's map columns.
+            dirty.mark_rebuild(RebuildReason::CascadeLayout);
             return Fed::Recorded;
         }
     }
@@ -3415,18 +3759,18 @@ mod tests {
     #[test]
     fn partial_chunks_filter_their_positions() {
         let exprs: [String; 3] = ["`g`.`gid`".into(), "`o`.`oid`".into(), "ts".into()];
-        let c = UnitChunk::Partial(vec![1], Box::new(ints(&[5, 6, 7, 8, 11])));
+        let c = UnitChunk::partial(vec![1], ints(&[5, 6, 7, 8, 11]));
         assert_eq!(c.len(), 5);
         assert_eq!(
             c.filter(&exprs).0,
             "((`o`.`oid`) BETWEEN 5 AND 8 OR (`o`.`oid`) IN (11))"
         );
-        let k = UnitChunk::Partial(
+        let k = UnitChunk::partial(
             vec![0, 2],
-            Box::new(UnitChunk::Keys(vec![Box::new([
+            UnitChunk::Keys(vec![Box::new([
                 Datum::Int(1),
                 Datum::Date(2021, 10, 31, 2, 30, 0, 0),
-            ])])),
+            ])]),
         );
         let (f, p) = k.filter_typed(
             &exprs,
@@ -5239,7 +5583,10 @@ mod tests {
         match c {
             UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
             UnitChunk::Keys(v) => v.clone(),
-            UnitChunk::Partial(_, c) => chunk_keys(c),
+            UnitChunk::Partial(_, c) => match c {
+                UnitChunkKeys::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
+                UnitChunkKeys::Keys(v) => v.clone(),
+            },
         }
     }
 
@@ -5577,14 +5924,14 @@ mod tests {
         let mut set = UnitSet::default();
         UnitChunk::Ints(vec![5, 9]).insert_into(&mut set);
         UnitChunk::Keys(vec![vec![Datum::UInt(1), Datum::Int(2)].into()]).insert_into(&mut set);
-        UnitChunk::Partial(vec![0], Box::new(ints(&[7]))).insert_into(&mut set);
+        UnitChunk::partial(vec![0], ints(&[7])).insert_into(&mut set);
         assert_eq!(set.len(), 4);
         assert!(set.contains(&[Datum::Int(5)]));
         assert!(set.contains(&[Datum::Int(7)]));
         assert!(set.contains(&[Datum::UInt(1), Datum::Int(2)]));
         assert!(UnitChunk::Ints(vec![]).is_empty());
         assert!(UnitChunk::Keys(vec![]).is_empty());
-        assert!(UnitChunk::Partial(vec![], Box::new(ints(&[]))).is_empty());
+        assert!(UnitChunk::partial(vec![], ints(&[])).is_empty());
         assert!(!UnitChunk::Ints(vec![1]).is_empty());
     }
 

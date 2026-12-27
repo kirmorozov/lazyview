@@ -6,7 +6,7 @@
 //!   the background into shadow tables. Changes arriving meanwhile are buffered for it, applied
 //!   once the build finishes, and then the shadow is swapped in atomically (`RENAME TABLE`).
 
-use crate::accumulate::{UnitSet, ViewDirty};
+use crate::accumulate::{RebuildReason, RebuildReasons, UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
@@ -43,6 +43,8 @@ mod fence;
 mod flush;
 mod indexes;
 mod lag;
+#[cfg(all(test, feature = "service"))]
+mod meta_live;
 mod plan;
 mod read;
 mod reconcile;
@@ -626,6 +628,10 @@ struct Slot {
     rebuild_ack: Option<u64>,
     /// Hash of the definition whose planning timed out: not planned again until it changes.
     plan_timed_out: Option<String>,
+    /// Hash of the definition every target refused for want of a primary key
+    /// ([`crate::target::KeyRefused`], #570, #945): not built again until it changes or a rebuild
+    /// is asked for.
+    key_refused: Option<String>,
     /// What a build of the slot's latest plan compares with the server's reading of the
     /// definition ([`ReadCheck`]): set by each (re-)plan, carried by the builds that replace the
     /// view's version until one has run it ([`Slot::read_check_for`]).
@@ -1417,6 +1423,98 @@ struct ReadBarrier {
     refused: Arc<crate::metrics::ReadEndpointRefusals>,
 }
 
+/// Re-plans waiting to run, with their deadlines kept in a second, ordered index.
+///
+/// `entries` remains the source of the re-plan decision and its reason bits. `deadlines` contains
+/// one `(deadline, definition id)` key for every entry, and `earliest_deadline` caches its first
+/// deadline. The per-item flush check reads that cached `Option<Instant>` directly, without walking
+/// either collection. Scheduling and removal update all three; the ordered index is never rebuilt
+/// on the read path.
+#[derive(Default)]
+struct ReplanQueue {
+    entries: HashMap<u64, (Instant, bool, RebuildReasons)>,
+    deadlines: BTreeMap<(Instant, u64), ()>,
+    earliest_deadline: Option<Instant>,
+}
+
+impl ReplanQueue {
+    fn contains_key(&self, id: &u64) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Merges one reason into a queued re-plan, preserving the earliest deadline and the freeze
+    /// flag. This is the only insertion path. Cost: one hash-map entry and, when the deadline
+    /// moves, one ordered-index remove plus insert; both are O(log R), once per scheduling event,
+    /// never on the per-item deadline read. The cached minimum is updated with one `min`, and no
+    /// SQL query or reason-label allocation is made.
+    fn schedule(&mut self, id: u64, due: Instant, freeze: bool, reason: RebuildReason) {
+        let previous = match self.entries.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let previous = entry.get().0;
+                let entry = entry.into_mut();
+                entry.0 = entry.0.min(due);
+                entry.1 |= freeze;
+                entry.2.insert(reason);
+                Some(previous)
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((due, freeze, RebuildReasons::one(reason)));
+                None
+            }
+        };
+        let deadline = previous.map_or(due, |old| old.min(due));
+        if let Some(previous) = previous {
+            self.deadlines.remove(&(previous, id));
+        }
+        self.deadlines.insert((deadline, id), ());
+        self.earliest_deadline = Some(
+            self.earliest_deadline
+                .map_or(deadline, |earliest| earliest.min(deadline)),
+        );
+    }
+
+    /// Removes one queued re-plan and its ordered-index key. Cost: one hash-map remove and one
+    /// O(log R) ordered-index remove, once per due re-plan handled by a flush. If the removed
+    /// deadline was the cached minimum, one leftmost-edge read restores it; that is removal work,
+    /// never the per-item check.
+    fn remove(&mut self, id: &u64) -> Option<(Instant, bool, RebuildReasons)> {
+        let entry = self.entries.remove(id)?;
+        self.deadlines.remove(&(entry.0, *id));
+        if self.earliest_deadline == Some(entry.0) {
+            self.earliest_deadline = self.deadlines.keys().next().map(|(deadline, _)| *deadline);
+        }
+        Some(entry)
+    }
+
+    /// The earliest queued deadline. Cost (guard R3): one cached `Option<Instant>` field read,
+    /// O(1), with no allocation, query, or walk over scheduled re-plans. The test-only counter is
+    /// what `replan_deadline_work_is_constant_at_two_sizes` uses to distinguish this from a walk.
+    fn earliest(&self) -> Option<Instant> {
+        #[cfg(test)]
+        crate::metrics::work::replan_deadline_ask();
+        self.earliest_deadline
+    }
+
+    /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush,
+    /// the ordered range visits D due entries and does one hash-map lookup per due entry; future
+    /// entries are not visited. The returned Vec holds D entries and may grow amortized; the flush
+    /// sorts that snapshot by definition id, as before. No SQL query is issued here.
+    fn due(&self, now: Instant) -> Vec<(u64, bool, RebuildReasons)> {
+        self.deadlines
+            .range(..=(now, u64::MAX))
+            .filter_map(|((_, id), _)| {
+                self.entries
+                    .get(id)
+                    .map(|(_, freeze, reasons)| (*id, *freeze, *reasons))
+            })
+            .collect()
+    }
+}
+
 struct Engine {
     cfg: Config,
     metrics: Arc<Metrics>,
@@ -1567,8 +1665,8 @@ struct Engine {
     idx_forgot: HashMap<(String, String), u64>,
     /// The loop's next look at the turns ([`Engine::idx_tick`]).
     idx_poll_at: Instant,
-    /// Definitions to re-plan and rebuild: def_id → (due, freeze the live version).
-    replan: HashMap<u64, (Instant, bool)>,
+    /// Definitions to re-plan and rebuild, with their earliest deadline indexed incrementally.
+    replan: ReplanQueue,
     /// Consecutive failures per definition (exponential retry backoff).
     failures: HashMap<u64, u32>,
     /// Re-read `_lazyview` once more after this (no exact visibility fence available).
@@ -1694,8 +1792,10 @@ struct Engine {
     /// the server whose binlog it names. Compared with this server's positions it is above or
     /// below them by the accident of file numbering, so nothing may compare it with them. The
     /// start normally clears this at once ([`Self::adopted_start`] puts the cursor into this
-    /// server's coordinates before anything reads it). It stays set only when the set cannot
-    /// anchor a dump here, and then it keeps the identity owed and the #393 window open.
+    /// server's coordinates before anything reads it, and stops the start when this server refuses
+    /// the set, #568). It stays set only when the start learned nothing from the server (no answer
+    /// within the connect policy), and then it keeps the identity owed and the #393 window open;
+    /// the stream's dump is then anchored on the set alone, never on that file and position.
     foreign_start: bool,
     /// This server's identity, owed to the status row after an adopted start until the row holds
     /// a position in this server's own coordinates: saved right after the first whole save of
@@ -1777,6 +1877,9 @@ struct Engine {
     build_tx: mpsc::UnboundedSender<BuildReport>,
     build_rx: Option<mpsc::UnboundedReceiver<BuildReport>>,
     build_slots: Arc<tokio::sync::Semaphore>,
+    /// The lines owed once per view, never once per build, this engine has said
+    /// ([`build::Said`]: the no-key WARN, a target's key refusal).
+    said: build::Said,
     leader: coord::Leadership,
     /// What the leadership lock's own task publishes (review A-06): `Fenced` means another
     /// instance has the lock and this one is the replaced one. Checking it costs a `watch` borrow —
@@ -1994,8 +2097,7 @@ enum Beat {
 }
 
 /// [`coord::LockSession`] seen as the two calls the beat task makes, for any lock backend: the
-/// MySQL named lock today, the control store's PostgreSQL advisory lock (`open_control_store`)
-/// once it is wired in. Generic so that every backend's session is beaten by [`run_lock_beat`],
+/// MySQL named lock or the PostgreSQL store's advisory lock (`open_control_store`). Generic so that every backend's session is beaten by [`run_lock_beat`],
 /// the one driver, and keeps its rules — the lock goes at the engine's `stop`, never at the
 /// shutdown signal, and a panic in the beat closes the gates and ends the writes before the
 /// session goes (#438, #444). A second driver for a second backend is where those would be lost.
@@ -2133,6 +2235,8 @@ struct PendingRefresh {
     /// A global view without changes: nothing to do.
     idle: bool,
     rebuild: bool,
+    /// Typed causes of `rebuild`, carried beside the boolean through the supervised run.
+    rebuild_reasons: crate::accumulate::RebuildReasons,
     /// Targets that failed before the run.
     failed: Vec<(String, anyhow::Error)>,
     /// Lookups done so far (the run adds its reads and writes).

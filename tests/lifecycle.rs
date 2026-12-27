@@ -2443,7 +2443,14 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
         )];
         ensure_lazyview_table(&mut c).await?;
         add_views(&mut c, &specs).await?;
-        let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])?;
+        // #853's idle backstop has a production 60 s floor. The noise writes below deliberately
+        // do not arm the ordinary save, so lower only that floor for this test; with the 200 ms
+        // persist interval the resulting backstop is 2.4 s, never a production-cadence wait.
+        let ov = [
+            ("LAZYVIEW_POSITION_PERSIST_MS", "200"),
+            ("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "50"),
+        ];
+        let mut eng = ctx.start_engine(&db, &ov)?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
 
         // What the engine saves by itself — the test writes nothing to the row. The instance id is
@@ -2584,7 +2591,7 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
             if covers { "whole, " } else { "partly, " },
             if covers { "set" } else { "file and position" }
         ));
-        let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         // The line the restart has to earn: the run opened its dump the way the server allows. It
         // is written once per connect, so the wait is on the log rather than a guess at how long
@@ -2641,7 +2648,7 @@ fn lifecycle_saved_cursor_holds_the_whole_set_and_resumes_by_gtid() {
         // opens from the position the run read — because the leg below cuts the cursor the row
         // holds to the narrowed column's width, and a start that had not read the row yet would
         // die on that cut text instead of meeting the narrowed column with a save.
-        let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_POSITION_PERSIST_MS", "200")])?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
         eng.wait_log_line("streaming binlog position=", Duration::from_secs(60))
             .await

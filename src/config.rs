@@ -6,6 +6,259 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
+/// One externally visible environment setting. `name` may contain `<NAME>` for the target-name
+/// portion of `LAZYVIEW_TARGET_<NAME>_...`; the matcher below is the same convention the config
+/// uses when it discovers targets. `default` is the value used when the variable is absent (or the
+/// dynamic rule that supplies it), in the fixture's `type=value` vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvSetting {
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub default: &'static str,
+}
+
+macro_rules! setting {
+    ($name:expr, $kind:literal, $default:literal) => {
+        EnvSetting {
+            name: $name,
+            kind: $kind,
+            default: $default,
+        }
+    };
+}
+
+fn environment_settings() -> Vec<EnvSetting> {
+    let mut settings = Vec::new();
+    /// The connection fields shared by the source, targets and role-specific endpoints.
+    macro_rules! connection_settings {
+        ($prefix:literal, $dsn_default:literal) => {
+            settings.push(setting!(concat!($prefix, "_DSN"), "string", $dsn_default));
+            settings.push(setting!(
+                concat!($prefix, "_HOST"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(concat!($prefix, "_PORT"), "number", "number=3306"));
+            settings.push(setting!(concat!($prefix, "_USER"), "string", "string=root"));
+            settings.push(setting!(
+                concat!($prefix, "_PASSWORD"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_PASSWORD_FILE"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_DATABASE"),
+                "string",
+                "string=unset"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_TLS"),
+                "string",
+                "string=disabled"
+            ));
+            settings.push(setting!(
+                concat!($prefix, "_TLS_CA"),
+                "string",
+                "string=unset"
+            ));
+        };
+    }
+
+    // The `LAZYVIEW_*` names read by configuration, the entrypoint and health settings.
+    // Test-only server-harness variables are deliberately not part of this operator interface.
+    connection_settings!("LAZYVIEW", "string=unset");
+    connection_settings!("LAZYVIEW_TARGET_<NAME>", "string=unset");
+    connection_settings!("LAZYVIEW_TEST_BINLOG", "fallback=source-dsn");
+    connection_settings!("LAZYVIEW_TEST_QUERY", "string=unset");
+    connection_settings!("LAZYVIEW_TEST_META", "fallback=metadata-dsn");
+    connection_settings!("LAZYVIEW_TEST_LOCK", "fallback=metadata-dsn");
+    connection_settings!("LAZYVIEW_READ", "string=unset");
+    settings.extend([
+        setting!(
+            "LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY",
+            "number",
+            "number=1"
+        ),
+        setting!("LAZYVIEW_INSTANCE_ID", "string", "string=default"),
+        setting!("LAZYVIEW_START_MODE", "enum", "enum=resume"),
+        setting!("LAZYVIEW_ON_MISSING_BINLOG", "enum", "enum=fail"),
+        setting!("LAZYVIEW_LAG_OVER_BUDGET", "enum", "enum=pause"),
+        setting!("LAZYVIEW_LAG_HOLD_MAX_MS", "number", "number=3600000"),
+        setting!("LAZYVIEW_LOCK_HEARTBEAT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_LOCK_LEASE_MS", "number", "number=20000"),
+        setting!("LAZYVIEW_SERVER_ID", "number", "dynamic=random-server-id"),
+        setting!("LAZYVIEW_QUERY_CHUNK", "number", "number=1000"),
+        setting!("LAZYVIEW_SUPERVISOR", "enum", "enum=adaptive"),
+        setting!("LAZYVIEW_TARGETS", "list", "dynamic=discovered-targets"),
+        setting!("LAZYVIEW_MAX_SOURCE_CONCURRENCY", "number", "number=4"),
+        setting!("LAZYVIEW_MAX_TARGET_CONCURRENCY", "number", "number=2"),
+        setting!("LAZYVIEW_MAX_INFLIGHT_ROWS", "number", "number=200000"),
+        setting!("LAZYVIEW_CPU_WORKERS", "number", "dynamic=cpu-workers"),
+        setting!("LAZYVIEW_TEST_CATCHUP_PARK", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_PG_SOURCE", "bool", "bool=false"),
+        setting!("LAZYVIEW_TEST_PUBLICATION", "string", "string=lazyview"),
+        setting!(
+            "LAZYVIEW_MEMORY_BUDGET_BYTES",
+            "bytes",
+            "dynamic=cgroup-or-fallback"
+        ),
+        setting!("LAZYVIEW_XA_HOLD_WAIT_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_TARGET_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_XA_HOLD_BYTES", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_PLAN_DELAY", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_BUILD_DELAY", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_READ_CHECK_MISREAD", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_PANIC_VIEW", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_FLOOR_STALL_MS", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_IDENTITY", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_SNAPSHOT", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_FAIL_STATE_READ", "number", "number=0"),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_STALE_REPORT",
+            "string",
+            "string=unset"
+        ),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_FAIL_TARGET",
+            "string",
+            "string=unset"
+        ),
+        setting!("LAZYVIEW_TEST_CATCHUP_TRANSIENT", "string", "string=unset"),
+        setting!(
+            "LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW",
+            "string",
+            "string=unset"
+        ),
+        setting!("LAZYVIEW_TEST_UNDECODABLE_ROWS", "number", "number=0"),
+        setting!("LAZYVIEW_READ_MAX_LAG_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_TEST_LOCK_WAIT_S", "number", "number=60"),
+        setting!("LAZYVIEW_SYNC", "bool", "bool=true"),
+        setting!("LAZYVIEW_DEFINITIONS_DATABASE", "string", "string=unset"),
+        setting!("LAZYVIEW_BATCH_WINDOW_MS", "number", "number=200"),
+        setting!("LAZYVIEW_BATCH_MAX_KEYS", "number", "number=50000"),
+        setting!("LAZYVIEW_WRITE_BATCH_ROWS", "number", "number=500"),
+        setting!(
+            "LAZYVIEW_WRITE_BATCH_BYTES",
+            "number",
+            "dynamic=write-batch-bytes"
+        ),
+        setting!("LAZYVIEW_DROP_REMOVED", "bool", "bool=true"),
+        setting!("LAZYVIEW_BUILD_CONCURRENCY", "number", "number=2"),
+        setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TARGET_TIMEOUT_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_TARGET_LOCK_WAIT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_PLAN_TIMEOUT_MS", "number", "number=10000"),
+        setting!("LAZYVIEW_SWAP_LOCK_WAIT_S", "number", "number=5"),
+        setting!("LAZYVIEW_HEARTBEAT_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_NET_WRITE_TIMEOUT_MS", "number", "number=0"),
+        setting!("LAZYVIEW_VISIBILITY_DELAY_MS", "number", "number=20"),
+        setting!("LAZYVIEW_POSITION_PERSIST_MS", "number", "number=5000"),
+        setting!("LAZYVIEW_HEALTH_ADDR", "string", "string=127.0.0.1:8080"),
+        setting!("LAZYVIEW_HEALTH_TOKEN", "string", "string=unset"),
+        setting!("LAZYVIEW_HEALTH_TOKEN_FILE", "string", "string=unset"),
+        setting!("LAZYVIEW_LOG_FORMAT", "string", "string=text"),
+        setting!(
+            "LAZYVIEW_LIVENESS_STALL_SECS",
+            "seconds",
+            "dynamic=health-stall"
+        ),
+        setting!(
+            "LAZYVIEW_LIVENESS_BOOT_STALL_SECS",
+            "seconds",
+            "dynamic=health-boot-stall"
+        ),
+        setting!(
+            "LAZYVIEW_READY_DISCONNECT_GRACE_SECS",
+            "seconds",
+            "dynamic=health-disconnect-grace"
+        ),
+        setting!("LAZYVIEW_READY_REQUIRE_ALL", "bool", "bool=false"),
+    ]);
+    settings
+}
+
+/// The environment registry, initialized once rather than allocated on each config lookup.
+pub fn environment() -> &'static [EnvSetting] {
+    static SETTINGS: std::sync::OnceLock<Vec<EnvSetting>> = std::sync::OnceLock::new();
+    SETTINGS.get_or_init(environment_settings)
+}
+
+/// Find a registry entry for a concrete name, including the target-name pattern.
+pub fn env_setting(name: &str) -> Option<&'static EnvSetting> {
+    environment().iter().find(|setting| {
+        if setting.name == name {
+            return true;
+        }
+        let Some((prefix, suffix)) = setting.name.split_once("<NAME>") else {
+            return false;
+        };
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            .is_some_and(|middle| !middle.is_empty())
+    })
+}
+
+fn note_default(name: &str, expected: &str) {
+    let setting = env_setting(name);
+    debug_assert!(
+        setting.is_some_and(|setting| setting.default == expected),
+        "{name} default {expected:?} does not match the ENVIRONMENT registry ({:?})",
+        setting.map(|setting| setting.default)
+    );
+}
+
+fn note_number_default(name: &str, value: u64) {
+    if let Some(setting) = env_setting(name) {
+        if let Some(expected) = setting.default.strip_prefix("number=") {
+            debug_assert!(
+                expected.parse::<u64>().ok() == Some(value),
+                "{name} default {value} does not match the ENVIRONMENT registry ({})",
+                setting.default
+            );
+        }
+    }
+}
+
+fn note_bool_default(name: &str, value: bool) {
+    if let Some(setting) = env_setting(name) {
+        if let Some(expected) = setting.default.strip_prefix("bool=") {
+            debug_assert!(
+                (expected == "true") == value,
+                "{name} default {value} does not match the ENVIRONMENT registry ({})",
+                setting.default
+            );
+        }
+    }
+}
+
+/// The entrypoint's logging variable, shared with the environment registry.
+pub const LOG_FORMAT_ENV: &str = "LAZYVIEW_LOG_FORMAT";
+
+/// The default log format, rather than a second copy of the text default in `main`.
+pub fn default_log_format() -> &'static str {
+    env_setting(LOG_FORMAT_ENV)
+        .and_then(|setting| setting.default.strip_prefix("string="))
+        .unwrap_or("text")
+}
+
+/// The loopback health address used when `LAZYVIEW_HEALTH_ADDR` is absent.
+pub fn default_health_addr() -> std::net::SocketAddr {
+    env_setting("LAZYVIEW_HEALTH_ADDR")
+        .and_then(|setting| setting.default.strip_prefix("string="))
+        .unwrap_or("127.0.0.1:8080")
+        .parse()
+        .expect("the registered health address is a socket address")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMode {
     /// Continue from the saved binlog position; build only views without valid state.
@@ -509,35 +762,11 @@ pub struct Config {
     /// watch a stall mature — or prove that one never matures while a build holds the floor
     /// (#511) — without waiting half a minute for the engine's clock.
     pub test_floor_stall_ms: Option<u64>,
-    /// Test hook `LAZYVIEW_TEST_BUILD_HOLD_BYTES=<bytes>`: the byte budget of changes buffered
-    /// for building versions instead of the budget the total gave it (see `Engine::hold_for_builds`).
-    pub test_build_hold_bytes: Option<usize>,
-    /// Test hook `LAZYVIEW_TEST_LAG_HOLD_BYTES=<bytes>`: the byte budget of the changes kept
-    /// for targets that are behind instead of the budget the total gave it, so a test can run that
-    /// buffer far below its size (past it the arm `Config::lag_over_budget` names acts, per
-    /// target: `exec::Dedup::lag_overflow`).
-    pub test_lag_hold_bytes: Option<usize>,
-    /// Test hook `LAZYVIEW_TEST_LAG_TARGET_BYTES=<bytes>`: the byte budget of the keys kept for
-    /// ONE target that is behind, instead of the share of the lag hold the total gave it (the
-    /// aggregate above is `test_lag_hold_bytes`; `exec::Dedup::lag_overflow` reads this one, so a
-    /// test can drive one target past its bound and see what that target alone costs).
-    pub test_lag_target_bytes: Option<usize>,
-    /// Test hook `LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES=<bytes>`: the byte budget of the changes
-    /// buffered for lagging targets' whole-view catch-up builds, all of them together, instead of
-    /// the budget the total gave it (see `Engine::build_budget_action`: past it an attempt is
-    /// dropped and the shared binlog reader keeps reading).
-    pub test_lag_build_hold_bytes: Option<usize>,
-    /// Test hook `LAZYVIEW_TEST_CASCADE_HOLD_BYTES=<bytes>`: the byte budget of the in-memory
-    /// cascade cache (`crate::cascade`, the kept child rows; the bound acts at the put/child/
-    /// parent call sites of `crate::accumulate`) instead of the budget the total gave it, so a
-    /// test can run that cache far below the size of the child table it keeps rows for.
-    pub test_cascade_hold_bytes: Option<usize>,
-    /// Test hook `LAZYVIEW_TEST_XA_HOLD_BYTES=<bytes>`: the byte budget of the rows the XA
-    /// transactions of this run keep (the open one plus every prepared one) instead of the budget
-    /// the total gave it, so a test can run that buffer far below its size. Past it the rows of a
-    /// table are no longer kept and the views that read it take one whole-view refresh at the
-    /// commit (`Engine::xa_shed_table`, `Engine::xa_committed`; the review R-01 XA bound).
-    pub test_xa_hold_bytes: Option<usize>,
+    /// Test hook `LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS=<ms>`: the floor of the idle position-save
+    /// backstop instead of the production 60 s floor. The ordinary persist interval and its
+    /// multiplier are unchanged, so a test can shorten that backstop without making production
+    /// saves frequent; `0` or unset keeps the production floor.
+    pub test_idle_save_floor_ms: Option<u64>,
     /// The engine's byte budgets — the read-ahead queue, the build hold, the XA hold, the lag
     /// hold, the dedup core and the cascade cache — derived once at startup from
     /// `LAZYVIEW_MEMORY_BUDGET_BYTES`, the container's cgroup limit, or the historical constants
@@ -705,161 +934,7 @@ impl std::fmt::Debug for Config {
     }
 }
 
-/// One test override of a byte budget of [`Config::mem`], and the ONE shape all of them share
-/// (review R-7.1, #592): a variable named by the convention `LAZYVIEW_TEST_<KIND>_HOLD_BYTES`,
-/// holding a byte count, that replaces the one field of the derived budgets its entry names — so
-/// a test runs one buffer far below the size the memory total gave it (`LAZYVIEW_TEST_BUILD_HOLD_BYTES`
-/// and the build hold, `LAZYVIEW_TEST_CASCADE_HOLD_BYTES` and the cascade cache, …).
-///
-/// What is shared is the whole shape: the name convention ([`HOLD_HOOKS`], checked by
-/// `tests::every_hold_hook_follows_the_name_convention`), the parse with its "unset or 0 means the
-/// derived budget" rule ([`read_hold_hook`]), and the apply ([`apply_hold_hook`]). Before this
-/// each hook was its own copy of those two pieces of code, five of them, which is how a sixth
-/// bounded buffer would have got a sixth copy instead of a sixth entry. `Config` keeps one named
-/// `test_*_hold_bytes` field per hook, because a test reads those by name; what a new kind adds is
-/// one `HoldHook` and one `let`, not a copy.
-pub struct HoldHook {
-    /// The variable, written out in full so that a grep for the name an operator or a test sets
-    /// lands on the hook. Its shape is the convention, and the test named above is what makes
-    /// writing it out safe: `LAZYVIEW_TEST_<KIND>_HOLD_BYTES`.
-    env: &'static str,
-    /// Reads the field of [`Config::mem`] this hook overrides, and [`Self::set`] writes it: the
-    /// pair is what lets one table-driven test prove, for every kind, that the variable, the named
-    /// `test_*_hold_bytes` field and the derived budget all say the same thing.
-    get: fn(&crate::mem::MemoryBudget) -> usize,
-    /// The field of [`Config::mem`] this hook overrides — the one thing that differs per kind.
-    set: fn(&mut crate::mem::MemoryBudget, usize),
-}
-
-impl HoldHook {
-    /// The variable this hook reads (`LAZYVIEW_TEST_<KIND>_HOLD_BYTES`).
-    pub fn env(&self) -> &'static str {
-        self.env
-    }
-
-    /// The budget this hook overrides, as `mem` currently holds it: the read of the pair whose
-    /// write is [`Self::apply`], which is what lets one table-driven test check the variable, the
-    /// named `test_*_hold_bytes` field and this derived number against each other for every kind.
-    pub fn read(&self, mem: &crate::mem::MemoryBudget) -> usize {
-        (self.get)(mem)
-    }
-
-    /// The hook's whole effect: point the field it names at `bytes`. `Config::from_lookup` is the
-    /// only caller in the engine (through [`apply_hold_hook`], which is where the "unset means the
-    /// derived budget" rule lives), and a new kind of bounded buffer reaches its budget through
-    /// this and nothing else.
-    pub fn apply(&self, mem: &mut crate::mem::MemoryBudget, bytes: usize) {
-        (self.set)(mem, bytes);
-    }
-}
-
-/// `LAZYVIEW_TEST_BUILD_HOLD_BYTES`: changes buffered for building versions
-/// (`Engine::hold_for_builds`).
-const BUILD_HOLD_HOOK: HoldHook = HoldHook {
-    env: "LAZYVIEW_TEST_BUILD_HOLD_BYTES",
-    get: |m| m.build_hold_bytes,
-    set: |m, b| m.build_hold_bytes = b,
-};
-/// `LAZYVIEW_TEST_LAG_HOLD_BYTES`: the keys kept for behind targets, all together.
-const LAG_HOLD_HOOK: HoldHook = HoldHook {
-    env: "LAZYVIEW_TEST_LAG_HOLD_BYTES",
-    get: |m| m.lag_hold_bytes,
-    set: |m, b| m.lag_hold_bytes = b,
-};
-/// `LAZYVIEW_TEST_LAG_TARGET_BYTES`: the share of the lag hold ONE behind target may hold
-/// (`exec::Dedup::lag_overflow`). The odd name of the family — a target's share, not a hold — so
-/// the convention is stated on the field it breaks, in the test's message.
-const LAG_TARGET_HOOK: HoldHook = HoldHook {
-    env: "LAZYVIEW_TEST_LAG_TARGET_BYTES",
-    get: |m| m.lag_target_bytes,
-    set: |m, b| m.lag_target_bytes = b,
-};
-/// `LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES`: the whole-view catch-up builds of behind targets
-/// (`Engine::build_budget_action`). Also off-pattern (a build hold, not a hold of kept keys).
-const LAG_BUILD_HOLD_HOOK: HoldHook = HoldHook {
-    env: "LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES",
-    get: |m| m.lag_build_hold_bytes,
-    set: |m, b| m.lag_build_hold_bytes = b,
-};
-/// `LAZYVIEW_TEST_CASCADE_HOLD_BYTES`: the in-memory cascade cache (`crate::cascade`, the bound
-/// of `crate::accumulate`'s call sites).
-const CASCADE_HOLD_HOOK: HoldHook = HoldHook {
-    env: "LAZYVIEW_TEST_CASCADE_HOLD_BYTES",
-    get: |m| m.cascade_hold_bytes,
-    set: |m, b| m.cascade_hold_bytes = b,
-};
-/// `LAZYVIEW_TEST_XA_HOLD_BYTES`: the rows the unresolved XA transactions keep (`Engine::xa_holds_more`
-/// is the gate that acts on it, review R-01).
-const XA_HOLD_HOOK: HoldHook = HoldHook {
-    env: "LAZYVIEW_TEST_XA_HOLD_BYTES",
-    get: |m| m.xa_hold_bytes,
-    set: |m, b| m.xa_hold_bytes = b,
-};
-
-/// Every byte budget a test may override, in one list: the single place that says which of the
-/// derived budgets has a hook, so the hooks cannot drift into six dialects of the same rule.
-const HOLD_HOOKS: &[&HoldHook] = &[
-    &BUILD_HOLD_HOOK,
-    &LAG_HOLD_HOOK,
-    &LAG_TARGET_HOOK,
-    &LAG_BUILD_HOLD_HOOK,
-    &CASCADE_HOLD_HOOK,
-    &XA_HOLD_HOOK,
-];
-
-/// Reads one hook through `num`, the same way every hook is read: unset, or `0`, is `None` —
-/// "keep the budget the memory total gave" — and any other value is the byte count the test asked
-/// for. The parse and that rule exist once, so a new kind cannot get them slightly wrong.
-fn read_hold_hook(
-    num: &impl Fn(&str, u64) -> Result<u64>,
-    hook: &HoldHook,
-) -> Result<Option<usize>> {
-    Ok(Some(num(hook.env, 0)? as usize).filter(|&b| b > 0))
-}
-
-/// Applies one hook read by [`read_hold_hook`] to the field its entry names; `None` leaves the
-/// derived budget alone. Startup code only: `Config::from_lookup` resolves the budgets once.
-fn apply_hold_hook(mem: &mut crate::mem::MemoryBudget, hook: &HoldHook, value: Option<usize>) {
-    if let Some(b) = value {
-        hook.apply(mem, b);
-    }
-}
-
-/// Every hook of the table, for anything that has to walk them as a list — the tests that pin the
-/// name convention and the one-variable-one-field-one-budget identity for every kind rather than
-/// for the five someone remembered to write down.
-pub fn hold_hooks() -> &'static [&'static HoldHook] {
-    HOLD_HOOKS
-}
-
 impl Config {
-    /// The value of one hook of [`HOLD_HOOKS`] as this `Config` carries it — the ONE accessor
-    /// between the table and the named `test_*_hold_bytes` fields, so the two cannot become two
-    /// sources of truth: `Config::from_lookup` reads each variable once through
-    /// [`read_hold_hook`], hands the value to [`apply_hold_hook`] for the budget and to the field
-    /// of the same name, and `tests::every_hold_hook_is_one_variable_one_field_one_budget` walks
-    /// the table asking this for each entry (`None` means the hook is unset, not that the table
-    /// forgot it: the `debug_assert` says which).
-    pub fn hold_hook(&self, hook: &HoldHook) -> Option<usize> {
-        let v = if hook.env == BUILD_HOLD_HOOK.env {
-            self.test_build_hold_bytes
-        } else if hook.env == LAG_HOLD_HOOK.env {
-            self.test_lag_hold_bytes
-        } else if hook.env == LAG_TARGET_HOOK.env {
-            self.test_lag_target_bytes
-        } else if hook.env == LAG_BUILD_HOLD_HOOK.env {
-            self.test_lag_build_hold_bytes
-        } else if hook.env == CASCADE_HOLD_HOOK.env {
-            self.test_cascade_hold_bytes
-        } else if hook.env == XA_HOLD_HOOK.env {
-            self.test_xa_hold_bytes
-        } else {
-            debug_assert!(false, "no Config field for the hold hook {}", hook.env);
-            return None;
-        };
-        v
-    }
-
     pub fn from_env() -> Result<Config> {
         // Targets configured as LAZYVIEW_TARGET_<NAME>_{DSN,HOST} are discovered automatically.
         let discovered: Vec<String> = std::env::vars()
@@ -914,6 +989,7 @@ impl Config {
         // variables have when unset. The name is the rule, so no hook can be missed here.
         let get = |k: &str| test_hook_get(TEST_HOOKS_ON, &get, k);
         let num = |k: &str, d: u64| -> Result<u64> {
+            note_number_default(k, d);
             match get(k) {
                 Some(v) => v
                     .trim()
@@ -923,6 +999,7 @@ impl Config {
             }
         };
         let flag = |k: &str, d: bool| -> Result<bool> {
+            note_bool_default(k, d);
             match get(k).map(|v| v.trim().to_ascii_lowercase()) {
                 None => Ok(d),
                 Some(v) if ["1", "true", "yes", "on"].contains(&v.as_str()) => Ok(true),
@@ -939,7 +1016,10 @@ impl Config {
         // The DSN's scheme chooses the source's family once; binlog::replica_opts stays the
         // MySQL-only DSN parser.
         let source_family = source_family_of(&dsn, test_pg_source)?;
-        let instance_id = get("LAZYVIEW_INSTANCE_ID").unwrap_or_else(|| "default".into());
+        let instance_id = get("LAZYVIEW_INSTANCE_ID").unwrap_or_else(|| {
+            note_default("LAZYVIEW_INSTANCE_ID", "string=default");
+            "default".into()
+        });
         // The telemetry gate, read once and here only: `crate::otel` is host-neutral code (H2) and
         // takes the resolved file as a parameter of `init`, so the same module serves lazy-wire-fire's
         // own value too. The gate opens the file and parses it, so anything that is not an existing
@@ -962,7 +1042,10 @@ impl Config {
             None
         };
         let start_mode = match get("LAZYVIEW_START_MODE").map(|v| v.to_ascii_lowercase()) {
-            None => StartMode::Resume,
+            None => {
+                note_default("LAZYVIEW_START_MODE", "enum=resume");
+                StartMode::Resume
+            }
             Some(v) => match v.as_str() {
                 "resume" => StartMode::Resume,
                 "rebuild" => StartMode::Rebuild,
@@ -972,7 +1055,10 @@ impl Config {
         };
         let on_missing_binlog =
             match get("LAZYVIEW_ON_MISSING_BINLOG").map(|v| v.to_ascii_lowercase()) {
-                None => MissingBinlog::Fail,
+                None => {
+                    note_default("LAZYVIEW_ON_MISSING_BINLOG", "enum=fail");
+                    MissingBinlog::Fail
+                }
                 Some(v) => match v.as_str() {
                     "fail" => MissingBinlog::Fail,
                     "rebuild" => MissingBinlog::Rebuild,
@@ -990,7 +1076,10 @@ impl Config {
         // repair arm, with `pause` (ruling 4's memory-safe interim default) the other arm.
         let lag_over_budget =
             match get("LAZYVIEW_LAG_OVER_BUDGET").map(|v| v.trim().to_ascii_lowercase()) {
-                None => LagOverBudget::default(),
+                None => {
+                    note_default("LAZYVIEW_LAG_OVER_BUDGET", "enum=pause");
+                    LagOverBudget::default()
+                }
                 Some(v) => match v.as_str() {
                     "" | "pause" => LagOverBudget::Pause,
                     "drop_refresh" => LagOverBudget::DropRefresh,
@@ -1016,7 +1105,10 @@ impl Config {
                 .trim()
                 .parse()
                 .context("LAZYVIEW_SERVER_ID must be a number")?,
-            None => random_server_id(),
+            None => {
+                note_default("LAZYVIEW_SERVER_ID", "dynamic=random-server-id");
+                random_server_id()
+            }
         };
         if server_id == 0 {
             bail!("LAZYVIEW_SERVER_ID must not be 0");
@@ -1027,7 +1119,10 @@ impl Config {
         }
         let supervisor_mode =
             match get("LAZYVIEW_SUPERVISOR").map(|v| v.trim().to_ascii_lowercase()) {
-                None => SupervisorMode::Adaptive,
+                None => {
+                    note_default("LAZYVIEW_SUPERVISOR", "enum=adaptive");
+                    SupervisorMode::Adaptive
+                }
                 Some(v) => match v.as_str() {
                     "" | "adaptive" => SupervisorMode::Adaptive,
                     "fixed" => SupervisorMode::Fixed,
@@ -1164,16 +1259,15 @@ impl Config {
         if explicit_total == Some(0) {
             bail!("LAZYVIEW_MEMORY_BUDGET_BYTES must be > 0");
         }
-        // The test overrides of the derived byte budgets: every one of them read and applied
-        // through the one pair of helpers over `HOLD_HOOKS` (the shape of a hook is the
-        // convention, not six copies of it — review R-7.1). The named fields are what a test
-        // reads back, and `Config::hold_hook` is the accessor that keeps table and field one fact.
-        let test_build_hold_bytes = read_hold_hook(&num, &BUILD_HOLD_HOOK)?;
-        let test_lag_hold_bytes = read_hold_hook(&num, &LAG_HOLD_HOOK)?;
-        let test_lag_target_bytes = read_hold_hook(&num, &LAG_TARGET_HOOK)?;
-        let test_lag_build_hold_bytes = read_hold_hook(&num, &LAG_BUILD_HOLD_HOOK)?;
-        let test_cascade_hold_bytes = read_hold_hook(&num, &CASCADE_HOLD_HOOK)?;
-        let test_xa_hold_bytes = read_hold_hook(&num, &XA_HOLD_HOOK)?;
+        // The test overrides of the derived byte budgets. Each variable is read once; a nonzero
+        // value replaces only its corresponding budget in `mem`, while unset or zero keeps the
+        // derived value.
+        let build_hold_bytes = num("LAZYVIEW_TEST_BUILD_HOLD_BYTES", 0)? as usize;
+        let lag_hold_bytes = num("LAZYVIEW_TEST_LAG_HOLD_BYTES", 0)? as usize;
+        let lag_target_bytes = num("LAZYVIEW_TEST_LAG_TARGET_BYTES", 0)? as usize;
+        let lag_build_hold_bytes = num("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", 0)? as usize;
+        let cascade_hold_bytes = num("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", 0)? as usize;
+        let xa_hold_bytes = num("LAZYVIEW_TEST_XA_HOLD_BYTES", 0)? as usize;
         let xa_hold_wait = Duration::from_millis(num("LAZYVIEW_XA_HOLD_WAIT_MS", 60_000)?);
         let mut mem = crate::mem::MemoryBudget::resolve_from(
             explicit_total,
@@ -1182,12 +1276,24 @@ impl Config {
             read_memtotal,
         );
         // A test that shrinks one buffer below what the total gives it still can (the hooks).
-        apply_hold_hook(&mut mem, &BUILD_HOLD_HOOK, test_build_hold_bytes);
-        apply_hold_hook(&mut mem, &CASCADE_HOLD_HOOK, test_cascade_hold_bytes);
-        apply_hold_hook(&mut mem, &LAG_HOLD_HOOK, test_lag_hold_bytes);
-        apply_hold_hook(&mut mem, &LAG_TARGET_HOOK, test_lag_target_bytes);
-        apply_hold_hook(&mut mem, &LAG_BUILD_HOLD_HOOK, test_lag_build_hold_bytes);
-        apply_hold_hook(&mut mem, &XA_HOLD_HOOK, test_xa_hold_bytes);
+        if build_hold_bytes > 0 {
+            mem.build_hold_bytes = build_hold_bytes;
+        }
+        if cascade_hold_bytes > 0 {
+            mem.cascade_hold_bytes = cascade_hold_bytes;
+        }
+        if lag_hold_bytes > 0 {
+            mem.lag_hold_bytes = lag_hold_bytes;
+        }
+        if lag_target_bytes > 0 {
+            mem.lag_target_bytes = lag_target_bytes;
+        }
+        if lag_build_hold_bytes > 0 {
+            mem.lag_build_hold_bytes = lag_build_hold_bytes;
+        }
+        if xa_hold_bytes > 0 {
+            mem.xa_hold_bytes = xa_hold_bytes;
+        }
 
         Ok(Config {
             dsn,
@@ -1196,7 +1302,10 @@ impl Config {
             publication: get("LAZYVIEW_TEST_PUBLICATION")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "lazyview".into()),
+                .unwrap_or_else(|| {
+                    note_default("LAZYVIEW_TEST_PUBLICATION", "string=lazyview");
+                    "lazyview".into()
+                }),
             targets,
             start_mode,
             sync: flag("LAZYVIEW_SYNC", true)?,
@@ -1234,12 +1343,8 @@ impl Config {
                 .map(|v| TestPanic::parse("LAZYVIEW_TEST_PANIC_VIEW", &v))
                 .transpose()?,
             test_floor_stall_ms: Some(num("LAZYVIEW_TEST_FLOOR_STALL_MS", 0)?).filter(|&v| v > 0),
-            test_build_hold_bytes,
-            test_lag_hold_bytes,
-            test_lag_target_bytes,
-            test_lag_build_hold_bytes,
-            test_cascade_hold_bytes,
-            test_xa_hold_bytes,
+            test_idle_save_floor_ms: Some(num("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", 0)?)
+                .filter(|&v| v > 0),
             mem,
             lag_over_budget,
             lag_hold_max,
@@ -1287,7 +1392,10 @@ impl Config {
             // (LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080); the container health check still works, it
             // probes its own loopback.
             health_addr: match get("LAZYVIEW_HEALTH_ADDR").map(|v| v.trim().to_string()) {
-                None => Some(([127, 0, 0, 1], 8080).into()),
+                None => {
+                    note_default("LAZYVIEW_HEALTH_ADDR", "string=127.0.0.1:8080");
+                    Some(default_health_addr())
+                }
                 Some(v) if v.is_empty() || v.eq_ignore_ascii_case("off") => None,
                 Some(v) => Some(v.parse().with_context(|| {
                     format!("LAZYVIEW_HEALTH_ADDR must be host:port or off, got {v}")
@@ -1676,13 +1784,19 @@ fn assemble(
     };
     let db = part("DATABASE")
         .ok_or_else(|| anyhow!("{prefix}_DATABASE is required (the schema lazyview works in)"))?;
-    let user = part("USER").unwrap_or_else(|| "root".into());
+    let user = part("USER").unwrap_or_else(|| {
+        note_default(&format!("{prefix}_USER"), "string=root");
+        "root".into()
+    });
     let port: u16 = match part("PORT") {
         Some(p) => p
             .trim()
             .parse()
             .with_context(|| format!("{prefix}_PORT must be a port number"))?,
-        None => 3306,
+        None => {
+            note_default(&format!("{prefix}_PORT"), "number=3306");
+            3306
+        }
     };
     let auth = match password {
         Some(pw) => format!("{}:{}", encode(&user), encode(pw.expose())),
@@ -1733,6 +1847,24 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_lookup(|k| m.get(k).cloned())
+    }
+
+    // Test-only view of the variables and the `Config::mem` budget each one overrides. Production
+    // reads and applies the variables directly; this table lets the tests check each budget without
+    // keeping a second set of Config fields in agreement with it.
+    type HoldBudget = (&'static str, fn(&crate::mem::MemoryBudget) -> usize);
+
+    fn hold_budgets() -> [HoldBudget; 6] {
+        [
+            ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", |m| m.build_hold_bytes),
+            ("LAZYVIEW_TEST_LAG_HOLD_BYTES", |m| m.lag_hold_bytes),
+            ("LAZYVIEW_TEST_LAG_TARGET_BYTES", |m| m.lag_target_bytes),
+            ("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", |m| {
+                m.lag_build_hold_bytes
+            }),
+            ("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", |m| m.cascade_hold_bytes),
+            ("LAZYVIEW_TEST_XA_HOLD_BYTES", |m| m.xa_hold_bytes),
+        ]
     }
 
     /// What may be printed of a DSN, per shape. Every password here contains `s3` and nothing else
@@ -1840,6 +1972,53 @@ mod tests {
         .is_err());
     }
 
+    /// `LAZYVIEW_TEST_PG_SOURCE=1` lets a `postgres://` DSN through for the source and for the
+    /// metadata and lock roles (the endpoints `Engine::start` then opens by family); without the hook
+    /// every one of them is refused with the message it always had. A build without test hooks reads
+    /// neither the hook nor the role hooks: a `postgres://` source is refused there as before.
+    #[test]
+    fn the_pg_source_hook_admits_postgres_endpoints_and_only_it() {
+        let pg = "postgres://lv@pg:5432/app";
+        let refused = "PostgreSQL sources are not supported yet (postgres:// LAZYVIEW_DSN)";
+        for k in [
+            "LAZYVIEW_DSN",
+            "LAZYVIEW_TEST_META_DSN",
+            "LAZYVIEW_TEST_LOCK_DSN",
+        ] {
+            let mut pairs = vec![("LAZYVIEW_DSN", "mysql://lv@my:3306/app")];
+            pairs.retain(|(p, _)| *p != k);
+            pairs.push((k, pg));
+            assert_eq!(
+                cfg(&pairs).unwrap_err().to_string(),
+                refused,
+                "{k}, no hook"
+            );
+            pairs.push(("LAZYVIEW_TEST_PG_SOURCE", "1"));
+            let c = cfg(&pairs).unwrap_or_else(|e| panic!("{k} with the hook: {e:#}"));
+            assert!(c.test_pg_source);
+            let (got, family) = match k {
+                "LAZYVIEW_DSN" => (Some(c.dsn.clone()), crate::dialect::Family::Postgres),
+                "LAZYVIEW_TEST_META_DSN" => {
+                    (c.test_meta_dsn.clone(), crate::dialect::Family::Mysql)
+                }
+                _ => (c.test_lock_dsn.clone(), crate::dialect::Family::Mysql),
+            };
+            assert!(
+                got.as_deref().is_some_and(|d| d.starts_with(pg)),
+                "{k}: {got:?}"
+            );
+            assert_eq!(c.source_family, family, "{k}");
+        }
+        let m: HashMap<String, String> = [("LAZYVIEW_DSN", pg), ("LAZYVIEW_TEST_PG_SOURCE", "1")]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let get = |key: &str| m.get(key).cloned();
+        let release =
+            Config::from_lookup_with_mem_read(|key| test_hook_get(false, &get, key), &mut |_| None);
+        assert_eq!(release.unwrap_err().to_string(), refused);
+    }
+
     /// The telemetry gate: `OTEL_CONFIG_FILE` is the switch *and* the config source. Unset, empty or
     /// whitespace-only is off, and off quietly; an existing readable regular file is on; anything
     /// else — a missing path, a directory — is off with the one `WARN` that names the variable and
@@ -1927,6 +2106,7 @@ mod tests {
 
     #[test]
     fn plan_budget() {
+        let plain = cfg(&[("LAZYVIEW_DSN", "x")]).unwrap();
         let c = cfg(&[("LAZYVIEW_DSN", "x")]).unwrap();
         assert_eq!(c.plan_timeout, Duration::from_secs(10));
         assert_eq!(c.test_plan_delay, None);
@@ -1940,16 +2120,18 @@ mod tests {
         assert_eq!(
             (
                 c.test_build_delay.clone(),
-                c.test_build_hold_bytes,
-                c.test_lag_hold_bytes,
-                c.test_lag_target_bytes,
-                c.test_lag_build_hold_bytes,
-                c.test_cascade_hold_bytes,
-                c.test_xa_hold_bytes,
-                c.test_floor_stall_ms
+                c.test_floor_stall_ms,
+                c.test_idle_save_floor_ms
             ),
-            (None, None, None, None, None, None, None, None)
+            (None, None, None)
         );
+        for (env, get) in hold_budgets() {
+            assert_eq!(
+                get(&c.mem),
+                get(&plain.mem),
+                "{env} changed a budget without being set"
+            );
+        }
         let c = cfg(&[
             ("LAZYVIEW_DSN", "x"),
             ("LAZYVIEW_PLAN_TIMEOUT_MS", "1500"),
@@ -1962,6 +2144,7 @@ mod tests {
             ("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "4096"),
             ("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "16384"),
             ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1500"),
+            ("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "50"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_SWAP_LOCK_WAIT_S", "3"),
             ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "9000"),
@@ -1992,13 +2175,12 @@ mod tests {
             c.test_read_check_misread.as_deref(),
             Some("/*read_check_misread*/")
         );
-        assert_eq!(c.test_build_hold_bytes, Some(1_700_000));
-        assert_eq!(c.test_lag_hold_bytes, Some(32));
-        // Every hook of the family, read through the one helper: a kind whose variable the shared
-        // reader did not reach would say `None` here.
-        assert_eq!(c.test_lag_target_bytes, Some(24));
-        assert_eq!(c.test_lag_build_hold_bytes, Some(4096));
-        assert_eq!(c.test_cascade_hold_bytes, Some(16384));
+        assert_eq!(c.mem.build_hold_bytes, 1_700_000);
+        assert_eq!(c.mem.lag_hold_bytes, 32);
+        // Every hook of the family reaches the budget it names in `mem`.
+        assert_eq!(c.mem.lag_target_bytes, 24);
+        assert_eq!(c.mem.lag_build_hold_bytes, 4096);
+        assert_eq!(c.mem.cascade_hold_bytes, 16384);
         // The stall bound, in ms, and `None` for a build that sets 0: the hook is there to
         // shorten a wait a test would rather not sit through (#511), not to disable the line.
         assert_eq!(c.test_floor_stall_ms, Some(1500));
@@ -2009,6 +2191,21 @@ mod tests {
             None
         );
         assert!(cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_FLOOR_STALL_MS", "x")]).is_err());
+        assert_eq!(c.test_idle_save_floor_ms, Some(50));
+        assert_eq!(
+            cfg(&[
+                ("LAZYVIEW_DSN", "x"),
+                ("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "0")
+            ])
+            .unwrap()
+            .test_idle_save_floor_ms,
+            None
+        );
+        assert!(cfg(&[
+            ("LAZYVIEW_DSN", "x"),
+            ("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "x")
+        ])
+        .is_err());
         for bad in ["250", ":250", "m:x"] {
             assert!(
                 cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_PLAN_DELAY", bad)]).is_err(),
@@ -2088,90 +2285,77 @@ mod tests {
         }
     }
 
-    /// The name convention every byte-budget hook follows is `LAZYVIEW_TEST_<KIND>_HOLD_BYTES`, and
-    /// it holds for every entry of [`HOLD_HOOKS`] that names a hold — the check that lets the entries
-    /// write their variable out in full (so a grep for the name an operator or a test sets lands on
-    /// the hook) without the names becoming a second source of truth about the family. Two entries
-    /// are named here as the exceptions, and not renamed, because suites of tests set them by name
-    /// today: `LAZYVIEW_TEST_LAG_TARGET_BYTES` is one behind target's SHARE of the lag hold rather
-    /// than a hold of its own, and `LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES` is a hold but of buffered
-    /// changes for builds, which is why its kind reads `LAG_BUILD`.
+    /// The name convention every byte-budget hook follows is `LAZYVIEW_TEST_<KIND>_HOLD_BYTES`.
+    /// The test-only table names each variable and the `Config::mem` budget it reads; production
+    /// applies each variable directly, so there is no second Config field to keep in agreement.
+    /// Two entries are exceptions, and not renamed, because suites set them by name today:
+    /// `LAZYVIEW_TEST_LAG_TARGET_BYTES` is one behind target's SHARE of the lag hold rather than a
+    /// hold of its own, and `LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES` is a hold but of buffered changes
+    /// for builds, which is why its kind reads `LAG_BUILD`.
     #[test]
     fn every_hold_hook_follows_the_name_convention() {
         const PREFIX: &str = "LAZYVIEW_TEST_";
         const OFF_PATTERN: &[&str] = &["LAZYVIEW_TEST_LAG_TARGET_BYTES"];
-        for h in hold_hooks() {
+        let hooks = hold_budgets();
+        for (env, _) in hooks.iter().copied() {
             assert!(
-                h.env.starts_with(PREFIX) && h.env.ends_with("_BYTES"),
+                env.starts_with(PREFIX) && env.ends_with("_BYTES"),
                 "{} is not LAZYVIEW_TEST_<KIND>_BYTES, the shape the family shares",
-                h.env
+                env
             );
-            let kind = &h.env[PREFIX.len()..h.env.len() - "_BYTES".len()];
-            assert!(!kind.is_empty(), "{} names no kind", h.env);
+            let kind = &env[PREFIX.len()..env.len() - "_BYTES".len()];
+            assert!(!kind.is_empty(), "{} names no kind", env);
             assert_eq!(
                 kind,
                 &kind.to_ascii_uppercase(),
                 "{}: the kind {kind} is not the upper-case kind the convention says",
-                h.env
+                env
             );
-            if !OFF_PATTERN.contains(&h.env) {
+            if !OFF_PATTERN.contains(&env) {
                 assert!(
                     kind.ends_with("_HOLD"),
                     "{} names a budget but is not LAZYVIEW_TEST_<KIND>_HOLD_BYTES; if it is not a \
                      hold of kept bytes, add it to OFF_PATTERN with the reason it is not",
-                    h.env
+                    env
                 );
             }
-            // One entry per budget: two entries for one field would be the two sources of truth
-            // this whole extraction exists to remove.
             assert_eq!(
-                hold_hooks().iter().filter(|o| o.env == h.env).count(),
+                hooks.iter().filter(|o| o.0 == env).count(),
                 1,
-                "{} is in HOLD_HOOKS twice",
-                h.env
+                "{} is in the test table twice",
+                env
             );
         }
     }
 
-    /// One variable, one `Config` field, one budget — for every kind at once (review R-7.1).
-    /// Setting a hook's variable has to reach the named field (through [`Config::hold_hook`], the
-    /// one accessor between the table and the fields) and the budget its entry names
-    /// ([`HoldHook::get`]), and reach nothing else: every other budget of the same `Config` still
-    /// carries what the memory total gave it. That last half is what the five copies left
-    /// unproven — a hook that wrote two fields, or the neighbouring one, passed every test on
-    /// main, and a shared table makes it worth checking for all of them at once.
+    /// Each variable moves exactly its own budget in `Config::mem` and no other. The total is
+    /// pinned so the derived budgets compared against are the same on a runner with another cgroup
+    /// limit (`cfg` otherwise reads the machine's own files).
     #[test]
-    fn every_hold_hook_is_one_variable_one_field_one_budget() {
-        // The total pinned so the derived budgets this compares against are the same on a runner
-        // with another cgroup limit (`cfg` reads the machine's own files otherwise).
+    fn every_hold_hook_moves_exactly_its_own_budget() {
         let base = [
             ("LAZYVIEW_DSN", "x"),
             ("LAZYVIEW_MEMORY_BUDGET_BYTES", "1152Mi"),
         ];
         let plain = cfg(&base).unwrap();
-        for h in HOLD_HOOKS {
+        let hooks = hold_budgets();
+        for (env, get) in hooks.iter().copied() {
             let mut pairs: Vec<(&str, &str)> = base.to_vec();
-            pairs.push((h.env, "1234"));
+            pairs.push((env, "1234"));
             let c = cfg(&pairs).unwrap();
             assert_eq!(
-                c.hold_hook(h),
-                Some(1234),
-                "{} did not reach its Config field",
-                h.env
-            );
-            assert_eq!(
-                (h.get)(&c.mem),
+                get(&c.mem),
                 1234,
-                "{} did not reach the budget its entry names",
-                h.env
+                "{} did not reach the budget it names in `mem`",
+                env
             );
-            for o in HOLD_HOOKS.iter().filter(|o| o.env != h.env) {
-                assert_eq!(c.hold_hook(o), None, "{} set another hook's field", h.env);
+            for (other_env, other_get) in hooks.iter().copied().filter(|o| o.0 != env) {
                 assert_eq!(
-                    (o.get)(&c.mem),
-                    (o.get)(&plain.mem),
-                    "{} moved a budget that is not its own",
-                    h.env
+                    other_get(&c.mem),
+                    other_get(&plain.mem),
+                    "{} moved {}'s budget, which is not its own",
+                    env,
+                    other_env
                 );
             }
         }
@@ -2220,11 +2404,22 @@ mod tests {
         }
         // The gate is the read path of the whole parse, so a build without hooks is the parse
         // that has never seen a hook: the defaults where the hooks point, and one endpoint.
+        let plain = Config::from_lookup_with_mem_read(
+            |k| (k == "LAZYVIEW_DSN").then(|| dsn.to_string()),
+            &mut |_| None,
+        )
+        .unwrap();
         let c = Config::from_lookup_with_mem_read(|k| test_hook_get(false, &get, k), &mut |_| None)
             .unwrap();
         assert_eq!(c.test_plan_delay, None);
         assert_eq!(c.test_read_check_misread, None);
-        assert_eq!(c.test_build_hold_bytes, None);
+        for (env, get) in hold_budgets() {
+            assert_eq!(
+                get(&c.mem),
+                get(&plain.mem),
+                "{env} was not ignored by the build without hooks"
+            );
+        }
         assert_eq!(c.lock_wait_s, DEFAULT_LOCK_WAIT_S);
         // Not `Some(dsn)`: an unset chaos hook is `None`, which is what lets `LAZYVIEW_READ_DSN`
         // reach the role it moves (issue #560); the role still runs on `dsn` (issue #556's red).
