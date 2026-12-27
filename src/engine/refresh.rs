@@ -880,7 +880,7 @@ impl Engine {
             // lagging target for the R resolved entries, never a walk of its existing debt; the
             // shared sets are only read here. Nothing goes back to the live buffer, so the healthy
             // targets never refresh these keys again. A whole-branch read is owed as the branch's
-            // `all` flag, which the target's own retry pays with a branch-scoped streamed read.
+            // `all` flag, which the target's own retry settles with a branch-scoped streamed read.
             feed_union_refresh(l, &mut r, lagging, chunk_size);
             if !r.failed.is_empty() {
                 s.retry_at = Some(Instant::now() + connect_retry_delay(1));

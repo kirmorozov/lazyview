@@ -309,7 +309,7 @@ impl Lookback {
     /// counted into its alias's [`HeldImages`], and copied once when no entry holds it yet), P =
     /// `aliases.len()`, and H held entries (the heap push). I = `images.len()` is the plan's
     /// alias count (`ViewPlan::aliases`, fixed when the plan is built); the per-alias sets are
-    /// sized to it once per version, so the I term is paid by the first remember only. The totals
+    /// sized to it once per version, so the I term is accounted for by the first remember only. The totals
     /// adjustment is O(1) local work + O(D) ancestor updates, where D is the UNION nesting depth
     /// of this view (fixed at planning time, not data); its parent walk allocates nothing. The
     /// O(K) allocations above belong to the new images and heap entry.

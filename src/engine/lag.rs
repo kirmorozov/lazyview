@@ -220,7 +220,7 @@ impl Lag {
     /// Feeds one UNION branch buffer to this target's debt (`posted` false) or to its #214 posted
     /// marks, by the rule [`hand_kept_keys`] applies to an ordinary view's units. A released target
     /// is handed nothing. While the target is owed the whole view its debt takes no keys: the
-    /// streamed fill pays everything fed before its read starts, so the debt stays the O(1) flag.
+    /// streamed fill settles everything fed before its read starts, so the debt stays the O(1) flag.
     /// The posted marks still take them, since a change fed after that read must stay owed; every
     /// build attempt and the fill's read start clear them ([`Self::clear_posted`]), and the swap
     /// makes what is left this target's own key debt ([`Self::pay_whole_view`]). The merge visits
@@ -244,7 +244,7 @@ impl Lag {
     /// [`hand_kept_keys`] hands over by reference until [`Self::settle`] (#910), these are copied at
     /// once: the branch debt is a set of distinct keys at every moment, so the same keys resolved
     /// by many refreshes neither grow it nor its charge on `lag_bytes_held`. A whole-branch read is
-    /// carried as the branch's `all` flag (O(1)), which the target's own retry pays with a
+    /// carried as the branch's `all` flag (O(1)), which the target's own retry settles with a
     /// branch-scoped streamed read.
     pub(super) fn feed_union_resolved(&mut self, branch: usize, resolved: &ViewDirty) {
         if self.shed || resolved.is_empty() {
@@ -322,10 +322,10 @@ impl Lag {
         self.branch_dirty = std::mem::take(&mut self.branch_posted);
         self.branch_dirty.retain(|_, d| !d.is_empty());
         self.answered();
-        let paid = self.units.is_empty()
+        let nothing_owed = self.units.is_empty()
             && self.partial.iter().all(UnitSet::is_empty)
             && self.branch_dirty.is_empty();
-        paid.then(ViewDirty::default)
+        nothing_owed.then(ViewDirty::default)
     }
 
     /// Ends this debt. What the flushes fed while its last payment was under way (the `posted*` marks)
@@ -2502,7 +2502,7 @@ impl Engine {
     /// is cleared without discarding newer named keys.
     fn lag_subtract_branches(g: &mut Lag, claimed: &BTreeMap<usize, ViewDirty>) -> bool {
         // A whole-view debt (including one recorded while the claim ran) has no key collections to
-        // subtract or post. Keep only its O(1) flag; the streamed fill and the posted flag pay it.
+        // subtract or post. Keep only its O(1) flag; the streamed fill and the posted flag settle it.
         if g.all || g.keys_shed || g.posted_all {
             g.owe_whole_view();
             return false;
@@ -3994,7 +3994,7 @@ pub(super) mod tests {
             .insert(0, claimed.clone_keys_bounded(usize::MAX));
 
         // A change fed while the claim ran may name the same key again, plus a new key. It must
-        // survive the claim's subtraction rather than being mistaken for an already-paid key.
+        // survive the claim's subtraction rather than being mistaken for an already-accounted key.
         let mut posted = ViewDirty::for_aliases(0);
         posted.insert_unit_int(1);
         posted.insert_unit_int(3);
@@ -4146,7 +4146,7 @@ pub(super) mod tests {
     /// A whole-branch read (a Full branch, or a branch-all cause) that a lagging target missed is
     /// owed as that branch's `all` flag: O(1), charged one key set's estimate on the gauge (never a
     /// debt that measures 0), claimed by the target's own retry as a read of that branch alone, and
-    /// paid by its fold.
+    /// settled by its fold.
     #[test]
     fn union_lag_whole_branch_read_is_owed_as_a_flag() {
         let mut resolved = ViewDirty::for_aliases(0);
@@ -4221,7 +4221,7 @@ pub(super) mod tests {
                 "claim or fold visited the pending total at size {size}"
             );
             let left = g.units.len() + g.partial.iter().map(UnitSet::len).sum::<usize>();
-            assert_eq!(left, pending - CHUNK, "the fold paid more than its claim");
+            assert_eq!(left, pending - CHUNK, "the fold removed more than its claim");
             work.push(visited);
         }
         assert_eq!(
@@ -4262,7 +4262,7 @@ pub(super) mod tests {
             assert_eq!(
                 g.branch_dirty[&0].key_count(),
                 UNION_SHAPES * (size + P) - CHUNK,
-                "exactly the claim was paid and the posted entries stay owed"
+                "exactly the claim was subtracted and the posted entries stay owed"
             );
             assert!(g.branch_posted.is_empty());
             work.push(visited);
@@ -4316,9 +4316,9 @@ pub(super) mod tests {
     /// (`Lag::clear_posted`, as `Engine::lag_build` does), so the measure stays at the flag plus the
     /// marks since the last attempt and the bound keeps answering `Keep`. The fill's read start
     /// drops them once more, the swap makes the marks fed during the fill this target's own key
-    /// debt, and its retry (claim and fold) pays it: the measure returns to 0.
+    /// debt, and its retry (claim and fold) settles it: the measure returns to 0.
     #[test]
-    fn union_lag_distinct_churn_plateaus_then_streamed_fill_pays_it() {
+    fn union_lag_distinct_churn_plateaus_then_streamed_fill_settles_it() {
         use crate::config::LagOverBudget;
         use crate::exec::{Dedup, LagAction, LagDebt, LagPolicy};
 
@@ -4427,7 +4427,7 @@ pub(super) mod tests {
         assert_eq!(
             lag_entry_held(&g),
             0,
-            "the paid debt left bytes on the gauge"
+            "the remaining debt left bytes on the gauge"
         );
     }
 

@@ -321,16 +321,12 @@ impl Engine {
         // Building again: views waiting for this one no longer show its error.
         let unblocked =
             self.slots[idx].error.take().is_some() | self.slots[idx].blocked.take().is_some();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        if plan.branches.is_none() && plan.cascades.iter().any(|c| c.map.is_some()) {
+            dirty.cache = cascade::Cache::seeding();
+        }
         self.slots[idx].next = Some(Next {
-            dirty: ViewDirty {
-                images: vec![KeySet::default(); plan.aliases.len()],
-                cache: if plan.cascades.iter().any(|c| c.map.is_some()) {
-                    cascade::Cache::seeding()
-                } else {
-                    cascade::Cache::default()
-                },
-                ..Default::default()
-            },
+            dirty,
             plan,
             name,
             targets,
