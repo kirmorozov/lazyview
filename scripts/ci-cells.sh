@@ -1300,20 +1300,21 @@ cell_archive() { # run -> the suites the integration cells of that run exec
     *) die "cell_archive: unknown run '$1' ($CELL_RUNS)";;
   esac
 }
-job_archive() { # job id -> the suites its steps exec from the artifact
+job_archive() { # job id [invocations()] -> the suites its steps exec from the artifact
   case $1 in
     # its step takes the lib binary's manifest line itself (scripts/golden-plans.sh dump <exe>), not
     # through ci-run-binaries.sh
     golden-plans) echo lib;;
-    *) invocations | awk -F'\t' -v j="$1" '$1 == j && $7 == "run" { print $2 }' | sort -u | tr '\n' ' ' | sed 's/ $//';;
+    *) awk -F'\t' -v j="$1" '$1 == j && $7 == "run" { print $2 }' <<<"${2:-$(invocations)}" | sort -u | tr '\n' ' ' | sed 's/ $//';;
   esac
 }
 bin_groups() { # "<group>\t<suite> <suite>...", one line per archive build-tests packs
-  local r j
+  local r j inv
+  inv=$(invocations)
   for r in $CELL_RUNS; do
     printf 'integration-%s\t%s\n' "$r" "$(cell_archive "$r" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//')"
   done
-  for j in $ARCHIVE_JOBS; do printf '%s\t%s\n' "$j" "$(job_archive "$j")"; done
+  for j in $ARCHIVE_JOBS; do printf '%s\t%s\n' "$j" "$(job_archive "$j" "$inv")"; done
 }
 skips() { # the filters of the cells' suites that another job or family cannot run
   local cs; cs=" $(cell_suites) "

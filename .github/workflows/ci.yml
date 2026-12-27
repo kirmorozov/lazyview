@@ -2323,6 +2323,10 @@ jobs:
           cache-on-failure: true
       - name: build the engine, the lib tests and every integration suite
         run: |
+          # The archive groups (scripts/ci-cells.sh --bin-groups, ~1 min of map reading) are listed while
+          # cargo builds, and the pack step below reads the file instead of listing them again.
+          scripts/ci-cells.sh --bin-groups > ci-bin-groups.tsv &
+          groups_pid=$!
           cargo build --locked --bins
           cargo test --locked --no-run --message-format=json > build.json
           mkdir -p ci-bins/deps
@@ -2368,6 +2372,7 @@ jobs:
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
           scripts/ci-cells.sh --self-test ci-bins/ci-manifest.tsv
+          wait "$groups_pid" || { echo "::error::scripts/ci-cells.sh --bin-groups failed" >&2; exit 1; }
       - name: pack the test binaries (one tar.zst per job group)
         # ONE file instead of 36 (PR #484): upload-artifact zips a directory tree with deflate and
         # every download must re-inflate it file by file; one zstd stream compresses the stripped
@@ -2395,7 +2400,7 @@ jobs:
         run: |
           set -euo pipefail
           t0=$SECONDS
-          scripts/ci-pack-bins.sh ci-bins test-bins
+          CI_BIN_GROUPS=ci-bin-groups.tsv scripts/ci-pack-bins.sh ci-bins test-bins
           echo "packed $(du -sb ci-bins | cut -f1) B of binaries into the archives above in $((SECONDS - t0)) s"
       # One upload per archive (scripts/ci-cells.sh --self-test rule 12 pins this list to --bin-groups).
       # compression-level 0: the archive is zstd already, so the zip deflate of the action only costs CPU.

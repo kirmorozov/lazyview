@@ -5,9 +5,10 @@
 # manifest and the engine, in the layout the jobs already unpack (ci-bins/ci-manifest.tsv,
 # ci-bins/deps/<exe>, ci-bins/lazyview), so no run step changes.
 #
-#   scripts/ci-pack-bins.sh <ci-bins dir> <out dir>
+#   scripts/ci-pack-bins.sh <ci-bins dir> <out dir> [group...]
 #     writes <out dir>/<group>/test-bins.tar.zst (build-tests uploads each as artifact test-bins-<group>)
-#     and prints one line per group: suites, bytes unpacked, bytes packed, seconds.
+#     and prints one line per group: suites, bytes unpacked, bytes packed, seconds. build-tests packs every
+#     group; naming groups packs only those (a build of fewer suites: a local check, a runner trial).
 #
 # A suite a group names that the build does not have is an error here (the build and the map disagree);
 # a suite a job runs that its group lacks fails that job's step (scripts/ci-run-binaries.sh refuses a
@@ -16,14 +17,19 @@
 # zstd -3 -T0, the level and threads of the one archive before it (the ci.yml comment of this step
 # keeps that measurement).
 set -euo pipefail
-[ $# -eq 2 ] || { echo "usage: scripts/ci-pack-bins.sh <ci-bins dir> <out dir>" >&2; exit 2; }
-src=${1%/}; out=${2%/}
+[ $# -ge 2 ] || { echo "usage: scripts/ci-pack-bins.sh <ci-bins dir> <out dir> [group...]" >&2; exit 2; }
+src=${1%/}; out=${2%/}; shift 2
 m="$src/ci-manifest.tsv"; base=$(dirname "$src")   # manifest paths are relative to the directory holding ci-bins/
 [ -s "$m" ] || { echo "::error title=pack::$m missing or empty" >&2; exit 1; }
 [ -f "$src/lazyview" ] || { echo "::error title=pack::$src/lazyview (the engine) missing" >&2; exit 1; }
 command -v zstd > /dev/null || { echo "::error title=pack::zstd missing on the runner" >&2; exit 1; }
-groups=$(scripts/ci-cells.sh --bin-groups)
+# CI_BIN_GROUPS: a file holding that listing already (build-tests lists it while cargo builds)
+if [ -n "${CI_BIN_GROUPS:-}" ]; then groups=$(cat "$CI_BIN_GROUPS"); else groups=$(scripts/ci-cells.sh --bin-groups); fi
 [ -n "$groups" ] || { echo "::error title=pack::scripts/ci-cells.sh --bin-groups printed no group" >&2; exit 1; }
+if [ $# -gt 0 ]; then
+  for g in "$@"; do grep -q "^$g	" <<<"$groups" || { echo "::error title=pack::no group $g in scripts/ci-cells.sh --bin-groups" >&2; exit 1; }; done
+  groups=$(awk -F'\t' -v want=" $* " 'index(want, " " $1 " ")' <<<"$groups")
+fi
 rm -rf "$out/.stage"; mkdir -p "$out/.stage"
 total=0
 while IFS=$'\t' read -r g suites; do
