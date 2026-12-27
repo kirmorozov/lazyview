@@ -34,6 +34,7 @@
 //! the `ALTER` that adds it is on the server, as it did when the pass ran in line (#484, #530 — a
 //! target that goes silent under that statement leaves the record saying what the view runs without
 //! there).
+use crate::accumulate::RebuildReason;
 use crate::analyze::{self, ViewPlan};
 use crate::engine::connect::{connect_retry_delay, server_code};
 use crate::engine::indexes::{covered_keys, decl_connect, RECHECK};
@@ -1153,7 +1154,7 @@ impl Engine {
                 (false, false) => "a declared index",
             };
             info!(view = %name, "{what} cannot be served online; planning the one rebuild that applies it");
-            self.schedule_replan(def_id, false, false);
+            self.schedule_replan(def_id, false, false, RebuildReason::IndexRebuild);
         }
     }
 }

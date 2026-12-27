@@ -1258,17 +1258,13 @@ async fn lag_gap_restart(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
 
 /// The shipped rule file and the example overlay that tunes it (deploy artifacts, read from the
 /// source tree; the same files `kustomize` renders).
-const RULES_FILE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/deploy/k8s/components/prometheus/prometheusrule.yaml"
-);
-const THRESHOLDS_FILE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/deploy/k8s/overlays/example/prometheus-thresholds.yaml"
-);
+const RULES_FILE: &str = "deploy/k8s/components/prometheus/prometheusrule.yaml";
+const THRESHOLDS_FILE: &str = "deploy/k8s/overlays/example/prometheus-thresholds.yaml";
 
-fn read_file(path: &str) -> Result<String> {
-    std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))
+/// `rel`, a path of the source tree, read from the run's checkout ([`repo_dir`]).
+fn read_file(rel: &str) -> Result<String> {
+    let path = repo_dir().join(rel);
+    std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))
 }
 
 /// The `alert:` names of the rule file, in the order they are shipped in (a YAML sequence, so
@@ -1470,13 +1466,9 @@ fn alert_rule_file_matches_its_overrides() {
     // appear in the source that defines it (src/metrics.rs's `counters!`, the gauges of
     // src/health/prometheus.rs, the per-view series of src/stats.rs).
     let defs = [
-        read_file(concat!(env!("CARGO_MANIFEST_DIR"), "/src/metrics.rs")).unwrap(),
-        read_file(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/health/prometheus.rs"
-        ))
-        .unwrap(),
-        read_file(concat!(env!("CARGO_MANIFEST_DIR"), "/src/stats.rs")).unwrap(),
+        read_file("src/metrics.rs").unwrap(),
+        read_file("src/health/prometheus.rs").unwrap(),
+        read_file("src/stats.rs").unwrap(),
     ]
     .join("\n");
     for alert in names.iter().skip(8) {

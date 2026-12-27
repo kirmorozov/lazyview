@@ -1,4 +1,5 @@
 use super::*;
+use crate::accumulate::{RebuildReason, RebuildReasons};
 use crate::datum::{Datum, Key};
 
 fn ints(v: &[i64]) -> UnitSet {
@@ -294,6 +295,34 @@ fn builds_and_whole_view_refreshes() {
     agg.apply(vec![fold("s.w", Tally::default(), Flush::default(), 0)]);
     let snap = agg.snapshot();
     assert_eq!(snap.views.keys().collect::<Vec<_>>(), ["s.w"]);
+}
+
+#[test]
+fn rebuild_reasons_are_counted_in_stats_and_prometheus() {
+    let mut agg = Aggregator::default();
+    let mut f = Flush::default();
+    let mut reasons = RebuildReasons::one(RebuildReason::UntracedChange);
+    reasons.insert(RebuildReason::InFlightReplan);
+    f.built_with_reasons(true, "affected ids unknown", reasons);
+    agg.apply(vec![fold("s.v", Tally::default(), f, 0)]);
+
+    let s = agg.view("s.v");
+    assert_eq!(s.rebuild_reasons["untraced-change"], 1);
+    assert_eq!(s.rebuild_reasons["in-flight-replan"], 1);
+    let j = agg.snapshot().to_json();
+    assert_eq!(j["views"]["s.v"]["rebuild_reasons"]["untraced-change"], 1);
+    assert_eq!(j["views"]["s.v"]["rebuild_reasons"]["in-flight-replan"], 1);
+
+    let mut out = String::new();
+    agg.snapshot()
+        .write_prometheus(&mut out, |v| v.replace('"', "\\\""));
+    assert!(out.contains(
+        "lazyview_view_rebuild_reason_total{view=\"s.v\",reason=\"untraced-change\"} 1\n"
+    ));
+    assert!(out.contains(
+        "lazyview_view_rebuild_reason_total{view=\"s.v\",reason=\"in-flight-replan\"} 1\n"
+    ));
+    assert!(out.contains("# TYPE lazyview_view_rebuild_reason_total counter\n"));
 }
 
 /// A view's `since` is the newest batch's, as `{position, unix}` (what the soak harness and an
