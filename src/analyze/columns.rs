@@ -403,7 +403,10 @@ pub(crate) fn virtual_expansion(
             parse_sql(&g.expr, |p| p.parse_expr()).and_then(|e| {
                 let mut n = 0usize;
                 let mut ok = true;
-                let _ = visit_expressions(&e, |x: &Expr| {
+                let _ = crate::analyzer::visit_expressions_with_argument_kinds(
+                    &e,
+                    family,
+                    |x: &Expr| {
                     let name = match x {
                         Expr::Identifier(i) => Some(ident_name(i)),
                         Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),

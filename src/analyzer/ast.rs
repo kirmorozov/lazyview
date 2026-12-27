@@ -8,7 +8,7 @@ use sqlparser::ast::{
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, Join,
     JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select,
     SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit,
-    Visitor,
+    VisitMut, Visitor, VisitorMut,
 };
 
 use super::ir::Pos;
@@ -451,4 +451,137 @@ pub(crate) fn function_name(f: &sqlparser::ast::Function) -> String {
         Some(ObjectNamePart::Identifier(i)) => ident_name(i).to_ascii_uppercase(),
         _ => String::new(),
     }
+}
+
+/// Visits each expression argument of a function list, retaining its zero-based position.
+fn for_each_function_arg<'a>(function: &'a Function, mut visit: impl FnMut(usize, &'a Expr)) {
+    let FunctionArguments::List(list) = &function.args else {
+        return;
+    };
+    for (index, arg) in list.args.iter().enumerate() {
+        let expr = match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::Expr(expr),
+                ..
+            }
+            | FunctionArg::ExprNamed {
+                arg: FunctionArgExpr::Expr(expr),
+                ..
+            } => expr,
+            _ => continue,
+        };
+        visit(index, expr);
+    }
+}
+
+/// Records exactly the argument expressions that the dialect declares to be time-unit keywords.
+/// The address is stable for the duration of an AST walk; using it avoids suppressing a same-named
+/// real column anywhere else in the statement.
+fn register_time_unit_args(
+    family: crate::dialect::Family,
+    function: &Function,
+    keywords: &mut Vec<*const Expr>,
+) {
+    let name = function_name(function);
+    for_each_function_arg(function, |index, expr| {
+        let is_keyword = match expr {
+            Expr::Identifier(id) if id.quote_style.is_none() => {
+                crate::dialect::is_time_unit(family, &ident_name(id))
+            }
+            _ => false,
+        };
+        if is_keyword
+            && crate::dialect::argument_kind(family, &name, index)
+                == Some(crate::dialect::ArgumentKind::TimeUnit)
+        {
+            keywords.push(expr as *const Expr);
+        }
+    });
+}
+
+/// Like [`visit_expressions`], but does not offer dialect-declared keyword arguments to the
+/// callback as column expressions. Other arguments, including nested calls, are visited normally.
+pub(crate) fn visit_expressions_with_argument_kinds<V, E, F>(
+    root: &V,
+    family: crate::dialect::Family,
+    f: F,
+) -> ControlFlow<E>
+where
+    V: Visit,
+    F: FnMut(&Expr) -> ControlFlow<E>,
+{
+    struct Arguments<F> {
+        family: crate::dialect::Family,
+        f: F,
+        keywords: Vec<*const Expr>,
+    }
+
+    impl<F, E> Visitor for Arguments<F>
+    where
+        F: FnMut(&Expr) -> ControlFlow<E>,
+    {
+        type Break = E;
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<E> {
+            if let Expr::Function(function) = expr {
+                register_time_unit_args(self.family, function, &mut self.keywords);
+            }
+            if self.keywords.contains(&(expr as *const Expr)) {
+                return ControlFlow::Continue(());
+            }
+            (self.f)(expr)
+        }
+    }
+
+    root.visit(&mut Arguments {
+        family,
+        f,
+        keywords: Vec::new(),
+    })
+}
+
+/// Mutable counterpart of [`visit_expressions_with_argument_kinds`]. The callback runs after the
+/// children, as sqlparser's mutable expression visitor does.
+pub(crate) fn visit_expressions_mut_with_argument_kinds<V, E, F>(
+    root: &mut V,
+    family: crate::dialect::Family,
+    f: F,
+) -> ControlFlow<E>
+where
+    V: VisitMut,
+    F: FnMut(&mut Expr) -> ControlFlow<E>,
+{
+    struct Arguments<F> {
+        family: crate::dialect::Family,
+        f: F,
+        keywords: Vec<*const Expr>,
+    }
+
+    impl<F, E> VisitorMut for Arguments<F>
+    where
+        F: FnMut(&mut Expr) -> ControlFlow<E>,
+    {
+        type Break = E;
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<E> {
+            if let Expr::Function(function) = expr {
+                register_time_unit_args(self.family, function, &mut self.keywords);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<E> {
+            if self.keywords.contains(&(expr as *const Expr)) {
+                return ControlFlow::Continue(());
+            }
+            (self.f)(expr)
+        }
+    }
+
+    root.visit(&mut Arguments {
+        family,
+        f,
+        keywords: Vec::new(),
+    })
 }

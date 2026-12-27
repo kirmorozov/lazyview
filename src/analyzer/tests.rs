@@ -317,5 +317,62 @@ fn user_written_if_is_unknown_on_postgres() {
     }
 }
 
+#[test]
+fn mysql_time_unit_keywords_are_not_columns() {
+    let cat = [table(
+        "items",
+        &[("id", "int"), ("a", "datetime"), ("b", "datetime")],
+        &[0],
+    )]
+    .into_iter()
+    .collect();
+    let plan = |sql: &str| {
+        analyzer_plan(
+            &parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap(),
+            "db",
+            &cat,
+        )
+        .unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    };
+
+    let report = plan("SELECT TIMESTAMPDIFF(SECOND, a, b) AS n FROM items");
+    assert!(matches!(report.mode, Mode::Spj), "{:?}", report.mode);
+
+    for unit in [
+        "MICROSECOND",
+        "SECOND",
+        "MINUTE",
+        "HOUR",
+        "DAY",
+        "WEEK",
+        "MONTH",
+        "QUARTER",
+        "YEAR",
+    ] {
+        let sql = format!("SELECT TIMESTAMPDIFF({unit}, a, b) AS n FROM items");
+        assert!(matches!(plan(&sql).mode, Mode::Spj), "{sql}");
+    }
+
+    let add = plan("SELECT TIMESTAMPADD(HOUR, 1, a) AS n FROM items");
+    assert!(matches!(add.mode, Mode::Spj), "{:?}", add.mode);
+
+    let qualified = plan(
+        "SELECT TIMESTAMPDIFF(SECOND, i.a, i.b) AS n, i.a AS x FROM items AS i",
+    );
+    assert!(
+        matches!(qualified.mode, Mode::Spj),
+        "{:?}",
+        qualified.mode
+    );
+
+    for sql in [
+        "SELECT DATE_ADD(a, INTERVAL 1 DAY) AS n FROM items",
+        "SELECT DATE_SUB(a, INTERVAL 1 HOUR) AS n FROM items",
+        "SELECT EXTRACT(DAY FROM a) AS n FROM items",
+    ] {
+        assert!(matches!(plan(sql).mode, Mode::Spj), "{sql}");
+    }
+}
+
 #[path = "tests_rename.rs"]
 mod rename;

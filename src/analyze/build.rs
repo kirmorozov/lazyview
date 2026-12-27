@@ -348,6 +348,7 @@ fn plan_block_impl(
     let scope = Scope {
         aliases: &aliases,
         names: def.names,
+        family: def.family,
     };
     strip_column_schemas(select, &scope);
     // VIRTUAL generated columns have no value in the row images (lookups substitute literal
@@ -364,7 +365,10 @@ fn plan_block_impl(
             continue;
         }
         let mut reads_virtual = false;
-        let _ = visit_expressions(&*e, |x: &Expr| {
+        let _ = crate::analyzer::visit_expressions_with_argument_kinds(
+            &*e,
+            def.family,
+            |x: &Expr| {
             if let Some((a, c)) = scope.resolve(x) {
                 if scope.aliases[a].1.columns[c]
                     .generated

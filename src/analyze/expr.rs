@@ -11,6 +11,8 @@ pub(crate) struct Scope<'a> {
     pub(crate) aliases: &'a [(String, Arc<TableInfo>)],
     /// How the source server matches a qualifier to an alias (#979).
     pub(crate) names: crate::dialect::NameCase,
+    /// The source family's function argument vocabulary.
+    pub(crate) family: Family,
 }
 
 impl Scope<'_> {
@@ -79,7 +81,10 @@ impl Usage<'_> {
         set_membership: bool,
         allow_select_alias: bool,
     ) {
-        let _ = visit_expressions(root, |e: &Expr| {
+        let _ = crate::analyzer::visit_expressions_with_argument_kinds(
+            root,
+            self.scope.family,
+            |e: &Expr| {
             if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
                 match self.scope.resolve(e) {
                     Some((a, c)) => {
@@ -612,14 +617,18 @@ pub(crate) fn filter_or_key_column(column: &crate::catalog::Column) -> bool {
 /// Column references in an expression (unresolvable identifiers are ignored).
 pub(crate) fn col_refs(e: &Expr, scope: &Scope) -> Vec<ColRef> {
     let mut out = Vec::new();
-    let _ = visit_expressions(e, |x: &Expr| {
-        if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-            if let Some(c) = scope.resolve(x) {
-                out.push(c);
+    let _ = crate::analyzer::visit_expressions_with_argument_kinds(
+        e,
+        scope.family,
+        |x: &Expr| {
+            if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                if let Some(c) = scope.resolve(x) {
+                    out.push(c);
+                }
             }
-        }
-        ControlFlow::<()>::Continue(())
-    });
+            ControlFlow::<()>::Continue(())
+        },
+    );
     out
 }
 

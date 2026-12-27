@@ -351,3 +351,54 @@ fn ensure_pruned(d: &lazyview::metrics::Snapshot, per_row: u64) -> Result<()> {
     );
     Ok(())
 }
+
+/// The MySQL timestamp function's unit keyword is grammar, not a column name. The report view
+/// builds incrementally and stays exact through ordinary source changes.
+#[test]
+fn reg_timestamp_diff_time_unit_is_incremental() {
+    scenario("reg_timestamp_diff_time_unit", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "r_time_diff",
+            Kind::Incremental,
+            "SELECT TIMESTAMPDIFF(SECOND, a, b) AS n FROM items",
+        )];
+        let (db, mut eng) = setup(
+            &ctx,
+            "reg_timestamp_diff_time_unit",
+            &[
+                "CREATE TABLE items (id INT PRIMARY KEY, a DATETIME NOT NULL, b DATETIME NOT NULL)",
+                "INSERT INTO items VALUES (1, '2024-01-01 00:00:00', '2024-01-01 00:00:10')",
+            ],
+            &specs,
+            &[],
+        )
+        .await?;
+        let mut c = db.conn().await?;
+        let mode: Option<String> = typed_first(
+            &mut c,
+            "SELECT `mode` FROM _lazyview_state WHERE name = 'r_time_diff'",
+        )
+        .await?;
+        ensure!(
+            mode.as_deref() == Some("incremental"),
+            "the report view is not incremental: {mode:?}"
+        );
+
+        for statement in [
+            "INSERT INTO items VALUES (2, '2024-01-01 00:00:00', '2024-01-01 00:00:20')",
+            "UPDATE items SET b = '2024-01-01 00:00:15' WHERE id = 1",
+            "DELETE FROM items WHERE id = 2",
+        ] {
+            let before = eng.snapshot();
+            exec(&mut c, statement).await?;
+            verify(&ctx, &mut eng, &db, &specs, statement).await?;
+            let delta = eng.snapshot().since(&before);
+            ensure!(
+                delta.full_rebuilds == 0,
+                "incremental maintenance rebuilt the view: {}",
+                fmt_snapshot(&delta)
+            );
+        }
+        eng.stop().await
+    });
+}
