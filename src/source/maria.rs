@@ -12,13 +12,13 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use mysql_async::binlog::events::{BinlogEventHeader, Event};
 use mysql_async::prelude::Queryable;
 use mysql_async::Conn;
 
 use crate::catalog::TableInfo;
-use crate::source::{mysql, Position, SourceCaps, Step};
+use crate::source::{mysql, DecodeRefusal, DecodeRefusalKind, Position, SourceCaps, Step};
 
 /// MariaDB `GTID_EVENT`: `domain-server-seq`, with the XA flags [`gtid`] reads.
 pub const MARIA_GTID: u8 = 162;
@@ -77,9 +77,9 @@ pub(crate) fn partial_rows(
 ) -> Result<Option<Event>> {
     let data = ev.data();
     let bad = || {
-        anyhow!(
-            "malformed MariaDB Partial_rows event at {at} ({} bytes)",
-            data.len()
+        DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbPartialRowsMalformed { bytes: data.len() },
+            None,
         )
     };
     let u32_at = |i: usize| {
@@ -106,9 +106,14 @@ pub(crate) fn partial_rows(
         .as_mut()
         .filter(|p| p.next == seq && p.total == total)
     else {
-        bail!(
-            "MariaDB Partial_rows fragment {seq} of {total} at {at} does not continue a rows event"
-        );
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbPartialRowsSequence {
+                sequence: seq,
+                total,
+            },
+            None,
+        )
+        .into());
     };
     p.buf.extend_from_slice(payload);
     p.next += 1;
@@ -117,12 +122,19 @@ pub(crate) fn partial_rows(
     }
     let Partial { len, mut buf, .. } = partial.take().expect("checked above");
     if buf.len() as u64 != len || buf.len() < 19 {
-        bail!(
-            "MariaDB Partial_rows fragments ending at {at} hold {} bytes, the rows event has {len}",
-            buf.len()
-        );
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbPartialRowsLength {
+                actual: buf.len(),
+                expected: len,
+            },
+            None,
+        )
+        .into());
     }
-    let size = u32::try_from(buf.len()).context("reassembled rows event over 4 GiB")?;
+    let bytes = buf.len();
+    let size = u32::try_from(bytes).map_err(|_| {
+        DecodeRefusal::from_kind(DecodeRefusalKind::MariaDbRowsTooLarge { bytes }, None)
+    })?;
     buf[9..13].copy_from_slice(&size.to_le_bytes());
     let mut footer = ev.fde().footer();
     footer.set_checksum_enabled(false);
@@ -135,11 +147,14 @@ pub(crate) fn partial_rows(
 /// The error for a compressed MariaDB binlog event (types 165–171): preflight demanded
 /// `log_bin_compress=OFF`, but events written while it was ON cannot be read. `Tracker`'s
 /// other `(flavor, code)` arm reports it.
-pub(crate) fn compressed_event_error(et: u8, at: &Position) -> anyhow::Error {
-    anyhow!(
-        "MariaDB compressed binlog event (type {et}) at {at} is not supported; \
-         set log_bin_compress=OFF on the server (events already written compressed cannot be read)",
+pub(crate) fn compressed_event_error(et: u8, _at: &Position) -> anyhow::Error {
+    DecodeRefusal::from_kind(
+        DecodeRefusalKind::CompressedEvent { event_type: et },
+        Some(
+            "set log_bin_compress=OFF on the server (events already written compressed cannot be read)",
+        ),
     )
+    .into()
 }
 
 /// MariaDB GTID_EVENT body (little endian): seq_no u64, domain_id u32, flags2 u8,
@@ -151,7 +166,11 @@ pub(crate) fn gtid(server_id: u32, data: &[u8]) -> Result<(String, Option<String
     const FL_PREPARED_XA: u8 = 0x40;
     const FL_COMPLETED_XA: u8 = 0x80;
     if data.len() < 12 {
-        bail!("MariaDB GTID event too short ({} bytes)", data.len());
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbGtidTooShort { bytes: data.len() },
+            None,
+        )
+        .into());
     }
     let seq = u64::from_le_bytes(data[0..8].try_into().expect("8 bytes"));
     let domain = u32::from_le_bytes(data[8..12].try_into().expect("4 bytes"));
@@ -166,7 +185,16 @@ pub(crate) fn gtid(server_id: u32, data: &[u8]) -> Result<(String, Option<String
         } else {
             0
         };
-    let bad = || anyhow!("malformed XA id in MariaDB GTID event {gtid}");
+    let bad = || {
+        DecodeRefusal::from_kind(
+            DecodeRefusalKind::MariaDbXaIdMalformed {
+                domain,
+                server_id,
+                sequence: seq,
+            },
+            None,
+        )
+    };
     let format_id = data.get(i..i + 4).ok_or_else(bad)?;
     let format_id = i32::from_le_bytes(format_id.try_into().expect("4 bytes"));
     let (g, q) = (
@@ -617,22 +645,74 @@ pub(crate) fn dump_gtid_list(text: &str) -> Result<String> {
 /// Collapsing a pair to its highest seq is the safe direction for a wait: waiting for the high
 /// water mark waits for everything below it, so it can over-wait, never under-wait.
 pub(crate) fn high_water(set: &mysql::GtidSet) -> String {
+    high_water_counted_bounded(set, &mut super::RenderWork::default(), usize::MAX)
+        .expect("usize::MAX cannot be exceeded")
+}
+
+/// The high-water render in one bounded walk. `cursor_bytes` charges the interval-form token that
+/// the same entry would occupy in [`render_list_counted`], so the walk stops at the cursor byte
+/// bound even before the shorter high-water text is built. `None` is the over-bound answer.
+pub(super) fn high_water_counted_bounded(
+    set: &mysql::GtidSet,
+    work: &mut super::RenderWork,
+    limit: usize,
+) -> Option<String> {
     let mut out = String::new();
+    let mut cursor_bytes = 0usize;
+    let mut first = true;
     for (pair, ranges) in set {
-        // The key is the `domain-server` of a well-formed entry (see [`parse_gtid_set`]), so the
-        // rendered line is digits and dashes only — safe to put in the statement below.
-        let hi = ranges.iter().map(|&(_, hi)| hi).max().unwrap_or(0);
-        if hi == 0 {
+        debug_assert!(!ranges.is_empty(), "GtidSet values are non-empty");
+        work.entries_rendered += 1;
+        let mut high = 0;
+        for &(lo, hi) in ranges {
+            work.tokens_rendered += 1;
+            let separator = usize::from(!first);
+            let token_len = pair
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_add(mysql::decimal_len(lo)))
+                .and_then(|n| n.checked_add(1 + mysql::decimal_len(hi)))
+                .and_then(|n| n.checked_add(separator));
+            let Some(token_len) = token_len else {
+                work.bytes_rendered = out.len();
+                return None;
+            };
+            cursor_bytes = match cursor_bytes.checked_add(token_len) {
+                Some(n) if n <= limit => n,
+                _ => {
+                    work.bytes_rendered = out.len();
+                    return None;
+                }
+            };
+            first = false;
+            high = high.max(hi);
+        }
+        if high == 0 {
             continue; // seq 0 names no transaction
         }
-        if !out.is_empty() {
+        let separator = usize::from(!out.is_empty());
+        let line_len = pair
+            .len()
+            .checked_add(1)
+            .and_then(|n| n.checked_add(mysql::decimal_len(high)))
+            .and_then(|n| n.checked_add(separator));
+        let Some(line_len) = line_len else {
+            work.bytes_rendered = out.len();
+            return None;
+        };
+        if out.len().checked_add(line_len).is_none_or(|n| n > limit) {
+            work.bytes_rendered = out.len();
+            return None;
+        }
+        if separator != 0 {
             out.push(',');
         }
         out.push_str(pair);
         out.push('-');
-        out.push_str(&hi.to_string());
+        out.push_str(&high.to_string());
     }
-    out
+    work.bytes_rendered = out.len();
+    Some(out)
 }
 
 /// The GTID list of the batch wait (see [`high_water`]): what `MASTER_GTID_WAIT` can parse.
@@ -810,10 +890,7 @@ pub(crate) async fn gtid_wait(
     ceil_s: u64,
 ) -> Result<Option<Option<i64>>> {
     Ok(conn
-        .exec_first(
-            "SELECT MASTER_GTID_WAIT(?, ?)",
-            (list.to_string(), ceil_s as i64),
-        )
+        .exec_first("SELECT MASTER_GTID_WAIT(?, ?)", (list, ceil_s as i64))
         .await?)
 }
 

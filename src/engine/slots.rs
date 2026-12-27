@@ -165,8 +165,10 @@ impl Engine {
                             info!(view = %name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                             self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                             self.slots[idx].rebuild_ack = Some(d.rebuild);
-                            // Also plans a definition again whose planning timed out.
+                            // Also plans a definition again whose planning timed out, and builds
+                            // one again that its targets refused for want of a key (#570, #945).
                             self.slots[idx].plan_timed_out = None;
+                            self.slots[idx].key_refused = None;
                             self.schedule_replan(id, false, false);
                         }
                         continue;
@@ -450,6 +452,7 @@ pub(super) mod tests {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            key_refused: None,
             read_check: None,
             stats: crate::stats::Flush::default(),
             applied_ts: 0,

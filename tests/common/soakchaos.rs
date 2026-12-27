@@ -659,11 +659,11 @@ pub async fn run_event<E: SoakEngine>(
         // own with the reg's overrides (`regressions/availability.rs:3946`'s budget of one byte),
         // and the run continues on a fresh engine with the run's own defaults.
         Chaos::TargetDown => {
-            let blocked = run
+            let (blocked, blocked_targets) = run
                 .specs
                 .iter()
                 .find(|s| s.kind == Kind::Incremental)
-                .map(|s| s.name.clone())
+                .map(|s| (s.name.clone(), s.target_names()))
                 .context("the neutral set has no incremental view to block")?;
             eng.stop().await?;
             // A release build does not know the budget of one byte, so there the kept changes stay
@@ -680,12 +680,33 @@ pub async fn run_event<E: SoakEngine>(
                 (&[("LAZYVIEW_SUPERVISOR", "off")][..], 0)
             };
             let mut ev: E = run.start_engine_with(ov).await?;
-            let mut c = run.src.conn().await?;
-            wait_ready(&mut c, &mut ev, &names(run.specs), t_ready()).await?;
-            let before = ev.reading().await?.counters;
-            let mut block = run.src.conn().await?;
-            let down = async {
+            // `wait_ready` only says that the state rows are ready.  Quiesce the paced writers for
+            // the baseline, then wait for every view to catch a fixed source position and for the
+            // aggregate lag gauge to get back within the budget before taking either the counter
+            // snapshot or the log window.  In particular, a startup crossing of another view cannot
+            // be charged to this outage.  The writers are resumed on every path below, before the
+            // outage itself.
+            let baseline = async {
+                run.writers.pause().await?;
+                let mut c = run.src.conn().await?;
+                wait_ready(&mut c, &mut ev, &names(run.specs), t_ready()).await?;
+                c.disconnect().await.ok();
+                wait_startup_drained(&mut ev, run.src).await?;
+                let before = ev.reading().await?.counters;
+                let mut block = run.src.conn().await?;
                 install_block(&mut block, &blocked).await?;
+                let log = ev.log_path().to_path_buf();
+                let log_from = std::fs::metadata(&log).map_or(0, |m| m.len());
+                Ok::<_, anyhow::Error>((before, block, log, log_from))
+            }
+            .await;
+            run.writers.resume();
+            let (before, mut block, outage_log, outage_log_from) = match baseline {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            let mut c = run.src.conn().await?;
+            let down = async {
                 // A target that refuses writes is only reported down when there are changes to
                 // apply to it: five failed retries (`regressions/availability.rs:289`), which the
                 // reg drives with its own inserts (`:283`) because nothing else writes. The event
@@ -724,12 +745,6 @@ pub async fn run_event<E: SoakEngine>(
                      {catchups})"
                 ));
             }
-            if over != crossings {
-                problems.push(format!(
-                    "the kept changes passed the budget {over} times and not {crossings} \
-                     (lag_over_budget)"
-                ));
-            }
             // F5 on that engine: the blocked view is incremental, so a rebuild there is the
             // failure. `/stats` lists only what an engine has flushed itself (`engine.rs:230`), and
             // this engine lived for one outage, so the event reads its own view rather than the
@@ -753,11 +768,23 @@ pub async fn run_event<E: SoakEngine>(
                     refreshers.join(", ")
                 ));
             }
-            extra.push(format!(
-                "blocked {blocked}: target_catchups {catchups}, lag_over_budget {over}, \
-                 full_rebuilds {rebuilds} (F5: reported)"
-            ));
+            // The aggregate counter also counts startup and other views.  Read the target-qualified
+            // WARN window only after the engine has stopped, so its last housekeeping report is
+            // included and no partial line can be mistaken for a crossing.
             ev.stop().await?;
+            let blocked_crossings =
+                lag_warnings_in_window(&outage_log, outage_log_from, &blocked, &blocked_targets)?;
+            if blocked_crossings != crossings {
+                problems.push(format!(
+                    "the blocked target passed the budget {blocked_crossings} times and not \
+                     {crossings} (target-qualified lag_over_budget WARN for {blocked})"
+                ));
+            }
+            extra.push(format!(
+                "blocked {blocked}: target_catchups {catchups}, aggregate lag_over_budget {over}, \
+                 target-qualified crossings {blocked_crossings}, full_rebuilds {rebuilds} \
+                 (F5: reported)"
+            ));
             eng = run.start_engine().await?;
             let mut c = run.src.conn().await?;
             wait_ready(&mut c, &mut eng, &names(run.specs), t_ready()).await?;
@@ -1431,6 +1458,57 @@ pub fn grep_log(path: &Path, needle: &str) -> Result<Option<String>> {
         .map(|l| l.chars().take(200).collect()))
 }
 
+/// Count the budget-crossing WARNs for `view` and one of `targets` in the log bytes after `from`.
+/// The caller takes `from` after the startup drain and the block installation, and calls this after
+/// stopping the engine: the window therefore contains the outage and its recovery, not startup, and
+/// every line is complete.  The file is streamed line by line; a long soak is never read into one
+/// string.  The aggregate `lag_over_budget` counter is deliberately not used here: it also charges
+/// crossings of other views and can re-arm while the same target remains behind.
+fn lag_warnings_in_window(path: &Path, from: u64, view: &str, targets: &[String]) -> Result<u64> {
+    use std::io::{BufRead, Seek, SeekFrom};
+
+    let mut file =
+        std::fs::File::open(path).with_context(|| format!("open engine log {}", path.display()))?;
+    file.seek(SeekFrom::Start(from))
+        .with_context(|| format!("seek engine log {} to {from}", path.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let mut count = 0;
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .with_context(|| format!("read engine log {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        // A final line without its newline is still being written, not a report to count.
+        if !line.ends_with('\n')
+            || !line.contains("the changes kept for this target exceed their")
+            || log_field(&line, "view") != Some(view)
+        {
+            continue;
+        }
+        if log_field(&line, "target")
+            .is_some_and(|target| targets.iter().any(|wanted| wanted == target))
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// One structured field of a tracing text line (`view=...`, `target=...`).  Fields are tokens, not
+/// substrings of the human-readable message, so a view named in the message cannot impersonate one.
+fn log_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
+    line.split_whitespace().find_map(|token| {
+        token
+            .strip_prefix(&prefix)
+            .map(|value| value.trim_end_matches([',', ';', '\r']))
+    })
+}
+
 /// The engine log's lines, once, for a witness that asks the same question of several views (one
 /// pass per view, one read of the file): the owner's rule on test waiting — poll through
 /// `wait_until`, never a sleep loop — covers reading a growing log file inside a loop as well.
@@ -1441,6 +1519,55 @@ pub fn log_lines(path: &PathBuf) -> Result<Option<Vec<String>>> {
         Ok(t) => Ok(Some(t.lines().map(str::to_string).collect())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("read engine log {}", path.display())),
+    }
+}
+
+/// Waits for the startup catch-up to finish, rather than for the state rows alone.  The source
+/// position is fixed after the writers have joined, and every view must have it (apart from a full
+/// view legitimately deferred to its refresh slot).  The aggregate gauge must also be within its
+/// budget, with a reported position and a live stream: its initial zero is not evidence that startup
+/// debt drained.  All waits are bounded by the harness's existing catch-up bound.
+async fn wait_startup_drained<E: SoakEngine>(eng: &mut E, src: &Db) -> Result<()> {
+    let mut c = src.conn().await?;
+    let target = server_position(&mut c).await?;
+    c.disconnect().await.ok();
+    let budget = eng.lag_hold_budget();
+    let hold = eng.position_hold(
+        eng.target_timeout()
+            .max(engine_bounds::default_target_timeout()),
+    );
+    let began = Instant::now();
+    let timeout = t_catchup();
+    loop {
+        eng.check_alive()?;
+        let now = eng.reading().await;
+        if let Ok(views) = eng.views().await {
+            let standing = views.standing(&target, unix_now(), hold, FullViews::Defer);
+            ensure!(
+                standing.overdue.is_empty(),
+                "startup lag did not drain: a full-mode view was deferred past its bound: {}",
+                Standing::lines(
+                    &standing.overdue,
+                    &[],
+                    eng.full_refresh_interval(),
+                    "past the bound",
+                )
+                .join("; ")
+            );
+            if standing.done()
+                && now
+                    .as_ref()
+                    .is_ok_and(|r| r.streaming && r.applied.is_some() && r.lag_bytes_held <= budget)
+            {
+                return Ok(());
+            }
+        }
+        ensure!(
+            began.elapsed() < timeout,
+            "startup lag did not drain within {timeout:?}: reading {now:?}, log {}",
+            eng.log_path().display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -1714,7 +1841,7 @@ async fn wait_server_up(db: &Db) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{plan, reads_column, Builds, Chaos, BUILDS_TO_SETTLE};
+    use super::{lag_warnings_in_window, plan, reads_column, Builds, Chaos, BUILDS_TO_SETTLE};
     use crate::common::{Kind, ViewSpec};
 
     /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only
@@ -1783,6 +1910,46 @@ mod tests {
         log.write_all(b" targets=source\n").unwrap();
         b.read().unwrap();
         assert_eq!(b.to_string(), "w_a 6x, w_b 1x, w_full 6x");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn lag_window_attributes_only_the_blocked_target() {
+        use std::io::Write as _;
+        let dir = crate::common::logs_root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_id = rand::random::<u64>();
+        let path = dir.join(format!("lag-window-{}-{run_id}.log", std::process::id()));
+        let warning = |view: &str, target: &str| {
+            format!(
+                "2026-12-26T00:00:00Z  WARN lazyview::engine::lag: the changes kept for this \
+                 target exceed their 1 byte budget; kept view={view} target={target} buffered_mib=0\n"
+            )
+        };
+        let mut log = std::fs::File::create(&path).unwrap();
+        // This startup report is before the outage window and must not be counted.
+        log.write_all(warning("w_top_items", "source").as_bytes())
+            .unwrap();
+        let from = std::fs::metadata(&path).unwrap().len();
+        log.write_all(warning("w_entities_active", "source").as_bytes())
+            .unwrap();
+        log.write_all(warning("w_other", "source").as_bytes())
+            .unwrap();
+        log.write_all(warning("w_entities_active", "peer").as_bytes())
+            .unwrap();
+        // A final partial line is not a completed WARN.
+        log.write_all(b"the changes kept for this target exceed their 1 byte budget view=w_entities_active target=source")
+            .unwrap();
+        let targets = vec!["source".to_string()];
+        assert_eq!(
+            lag_warnings_in_window(&path, from, "w_entities_active", &targets).unwrap(),
+            1
+        );
+        // No blocked-target report is a real zero, not a reason to accept the aggregate counter.
+        assert_eq!(
+            lag_warnings_in_window(&path, from, "w_no_such_view", &targets).unwrap(),
+            0
+        );
         std::fs::remove_file(&path).ok();
     }
 

@@ -262,6 +262,8 @@ pub trait SoakEngine: Sized + Send + Sync {
     fn start(ctx: &Ctx, db: &Db, ov: &[(&str, &str)]) -> impl Future<Output = Result<Self>> + Send;
     fn log_path(&self) -> &Path;
     fn target_timeout(&self) -> Duration;
+    /// The aggregate byte budget against which `Reading::lag_bytes_held` is compared.
+    fn lag_hold_budget(&self) -> u64;
     /// `LAZYVIEW_FULL_REFRESH_MS` as the engine reads it: how often at most a view in `full` mode is
     /// rebuilt as a whole while its tables change.
     fn full_refresh_interval(&self) -> Duration;
@@ -411,6 +413,10 @@ impl SoakEngine for Engine {
 
     fn target_timeout(&self) -> Duration {
         self.cfg.target_timeout
+    }
+
+    fn lag_hold_budget(&self) -> u64 {
+        self.cfg.mem.lag_hold_bytes as u64
     }
 
     fn full_refresh_interval(&self) -> Duration {
@@ -586,6 +592,10 @@ impl SoakEngine for Shipped {
 
     fn target_timeout(&self) -> Duration {
         self.cfg.target_timeout
+    }
+
+    fn lag_hold_budget(&self) -> u64 {
+        self.cfg.mem.lag_hold_bytes as u64
     }
 
     fn full_refresh_interval(&self) -> Duration {
