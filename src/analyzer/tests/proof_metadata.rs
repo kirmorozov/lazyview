@@ -143,6 +143,21 @@ fn distinct_wildcard_proof_is_empty_when_expansion_is_unavailable() {
 }
 
 #[test]
+fn distinct_cte_and_derived_wildcards_do_not_guess_a_proof() {
+    // The block planner cannot count a wildcard through a CTE or derived relation. In particular,
+    // a renamed relation must not make the planner invent a tuple width from its alias.
+    for select in [
+        "WITH source_rows AS (SELECT id, alpha, entity_note FROM entities) SELECT DISTINCT * FROM source_rows AS renamed",
+        "SELECT DISTINCT * FROM (SELECT id, alpha, entity_note FROM entities) AS renamed",
+        "WITH source_rows AS (SELECT id, alpha, entity_note FROM entities) SELECT DISTINCT renamed.* FROM source_rows AS renamed",
+        "SELECT DISTINCT renamed.* FROM (SELECT id, alpha, entity_note FROM entities) AS renamed",
+    ] {
+        let plan = neutral_direct(select);
+        assert!(proof(&plan).is_empty(), "{select}: {:?}", proof(&plan));
+    }
+}
+
+#[test]
 fn distinct_keeps_its_complete_tuple_after_group_normalization() {
     let distinct = analyzed("SELECT DISTINCT o.id, o.note FROM orders o");
     assert!(
