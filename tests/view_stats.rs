@@ -304,7 +304,11 @@ fn view_stats_balance_follows_a_postgres_target() {
     scenario(
         "view_stats_balance_follows_a_postgres_target",
         |ctx| async move {
-            let Some(server) = pg::pg_target_or_note(&ctx, "vstats_pg (postgres target)", "view_stats (postgres target)") else {
+            let Some(server) = pg::pg_target_or_note(
+                &ctx,
+                "vstats_pg (postgres target)",
+                "view_stats (postgres target)",
+            ) else {
                 return Ok(());
             };
             let pgdb = pg::new_pg_db(&server, "vstats_pg").await?;

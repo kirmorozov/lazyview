@@ -410,7 +410,8 @@ impl Run {
         let (specs, env, pgdb) = match family {
             Family::Mysql => (specs.to_vec(), Vec::new(), None),
             Family::Pg => {
-                let Some(server) = pg::pg_target_or_note(ctx, tag, "supervisor (postgres target)") else {
+                let Some(server) = pg::pg_target_or_note(ctx, tag, "supervisor (postgres target)")
+                else {
                     return Ok(None);
                 };
                 let pgdb = pg::new_pg_db(&server, tag).await?;
@@ -2890,7 +2891,8 @@ impl LateRow {
                 (Some(db.clone()), None, db.dsn)
             }
             Family::Pg => {
-                let Some(server) = pg::pg_target_or_note(ctx, tag, "supervisor (postgres target)") else {
+                let Some(server) = pg::pg_target_or_note(ctx, tag, "supervisor (postgres target)")
+                else {
                     return Ok(None);
                 };
                 let pgdb = pg::new_pg_db(&server, tag).await?;

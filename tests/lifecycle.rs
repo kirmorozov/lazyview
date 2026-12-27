@@ -1579,8 +1579,12 @@ fn lifecycle_state_carries_route_and_access() {
             None,
         )
         .await?;
-        let fp_old = lazyview::access::AccessPlan::of(&plan_definition(&db, &old_a.definition).await?).fingerprint;
-        let fp_new = lazyview::access::AccessPlan::of(&plan_definition(&db, &new_a.definition).await?).fingerprint;
+        let fp_old =
+            lazyview::access::AccessPlan::of(&plan_definition(&db, &old_a.definition).await?)
+                .fingerprint;
+        let fp_new =
+            lazyview::access::AccessPlan::of(&plan_definition(&db, &new_a.definition).await?)
+                .fingerprint;
         ensure!(
             fp_old != fp_new,
             "the definition change must move the fingerprint"

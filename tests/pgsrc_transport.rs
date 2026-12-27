@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use common::{pg, wait_until};
 use common::pgsrc::{drop_slot, pg_lsn};
+use common::{pg, wait_until};
 use lazyview::pgsrc::transport::{is_transient, Event, Options, ReplicationStream};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

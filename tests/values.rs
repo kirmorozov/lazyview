@@ -1032,8 +1032,7 @@ async fn non_utf8_scenario_prefix(
 #[test]
 fn values_non_utf8_charsets() {
     scenario("val_charsets", |ctx| async move {
-        let (db, mut eng, mut c, specs) =
-            non_utf8_scenario_prefix(&ctx, "val_charsets").await?;
+        let (db, mut eng, mut c, specs) = non_utf8_scenario_prefix(&ctx, "val_charsets").await?;
         let steps: &[(&str, &[&str])] = &[(
             "insert / delete a group of equal keys",
             &[
@@ -1068,8 +1067,7 @@ fn values_non_utf8_charsets() {
 #[test]
 fn values_non_utf8_group_by_a_survives() {
     scenario("val_charsets394", |ctx| async move {
-        let (db, mut eng, mut c, specs) =
-            non_utf8_scenario_prefix(&ctx, "val_charsets394").await?;
+        let (db, mut eng, mut c, specs) = non_utf8_scenario_prefix(&ctx, "val_charsets394").await?;
         // Every latin1 byte that begins a multi-byte UTF-8 character, alone, as `a` of row `id`
         // = the byte (194..=244).
         let starts = format!(

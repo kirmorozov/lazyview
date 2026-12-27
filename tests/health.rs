@@ -961,7 +961,11 @@ fn lag_grows_while_the_reader_is_held() {
         // with the fan writing to PostgreSQL. The figure the gauge serves is the age of the
         // SOURCE position the view has not applied; where the fan writes must not move it. CI
         // runs this leg for real in the integration-pg job, step `health (postgres target)`.
-        if let Some(server) = pg::pg_target_or_note(&ctx, "lag_reader_held (postgres target)", "health (postgres target)") {
+        if let Some(server) = pg::pg_target_or_note(
+            &ctx,
+            "lag_reader_held (postgres target)",
+            "health (postgres target)",
+        ) {
             let pgdb = pg::new_pg_db(&server, "lag_reader_held_pg").await?;
             pg::leg_ran(&ctx.test, "lag_reader_held (postgres target)", &server);
             let r = lag_reader_held(&ctx, Some(&pgdb)).await;
@@ -1113,7 +1117,11 @@ fn lag_reports_the_gap_after_a_restart() {
         // — the restarted engine must still read the gap's length, not the idle 0, and replay it
         // into the target in full. CI runs this leg for real in the integration-pg job, step
         // `health (postgres target)`.
-        if let Some(server) = pg::pg_target_or_note(&ctx, "lag_gap_restart (postgres target)", "health (postgres target)") {
+        if let Some(server) = pg::pg_target_or_note(
+            &ctx,
+            "lag_gap_restart (postgres target)",
+            "health (postgres target)",
+        ) {
             let pgdb = pg::new_pg_db(&server, "lag_gap_restart_pg").await?;
             pg::leg_ran(&ctx.test, "lag_gap_restart (postgres target)", &server);
             let r = lag_gap_restart(&ctx, Some(&pgdb)).await;
@@ -1523,7 +1531,11 @@ fn alert_rules_behind_source_and_paused_reader() {
             // when the view's table lives on PostgreSQL. An alert that fires only while the fan is
             // MySQL is a blind spot of the same family the gauge would be. CI runs this leg for real
             // in the integration-pg job, step `health (postgres target)`.
-            if let Some(server) = pg::pg_target_or_note(&ctx, "alert_behind_source (postgres target)", "health (postgres target)") {
+            if let Some(server) = pg::pg_target_or_note(
+                &ctx,
+                "alert_behind_source (postgres target)",
+                "health (postgres target)",
+            ) {
                 let pgdb = pg::new_pg_db(&server, "alert_behind_pg").await?;
                 pg::leg_ran(&ctx.test, "alert_behind_source (postgres target)", &server);
                 let r = alert_behind_source(&ctx, Some(&pgdb)).await;
