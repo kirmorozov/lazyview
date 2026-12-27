@@ -2353,7 +2353,7 @@ fn selftest_engineproc_applies_changes() {
 /// later.
 #[test]
 fn selftest_health_ports_are_the_engines_to_allocate() -> anyhow::Result<()> {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let dir = common::repo_dir().join("tests");
     let mut files: Vec<PathBuf> = Vec::new();
     for sub in ["", "common", "regressions"] {
         let d = if sub.is_empty() {
