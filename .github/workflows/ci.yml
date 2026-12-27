@@ -1632,64 +1632,27 @@ jobs:
         with:
           persist-credentials: false
       - name: get the test binaries (built once by build-tests)
+        # #448/#532: bounded below the job timeout, with ONE retry below.
         if: needs.scope.outputs.code == 'true'
-        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
-        # BELOW this job's 20-min timeout so a stall reaches the retry, never the job
-        # timeout (#532: run 47265604480 burned the whole 20-min budget inside a stalled
-        # step whose 25-min bound was above the job's; the retry never ran, and `unit
-        # tests` — a required check — cancelled with no ::error:: naming the cause).
-        # #484/#500 ship ONE debuginfo-stripped tar.zst (~0.7 GB): measured over the last
-        # 10 green main runs (47073818152..47272150450), a normal download took at most
-        # 107 s (unit tests, run 47263660484); the pre-#484 run 47073818152, still pulling
-        # the old 3.1 GB zip of 36 raw binaries, peaked at 326 s — that artifact no longer
-        # exists. 5 min is ~3x the worst normal download: a stall (9efe168 logged nothing
-        # for 90 min) dies fast as an infra failure, and the pair below costs at most
-        # 2 x 5 min + this job's measured test time (0.9 min worst over those runs),
-        # comfortably under 20.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-unit
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
-        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
-        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
-        # stays on the first step only: if this one fails too, the job fails. No test step
-        # retries anything.
+        # #448/#532: the one bounded retry; if it fails too, the job fails.
         if: needs.scope.outputs.code == 'true' && steps.bins-get.outcome == 'failure'
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-unit
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
+      - name: unpack the test binaries
+        # The download checked the digest; ci-run-binaries.sh refuses a suite the archive lacks.
         if: needs.scope.outputs.code == 'true'
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: lib and bin unit tests
         # `test result: ok` on its own says nothing about the tests that did not run, so the
         # output is teed for the guard step below. The lib tests with the roaring feature are
@@ -1994,22 +1957,22 @@ jobs:
             gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: get the test binaries (built once by build-tests)
-        # The head side needs no compile: same artifact `unit tests` runs, same bounded-retry pair
-        # (the #532 rule: the download bound sits below the job timeout so a stall reaches the retry).
+        # #448/#532: bounded below the job timeout, with ONE retry below.
         if: needs.scope.outputs.code == 'true'
         id: bins-get
         continue-on-error: true
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-golden-plans
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
+        # #448/#532: the one bounded retry; if it fails too, the job fails.
         if: needs.scope.outputs.code == 'true' && steps.bins-get.outcome == 'failure'
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-golden-plans
           path: ci-bins-tar
       - name: generate the head's plans
         if: needs.scope.outputs.code == 'true'
@@ -2302,8 +2265,9 @@ jobs:
     # "Build once, fan out the runs" (owner 2026-11-26: "fan out via docker or with github actions
     # ci/cd and make sure we efficient on code"). This job compiles the engine binary, the lib tests
     # and EVERY integration-suite binary (tests/*.rs) exactly once, and hands them to the run jobs
-    # as one artifact: ci-bins/ holds the executables plus ci-manifest.tsv (TAB-separated
-    # "<suite name>\t<executable path>"). No run job compiles anything -- they download the artifact
+    # as one artifact per job group, test-bins-<group> (scripts/ci-cells.sh --bin-groups): ci-bins/
+    # with the group's executables, the engine and their ci-manifest.tsv lines ("<suite>\t<exe>").
+    # No run job compiles anything -- they download their artifact
     # and exec the binaries through scripts/ci-run-binaries.sh (no rustup, no rust-cache restore,
     # no cargo in those jobs at all). Draft PRs run no heavy job, so this job is also the cut that
     # makes a draft cheap. On a cache miss the build is ~10-15 min (it was paid inside every matrix
@@ -2337,6 +2301,9 @@ jobs:
           cache-on-failure: true
       - name: build the engine, the lib tests and every integration suite
         run: |
+          # the archive groups, listed while cargo builds (read by the pack step)
+          scripts/ci-cells.sh --bin-groups > ci-bin-groups.tsv &
+          groups_pid=$!
           cargo build --locked --bins
           cargo test --locked --no-run --message-format=json > build.json
           mkdir -p ci-bins/deps
@@ -2382,40 +2349,41 @@ jobs:
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
           scripts/ci-cells.sh --self-test ci-bins/ci-manifest.tsv
-      - name: pack the test binaries (one tar.zst)
-        # ONE file instead of 36 (PR #484): upload-artifact zips a directory tree with deflate and
-        # every download must re-inflate it file by file; one zstd stream compresses the stripped
-        # binaries ~7x further (5.26 GB tree -> ~700 MB here) and each job unpacks in one pass
-        # (measured: 3.3 GB zip download+inflate 274 s worst job; this unpacks in ~10 s of it).
-        # FAST level, on purpose: this step sits on EVERY run's critical path -- `build-tests` is the
-        # job all 39 run jobs wait for, so its seconds are every run's minutes (owner 2026-12-03: PR
-        # wall time is critical). At -19 the step cost 1122 s of run 47083668059 (10:27:17 ->
-        # 10:45:59); at -3 it cost 5 s of run 47100278394 and logged "packed 5257438925 B ->
-        # 702107533 B in 5 s" (du -sb ci-bins after strip = 5,257,438,925 B). Levels measured on
-        # that same tree, zstd CLI v1.5.7, 4 threads = the runner's 4 vCPU:
-        #   -19 --long=27   480,300,847 B  (the runner: 1122 s)   <- 19 min of every run for 222 MB
-        #   -1              746,462,322 B /  10 s
-        #   -3              702,203,638 B /   9 s   <- shipped: the knee (44 MB under -1, same secs)
-        #   -5              674,111,401 B /  14 s
-        # Those 222 MB are seconds per job, not minutes: the same download step moved 480,300,847 B
-        # in 5 s in run 47083668059 and 702,107,533 B in 15 s in run 47100278394 (`unit tests`, the
-        # step the 39 run jobs use), against 18 min taken off the wall. No --long: it buys 3-4 %
-        # (506,677,015 B plain vs 492,266,450 B with a 64 MiB window, both ~10-25 min) and is the
-        # part that made level 19 crawl. -T0 uses every runner core.
+          wait "$groups_pid" || { echo "::error::scripts/ci-cells.sh --bin-groups failed" >&2; exit 1; }
+      - name: pack the test binaries (one tar.zst per job group)
+        # One archive per job group (scripts/ci-pack-bins.sh), zstd -3 -T0: the fast level, this step is on every run's critical path (#484).
         run: |
           set -euo pipefail
-          command -v zstd >/dev/null || { echo "::error::zstd missing on the runner" >&2; exit 1; }
           t0=$SECONDS
-          tar -cf - ci-bins | zstd -3 -T0 -q -o test-bins.tar.zst
-          echo "packed $(du -sb ci-bins | cut -f1) B -> $(stat -c %s test-bins.tar.zst) B in $((SECONDS - t0)) s"
-          ls -la test-bins.tar.zst
-      - name: upload the test binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-bins
-          path: test-bins.tar.zst
-          retention-days: 1
-          if-no-files-found: error
+          CI_BIN_GROUPS=ci-bin-groups.tsv scripts/ci-pack-bins.sh ci-bins test-bins
+          echo "packed $(du -sb ci-bins | cut -f1) B of binaries into the archives above in $((SECONDS - t0)) s"
+      # One upload per archive of --bin-groups (self-test rule 12); compression-level 0: already zstd.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-a, path: test-bins/integration-a/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-b, path: test-bins/integration-b/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-c, path: test-bins/integration-c/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-d, path: test-bins/integration-d/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-excl, path: test-bins/integration-excl/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-chaos, path: test-bins/integration-chaos/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-unit, path: test-bins/unit/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-golden-plans, path: test-bins/golden-plans/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-multi, path: test-bins/integration-multi/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-pg, path: test-bins/integration-pg/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-pg-multi, path: test-bins/integration-pg-multi/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-integration-pgsrc, path: test-bins/integration-pgsrc/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-soak-pr, path: test-bins/soak-pr/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
 
   integration:
     # GROUP jobs (owner 2026-11-26, rewritten spec + correction msg: "we can deploy integration
@@ -2512,62 +2480,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: get the test binaries (built once by build-tests)
-        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
-        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
-        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
-        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
-        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
-        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
-        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
-        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
-        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
-        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
-        # measured test time, under every downloading job's own timeout-minutes (tightest:
-        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
-        id: bins-get
-        continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 5
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: test-bins
-          path: ci-bins-tar
-      - name: get the test binaries (built once by build-tests) (retry)
-        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
-        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
-        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
-        # stays on the first step only: if this one fails too, the job fails. No test step
-        # retries anything.
-        if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 5
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: test-bins
-          path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
       # The group's LAZYVIEW_TEST_DSNS value: every server of the group, comma-separated, in the
       # harness's label=dsn form (tests/common/mod.rs:164). scenario() then runs each test against
       # all of them in parallel -- this is what the PostgreSQL jobs already do with pg17-pg19.
@@ -2584,27 +2496,36 @@ jobs:
           if [ "${{ matrix.run }}" = chaos ]; then
             echo "SERVERS=${{ matrix.chaos_server }}" >> "$GITHUB_ENV"
           fi
-      - name: pull the ${{ matrix.group }} group images${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (one bounded retry)
-        # #489: the cell's images come from the registry exactly once, here: ONE bounded retry
-        # (pull, bounded wait for the registry to answer again, pull) instead of the single pull the
-        # start step used to do -- runs 46880663529 and 46915860639 lost their CHAOS-mariadb106 cell
-        # to `toxiproxy Error Get "https://ghcr.io/v2/shopify/toxiproxy/manifests/sha256:5d3dae...":
-        # EOF`, a dropped manifest GET that is nothing to do with the PR. If the second pull also
-        # fails, the script names the image and the cell dies there, not three suites later.
-        timeout-minutes: 15
+      - name: pull and start the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (in the background)
+        # Pull (#489: one bounded retry) and start in the background; the wait step joins (scripts/ci-servers-bg.sh).
         run: |
           # SERVERS holds service:port pairs; compose wants the service names only.
           services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
           [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
-          scripts/ci-compose-pull.sh "${services[@]}"
-      - name: start the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (in the background)
-        run: |
-          # SERVERS holds service:port pairs; compose wants the service names only.
-          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
-          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
-          docker compose up -d --quiet-pull "${services[@]}"
+          scripts/ci-servers-bg.sh start "${services[@]}"
+      - name: get the test binaries (built once by build-tests)
+        # #448/#532: bounded below the job timeout, with ONE retry below, while the servers boot.
+        id: bins-get
+        continue-on-error: true   # the retry step below is the one that can fail the job
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-integration-${{ matrix.run }}
+          path: ci-bins-tar
+      - name: get the test binaries (built once by build-tests) (retry)
+        # #448/#532: the one bounded retry; if it fails too, the job fails.
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-integration-${{ matrix.run }}
+          path: ci-bins-tar
+      - name: unpack the test binaries
+        # The download checked the digest; ci-run-binaries.sh refuses a suite the archive lacks.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: wait for the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }}
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           # SERVERS holds service:port pairs; compose wants the service names only.
           services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
           [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
@@ -3161,76 +3082,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull and start the servers (in the background)
+        # Pull (#489: one bounded retry) and start in the background; the wait step joins (scripts/ci-servers-bg.sh).
+        run: |
+          read -ra services <<<"$SERVICES"
+          scripts/ci-servers-bg.sh start "${services[@]}"
       - name: get the test binaries (built once by build-tests)
-        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
-        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
-        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
-        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
-        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
-        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
-        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
-        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
-        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
-        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
-        # measured test time, under every downloading job's own timeout-minutes (tightest:
-        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
+        # #448/#532: bounded below the job timeout, with ONE retry below, while the servers boot.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-multi
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
-        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
-        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
-        # stays on the first step only: if this one fails too, the job fails. No test step
-        # retries anything.
+        # #448/#532: the one bounded retry; if it fails too, the job fails.
         if: steps.bins-get.outcome == 'failure'
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-multi
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
-      - name: pull the servers' images (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails: a
-        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
-        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
-        # below is local after it -- compose pulls only what is missing.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
-      - name: start the servers (in the background)
-        run: |
-          read -ra services <<<"$SERVICES"
-          docker compose up -d --quiet-pull "${services[@]}"
+      - name: unpack the test binaries
+        # The download checked the digest; ci-run-binaries.sh refuses a suite the archive lacks.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: wait for the servers
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
       - name: prove the servers are up before any test
@@ -3363,70 +3242,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: get the test binaries (built once by build-tests)
-        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
-        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
-        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
-        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
-        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
-        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
-        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
-        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
-        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
-        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
-        # measured test time, under every downloading job's own timeout-minutes (tightest:
-        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
-        id: bins-get
-        continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 5
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: test-bins
-          path: ci-bins-tar
-      - name: get the test binaries (built once by build-tests) (retry)
-        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
-        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
-        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
-        # stays on the first step only: if this one fails too, the job fails. No test step
-        # retries anything.
-        if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 5
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: test-bins
-          path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
-      - name: pull the servers' images (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails: a
-        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
-        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
-        # below is local after it -- compose pulls only what is missing.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
       - name: generate the pg17-tls certificate (verify-full leg, #521)
         # The TLS target needs its certificate before it boots (ssl=on reads them at start), so this
         # runs before the servers come up. scripts/pg-tls-cert.sh is the single place that makes this
@@ -3437,12 +3252,34 @@ jobs:
         # puts pg17-tls in SERVICES.
         if: needs.scope.outputs.pg == 'full'
         run: scripts/pg-tls-cert.sh
-      - name: start the servers (in the background)
+      - name: pull and start the servers (in the background)
+        # Pull (#489: one bounded retry) and start in the background; the wait step joins (scripts/ci-servers-bg.sh).
         run: |
           read -ra services <<<"$SERVICES"
-          docker compose up -d --quiet-pull "${services[@]}"
+          scripts/ci-servers-bg.sh start "${services[@]}"
+      - name: get the test binaries (built once by build-tests)
+        # #448/#532: bounded below the job timeout, with ONE retry below, while the servers boot.
+        id: bins-get
+        continue-on-error: true   # the retry step below is the one that can fail the job
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-integration-pg
+          path: ci-bins-tar
+      - name: get the test binaries (built once by build-tests) (retry)
+        # #448/#532: the one bounded retry; if it fails too, the job fails.
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-integration-pg
+          path: ci-bins-tar
+      - name: unpack the test binaries
+        # The download checked the digest; ci-run-binaries.sh refuses a suite the archive lacks.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: wait for the servers
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
       - name: prove the servers are up before any test
@@ -4652,78 +4489,35 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull and start the servers (in the background)
+        # Pull (#489: one bounded retry) and start in the background; the wait step joins (scripts/ci-servers-bg.sh).
+        run: |
+          read -ra services <<<"$SERVICES"
+          scripts/ci-servers-bg.sh start "${services[@]}"
       - name: get the test binaries (built once by build-tests)
-        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
-        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
-        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
-        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
-        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
-        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
-        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
-        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
-        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
-        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
-        # measured test time, under every downloading job's own timeout-minutes (tightest:
-        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
+        # #448/#532: bounded below the job timeout, with ONE retry below, while the servers boot.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-pg-multi
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
-        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
-        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
-        # stays on the first step only: if this one fails too, the job fails. No test step
-        # retries anything.
+        # #448/#532: the one bounded retry; if it fails too, the job fails.
         if: steps.bins-get.outcome == 'failure'
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-pg-multi
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
-      - name: pull the servers' images (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails: a
-        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
-        # 46880663529 and 46915860639) costs a retry here, not a red cell. With 15 sources to pull,
-        # one flaky manifest GET used to be enough to lose the whole leg. The `--quiet-pull` start
-        # below is local after it -- compose pulls only what is missing.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
-      - name: start the servers (in the background)
-        run: |
-          read -ra services <<<"$SERVICES"
-          docker compose up -d --quiet-pull "${services[@]}"
+      - name: unpack the test binaries
+        # The download checked the digest; ci-run-binaries.sh refuses a suite the archive lacks.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: wait for the servers
         # 15 servers boot side by side on this runner, so the healthchecks get the wider window.
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 600 "${services[@]}"
       - name: prove the servers are up before any test
@@ -4974,70 +4768,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: get the test binaries (built once by build-tests)
-        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
-        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
-        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
-        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
-        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
-        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
-        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
-        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
-        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
-        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
-        # measured test time, under every downloading job's own timeout-minutes (tightest:
-        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
-        id: bins-get
-        continue-on-error: true   # the retry step below is the one that can fail the job
-        timeout-minutes: 5
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: test-bins
-          path: ci-bins-tar
-      - name: get the test binaries (built once by build-tests) (retry)
-        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
-        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
-        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
-        # stays on the first step only: if this one fails too, the job fails. No test step
-        # retries anything.
-        if: steps.bins-get.outcome == 'failure'
-        timeout-minutes: 5
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: test-bins
-          path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
-      - name: pull the servers' images (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails: a
-        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
-        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
-        # below is local after it -- compose pulls only what is missing.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
       - name: generate the pg17-tls certificate (walsender TLS leg, S2a-tls)
         # The TLS source needs its certificate BEFORE it boots (`ssl = on` reads the pair at start), so
         # this runs ahead of the servers. scripts/pg-tls-cert.sh is the single place that makes this
@@ -5048,12 +4778,34 @@ jobs:
         # LAZYVIEW_TEST_PG_TLS_CA; the leaf's one SAN is why the good DSN says `localhost` and the
         # refused one says `127.0.0.1`.
         run: scripts/pg-tls-cert.sh
-      - name: start the servers (in the background)
+      - name: pull and start the servers (in the background)
+        # Pull (#489: one bounded retry) and start in the background; the wait step joins (scripts/ci-servers-bg.sh).
         run: |
           read -ra services <<<"$SERVICES"
-          docker compose up -d --quiet-pull "${services[@]}"
+          scripts/ci-servers-bg.sh start "${services[@]}"
+      - name: get the test binaries (built once by build-tests)
+        # #448/#532: bounded below the job timeout, with ONE retry below, while the servers boot.
+        id: bins-get
+        continue-on-error: true   # the retry step below is the one that can fail the job
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-integration-pgsrc
+          path: ci-bins-tar
+      - name: get the test binaries (built once by build-tests) (retry)
+        # #448/#532: the one bounded retry; if it fails too, the job fails.
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-integration-pgsrc
+          path: ci-bins-tar
+      - name: unpack the test binaries
+        # The download checked the digest; ci-run-binaries.sh refuses a suite the archive lacks.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: wait for the servers
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
       - name: prove the servers are up before any test
@@ -5384,75 +5136,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull and start ${{ matrix.flavor }} (in the background)
+        # Pull (#489: one bounded retry) and start in the background; the wait step joins (scripts/ci-servers-bg.sh).
+        run: scripts/ci-servers-bg.sh start "$FLAVOR"
       - name: get the test binaries (built once by build-tests)
-        # #448/#532: this download stays bounded with ONE retry below, and the bound sits
-        # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
-        # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
-        # whose 25-min bound was above the job's; the retry never ran). #484/#500 ship ONE
-        # debuginfo-stripped tar.zst (~0.7 GB): measured over the last 10 green main runs
-        # (47073818152..47272150450), a normal download took at most 107 s (unit tests,
-        # run 47263660484); the pre-#484 run 47073818152, still pulling the old 3.1 GB zip
-        # of 36 raw binaries, peaked at 326 s — that artifact no longer exists. 5 min is
-        # ~3x the worst normal download: a stall (9efe168 logged nothing for 90 min) dies
-        # fast as an infra failure, and the pair below costs at most 2 x 5 min + the job's
-        # measured test time, under every downloading job's own timeout-minutes (tightest:
-        # unit 10 + 0.9 < 20, soak-pr 10 + 6.1 < 30, integration matrix 10 + 30.2 < 90).
+        # #448/#532: bounded below the job timeout, with ONE retry below, while the servers boot.
         id: bins-get
         continue-on-error: true   # the retry step below is the one that can fail the job
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-soak-pr
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
-        # #448/#532: ONE bounded retry of the whole download after the first attempt failed
-        # (the digest-mismatch of 46670391537 spent 12 min inside the action's own retries
-        # and still died; a fresh attempt costs at most another 5 min, #532). continue-on-error
-        # stays on the first step only: if this one fails too, the job fails. No test step
-        # retries anything.
+        # #448/#532: the one bounded retry; if it fails too, the job fails.
         if: steps.bins-get.outcome == 'failure'
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-soak-pr
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. It is also this job's only
-        # chmod: #448 folded the job's standalone `chmod +x` step into here, so the matrix's two
-        # flavors each chmod in this step and the PR's own chmod step is not restored. #484: the
-        # artifact is now ONE test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a
-        # corrupt archive fails the tar itself -- and every check below then judges exactly the
-        # files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
-      - name: pull the soak server's image (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails -- a
-        # transient manifest EOF costs a retry here, not a lost soak smoke.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh "$FLAVOR"
-      - name: start ${{ matrix.flavor }} (in the background)
-        run: docker compose up -d --quiet-pull "$FLAVOR"
+      - name: unpack the test binaries
+        # The download checked the digest; ci-run-binaries.sh refuses a suite the archive lacks.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: wait for ${{ matrix.flavor }}
-        run: docker compose up -d --wait --wait-timeout 300 "$FLAVOR"
+        run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
+          docker compose up -d --wait --wait-timeout 300 "$FLAVOR"
       - name: prove the soak server is up before any test
         # #489: the soak smoke writes through the source and compares the view at convergence --
         # meaningless without the server, so it runs only once this check says running and healthy.
