@@ -899,19 +899,12 @@ impl Db {
 }
 
 /// The analyzer's plan of a named view definition against the live schema.
-pub async fn plan_of(
-    db: &Db,
-    name: &str,
-    select: &str,
-) -> Result<lazyview::analyze::ViewPlan> {
+pub async fn plan_of(db: &Db, name: &str, select: &str) -> Result<lazyview::analyze::ViewPlan> {
     plan_definition(db, &format!("CREATE VIEW {name} AS {select}")).await
 }
 
 /// The analyzer's plan of an already spelled view definition against the live schema.
-pub async fn plan_definition(
-    db: &Db,
-    definition: &str,
-) -> Result<lazyview::analyze::ViewPlan> {
+pub async fn plan_definition(db: &Db, definition: &str) -> Result<lazyview::analyze::ViewPlan> {
     let d = lazyview::analyze::parse_definition(definition)?;
     let mut c = db.conn().await?;
     let mut cat = lazyview::catalog::Catalog::default();
