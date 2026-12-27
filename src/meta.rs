@@ -1533,6 +1533,38 @@ pub fn parse_failed_indexes(target: &str, text: Option<&str>) -> Vec<FailedIndex
         .collect()
 }
 
+/// Writes one of the four index-record columns through the connection's family.
+///
+/// `column` is a literal chosen by the public setter; the rendered JSON is bounded only on the
+/// MySQL family, whose text columns can silently truncate an over-long value.
+async fn set_index_record<'a>(
+    conn: MetaConn<'a>,
+    column: &str,
+    name: &str,
+    target: &str,
+    rendered: Option<String>,
+) -> Result<()> {
+    let conn = match conn {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_index_record(
+                client, schema, column, name, target, rendered,
+            ))
+            .await;
+        }
+    };
+    conn.exec_drop(
+        format!("UPDATE `_lazyview_state` SET `{column}` = ? WHERE `name` = ? AND `target` = ?"),
+        (
+            state_text(column, MAX_INDEX_LIST_BYTES, rendered.as_deref()),
+            name,
+            target,
+        ),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Writes the failed declared indexes of one view and target (#278, owner 2026-12-02): the
 /// persisted record a restart reads back, so nothing it names is tried again, and the view's
 /// degraded mark next to its `ready` state. Only this column is written; a row that does not
@@ -1543,26 +1575,14 @@ pub async fn set_failed_indexes<'a>(
     target: &str,
     list: &[FailedIndex],
 ) -> Result<()> {
-    let conn = match conn.into() {
-        MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { client, schema } => {
-            return Box::pin(postgres::set_failed_indexes(
-                client, schema, name, target, list,
-            ))
-            .await;
-        }
-    };
-    let rendered = render_failed_indexes(list);
-    conn.exec_drop(
-        "UPDATE `_lazyview_state` SET `failed_indexes` = ? WHERE `name` = ? AND `target` = ?",
-        (
-            state_text("failed_indexes", MAX_INDEX_LIST_BYTES, rendered.as_deref()),
-            name,
-            target,
-        ),
+    set_index_record(
+        conn.into(),
+        "failed_indexes",
+        name,
+        target,
+        render_failed_indexes(list),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 pub struct StateUpdate<'a> {
@@ -1729,29 +1749,14 @@ pub async fn set_pending_indexes<'a>(
     target: &str,
     list: &[PendingIndex],
 ) -> Result<()> {
-    let conn = match conn.into() {
-        MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { client, schema } => {
-            return Box::pin(postgres::set_pending_indexes(
-                client, schema, name, target, list,
-            ))
-            .await;
-        }
-    };
-    conn.exec_drop(
-        "UPDATE `_lazyview_state` SET `pending_indexes` = ? WHERE `name` = ? AND `target` = ?",
-        (
-            state_text(
-                "pending_indexes",
-                MAX_INDEX_LIST_BYTES,
-                render_pending_indexes(list).as_deref(),
-            ),
-            name,
-            target,
-        ),
+    set_index_record(
+        conn.into(),
+        "pending_indexes",
+        name,
+        target,
+        render_pending_indexes(list),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// `_lazyview_state.built_indexes`: a JSON array of `{index}` (the row names the view and the
@@ -1798,29 +1803,14 @@ pub async fn set_built_indexes<'a>(
     target: &str,
     list: &[BuiltIndex],
 ) -> Result<()> {
-    let conn = match conn.into() {
-        MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { client, schema } => {
-            return Box::pin(postgres::set_built_indexes(
-                client, schema, name, target, list,
-            ))
-            .await;
-        }
-    };
-    conn.exec_drop(
-        "UPDATE `_lazyview_state` SET `built_indexes` = ? WHERE `name` = ? AND `target` = ?",
-        (
-            state_text(
-                "built_indexes",
-                MAX_INDEX_LIST_BYTES,
-                render_built_indexes(list).as_deref(),
-            ),
-            name,
-            target,
-        ),
+    set_index_record(
+        conn.into(),
+        "built_indexes",
+        name,
+        target,
+        render_built_indexes(list),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// `_lazyview_state.carry_indexes`: a JSON array of `{index, columns, parts, unique, fulltext}` (the
@@ -1897,29 +1887,14 @@ pub async fn set_carry_indexes<'a>(
     target: &str,
     list: &[CarryIndex],
 ) -> Result<()> {
-    let conn = match conn.into() {
-        MetaConn::Mysql(c) => c,
-        MetaConn::Postgres { client, schema } => {
-            return Box::pin(postgres::set_carry_indexes(
-                client, schema, name, target, list,
-            ))
-            .await;
-        }
-    };
-    conn.exec_drop(
-        "UPDATE `_lazyview_state` SET `carry_indexes` = ? WHERE `name` = ? AND `target` = ?",
-        (
-            state_text(
-                "carry_indexes",
-                MAX_INDEX_LIST_BYTES,
-                render_carry_indexes(list).as_deref(),
-            ),
-            name,
-            target,
-        ),
+    set_index_record(
+        conn.into(),
+        "carry_indexes",
+        name,
+        target,
+        render_carry_indexes(list),
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// Removes leftover error rows of a definition under other names (e.g. `#7` before it parsed).
