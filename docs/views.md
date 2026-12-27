@@ -266,9 +266,9 @@ turn the variable on for the whole server with `SET PERSIST sql_generate_invisib
 If the server has no `sql_generate_invisible_primary_key`, lazyview refuses the view on that target
 instead, naming the requirement and the ways to give the view a key. A refused view's state row on that target
 is `error`, with the reason in `last_error`; other views and any healthy targets continue. lazyview
-does not put the refusal back on the ordinary retry/backoff path. After fixing the cause, change the
-definition or request a rebuild by bumping `_lazyview.rebuild`
-([Rebuilding a view](#rebuilding-a-view)); a restart after the fix tries the view again during startup.
+does not put the refusal back on the ordinary retry/backoff path. After fixing the cause with the
+privilege, server-setting, or view-definition changes above, a restart tries the view again during
+startup.
 
 On resume, lazyview recognizes the server's key for a keyless layout by its catalog shape, not by
 its name alone: it is the first column, `bigint unsigned`, `information_schema.COLUMNS.EXTRA`
@@ -281,16 +281,15 @@ it can add its key, and a server `ERROR 3750` or `4108` is reported as the view'
 When the startup resume check finds an existing table that predates this behavior and has no
 `PRIMARY KEY` on a target that now requires one, it refuses the view rather than implicitly rebuilding
 an incremental view, provided the server exposes the catalog metadata needed for that check. Where
-GIPK is available, the error gives this explicit migration, or dropping the table so lazyview can
-recreate it with the server key:
+GIPK is available, the error gives this explicit migration:
 
 ```sql
 ALTER TABLE <table>
   ADD COLUMN my_row_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT INVISIBLE PRIMARY KEY FIRST;
 ```
 
-Where the server has no GIPK, it instead tells you to give the view a key as above, or drop the table
-so lazyview can create it with that key. Other views continue. The resume check relies on the
+Where the server has no GIPK, it instead tells you to give the view a key as above. Other views
+continue. The resume check relies on the
 server's catalog metadata; if GIPK is hidden from `information_schema`, lazyview cannot perform that
 metadata check.
 
