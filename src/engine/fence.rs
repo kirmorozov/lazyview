@@ -808,6 +808,16 @@ impl Engine {
                     Ok(_) => debug!("gtid fence returned NULL"),
                     Err(e) => {
                         debug!("gtid fence unavailable: {e}");
+                        let connection_lost = self.src.gone(&e);
+                        if connection_lost {
+                            if let Some(park) = self.fence_park.take() {
+                                debug!("test fence park: failed GTID wait");
+                                let _permit = park
+                                    .acquire()
+                                    .await
+                                    .expect("the fence park semaphore is never closed");
+                            }
+                        }
                         if binlog::is_transient(&e) {
                             // #1005: an answered lock conflict is retried later on the same connection.
                             if supervisor::transient_conn(&e) {

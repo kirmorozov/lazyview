@@ -99,6 +99,7 @@ fn environment_settings() -> Vec<EnvSetting> {
         setting!("LAZYVIEW_MAX_INFLIGHT_ROWS", "number", "number=200000"),
         setting!("LAZYVIEW_CPU_WORKERS", "number", "dynamic=cpu-workers"),
         setting!("LAZYVIEW_TEST_CATCHUP_PARK", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_FENCE_PARK", "string", "string=unset"),
         setting!("LAZYVIEW_TEST_PG_SOURCE", "bool", "bool=false"),
         setting!("LAZYVIEW_TEST_PUBLICATION", "string", "string=lazyview"),
         setting!(
@@ -858,6 +859,12 @@ pub struct Config {
     /// `None` whenever the hook is unset, so an engine built without it has nothing to wait on and
     /// carries no test-only handle.
     pub catchup_park: Option<Arc<tokio::sync::Semaphore>>,
+    /// Test hook `LAZYVIEW_TEST_FENCE_PARK=<marker>`: the first connection-class GTID fence
+    /// failure parks before its error is handled. The harness releases it after healing the
+    /// source, which arranges the failed-build/report/fence interleaving without a timing wait.
+    pub test_fence_park: Option<String>,
+    /// The gate `LAZYVIEW_TEST_FENCE_PARK` parks on: no permits, and the harness adds one.
+    pub fence_park: Option<Arc<tokio::sync::Semaphore>>,
     /// Test hook `LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW=<marker>`: the catch-up of a view whose name
     /// contains `marker` is handed the answer `Engine::replay_live(shadow)` would give if a
     /// shadow table stood inside a resumed run's replay window (#393) — which it cannot, for the
@@ -1342,6 +1349,10 @@ impl Config {
         let catchup_park = catchup_park_marker
             .as_ref()
             .map(|_| Arc::new(tokio::sync::Semaphore::new(0)));
+        let fence_park_marker = get("LAZYVIEW_TEST_FENCE_PARK").filter(|m| !m.is_empty());
+        let fence_park = fence_park_marker
+            .as_ref()
+            .map(|_| Arc::new(tokio::sync::Semaphore::new(0)));
         let supervisor = SupervisorConfig {
             mode: supervisor_mode,
             max_source: (num("LAZYVIEW_MAX_SOURCE_CONCURRENCY", DEFAULT_MAX_SOURCE as u64)?
@@ -1534,6 +1545,8 @@ impl Config {
                 .filter(|m| !m.is_empty()),
             test_catchup_park: catchup_park_marker,
             catchup_park,
+            test_fence_park: fence_park_marker,
+            fence_park,
             test_undecodable_rows: num("LAZYVIEW_TEST_UNDECODABLE_ROWS", 0)? as u32,
             test_binlog_dsn,
             test_query_dsn,
