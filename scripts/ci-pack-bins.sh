@@ -1,29 +1,14 @@
 #!/usr/bin/env bash
-# build-tests: packs ONE test-binary archive per job group (owner 2026-12-27: the one archive for every
-# job made each job download all ~65 binaries to run 10-30 % of them). The groups and their suites are
-# scripts/ci-cells.sh --bin-groups; each archive holds exactly those suites' binaries, their lines of the
-# manifest and the engine, in the layout the jobs already unpack (ci-bins/ci-manifest.tsv,
-# ci-bins/deps/<exe>, ci-bins/lazyview), so no run step changes.
-#
-#   scripts/ci-pack-bins.sh <ci-bins dir> <out dir> [group...]
-#     writes <out dir>/<group>/test-bins.tar.zst (build-tests uploads each as artifact test-bins-<group>)
-#     and prints one line per group: suites, bytes unpacked, bytes packed, seconds. build-tests packs every
-#     group; naming groups packs only those (a build of fewer suites: a local check, a runner trial).
-#
-# A suite a group names that the build does not have is an error here (the build and the map disagree);
-# a suite a job runs that its group lacks fails that job's step (scripts/ci-run-binaries.sh refuses a
-# suite missing from the manifest) and, before any run, scripts/ci-cells.sh --self-test rule 12.
-# Staging uses hard links (same file system as the build), so the only bytes written are the archives.
-# zstd -3 -T0, the level and threads of the one archive before it (the ci.yml comment of this step
-# keeps that measurement).
+# build-tests: one test-binary archive per job group (scripts/ci-cells.sh --bin-groups, or the file
+# CI_BIN_GROUPS): the group's binaries, their manifest lines and the engine, in the ci-bins/ layout.
+#   scripts/ci-pack-bins.sh <ci-bins dir> <out dir> [group...]  -> <out dir>/<group>/test-bins.tar.zst
 set -euo pipefail
 [ $# -ge 2 ] || { echo "usage: scripts/ci-pack-bins.sh <ci-bins dir> <out dir> [group...]" >&2; exit 2; }
 src=${1%/}; out=${2%/}; shift 2
-m="$src/ci-manifest.tsv"; base=$(dirname "$src")   # manifest paths are relative to the directory holding ci-bins/
+m="$src/ci-manifest.tsv"; base=$(dirname "$src")   # manifest paths are relative to it
 [ -s "$m" ] || { echo "::error title=pack::$m missing or empty" >&2; exit 1; }
 [ -f "$src/lazyview" ] || { echo "::error title=pack::$src/lazyview (the engine) missing" >&2; exit 1; }
 command -v zstd > /dev/null || { echo "::error title=pack::zstd missing on the runner" >&2; exit 1; }
-# CI_BIN_GROUPS: a file holding that listing already (build-tests lists it while cargo builds)
 if [ -n "${CI_BIN_GROUPS:-}" ]; then groups=$(cat "$CI_BIN_GROUPS"); else groups=$(scripts/ci-cells.sh --bin-groups); fi
 [ -n "$groups" ] || { echo "::error title=pack::scripts/ci-cells.sh --bin-groups printed no group" >&2; exit 1; }
 if [ $# -gt 0 ]; then

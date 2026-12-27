@@ -1278,33 +1278,21 @@ binaries() { # run -> suites
 }
 cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl) $(binaries own) $(binaries d)"; }
 
-# ---- the test-binary archives: one per job group (owner 2026-12-27) ---------------------------------
-# build-tests packs ONE archive per job group, artifact test-bins-<group>, holding exactly the suites
-# that group's steps run (their binaries and manifest lines) plus the engine; each job downloads only its
-# own (scripts/ci-pack-bins.sh). The one archive for every job before it had each job download all ~65
-# binaries to run 10-30 % of them. The integration cells group by `run` (the shard: its binaries come from
-# the SHARDS table above, so a new suite joins shard d's archive the way it joins shard d); every other
-# job is its own group, and its suites are read off its own steps -- the `ci-run-binaries.sh` lines of
-# the job and of the step scripts that name it (invocations(), mode `run`). A suite a step names that its
-# archive lacks fails at that step (ci-run-binaries.sh refuses a suite missing from the manifest) and
-# before that in self_test rule 12.
+# ---- the test-binary archives: one per job group, test-bins-<group> (scripts/ci-pack-bins.sh) -------
+# The integration cells group by run (SHARDS); every other job's suites are its own ci-run-binaries.sh lines.
 CELL_RUNS="a b c d excl chaos"
 ARCHIVE_JOBS="unit golden-plans integration-multi integration-pg integration-pg-multi integration-pgsrc soak-pr"
 cell_archive() { # run -> the suites the integration cells of that run exec
   case $1 in
     a|b|c|excl) binaries "$1";;
-    # shard d's catch-all, its ddl loop and its index step (SHARDS `own`), and the exclusive loop of the
-    # groups without a shard E (matrix.exclusive: shard d loops it there)
-    d) echo "$(binaries d) $(binaries own) $(binaries excl)";;
+    d) echo "$(binaries d) $(binaries own) $(binaries excl)";;   # + own (ddl, indexes), exclusive (matrix.exclusive)
     chaos) echo "$(binaries chaos) chaos_recovery";;   # + the step "recovery kills (chaos_recovery)"
     *) die "cell_archive: unknown run '$1' ($CELL_RUNS)";;
   esac
 }
 job_archive() { # job id [invocations()] -> the suites its steps exec from the artifact
   case $1 in
-    # its step takes the lib binary's manifest line itself (scripts/golden-plans.sh dump <exe>), not
-    # through ci-run-binaries.sh
-    golden-plans) echo lib;;
+    golden-plans) echo lib;;   # reads the lib manifest line itself
     *) awk -F'\t' -v j="$1" '$1 == j && $7 == "run" { print $2 }' <<<"${2:-$(invocations)}" | sort -u | tr '\n' ' ' | sed 's/ $//';;
   esac
 }
@@ -2478,19 +2466,14 @@ src/totally_new_module.rs                 | full                                
     || err "$nl's soak job does not forward the box COERCED ('long_soak: \${{ inputs.long_soak == true }}') to $SOAK_YML: the bare \${{ inputs.long_soak }} is null on the schedule, and GitHub then refuses the whole call, so the nightly runs no soak at all (#327, #717)"
   grep -qE '^      long_soak:$' <<<"$on_block" \
     || err "$nl declares no long_soak workflow_dispatch input: $SOAK_YML's box would have nothing to forward, and the legs would be unreachable from a branch"
-  # 12. the test-binary archives (owner 2026-12-27: each job downloads only its own, bin_groups above).
-  #     build-tests uploads exactly one test-bins-<group> per archive --bin-groups prints and no archive
-  #     for all; every job that downloads one downloads its own (the cells test-bins-integration-${{
-  #     matrix.run }}, and every run the cells have is an archive); no archive goes undownloaded or holds
-  #     nothing; every suite an integration cell's step names is in a cells' archive; with the build's
-  #     manifest, every suite of every archive is one the build has. A job that downloads a name no upload
-  #     carries waits on an artifact that never comes; an archive that lacks a suite its job runs fails that
-  #     job's step (ci-run-binaries.sh refuses it) -- both are refused here, before any run.
+  # 12. one upload per archive and none for all; each job downloads its own; every cell run and every
+  #     suite an integration step runs has an archive; with the manifest, every archived suite is built.
   local bg bgn bgs bdl bup bj bn binv bcell
   bg=$(bin_groups)
   bdl=$(awk '/^jobs:/ { j = 1; next }
     j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
-    j && /^[[:space:]]+name:[[:space:]]+test-bins/ { n = $0; sub(/^[[:space:]]+name:[[:space:]]+/, "", n); sub(/[[:space:]]+$/, "", n); print id "\t" n }' "$CI_YML" | sort -u)
+    j && /^[[:space:]]+name:[[:space:]]+test-bins/ { n = $0; sub(/^[[:space:]]+name:[[:space:]]+/, "", n); sub(/[[:space:]]+$/, "", n); print id "\t" n }
+    j && /with: \{name: test-bins/ { n = $0; sub(/.*with: \{name: /, "", n); sub(/,.*/, "", n); print id "\t" n }' "$CI_YML" | sort -u)
   bup=$(awk -F'\t' '$1 == "build-tests" { print $2 }' <<<"$bdl")
   while IFS=$'\t' read -r bgn bgs; do
     [ -n "$bgs" ] || err "the archive test-bins-$bgn holds no suite: --bin-groups names a group whose steps exec nothing from the artifact (drop the group, or its job lost its ci-run-binaries.sh lines)"
