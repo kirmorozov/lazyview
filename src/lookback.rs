@@ -1023,11 +1023,12 @@ mod tests {
 
     /// A delta at a leaf crosses exactly D parent links, at D = 1 and D = 2. The held window is
     /// 1 000 or 10 000 entries; only the leaf has entries, so the root prune has one nonzero
-    /// adjustment and its propagation count is D rather than a walk over the held entries.
+    /// adjustment and its propagation count is D rather than a walk over the held entries. The
+    /// extend calls move a same-sized incoming window and likewise cross only D parent links.
     #[test]
     fn totals_propagation_is_plan_depth_at_two_depths_and_held_sizes() {
         for depth in [1usize, 2] {
-            let mut measured = [(0, 0); 2];
+            let mut measured = [(0, 0, 0, 0); 2];
             for (i, held) in [1_000usize, 10_000].into_iter().enumerate() {
                 let mut root = Lookback::default();
                 {
@@ -1067,9 +1068,53 @@ mod tests {
                     "prune propagation at D={depth}, H={held}"
                 );
                 assert_eq!(root.key_count(), held);
-                measured[i] = (remembered, pruned);
+
+                let mut incoming = Lookback::default();
+                for k in 0..held {
+                    let key = held + 1 + k;
+                    incoming.remember(
+                        pos(key as u64 + 1),
+                        pos(key as u64),
+                        &[0],
+                        &imgs(&[&[key as i64]]),
+                    );
+                }
+                work::take_propagations();
+                {
+                    let leaf = nested_leaf_mut(&mut root, depth);
+                    leaf.extend(incoming);
+                }
+                let extended = work::take_propagations();
+                assert_eq!(
+                    extended, depth as u64,
+                    "extend propagation at D={depth}, H={held}"
+                );
+                assert_eq!(root.key_count(), 2 * held);
+
+                let mut incoming = Lookback::default();
+                for k in 0..held {
+                    let key = 2 * held + 1 + k;
+                    incoming.remember(
+                        pos(key as u64 + 1),
+                        pos(key as u64),
+                        &[0],
+                        &imgs(&[&[key as i64]]),
+                    );
+                }
+                work::take_propagations();
+                {
+                    let leaf = nested_leaf_mut(&mut root, depth);
+                    leaf.extend_detached(incoming);
+                }
+                let detached = work::take_propagations();
+                assert_eq!(
+                    detached, depth as u64,
+                    "extend_detached propagation at D={depth}, H={held}"
+                );
+                assert_eq!(root.key_count(), 3 * held);
+                measured[i] = (remembered, pruned, extended, detached);
                 println!(
-                    "D={depth} H={held}: remember propagation={remembered} prune propagation={pruned}"
+                    "D={depth} H={held}: remember propagation={remembered} prune propagation={pruned} extend propagation={extended} extend_detached propagation={detached}"
                 );
             }
             assert_eq!(
