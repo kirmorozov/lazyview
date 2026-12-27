@@ -9,6 +9,7 @@ mod common;
 
 use std::sync::atomic::Ordering;
 
+use anyhow::Context;
 use common::*;
 use lazyview::accumulate::UnitChunk;
 use lazyview::mv;
