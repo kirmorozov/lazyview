@@ -205,11 +205,7 @@ pub(crate) enum ArgumentKind {
 }
 
 /// The argument kinds declared by `family` for a function and its zero-based argument position.
-pub(crate) fn argument_kind(
-    family: Family,
-    function: &str,
-    index: usize,
-) -> Option<ArgumentKind> {
+pub(crate) fn argument_kind(family: Family, function: &str, index: usize) -> Option<ArgumentKind> {
     match family {
         Family::Mysql => mysql::argument_kind(function, index),
         Family::Postgres => None,

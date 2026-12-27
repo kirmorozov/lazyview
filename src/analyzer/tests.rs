@@ -356,14 +356,8 @@ fn mysql_time_unit_keywords_are_not_columns() {
     let add = plan("SELECT TIMESTAMPADD(HOUR, 1, a) AS n FROM items");
     assert!(matches!(add.mode, Mode::Spj), "{:?}", add.mode);
 
-    let qualified = plan(
-        "SELECT TIMESTAMPDIFF(SECOND, i.a, i.b) AS n, i.a AS x FROM items AS i",
-    );
-    assert!(
-        matches!(qualified.mode, Mode::Spj),
-        "{:?}",
-        qualified.mode
-    );
+    let qualified = plan("SELECT TIMESTAMPDIFF(SECOND, i.a, i.b) AS n, i.a AS x FROM items AS i");
+    assert!(matches!(qualified.mode, Mode::Spj), "{:?}", qualified.mode);
 
     for sql in [
         "SELECT DATE_ADD(a, INTERVAL 1 DAY) AS n FROM items",

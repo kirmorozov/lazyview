@@ -365,22 +365,20 @@ fn plan_block_impl(
             continue;
         }
         let mut reads_virtual = false;
-        let _ = crate::analyzer::visit_expressions_with_argument_kinds(
-            &*e,
-            def.family,
-            |x: &Expr| {
-            if let Some((a, c)) = scope.resolve(x) {
-                if scope.aliases[a].1.columns[c]
-                    .generated
-                    .as_ref()
-                    .is_some_and(|g| !g.stored)
-                {
-                    reads_virtual = true;
-                    return ControlFlow::Break(());
+        let _ =
+            crate::analyzer::visit_expressions_with_argument_kinds(&*e, def.family, |x: &Expr| {
+                if let Some((a, c)) = scope.resolve(x) {
+                    if scope.aliases[a].1.columns[c]
+                        .generated
+                        .as_ref()
+                        .is_some_and(|g| !g.stored)
+                    {
+                        reads_virtual = true;
+                        return ControlFlow::Break(());
+                    }
                 }
-            }
-            ControlFlow::Continue(())
-        });
+                ControlFlow::Continue(())
+            });
         if !reads_virtual {
             continue;
         }

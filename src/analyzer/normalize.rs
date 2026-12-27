@@ -23,8 +23,8 @@ use super::ast::{
     and_all, binary, call, compared, conjuncts, count_rows, exprs_of, factor_alias, factors,
     for_each_expr_mut, function_name, has_column_ref, has_subquery, join_constraint,
     join_constraint_mut, join_kind, kind_at, nested, null_without_row, number, qcol, qident,
-    table_factor, visit_expressions_mut_with_argument_kinds,
-    visit_expressions_with_argument_kinds, JoinKind,
+    table_factor, visit_expressions_mut_with_argument_kinds, visit_expressions_with_argument_kinds,
+    JoinKind,
 };
 use super::build::{star_with_using, Builder, Res, Resolver};
 use super::ir::{Block, Item, Origin, Rel, Semi, SemiTable, Source};

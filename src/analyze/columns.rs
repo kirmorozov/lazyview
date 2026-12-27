@@ -407,21 +407,22 @@ pub(crate) fn virtual_expansion(
                     &e,
                     family,
                     |x: &Expr| {
-                    let name = match x {
-                        Expr::Identifier(i) => Some(ident_name(i)),
-                        Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
-                        _ => None,
-                    };
-                    if let Some(i) = name.and_then(|n| t.col_index(&n)) {
-                        let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                        match nested.then(|| size(t, i, memo, depth + 1)) {
-                            Some(Some(k)) => n = n.saturating_add(k),
-                            Some(None) => ok = false,
-                            None => n = n.saturating_add(1),
+                        let name = match x {
+                            Expr::Identifier(i) => Some(ident_name(i)),
+                            Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
+                            _ => None,
+                        };
+                        if let Some(i) = name.and_then(|n| t.col_index(&n)) {
+                            let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
+                            match nested.then(|| size(t, i, memo, depth + 1)) {
+                                Some(Some(k)) => n = n.saturating_add(k),
+                                Some(None) => ok = false,
+                                None => n = n.saturating_add(1),
+                            }
                         }
-                    }
-                    ControlFlow::<()>::Continue(())
-                });
+                        ControlFlow::<()>::Continue(())
+                    },
+                );
                 ok.then_some(n)
             })
         };
@@ -467,27 +468,28 @@ pub(crate) fn virtual_expansion(
             &mut e,
             family,
             |x: &mut Expr| {
-            let name = match &*x {
-                Expr::Identifier(i) => Some(ident_name(i)),
-                Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
-                _ => None,
-            };
-            if let Some(i) = name.and_then(|n| t.col_index(&n)) {
-                let nested_virtual = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                *x = if nested_virtual {
-                    match expand(alias, t, i, family, depth + 1) {
-                        Ok(v) => v,
-                        Err(r) => {
-                            failed.get_or_insert(r);
-                            return ControlFlow::Break(());
-                        }
-                    }
-                } else {
-                    Expr::CompoundIdentifier(vec![qident(alias), qident(&t.columns[i].name)])
+                let name = match &*x {
+                    Expr::Identifier(i) => Some(ident_name(i)),
+                    Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
+                    _ => None,
                 };
-            }
-            ControlFlow::Continue(())
-        });
+                if let Some(i) = name.and_then(|n| t.col_index(&n)) {
+                    let nested_virtual = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
+                    *x = if nested_virtual {
+                        match expand(alias, t, i, family, depth + 1) {
+                            Ok(v) => v,
+                            Err(r) => {
+                                failed.get_or_insert(r);
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    } else {
+                        Expr::CompoundIdentifier(vec![qident(alias), qident(&t.columns[i].name)])
+                    };
+                }
+                ControlFlow::Continue(())
+            },
+        );
         if let Some(r) = failed {
             return Err(r);
         }
@@ -500,11 +502,12 @@ pub(crate) fn virtual_expansion(
             &mut converted,
             family,
             |x: &mut Expr| {
-            if *x == place {
-                *x = value.clone();
-            }
-            ControlFlow::<()>::Continue(())
-        });
+                if *x == place {
+                    *x = value.clone();
+                }
+                ControlFlow::<()>::Continue(())
+            },
+        );
         Ok(Expr::Nested(Box::new(converted)))
     }
     expand(alias, t, c, family, 0)
@@ -582,11 +585,8 @@ pub(crate) fn inline_virtual_columns(
         }
         ControlFlow::<()>::Continue(())
     };
-    let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
-        select,
-        family,
-        &mut replace,
-    );
+    let _ =
+        crate::analyzer::visit_expressions_mut_with_argument_kinds(select, family, &mut replace);
     if let Some(OrderByKind::Expressions(es)) = order_by.map(|o| &mut o.kind) {
         for e in es.iter_mut().filter(|e| !has_subquery(&e.expr)) {
             let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
@@ -616,17 +616,18 @@ pub(crate) fn strip_column_schemas(select: &mut Select, scope: &Scope) {
         select,
         scope.family,
         |e: &mut Expr| {
-        let resolved = match &*e {
-            Expr::CompoundIdentifier(parts) if parts.len() == 3 => {
-                scope.resolve(e).map(|(a, _)| (a, parts[2].clone()))
+            let resolved = match &*e {
+                Expr::CompoundIdentifier(parts) if parts.len() == 3 => {
+                    scope.resolve(e).map(|(a, _)| (a, parts[2].clone()))
+                }
+                _ => None,
+            };
+            if let Some((a, col)) = resolved {
+                *e = Expr::CompoundIdentifier(vec![qident(&scope.aliases[a].0), col]);
             }
-            _ => None,
-        };
-        if let Some((a, col)) = resolved {
-            *e = Expr::CompoundIdentifier(vec![qident(&scope.aliases[a].0), col]);
-        }
-        ControlFlow::<()>::Continue(())
-    });
+            ControlFlow::<()>::Continue(())
+        },
+    );
 }
 
 /// Statement for full rebuilds: the SELECT as written, with the view's column list applied by a
