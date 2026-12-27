@@ -640,6 +640,34 @@ mod tests {
         assert_eq!(s.asked, 0);
     }
 
+    /// A NotYet or Unknown answer never proves work away. The same unproven xid survives both
+    /// answers and can become Exact only when a later snapshot actually sees it.
+    #[tokio::test]
+    async fn not_yet_and_unknown_keep_work_until_a_later_exact_proof() {
+        let mut batch = batch(&[101, 102]);
+        let mut server = Scripted::says(&[
+            Ok("100:103:101"),
+            Err("snapshot unavailable"),
+            Ok("100:102:"),
+        ]);
+
+        let out = verdict_from(&mut server, &mut batch).await;
+        assert_eq!(out.verdict, FenceVerdict::NotYet);
+        assert!(out.error.is_none());
+        assert_eq!(batch.as_slice(), &[101], "102 was proven; 101 still runs");
+
+        let out = verdict_from(&mut server, &mut batch).await;
+        assert_eq!(out.verdict, FenceVerdict::Unknown);
+        assert!(out.error.is_some());
+        assert_eq!(batch.as_slice(), &[101], "a failed question proves nothing");
+
+        let out = verdict_from(&mut server, &mut batch).await;
+        assert_eq!(out.verdict, FenceVerdict::Exact);
+        assert!(out.error.is_none());
+        assert!(batch.is_empty());
+        assert_eq!(server.asked, 3);
+    }
+
     /// A fake server on loopback that answers the startup packet with the canned success messages
     /// (`AuthenticationOk`, `BackendKeyData`, `ReadyForQuery`) and then parks: `tokio_postgres`
     /// completes its handshake against it, and the test drops the `Connection` right after, which

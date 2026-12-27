@@ -1522,6 +1522,7 @@ mod tests {
         let ok = verdict_of(Some(&row(Some("reserved"), None, Some(at))));
         assert_eq!(ok, ResumeVerdict::Usable);
         assert!(!ok.is_lost());
+        assert!(!ok.is_stop());
         assert_eq!(
             ok.message("lv_orders_eu_1"),
             "replication slot lv_orders_eu_1 is usable"
@@ -1697,6 +1698,9 @@ mod tests {
             !line.contains("0/1C298628"),
             "{line}: a dropped slot has no position to name"
         );
+        for stopped in [&whyless, &status_only, &prose_only, &fresh, &gone] {
+            assert!(stopped.is_stop(), "{stopped:?} is a clean stop");
+        }
         // And the same whole path as the lost arm: with no row there is no position to print, but
         // the operator still has to hear that the changes the client had not confirmed are gone from
         // the stream — a recreated slot starts at the server's CURRENT position — and still has to
@@ -1918,11 +1922,11 @@ mod tests {
         // `pgsrc_stream_a_slot_dropped_and_recreated_stops_and_names_both_positions`: a slot created
         // seconds ago answers its own consistent point, and a resume from a saved cursor behind it
         // stops with BOTH positions in the line.
-        assert_eq!(
-            admission(Some(&row(None)), Some(9)),
-            ResumeVerdict::NoFlushPosition { saved: 9 }
-        );
-        let line = ResumeVerdict::NoFlushPosition { saved: 9 }.message("lv_orders_eu_1");
+        let no_flush = admission(Some(&row(None)), Some(9));
+        assert_eq!(no_flush, ResumeVerdict::NoFlushPosition { saved: 9 });
+        assert!(no_flush.is_stop());
+        assert!(!no_flush.is_lost());
+        let line = no_flush.message("lv_orders_eu_1");
         for want in [
             "lv_orders_eu_1",
             "confirmed_flush_lsn",
@@ -2270,6 +2274,26 @@ mod tests {
         // The bound the line names is the one that was read.
         assert_eq!(KeepSize::new(Some(1024)).bytes(), Some(1024));
         assert_eq!(KeepSize::new(None).bytes(), None);
+    }
+
+    /// The automatic missing-position policy stays family-safe at the pure config seam. PostgreSQL
+    /// accepts only the clean-stop arm; its explicit, operator-run rebuild remains a separate path.
+    #[test]
+    fn postgres_automatic_rebuild_remains_refused() {
+        use crate::config::{check_missing_binlog, MissingBinlog};
+        use crate::dialect::Family;
+
+        assert!(check_missing_binlog(Family::Postgres, MissingBinlog::Fail).is_ok());
+        assert!(check_missing_binlog(Family::Mysql, MissingBinlog::Rebuild).is_ok());
+        let error = check_missing_binlog(Family::Postgres, MissingBinlog::Rebuild)
+            .expect_err("PostgreSQL has no automatic binlog rebuild");
+        let line = format!("{error:#}");
+        assert!(
+            line.contains("LAZYVIEW_ON_MISSING_BINLOG=rebuild"),
+            "{line}"
+        );
+        assert!(line.contains("slot"), "{line}");
+        assert!(line.contains("LAZYVIEW_START_MODE=rebuild"), "{line}");
     }
 
     /// One LSN, one rendering. The engine persists and reloads a PostgreSQL cursor through the
