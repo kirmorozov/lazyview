@@ -83,7 +83,8 @@ jobs:
       - name: build the engine, the lib tests and every integration suite
         run: |
           cargo build --locked --bins
-          cargo test --locked --no-run --message-format=json > build.json
+          # TRIAL fast-track: only the suites the sbx job runs (15: bench_throughput chaos chaos_recovery efficiency exclusive health indexes lib pgsrc_meta_ddl pgsrc_meta_twin supervisor targets tls_harness view_stats xa)
+          cargo test --locked --no-run --message-format=json --test bench_throughput --test chaos --test chaos_recovery --test efficiency --test exclusive --test health --test indexes --lib --test pgsrc_meta_ddl --test pgsrc_meta_twin --test supervisor --test targets --test tls_harness --test view_stats --test xa > build.json
           mkdir -p ci-bins/deps
           # One manifest line per suite: "<name>\t<exe>", relative paths. kind ["test"] = a tests/*.rs
           # binary (its target name is the file stem); kind ["lib"] with profile.test = the lib tests,
@@ -121,12 +122,12 @@ jobs:
           echo "ci-bins after strip:  $(du -sb ci-bins | cut -f1) bytes"
           # tests/slow-tier.txt: every line must name exactly one test of its suite, or the fast tier
           # would silently run (or skip) the wrong ones. Listing runs no test and needs no server.
-          scripts/ci-run-binaries.sh --check-slow-list ci-bins/ci-manifest.tsv
+          : # TRIAL: whole-build check left out (it judges every suite; this build has only the sbx job's)
           # Every test of every binary belongs to a job (scripts/ci-cells.sh LEGS): a test the cells
           # skip runs where its leg says, a leg's filter matches a test, a test outside every filter
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
-          scripts/ci-cells.sh --self-test ci-bins/ci-manifest.tsv
+          : # TRIAL: whole-build check left out (it judges every suite; this build has only the sbx job's)
       - name: pack the test binaries (one tar.zst)
         # ONE file instead of 36 (PR #484): upload-artifact zips a directory tree with deflate and
         # every download must re-inflate it file by file; one zstd stream compresses the stripped
