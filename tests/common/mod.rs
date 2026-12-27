@@ -2296,10 +2296,20 @@ mod tests {
         let var = || Some(std::ffi::OsString::from("/run/checkout"));
         let built = std::path::Path::new("/build/checkout");
         let cwd = || Ok(PathBuf::from("/work/dir"));
-        let unread = || -> std::io::Result<PathBuf> { panic!("the working directory decided nothing") };
-        assert_eq!(pick_repo_dir(var(), Some(built), unread), PathBuf::from("/run/checkout"));
-        assert_eq!(pick_repo_dir(var(), None, unread), PathBuf::from("/run/checkout"));
-        assert_eq!(pick_repo_dir(None, Some(built), unread), PathBuf::from("/build/checkout"));
+        let unread =
+            || -> std::io::Result<PathBuf> { panic!("the working directory decided nothing") };
+        assert_eq!(
+            pick_repo_dir(var(), Some(built), unread),
+            PathBuf::from("/run/checkout")
+        );
+        assert_eq!(
+            pick_repo_dir(var(), None, unread),
+            PathBuf::from("/run/checkout")
+        );
+        assert_eq!(
+            pick_repo_dir(None, Some(built), unread),
+            PathBuf::from("/build/checkout")
+        );
         assert_eq!(
             pick_repo_dir(Some(std::ffi::OsString::new()), Some(built), unread),
             PathBuf::from("/build/checkout"),
