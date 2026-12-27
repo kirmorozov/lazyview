@@ -1543,7 +1543,14 @@ pub(super) const IDLE_SAVE_MULTIPLIER: u32 = 12;
 pub(super) const IDLE_SAVE_FLOOR: Duration = Duration::from_secs(60);
 
 pub(super) fn idle_save_interval(interval: Duration) -> Duration {
-    (interval * IDLE_SAVE_MULTIPLIER).max(IDLE_SAVE_FLOOR)
+    idle_save_interval_with_floor(interval, IDLE_SAVE_FLOOR)
+}
+
+/// The same cadence with an explicitly supplied floor. The production wrapper above always passes
+/// [`IDLE_SAVE_FLOOR`]; the test-only configuration uses this seam to shorten that floor without
+/// changing the ordinary persist interval or its multiplier.
+pub(super) fn idle_save_interval_with_floor(interval: Duration, floor: Duration) -> Duration {
+    (interval * IDLE_SAVE_MULTIPLIER).max(floor)
 }
 
 /// How long the apply loop may sit **inside** the whole-row save the hold bound sent anyway (#658).
@@ -1944,6 +1951,19 @@ impl Engine {
             };
             warn!(view = %view, target = %target, buffered_mib = held >> 20,
                 "the changes kept for this target exceed their {budget} byte budget; they are kept until it catches up, the saved position waits for them, and {acts}");
+        }
+    }
+
+    /// The idle position-save backstop cadence. Production uses the 60 s floor in
+    /// [`idle_save_interval`]; `LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS` can lower only that floor for a
+    /// test, while the ordinary persist interval and its 12x multiplier stay intact (#853, #1042).
+    /// Cost (guard R3): this method and both helpers use only fixed-size configuration reads and
+    /// Duration arithmetic; they allocate nothing, issue no queries, and walk no collections.
+    pub(super) fn idle_save_interval(&self) -> Duration {
+        let interval = self.cfg.position_persist_interval;
+        match self.cfg.test_idle_save_floor_ms {
+            Some(ms) => idle_save_interval_with_floor(interval, Duration::from_millis(ms)),
+            None => idle_save_interval(interval),
         }
     }
 

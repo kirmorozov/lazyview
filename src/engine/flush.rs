@@ -4,7 +4,6 @@ use crate::binlog::{Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::fence::is_leader_hold;
-use crate::engine::lag::idle_save_interval;
 use crate::engine::refresh::view_op;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::slots::waits_for_refresh_slot;
@@ -704,7 +703,7 @@ impl Engine {
         // in-place position compare and one `Instant` add per deadline call — `is_at` compares
         // without copying the file name.
         let idle_save = (!self.boundary.is_at(&self.persisted_at))
-            .then(|| self.last_persist + idle_save_interval(self.cfg.position_persist_interval));
+            .then(|| self.last_persist + self.idle_save_interval());
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
