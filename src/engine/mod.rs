@@ -1450,7 +1450,7 @@ impl ReplanQueue {
     /// never on the per-item deadline read. No SQL query or reason-label allocation is made.
     fn schedule(&mut self, id: u64, due: Instant, freeze: bool, reason: RebuildReason) {
         let previous = match self.entries.entry(id) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
+            std::collections::hash_map::Entry::Occupied(entry) => {
                 let previous = entry.get().0;
                 let entry = entry.into_mut();
                 entry.0 = entry.0.min(due);
@@ -1484,10 +1484,7 @@ impl ReplanQueue {
     fn earliest(&self) -> Option<Instant> {
         #[cfg(test)]
         crate::metrics::work::replan_deadline_ask();
-        self.deadlines
-            .keys()
-            .next()
-            .map(|(deadline, _)| *deadline)
+        self.deadlines.keys().next().map(|(deadline, _)| *deadline)
     }
 
     /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush,

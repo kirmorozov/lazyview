@@ -1434,13 +1434,36 @@ pub(super) mod tests {
     fn replan_index_tracks_changes_and_due_snapshot() {
         let now = std::time::Instant::now();
         let mut queue = ReplanQueue::default();
-        queue.schedule(1, now + std::time::Duration::from_secs(30), false, RebuildReason::DefinitionChange);
-        queue.schedule(2, now + std::time::Duration::from_secs(10), false, RebuildReason::PlanRetry);
-        queue.schedule(3, now + std::time::Duration::from_secs(20), false, RebuildReason::BuildFailure);
-        assert_eq!(queue.earliest(), Some(now + std::time::Duration::from_secs(10)));
+        queue.schedule(
+            1,
+            now + std::time::Duration::from_secs(30),
+            false,
+            RebuildReason::DefinitionChange,
+        );
+        queue.schedule(
+            2,
+            now + std::time::Duration::from_secs(10),
+            false,
+            RebuildReason::PlanRetry,
+        );
+        queue.schedule(
+            3,
+            now + std::time::Duration::from_secs(20),
+            false,
+            RebuildReason::BuildFailure,
+        );
+        assert_eq!(
+            queue.earliest(),
+            Some(now + std::time::Duration::from_secs(10))
+        );
 
         // A later request cannot push an existing deadline forward, but adds its reason and freeze.
-        queue.schedule(2, now + std::time::Duration::from_secs(50), true, RebuildReason::OperatorRequest);
+        queue.schedule(
+            2,
+            now + std::time::Duration::from_secs(50),
+            true,
+            RebuildReason::OperatorRequest,
+        );
         let entry = queue.entries.get(&2).expect("the queued re-plan");
         assert_eq!(entry.0, now + std::time::Duration::from_secs(10));
         assert!(entry.1);
@@ -1448,10 +1471,21 @@ pub(super) mod tests {
         assert!(entry.2.contains(RebuildReason::OperatorRequest));
 
         // An earlier request moves the ordered key; removing that entry reveals the next deadline.
-        queue.schedule(3, now + std::time::Duration::from_secs(5), false, RebuildReason::BuildFailure);
-        assert_eq!(queue.earliest(), Some(now + std::time::Duration::from_secs(5)));
+        queue.schedule(
+            3,
+            now + std::time::Duration::from_secs(5),
+            false,
+            RebuildReason::BuildFailure,
+        );
+        assert_eq!(
+            queue.earliest(),
+            Some(now + std::time::Duration::from_secs(5))
+        );
         assert!(queue.remove(&3).is_some());
-        assert_eq!(queue.earliest(), Some(now + std::time::Duration::from_secs(10)));
+        assert_eq!(
+            queue.earliest(),
+            Some(now + std::time::Duration::from_secs(10))
+        );
 
         let due = queue.due(now + std::time::Duration::from_secs(15));
         assert_eq!(due.len(), 1);

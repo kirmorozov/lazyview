@@ -458,6 +458,9 @@ pub struct HeldGauge {
 ///   (`crate::engine::stream::Engine::xa_keep_rows`) — the per-rows-event ask must look at ONE
 ///   prepared transaction, not at every unresolved one (guard R3, PR #588 round 8, pinned by
 ///   `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds`);
+/// * [`replan_deadline_ask`]: one earliest re-plan deadline read by the per-item flush check
+///   (`crate::engine::ReplanQueue::earliest`) — the ordered index reads one leftmost edge, not every
+///   scheduled re-plan (pinned by `replan_deadline_work_is_constant_at_two_sizes`);
 /// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
 ///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
 ///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`);
