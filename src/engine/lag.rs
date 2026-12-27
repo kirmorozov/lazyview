@@ -1822,6 +1822,8 @@ impl Engine {
     /// The idle position-save backstop cadence. Production uses the 60 s floor in
     /// [`idle_save_interval`]; `LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS` can lower only that floor for a
     /// test, while the ordinary persist interval and its 12x multiplier stay intact (#853, #1042).
+    /// Cost (guard R3): this method and both helpers use only fixed-size configuration reads and
+    /// Duration arithmetic; they allocate nothing, issue no queries, and walk no collections.
     pub(super) fn idle_save_interval(&self) -> Duration {
         let interval = self.cfg.position_persist_interval;
         match self.cfg.test_idle_save_floor_ms {
