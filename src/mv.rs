@@ -2150,8 +2150,6 @@ pub struct Diff {
     /// [`insert_new_rows`]) and upserts on PostgreSQL, whose conflict target is the row key alone
     /// and whose keys compare by their bytes. Empty for every other table.
     pub inserts_new: Vec<Vec<Value>>,
-    /// Rows compared (old + new), for statistics.
-    pub compared: usize,
     /// With a declared UNIQUE only (#650, see [`order`]): the changed rows of the first group that
     /// keep a unique value, each moved in place by one UPDATE, after its inserts and before its
     /// vanished keys (keyless: its surplus old copies).
@@ -2411,7 +2409,6 @@ fn same_rows(a: &[&Row2], b: &[&Row2]) -> bool {
 /// Compares old MV rows with the prepared new rows per unit, and within a changed unit per row
 /// key when the layout has one (pure CPU work).
 pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
-    let compared = old.len() + new.rows;
     let old = group(
         layout,
         old.into_iter()
@@ -2421,7 +2418,6 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
     let row_key = layout.row_key();
     let mut d = Diff {
         by_unit: row_key.is_none(),
-        compared,
         ..Default::default()
     };
     let none: Vec<Row2> = Vec::new();
@@ -3247,7 +3243,7 @@ async fn flush_parked_mysql(
 /// Brings `table` in line with the already-converted new rows of a chunk, for the units in
 /// `chunk` (all rows when `None`), writing only units whose rows differ. `new` comes from
 /// [`prepare`] and is immutable ([`diff`] only reads it), so one chunk prepares once and every
-/// target of the chunk shares it (see [`apply`] for rows that are not converted yet).
+/// target of the chunk shares it.
 #[allow(clippy::too_many_arguments)] // apply_prepared: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn apply_prepared(
     conn: &mut Conn,
@@ -3274,25 +3270,6 @@ pub async fn apply_prepared(
         gate,
     )
     .await
-}
-
-/// [`apply_prepared`] for new rows that still need converting: one copy of `new_rows` for
-/// [`prepare`]. A caller with several targets of the same chunk prepares once and calls
-/// [`apply_prepared`] per target instead.
-#[allow(clippy::too_many_arguments)] // apply: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
-pub async fn apply(
-    conn: &mut Conn,
-    schema: &str,
-    table: &str,
-    layout: &Layout,
-    chunk: Option<&UnitChunk>,
-    new_rows: &[Vec<Value>],
-    w: &WriteOpts,
-    metrics: &Metrics,
-    gate: Gate<'_>,
-) -> Result<Applied> {
-    let new = prepare(layout, new_rows.to_vec());
-    apply_prepared(conn, schema, table, layout, chunk, &new, w, metrics, gate).await
 }
 
 /// [`apply_prepared`] on a target connection of either family (the unsupervised refresh, M-02):

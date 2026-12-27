@@ -3671,7 +3671,7 @@ impl Engine {
         // its place among the values the image carries (the caller proved those columns
         // arrived). Both sides of the row are always marked — refreshing a unit that did not
         // move costs one lookup the refresh makes anyway, missing one that did leaves the view
-        // wrong — through the same three buckets as `accumulate::feed` (direct unit, partial
+        // wrong — through the same three buckets as `accumulate::feed_with_image` (direct unit, partial
         // set, literal image) and in its order, without its change checks: a compacted image
         // cannot be trusted to say what changed.
         let mark_units = |plan: &ViewPlan,

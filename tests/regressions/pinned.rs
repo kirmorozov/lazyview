@@ -2177,7 +2177,7 @@ fn reg_cascade_window_ends_at_seed() {
         // only the parent's own row change (rows_seen 1) is expanded by the parent's event, so it
         // tallies the 2 kept rows. A source that also logs the rows its own FK cascade moved
         // (rows_seen 3: the parent's row and the two children's) feeds those child rows FIRST:
-        // `feed_map` moves them out of the old-key bucket, so the parent's event finds it empty
+        // `feed_map_with_image` moves them out of the old-key bucket, so the parent's event finds it empty
         // (its remedy, `kept_under_new`, is a gap-window remedy only) and the child rows are what
         // named the units. Either way the view is exact (`verify` below) and `ids_marked` says the
         // units of BOTH moved groups were named, so neither shape passes by doing nothing.

@@ -292,7 +292,7 @@ pub async fn can_resume(conn: &mut mysql_async::Conn, cursor: &Cursor) -> anyhow
 /// ([`Flavor::identity_sql`], S4f), so this holds no table of per-product SQL either. Asked once per
 /// connection, never on the event path: by the start (the identity a saved cursor is attributed to)
 /// and by a binlog connection before its dump is requested
-/// ([`crate::binlog::BinlogReader::connect_on`], #684).
+/// ([`crate::binlog::BinlogReader::connect_session`], #684).
 pub(crate) async fn server_identity(
     conn: &mut mysql_async::Conn,
     flavor: Flavor,
@@ -1253,11 +1253,6 @@ impl DecodeRefusal {
 
     pub(crate) fn from_kind(kind: DecodeRefusalKind, action: Option<&'static str>) -> Self {
         Self { kind, action }
-    }
-
-    /// The fixed remediation, when lazyview knows what the operator should do.
-    pub fn action(&self) -> Option<&'static str> {
-        self.action
     }
 }
 

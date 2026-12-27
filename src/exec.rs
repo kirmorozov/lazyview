@@ -983,10 +983,6 @@ impl Dedup {
             .map(Cow::Borrowed)
     }
 
-    pub fn pinned(&self, def_id: u64) -> Option<Position> {
-        self.pinned_ref(def_id).map(Cow::into_owned)
-    }
-
     pub fn pending(&self, def_id: u64) -> u64 {
         self.entries
             .get(&def_id)
@@ -2302,7 +2298,6 @@ mod tests {
             }],
             facts: None,
             origin: pos(0),
-            high: pos(1),
         };
         let (dirty, hops) = Dedup::to_dirty(&plan(TWO_PARTIALS), chunk);
         assert_eq!(dirty.units.len(), 2);

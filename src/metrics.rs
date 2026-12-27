@@ -772,12 +772,6 @@ pub struct PoolGauges {
     /// two would be a number nobody computed — and an unmaintained gauge is not shown at all
     /// (see [`PoolGauges::values`]), the same rule the limiter's round statistics follow.
     pub maintains_connections: AtomicBool,
-    /// Median op time of the last limiter round (float seconds).
-    pub rtt_seconds: AtomicU64,
-    /// Baseline of the bucket with the most samples in the last round (float seconds).
-    pub rtt_baseline_seconds: AtomicU64,
-    /// Last gradient g = median(rtt / baseline) (float).
-    pub gradient: AtomicU64,
 }
 
 impl PoolGauges {
@@ -802,10 +796,9 @@ impl PoolGauges {
         self.owns_connections_if(true)
     }
 
-    /// `(name, help, value)` of every gauge that is maintained. With fixed limits the limiter's
-    /// round statistics (`rtt_seconds`, `rtt_baseline_seconds`, `gradient`) are not maintained, so
-    /// they are not shown either; `connections` and `idle` join them for a pool that does not own
-    /// its backends (the `maintains_connections` of the two is exactly that question, #786).
+    /// `(name, help, value)` of every gauge that is maintained. `connections` and `idle` join the
+    /// others for a pool that does not own its backends (the `maintains_connections` of the two is
+    /// exactly that question, #786).
     /// `None` is "this pool has no such number", never "this pool has zero of them": every pool's
     /// list has the SAME shape, because `/metrics` takes the names from the first pool's list and
     /// indexes every other pool's by position (src/health/prometheus.rs), and a series with no
