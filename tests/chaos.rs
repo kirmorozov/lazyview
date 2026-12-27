@@ -2110,6 +2110,7 @@ async fn src_blackhole_mid_build_read(
     )
     .await?;
     let failed_before = log_lines_about(&eng.log_path, view, "build failed");
+    let reported_before = log_lines_about(&eng.log_path, view, "build report: sending");
     let shadow = lazyview::target::shadow_name(view);
     let mut left = t1.conn().await?;
     exec(
@@ -2214,6 +2215,20 @@ async fn src_blackhole_mid_build_read(
         "{tag}: the build failed, but not on its silent source: {line}"
     );
     ctx.log(format!("the build gave up on its silent source: {line}"));
+    // The build task sends its report immediately after this WARN. Wait for that report before
+    // healing the proxy: the binlog loop's visibility fence is a round trip on the same query
+    // role, and healing before the report is sent can race that fence instead of letting it answer.
+    wait_until(
+        "the failed build to send its report before the source answers again",
+        FAULT_BUDGET,
+        || {
+            let log = &log;
+            async move {
+                Ok(log_lines_about(log, view, "build report: sending") > reported_before)
+            }
+        },
+    )
+    .await?;
     for name in ["hole_up", "hole_down"] {
         toxi.remove_toxic(&p, name).await?;
     }
