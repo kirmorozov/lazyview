@@ -864,8 +864,11 @@ impl Engine {
                     // one with its backoff in its place, so the view is neither retried hot nor left
                     // without a retry. The inner `Result` keeps main's ordinary error propagation;
                     // only the outer `Err` is a caught panic.
-                    match view_op("re-plan", on_heap(|| self.replan_slot(i, due, freeze, reasons)))
-                        .await
+                    match view_op(
+                        "re-plan",
+                        on_heap(|| self.replan_slot(i, due, freeze, reasons)),
+                    )
+                    .await
                     {
                         Ok(result) => result?,
                         Err(e) => self.view_panic(i, &e).await,
