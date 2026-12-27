@@ -1485,11 +1485,7 @@ impl ReplanQueue {
         let entry = self.entries.remove(id)?;
         self.deadlines.remove(&(entry.0, *id));
         if self.earliest_deadline == Some(entry.0) {
-            self.earliest_deadline = self
-                .deadlines
-                .keys()
-                .next()
-                .map(|(deadline, _)| *deadline);
+            self.earliest_deadline = self.deadlines.keys().next().map(|(deadline, _)| *deadline);
         }
         Some(entry)
     }
