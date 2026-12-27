@@ -1426,13 +1426,15 @@ struct ReadBarrier {
 /// Re-plans waiting to run, with their deadlines kept in a second, ordered index.
 ///
 /// `entries` remains the source of the re-plan decision and its reason bits. `deadlines` contains
-/// one `(deadline, definition id)` key for every entry, so the per-item flush check can read the
-/// leftmost deadline without walking the hash map. Scheduling and removal update both structures;
-/// the ordered index is never rebuilt on the read path.
+/// one `(deadline, definition id)` key for every entry, and `earliest_deadline` caches its first
+/// deadline. The per-item flush check reads that cached `Option<Instant>` directly, without walking
+/// either collection. Scheduling and removal update all three; the ordered index is never rebuilt
+/// on the read path.
 #[derive(Default)]
 struct ReplanQueue {
     entries: HashMap<u64, (Instant, bool, RebuildReasons)>,
     deadlines: BTreeMap<(Instant, u64), ()>,
+    earliest_deadline: Option<Instant>,
 }
 
 impl ReplanQueue {
@@ -1447,7 +1449,8 @@ impl ReplanQueue {
     /// Merges one reason into a queued re-plan, preserving the earliest deadline and the freeze
     /// flag. This is the only insertion path. Cost: one hash-map entry and, when the deadline
     /// moves, one ordered-index remove plus insert; both are O(log R), once per scheduling event,
-    /// never on the per-item deadline read. No SQL query or reason-label allocation is made.
+    /// never on the per-item deadline read. The cached minimum is updated with one `min`, and no
+    /// SQL query or reason-label allocation is made.
     fn schedule(&mut self, id: u64, due: Instant, freeze: bool, reason: RebuildReason) {
         let previous = match self.entries.entry(id) {
             std::collections::hash_map::Entry::Occupied(entry) => {
@@ -1468,23 +1471,36 @@ impl ReplanQueue {
             self.deadlines.remove(&(previous, id));
         }
         self.deadlines.insert((deadline, id), ());
+        self.earliest_deadline = Some(
+            self.earliest_deadline
+                .map_or(deadline, |earliest| earliest.min(deadline)),
+        );
     }
 
     /// Removes one queued re-plan and its ordered-index key. Cost: one hash-map remove and one
-    /// O(log R) ordered-index remove, once per due re-plan handled by a flush.
+    /// O(log R) ordered-index remove, once per due re-plan handled by a flush. If the removed
+    /// deadline was the cached minimum, one leftmost-edge read restores it; that is removal work,
+    /// never the per-item check.
     fn remove(&mut self, id: &u64) -> Option<(Instant, bool, RebuildReasons)> {
         let entry = self.entries.remove(id)?;
         self.deadlines.remove(&(entry.0, *id));
+        if self.earliest_deadline == Some(entry.0) {
+            self.earliest_deadline = self
+                .deadlines
+                .keys()
+                .next()
+                .map(|(deadline, _)| *deadline);
+        }
         Some(entry)
     }
 
-    /// The earliest queued deadline. Cost (guard R3): one leftmost-edge read of the ordered index,
+    /// The earliest queued deadline. Cost (guard R3): one cached `Option<Instant>` field read,
     /// O(1), with no allocation, query, or walk over scheduled re-plans. The test-only counter is
     /// what `replan_deadline_work_is_constant_at_two_sizes` uses to distinguish this from a walk.
     fn earliest(&self) -> Option<Instant> {
         #[cfg(test)]
         crate::metrics::work::replan_deadline_ask();
-        self.deadlines.keys().next().map(|(deadline, _)| *deadline)
+        self.earliest_deadline
     }
 
     /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush,

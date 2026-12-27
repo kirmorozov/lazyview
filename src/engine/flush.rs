@@ -590,9 +590,9 @@ impl Engine {
         if self.defs_dirty {
             due.push(now);
         }
-        // Cost (guard R3): the re-plan arm is one ordered-index leftmost-edge read, O(1), with no
+        // Cost (guard R3): the re-plan arm is one cached-minimum field read, O(1), with no
         // allocation, query, or walk over scheduled definitions. `ReplanQueue::schedule` and
-        // `remove` maintain that index when entries are inserted or taken.
+        // `remove` maintain that cache and its ordered index when entries are inserted or taken.
         if let Some(deadline) = self.replan.earliest() {
             due.push(deadline);
         }
@@ -1372,8 +1372,8 @@ pub(super) mod tests {
     use crate::engine::{ReplanQueue, *};
 
     /// The per-item deadline read is counted at the same site as its production call. The walk is
-    /// the oracle for the old, map-scanning shape: it must visit every entry, while the indexed read
-    /// must visit one leftmost edge regardless of how many re-plans are queued.
+    /// the oracle for the old, map-scanning shape: it must visit every entry, while the cached read
+    /// must visit one minimum regardless of how many re-plans are queued.
     #[test]
     fn replan_deadline_work_is_constant_at_two_sizes() {
         const READS: u64 = 32;
@@ -1415,7 +1415,7 @@ pub(super) mod tests {
             let indexed_reads = crate::metrics::work::take_replan_deadline_asks();
             observations.push((walked_reads, indexed_reads));
             println!(
-                "scheduled replans={size}: old walk={walked_reads} reads, indexed per-item read={indexed_reads} reads over {READS} calls"
+                "scheduled replans={size}: old walk={walked_reads} reads, cached per-item read={indexed_reads} reads over {READS} calls"
             );
         }
         assert_eq!(

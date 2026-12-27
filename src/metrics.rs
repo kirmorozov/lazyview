@@ -459,7 +459,7 @@ pub struct HeldGauge {
 ///   prepared transaction, not at every unresolved one (guard R3, PR #588 round 8, pinned by
 ///   `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds`);
 /// * [`replan_deadline_ask`]: one earliest re-plan deadline read by the per-item flush check
-///   (`crate::engine::ReplanQueue::earliest`) — the ordered index reads one leftmost edge, not every
+///   (`crate::engine::ReplanQueue::earliest`) — the cached minimum is one field read, not every
 ///   scheduled re-plan (pinned by `replan_deadline_work_is_constant_at_two_sizes`);
 /// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
 ///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
@@ -510,8 +510,8 @@ pub(crate) mod work {
         PREPARED_ASKS.with(|v| v.replace(0))
     }
 
-    /// One earliest re-plan deadline read by the per-item flush check. The ordered index reads one
-    /// leftmost edge; a walk over scheduled entries would record one for every entry instead.
+    /// One earliest re-plan deadline read by the per-item flush check. The cached minimum is one
+    /// field read; a walk over scheduled entries would record one for every entry instead.
     pub(crate) fn replan_deadline_ask() {
         REPLAN_DEADLINE_ASKS.with(|v| v.set(v.get() + 1));
     }
