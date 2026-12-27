@@ -146,10 +146,12 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 * A real InnoDB table with the view's name, in `LAZYVIEW_DATABASE` (and on each target). Column
   types are taken from the SELECT itself: lazyview creates a temporary view `_lv_probe_<hash>` on
   the source and reads its columns.
-* The table gets a real `PRIMARY KEY` only in the two shapes listed under
-  [which view tables get a PRIMARY KEY](#which-view-tables-get-a-primary-key). A select/join
-  view (no `GROUP BY`, no `DISTINCT`) that **joins tables has none, also a one-to-one join**:
-  its first table's key columns can repeat when the join multiplies rows.
+* The table gets a real `PRIMARY KEY` (derived or declared by lazyview) only in the two shapes listed
+  under [which view tables get a PRIMARY KEY](#which-view-tables-get-a-primary-key). A select/join
+  view (no `GROUP BY`, no `DISTINCT`) that **joins tables has no key of its own, also a one-to-one
+  join**: its first table's key columns can repeat when the join multiplies rows. When lazyview
+  derives or declares no key, the server can add its own generated invisible key on a MySQL-family
+  target that requires one, as described below.
 * Only the `PRIMARY KEY` columns are declared `NOT NULL`; every other column is declared `NULL`,
   whatever the source column says.
 * A unit (see below) that is not selected is stored in hidden `INVISIBLE` columns `_lv_u0`,
@@ -165,16 +167,18 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
 
 ### Which view tables get a PRIMARY KEY
 
-Whether the table carries a real `PRIMARY KEY` is decided once, when `CREATE TABLE` runs: nothing
-adds it later, lazyview never sends `ALTER … ADD/DROP PRIMARY KEY`, and a `PRIMARY KEY` declared
-for a view that cannot carry one is refused
+lazyview decides its own `PRIMARY KEY` once, when `CREATE TABLE` runs: it does not add or drop
+that key later and never sends `ALTER … ADD/DROP PRIMARY KEY`, and a `PRIMARY KEY` declared for a
+view that cannot carry one is refused
 ([the declared `PRIMARY KEY`](#the-declared-primary-key)). A `GROUP BY` (or `DISTINCT`) view gets
 its `PRIMARY KEY` **with or without joins**: what it joins does not matter for a grouped view. A
-select/join view (no `GROUP BY`, no `DISTINCT`) gets one only over exactly one table that has a
-key. Only these two shapes get a `PRIMARY KEY`, only a view lazyview maintains incrementally
-(never a [full rebuild](#incremental-or-full), a single-row aggregate, a top-N or a window
-without `PARTITION BY`), and only when every unit column (see below) is selected, `NOT NULL`,
-not `TEXT`, `BLOB` or `JSON`, and the whole key fits the index budget of the view's targets:
+select/join view (no `GROUP BY`, no `DISTINCT`) gets one only over exactly one table that has a key.
+Only these two shapes get the view's own `PRIMARY KEY`, only a view lazyview
+maintains incrementally (never a [full rebuild](#incremental-or-full), a single-row aggregate, a
+top-N or a window without `PARTITION BY`), and only when every unit column (see below) is selected,
+`NOT NULL`, not `TEXT`, `BLOB` or `JSON`, and the whole key fits the index budget of the view's
+targets. The server-generated key that a key-requiring MySQL-family target can add is separate;
+see below.
 
 | the view | its `PRIMARY KEY` (the unit) is |
 |---|---|
@@ -190,19 +194,19 @@ be narrower than the `GROUP BY` (or, for `DISTINCT`, the selected) list: over `c
 `SELECT DISTINCT code, note, s FROM skus` over a `skus` whose unique key is `code` gives
 `PRIMARY KEY (code)` — `note` and `s` add nothing, `code` identifies their rows. And when the
 reduced key is not one of the selected columns — a `GROUP BY` column the SELECT list never names, as
-in `SELECT COUNT(*) AS n FROM items GROUP BY cat_id` — the table has no `PRIMARY KEY` at all (every
-unit column has to be selected for one): the key is kept in the hidden `_lv_u*` columns and
-`_lv_row` is the unique index over them.
+in `SELECT COUNT(*) AS n FROM items GROUP BY cat_id` — the table has no `PRIMARY KEY` of its own
+at all (every unit column has to be selected for one): the key is kept in the hidden
+`_lv_u*` columns and `_lv_row` is the unique index over them.
 
 Every other view — a **select/join view (no `GROUP BY`, no `DISTINCT`) that joins tables, also
 a one-to-one join**, a view with a window function, a select/join view whose table has no key —
-has no `PRIMARY KEY`. What identifies and indexes its rows is then the unique index `_lv_row` over
-the columns no two rows agree on: the unit columns, plus for such a join view the hidden lineage
-columns `_lv_a<i>_pk<j>` (above) — so the first table's key columns of the join are **not** a
+has no `PRIMARY KEY` of its own. What identifies and indexes its rows is then the unique index
+`_lv_row` over the columns no two rows agree on: the unit columns, plus for such a join view the
+hidden lineage columns `_lv_a<i>_pk<j>` (above) — so the first table's key columns of the join are **not** a
 key, they repeat when the join multiplies rows. A grouped view (`DISTINCT` included) whose unit
-columns are nullable gets no `PRIMARY KEY` either — the common hit of the `NOT NULL` condition,
-for example a nullable `GROUP BY` column — but one row per unit still holds there, so `_lv_row`
-covers exactly its unit columns; a grouped view never needs the lineage columns to identify a
+columns are nullable gets no `PRIMARY KEY` of its own either — the common hit of the `NOT NULL`
+condition, for example a nullable `GROUP BY` column — but one row per unit still holds there, so
+`_lv_row` covers exactly its unit columns; a grouped view never needs the lineage columns to identify a
 row. When `_lv_row` cannot be built (for example the key is too long, wider than 16 columns, or
 holds a column indexable only by a prefix), the table gets the plain index `_lv_unit` over a
 leading part of the unit instead; a view whose rows have no identity at all (a window function,
@@ -214,14 +218,16 @@ or a select/join view over a table without a key) gets only `_lv_unit`.
 CREATE VIEW v_cust AS SELECT c.id, c.name, COUNT(*) AS n FROM orders o
   JOIN customers c ON c.id = o.customer_id GROUP BY c.id, c.name;
 
--- select over a join: no PRIMARY KEY — a join can multiply rows, so the first table's key is
--- never treated as one; the unique _lv_row (id, _lv_a1_pk0) identifies a row instead
+-- select over a join: no PRIMARY KEY of its own — a join can multiply rows, so the first table's
+-- key is never treated as one; the unique _lv_row (id, _lv_a1_pk0) identifies a row
+-- instead
 CREATE VIEW v_orders AS SELECT o.id, c.name FROM orders o
   JOIN customers c ON c.id = o.cust_id;
 ```
 
 For a tool that looks for the key of a view's table: take the `PRIMARY KEY` where the table has
-one, else `_lv_row`, else `_lv_unit`, and ignore the other `_lv_*` columns; a key that is not
+one (unless it is the server's generated invisible key, normally `my_row_id`, below), else
+`_lv_row`, else `_lv_unit`, and ignore the other `_lv_*` columns; a key that is not
 selected lives in the hidden `_lv_u*` columns. Read that key off the table itself —
 `information_schema.STATISTICS` is where the engine's own tests read it — and never derive it from
 the `GROUP BY` or `DISTINCT` list of the definition: the key is a reduced subset of that list, and
@@ -230,6 +236,63 @@ table, with the same `NOT NULL` placement; there the engine indexes are separate
 carry the view's name in front, because index names are schema-wide: `{view}_pkey`, `{view}_lv_row`,
 `{view}_lv_unit` (the MySQL family omits the unit index when `_lv_row` was built, the PostgreSQL
 one keeps both).
+
+**A view without a primary key of its own is told so.** When lazyview first learns the layout
+during a build or resume and the resulting table has no `PRIMARY KEY` of its own (derived or
+declared), it logs one `WARN` for that view per engine run (normally once per process; a restart can
+warn again).
+The line starts `the view's table gets no primary key`, says lazyview cannot derive one and the view
+declares none, names the view as `view=...`, and gives the fixes above: select the source key of a
+single keyed table, or `GROUP BY` / `DISTINCT` the columns its rows are unique by; the view may then
+also declare that key. This warning is independent of whether a target requires a key. On
+a target that does not require one, the view continues as before; the warning is not a fault.
+
+**A target that requires a primary key.** For a keyless table, lazyview checks the target when it
+builds the view's table and when it resumes one. Group Replication (the `group_replication` plugin
+is active), `sql_require_primary_key = ON`, and MariaDB's `innodb_force_primary_key = ON` can require
+a key. Group Replication refuses writes to a table with neither a primary key nor a qualifying
+`NOT NULL` unique key (`ERROR 3098`); the two settings can refuse a keyless `CREATE TABLE`
+(`ERROR 3750` and `ERROR 1173`, respectively).
+
+Where the server has `sql_generate_invisible_primary_key` (MySQL 8.0.30 and later), lazyview turns
+it on for the session for that one `CREATE TABLE` and turns it off again; where it is already on,
+lazyview sets nothing. The server adds `my_row_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT INVISIBLE`
+as the first column and makes it the `PRIMARY KEY`. It is not a column of the view's layout, and its
+invisibility keeps it out of `SELECT *`; lazyview's row reads and writes use the view's own columns.
+
+If the account cannot enable that session variable, the server's `ERROR 1227` becomes one refusal
+naming the view and the fix: `GRANT SESSION_VARIABLES_ADMIN ON *.* TO '<account>'@'<host>'`, or
+turn the variable on for the whole server with `SET PERSIST sql_generate_invisible_primary_key = ON`.
+If the server has no `sql_generate_invisible_primary_key`, lazyview refuses the view on that target
+instead, naming the requirement and the ways to give the view a key. A refused view's state row on that target
+is `error`, with the reason in `last_error`; other views and any healthy targets continue. lazyview
+does not put the refusal back on the ordinary retry/backoff path. After fixing the cause, change the
+definition or request a rebuild by bumping `_lazyview.rebuild`
+([Rebuilding a view](#rebuilding-a-view)); a restart after the fix tries the view again during startup.
+
+On resume, lazyview recognizes the server's key for a keyless layout by its catalog shape, not by
+its name alone: it is the first column, `bigint unsigned`, `information_schema.COLUMNS.EXTRA`
+contains both `INVISIBLE` and `auto_increment`, and it is the sole column of the `PRIMARY` key in
+`information_schema.STATISTICS`. A user column called `my_row_id` with a different shape is not
+skipped; another name with that exact shape is recognized. A view column with that name is not
+renamed by lazyview; where GIPK is available and the target requires a key, the server decides whether
+it can add its key, and a server `ERROR 3750` or `4108` is reported as the view's refusal.
+
+When the startup resume check finds an existing table that predates this behavior and has no
+`PRIMARY KEY` on a target that now requires one, it refuses the view rather than implicitly rebuilding
+an incremental view, provided the server exposes the catalog metadata needed for that check. Where
+GIPK is available, the error gives this explicit migration, or dropping the table so lazyview can
+recreate it with the server key:
+
+```sql
+ALTER TABLE <table>
+  ADD COLUMN my_row_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT INVISIBLE PRIMARY KEY FIRST;
+```
+
+Where the server has no GIPK, it instead tells you to give the view a key as above, or drop the table
+so lazyview can create it with that key. Other views continue. The resume check relies on the
+server's catalog metadata; if GIPK is hidden from `information_schema`, lazyview cannot perform that
+metadata check.
 
 ### JSON values
 
