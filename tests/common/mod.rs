@@ -268,8 +268,43 @@ fn splitmix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The checkout a test reads the source tree from and writes its logs under, resolved when the
+/// test RUNS, not when it was built: a test binary built in one checkout (CI's build job) and run
+/// from another (a runner with a different work path) must not write into the build's directory.
+/// `LAZYVIEW_TEST_REPO_DIR` when set; else the build checkout when it still exists here (local
+/// runs and CI unchanged); else the working directory (CI runs the binaries from the checkout
+/// root). Resolved once per process, so every log of one run lands under the same tree.
 pub fn repo_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        pick_repo_dir(
+            std::env::var_os("LAZYVIEW_TEST_REPO_DIR"),
+            built.is_dir().then_some(built),
+            std::env::current_dir,
+        )
+    })
+    .clone()
+}
+
+/// [`repo_dir`]'s choice over its inputs: the variable (empty counts as unset), the build
+/// checkout if it exists, the working directory (read only when both are absent).
+pub fn pick_repo_dir(
+    var: Option<std::ffi::OsString>,
+    built: Option<&std::path::Path>,
+    cwd: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> PathBuf {
+    match (var.filter(|v| !v.is_empty()), built) {
+        (Some(v), _) => PathBuf::from(v),
+        (None, Some(b)) => b.to_path_buf(),
+        (None, None) => cwd().unwrap_or_else(|e| {
+            panic!(
+                "the build checkout {} is gone and the working directory is unreadable ({e}): \
+                 set LAZYVIEW_TEST_REPO_DIR to the checkout to run from",
+                env!("CARGO_MANIFEST_DIR")
+            )
+        }),
+    }
 }
 
 pub fn logs_root() -> PathBuf {
@@ -2307,6 +2342,36 @@ pub async fn saved_cursor_bytes(c: &mut mysql_async::Conn, instance: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test binary run from another checkout than the one that built it writes under the run's
+    /// checkout: the variable wins, then the build checkout while it exists, then the working
+    /// directory, which is read only when it decides.
+    #[test]
+    fn repo_dir_is_the_runs_checkout_not_the_builds() {
+        let var = || Some(std::ffi::OsString::from("/run/checkout"));
+        let built = std::path::Path::new("/build/checkout");
+        let cwd = || Ok(PathBuf::from("/work/dir"));
+        let unread =
+            || -> std::io::Result<PathBuf> { panic!("the working directory decided nothing") };
+        assert_eq!(
+            pick_repo_dir(var(), Some(built), unread),
+            PathBuf::from("/run/checkout")
+        );
+        assert_eq!(
+            pick_repo_dir(var(), None, unread),
+            PathBuf::from("/run/checkout")
+        );
+        assert_eq!(
+            pick_repo_dir(None, Some(built), unread),
+            PathBuf::from("/build/checkout")
+        );
+        assert_eq!(
+            pick_repo_dir(Some(std::ffi::OsString::new()), Some(built), unread),
+            PathBuf::from("/build/checkout"),
+            "an empty variable is unset"
+        );
+        assert_eq!(pick_repo_dir(None, None, cwd), PathBuf::from("/work/dir"));
+    }
 
     /// #453's own line: the whole-log substring check for `"1061"` died on this line's
     /// microseconds (`.106177`), so the matcher must not. The position form (`file:1841`) and
