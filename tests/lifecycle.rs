@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use common::oracle::fingerprint;
+use common::units::plan_definition;
 use common::workload::{
     ecommerce_views, names, run_batches, run_concurrent, setup_ecommerce, views_of, Sizes, Workload,
 };

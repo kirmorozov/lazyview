@@ -10,6 +10,7 @@ mod common;
 use std::sync::atomic::Ordering;
 
 use anyhow::Context;
+use common::units::{plan_of, seed_units};
 use common::*;
 use lazyview::accumulate::UnitChunk;
 use lazyview::mv;
