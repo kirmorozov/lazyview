@@ -374,5 +374,38 @@ fn mysql_time_unit_keywords_are_not_columns() {
     }
 }
 
+#[test]
+fn time_unit_keyword_does_not_capture_same_named_column() {
+    let cat = [table(
+        "items",
+        &[
+            ("id", "int"),
+            ("a", "datetime"),
+            ("b", "datetime"),
+            ("second", "int"),
+        ],
+        &[0],
+    )]
+    .into_iter()
+    .collect();
+    let plan = |sql: &str| {
+        analyzer_plan(
+            &parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap(),
+            "db",
+            &cat,
+        )
+        .unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    };
+
+    let report = plan("SELECT TIMESTAMPDIFF(SECOND, a, b) AS n FROM items");
+    assert!(matches!(&report.mode, Mode::Spj), "{:?}", report.mode);
+    let second = report.aliases[0].table.col_index("second").unwrap();
+    assert!(!report.aliases[0].referenced[second]);
+
+    let plain = plan("SELECT second FROM items");
+    assert!(matches!(&plain.mode, Mode::Spj), "{:?}", plain.mode);
+    assert!(plain.aliases[0].referenced[second]);
+}
+
 #[path = "tests_rename.rs"]
 mod rename;
