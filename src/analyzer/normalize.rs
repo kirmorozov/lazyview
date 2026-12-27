@@ -1489,7 +1489,7 @@ fn scalar(
     if aggregated(&sb) && !windowed(&sb) && !sb.limit {
         let inner = Resolver::new(&sb);
         let mut correlated = false;
-        let _ = visit_expressions(&sb.select, |x: &Expr| {
+        let _ = visit_expressions_with_argument_kinds(&sb.select, inner.family, |x: &Expr| {
             if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
                 && inner.resolve(x) == Res::Unknown
                 && matches!(outer.resolve(x), Res::Col(..))
@@ -1543,7 +1543,7 @@ fn scalar(
     taken.insert(alias.to_lowercase());
     // Qualify the inner columns with the alias; outer references stay as written.
     let localize = |mut e: Expr| {
-        let _ = visit_expressions_mut(&mut e, |x: &mut Expr| {
+        let _ = visit_expressions_mut_with_argument_kinds(&mut e, inner.family, |x: &mut Expr| {
             if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
                 if let Res::Col(_, c) = inner.resolve(x) {
                     *x = qcol(&alias, &qident(&info.columns[c].name));
@@ -1900,7 +1900,7 @@ fn semi_expand_virtual(
         .chain(where_.iter_mut())
         .chain(proj.iter_mut())
     {
-        let _ = visit_expressions_mut(e, |x: &mut Expr| {
+        let _ = visit_expressions_mut_with_argument_kinds(e, inner.family, |x: &mut Expr| {
             if let Res::Col(i, col) = inner.resolve(x) {
                 let t = &tables[i];
                 if t.info.columns[col]
@@ -1945,7 +1945,7 @@ fn semi_localize(
     let mut referenced: Vec<Vec<bool>> = tables.iter().map(|t| t.referenced.clone()).collect();
     let mut localize =
         |e: &mut Expr, outer_exprs: &mut Vec<Expr>, referenced: &mut Vec<Vec<bool>>| {
-            let _ = visit_expressions_mut(e, |x: &mut Expr| {
+            let _ = visit_expressions_mut_with_argument_kinds(e, inner.family, |x: &mut Expr| {
                 if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
                     && placeholder_index(x).is_none()
                 {

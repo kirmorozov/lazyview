@@ -463,7 +463,10 @@ pub(crate) fn virtual_expansion(
             )
         })?;
         let mut failed = None;
-        let _ = visit_expressions_mut(&mut e, |x: &mut Expr| {
+        let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+            &mut e,
+            family,
+            |x: &mut Expr| {
             let name = match &*x {
                 Expr::Identifier(i) => Some(ident_name(i)),
                 Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
@@ -493,7 +496,10 @@ pub(crate) fn virtual_expansion(
             _ => Expr::Nested(Box::new(e)),
         };
         let place = value_place();
-        let _ = visit_expressions_mut(&mut converted, |x: &mut Expr| {
+        let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+            &mut converted,
+            family,
+            |x: &mut Expr| {
             if *x == place {
                 *x = value.clone();
             }
@@ -576,10 +582,18 @@ pub(crate) fn inline_virtual_columns(
         }
         ControlFlow::<()>::Continue(())
     };
-    let _ = visit_expressions_mut(select, &mut replace);
+    let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+        select,
+        family,
+        &mut replace,
+    );
     if let Some(OrderByKind::Expressions(es)) = order_by.map(|o| &mut o.kind) {
         for e in es.iter_mut().filter(|e| !has_subquery(&e.expr)) {
-            let _ = visit_expressions_mut(&mut e.expr, &mut replace);
+            let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+                &mut e.expr,
+                family,
+                &mut replace,
+            );
         }
     }
     if failed.is_some() {
@@ -598,7 +612,10 @@ pub(crate) fn inline_virtual_columns(
 /// `db.t.col` -> `t`.`col` for columns of the FROM clause: lookups replace a table by derived
 /// rows, which can only be referenced through the alias.
 pub(crate) fn strip_column_schemas(select: &mut Select, scope: &Scope) {
-    let _ = visit_expressions_mut(select, |e: &mut Expr| {
+    let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+        select,
+        scope.family,
+        |e: &mut Expr| {
         let resolved = match &*e {
             Expr::CompoundIdentifier(parts) if parts.len() == 3 => {
                 scope.resolve(e).map(|(a, _)| (a, parts[2].clone()))
