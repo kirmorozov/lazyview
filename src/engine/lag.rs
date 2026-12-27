@@ -229,32 +229,58 @@ impl Lag {
     }
 
     /// The streamed build ([`Engine::lag_build`]) swapped the whole view onto this target: that is
-    /// what pays the entry's whole-view debt, and it is the ONLY way an entry's `all` is ever paid —
-    /// a single lagging target never goes through `refresh`'s `dirty.all` arm, which reads the whole
-    /// source into memory (guard R1, owner rule 2026-11-26).
+    /// what pays the entry's whole-view debt. A rebuild computes the view from its sources, so the
+    /// fill covers everything the entry owed when its read started; the `posted*` marks are what
+    /// arrived after that read.
     ///
-    /// A rebuild computes the view from its sources, so the fill covers everything the entry owed
-    /// when its read started — the units and partial keys as much as the whole view. What the flushes
-    /// fed **after** that moment is what the `posted*` marks hold: [`Engine::take_answers`] cleared
-    /// them with [`Self::clear_posted`] when the build began.
-    ///
-    /// `Some`: the debt is over and the target is back in the flush; these changes are the live
-    /// version's to write. `None`: keys are still owed, so the entry stays.
-    ///
-    /// A whole-view ask among those marks ends the debt too (#855). A change of a single-row view is
-    /// such an ask, so under a source that writes on there is one in every build, and a debt that it
-    /// keeps alive is paid for ever. It goes to the live version with everything else
-    /// ([`Self::hand_back`]). Without one, what is left is a list of keys, and the target's own retry
-    /// writes them: a long build must not make the healthy targets write again what they have.
+    /// `Some`: the debt is over and the target can be readmitted; the returned changes belong to the
+    /// live version. `None`: known keys are still owed, or an incremental whole-view ask is unknown.
+    /// In the latter case `unknown` is set and the entry, its posted marks and its floor stay here;
+    /// the caller puts the target in an explicit error state instead of manufacturing a rebuild.
     pub(super) fn pay_whole_view(&mut self, mode: &Mode) -> Option<ViewDirty> {
-        if !self.all {
+        self.pay_whole_view_inner(mode, false)
+    }
+
+    /// The explicit replacement path for an unknown lag debt. A definition/schema change or an
+    /// operator rebuild is allowed to consume it. Changes posted during that build are handed back;
+    /// a whole-view ask is kept as `all`, never converted into another incremental rebuild.
+    pub(super) fn pay_replaced_whole_view(&mut self, mode: &Mode) -> Option<ViewDirty> {
+        self.pay_whole_view_inner(mode, true)
+    }
+
+    fn pay_whole_view_inner(&mut self, mode: &Mode, replacing: bool) -> Option<ViewDirty> {
+        if !self.all && !self.unknown {
             return None;
         }
         self.settle();
         // The fill covered the whole view, so the key-side shed is no longer a live decision: if this
         // target falls behind again, its kept keys are a debt again and the bound may act on them.
         self.keys_shed = false;
+        if replacing {
+            let out = ViewDirty {
+                units: std::mem::take(&mut self.posted),
+                partial: std::mem::take(&mut self.posted_partial),
+                // This replacement is the explicit path for an unknown ask. If the ask arrived
+                // during its read, keep it as a whole-view refresh debt in the live buffer.
+                all: self.posted_all,
+                ..Default::default()
+            };
+            self.all = false;
+            self.posted_all = false;
+            self.unknown = false;
+            self.answered();
+            return Some(out);
+        }
+        if self.unknown || !self.all {
+            return None;
+        }
         if self.posted_all {
+            if matches!(mode, Mode::Spj | Mode::Grouped) {
+                // There is no honest per-key or bounded representation for this ask. Keep the
+                // debt and its floor; the engine reports the target for an operator, not a rebuild.
+                self.unknown = true;
+                return None;
+            }
             return Some(self.hand_back(mode));
         }
         self.all = false;
@@ -268,25 +294,15 @@ impl Lag {
 
     /// Ends this debt. What the flushes fed while its last payment was under way (the `posted*` marks)
     /// becomes the live version's to write, like every change of a target that is not behind.
-    ///
-    /// A whole-view ask goes back in the form the view's own mode pays within bounds: the one row of a
-    /// single-row view, the next rebuild of a full-mode view, and for any other view a rebuild, which is
-    /// streamed. Never `all` for that last one: `refresh` can only pay it a chunk at a time where a
-    /// cursor can walk the view ([`crate::engine::sweep::whole_read_reason`]), and reads the view whole
-    /// where none can (guard R1).
+    /// Global and Full views hand back their whole-view ask; an incremental ask never reaches this
+    /// function because it is unknown until an explicit replacement consumes it.
     fn hand_back(&mut self, mode: &Mode) -> ViewDirty {
-        let by_row_or_build = matches!(mode, Mode::Global | Mode::Full(_));
-        let rebuild = self.posted_all && !by_row_or_build;
-        let mut out = ViewDirty {
+        ViewDirty {
             units: std::mem::take(&mut self.posted),
             partial: std::mem::take(&mut self.posted_partial),
-            all: self.posted_all && by_row_or_build,
+            all: self.posted_all && matches!(mode, Mode::Global | Mode::Full(_)),
             ..Default::default()
-        };
-        if rebuild {
-            out.mark_rebuild(RebuildReason::LagHandback);
         }
-        out
     }
 
     /// Whether what is owed after a retry that wrote `units` and `partial` is for another retry.
@@ -712,6 +728,7 @@ pub(super) fn owe_excluded_target(
         posted: UnitSet::default(),
         posted_partial: Vec::new(),
         posted_all: false,
+            unknown: false,
         fed: Default::default(),
         held_since: now,
         last_try: false,
@@ -2152,6 +2169,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+            unknown: false,
                     fed: Default::default(),
                 };
                 l.lag.entry(t).or_insert(seed);
@@ -2167,7 +2185,12 @@ impl Engine {
                 // (owner rule). It stays behind, at the capped backoff, until an operator acts, and
                 // `hand_kept_keys` hands it nothing in the meantime.
                 // One asked for a connect has its attempt under way (#789).
-                .filter(|(t, g)| !g.shed && g.retry_at <= now && !asked.contains_key(t.as_str()))
+                .filter(|(t, g)| {
+                    !g.shed
+                        && !g.unknown
+                        && g.retry_at <= now
+                        && !asked.contains_key(t.as_str())
+                })
                 .map(|(t, _)| t.clone())
                 .collect(),
             None => return Vec::new(),
@@ -2449,6 +2472,7 @@ impl Engine {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            unknown: false,
             fed: Default::default(),
             held_since: Instant::now(),
             last_try: false,
@@ -3060,6 +3084,7 @@ impl Engine {
     /// `lag_wake` once per idle wake.
     pub(super) fn lag_schedules(&self, i: usize, t: &str, g: &Lag) -> bool {
         !g.shed
+            && !g.unknown
             && !self.slots[i].asked.contains_key(t)
             && !self.lag_retries.get(i).is_some_and(|m| m.contains_key(t))
     }
@@ -3747,6 +3772,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            unknown: false,
             fed: Default::default(),
         }
     }
@@ -4020,10 +4046,9 @@ pub(super) mod tests {
         );
     }
 
-    /// #855: a whole-view ask that came while the build ran ends the debt as well, and is handed to the
-    /// live version with the rest of what came. Each mode gets it in the form it pays within bounds: a
-    /// rebuild for a view maintained by key, so a lagging target never makes `refresh` read such a view
-    /// whole (guard R1).
+    /// A whole-view ask that came while the build ran is never converted into an incremental
+    /// rebuild. Global and Full views hand their ask back; an incremental view either refreshes the
+    /// named units or keeps the unknown debt for the explicit operator path.
     #[test]
     pub(crate) fn a_whole_view_ask_during_the_build_does_not_keep_the_debt() {
         for (mode, all) in [
@@ -4035,11 +4060,39 @@ pub(super) mod tests {
             let mut g = lag(("binlog.000003", 100), false);
             (g.all, g.posted_all) = (true, true);
             g.posted.insert_int(21);
-            let Some(back) = g.pay_whole_view(&mode) else {
-                panic!("{mode:?}: the target was written, and is still owed the whole view");
-            };
-            assert_eq!((back.all, back.rebuild), (all, !all), "{mode:?}");
-            assert_eq!(back.units.len(), 1, "{mode:?}: nothing that came is lost");
+            if let Some(back) = g.pay_whole_view(&mode) {
+                assert!(!back.rebuild, "{mode:?}: an incremental handback rebuilt");
+                assert_eq!(back.all, all, "{mode:?}");
+                assert_eq!(back.units.len(), 1, "{mode:?}: nothing that came is lost");
+            } else {
+                assert!(!all, "{mode:?}: only an incremental ask can stay unknown");
+                assert!(g.all && g.posted_all, "{mode:?}: the debt and floor remain");
+                assert_eq!(g.posted.len(), 1, "{mode:?}: named units remain owed");
+            }
+        }
+    }
+
+    /// An unenumerable incremental handback keeps its debt and floor until an explicit replacement
+    /// consumes it. The replacement returns the posted units and preserves a later whole-view ask as
+    /// `all`, never as a new incremental rebuild.
+    #[test]
+    fn unknown_incremental_handback_waits_for_an_explicit_replacement() {
+        for mode in [Mode::Spj, Mode::Grouped] {
+            let mut g = lag(("binlog.000003", 100), false);
+            (g.all, g.posted_all) = (true, true);
+            g.posted.insert_int(21);
+            assert!(g.pay_whole_view(&mode).is_none(), "{mode:?}");
+            assert!(g.unknown, "{mode:?}: the unknown state is explicit");
+            assert!(g.all && g.posted_all, "{mode:?}: debt and floor remain");
+            assert_eq!(g.posted.len(), 1, "{mode:?}: posted units remain");
+
+            let back = g
+                .pay_replaced_whole_view(&mode)
+                .expect("the explicit replacement consumes the debt");
+            assert!(!back.rebuild, "{mode:?}: no replacement rebuild was manufactured");
+            assert!(back.all, "{mode:?}: a later whole-view ask is not dropped");
+            assert_eq!(back.units.len(), 1, "{mode:?}: posted units survive");
+            assert!(!g.unknown && !g.all && !g.posted_all, "{mode:?}");
         }
     }
 
@@ -4804,6 +4857,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all,
+            unknown: false,
             fed: Default::default(),
         };
         assert_eq!(
@@ -4873,6 +4927,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+            unknown: false,
                 fed: Default::default(),
             },
         );
@@ -4897,6 +4952,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: true,
+                unknown: false,
                 fed: Default::default(),
             },
         );
@@ -4922,6 +4978,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+            unknown: false,
                 fed: Default::default(),
             },
         );
@@ -5004,6 +5061,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            unknown: false,
             fed: Default::default(),
         };
         l.lag.insert("t1".to_string(), entry(true)); // the bound dropped its debt
@@ -5124,6 +5182,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            unknown: false,
             fed: Default::default(),
         };
         l.lag.insert("t1".to_string(), entry(true)); // the bound dropped its keys
@@ -5630,6 +5689,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            unknown: false,
             fed: Default::default(),
         };
         // A target owed a retry, and one whose retry is still backing off.

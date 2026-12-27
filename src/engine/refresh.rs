@@ -226,15 +226,91 @@ impl Engine {
         plan: Option<&ViewPlan>,
         e: &anyhow::Error,
     ) {
+        let boundary = self.boundary.to_position();
+        let now = Instant::now();
         let s = &mut self.slots[i];
+        let maintained = s.down.get(t).is_some_and(|d| d.maintained)
+            || s.live.as_ref().is_some_and(|l| {
+                l.targets.iter().any(|x| x == t) || l.lag.contains_key(t)
+            });
         let d = s.down.entry(t.to_string()).or_insert(Down {
             failures: 0,
-            retry_at: Instant::now(),
+            retry_at: now,
+            maintained,
         });
+        d.maintained |= maintained;
         d.failures += 1;
         let delay = connect_retry_delay(d.failures);
-        d.retry_at = Instant::now() + delay;
-        let msg = format!("{e:#}");
+        d.retry_at = now + delay;
+        let (failures, retry_at) = (d.failures, d.retry_at);
+
+        // A previously maintained incremental target must not fall through to Rejoin when its
+        // build failed before a Lag entry existed. Seed that entry from the live buffer. Known
+        // units use the ordinary retry path; an empty or non-traceable buffer is an explicit
+        // unknown-lag wait, with its floor retained rather than a silent whole-view rebuild.
+        if maintained && plan.is_some_and(|p| p.is_incremental()) {
+            if let Some(l) = s.live.as_mut() {
+                if !l.lag.contains_key(t) {
+                    let dirty = &l.dirty;
+                    let empty = dirty.units.is_empty()
+                        && dirty.partial.iter().all(UnitSet::is_empty)
+                        && dirty.images.iter().all(|keys| keys.is_empty())
+                        && dirty.derive.iter().all(|keys| keys.is_empty())
+                        && dirty.marks.is_empty()
+                        && dirty.holds.is_empty()
+                        && dirty.name_pending.is_empty()
+                        && !dirty.all
+                        && !dirty.rebuild;
+                    let traceable = !empty
+                        && !dirty.rebuild
+                        && !dirty.all
+                        && dirty.images.iter().all(|keys| keys.is_empty())
+                        && dirty.derive.iter().all(|keys| keys.is_empty())
+                        && dirty.marks.is_empty()
+                        && dirty.holds.is_empty()
+                        && dirty.name_pending.is_empty();
+                    let unknown = !traceable;
+                    let whole = !empty && (dirty.rebuild || dirty.all || !traceable);
+                    let since = l.since.clone().unwrap_or_else(|| boundary.clone());
+                    let units = dirty.units.clone();
+                    let partial = dirty.partial.clone();
+                    l.lag.insert(
+                        t.to_string(),
+                        Lag {
+                            units,
+                            partial,
+                            all: whole,
+                            since,
+                            failures,
+                            lock_waits: 0,
+                            retry_at,
+                            down: true,
+                            held_since: now,
+                            last_try: false,
+                            shed: false,
+                            keys_shed: false,
+                            posted: UnitSet::default(),
+                            posted_partial: Vec::new(),
+                            posted_all: whole,
+                            unknown,
+                            fed: Default::default(),
+                        },
+                    );
+                }
+            }
+        }
+        let unknown_lag = s
+            .live
+            .as_ref()
+            .and_then(|l| l.lag.get(t))
+            .is_some_and(|g| g.unknown);
+        let msg = if unknown_lag {
+            format!(
+                "{e:#}; the owed change is not enumerable, so this target waits for a definition/schema change or UPDATE _lazyview SET rebuild = rebuild + 1"
+            )
+        } else {
+            format!("{e:#}")
+        };
         warn!(view = %name, target = %t, "{msg}; retrying in {delay:?}");
         let (id, hash) = (s.def_id, s.hash.clone());
         // A swap that only spent its own bounded wait on the table's metadata lock is transient
@@ -243,7 +319,9 @@ impl Engine {
         // it swaps or gives up for good. `error` tells an operator to act (and the stall alerts
         // key on it), so it stays for the failures that are real. The retry below is what gets
         // this view swapped: the next build, or the re-arm in `finish_next`.
-        let state = if target::is_lock_wait_timeout(e) {
+        let state = if unknown_lag {
+            "error"
+        } else if target::is_lock_wait_timeout(e) {
             "building"
         } else {
             "error"
@@ -853,6 +931,7 @@ impl Engine {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                unknown: false,
                 fed: Default::default(),
             });
         }
@@ -914,6 +993,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                unknown: false,
                     fed: Default::default(),
                 },
             );
@@ -1059,7 +1139,15 @@ impl Engine {
                 let Some(l) = s.live.as_mut() else {
                     return;
                 };
-                if dirty.rebuild {
+                if dirty.rebuild && self.slots[i].has_unknown_lag() {
+                    // An unknown incremental lag debt is not a licence for a routine replacement.
+                    // Keep the live buffer and its floor, and wait for the explicit operator or
+                    // definition/schema path instead of handing the rebuild to this build.
+                    if let Some(l) = self.slots[i].live.as_mut() {
+                        l.dirty.inherit_rebuild(&dirty);
+                    }
+                    self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
+                } else if dirty.rebuild {
                     let rebuild_reasons = dirty.reasons_for_build();
                     let live_since = l.since.clone();
                     if s.next.is_some() {

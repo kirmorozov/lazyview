@@ -341,12 +341,10 @@ impl Engine {
                 "affected ids unknown (cascading foreign key, lookup overflow or untraced change)"
             }
         };
-        // A lag catch-up adds a target to the live version: nothing is replaced and no row
-        // changed, so it is a build (`stats::built`'s `false`), not a whole refresh. Both other
-        // kinds keep main's counting exactly. Only Replace has typed dirty-buffer causes; a
-        // rejoin is not being mislabeled with an unrelated incremental rebuild reason.
-        let replaces_live =
-            !matches!(kind, BuildKind::LagCatchUp) && self.slots[idx].live.is_some();
+        // Only a live-version Replace is a whole-view refresh. LagCatchUp and Rejoin build onto
+        // the unchanged live version (or add a target to it), so they are target-only builds and
+        // are accounted separately from a replacement of that version.
+        let replaces_live = matches!(kind, BuildKind::Replace) && self.slots[idx].live.is_some();
         let counted_reasons = if replacing {
             reasons
         } else {
@@ -377,6 +375,7 @@ impl Engine {
             done: None,
             partial,
             catch_up: matches!(kind, BuildKind::LagCatchUp),
+            build_reasons: reasons,
             hash,
             decl_hash,
             refused: Vec::new(),
@@ -1683,6 +1682,10 @@ impl Engine {
             .cloned()
             .collect();
         let mut back = ViewDirty::for_aliases(n.plan.aliases.len());
+        let explicit_replace = !n.partial
+            && (n.build_reasons.contains(RebuildReason::DefinitionChange)
+                || n.build_reasons.contains(RebuildReason::SourceSchemaChange)
+                || n.build_reasons.contains(RebuildReason::OperatorRequest));
         for t in &swapped {
             // Its new table is in place, so the target answers: the flush may write to it again.
             if let Some(sup) = &self.sup {
@@ -1702,21 +1705,36 @@ impl Engine {
             // The table this target holds now was built for it, so what the previous one owed says
             // nothing about it: the record is the next pass's to write, from this table.
             self.set_decl_owed(i, t, &[]).await;
-            self.slots[i].down.remove(t);
             // A target the build swapped in holds the WHOLE view as of the build's read position,
             // which is what pays the `all` debt of [`Self::lag_build`]'s entry — the only way that
             // debt is ever paid (guard R1). The accounting is `lag_end`'s, not a delete: what the
             // flushes fed to the entry while the build ran is not lost ([`Lag::pay_whole_view`]).
-            let (paid, was_down) = self.slots[i]
+            let (paid, was_down, unknown, was_unknown) = self.slots[i]
                 .live
                 .as_mut()
                 .filter(|l| l.name == n.name)
                 .and_then(|l| l.lag.get_mut(t))
-                .map(|g| (g.pay_whole_view(&n.plan.mode), g.down))
-                .unwrap_or((None, false));
-            if let Some(handed) = paid {
+                .map(|g| {
+                    let was_unknown = g.unknown;
+                    let paid = if explicit_replace {
+                        g.pay_replaced_whole_view(&n.plan.mode)
+                    } else {
+                        g.pay_whole_view(&n.plan.mode)
+                    };
+                    (paid, g.down, g.unknown, was_unknown)
+                })
+                .unwrap_or((None, false, false, false));
+            if unknown {
+                let msg = "the whole-view change during the lag catch-up is not enumerable; the target stays in error until a definition/schema change or UPDATE _lazyview SET rebuild = rebuild + 1";
+                if !was_unknown {
+                    error!(view = %n.name, target = %t, "{msg}");
+                }
+                self.set_state(&n.name, t, def_id, &n.hash, Some(&n.plan), "error", Some(msg))
+                    .await;
+            } else if let Some(handed) = paid {
                 back.merge(handed);
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
+                self.slots[i].down.remove(t);
                 // The counter before the line (#437's rule): `target caught up` is the witness a
                 // scenario waits for and then reads `target_catchups` beside, and a reader who
                 // goes to `/metrics` after the line must find the number already moved.
@@ -1858,7 +1876,10 @@ impl Engine {
         // from here on, for all its targets. The build's read shows every change before `started`, so
         // that is the position to hold until the round that writes these has written them. A build of a
         // whole new version takes the entries with it ([`still_owed`]).
-        if n.partial && !back.is_empty() {
+        if !back.is_empty() {
+            // Posted changes belong to the new live buffer for both a partial catch-up and an
+            // explicit replacement. In particular, an unknown whole-view ask is not dropped when
+            // the replacement consumes the old Lag entry.
             live_dirty.merge(back);
             lower_since(&mut since, Some(n.started.clone()));
         }
@@ -2278,8 +2299,8 @@ fn still_owed(
     swapped: &[String],
     targets: &[String],
 ) -> BTreeMap<String, Lag> {
-    lag.retain(|t, _| !swapped.contains(t) && targets.contains(t));
-    for g in lag.values_mut().filter(|g| !g.shed) {
+    lag.retain(|t, g| (g.unknown || !swapped.contains(t)) && targets.contains(t));
+    for g in lag.values_mut().filter(|g| !g.shed && !g.unknown) {
         g.owe_whole_view();
     }
     lag
@@ -2291,9 +2312,18 @@ fn still_owed(
 fn whole_view_owed(s: &Slot, t: &str) -> Option<BuildKind> {
     let l = s.live.as_ref()?;
     match l.lag.get(t) {
+        // An unknown incremental handback waits for a real definition/schema change or an
+        // operator rebuild. It is not permission for another automatic catch-up or Rejoin.
+        Some(g) if g.unknown => None,
         Some(g) => (g.all && !g.shed).then_some(BuildKind::LagCatchUp),
         None => {
-            let never_built = s.down.contains_key(t) || !l.targets.iter().any(|x| x == t);
+            // `Down` alone does not make a target never built. A previously maintained
+            // incremental target has to recover from its Lag/live buffer; only a genuinely new
+            // target (or the existing Full/Global down path) may be rejoined as a whole build.
+            let maintained_down = s.down.get(t).is_some_and(|d| {
+                d.maintained && l.plan.is_incremental()
+            });
+            let never_built = !l.targets.iter().any(|x| x == t) && !maintained_down;
             (never_built && s.targets.iter().any(|x| x == t)).then_some(BuildKind::Rejoin)
         }
     }
@@ -3568,6 +3598,59 @@ pub(super) mod tests {
         );
         let left: Vec<&String> = s.asked.keys().collect();
         assert_eq!(left, ["t5"], "only the connect that is out is left");
+    }
+
+    /// A down target that already had a live incremental table is not a never-built target. It
+    /// recovers through its Lag/live buffer, while a genuinely new target can still use Rejoin.
+    #[test]
+    fn a_maintained_down_target_does_not_choose_rejoin() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut l = live(&p, false, None);
+        l.targets.clear();
+        let mut s = slot(Some(l), None);
+        s.targets = vec!["t1".to_string()];
+        s.down.insert(
+            "t1".to_string(),
+            Down {
+                failures: 1,
+                retry_at: Instant::now(),
+                maintained: true,
+            },
+        );
+        assert!(whole_view_owed(&s, "t1").is_none());
+        s.down.get_mut("t1").unwrap().maintained = false;
+        assert!(matches!(
+            whole_view_owed(&s, "t1"),
+            Some(BuildKind::Rejoin)
+        ));
+
+        let mut g = lag(("binlog.000002", 7), true);
+        g.all = true;
+        g.unknown = true;
+        s.live.as_mut().unwrap().lag.insert("t1".to_string(), g);
+        assert!(whole_view_owed(&s, "t1").is_none());
+    }
+
+    /// An unknown lag entry survives a non-explicit replacement with its posted units and floor;
+    /// only the explicit replacement path is allowed to consume it.
+    #[test]
+    fn an_unknown_lag_survives_a_replacement() {
+        let mut g = lag(("binlog.000002", 7), true);
+        g.all = true;
+        g.posted_all = true;
+        g.unknown = true;
+        g.posted.insert_int(21);
+        let mut old = BTreeMap::new();
+        old.insert("t1".to_string(), g);
+        let owed = still_owed(
+            old,
+            &["t1".to_string()],
+            &["t1".to_string()],
+        );
+        let g = &owed["t1"];
+        assert!(g.unknown && g.all && g.posted_all);
+        assert_eq!(g.posted.len(), 1);
+        assert_eq!(g.since, pos("binlog.000002", 7));
     }
 
     /// A build whose task is over without its report is abandoned — but only once the report has

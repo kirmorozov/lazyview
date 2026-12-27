@@ -30,7 +30,7 @@ use super::soakcheck::{
     counter, counters_since, quiesce_and_check, unix_now, view_rows, Attribution, Check, CheckRow,
     Lag, Ledger, MemRow, SourceLoss, ONE_LIFE_FROM_MIN,
 };
-use super::soakengine::{FullViews, Life, SoakEngine, Standing};
+use super::soakengine::{FullViews, Life, SoakEngine, Standing, ViewNow};
 use super::soakwork::PacedWriters;
 use super::workload::names;
 use super::*;
@@ -1386,6 +1386,35 @@ async fn wait_down<E: SoakEngine>(block: &mut Conn, view: &str, eng: &mut E) -> 
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// A build observation for the target-down event: the per-view counters alone cannot distinguish a
+/// target-only Rejoin/LagCatchUp from a live Replace. Keep the build count, typed reasons and the
+/// legacy last-refresh reason beside the baseline and the observation.
+fn build_observation(before: &ViewNow, after: &ViewNow) -> String {
+    let reasons = after
+        .rebuild_reasons
+        .iter()
+        .filter_map(|(reason, count)| {
+            let old = before.rebuild_reasons.get(reason).copied().unwrap_or(0);
+            (count != &old).then(|| format!("{reason}+{}", count.saturating_sub(old)))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let last = after
+        .last_whole_view_refresh
+        .as_ref()
+        .map(|(reason, _)| reason.as_str())
+        .unwrap_or("none");
+    format!(
+        "builds {} -> {}, whole_view_refreshes {} -> {}, rebuild_reasons [{}] (last {})",
+        before.builds,
+        after.builds,
+        before.whole_view_refreshes,
+        after.whole_view_refreshes,
+        if reasons.is_empty() { "none" } else { &reasons },
+        last
+    )
 }
 
 /// The ids of the event's own rows, above anything the paced writers reach: they count up from the

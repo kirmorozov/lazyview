@@ -290,6 +290,9 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// An incremental whole-view ask that cannot be enumerated or bounded. The entry and its
+    /// floor stay here until a real definition/schema change or an operator rebuild consumes it.
+    unknown: bool,
     /// The refreshes this entry was handed by reference since its sets were last read
     /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
     /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
@@ -387,6 +390,9 @@ enum FloorPin<'a> {
 struct Down {
     failures: u32,
     retry_at: Instant,
+    /// The target had a live table or a Lag entry when it went down. An incremental target like
+    /// this must recover through its kept changes, never through a whole-view Rejoin.
+    maintained: bool,
 }
 
 struct Next {
@@ -404,6 +410,9 @@ struct Next {
     /// attempt is dropped rather than pausing the binlog reader that every other view reads
     /// through ([`Engine::build_budget_action`], lv-super ruling 2026-11-27).
     catch_up: bool,
+    /// The typed reasons that started this build. They distinguish an explicit definition,
+    /// schema or operator replacement from a routine unknown-rows replacement.
+    build_reasons: RebuildReasons,
     hash: String,
     /// The declarations the build was started with ([`Slot::decl_hash`]): a build that was under
     /// way while the user appended a declaration created its shadow table without it, so the swap
@@ -2244,6 +2253,14 @@ struct PendingRefresh {
 }
 
 impl Slot {
+    /// Whether an incremental target is waiting for an explicit definition, schema or operator
+    /// path because its whole-view lag debt is unknown. The lag entry keeps the replay floor.
+    fn has_unknown_lag(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|l| l.lag.values().any(|g| g.unknown))
+    }
+
     /// The definition read check a build of this slot carries ([`ReadCheck`]): a build that
     /// replaces the view's version (`new_version`) carries it until one of them has run it, so a
     /// first build that failed before the check (its connection lost at the probe) leaves it to
