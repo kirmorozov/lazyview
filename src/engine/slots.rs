@@ -1,4 +1,5 @@
 //! slots: the definition rows the engine keeps, and what arrives, retires or is dropped from them.
+use crate::accumulate::{RebuildReason, RebuildReasons};
 use crate::analyze;
 use crate::analyze::Mode;
 use crate::engine::fence::leader_holds;
@@ -78,7 +79,12 @@ impl Engine {
             .map(|s| s.def_id)
             .collect();
         for id in orphaned {
-            self.schedule_replan(id, false, false);
+            self.schedule_replan(
+                id,
+                false,
+                false,
+                crate::accumulate::RebuildReason::DefinitionChange,
+            );
         }
         let mut ids: Vec<u64> = enabled.keys().copied().collect();
         ids.sort();
@@ -177,7 +183,12 @@ impl Engine {
                             self.slots[idx].plan_timed_out = None;
                             self.slots[idx].key_refused = None;
                             self.clear_panic_halt(id);
-                            self.schedule_replan(id, false, false);
+                            self.schedule_replan(
+                                id,
+                                false,
+                                false,
+                                crate::accumulate::RebuildReason::OperatorRequest,
+                            );
                         }
                         continue;
                     }
@@ -190,8 +201,9 @@ impl Engine {
             };
             let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
             let (decls, pk, refused, ignored) = index_decls(&def);
+            let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
             let s = &mut self.slots[idx];
-            if d.rebuild != s.rebuild_served && s.rebuild_asked.is_none() {
+            if rebuild_requested && s.rebuild_asked.is_none() {
                 s.rebuild_asked = Some(self.boundary.to_position());
                 s.rebuild_ack = Some(d.rebuild);
             }
@@ -251,8 +263,25 @@ impl Engine {
             } else {
                 info!(view = %name, "definition changed; building the new version online (current version stays live)");
             }
-            self.start_next(idx, plan, name, d.targets.clone(), BuildKind::Replace)
-                .await;
+            let mut reasons = RebuildReasons::one(RebuildReason::DefinitionChange);
+            if rebuild_requested {
+                reasons.insert(RebuildReason::OperatorRequest);
+            }
+            if let Some(l) = self.slots[idx].live.as_ref() {
+                reasons |= l.dirty.reasons_for_build();
+            }
+            if let Some(n) = self.slots[idx].next.as_ref() {
+                reasons |= n.dirty.reasons_for_build();
+            }
+            self.start_next(
+                idx,
+                plan,
+                name,
+                d.targets.clone(),
+                BuildKind::Replace,
+                reasons,
+            )
+            .await;
         }
         self.rebuild_routes();
         Ok(())

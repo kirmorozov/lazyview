@@ -4,7 +4,6 @@ use crate::binlog::{Item, Position};
 use crate::catalog::TableRef;
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::fence::is_leader_hold;
-use crate::engine::lag::idle_save_interval;
 use crate::engine::refresh::view_op;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::slots::waits_for_refresh_slot;
@@ -601,7 +600,12 @@ impl Engine {
         if self.defs_dirty {
             due.push(now);
         }
-        due.extend(self.replan.values().map(|(t, _)| *t));
+        // Cost (guard R3): the re-plan arm is one cached-minimum field read, O(1), with no
+        // allocation, query, or walk over scheduled definitions. `ReplanQueue::schedule` and
+        // `remove` maintain that cache and its ordered index when entries are inserted or taken.
+        if let Some(deadline) = self.replan.earliest() {
+            due.push(deadline);
+        }
         due.extend(self.defs_recheck);
         for (i, s) in self.slots.iter().enumerate() {
             // A whole-view sweep in flight wakes the loop (R-02): its chunks are applied one round
@@ -721,7 +725,7 @@ impl Engine {
         // in-place position compare and one `Instant` add per deadline call — `is_at` compares
         // without copying the file name.
         let idle_save = (!self.boundary.is_at(&self.persisted_at))
-            .then(|| self.last_persist + idle_save_interval(self.cfg.position_persist_interval));
+            .then(|| self.last_persist + self.idle_save_interval());
         // A closed leadership gate holds the flush: the loop wakes at the end of the hold rather
         // than on every due change, and since `flush_due_within` reads this deadline, neither the
         // batch window nor the persist interval can re-issue a gated flush ahead of it.
@@ -833,12 +837,11 @@ impl Engine {
             }
         }
         let now = Instant::now();
-        let mut ready: Vec<(u64, bool)> = self
-            .replan
-            .iter()
-            .filter(|(_, (t, _))| *t <= now)
-            .map(|(id, (_, f))| (*id, *f))
-            .collect();
+        // Cost (guard R3): once per flush, `ReplanQueue::due` visits only D entries whose deadline
+        // is at most `now`, with one hash-map lookup per due entry and no walk over future entries.
+        // Its Vec holds those D entries (amortized growth allocations), and this sort is O(D log D)
+        // by definition id, preserving the existing hand-off order. No SQL query is issued here.
+        let mut ready: Vec<(u64, bool, crate::accumulate::RebuildReasons)> = self.replan.due(now);
         ready.sort();
         // Changes buffered for building versions stay until their build is applied (never a
         // rebuild); past their byte budget the reader waits instead (see `hold_for_builds`).
@@ -860,7 +863,7 @@ impl Engine {
             // Not visible yet: everything stays buffered for the next flush.
             self.first_dirty = Some(Instant::now());
         } else {
-            for (id, freeze) in ready {
+            for (id, freeze, reasons) in ready {
                 self.replan.remove(&id);
                 if let Some(i) = self.idx_of(id) {
                     // The re-plan is one view's op behind the panic boundary (see
@@ -872,7 +875,8 @@ impl Engine {
                     // caught panic.
                     // Cost: one catch_unwind and one on_heap Box per due re-plan, bounded by the
                     // due re-plan list (at most one entry per definition), never per binlog event.
-                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze))).await {
+                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze, reasons))).await
+                    {
                         Ok(result) => result?,
                         Err(e) => {
                             self.view_panic(i, &e).await;
@@ -1399,10 +1403,137 @@ impl Engine {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use crate::accumulate::RebuildReason;
     use crate::datum::{Datum, Key};
     use crate::engine::lag::*;
     use crate::engine::slots::tests::*;
-    use crate::engine::*;
+    use crate::engine::{ReplanQueue, *};
+
+    /// The per-item deadline read is counted at the same site as its production call. The walk is
+    /// the oracle for the old, map-scanning shape: it must visit every entry, while the cached read
+    /// must visit one minimum regardless of how many re-plans are queued.
+    #[test]
+    fn replan_deadline_work_is_constant_at_two_sizes() {
+        const READS: u64 = 32;
+
+        fn walked(queue: &ReplanQueue) -> Option<std::time::Instant> {
+            queue
+                .entries
+                .values()
+                .map(|entry| {
+                    crate::metrics::work::replan_deadline_ask();
+                    entry.0
+                })
+                .min()
+        }
+
+        let mut observations = Vec::new();
+        for size in [10usize, 1000] {
+            let now = std::time::Instant::now();
+            let mut queue = ReplanQueue::default();
+            for i in 0..size {
+                // Insert in reverse deadline order; the earliest entry is not the first one added.
+                let at = now + std::time::Duration::from_secs((size - i) as u64);
+                queue.schedule(i as u64, at, false, RebuildReason::DefinitionChange);
+            }
+            let expected = now + std::time::Duration::from_secs(1);
+
+            crate::metrics::work::take_replan_deadline_asks();
+            assert_eq!(walked(&queue), Some(expected));
+            let walked_reads = crate::metrics::work::take_replan_deadline_asks();
+            assert_eq!(
+                walked_reads, size as u64,
+                "the oracle must really walk the {size} scheduled entries"
+            );
+
+            crate::metrics::work::take_replan_deadline_asks();
+            for _ in 0..READS {
+                assert_eq!(queue.earliest(), Some(expected));
+            }
+            let indexed_reads = crate::metrics::work::take_replan_deadline_asks();
+            observations.push((walked_reads, indexed_reads));
+            println!(
+                "scheduled replans={size}: old walk={walked_reads} reads, cached per-item read={indexed_reads} reads over {READS} calls"
+            );
+        }
+        assert_eq!(
+            observations[0].1, observations[1].1,
+            "per-item deadline work must not grow with the number of scheduled re-plans"
+        );
+        assert!(
+            observations.iter().all(|(_, reads)| *reads == READS),
+            "each indexed call must read exactly one earliest deadline: {observations:?}"
+        );
+    }
+
+    /// The index follows deadline changes and removals, and the flush snapshot excludes future
+    /// entries while retaining the reason bits and freeze flag of each due entry.
+    #[test]
+    fn replan_index_tracks_changes_and_due_snapshot() {
+        let now = std::time::Instant::now();
+        let mut queue = ReplanQueue::default();
+        queue.schedule(
+            1,
+            now + std::time::Duration::from_secs(30),
+            false,
+            RebuildReason::DefinitionChange,
+        );
+        queue.schedule(
+            2,
+            now + std::time::Duration::from_secs(10),
+            false,
+            RebuildReason::PlanRetry,
+        );
+        queue.schedule(
+            3,
+            now + std::time::Duration::from_secs(20),
+            false,
+            RebuildReason::BuildFailure,
+        );
+        assert_eq!(
+            queue.earliest(),
+            Some(now + std::time::Duration::from_secs(10))
+        );
+
+        // A later request cannot push an existing deadline forward, but adds its reason and freeze.
+        queue.schedule(
+            2,
+            now + std::time::Duration::from_secs(50),
+            true,
+            RebuildReason::OperatorRequest,
+        );
+        let entry = queue.entries.get(&2).expect("the queued re-plan");
+        assert_eq!(entry.0, now + std::time::Duration::from_secs(10));
+        assert!(entry.1);
+        assert!(entry.2.contains(RebuildReason::PlanRetry));
+        assert!(entry.2.contains(RebuildReason::OperatorRequest));
+
+        // An earlier request moves the ordered key; removing that entry reveals the next deadline.
+        queue.schedule(
+            3,
+            now + std::time::Duration::from_secs(5),
+            false,
+            RebuildReason::BuildFailure,
+        );
+        assert_eq!(
+            queue.earliest(),
+            Some(now + std::time::Duration::from_secs(5))
+        );
+        assert!(queue.remove(&3).is_some());
+        assert_eq!(
+            queue.earliest(),
+            Some(now + std::time::Duration::from_secs(10))
+        );
+
+        let due = queue.due(now + std::time::Duration::from_secs(15));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, 2);
+        assert!(due[0].1);
+        assert!(queue.remove(&1).is_some());
+        assert!(queue.remove(&2).is_some());
+        assert!(queue.is_empty());
+        assert_eq!(queue.earliest(), None);
+    }
 
     /// The dedup target filter reuses its output Vec and uses set membership, rather than building
     /// a lagging Vec and rescanning it for every target. After warming the buffer, the counted call
