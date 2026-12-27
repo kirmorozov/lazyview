@@ -1844,7 +1844,9 @@ mod tests {
     // Test-only view of the variables and the `Config::mem` budget each one overrides. Production
     // reads and applies the variables directly; this table lets the tests check each budget without
     // keeping a second set of Config fields in agreement with it.
-    fn hold_budgets() -> [(&'static str, fn(&crate::mem::MemoryBudget) -> usize); 6] {
+    type HoldBudget = (&'static str, fn(&crate::mem::MemoryBudget) -> usize);
+
+    fn hold_budgets() -> [HoldBudget; 6] {
         [
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", |m| m.build_hold_bytes),
             ("LAZYVIEW_TEST_LAG_HOLD_BYTES", |m| m.lag_hold_bytes),
