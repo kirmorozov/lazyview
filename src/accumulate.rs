@@ -306,16 +306,15 @@ impl UnitChunk {
         kinds: &[UnitKind],
         first: usize,
     ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
-        use crate::dialect::param::{local_time_window, null_safe_eq, write_key};
         if let UnitChunk::Partial(at, c) = self {
             let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
             let kinds: Vec<UnitKind> = at
                 .iter()
                 .map(|&u| kinds.get(u).copied().unwrap_or_default())
                 .collect();
-            return c.filter_in(family, &exprs, &kinds, first);
+            return c.keys_ref().filter_in(family, &exprs, &kinds, first);
         }
-        self.keys_ref().filter_typed(exprs, kinds)
+        self.keys_ref().filter_in(family, exprs, kinds, first)
     }
 }
 
@@ -376,6 +375,18 @@ impl UnitChunkKeysRef<'_> {
         }
     }
 
+    /// [`Self::filter_in`] in the MySQL family's SQL.
+    fn filter_typed(
+        self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
+        match self.filter_in(crate::dialect::Family::Mysql, exprs, kinds, 1) {
+            Ok(filter) => filter,
+            Err(_) => unreachable!("the MySQL family spells every key filter"),
+        }
+    }
+
     /// Renders the non-partial keys. Integer runs become `BETWEEN` ranges and inline literals (no
     /// parameters), NULL key components `IS NULL` literals. Every expression is parenthesized: a
     /// unit can be `NOT a`, `a OR b` or `a BETWEEN b AND c`.
@@ -390,11 +401,16 @@ impl UnitChunkKeysRef<'_> {
     ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
     ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
     ///   MariaDB JSON is LONGTEXT and never of this kind.
-    fn filter_typed(
+    ///
+    /// Written in `family`'s SQL, parameters numbered from `first` (see [`UnitChunk::filter_in`]).
+    fn filter_in(
         self,
+        family: crate::dialect::Family,
         exprs: &[String],
         kinds: &[UnitKind],
-    ) -> (String, Vec<mysql_async::Value>) {
+        first: usize,
+    ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
+        use crate::dialect::param::{local_time_window, null_safe_eq, write_key};
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
         let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
         let local = |i: usize, d: &Datum| {
@@ -520,7 +536,7 @@ fn filter_before(
             .iter()
             .map(|&u| kinds.get(u).copied().unwrap_or_default())
             .collect();
-        return filter_before(c, &exprs, &kinds);
+        return filter_before(&c.clone().into(), &exprs, &kinds);
     }
     let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
     let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
@@ -5671,7 +5687,7 @@ mod tests {
 
     /// The key filter writes the same text and parameters as before its leaves became the
     /// dialect's. Cost (guard R3): the flush's chunk read, `mv::read_source`, calls
-    /// `filter_typed` once per chunk (`src/engine/refresh.rs:1551` -> `src/mv.rs:1525`); the
+    /// `filter_typed` once per chunk (`src/engine/refresh.rs:1594` -> `src/mv.rs:1525`); the
     /// pre-existing `move_rows_exact` caller runs it once per moved row with
     /// `UnitChunk::Keys(vec![unit])` (`src/mv.rs:2906`). That one-key call does
     /// O(unit columns) of work, allocating the returned filter SQL `String` and bind `Vec`. They
