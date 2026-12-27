@@ -1,4 +1,5 @@
 //! routes: which table a change is a route on, what its guard omits, and the caches that follow them.
+use crate::accumulate::RebuildReason;
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::catalog::TableRef;
@@ -66,7 +67,7 @@ pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Posit
             )
         {
             if plan_reads_table(p, key) {
-                d.rebuild = true;
+                d.mark_rebuild(RebuildReason::UnreadableImage);
                 d.all = true;
                 v.get_or_insert_with(|| since.clone());
                 marked += 1;
@@ -283,7 +284,7 @@ impl Engine {
         }
         for si in stolen_cache {
             if let Some(l) = self.slots[si].live.as_mut().filter(|l| !l.frozen) {
-                l.dirty.rebuild = true;
+                l.dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
                 if l.since.is_none() {
                     let b = self.boundary.to_position();
                     l.since = Some(b);
@@ -518,7 +519,17 @@ impl Engine {
                 continue;
             }
             let from = self.stale_from(id, since, tables);
-            self.schedule_replan_at(id, freeze, false, &from);
+            self.schedule_replan_at(
+                id,
+                freeze,
+                false,
+                &from,
+                if freeze {
+                    RebuildReason::SourceSchemaChange
+                } else {
+                    RebuildReason::UpstreamReplaced
+                },
+            );
         }
         if !swapped.is_empty() {
             // A same-reads swap changes the layout used for replay. Save past this DDL only after
