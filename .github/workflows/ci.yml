@@ -2599,7 +2599,41 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The group's LAZYVIEW_TEST_DSNS value: every server of the group, comma-separated, in the
+      # harness's label=dsn form (tests/common/mod.rs:164). scenario() then runs each test against
+      # all of them in parallel -- this is what the PostgreSQL jobs already do with pg17-pg19.
+      - name: build the ${{ matrix.group }} DSN list
+        run: |
+          dsns=()
+          for s in $SERVERS; do
+            f=${s%%:*}; p=${s##*:}
+            dsns+=("$f=mysql://lv:lv@127.0.0.1:$p/lvtest")
+          done
+          echo "GROUP_DSNS=$(IFS=,; echo "${dsns[*]}")" >> "$GITHUB_ENV"
+          # The chaos cell arms ONE flavor, so it starts ONE server, not the whole group: the
+          # faults go between the harness and that server (tests/common/toxi.rs:71-75).
+          if [ "${{ matrix.run }}" = chaos ]; then
+            echo "SERVERS=${{ matrix.chaos_server }}" >> "$GITHUB_ENV"
+          fi
+      - name: pull and start the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (in the background)
+        # Pull (scripts/ci-compose-pull.sh, its one bounded retry) and start, IN THE BACKGROUND
+        # (scripts/ci-servers-bg.sh): the archive download below runs at the same time, and the wait step
+        # joins both (owner 2026-12-27: "start download, and get docker images/servers at the same time").
+        # #489: the cell's images come from the registry exactly once, here: ONE bounded retry
+        # (pull, bounded wait for the registry to answer again, pull) instead of the single pull the
+        # start step used to do -- runs 46880663529 and 46915860639 lost their CHAOS-mariadb106 cell
+        # to `toxiproxy Error Get "https://ghcr.io/v2/shopify/toxiproxy/manifests/sha256:5d3dae...":
+        # EOF`, a dropped manifest GET that is nothing to do with the PR. If the second pull also
+        # fails, the script names the image and the cell dies there, not three suites later.
+        run: |
+          # SERVERS holds service:port pairs; compose wants the service names only.
+          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
+          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
+          scripts/ci-servers-bg.sh start "${services[@]}"
       - name: get the test binaries (built once by build-tests)
+        # Runs WHILE the servers boot (owner 2026-12-27: "keep downloading while other stages are running"):
+        # the start step above runs in the background and the wait step below joins it. A failed download
+        # still fails the job (the retry step), and the stop step runs on always().
         # #448/#532: this download stays bounded with ONE retry below, and the bound sits
         # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
         # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
@@ -2639,43 +2673,9 @@ jobs:
         # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
         # archive lacks a suite its steps name before any run.
         run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-      # The group's LAZYVIEW_TEST_DSNS value: every server of the group, comma-separated, in the
-      # harness's label=dsn form (tests/common/mod.rs:164). scenario() then runs each test against
-      # all of them in parallel -- this is what the PostgreSQL jobs already do with pg17-pg19.
-      - name: build the ${{ matrix.group }} DSN list
-        run: |
-          dsns=()
-          for s in $SERVERS; do
-            f=${s%%:*}; p=${s##*:}
-            dsns+=("$f=mysql://lv:lv@127.0.0.1:$p/lvtest")
-          done
-          echo "GROUP_DSNS=$(IFS=,; echo "${dsns[*]}")" >> "$GITHUB_ENV"
-          # The chaos cell arms ONE flavor, so it starts ONE server, not the whole group: the
-          # faults go between the harness and that server (tests/common/toxi.rs:71-75).
-          if [ "${{ matrix.run }}" = chaos ]; then
-            echo "SERVERS=${{ matrix.chaos_server }}" >> "$GITHUB_ENV"
-          fi
-      - name: pull the ${{ matrix.group }} group images${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (one bounded retry)
-        # #489: the cell's images come from the registry exactly once, here: ONE bounded retry
-        # (pull, bounded wait for the registry to answer again, pull) instead of the single pull the
-        # start step used to do -- runs 46880663529 and 46915860639 lost their CHAOS-mariadb106 cell
-        # to `toxiproxy Error Get "https://ghcr.io/v2/shopify/toxiproxy/manifests/sha256:5d3dae...":
-        # EOF`, a dropped manifest GET that is nothing to do with the PR. If the second pull also
-        # fails, the script names the image and the cell dies there, not three suites later.
-        timeout-minutes: 15
-        run: |
-          # SERVERS holds service:port pairs; compose wants the service names only.
-          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
-          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
-          scripts/ci-compose-pull.sh "${services[@]}"
-      - name: start the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (in the background)
-        run: |
-          # SERVERS holds service:port pairs; compose wants the service names only.
-          services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
-          [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
-          docker compose up -d --quiet-pull "${services[@]}"
       - name: wait for the ${{ matrix.group }} group${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }}
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           # SERVERS holds service:port pairs; compose wants the service names only.
           services=(); for s in $SERVERS; do services+=("${s%%:*}"); done
           [ "${{ matrix.run }}" = chaos ] && services+=("toxiproxy")
@@ -3232,7 +3232,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull and start the servers (in the background)
+        # Pull (scripts/ci-compose-pull.sh, its one bounded retry) and start, IN THE BACKGROUND
+        # (scripts/ci-servers-bg.sh): the archive download below runs at the same time, and the wait step
+        # joins both (owner 2026-12-27: "start download, and get docker images/servers at the same time").
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails: a
+        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
+        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
+        # below is local after it -- compose pulls only what is missing.
+        run: |
+          read -ra services <<<"$SERVICES"
+          scripts/ci-servers-bg.sh start "${services[@]}"
       - name: get the test binaries (built once by build-tests)
+        # Runs WHILE the servers boot (owner 2026-12-27: "keep downloading while other stages are running"):
+        # the start step above runs in the background and the wait step below joins it. A failed download
+        # still fails the job (the retry step), and the stop step runs on always().
         # #448/#532: this download stays bounded with ONE retry below, and the bound sits
         # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
         # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
@@ -3272,20 +3287,9 @@ jobs:
         # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
         # archive lacks a suite its steps name before any run.
         run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-      - name: pull the servers' images (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails: a
-        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
-        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
-        # below is local after it -- compose pulls only what is missing.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
-      - name: start the servers (in the background)
-        run: |
-          read -ra services <<<"$SERVICES"
-          docker compose up -d --quiet-pull "${services[@]}"
       - name: wait for the servers
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
       - name: prove the servers are up before any test
@@ -3418,7 +3422,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: generate the pg17-tls certificate (verify-full leg, #521)
+        # The TLS target needs its certificate before it boots (ssl=on reads them at start), so this
+        # runs before the servers come up. scripts/pg-tls-cert.sh is the single place that makes this
+        # material -- the same script a local full-tier run uses (see its header), so a developer
+        # reproducing the leg gets exactly what CI runs. It writes tmp/ci-pg-tls (mounted at /certs):
+        # a self-signed CA and a server certificate naming only `localhost`, the leaf key chowned to
+        # the container's postgres (uid 999) so it can read it. Full tier only, the same gate that
+        # puts pg17-tls in SERVICES.
+        if: needs.scope.outputs.pg == 'full'
+        run: scripts/pg-tls-cert.sh
+      - name: pull and start the servers (in the background)
+        # Pull (scripts/ci-compose-pull.sh, its one bounded retry) and start, IN THE BACKGROUND
+        # (scripts/ci-servers-bg.sh): the archive download below runs at the same time, and the wait step
+        # joins both (owner 2026-12-27: "start download, and get docker images/servers at the same time").
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails: a
+        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
+        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
+        # below is local after it -- compose pulls only what is missing.
+        run: |
+          read -ra services <<<"$SERVICES"
+          scripts/ci-servers-bg.sh start "${services[@]}"
       - name: get the test binaries (built once by build-tests)
+        # Runs WHILE the servers boot (owner 2026-12-27: "keep downloading while other stages are running"):
+        # the start step above runs in the background and the wait step below joins it. A failed download
+        # still fails the job (the retry step), and the stop step runs on always().
         # #448/#532: this download stays bounded with ONE retry below, and the bound sits
         # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
         # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
@@ -3458,30 +3487,9 @@ jobs:
         # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
         # archive lacks a suite its steps name before any run.
         run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-      - name: pull the servers' images (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails: a
-        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
-        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
-        # below is local after it -- compose pulls only what is missing.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
-      - name: generate the pg17-tls certificate (verify-full leg, #521)
-        # The TLS target needs its certificate before it boots (ssl=on reads them at start), so this
-        # runs before the servers come up. scripts/pg-tls-cert.sh is the single place that makes this
-        # material -- the same script a local full-tier run uses (see its header), so a developer
-        # reproducing the leg gets exactly what CI runs. It writes tmp/ci-pg-tls (mounted at /certs):
-        # a self-signed CA and a server certificate naming only `localhost`, the leaf key chowned to
-        # the container's postgres (uid 999) so it can read it. Full tier only, the same gate that
-        # puts pg17-tls in SERVICES.
-        if: needs.scope.outputs.pg == 'full'
-        run: scripts/pg-tls-cert.sh
-      - name: start the servers (in the background)
-        run: |
-          read -ra services <<<"$SERVICES"
-          docker compose up -d --quiet-pull "${services[@]}"
       - name: wait for the servers
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
       - name: prove the servers are up before any test
@@ -4691,7 +4699,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull and start the servers (in the background)
+        # Pull (scripts/ci-compose-pull.sh, its one bounded retry) and start, IN THE BACKGROUND
+        # (scripts/ci-servers-bg.sh): the archive download below runs at the same time, and the wait step
+        # joins both (owner 2026-12-27: "start download, and get docker images/servers at the same time").
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails: a
+        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
+        # 46880663529 and 46915860639) costs a retry here, not a red cell. With 15 sources to pull,
+        # one flaky manifest GET used to be enough to lose the whole leg. The `--quiet-pull` start
+        # below is local after it -- compose pulls only what is missing.
+        run: |
+          read -ra services <<<"$SERVICES"
+          scripts/ci-servers-bg.sh start "${services[@]}"
       - name: get the test binaries (built once by build-tests)
+        # Runs WHILE the servers boot (owner 2026-12-27: "keep downloading while other stages are running"):
+        # the start step above runs in the background and the wait step below joins it. A failed download
+        # still fails the job (the retry step), and the stop step runs on always().
         # #448/#532: this download stays bounded with ONE retry below, and the bound sits
         # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
         # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
@@ -4731,22 +4755,10 @@ jobs:
         # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
         # archive lacks a suite its steps name before any run.
         run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-      - name: pull the servers' images (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails: a
-        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
-        # 46880663529 and 46915860639) costs a retry here, not a red cell. With 15 sources to pull,
-        # one flaky manifest GET used to be enough to lose the whole leg. The `--quiet-pull` start
-        # below is local after it -- compose pulls only what is missing.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
-      - name: start the servers (in the background)
-        run: |
-          read -ra services <<<"$SERVICES"
-          docker compose up -d --quiet-pull "${services[@]}"
       - name: wait for the servers
         # 15 servers boot side by side on this runner, so the healthchecks get the wider window.
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 600 "${services[@]}"
       - name: prove the servers are up before any test
@@ -4997,7 +5009,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: generate the pg17-tls certificate (walsender TLS leg, S2a-tls)
+        # The TLS source needs its certificate BEFORE it boots (`ssl = on` reads the pair at start), so
+        # this runs ahead of the servers. scripts/pg-tls-cert.sh is the single place that makes this
+        # material -- the same script the pg17-tls TARGET leg of #521 uses, so a developer reproducing
+        # this leg gets exactly what CI runs. It writes tmp/ci-pg-tls (mounted read-only at /certs): a
+        # throwaway CA plus a leaf naming only `localhost`, the leaf key chowned to the container's
+        # postgres (uid 999) so it can read it. The CA is what the test pins through
+        # LAZYVIEW_TEST_PG_TLS_CA; the leaf's one SAN is why the good DSN says `localhost` and the
+        # refused one says `127.0.0.1`.
+        run: scripts/pg-tls-cert.sh
+      - name: pull and start the servers (in the background)
+        # Pull (scripts/ci-compose-pull.sh, its one bounded retry) and start, IN THE BACKGROUND
+        # (scripts/ci-servers-bg.sh): the archive download below runs at the same time, and the wait step
+        # joins both (owner 2026-12-27: "start download, and get docker images/servers at the same time").
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails: a
+        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
+        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
+        # below is local after it -- compose pulls only what is missing.
+        run: |
+          read -ra services <<<"$SERVICES"
+          scripts/ci-servers-bg.sh start "${services[@]}"
       - name: get the test binaries (built once by build-tests)
+        # Runs WHILE the servers boot (owner 2026-12-27: "keep downloading while other stages are running"):
+        # the start step above runs in the background and the wait step below joins it. A failed download
+        # still fails the job (the retry step), and the stop step runs on always().
         # #448/#532: this download stays bounded with ONE retry below, and the bound sits
         # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
         # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
@@ -5037,30 +5074,9 @@ jobs:
         # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
         # archive lacks a suite its steps name before any run.
         run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-      - name: pull the servers' images (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails: a
-        # transient manifest EOF (the ghcr.io one that killed the CHAOS-mariadb106 cells of runs
-        # 46880663529 and 46915860639) costs a retry here, not a red cell. The `--quiet-pull` start
-        # below is local after it -- compose pulls only what is missing.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh $SERVICES
-      - name: generate the pg17-tls certificate (walsender TLS leg, S2a-tls)
-        # The TLS source needs its certificate BEFORE it boots (`ssl = on` reads the pair at start), so
-        # this runs ahead of the servers. scripts/pg-tls-cert.sh is the single place that makes this
-        # material -- the same script the pg17-tls TARGET leg of #521 uses, so a developer reproducing
-        # this leg gets exactly what CI runs. It writes tmp/ci-pg-tls (mounted read-only at /certs): a
-        # throwaway CA plus a leaf naming only `localhost`, the leaf key chowned to the container's
-        # postgres (uid 999) so it can read it. The CA is what the test pins through
-        # LAZYVIEW_TEST_PG_TLS_CA; the leaf's one SAN is why the good DSN says `localhost` and the
-        # refused one says `127.0.0.1`.
-        run: scripts/pg-tls-cert.sh
-      - name: start the servers (in the background)
-        run: |
-          read -ra services <<<"$SERVICES"
-          docker compose up -d --quiet-pull "${services[@]}"
       - name: wait for the servers
         run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
           read -ra services <<<"$SERVICES"
           docker compose up -d --wait --wait-timeout 300 "${services[@]}"
       - name: prove the servers are up before any test
@@ -5391,7 +5407,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: pull and start ${{ matrix.flavor }} (in the background)
+        # Pull (scripts/ci-compose-pull.sh, its one bounded retry) and start, IN THE BACKGROUND
+        # (scripts/ci-servers-bg.sh): the archive download below runs at the same time, and the wait step
+        # joins both (owner 2026-12-27: "start download, and get docker images/servers at the same time").
+        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
+        # again, pull), then a clear failure naming the image if the second pull also fails -- a
+        # transient manifest EOF costs a retry here, not a lost soak smoke.
+        run: scripts/ci-servers-bg.sh start "$FLAVOR"
       - name: get the test binaries (built once by build-tests)
+        # Runs WHILE the servers boot (owner 2026-12-27: "keep downloading while other stages are running"):
+        # the start step above runs in the background and the wait step below joins it. A failed download
+        # still fails the job (the retry step), and the stop step runs on always().
         # #448/#532: this download stays bounded with ONE retry below, and the bound sits
         # BELOW the job's own timeout so a stall reaches the retry, never the job timeout
         # (#532: run 47265604480 burned unit's whole 20-min budget inside a stalled step
@@ -5431,16 +5458,10 @@ jobs:
         # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
         # archive lacks a suite its steps name before any run.
         run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-      - name: pull the soak server's image (one bounded retry)
-        # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
-        # again, pull), then a clear failure naming the image if the second pull also fails -- a
-        # transient manifest EOF costs a retry here, not a lost soak smoke.
-        timeout-minutes: 15
-        run: scripts/ci-compose-pull.sh "$FLAVOR"
-      - name: start ${{ matrix.flavor }} (in the background)
-        run: docker compose up -d --quiet-pull "$FLAVOR"
       - name: wait for ${{ matrix.flavor }}
-        run: docker compose up -d --wait --wait-timeout 300 "$FLAVOR"
+        run: |
+          scripts/ci-servers-bg.sh join   # the background pull + start of the step above
+          docker compose up -d --wait --wait-timeout 300 "$FLAVOR"
       - name: prove the soak server is up before any test
         # #489: the soak smoke writes through the source and compares the view at convergence --
         # meaningless without the server, so it runs only once this check says running and healthy.
