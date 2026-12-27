@@ -42,8 +42,8 @@
 #           lts, whose three flavors these cells cover with every test). ONLY groups replaces it: full
 #           keeps the latest-LTS cells, which is why the groups side asks has_unit and not has
 #   supoff  the supervisor-off cells A-D (mariadb1011, LAZYVIEW_SUPERVISOR=off) + its chaos cell
-#   chaos2  the chaos binary on mysql84 and mariadb1011 (one cell per family)
-#   chaos   the chaos binary on every blocking flavor (12 cells)
+#   chaos2  the chaos binary on mysql84 + mariadb1011 in one cell
+#   chaos   the chaos binary on every blocking flavor, one cell per family
 #   soak    the bounded 5-minute soak, mysql84 and mariadb1011 (the only soak a pull request runs)
 #   soak30  the 30-minute soak smoke, mysql84 and mariadb1011: NEVER a pull request's job and not a
 #           job of ci.yml at all -- since #327 it is `.github/workflows/soak.yml`'s `soak-smoke`, the
@@ -56,7 +56,7 @@
 #   multi   the multi-server job (mysql84 + percona97 + mariadb130)
 #   e2e     the image smoke + end-to-end + the image scan
 #   cluster the four contractual cluster lanes (async pair, Galera, PXC, group replication)
-#   full    everything above plus the advisory (pre-release) group and its chaos cells: the union of
+#   full    everything above plus the advisory (pre-release) group and its chaos cell: the union of
 #           every unit, so the latest-LTS cells A-E are in it too (lv-super 2026-12-06: main and the
 #           nightly run the latest-lts tier; self_test rule 10 keeps them there and keeps what a pull
 #           request runs exactly as it is)
@@ -1172,18 +1172,16 @@ cells_json() { # units...
       | map({group:$g, servers:$servers, shard:.[0], run:.[1], advisory:$adv, tier:$t}
             + (if $sup != "" then {supervisor:$sup} else {} end)
             + (if .[1] == "d" and ($withE | not) then {exclusive:true} else {} end));
-    def chaos($g; $flavor; $adv):
-      {group:$g, servers:$flavor, shard:("CHAOS-" + ($flavor | split(":")[0])), run:"chaos",
-       advisory:$adv, tier:"all", chaos_server:$flavor};
-    def flavors($s): $s | split(" ");
-    def fam($f): if ($mysql | split(" ") | index($f)) != null then "mysql" else "mariadb" end;
+    def chaos($g; $servers; $adv):
+      {group:$g, servers:$servers, shard:("CHAOS-" + $g), run:"chaos",
+       advisory:$adv, tier:"all", chaos_server:($servers | split(" ") | .[0])};
       (if $lts then cells("latest-lts"; $ltsf; false; ""; true; (if $slow then "all" else "fast" end)) else [] end)
     + (if $groups then cells("mysql"; $mysql; false; ""; true; "all") + cells("mariadb"; $maria; false; ""; true; "all") else [] end)
     + (if $full then cells("advisory"; $adv; true; ""; false; "all") else [] end)
     + (if $supoff then cells("supervisor-off"; $sup; false; "off"; false; "all") else [] end)
-    + (if $chaos then [flavors($mysql)[] | chaos("mysql"; .; false)] + [flavors($maria)[] | chaos("mariadb"; .; false)]
-       elif $chaos2 then [flavors($c2)[] | chaos(fam(.); .; false)] else [] end)
-    + (if $full then [flavors($adv)[] | chaos("advisory"; .; true)] else [] end)
+    + (if $chaos then [chaos("mysql"; $mysql; false)] + [chaos("mariadb"; $maria; false)]
+       elif $chaos2 then [chaos("chaos2"; $c2; false)] else [] end)
+    + (if $full then [chaos("advisory"; $adv; true)] else [] end)
     + (if $supoff then [chaos("supervisor-off"; $sup; false) + {supervisor:"off"}] else [] end)'
 }
 
@@ -1436,9 +1434,9 @@ explain() {
   echo "- base: $(jobs_of base | paste -sd, - | sed 's/,/, /g'); binaries: lib, lazyview (lint builds every target; features: lib + bins per feature)"
   echo "- lts: 5 cells, flavors $(echo "$LTS" | sed "$strip"), fast tier (with slow: every test); binaries: a $(binaries a) | b $(binaries b) | c $(binaries c) | d $(binaries d) (+ $(binaries own) each in its own step) | E $(binaries excl) per flavor"
   echo "- groups: 10 cells, mysql group $(echo "$MYSQL" | sed "$strip"), mariadb group $(echo "$MARIA" | sed "$strip"); same shards as lts, every test"
-  echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + the chaos binary"
-  echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
-  echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
+  echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + one chaos cell"
+  echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip") in one cell"
+  echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip")), one cell per family"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min, then soak_source_pause, 2 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eleven both-family legs of the supervisor's own suite (including the answered-lock-wait and overlapping-chunk cases) (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
@@ -2240,7 +2238,7 @@ PINS
   norm() { tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd' ' -; }
   trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
   # a full run's cells BEFORE the fix: the four group tiers, and no latest-LTS cell (rule 10b)
-  FULL_PRE='advisory:A advisory:B advisory:C advisory:CHAOS-mariadb132-pre advisory:D mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D'
+  FULL_PRE='advisory:A advisory:B advisory:C advisory:CHAOS-advisory advisory:D mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql mysql:D mysql:E supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-supervisor-off supervisor-off:D'
   for lts_shard in A B C D E; do
     grep -qxF "integration (latest-lts group, shard $lts_shard)" <<<"$full_jobs" \
       || err "--jobs full does not name 'integration (latest-lts group, shard $lts_shard)': main, the nightly and a ci:full run would run no latest-LTS cell $lts_shard (lv-super's ruling of 2026-12-06)"
@@ -2277,9 +2275,9 @@ src/stats.rs                              | base lts slow                       
 src/otel/config.rs                        | base lts                                     | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 src/dedup/mod.rs src/intset.rs            | base lts slow pg                             | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 src/analyze/build.rs src/dialect/mysql.rs | base groups pg multi                         | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E
-tests/common/mod.rs                       | base groups chaos2 soak pg multi             | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql84 mysql:D mysql:E
-src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster pgsrc  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E mariadb:CHAOS-mariadb1011 mysql:CHAOS-mysql84 supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D
-src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E
+tests/common/mod.rs                       | base groups chaos2 soak pg multi             | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E chaos2:CHAOS-chaos2
+src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster pgsrc  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-supervisor-off supervisor-off:D chaos2:CHAOS-chaos2
+src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E mariadb:CHAOS-mariadb mysql:CHAOS-mysql
 tests/soak.rs                             | base lts slow soak soak30                    | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 tests/pgsrc_slot.rs                       | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 tests/pgsrc_cursor.rs                     | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E

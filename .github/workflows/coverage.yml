@@ -32,8 +32,8 @@ name: nightly coverage
 #     here; that is the test for "reuse, not a second matrix".
 #
 # WHAT RUNS: the MySQL-family group cells (mysql, mariadb, supervisor-off: shards A-E, the slow tier INCLUDED,
-# because coverage wants every test), the chaos binary on one flavor per family (mysql84 + mariadb1011, plus
-# the supervisor-off leg) and on the toxiproxy daemon, the PostgreSQL target matrix on every major of the
+# because coverage wants every test), the chaos binary on mysql84 + mariadb1011 in one mixed cell, plus
+# the supervisor-off leg and the toxiproxy daemon, the PostgreSQL target matrix on every major of the
 # floor with the pg17-tls verify-full leg of #521 and the chaos_tgt_pg_ scenarios, the
 # mysql-family-source x pg17 grid, the
 # pg17 + pg18 + pg19 source job with the S2a-tls walsender-over-TLS leg, the multi-server job, and the unit
@@ -41,14 +41,14 @@ name: nightly coverage
 # and the cluster lanes (two of the four are gated off behind #568/#569 anyway). One chaos cell per
 # family is enough because the fault paths in src/ are flavor-independent: the same argument that keeps the
 # chaos binary out of the plain shards. `full_matrix` on a manual run switches to `scripts/ci-cells.sh --cells
-# full`, every flavor's chaos cell and the advisory pre-release group included, for anyone who wants the
+# full`, every flavor's DSN in the family cells and the advisory pre-release group included, for anyone who wants the
 # every-flavor number.
 #
 # COST (measured on main run 47672629370, the same jobs UNINSTRUMENTED -- every figure below is that run's own
 # job wall time, checkout and server boot included, so it is what a runner bills and not a guess):
 #   the 10 MySQL/MariaDB group shard cells            10,357 s
 #   the 4 supervisor-off shard cells                    3,312 s
-#   the 3 chaos cells this workflow keeps (mysql84, mariadb1011, supervisor-off) 2,094 s
+#   the pre-change lean run's 3 chaos cells (mysql84, mariadb1011, supervisor-off) 2,094 s
 #   the 4 single-job legs (pg-target, pg-multi, pgsrc, multi-server)  1,126 s
 #   unit tests                                             81 s
 #                                                       ------
@@ -56,8 +56,8 @@ name: nightly coverage
 # On top: the instrumented build (470 s for the plain one; 8 min on a `coverage` cache hit, 20-30 on a miss) and
 # the report job's three llvm-cov passes (~10 min). `-C instrument-coverage` slows the tests themselves, by
 # roughly 1.3-2x on this crate (the local method's observation), so the honest nightly budget is 5-9 runner-
-# hours over ~25 jobs, and `full_matrix` adds the other 12 chaos cells (10,835 - 2,094 = 8,741 s) plus the
-# advisory group's 4 cells (3,438 s): about 8.1 runner-hours of test time uninstrumented, so budget ~9-13 for
+# hours over ~25 jobs; the pre-change full dispatch added the other 12 chaos cells (10,835 - 2,094 = 8,741 s)
+# plus the advisory group's 4 cells (3,438 s): about 8.1 runner-hours of test time uninstrumented, so budget ~9-13 for
 # a full dispatch. For scale: one push to main already costs 9.1 runner-hours over 56 jobs. This workflow runs
 # once a night, on the default branch, and never beside a pull request.
 #
@@ -71,7 +71,7 @@ on:
   workflow_dispatch:
     inputs:
       full_matrix:
-        description: 'every flavor gets its own chaos cell and the advisory pre-release group runs too (scripts/ci-cells.sh --cells full)'
+        description: 'every flavor DSN runs in the family chaos cells and the advisory pre-release group runs too (scripts/ci-cells.sh --cells full)'
         required: false
         type: boolean
         default: false
@@ -226,8 +226,9 @@ jobs:
       LAZYVIEW_TEST_GLOBAL_REQUIRE_PK: "1"
       LAZYVIEW_TEST_PURGE_BINLOGS: "1"
       LAZYVIEW_SUPERVISOR: ${{ matrix.supervisor || '' }}
-      # A chaos cell arms ONE flavor through the daemon; the groups with no shard E loop `exclusive` in D.
+      # Representative DSN for the sequential toxiproxy self-tests; scenarios use SERVERS.
       CHAOS_SERVER: ${{ matrix.chaos_server }}
+      # The groups with no shard E loop `exclusive` in D.
       EXCLUSIVE: ${{ matrix.exclusive && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -260,14 +261,6 @@ jobs:
             { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n) is not a present, executable file" >&2; exit 1; }
           done < "$m"
           echo "cov-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
-      - name: narrow the cell to the server it arms (chaos cells run one flavor)
-        # scripts/coverage.sh builds the harness's label=dsn list from SERVERS (group_dsns), so this job carries
-        # the SERVERS string of the matrix and nothing else. A chaos cell arms ONE upstream through the daemon
-        # (tests/common/toxi.rs), so it starts -- and names -- exactly one server, like ci.yml's chaos cell.
-        run: |
-          if [ "${{ matrix.run }}" = chaos ]; then
-            echo "SERVERS=${{ matrix.chaos_server }}" >> "$GITHUB_ENV"
-          fi
       - name: pull the ${{ matrix.group }} group images${{ matrix.run == 'chaos' && ' + toxiproxy' || '' }} (one bounded retry)
         # #489's rule, unchanged: the images come from the registry exactly once, through the script that
         # retries a transient EOF once and then names the image.
