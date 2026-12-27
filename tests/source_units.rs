@@ -7,15 +7,10 @@
 
 mod common;
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
-use anyhow::{Context, Result};
 use common::*;
 use lazyview::accumulate::UnitChunk;
-use lazyview::analyze::ViewPlan;
-use lazyview::catalog::Catalog;
 use lazyview::mv;
 
 /// Parent and child: the parent is the view's unit, and a chunk of units is what a refresh reads.
@@ -28,57 +23,6 @@ const FROM: &str = "links l JOIN entities e ON e.id = l.entity_id";
 const JOIN: &str =
     "SELECT l.id, l.entity_id, e.grp FROM links l JOIN entities e ON e.id = l.entity_id";
 
-/// The analyzer's plan of a view definition, against the live schema (as `lifecycle.rs` builds
-/// it; the definition is named, as `analyze::parse_definition` wants it).
-async fn plan_of(db: &Db, name: &str, select: &str) -> Result<ViewPlan> {
-    let d = lazyview::analyze::parse_definition(&format!("CREATE VIEW {name} AS {select}"))?;
-    let mut c = db.conn().await?;
-    let mut cat = Catalog::default();
-    let mut tables: HashMap<lazyview::catalog::TableRef, Arc<lazyview::catalog::TableInfo>> =
-        HashMap::new();
-    let mut queue: Vec<(lazyview::catalog::TableRef, usize)> =
-        lazyview::analyzer::referenced_tables(&d.query, &db.name)
-            .into_iter()
-            .map(|t| (t, 0))
-            .collect();
-    let mariadb = db.flavor.contains("mariadb");
-    while let Some((t, depth)) = queue.pop() {
-        if tables.contains_key(&t) || depth > 8 {
-            continue;
-        }
-        if let Some(info) = cat.get(&mut c, &t.0, &t.1, mariadb).await? {
-            queue.extend(info.cascades.iter().map(|f| (f.parent.clone(), depth + 1)));
-            tables.insert(t, info);
-        }
-    }
-    c.disconnect().await.ok();
-    lazyview::analyzer::plan(&d, &db.name, &tables).context("analyzer plan")
-}
-
-/// `units` parents of `per` child rows each, with ids from 1.
-async fn seed(c: &mut mysql_async::Conn, units: usize, per: usize) -> Result<()> {
-    let mut vals: Vec<String> = Vec::new();
-    for id in 1..=units {
-        vals.push(format!("({id}, {})", id % 7));
-    }
-    exec(
-        c,
-        &format!("INSERT INTO entities VALUES {}", vals.join(",")),
-    )
-    .await?;
-    vals.clear();
-    let mut n = 0usize;
-    for id in 1..=units * per {
-        vals.push(format!("({id}, {}, {id})", (id - 1) / per + 1));
-        n += 1;
-        if n.is_multiple_of(500) || n == units * per {
-            exec(c, &format!("INSERT INTO links VALUES {}", vals.join(","))).await?;
-            vals.clear();
-        }
-    }
-    Ok(())
-}
-
 /// The cursor hands out every unit of the view once, in the unit's order, in chunks of the
 /// caller's size, and its keys are the keys the chunk path filters by.
 #[test]
@@ -90,7 +34,7 @@ fn source_units_streams_every_unit_once_in_chunks() {
             exec(&mut c, s).await?;
         }
         let (units, per) = (300usize, 3usize);
-        seed(&mut c, units, per).await?;
+        seed_units(&mut c, units, per).await?;
         let plan = plan_of(&db, "mv_units_view", JOIN).await?;
         let layout = mv::probe(&mut c, &db.name, &plan).await?;
         assert_eq!(
@@ -198,7 +142,7 @@ fn source_units_refuses_a_view_without_a_unit_list() {
         for s in DDL {
             exec(&mut c, s).await?;
         }
-        seed(&mut c, 5, 2).await?;
+        seed_units(&mut c, 5, 2).await?;
         let m = lazyview::Metrics::default();
         // The GLOBAL view: one row, no unit to list.
         let plan = plan_of(&db, "mv_units_all", "SELECT COUNT(*) AS n FROM links").await?;

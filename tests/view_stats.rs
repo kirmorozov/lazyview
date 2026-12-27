@@ -286,33 +286,6 @@ fn view_stats_dedup_absorbs_repeated_marks() {
     });
 }
 
-/// The target of the PostgreSQL leg, and the rule that keeps it from being a green that measured
-/// nothing (the helper of the same name in tests/indexes.rs, whose shape it is): `Some` when
-/// `LAZYVIEW_TEST_PG_DSNS` publishes one; otherwise a note, so the cells (no PostgreSQL server,
-/// run for the MySQL legs) stay green. `LAZYVIEW_TEST_REQUIRE_PG=1` — the env of the CI step that
-/// DOES run this leg (`view_stats (postgres target)`, ci.yml) — turns a missing target into a
-/// FAILED test: a leg that cannot reach its server must never be the run that ships the feature
-/// (the owner's rule of pg-parity row 2, 2026-12-13). No harness `SKIP` line: the cells' skip
-/// guard reads `SKIP` and these tests run there without a target.
-fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
-    match pg::pg_servers().and_then(|v| v.into_iter().next()) {
-        Some(server) => Some(server),
-        None => {
-            if std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1") {
-                panic!(
-                    "{} {leg}: LAZYVIEW_TEST_REQUIRE_PG=1 but LAZYVIEW_TEST_PG_DSNS lists no server",
-                    ctx.test
-                );
-            }
-            ctx.log(format!(
-                "{leg}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
-                 integration-pg job, step `view_stats (postgres target)`)"
-            ));
-            None
-        }
-    }
-}
-
 /// The contract of `scripts/stats-check.sh` over a PostgreSQL target (pg-parity inventory row 8,
 /// O2/P5): the identity the script judges — `ids_marked = ids_absorbed + entities_updated +
 /// ids_pending`, nothing pending, no whole-view refresh of an incremental view — holds when the
@@ -331,7 +304,7 @@ fn view_stats_balance_follows_a_postgres_target() {
     scenario(
         "view_stats_balance_follows_a_postgres_target",
         |ctx| async move {
-            let Some(server) = pg_target_or_note(&ctx, "vstats_pg (postgres target)") else {
+            let Some(server) = pg::pg_target_or_note(&ctx, "vstats_pg (postgres target)", "view_stats (postgres target)") else {
                 return Ok(());
             };
             let pgdb = pg::new_pg_db(&server, "vstats_pg").await?;

@@ -1186,35 +1186,6 @@ async fn check_myf(eng: &mut Engine, c: &mut Conn, case: &Case, target: &str) ->
     Ok(())
 }
 
-/// The target of a PostgreSQL leg, and the rule that keeps such a leg from being a green that
-/// measured nothing: `Some` when `LAZYVIEW_TEST_PG_DSNS` publishes one; otherwise the skip note
-/// `with_pg` has always printed, so a cell with no PostgreSQL target (the integration matrix's
-/// shard D) stays green with a note naming the step that runs the leg for real.
-/// `LAZYVIEW_TEST_REQUIRE_PG=1` — the env of the CI step that DOES run these legs
-/// (`indexes (postgres target)`, ci.yml) — turns a missing target into a FAILED test instead of a
-/// note: a leg that cannot reach its server must never be the run that ships the feature (the
-/// owner's rule of pg-parity row 2, 2026-12-13; the same discipline `pg::servers_or_skip` holds
-/// for the suites that use it, with the harness `SKIP` line kept out because the job that has no
-/// target runs these tests too and its skip guard reads `SKIP`).
-fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
-    match pg::pg_servers().and_then(|v| v.into_iter().next()) {
-        Some(server) => Some(server),
-        None => {
-            if std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1") {
-                panic!(
-                    "{} {leg}: LAZYVIEW_TEST_REQUIRE_PG=1 but LAZYVIEW_TEST_PG_DSNS lists no server",
-                    ctx.test
-                );
-            }
-            ctx.log(format!(
-                "{leg}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
-                 integration-pg job, step `indexes (postgres target)`)"
-            ));
-            None
-        }
-    }
-}
-
 /// (c) on a PostgreSQL target, by the side of the MySQL-family leg: the source stays MySQL, the
 /// view is materialized with `targets = 'pg'` (the shape of tests/targets.rs:455-462), and the
 /// check reads `pg_indexes`. `Ok(None)` (with a printed SKIP note) when no PostgreSQL target is
@@ -1230,7 +1201,7 @@ where
     F: FnOnce(Client, String, Engine, Conn) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<()>> + Send + 'static,
 {
-    let Some(server) = pg_target_or_note(ctx, case.id) else {
+    let Some(server) = pg::pg_target_or_note(ctx, case.id, "indexes (postgres target)") else {
         return Ok(());
     };
     let pgdb = pg::new_pg_db(&server, case.tag).await?;
@@ -2171,7 +2142,7 @@ fn idx_fanout_all_targets_converge() {
         ensure_lazyview_table(&mut c).await?;
         let tb = ctx.new_db_on(1, "idx_h7_b").await?;
         // The PostgreSQL seat, when one is published; the `down` seat is a closed port either way.
-        let pgdb = match pg_target_or_note(&ctx, "H7") {
+        let pgdb = match pg::pg_target_or_note(&ctx, "H7", "indexes (postgres target)") {
             Some(server) => {
                 let pgdb = pg::new_pg_db(&server, "idx_h7_pg").await?;
                 pg::leg_ran(&ctx.test, "H7", &server);
@@ -2950,7 +2921,7 @@ fn idx_column_list_view_names() {
         eng.stop().await?;
         r?;
         // — one PostgreSQL target leg: the same (a) script, `targets = 'pg'`.
-        let Some(server) = pg_target_or_note(&ctx, "543") else {
+        let Some(server) = pg::pg_target_or_note(&ctx, "543", "indexes (postgres target)") else {
             return Ok(());
         };
         let pgdb = pg::new_pg_db(&server, "idx_543").await?;
@@ -3070,7 +3041,7 @@ fn idx_declared_during_inflight_build() {
         // the swapped table never gets is the bug), and a swap that dies halfway leaves a
         // `__lv_new`/`__lv_old` relation in the leg's schema, which no MySQL-side
         // `information_schema` read can see. Both are read here, plus the oracle's rows.
-        let Some(server) = pg_target_or_note(&ctx, "E4") else {
+        let Some(server) = pg::pg_target_or_note(&ctx, "E4", "indexes (postgres target)") else {
             return Ok(());
         };
         let pgdb = pg::new_pg_db(&server, "idx_e4_pg").await?;
@@ -3540,7 +3511,7 @@ fn idx_name_collision_two_views() {
         eng.stop().await?;
         // (c) PG: schema-wide names — physical prefixing (recommended, Q3) or a named error; a
         // silent 42P07 death of the second build is the failure this clause forbids.
-        if let Some(server) = pg_target_or_note(&ctx, "E7") {
+        if let Some(server) = pg::pg_target_or_note(&ctx, "E7", "indexes (postgres target)") {
             let pgdb = pg::new_pg_db(&server, "idx_e7_pg").await?;
             pg::leg_ran(&ctx.test, "E7", &server);
             let mut c2 = src.conn().await?;
@@ -6661,7 +6632,7 @@ fn idx_declared_after_semicolon_never_rebuilds() {
             for restart in [false, true] {
                 semicolon_leg(&ctx, None, restart).await?;
             }
-            let Some(server) = pg_target_or_note(&ctx, "E-semi") else {
+            let Some(server) = pg::pg_target_or_note(&ctx, "E-semi", "indexes (postgres target)") else {
                 return Ok(());
             };
             for restart in [false, true] {
@@ -6964,7 +6935,7 @@ fn idx_fulltext_declared_later_never_blocks_writes() {
             // `INVALID` aftermath, and the view still `ready` with nothing to say. E9
             // (`idx_fulltext_refused_on_pg`) owns the WORDS of the refusal at create time; this is the same
             // statement arriving on a table that is already serving rows.
-            let Some(server) = pg_target_or_note(&ctx, "FT-live") else {
+            let Some(server) = pg::pg_target_or_note(&ctx, "FT-live", "indexes (postgres target)") else {
                 return Ok(());
             };
             let case_pg: &'static Case = Box::leak(Box::new(Case {
@@ -11247,7 +11218,7 @@ fn idx_a_carry_the_dead_engine_owed_is_created_by_the_next_start() {
         |ctx| async move {
             let case = im_case("lvt_im_carryrow", &[IM_DECL]);
             let id = case.id;
-            let Some(server) = pg_target_or_note(&ctx, case.id) else {
+            let Some(server) = pg::pg_target_or_note(&ctx, case.id, "indexes (postgres target)") else {
                 return Ok(());
             };
             pg::leg_ran(&ctx.test, case.id, &server);
@@ -11425,7 +11396,7 @@ fn idx_a_rebuild_during_a_pass_keeps_the_declared_index_pg_target() {
         "idx_a_rebuild_during_a_pass_keeps_the_declared_index_pg_target",
         |ctx| async move {
             let case = im_case("lvt_im_midpass_pg", &[IM_DECL]);
-            let Some(server) = pg_target_or_note(&ctx, case.id) else {
+            let Some(server) = pg::pg_target_or_note(&ctx, case.id, "indexes (postgres target)") else {
                 return Ok(());
             };
             pg::leg_ran(&ctx.test, case.id, &server);
@@ -11634,7 +11605,7 @@ fn idx_a_carry_naming_a_declared_index_never_costs_the_view_it_pg_target() {
         |ctx| async move {
             let case = im_case("lvt_im_carrydecl_pg", &[IM_DECL]);
             let id = case.id;
-            let Some(server) = pg_target_or_note(&ctx, case.id) else {
+            let Some(server) = pg::pg_target_or_note(&ctx, case.id, "indexes (postgres target)") else {
                 return Ok(());
             };
             pg::leg_ran(&ctx.test, id, &server);
@@ -12215,7 +12186,7 @@ fn idx_a_refused_taken_name_never_drops_another_tables_index_pg_target() {
         |ctx| async move {
             let case = im_case("lvt_im_taken_pg", &[IM_DECL]);
             let id = case.id;
-            let Some(server) = pg_target_or_note(&ctx, case.id) else {
+            let Some(server) = pg::pg_target_or_note(&ctx, case.id, "indexes (postgres target)") else {
                 return Ok(());
             };
             pg::leg_ran(&ctx.test, id, &server);
@@ -12335,7 +12306,7 @@ fn idx_dropped_declared_index_returns_during_the_recheck_and_at_a_start() {
             // taken in that order: the first drop is made while the engine runs, the second with the
             // engine stopped so it is provably the START that owes it. `hm_n`, the operator's own, is
             // the witness that nothing else moved and that the pass said nothing about kind 3.
-            let Some(server) = pg_target_or_note(&ctx, "IM-back") else {
+            let Some(server) = pg::pg_target_or_note(&ctx, "IM-back", "indexes (postgres target)") else {
                 return Ok(());
             };
             let pgdb = pg::new_pg_db(&server, "lvt_im_back_pg").await?;
@@ -12564,7 +12535,7 @@ fn idx_a_removed_declaration_drops_what_lazyview_built_and_nothing_else() {
             // the ONLY thing that does is lazyview's record (`built_indexes`, read back at the start),
             // so an index over the same columns under the operator's name must survive a pass that is
             // dropping its own twin — and a start must not resurrect what the record no longer claims.
-            let Some(server) = pg_target_or_note(&ctx, "IM-undecl") else {
+            let Some(server) = pg::pg_target_or_note(&ctx, "IM-undecl", "indexes (postgres target)") else {
                 return Ok(());
             };
             let pgcase = im_case("lvt_im_undecl_pg", &[IM_DECL]);
@@ -13517,7 +13488,7 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
             // catalog reads), never after a pause. And the refusal leaves the target clean: a
             // `CREATE INDEX CONCURRENTLY` the server rejects at analysis leaves no relation at all, so an
             // `i_ghost` of ANY validity on the table is this leg's red.
-            let Some(server) = pg_target_or_note(&ctx, "IM-broken") else {
+            let Some(server) = pg::pg_target_or_note(&ctx, "IM-broken", "indexes (postgres target)") else {
                 return Ok(());
             };
             let pgcase = im_case("lvt_im_broken_pg", &[IM_DECL]);
@@ -13956,7 +13927,7 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
             // PostgreSQL target, each declaring one index, so a pass that asked per view would pay
             // about three reads a period here too. The counter is the engine's own
             // (`index_catalog_reads`), and the witness of the cadence is that counter, never a pause.
-            let Some(server) = pg_target_or_note(&ctx, "IM-reads") else {
+            let Some(server) = pg::pg_target_or_note(&ctx, "IM-reads", "indexes (postgres target)") else {
                 return Ok(());
             };
             let pgdb = pg::new_pg_db(&server, "lvt_im_reads_pg").await?;

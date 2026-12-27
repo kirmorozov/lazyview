@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use common::{pg, wait_until};
+use common::pgsrc::{drop_slot, pg_lsn};
 use lazyview::pgsrc::transport::{is_transient, Event, Options, ReplicationStream};
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -50,18 +51,6 @@ const SERVER_DEADLINE: Duration = Duration::from_secs(30);
 /// become "stalled" — and the number the transport's own heartbeat exists to answer.
 const BEAT_WAIT: Duration = Duration::from_secs(10);
 
-/// `pg_lsn`'s text (`1/C298450`) as the number the transport's API uses. Read as text because the
-/// crate's `pg_lsn` has no `tokio-postgres` type without a `with-*` feature (see
-/// `src/target/postgres.rs`, which keeps values in text form for the same reason).
-fn pg_lsn(text: &str) -> Result<u64> {
-    let (hi, lo) = text
-        .split_once('/')
-        .with_context(|| format!("not a pg_lsn: `{text}`"))?;
-    let hi = u64::from_str_radix(hi, 16).with_context(|| format!("bad pg_lsn: `{text}`"))?;
-    let lo = u64::from_str_radix(lo, 16).with_context(|| format!("bad pg_lsn: `{text}`"))?;
-    Ok((hi << 32) | lo)
-}
-
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -84,29 +73,6 @@ async fn confirmed_flush(admin: &Client, slot: &str) -> Result<Option<u64>> {
         .try_get(0)
         .with_context(|| format!("reading confirmed_flush_lsn of `{slot}`"))?;
     text.map(|t| pg_lsn(&t)).transpose()
-}
-
-/// Drops the slot, retrying while the server still calls it `active`: a walsender told to stop can
-/// outlive the call to [`ReplicationStream::close`] by a moment, and PostgreSQL refuses to drop an
-/// active slot. Bounded; the caller asserts the slot is gone afterwards.
-async fn drop_slot(admin: &Client, slot: &str) -> Result<()> {
-    wait_until(
-        &format!("the slot `{slot}` to be droppable"),
-        SERVER_DEADLINE,
-        || {
-            let admin = &admin;
-            let slot = slot.to_string();
-            async move {
-                // Retrying the drop itself (rather than polling `active` first) means the loop ends
-                // on the server's own answer, with no second state to agree with the first.
-                Ok(admin
-                    .query("select pg_drop_replication_slot($1)", &[&slot])
-                    .await
-                    .is_ok())
-            }
-        },
-    )
-    .await
 }
 
 /// Reads one transaction through: the test's own INSERT as a row image, and the `Commit` that
@@ -318,7 +284,7 @@ async fn pgsrc_transport_reopens_a_slot_the_server_still_holds_active() {
 
     // --- teardown, then assert ---
     let reopened_closed = stream.close().await;
-    let dropped = drop_slot(&admin, &slot).await;
+    let dropped = drop_slot(&admin, &slot, SERVER_DEADLINE).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
@@ -729,7 +695,7 @@ async fn pgsrc_transport_moves_the_byte_counter_inside_one_large_record() {
 
     // --- teardown, then assert ---
     let closed = stream.close().await;
-    let dropped = drop_slot(&admin, &slot).await;
+    let dropped = drop_slot(&admin, &slot, SERVER_DEADLINE).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
@@ -877,7 +843,7 @@ async fn pgsrc_transport_streams_a_commit_and_acks_it_to_the_server() {
     )
     .await;
     let closed = stream.close().await;
-    let dropped = drop_slot(&admin, &slot).await;
+    let dropped = drop_slot(&admin, &slot, SERVER_DEADLINE).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"
@@ -1126,7 +1092,7 @@ async fn pgsrc_transport_streams_a_transaction_whole_with_beats_between_commits(
     )
     .await;
     let closed = stream.close().await;
-    let dropped = drop_slot(&admin, &slot).await;
+    let dropped = drop_slot(&admin, &slot, SERVER_DEADLINE).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; \
@@ -1322,7 +1288,7 @@ async fn pgsrc_transport_streams_over_tls_verified() {
     )
     .await;
     let closed = stream.close().await;
-    let dropped = drop_slot(&admin, &slot).await;
+    let dropped = drop_slot(&admin, &slot, SERVER_DEADLINE).await;
     let cleaned = admin
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; DROP TABLE IF EXISTS {tbl};"

@@ -12,16 +12,13 @@
 
 mod common;
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use common::*;
 use lazyview::accumulate::UnitChunk;
 use lazyview::analyze::ViewPlan;
-use lazyview::catalog::Catalog;
 use lazyview::datum::{Datum, Key};
 use lazyview::mv;
 use lazyview::target::Kind;
@@ -38,57 +35,6 @@ const JOIN: &str = "SELECT l.entity_id AS unit, COUNT(*) AS n, SUM(l.v) AS total
 
 /// No parameters, of the one type `typed_exec` will accept (a bare `Vec::new()` is ambiguous).
 const NO_PARAMS: Vec<mysql_async::Value> = Vec::new();
-
-/// The analyzer's plan of a view definition, against the live schema (as `lifecycle.rs` builds
-/// it; the definition is named, as `analyze::parse_definition` wants it).
-async fn plan_of(db: &Db, name: &str, select: &str) -> Result<ViewPlan> {
-    let d = lazyview::analyze::parse_definition(&format!("CREATE VIEW {name} AS {select}"))?;
-    let mut c = db.conn().await?;
-    let mut cat = Catalog::default();
-    let mut tables: HashMap<lazyview::catalog::TableRef, Arc<lazyview::catalog::TableInfo>> =
-        HashMap::new();
-    let mut queue: Vec<(lazyview::catalog::TableRef, usize)> =
-        lazyview::analyzer::referenced_tables(&d.query, &db.name)
-            .into_iter()
-            .map(|t| (t, 0))
-            .collect();
-    let mariadb = db.flavor.contains("mariadb");
-    while let Some((t, depth)) = queue.pop() {
-        if tables.contains_key(&t) || depth > 8 {
-            continue;
-        }
-        if let Some(info) = cat.get(&mut c, &t.0, &t.1, mariadb).await? {
-            queue.extend(info.cascades.iter().map(|f| (f.parent.clone(), depth + 1)));
-            tables.insert(t, info);
-        }
-    }
-    c.disconnect().await.ok();
-    lazyview::analyzer::plan(&d, &db.name, &tables).context("analyzer plan")
-}
-
-/// `units` parents of `per` child rows each, with ids from 1.
-async fn seed(c: &mut mysql_async::Conn, units: usize, per: usize) -> Result<()> {
-    let mut vals: Vec<String> = Vec::new();
-    for id in 1..=units {
-        vals.push(format!("({id}, {})", id % 7));
-    }
-    exec(
-        c,
-        &format!("INSERT INTO entities VALUES {}", vals.join(",")),
-    )
-    .await?;
-    vals.clear();
-    let mut n = 0usize;
-    for id in 1..=units * per {
-        vals.push(format!("({id}, {}, {id})", (id - 1) / per + 1));
-        n += 1;
-        if n.is_multiple_of(500) || n == units * per {
-            exec(c, &format!("INSERT INTO links VALUES {}", vals.join(","))).await?;
-            vals.clear();
-        }
-    }
-    Ok(())
-}
 
 /// The target's write limits, from the server itself (the same call the engine makes).
 async fn write_opts(c: &mut mysql_async::Conn) -> Result<mv::WriteOpts> {
@@ -196,7 +142,7 @@ fn target_units_streams_the_view_s_own_units_in_chunks() {
             exec(&mut c, s).await?;
         }
         let (units, per) = (300usize, 3usize);
-        seed(&mut c, units, per).await?;
+        seed_units(&mut c, units, per).await?;
         let plan = plan_of(&db, "mv_tu_view", JOIN).await?;
         let layout = mv::probe(&mut c, &db.name, &plan).await?;
         assert_eq!(layout.unit_pos.len(), 1, "the parent is the unit");
@@ -458,7 +404,7 @@ fn parallel_chunk_writes_to_the_same_rows_never_deadlock() {
             exec(&mut c, s).await?;
         }
         let units = 400usize;
-        seed(&mut c, units, 2).await?;
+        seed_units(&mut c, units, 2).await?;
         let plan = plan_of(&db, "mv_pw_view", JOIN).await?;
         let layout = mv::probe(&mut c, &db.name, &plan).await?;
         let table = "mv_pw_target";
@@ -555,7 +501,7 @@ fn a_chunk_cut_between_its_statements_converges_on_replay() {
         for s in DDL {
             exec(&mut c, s).await?;
         }
-        seed(&mut c, 50, 2).await?;
+        seed_units(&mut c, 50, 2).await?;
         let plan = plan_of(&db, "mv_cc_view", JOIN).await?;
         let layout = mv::probe(&mut c, &db.name, &plan).await?;
         let table = "mv_cc_target";
