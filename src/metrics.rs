@@ -458,6 +458,9 @@ pub struct HeldGauge {
 ///   (`crate::engine::stream::Engine::xa_keep_rows`) — the per-rows-event ask must look at ONE
 ///   prepared transaction, not at every unresolved one (guard R3, PR #588 round 8, pinned by
 ///   `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds`);
+/// * [`replan_deadline_ask`]: one earliest re-plan deadline read by the per-item flush check
+///   (`crate::engine::ReplanQueue::earliest`) — the cached minimum is one field read, not every
+///   scheduled re-plan (pinned by `replan_deadline_work_is_constant_at_two_sizes`);
 /// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
 ///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
 ///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`);
@@ -479,6 +482,7 @@ pub(crate) mod work {
     thread_local! {
         static LOADS: Cell<u64> = const { Cell::new(0) };
         static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
+        static REPLAN_DEADLINE_ASKS: Cell<u64> = const { Cell::new(0) };
         static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
         static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
         static UNIT_COPIES: Cell<u64> = const { Cell::new(0) };
@@ -504,6 +508,17 @@ pub(crate) mod work {
     /// The prepared transactions looked at on this thread since the last call.
     pub(crate) fn take_prepared_asks() -> u64 {
         PREPARED_ASKS.with(|v| v.replace(0))
+    }
+
+    /// One earliest re-plan deadline read by the per-item flush check. The cached minimum is one
+    /// field read; a walk over scheduled entries would record one for every entry instead.
+    pub(crate) fn replan_deadline_ask() {
+        REPLAN_DEADLINE_ASKS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The re-plan deadline reads made on this thread since the last call.
+    pub(crate) fn take_replan_deadline_asks() -> u64 {
+        REPLAN_DEADLINE_ASKS.with(|v| v.replace(0))
     }
 
     /// One trip through [`held_gauge`]: its mutex and the scan of the registered kinds.

@@ -1,13 +1,13 @@
 //! `_lazyview_state`: the rows lazyview writes about itself, the saved position, and the published figures.
-use crate::accumulate::{KeySet, UnitSet};
+use crate::accumulate::{KeySet, RebuildReason, UnitSet};
 use crate::analyze::ViewPlan;
 use crate::binlog::Position;
 use crate::engine::connect::{server_gone, RoleConn};
 use crate::engine::fence::{is_leader_hold, XA_PIN_MAX};
 use crate::engine::lag::{
-    idle_save_interval, pair_publishes_the_rows_set, published_since, save_floor_of,
-    set_write_affordable, set_write_budget, set_write_hold_bound, set_write_hold_wait,
-    set_write_wait_is_bounded, view_floor_of,
+    pair_publishes_the_rows_set, published_since, save_floor_of, set_write_affordable,
+    set_write_budget, set_write_hold_bound, set_write_hold_wait, set_write_wait_is_bounded,
+    view_floor_of,
 };
 use crate::engine::plan::{mode_name, pending_ids};
 use crate::engine::*;
@@ -482,7 +482,7 @@ impl Engine {
             .map(|s| s.def_id)
             .collect();
         for id in ids {
-            self.schedule_replan(id, false, false);
+            self.schedule_replan(id, false, false, RebuildReason::UpstreamReplaced);
         }
     }
 
@@ -920,8 +920,7 @@ impl Engine {
         // decision, at a floor of [`crate::engine::lag::IDLE_SAVE_FLOOR`] instead of the flush
         // interval.
         let position_moved = (self.persist_needed
-            || self.last_persist.elapsed()
-                >= idle_save_interval(self.cfg.position_persist_interval))
+            || self.last_persist.elapsed() >= self.idle_save_interval())
             && pos != self.persisted_at;
         if !force && !position_moved && !self.set_pending && self.gtid_seed_hiw.is_none() {
             // #853 round 3: only advance `last_persist` when the normal arm (`persist_needed`)
