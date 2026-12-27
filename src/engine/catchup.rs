@@ -477,6 +477,7 @@ impl BufferedCtx {
         let mut p = PendingRefresh {
             global: matches!(self.plan.mode, Mode::Global),
             rebuild: self.dirty.rebuild,
+            rebuild_reasons: self.dirty.rebuild_reasons,
             ..Default::default()
         };
         if p.global {
@@ -520,6 +521,7 @@ impl BufferedCtx {
             self.dirty = dirty;
             let units = resolved?;
             p.rebuild |= self.dirty.rebuild;
+            p.rebuild_reasons |= self.dirty.rebuild_reasons;
             p.work.ids_resolved = (units.len() - resolve.0) as u64;
             p.work.lookup_queries = self.work.lookup_queries - resolve.1;
             p.partial = self.dirty.partial.clone();
