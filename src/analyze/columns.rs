@@ -390,6 +390,7 @@ pub(crate) fn virtual_expansion(
     fn size(
         t: &TableInfo,
         c: usize,
+        family: Family,
         memo: &mut HashMap<usize, Option<usize>>,
         depth: usize,
     ) -> Option<usize> {
@@ -414,7 +415,7 @@ pub(crate) fn virtual_expansion(
                         };
                         if let Some(i) = name.and_then(|n| t.col_index(&n)) {
                             let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                            match nested.then(|| size(t, i, memo, depth + 1)) {
+                            match nested.then(|| size(t, i, family, memo, depth + 1)) {
                                 Some(Some(k)) => n = n.saturating_add(k),
                                 Some(None) => ok = false,
                                 None => n = n.saturating_add(1),
@@ -429,7 +430,7 @@ pub(crate) fn virtual_expansion(
         memo.insert(c, n);
         n
     }
-    if let Some(n) = size(t, c, &mut HashMap::new(), 0) {
+    if let Some(n) = size(t, c, family, &mut HashMap::new(), 0) {
         if n > VIRTUAL_BUDGET {
             return Err(format!(
                 "VIRTUAL generated column `{}`.`{}` expands to {n} base-column references (budget {VIRTUAL_BUDGET}): its nested VIRTUAL columns are copied per reference",
