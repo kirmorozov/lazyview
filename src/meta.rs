@@ -1361,17 +1361,45 @@ pub async fn load_state<'a>(
     }
 }
 
-/// The MySQL arm of [`load_state`]. Read by column (13 of them: one more than a row tuple takes).
-async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
-    let rows: Vec<mysql_async::Row> = conn
-        .query(
-            "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `mode`, \
-             `managed`, `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
-             CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR), \
-             CAST(`carry_indexes` AS CHAR) \
-             FROM `_lazyview_state`",
-        )
-        .await?;
+/// The state rows of one definition's current name.
+///
+/// `start_next` needs only the rows it looks up by `(name, target)`. Filtering on `name` uses the
+/// leftmost part of the table's primary key instead of scanning every definition; the caller still
+/// checks the row's `definition_id`, exactly as it did with the whole-table read. Startup keeps
+/// [`load_state`], which needs the other definitions' rows too.
+///
+/// Cost: one query per NON-routine build, never per binlog event; rows are this definition's
+/// current-name targets, read through the `(name, target)` primary-key prefix declared by
+/// `CREATE_STATE` (`src/meta.rs:265`).
+pub async fn load_state_for_definition<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    name: &str,
+) -> Result<HashMap<(String, String), StateRow>> {
+    match conn.into() {
+        MetaConn::Mysql(c) => load_state_mysql_where(c, Some(name)).await,
+        MetaConn::Postgres { client, schema } => {
+            postgres::load_state_for_definition(client, schema, name).await
+        }
+    }
+}
+
+const STATE_SELECT_MYSQL: &str =
+    "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `mode`, \
+     `managed`, `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
+     CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR), \
+     CAST(`carry_indexes` AS CHAR) \
+     FROM `_lazyview_state`";
+
+fn state_select_mysql(for_definition: bool) -> String {
+    let mut sql = STATE_SELECT_MYSQL.to_string();
+    if for_definition {
+        sql.push_str(" WHERE `name` = ?");
+    }
+    sql
+}
+
+/// Decode by column: thirteen values do not fit a mysql_async row tuple.
+fn map_state_rows(rows: Vec<mysql_async::Row>) -> Result<HashMap<(String, String), StateRow>> {
     fn col<T: FromValue>(r: &mut mysql_async::Row, i: usize) -> Result<T> {
         match r.take_opt::<T, usize>(i) {
             Some(Ok(v)) => Ok(v),
@@ -1398,6 +1426,23 @@ async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), S
             ))
         })
         .collect()
+}
+
+/// The MySQL arm of [`load_state`].
+async fn load_state_mysql(conn: &mut Conn) -> Result<HashMap<(String, String), StateRow>> {
+    load_state_mysql_where(conn, None).await
+}
+
+async fn load_state_mysql_where(
+    conn: &mut Conn,
+    name: Option<&str>,
+) -> Result<HashMap<(String, String), StateRow>> {
+    let sql = state_select_mysql(name.is_some());
+    let rows: Vec<mysql_async::Row> = match name {
+        Some(name) => conn.exec(sql.as_str(), (name,)).await?,
+        None => conn.query(sql.as_str()).await?,
+    };
+    map_state_rows(rows)
 }
 
 /// One `_lazyview_state` row as the engine sees it — the one mapping both families'
@@ -2664,6 +2709,21 @@ FROM "app"."_lazyview" d LEFT JOIN "app"."_lazyview_state" s ON s."definition_id
                 .iter()
                 .any(|(t, c, _)| *t == STATE && *c == "rebuild_served"),
             "rebuild_served must arrive as an additive migration"
+        );
+    }
+
+    #[test]
+    fn state_reads_keep_the_whole_read_and_narrow_by_name() {
+        let all = state_select_mysql(false);
+        let one = state_select_mysql(true);
+        assert!(
+            !all.contains(" WHERE "),
+            "startup must keep the whole read: {all}"
+        );
+        assert_eq!(
+            one,
+            format!("{all} WHERE `name` = ?"),
+            "the definition read must add only the primary-key name predicate: {one}"
         );
     }
 

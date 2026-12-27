@@ -269,6 +269,63 @@ async fn kill_and_recover(
     Ok(())
 }
 
+/// Kills the one-shot setup run only after it is observably parked in setup.
+///
+/// A seeded delay is not a safe kill point for `lazyview setup`: the command can finish and start
+/// its exit-time LLVM profile write before the delay ends. Hold the definitions table exclusively
+/// and wait for the child's own metadata-lock wait instead. The child cannot be exiting while it is
+/// blocked there, so SIGKILL is a real mid-setup crash and leaves no profile to corrupt. The lock is
+/// handed to `kill_and_recover`, which releases it after reaping the child and before the replacement
+/// starts.
+async fn kill_setup_and_recover(
+    ctx: &Ctx,
+    db: &Db,
+    table: &mut Table,
+    scn: &Scenario,
+    point: KillPoint,
+) -> Result<()> {
+    let mut hold = db.conn().await?;
+    exec(&mut hold, "SET SESSION lock_wait_timeout = 60").await?;
+    exec(&mut hold, "LOCK TABLES `_lazyview` WRITE").await?;
+    let e = match EngineProc::start_with(
+        ctx,
+        db,
+        &engine_env(&[("LAZYVIEW_TEST_SKIP_SETUP", "1")]),
+        &["setup"],
+    )
+    .await
+    {
+        Ok(e) => e,
+        Err(err) => {
+            recovery::release(hold).await;
+            return Err(err);
+        }
+    };
+    let waiting = format!(
+        "DB = '{}' AND STATE LIKE '%metadata lock%' AND INFO LIKE '%_lazyview%'",
+        db.name
+    );
+    let parked = wait_until(
+        "the setup run to wait on the definitions table",
+        T_STREAM,
+        || {
+            let (db, waiting) = (db, &waiting);
+            async move {
+                let mut watcher = db.conn().await?;
+                let ids = session_ids(&mut watcher, waiting).await?;
+                watcher.disconnect().await.ok();
+                Ok(!ids.is_empty())
+            }
+        },
+    )
+    .await;
+    if let Err(err) = parked {
+        recovery::release(hold).await;
+        return Err(err);
+    }
+    kill_and_recover(ctx, db, table, scn, point.name(), e, Some(hold)).await
+}
+
 // ---------------------------------------------------------------------------------------------
 // M1 — SIGKILL: the kernel's own kill. The sockets close, the servers see the drop, and the session
 // lock goes with the connection.
@@ -277,8 +334,9 @@ async fn kill_and_recover(
 /// Kills the real binary at seeded points across the whole lifecycle — startup, the setup and
 /// migration run, mid first build, mid catch-up, steady state, after a position save, with a swap
 /// pending and the target transaction open, and on a graceful stop — and measures what the next
-/// instance takes to come back. The two "any instant" points fire at a seeded wall-clock offset
-/// after the spawn, which is also the model of the OOM killer picking a process at random.
+/// instance takes to come back. The startup "any instant" point fires at a seeded wall-clock offset
+/// after the spawn, which is also the model of the OOM killer picking a process at random. The
+/// one-shot setup point is instead held at an observable metadata-lock wait before it is killed.
 #[test]
 fn m1_sigkill_at_seeded_kill_points() {
     scenario("rec_m1_kill", |ctx| async move {
@@ -303,13 +361,8 @@ fn m1_sigkill_at_seeded_kill_points() {
             // different way; every other point kills one engine against the schema as it stands.
             let mut e = match point {
                 KillPoint::Setup => {
-                    EngineProc::start_with(
-                        &ctx,
-                        &db,
-                        &engine_env(&[("LAZYVIEW_TEST_SKIP_SETUP", "1")]),
-                        &["setup"],
-                    )
-                    .await?
+                    kill_setup_and_recover(&ctx, &db, &mut table, &scn, point).await?;
+                    continue;
                 }
                 KillPoint::FirstBuild => {
                     let e = EngineProc::start(&ctx, &db, &engine_env(&[])).await?;
@@ -327,7 +380,7 @@ fn m1_sigkill_at_seeded_kill_points() {
                 }
                 _ => EngineProc::start(&ctx, &db, &engine_env(&[])).await?,
             };
-            if matches!(point, KillPoint::Startup | KillPoint::Setup) {
+            if point == KillPoint::Startup {
                 // "Killed -9 at any instant": a seeded offset after the spawn, no observable to
                 // wait for — the same shape as the OOM killer choosing the process at random.
                 tokio::time::sleep(Duration::from_millis(rng.below(2000) as u64)).await;

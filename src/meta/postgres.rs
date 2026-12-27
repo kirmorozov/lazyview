@@ -734,13 +734,43 @@ pub async fn load_state(
     client: &Client,
     schema: &str,
 ) -> Result<HashMap<(String, String), StateRow>> {
-    let sql = format!(
+    load_state_where(client, schema, None).await
+}
+
+/// The state rows of one definition's current name, using the `(name, target)` primary-key prefix.
+/// The build path checks `definition_id` on the returned row itself, just as it did after the
+/// whole-table read; startup continues to use [`load_state`].
+pub async fn load_state_for_definition(
+    client: &Client,
+    schema: &str,
+    name: &str,
+) -> Result<HashMap<(String, String), StateRow>> {
+    load_state_where(client, schema, Some(name)).await
+}
+
+fn state_select_sql(schema: &str, for_definition: bool) -> String {
+    let mut sql = format!(
         "SELECT \"name\", \"target\", \"definition_id\", \"definition_hash\", \"state\", \"managed\", \
          \"access\", \"rebuild_served\", \"pending_indexes\", \"failed_indexes\", \
          \"built_indexes\", \"carry_indexes\", \"mode\" FROM {}",
         qname(schema, STATE)
     );
-    let rows = client.query(&sql, &[]).await?;
+    if for_definition {
+        sql.push_str(" WHERE \"name\" = $1");
+    }
+    sql
+}
+
+async fn load_state_where(
+    client: &Client,
+    schema: &str,
+    name: Option<&str>,
+) -> Result<HashMap<(String, String), StateRow>> {
+    let sql = state_select_sql(schema, name.is_some());
+    let rows = match name {
+        Some(name) => client.query(&sql, &[&name]).await?,
+        None => client.query(&sql, &[]).await?,
+    };
     rows.iter()
         .map(|r| {
             Ok(state_row(
@@ -1334,6 +1364,28 @@ mod tests {
                 "a MySQL collation in PostgreSQL DDL: {text}"
             );
         }
+    }
+
+    /// PostgreSQL builds the same whole/narrow SQL pair as MySQL. The live twin test proves the
+    /// returned rows; this guard pins the rendered predicate and the key prefix it can use.
+    #[test]
+    fn pg_state_reads_keep_the_whole_read_and_narrow_by_name() {
+        let all = state_select_sql("app", false);
+        let one = state_select_sql("app", true);
+        assert!(
+            !all.contains(" WHERE "),
+            "startup must keep the whole read: {all}"
+        );
+        assert_eq!(
+            one,
+            format!("{all} WHERE \"name\" = $1"),
+            "the definition read must add only the primary-key name predicate: {one}"
+        );
+        assert!(one.contains("FROM \"app\".\"_lazyview_state\""), "{one}");
+        assert!(
+            create_state("app").contains("PRIMARY KEY (\"name\", \"target\")"),
+            "the narrowing predicate must use the state table's primary-key prefix"
+        );
     }
 
     /// The overview is a plain view: no `SQL SECURITY INVOKER`, no `CHECK`, no

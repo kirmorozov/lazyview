@@ -7,6 +7,7 @@ use crate::engine::connect::{server_identity, session_sql_mode, RoleConn, Source
 use crate::metrics::Metrics;
 use crate::mv::{self, Layout, Vanished};
 use crate::source::{self, mysql, Cursor, FenceReport, FenceState, Flavor, GtidState, SourceCaps};
+use crate::supervisor;
 use crate::target;
 use anyhow::{bail, Context, Result};
 use mysql_async::prelude::*;
@@ -198,9 +199,40 @@ impl SourceConnection {
     ) -> Result<mysql::CommitStep> {
         match self {
             SourceConnection::Mysql(c) => {
-                mysql::commit_order(c, at, instance_id, fallback, state, report, &mut || {
-                    metrics.beat()
-                })
+                // #1005: a lock conflict the server answered — a metadata lock held on the fence
+                // table answers the write with 1205 at `lock_wait_timeout` — ended the statement on
+                // a live connection, so it is repeated on this connection (`Policy::STATEMENTS`, an
+                // INFO line and `lock_conflicts_retried` when a retry wins it). What still comes
+                // back is the caller's, which never heals the session for an answered conflict
+                // (`supervisor::transient_conn`). The step itself is host-neutral
+                // (`mysql::commit_order`), so the repeat is here, where the metrics live.
+                // Cost: `Policy::STATEMENTS` allows three retries, hence at most four calls to
+                // `mysql::commit_order`. Each call issues at most five queries: four probe
+                // statements (variable, Aurora status, table existence, optional CREATE), then one
+                // commit; with the probe cached it is just the commit. A failed probe stops earlier
+                // and leaves its cache unset, so a lock-conflict retry probes again; the wrapper is
+                // at most 20 queries. The wrapper allocates at most one boxed future per try and one
+                // cause String per repeated lock conflict (replaced by the next one). The called
+                // fence path retains its fixed-size allocations: at most two SQL Strings for CREATE
+                // and two for the commit, one Position file String on success, one error-context
+                // String on a failed variable probe, and at most one fence-warning String on a
+                // ruled-out/error path. No retry walks or allocates a row- or event-sized collection.
+                let mut on = (c, at, instance_id, fallback, state, report, metrics);
+                supervisor::retrying_lock_conflicts(
+                    metrics,
+                    "writing the commit fence",
+                    supervisor::Policy::STATEMENTS,
+                    &mut on,
+                    |on| {
+                        Box::pin(async move {
+                            let (c, at, id, fallback, state, report, m) = on;
+                            mysql::commit_order(c, at, id, fallback, state, report, &mut || {
+                                m.beat()
+                            })
+                            .await
+                        })
+                    },
+                )
                 .await
             }
             SourceConnection::Postgres(_) => {

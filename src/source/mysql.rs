@@ -13,7 +13,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use mysql_async::binlog::events::{
     Event, FormatDescriptionEvent, GtidEvent, TableMapEvent, TransactionPayloadEvent,
 };
@@ -26,7 +26,7 @@ use mysql_async::Conn;
 use mysql_async::Value;
 
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo, TableRef};
-use crate::source::SourceCaps;
+use crate::source::{DecodeRefusal, DecodeRefusalKind, SourceCaps};
 
 /// The MySQL/Aurora commit-order fence. `src/fence.rs` is its own copy-set file; the MySQL
 /// family reaches it through these lines (Percona through here), so `fence.rs` has one
@@ -129,7 +129,7 @@ pub(crate) async fn gtid_wait_timeout(
     Ok(conn
         .exec_first(
             "SELECT WAIT_FOR_EXECUTED_GTID_SET(?, ?)",
-            (gtid.to_string(), ceil_s as i64),
+            (gtid, ceil_s as i64),
         )
         .await?)
 }
@@ -285,8 +285,10 @@ pub(crate) enum CommitStep {
 /// (Percona reaches it through here; per issue #57 it must never reach PostgreSQL). The caches
 /// ([`crate::source::FenceState`]) belong to the engine; the WARN texts name the caller's
 /// `fallback` wait, and a failed probe's error is handed back as it is (`probe_failed`) for the
-/// caller to word. `Err` is a transient connection failure (the caller heals and retries); a
-/// ruled-out fence caches why and answers [`CommitStep::RuledOut`].
+/// caller to word. `Err` is a transient failure: a lost connection (the caller heals and retries),
+/// or a lock conflict the server answered, which a held metadata lock on the fence table answers
+/// too (#1005: the caller repeats it on the same connection and never heals for it); a ruled-out
+/// fence caches why and answers [`CommitStep::RuledOut`].
 ///
 /// Cost (per fence attempt, i.e. per flush): one query (commit) with the probe cached, or four
 /// or five queries (probe / commit, including table creation when needed) on the first successful
@@ -594,7 +596,12 @@ fn xid_from_sql(s: &str) -> (String, &str) {
 /// XA_PREPARE_LOG_EVENT body (MySQL and MariaDB): one_phase u8, formatID u32, gtrid_length u32,
 /// bqual_length u32, gtrid + bqual. Returns `(one_phase, xid)`.
 pub(crate) fn xa_prepare_event(data: &[u8]) -> Result<(bool, String)> {
-    let bad = || anyhow!("malformed XA_PREPARE event ({} bytes)", data.len());
+    let bad = || {
+        DecodeRefusal::from_kind(
+            DecodeRefusalKind::MalformedXaPrepare { bytes: data.len() },
+            None,
+        )
+    };
     let u32_at = |i: usize| {
         data.get(i..i + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -725,12 +732,13 @@ pub(crate) fn decode_twin_bare(ev: &Event, tme: &TableMapEvent<'_>) -> Result<Op
 }
 
 fn twin_of(ev: &Event, tme: &TableMapEvent<'_>, bare: bool) -> Result<Option<DecodeTwin>> {
-    let Ok(n) = usize::try_from(tme.columns_count()) else {
-        bail!(
-            "the column count of {} does not fit this platform; its TIME(1)/TIME(2) columns \
-             cannot be decoded",
-            tme_name(tme)
-        );
+    let columns = tme.columns_count();
+    let Ok(n) = usize::try_from(columns) else {
+        return Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::ColumnCountTooLarge { columns },
+            None,
+        )
+        .into());
     };
     let cols: Vec<usize> = (0..n)
         .filter(|&i| {
@@ -743,11 +751,11 @@ fn twin_of(ev: &Event, tme: &TableMapEvent<'_>, bare: bool) -> Result<Option<Dec
     match decode_twin_body(ev, tme, &cols, bare) {
         Some(twin) => Ok(Some(DecodeTwin { tme: twin, cols })),
         None if cols.is_empty() => Ok(None),
-        None => bail!(
-            "cannot build the TIME(1)/TIME(2) decode twin of {}; negative values with a fraction \
-             would be misread",
-            tme_name(tme)
-        ),
+        None => Err(DecodeRefusal::from_kind(
+            DecodeRefusalKind::DecodeTwinUnavailable { columns: n },
+            None,
+        )
+        .into()),
     }
 }
 
@@ -1854,13 +1862,38 @@ pub(crate) fn render_set(set: &GtidSet) -> String {
 /// `GtidSet` invariant means there is no empty-entry skip or charge here: every visited entry has
 /// at least one real interval, including the dirty-save caller in `ExecutedRenders`.
 pub(super) fn render_set_counted(set: &GtidSet, work: &mut super::RenderWork) -> String {
+    render_set_counted_bounded(set, work, usize::MAX).expect("usize::MAX cannot be exceeded")
+}
+
+/// The same single walk as [`render_set_counted`], stopping before the output exceeds `limit`.
+/// `None` is the over-bound answer; the work counters describe only the visits already made.
+pub(super) fn render_set_counted_bounded(
+    set: &GtidSet,
+    work: &mut super::RenderWork,
+    limit: usize,
+) -> Option<String> {
     let mut out = String::new();
     for (sid, ivals) in set {
         debug_assert!(!ivals.is_empty(), "GtidSet values are non-empty");
         work.entries_rendered += 1;
         for (lo, hi) in ivals {
             work.tokens_rendered += 1;
-            if !out.is_empty() {
+            let separator = usize::from(!out.is_empty());
+            let token_len = sid
+                .len()
+                .checked_add(1)
+                .and_then(|n| n.checked_add(decimal_len(*lo)))
+                .and_then(|n| n.checked_add(if *hi > *lo { 1 + decimal_len(*hi) } else { 0 }))
+                .and_then(|n| n.checked_add(separator));
+            let Some(token_len) = token_len else {
+                work.bytes_rendered = out.len();
+                return None;
+            };
+            if out.len().checked_add(token_len).is_none_or(|n| n > limit) {
+                work.bytes_rendered = out.len();
+                return None;
+            }
+            if separator != 0 {
                 out.push(',');
             }
             out.push_str(sid);
@@ -1873,7 +1906,7 @@ pub(super) fn render_set_counted(set: &GtidSet, work: &mut super::RenderWork) ->
         }
     }
     work.bytes_rendered = out.len();
-    out
+    Some(out)
 }
 
 pub(crate) fn decimal_len(mut n: u64) -> usize {
