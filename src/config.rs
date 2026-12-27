@@ -1849,7 +1849,9 @@ mod tests {
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", |m| m.build_hold_bytes),
             ("LAZYVIEW_TEST_LAG_HOLD_BYTES", |m| m.lag_hold_bytes),
             ("LAZYVIEW_TEST_LAG_TARGET_BYTES", |m| m.lag_target_bytes),
-            ("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", |m| m.lag_build_hold_bytes),
+            ("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", |m| {
+                m.lag_build_hold_bytes
+            }),
             ("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", |m| m.cascade_hold_bytes),
             ("LAZYVIEW_TEST_XA_HOLD_BYTES", |m| m.xa_hold_bytes),
         ]
