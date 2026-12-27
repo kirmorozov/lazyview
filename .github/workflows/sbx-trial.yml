@@ -214,9 +214,6 @@ jobs:
           set -u; nproc; free -m; df -h . | tail -n 1
           grep -m1 "model name" /proc/cpuinfo || true
           docker version --format "docker {{.Server.Version}}"; docker compose version
-          # zstd missing (the runner image has none): a shim pipes the stream through a tiny alpine container; tar stays on the host
-          if ! command -v zstd > /dev/null && sudo -n true 2>/dev/null; then sudo -n apt-get update -qq && sudo -n apt-get install -y -qq zstd > /dev/null && echo "zstd: installed with apt"; fi
-          if ! command -v zstd > /dev/null; then mkdir -p "$RUNNER_TEMP/bin"; printf '%s\n' '#!/bin/sh' 'exec docker run --rm -i alpine:3.21 sh -c "apk add -q --no-cache zstd >/dev/null 2>&1 && exec zstd \"\$@\"" sh "$@"' > "$RUNNER_TEMP/bin/zstd"; chmod +x "$RUNNER_TEMP/bin/zstd"; echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; export PATH="$RUNNER_TEMP/bin:$PATH"; echo "zstd: container shim"; fi
           miss=""; for t in zstd jq curl openssl git tar timeout awk sed; do command -v "$t" > /dev/null || miss="$miss $t"; done
           [ -z "$miss" ] || { echo "::error::runner is missing:$miss (the job needs them)"; exit 1; }
           zstd --version; jq --version; openssl version; git --version
@@ -227,16 +224,15 @@ jobs:
             echo "H	$t	avail_mib=$a" >> "$1"; docker stats --no-stream --format "C	$t	{{.Name}}	{{.MemUsage}}" >> "$1" 2>/dev/null; sleep 5; done' _ "$f" > /dev/null 2>&1 &
           echo "recording to $f"
       - name: local artifact cache lookup (trial)
-        # owner 2026-12-27: the runner keeps its Docker data, not its files - the package lives in a docker volume
+        # owner 2026-12-27: a plain directory on the persistent runner, keyed by the producing run id, with its sha256
         id: lcache
         run: |
-          key="test-bins-${{ env.BINS_RUN_ID }}"; hit=false; mkdir -p ci-bins-tar
-          if docker run --rm -v lv-artifact-cache:/c alpine:3.21 test -s "/c/$key/test-bins.tar.zst"; then
-            t0=$(date +%s); docker run --rm -v lv-artifact-cache:/c alpine:3.21 cat "/c/$key/test-bins.tar.zst" > ci-bins-tar/test-bins.tar.zst
-            want=$(docker run --rm -v lv-artifact-cache:/c alpine:3.21 cat "/c/$key/sha256")
-            got=$(sha256sum ci-bins-tar/test-bins.tar.zst | cut -d" " -f1)
-            if [ "$want" = "$got" ]; then hit=true; echo "cache HIT $key in $(( $(date +%s) - t0 )) s"; else echo "cache copy corrupt, downloading"; rm -f ci-bins-tar/test-bins.tar.zst; fi
-          else echo "cache MISS $key"; fi
+          d="${RUNNER_TOOL_CACHE:?}/lv-artifact-cache/${BINS_RUN_ID:?}"; hit=false; mkdir -p ci-bins-tar
+          if [ -s "$d/test-bins.tar.zst" ] && [ -s "$d/sha256" ]; then
+            t0=$(date +%s); cp "$d/test-bins.tar.zst" ci-bins-tar/test-bins.tar.zst
+            want=$(cat "$d/sha256"); got=$(sha256sum ci-bins-tar/test-bins.tar.zst | cut -d" " -f1)
+            if [ "$want" = "$got" ]; then hit=true; echo "cache HIT $d in $(( $(date +%s) - t0 )) s"; else echo "cache copy in $d does not match its sha256: downloading"; rm -f ci-bins-tar/test-bins.tar.zst; fi
+          else echo "cache MISS $d"; fi
           echo "hit=$hit" >> "$GITHUB_OUTPUT"
       - name: get the test binaries (built once by build-tests)
         # #448/#532: this download stays bounded with ONE retry below, and the bound sits
@@ -274,10 +270,11 @@ jobs:
       - name: local artifact cache store (trial)
         if: steps.lcache.outputs.hit != 'true'
         run: |
-          key="test-bins-${{ env.BINS_RUN_ID }}"; f=ci-bins-tar/test-bins.tar.zst; [ -s "$f" ] || exit 0
-          sum=$(sha256sum "$f" | cut -d" " -f1)
-          docker run --rm -i -v lv-artifact-cache:/c alpine:3.21 sh -c "find /c -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + ; mkdir -p /c/$key && cat > /c/$key/test-bins.tar.zst.new && mv /c/$key/test-bins.tar.zst.new /c/$key/test-bins.tar.zst && echo $sum > /c/$key/sha256" < "$f"
-          echo "cached $key ($(du -m "$f" | cut -f1) MiB)"
+          c="${RUNNER_TOOL_CACHE:?}/lv-artifact-cache"; d="$c/${BINS_RUN_ID:?}"; f=ci-bins-tar/test-bins.tar.zst; [ -s "$f" ] || exit 0
+          mkdir -p "$c"; find "$c" -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} +   # prune entries older than 1 day
+          mkdir -p "$d"; cp "$f" "$d/test-bins.tar.zst.new" && mv "$d/test-bins.tar.zst.new" "$d/test-bins.tar.zst"
+          sha256sum "$f" | cut -d" " -f1 > "$d/sha256.new" && mv "$d/sha256.new" "$d/sha256"
+          echo "cached $d ($(du -m "$f" | cut -f1) MiB)"
       - name: check the test binaries artifact
         # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
         # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
