@@ -15,6 +15,10 @@ use crate::metrics::Metrics;
 use crate::mv::{Layout, MvCol, Upsert, WriteOpts};
 use crate::supervisor::{Timeout, CONNECT_TIMEOUT};
 
+/// One bounded batch of materialized units. The target hands each batch to the caller and drops
+/// its driver rows before asking for the next one; no whole result is returned to the caller.
+pub(crate) type MaterializedSink<'a> = dyn FnMut(UnitSet) -> Result<()> + Send + 'a;
+
 pub(crate) mod decls;
 pub mod mysql;
 pub mod postgres;
@@ -545,20 +549,30 @@ impl Conn {
 
     /// The lookup paths' read of a materialized table (M-02's fourth arm): `SELECT DISTINCT`
     /// over the layout's unit columns, filtered by [`MvFilter`], as the values `crate::mv`
-    /// compares. Dispatched once per statement; each family renders its own SQL, so the MySQL
-    /// quoting of a plan's own predicate never reaches a PostgreSQL target. The driver result is
-    /// consumed as a stream and folded directly into the lookup's `UnitSet`: no driver-row or
-    /// row-vector collection is retained. One statement per chunk of the lookup, never per row.
+    /// compares. Each family renders its own SQL, so the MySQL quoting of a plan's own predicate
+    /// never reaches a PostgreSQL target. The target hands at most `batch` units to `sink` at a
+    /// time and returns the number of driver rows answered; `metrics` counts the statements it
+    /// actually answered. Neither family retains a whole result for the caller.
+    #[allow(clippy::too_many_arguments)] // read_materialized: the batch, metrics and sink are its explicit inputs.
     pub(crate) async fn read_materialized(
         &mut self,
         schema: &str,
         table: &str,
         layout: &Layout,
         filter: MvFilter<'_>,
-    ) -> Result<UnitSet> {
+        batch: usize,
+        metrics: &Metrics,
+        sink: &mut MaterializedSink<'_>,
+    ) -> Result<usize> {
         match self {
-            Conn::Mysql(c) => mysql::read_materialized(c, schema, table, layout, filter).await,
-            Conn::Postgres(c) => c.read_materialized(schema, table, layout, filter).await,
+            Conn::Mysql(c) => {
+                mysql::read_materialized(c, schema, table, layout, filter, batch, metrics, sink)
+                    .await
+            }
+            Conn::Postgres(c) => {
+                c.read_materialized(schema, table, layout, filter, batch, metrics, sink)
+                    .await
+            }
         }
     }
 

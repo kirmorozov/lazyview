@@ -623,6 +623,114 @@ impl DirtyTotals {
     }
 }
 
+/// Why an incremental view owes a whole-view rebuild.
+///
+/// The boolean `ViewDirty::rebuild` remains the fast path used by the refresh and floor code. This
+/// sidecar records the cause without changing that decision: it is a small bit set, so marking or
+/// merging a reason is O(1), and a buffer can retain more than one cause when events coalesce.
+/// There is no lookup-overflow variant on this revision: lookup bounds are answered by chunking,
+/// and no production setter turns one into `ViewDirty::rebuild`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RebuildReason {
+    CascadingForeignKey,
+    UnreadableImage,
+    DerivationFailure,
+    CascadeLayout,
+    CascadeCacheDistrust,
+    UntracedChange,
+    BlindCascadeRoute,
+    ShapeStaleReplacement,
+    CoreUnknown,
+    XaRowBudget,
+    XaTableDrop,
+    InFlightReplan,
+    InFlightHandoff,
+    BuildFailure,
+    SwapLockWait,
+    LagHandback,
+    DefinitionChange,
+    SourceSchemaChange,
+    UpstreamReplaced,
+    OperatorRequest,
+    FullModeCadence,
+    Startup,
+    BinlogIncident,
+    BinlogPurged,
+    ViewTableLost,
+    IndexRebuild,
+    PlanRetry,
+    /// Defensive compatibility for a legacy direct boolean write. Production setters use
+    /// [`ViewDirty::mark_rebuild`], so this is an alarm rather than a silently guessed cause.
+    Unknown,
+}
+
+impl RebuildReason {
+    pub const ALL: [RebuildReason; 28] = [
+        RebuildReason::CascadingForeignKey,
+        RebuildReason::UnreadableImage,
+        RebuildReason::DerivationFailure,
+        RebuildReason::CascadeLayout,
+        RebuildReason::CascadeCacheDistrust,
+        RebuildReason::UntracedChange,
+        RebuildReason::BlindCascadeRoute,
+        RebuildReason::ShapeStaleReplacement,
+        RebuildReason::CoreUnknown,
+        RebuildReason::XaRowBudget,
+        RebuildReason::XaTableDrop,
+        RebuildReason::InFlightReplan,
+        RebuildReason::InFlightHandoff,
+        RebuildReason::BuildFailure,
+        RebuildReason::SwapLockWait,
+        RebuildReason::LagHandback,
+        RebuildReason::DefinitionChange,
+        RebuildReason::SourceSchemaChange,
+        RebuildReason::UpstreamReplaced,
+        RebuildReason::OperatorRequest,
+        RebuildReason::FullModeCadence,
+        RebuildReason::Startup,
+        RebuildReason::BinlogIncident,
+        RebuildReason::BinlogPurged,
+        RebuildReason::ViewTableLost,
+        RebuildReason::IndexRebuild,
+        RebuildReason::PlanRetry,
+        RebuildReason::Unknown,
+    ];
+
+    /// Stable label used by logs, `/stats`, and Prometheus reason labels.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RebuildReason::CascadingForeignKey => "cascading-foreign-key",
+            RebuildReason::UnreadableImage => "unreadable-image",
+            RebuildReason::DerivationFailure => "derivation-failure",
+            RebuildReason::CascadeLayout => "cascade-layout",
+            RebuildReason::CascadeCacheDistrust => "cascade-cache-distrust",
+            RebuildReason::UntracedChange => "untraced-change",
+            RebuildReason::BlindCascadeRoute => "blind-cascade-route",
+            RebuildReason::ShapeStaleReplacement => "shape-stale-replacement",
+            RebuildReason::CoreUnknown => "core-unknown",
+            RebuildReason::XaRowBudget => "xa-row-budget",
+            RebuildReason::XaTableDrop => "xa-table-drop",
+            RebuildReason::InFlightReplan => "in-flight-replan",
+            RebuildReason::InFlightHandoff => "in-flight-handoff",
+            RebuildReason::BuildFailure => "build-failure",
+            RebuildReason::SwapLockWait => "swap-lock-wait",
+            RebuildReason::LagHandback => "lag-handback",
+            RebuildReason::DefinitionChange => "definition-change",
+            RebuildReason::SourceSchemaChange => "source-schema-change",
+            RebuildReason::UpstreamReplaced => "upstream-replaced",
+            RebuildReason::OperatorRequest => "operator-request",
+            RebuildReason::FullModeCadence => "full-mode-cadence",
+            RebuildReason::Startup => "startup",
+            RebuildReason::BinlogIncident => "binlog-incident",
+            RebuildReason::BinlogPurged => "binlog-purged",
+            RebuildReason::ViewTableLost => "view-table-lost",
+            RebuildReason::IndexRebuild => "index-rebuild",
+            RebuildReason::PlanRetry => "plan-retry",
+            RebuildReason::Unknown => "unknown",
+        }
+    }
+}
+
 /// Test-only count of entries visited by the counted dirty-buffer mutation helpers. The full
 /// recounts used by debug assertions deliberately do not call this counter.
 #[cfg(test)]
@@ -639,6 +747,54 @@ pub(crate) mod dirty_work {
 
     pub(crate) fn take() -> u64 {
         VISITED.with(|v| v.replace(0))
+    }
+}
+
+impl std::fmt::Display for RebuildReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A constant-size set of [`RebuildReason`] values.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RebuildReasons(u64);
+
+impl RebuildReasons {
+    pub const fn one(reason: RebuildReason) -> Self {
+        Self(1_u64 << reason as u8)
+    }
+
+    pub fn insert(&mut self, reason: RebuildReason) {
+        self.0 |= 1_u64 << reason as u8;
+    }
+
+    pub fn contains(self, reason: RebuildReason) -> bool {
+        self.0 & (1_u64 << reason as u8) != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = RebuildReason> {
+        RebuildReason::ALL
+            .into_iter()
+            .filter(move |reason| self.contains(*reason))
+    }
+
+    /// Formatting is done only when a build is started, never on the row hot path.
+    pub fn labels(self) -> String {
+        self.iter()
+            .map(|reason| reason.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+impl std::ops::BitOrAssign for RebuildReasons {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
     }
 }
 
@@ -681,8 +837,11 @@ pub struct ViewDirty {
     pub gap_mark_all: u64,
     /// Full views: rebuild needed. Global views: recompute the single row.
     pub all: bool,
-    /// Incremental views: affected units unknown (cascading FK); rebuild in the background.
+    /// Incremental views: affected units unknown; rebuild in the background.
     pub rebuild: bool,
+    /// The typed causes of `rebuild`. Kept beside the boolean so existing fast-path checks stay
+    /// unchanged; [`Self::mark_rebuild`] is the only production way to set the boolean.
+    pub rebuild_reasons: RebuildReasons,
     /// Marks counted for the view's statistics (stays with the buffer on [`Self::take`], not
     /// carried by [`Self::merge`]; folded and reset once per flush).
     pub tally: Tally,
@@ -774,6 +933,41 @@ impl ViewDirty {
         // All branches are empty at construction; this only links their running totals to the root.
         out.rebalance();
         out
+    }
+
+    /// Marks an incremental whole-view rebuild and records its cause.
+    ///
+    /// Cost (guard R3): O(1) at every call site — one boolean store and one shift/bit-OR in the
+    /// fixed `u64` sidecar. `RebuildReason` is a Copy enum, so passing it allocates nothing; the
+    /// marking itself issues no query and walks no collection. The enclosing feed's row/key work
+    /// and its plan-time collection bounds are stated at that site, not hidden in this helper.
+    #[inline]
+    pub fn mark_rebuild(&mut self, reason: RebuildReason) {
+        self.rebuild = true;
+        self.rebuild_reasons.insert(reason);
+    }
+
+    /// Carries an already-owed rebuild without inventing a new cause. This is used when a round
+    /// cannot start its build yet or when a build hands its debt to the next version.
+    #[inline]
+    pub fn inherit_rebuild(&mut self, other: &ViewDirty) {
+        if other.rebuild {
+            self.rebuild = true;
+            self.rebuild_reasons |= other.reasons_for_build();
+        }
+    }
+
+    /// Reasons to report for a build. A legacy boolean with no sidecar is explicitly `unknown`,
+    /// never silently relabelled as a row-level cause. A buffer with no rebuild owes no reason,
+    /// even if an older propagation path left a sidecar behind.
+    pub fn reasons_for_build(&self) -> RebuildReasons {
+        if !self.rebuild {
+            RebuildReasons::default()
+        } else if self.rebuild_reasons.is_empty() {
+            RebuildReasons::one(RebuildReason::Unknown)
+        } else {
+            self.rebuild_reasons
+        }
     }
 
     /// Clones at most `limit` keyed entries, leaving the rest of the source untouched. UNION lag
@@ -1551,6 +1745,7 @@ impl ViewDirty {
         extend_set(&mut self.name_pending, other.name_pending);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
+        self.rebuild_reasons |= other.rebuild_reasons;
         self.tally.merge_round(&other.tally);
         if !other.branches.is_empty() {
             self.ensure_branches(other.branches.len());
@@ -1613,10 +1808,12 @@ impl ViewDirty {
     /// detached, and a branch's parent aggregate is adjusted without a later recursive walk.
     pub(crate) fn take_and_clear(&mut self) -> ViewDirty {
         let rebuild = self.rebuild;
+        let rebuild_reasons = self.rebuild_reasons;
         let rest = self.take();
         self.images = Vec::new();
         self.all = false;
         self.rebuild = rebuild;
+        self.rebuild_reasons = rebuild_reasons;
         self.tally = Default::default();
         self.cache = Default::default();
         self.cache_bytes = Default::default();
@@ -2234,7 +2431,11 @@ fn underivable(plan: &ViewPlan, table: &str, dirty: &mut ViewDirty) -> Fed {
             "a row image left out a column the view reads that cannot be computed from the columns it carries (issue #7; a table altered under a live view): rebuilding the view from the source until it is planned again"
         );
     });
-    dirty.rebuild = true;
+    // Cost (guard R3): one throttled-WARN check and O(1) reason marking (a Copy enum plus one
+    // u64 bit OR). The marking allocates nothing, issues no query, and walks no collection; WARN
+    // formatting, when due, is the existing log path. The caller's image/column work is bounded by
+    // the plan's columns and the current row, not by the number of buffered keys.
+    dirty.mark_rebuild(RebuildReason::DerivationFailure);
     Fed::Recorded
 }
 
@@ -2440,7 +2641,11 @@ pub(crate) fn feed_cascade_with_image(
         if c.map.is_some() {
             return feed_mapped_cascade(plan, c, ci, action, dirty, b, after, image);
         }
-        dirty.rebuild = true;
+        // Cost (guard R3): the enclosing key/action checks are bounded by the plan's parent key
+        // and pinned-value lists and the current old/new row. This arm adds only O(1) reason
+        // marking (Copy enum + u64 bit OR): zero allocation, zero queries, and no collection walk
+        // for the fixed-size sidecar; child/unit refresh work is deferred to flush.
+        dirty.mark_rebuild(RebuildReason::CascadingForeignKey);
         return Fed::Recorded;
     };
     // The children's FK after the change is NULL (SET NULL, or an update the action does not
@@ -2564,7 +2769,11 @@ fn feed_derived_cascade(
         // new uses until the whole-view refresh lands: path-to-green step 1c, the owner's rule).
         partial_parent_image(&plan.name, &c.parent.name);
         dirty.short_image();
-        dirty.rebuild = true;
+        // Cost (guard R3): beyond the existing short-image/WARN path, this arm adds O(1) reason
+        // marking (Copy enum + u64 bit OR), with no allocation, query, or collection walk for the
+        // sidecar. The enclosing per-parent-event bounds above cover the plan-fixed key, pinned,
+        // and partial lists and the old/new row keys; refresh SQL remains deferred to flush.
+        dirty.mark_rebuild(RebuildReason::UnreadableImage);
         return Fed::Recorded;
     }
     if let (Readable::NoSlot, Some(m)) = (worst, image) {
@@ -2667,7 +2876,11 @@ fn feed_mapped_cascade(
         if worst == Readable::Short {
             partial_parent_image(&plan.name, &c.parent.name);
             dirty.short_image();
-            dirty.rebuild = true;
+            // Cost (guard R3): the existing short-image/distrust updates plus O(1) reason marking
+            // (Copy enum + u64 bit OR) are the only added work here: the reason allocates nothing,
+            // issues no query, and walks no collection. The enclosing cost note above bounds the
+            // cache/gap/row work by the plan route and current parent/kept rows; SQL is deferred.
+            dirty.mark_rebuild(RebuildReason::UnreadableImage);
             return Fed::Recorded;
         }
         // C-01 (#7): a parent key the layout has no slot for (a STORED key column). The map is
@@ -2768,7 +2981,11 @@ fn feed_mapped_cascade(
     // cache says, so the view is rebuilt (the streamed answer, as on main; the marks and
     // expansions above stand). Rebuilding seeds the cache again, which heals the distrust.
     if distrust {
-        dirty.rebuild = true;
+        // Cost (guard R3): after the bounded cache/expand work described above, this arm adds one
+        // Copy-enum pass and one u64 bit OR. The reason sidecar allocates nothing, queries nothing,
+        // and walks no collection; cache/row collections remain bounded by the plan route and the
+        // current parent/kept rows, with refresh SQL deferred to flush.
+        dirty.mark_rebuild(RebuildReason::CascadeCacheDistrust);
         return Fed::Recorded;
     }
     // The budget-gap answer of the note above, in the one routine `drain`'s replay runs too
@@ -3436,7 +3653,12 @@ fn expand(
             // rebuild is both the answer and that seeding (as on main; see the derived-cascade
             // site for why `mark_all` is closed to new uses until step 1c).
             dirty.cache.distrust = true;
-            dirty.rebuild = true;
+            // Cost (guard R3): per incomplete kept row, the existing warning/short-image path plus
+            // O(1) reason marking (Copy enum + u64 bit OR); the reason allocates nothing, issues
+            // no query, and walks no collection. `expand` is bounded by its input rows and the
+            // plan's replay routes; complete-row replay allocations are per returned row, and SQL
+            // is deferred to flush.
+            dirty.mark_rebuild(RebuildReason::UnreadableImage);
             fed = Fed::Recorded;
             continue;
         }
@@ -3513,7 +3735,11 @@ pub(crate) fn feed_map_with_image(
         incomplete_cascade_row(&plan.name, &c.child.1);
         dirty.short_image();
         dirty.cache.distrust = true;
-        dirty.rebuild = true;
+        // Cost (guard R3): this arm adds the existing short-image/distrust updates and O(1) reason
+        // marking (Copy enum + u64 bit OR), with no allocation, query, or collection walk for the
+        // sidecar. The enclosing per-child-row-side work is bounded by `m.key`, `c.child_cols`, and
+        // `m.cols` (plan-fixed); kept-row allocations are described above and no SQL is issued here.
+        dirty.mark_rebuild(RebuildReason::UnreadableImage);
         return Fed::Recorded;
     }
     // C-01 (#7): the layout's own facts — a needed column it has no slot for, the same for every
@@ -3534,7 +3760,10 @@ pub(crate) fn feed_map_with_image(
             .chain(m.key.iter())
             .any(|&k| im.slot_of(k).is_none())
         {
-            dirty.rebuild = true;
+            // Cost (guard R3): the preceding slot check walks only the plan-fixed `c.child_cols`
+            // and `m.key` lists. This arm adds O(1) reason marking (Copy enum + u64 bit OR), with
+            // zero allocation, zero queries, and no collection walk for the fixed-size sidecar.
+            dirty.mark_rebuild(RebuildReason::CascadeLayout);
             return Fed::Recorded;
         }
         // A stored column the map replays that this layout leaves out (a STORED generated
@@ -3546,7 +3775,11 @@ pub(crate) fn feed_map_with_image(
         if m.cols.iter().any(|&k| im.slot_of(k).is_none()) {
             incomplete_cascade_row(&plan.name, &c.child.1);
             dirty.cache.distrust = true;
-            dirty.rebuild = true;
+            // Cost (guard R3): the preceding slot check walks only the plan-fixed `m.cols` list;
+            // the existing warning/distrust path is unchanged. The reason marking is O(1) (Copy
+            // enum + u64 bit OR), allocates nothing, issues no query, and walks no collection;
+            // the enclosing child-row work remains bounded by the plan's map columns.
+            dirty.mark_rebuild(RebuildReason::CascadeLayout);
             return Fed::Recorded;
         }
     }

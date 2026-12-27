@@ -675,16 +675,25 @@ pub(crate) fn layout_matches<C: ColumnInfo>(layout: &Layout, existing: &[C]) -> 
 
 /// The lookup paths' read of the materialized table (the MySQL arm of
 /// [`crate::target::Conn::read_materialized`]): the unit columns of the rows a chunk of keys (or
-/// a pinned cascade child's presence column) selects. One statement per chunk of a lookup, never
-/// per row. The open result set is consumed row by row and folded into the returned `UnitSet`;
-/// neither a driver-row vector nor a second row-vector output is retained.
+/// a pinned cascade child's presence column) selects. The open result set is the cursor, as in
+/// [`crate::mv::fill`]: rows are filled into one batch of at most `batch` and handed to `sink`,
+/// so neither the driver answer nor an output vector grows to the whole DISTINCT result. One
+/// cursor statement answers the read; `metrics` counts that statement once.
+///
+/// Cost per batch: no new statement, at most `per` driver rows and at most `per` units in the
+/// batch; the allocations are the current row, its key and the batch set. `per` is the existing
+/// `query_chunk` bound clamped to the filter parameter budget.
+#[allow(clippy::too_many_arguments)] // read_materialized: the batch, metrics and sink are its explicit inputs.
 pub(crate) async fn read_materialized(
     conn: &mut Conn,
     schema: &str,
     table: &str,
     layout: &Layout,
     filter: MvFilter<'_>,
-) -> Result<UnitSet> {
+    batch: usize,
+    metrics: &crate::metrics::Metrics,
+    sink: &mut crate::target::MaterializedSink<'_>,
+) -> Result<usize> {
     let list = layout.unit_cols().join(", ");
     let (f, params) = match filter {
         MvFilter::Keys { chunk, cols } => {
@@ -698,14 +707,33 @@ pub(crate) async fn read_materialized(
         q(schema),
         q(table)
     );
-    let mut rows = conn.exec_iter(sql, params).await?;
-    let mut out = UnitSet::default();
+    let per = crate::mv::chunk_limit(layout.unit_pos.len(), batch).max(1);
+    let mut res = conn.exec_iter(sql, params).await?;
+    crate::metrics::Metrics::add(&metrics.mv_queries, 1);
     // `Row::unwrap` as `crate::mv::read_old` does: a row of a `SELECT DISTINCT` of the layout's
-    // own columns has no value that fails to convert.
-    while let Some(r) = rows.next().await? {
-        crate::target::insert_materialized_row(&mut out, r.unwrap());
+    // own columns has no value that fails to convert. Count rows separately from the set: a
+    // duplicate key must not make a batch read past its row bound.
+    let mut buf = UnitSet::default();
+    let mut buffered_rows = 0usize;
+    let mut total = 0usize;
+    let mut done = false;
+    while !done {
+        while buffered_rows < per {
+            let Some(r) = res.next().await? else {
+                done = true;
+                break;
+            };
+            crate::target::insert_materialized_row(&mut buf, r.unwrap());
+            buffered_rows += 1;
+        }
+        if buffered_rows != 0 {
+            total += buffered_rows;
+            sink(buf)?;
+            buf = UnitSet::default();
+            buffered_rows = 0;
+        }
     }
-    Ok(out)
+    Ok(total)
 }
 
 /// Creates the shadow table with an ownership marker (see [`crate::target::marker`]) as the

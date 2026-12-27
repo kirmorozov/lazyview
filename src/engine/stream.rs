@@ -1,6 +1,6 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, RebuildReason, ViewDirty,
 };
 pub(super) use crate::accumulate::{INT_KEY_BYTES, KEY_BYTES};
 use crate::analyze::ViewPlan;
@@ -1495,7 +1495,7 @@ impl Engine {
                 self.set_pending = true;
                 let ids: Vec<u64> = self.slots.iter().map(|s| s.def_id).collect();
                 for id in ids {
-                    self.schedule_replan(id, false, false);
+                    self.schedule_replan(id, false, false, RebuildReason::BinlogPurged);
                 }
                 Ok(())
             }
@@ -2196,7 +2196,12 @@ impl Engine {
                             && !self.replan.contains_key(&id)
                         {
                             warn!(table = %key.1, "table definition differs from the view's plan; re-planning");
-                            self.schedule_replan(id, true, false);
+                            self.schedule_replan(
+                                id,
+                                true,
+                                false,
+                                RebuildReason::SourceSchemaChange,
+                            );
                         }
                         if self.dedup.replacing(id) {
                             let prefix = self.core_hold_prefix(id);
@@ -2222,7 +2227,14 @@ impl Engine {
                                         .and_then(|sl| sl.live.as_mut())
                                         .filter(|l| !l.frozen)
                                     {
-                                        l.dirty.rebuild = true;
+                                        // Cost (guard R3): the enclosing TABLE_MAP path has its
+                                        // cached/current-column check (at most one catalog query on
+                                        // a miss), an O(V) plan-time slot search, and prefix checks
+                                        // bounded by the registered plan lists. This arm adds O(1)
+                                        // reason marking (Copy enum + u64 bit OR), with no allocation,
+                                        // query, or collection walk for the sidecar; at most one
+                                        // Position clone is made when `since` is first set.
+                                        l.dirty.mark_rebuild(RebuildReason::ShapeStaleReplacement);
                                         if l.since.is_none() {
                                             let b = self.boundary.to_position();
                                             l.since = Some(b);
@@ -2260,7 +2272,15 @@ impl Engine {
                                             .and_then(|sl| sl.live.as_mut())
                                             .filter(|l| !l.frozen)
                                         {
-                                            l.dirty.rebuild = true;
+                                            // Cost (guard R3): the enclosing TABLE_MAP path has its
+                                            // cached/current-column check (at most one catalog query
+                                            // on a miss), an O(V) plan-time slot search, and prefix
+                                            // checks bounded by the registered plan lists. This arm
+                                            // adds O(1) reason marking (Copy enum + u64 bit OR), with
+                                            // no allocation, query, or collection walk for the sidecar;
+                                            // at most one Position clone is made when `since` is set.
+                                            l.dirty
+                                                .mark_rebuild(RebuildReason::ShapeStaleReplacement);
                                             if l.since.is_none() {
                                                 let b = self.boundary.to_position();
                                                 l.since = Some(b);
@@ -3423,8 +3443,10 @@ impl Engine {
     /// views reading that table (O(routes of this table)). The slice is the `TableRef` entry of
     /// `Engine::routes`, rebuilt in `routes.rs` when definitions or plans change; it contains no
     /// views on other tables. Each `Any` route does one version lookup and, for a UNION, at most one
-    /// branch-buffer grow per analyzer branch. No row collection is walked or allocated here;
-    /// `first_dirty` reads the clock only while it is unset.
+    /// branch-buffer grow per analyzer branch. Ordinary incremental routes use O(1) reason marking
+    /// (Copy enum + u64 bit OR). No row collection is walked or allocated here; `first_dirty` reads
+    /// the clock only while it is unset. `since.clone()` allocates only when that version has no
+    /// position yet, at most one Position per visited route; no SQL is issued here.
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
         for (_, r) in route_scan(route) {
             if r.kind != RouteKind::Any {
@@ -3439,7 +3461,10 @@ impl Engine {
                         d.branch_mut(b, bp.aliases.len()).all = true;
                     }
                 } else if plan.is_incremental() {
-                    d.rebuild = true;
+                    // Cost (guard R3): this site is O(1) for the reason itself (Copy enum + u64
+                    // bit OR), with zero allocation, query, or collection walk; the route/position
+                    // bounds in the function cost note apply unchanged.
+                    d.mark_rebuild(RebuildReason::UntracedChange);
                 } else {
                     d.all = true;
                 }
@@ -3458,7 +3483,10 @@ impl Engine {
     /// lookup and one feed per (row, route). The slice is the `TableRef` entry of `Engine::routes`,
     /// rebuilt in `routes.rs` when definitions or plans change; views on other tables are not in it.
     /// No source-row-sized vector is built. Dirty-set growth is limited to the branches actually
-    /// fed, and each feed's key insertion is counted at its mutation site.
+    /// fed, and each feed's key insertion is counted at its mutation site. Feed-specific work and
+    /// row/key allocations are bounded by the accumulate cost notes. No SQL query is issued here;
+    /// a position clone allocates only when a version first records a change, and no scheduled-replan
+    /// or other buffered collection is walked by this wrapper.
     pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         route: &[RouteT],
@@ -3505,7 +3533,11 @@ impl Engine {
                         if !blind[ri] {
                             feed_cascade_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            dirty.rebuild = true;
+                            // Cost (guard R3): the blind branch adds O(1) reason marking (Copy
+                            // enum + u64 bit OR), with zero allocation, query, or collection walk
+                            // for the sidecar. The enclosing route/row bounds above and the one
+                            // Position clone when first recorded apply unchanged.
+                            dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         }
@@ -3514,7 +3546,11 @@ impl Engine {
                         if !blind[ri] {
                             feed_map_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            dirty.rebuild = true;
+                            // Cost (guard R3): the blind branch adds O(1) reason marking (Copy
+                            // enum + u64 bit OR), with zero allocation, query, or collection walk
+                            // for the sidecar. The enclosing route/row bounds above and the one
+                            // Position clone when first recorded apply unchanged.
+                            dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         }
@@ -3977,6 +4013,12 @@ impl Engine {
     /// `RouteT` fan-out of live Dedup-route versions (same per-row work, no image kept). `origin`: the replay
     /// position of rows kept until now (an XA transaction's, at its XA COMMIT); `count`: no `RouteT` counted
     /// them in `rows_seen`.
+    ///
+    /// Cost (guard R3): per row, one core `row`/`row_at` call and one counter increment; the core's
+    /// own row/kept collections are bounded by its target plan and pending-row budget, not by this
+    /// wrapper. `core_events` runs once per feed call over the events that core produced, with O(1)
+    /// definition/slot lookups per Unknown event and the reason marking below. No SQL query is
+    /// issued by `feed_core` itself, and no scheduled-replan collection is walked.
     pub(super) fn feed_core<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         s: &crate::dedup::Source,
@@ -4087,6 +4129,12 @@ impl Engine {
     /// be reported yet: no cascade plan reaches the core (D-6T-cascades), the host's
     /// `CoreEvent::CascadeGap` handling lives in `tmp/out/lvs-step6/6t/cg-core-partial.patch`
     /// until cascade-gap-core moves map cascades onto the core.
+    ///
+    /// Cost (guard R3): once per feed call, one pass over the core's event list. Each Unknown event
+    /// does O(1) definition/slot lookups and at most one String clone for its log name; the changed
+    /// reason marking is O(1) (Copy enum + u64 bit OR), with no allocation, query, or collection
+    /// walk for the sidecar. The event bound is the core events produced by that feed, not the
+    /// number of scheduled re-plans.
     pub(super) fn core_events(&mut self) {
         for ev in self.dedup.core.events() {
             // lazyview does not stage XA in the core (F7); other events have no host action.
@@ -4107,7 +4155,10 @@ impl Engine {
                     continue;
                 };
                 if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
-                    l.dirty.rebuild = true;
+                    // Cost (guard R3): this site is O(1) for the reason itself (Copy enum + u64
+                    // bit OR), with zero allocation, query, or collection walk; the Unknown-event
+                    // lookup/name bounds in the function cost note apply unchanged.
+                    l.dirty.mark_rebuild(RebuildReason::CoreUnknown);
                     if l.since.is_none() {
                         let b = self.boundary.to_position();
                         l.since = Some(b);

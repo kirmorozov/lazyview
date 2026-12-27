@@ -1,5 +1,5 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
-use crate::accumulate::{KeySet, UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
@@ -197,7 +197,7 @@ impl Engine {
         // The retry the view is left waiting for. Nothing else re-plans an errored view until its
         // definition changes, so without this the caught panic would have traded an outage for a view
         // frozen in `error` for the rest of the run.
-        self.schedule_replan(def_id, frozen, true);
+        self.schedule_replan(def_id, frozen, true, RebuildReason::BuildFailure);
     }
 
     /// Shows (`Some`) or clears (`None`) the error of a live view whose refreshes keep failing, in
@@ -339,7 +339,7 @@ impl Engine {
         // (`Catch::since`): `n.since` is only the position of what arrived while it ran.
         if n.buffering {
             n.task.abort();
-            n.dirty.rebuild = true;
+            n.dirty.mark_rebuild(RebuildReason::BuildFailure);
             if let Some(c) = n.catch.take() {
                 lower_since(&mut n.since, c.since);
             }
@@ -412,7 +412,7 @@ impl Engine {
         } else {
             self.slot_error(i, &e).await;
         }
-        self.schedule_replan(def_id, frozen, true);
+        self.schedule_replan(def_id, frozen, true, RebuildReason::BuildFailure);
     }
 
     pub(super) async fn refresh_live(&mut self, i: usize) {
@@ -674,7 +674,9 @@ impl Engine {
                     l.behind.remove(t.as_str());
                     owe_excluded_target(l, t, &debt, &since, now);
                 }
-                self.start_next(i, plan, name, all, BuildKind::Replace)
+                let mut reasons = RebuildReasons::one(RebuildReason::FullModeCadence);
+                reasons |= dirty.reasons_for_build();
+                self.start_next(i, plan, name, all, BuildKind::Replace, reasons)
                     .await;
             } else {
                 // Not due yet: stay stale until the next refresh slot (see flush_deadline).
@@ -1154,11 +1156,13 @@ impl Engine {
                     return;
                 };
                 if dirty.rebuild {
+                    let rebuild_reasons = dirty.reasons_for_build();
                     let live_since = l.since.clone();
                     if s.next.is_some() {
-                        hand_rebuild_to_build(s, live_since);
+                        hand_rebuild_to_build(s, live_since, rebuild_reasons);
                     } else if full_due && !replan_pending {
-                        debug!(view = %name, "affected rows unknown (cascading FK / overflow); rebuilding online");
+                        let reason = rebuild_reasons.labels();
+                        debug!(view = %name, reason = %reason, "affected rows unknown; rebuilding online");
                         // #214 (target isolation): the targets this round excludes are not
                         // written by the rebuild either — handed the whole list, every attempt
                         // paid the black-holed target's connect timeout until the build failed
@@ -1176,7 +1180,7 @@ impl Engine {
                             // Nothing to write to and no one to read the current rows from: the
                             // flag stays, and the slot waits for the lagging targets' retry time
                             // rather than rebuilding once per round of the loop.
-                            l.dirty.rebuild = true;
+                            l.dirty.inherit_rebuild(&dirty);
                             self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
                         } else {
                             // #391: what this rebuild re-derives is not knowable per key, so a
@@ -1216,11 +1220,18 @@ impl Engine {
                             // in (it starts at the boundary, past the change, so its swap releases
                             // the pin): the in-flight arm's rule ([`hand_rebuild_to_build`], #507).
                             stale_from(&mut self.slots[i].stale_since, live_since);
-                            self.start_next(i, plan, name, all, BuildKind::Replace)
-                                .await;
+                            self.start_next(
+                                i,
+                                plan,
+                                name,
+                                all,
+                                BuildKind::Replace,
+                                rebuild_reasons,
+                            )
+                            .await;
                         }
                     } else {
-                        l.dirty.rebuild = true;
+                        l.dirty.inherit_rebuild(&dirty);
                     }
                 }
                 // `Version::since` is the replay position of the **oldest change the live version
@@ -1722,6 +1733,7 @@ impl Engine {
                     .or_insert_with(|| batch.clone());
             }
         }
+        let rebuild_reasons = dirty.rebuild_reasons;
         let looked_up = if plan.branch.is_some() && !failed.is_empty() {
             // Keep the branch's original buffer when an incremental target failed. Chunks after
             // the failed one were skipped for that target; leaving them in the live branch buffer
@@ -1729,7 +1741,7 @@ impl Engine {
             // itself remains exactly the failed batch. No whole-branch clone is needed.
             ViewDirty::default()
         } else {
-            take_looked_up(dirty, rebuild)
+            take_looked_up(dirty, rebuild, rebuild_reasons)
         };
         Ok(Refreshed {
             units,
@@ -1778,6 +1790,7 @@ impl Engine {
             global: matches!(plan.mode, Mode::Global),
             rebuild: dirty.rebuild,
             branch: plan.branch.is_some(),
+            rebuild_reasons: dirty.rebuild_reasons,
             ..Default::default()
         };
         if p.global {
@@ -1801,6 +1814,7 @@ impl Engine {
             );
             self.derive_pending(plan, dirty).await?;
             p.rebuild |= dirty.rebuild;
+            p.rebuild_reasons |= dirty.rebuild_reasons;
             let mut units = dirty.units.clone();
             // The targets the lookups read (#393): see the same lines in `refresh`.
             self.forget_unread(table);
@@ -2302,6 +2316,7 @@ pub(super) fn finish_refresh(
         // buffer clears with it (a failed target is retried as a whole refresh by
         // `retry_lag`); a pending rebuild survives, as on the unit path.
         dirty.reset_after_whole_refresh(p.rebuild);
+        dirty.rebuild_reasons = p.rebuild_reasons;
         return Ok(Refreshed {
             units: UnitSet::default(),
             partial: Vec::new(),
@@ -2316,7 +2331,7 @@ pub(super) fn finish_refresh(
         // were skipped after this target failed. The target's own debt is still only its batch.
         ViewDirty::default()
     } else {
-        take_looked_up(dirty, p.rebuild)
+        take_looked_up(dirty, p.rebuild, p.rebuild_reasons)
     };
     Ok(Refreshed {
         units: p.units.unwrap_or_default(),
@@ -2333,11 +2348,21 @@ pub(super) fn finish_refresh(
 
 /// Empties `dirty` once its refresh is through (a pending rebuild stays) and returns the keys the
 /// refresh looked up in the materialized rows: they move, nothing is copied.
-fn take_looked_up(dirty: &mut ViewDirty, rebuild: bool) -> ViewDirty {
+fn take_looked_up(
+    dirty: &mut ViewDirty,
+    rebuild: bool,
+    rebuild_reasons: RebuildReasons,
+) -> ViewDirty {
     let n = dirty.images.len();
+    let rebuild_reasons = if rebuild && rebuild_reasons.is_empty() {
+        RebuildReasons::one(RebuildReason::Unknown)
+    } else {
+        rebuild_reasons
+    };
     let done = dirty.take_and_clear();
     dirty.images = vec![KeySet::default(); n];
     dirty.rebuild = rebuild;
+    dirty.rebuild_reasons = rebuild_reasons;
     let mut looked_up = ViewDirty {
         images: done.images,
         marks: done.marks,

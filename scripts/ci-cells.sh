@@ -20,6 +20,8 @@
 #   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT and
 #                                               LABELS in the environment and the PR's files on stdin
 #   scripts/ci-cells.sh --binaries RUN          the suites a cell shard runs (RUN: a b c d excl chaos)
+#   scripts/ci-cells.sh --bin-groups            the test-binary archives build-tests packs: "<group>\t<suites>"
+#                                               (one per job group; each job downloads test-bins-<group>)
 #   scripts/ci-cells.sh --skips                 the cells' --skip args: the tests another job runs
 #   scripts/ci-cells.sh --explain [BASE HEAD]   units -> check names -> test binaries -> flavors, per event;
 #                                               with a diff, how each of its paths routes
@@ -1275,6 +1277,33 @@ binaries() { # run -> suites
   esac
 }
 cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl) $(binaries own) $(binaries d)"; }
+
+# ---- the test-binary archives: one per job group, test-bins-<group> (scripts/ci-pack-bins.sh) -------
+# The integration cells group by run (SHARDS); every other job's suites are its own ci-run-binaries.sh lines.
+CELL_RUNS="a b c d excl chaos"
+ARCHIVE_JOBS="unit golden-plans integration-multi integration-pg integration-pg-multi integration-pgsrc soak-pr"
+cell_archive() { # run -> the suites the integration cells of that run exec
+  case $1 in
+    a|b|c|excl) binaries "$1";;
+    d) echo "$(binaries d) $(binaries own) $(binaries excl)";;   # + own (ddl, indexes), exclusive (matrix.exclusive)
+    chaos) echo "$(binaries chaos) chaos_recovery";;   # + the step "recovery kills (chaos_recovery)"
+    *) die "cell_archive: unknown run '$1' ($CELL_RUNS)";;
+  esac
+}
+job_archive() { # job id [invocations()] -> the suites its steps exec from the artifact
+  case $1 in
+    golden-plans) echo lib;;   # reads the lib manifest line itself
+    *) awk -F'\t' -v j="$1" '$1 == j && $7 == "run" { print $2 }' <<<"${2:-$(invocations)}" | sort -u | tr '\n' ' ' | sed 's/ $//';;
+  esac
+}
+bin_groups() { # "<group>\t<suite> <suite>...", one line per archive build-tests packs
+  local r j inv
+  inv=$(invocations)
+  for r in $CELL_RUNS; do
+    printf 'integration-%s\t%s\n' "$r" "$(cell_archive "$r" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  done
+  for j in $ARCHIVE_JOBS; do printf '%s\t%s\n' "$j" "$(job_archive "$j" "$inv")"; done
+}
 skips() { # the filters of the cells' suites that another job or family cannot run
   local cs; cs=" $(cell_suites) "
   legs | while read -r b t u; do
@@ -1514,7 +1543,7 @@ invocations() { # [FORCED_ID FORCED_FILE] -- one extra file read as ONE step of 
         if (tok == "--exact") { exact = 1; continue }
         if (tok ~ /^-/) continue
         filt = filt (filt == "" ? "" : " ") tok }
-      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\t%s\n", id, bins[k], exact, filt, skip, (lbl != "" ? lbl : stp) }
+      for (k = 1; k <= nb; k++) printf "%s\t%s\t%d\t%s\t%s\t%s\t%s\n", id, bins[k], exact, filt, skip, (lbl != "" ? lbl : stp), mode }
     FNR == 1 { j = 0; id = ""; cont = 0; stp = FILENAME }   # each file starts outside jobs; a script IS one step
     FNR == 1 && forced_file != "" && FILENAME == forced_file { id = forced_id; next }
     /^jobs:/ { j = 1; next }
@@ -2438,6 +2467,44 @@ src/totally_new_module.rs                 | full                                
     || err "$nl's soak job does not forward the box COERCED ('long_soak: \${{ inputs.long_soak == true }}') to $SOAK_YML: the bare \${{ inputs.long_soak }} is null on the schedule, and GitHub then refuses the whole call, so the nightly runs no soak at all (#327, #717)"
   grep -qE '^      long_soak:$' <<<"$on_block" \
     || err "$nl declares no long_soak workflow_dispatch input: $SOAK_YML's box would have nothing to forward, and the legs would be unreachable from a branch"
+  # 12. one upload per archive and none for all; each job downloads its own; every cell run and every
+  #     suite an integration step runs has an archive; with the manifest, every archived suite is built.
+  local bg bgn bgs bdl bup bj bn binv bcell
+  bg=$(bin_groups)
+  bdl=$(awk '/^jobs:/ { j = 1; next }
+    j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { id = $1; sub(/:$/, "", id); next }
+    j && /^[[:space:]]+name:[[:space:]]+test-bins/ { n = $0; sub(/^[[:space:]]+name:[[:space:]]+/, "", n); sub(/[[:space:]]+$/, "", n); print id "\t" n }
+    j && /with: \{name: test-bins/ { n = $0; sub(/.*with: \{name: /, "", n); sub(/,.*/, "", n); print id "\t" n }' "$CI_YML" | sort -u)
+  bup=$(awk -F'\t' '$1 == "build-tests" { print $2 }' <<<"$bdl")
+  while IFS=$'\t' read -r bgn bgs; do
+    [ -n "$bgs" ] || err "the archive test-bins-$bgn holds no suite: --bin-groups names a group whose steps exec nothing from the artifact (drop the group, or its job lost its ci-run-binaries.sh lines)"
+    grep -qxF "test-bins-$bgn" <<<"$bup" || err "build-tests uploads no test-bins-$bgn: its job would wait on an artifact that never comes (one upload-artifact step per archive of --bin-groups)"
+    case $bgn in
+      integration-*) grep -qxF 'integration	test-bins-integration-${{ matrix.run }}' <<<"$bdl" \
+        || err "the integration cells do not download test-bins-integration-\${{ matrix.run }}: the archives of the cells are per run";;
+      *) grep -qxF "$bgn	test-bins-$bgn" <<<"$bdl" || err "job $bgn does not download test-bins-$bgn, its own archive (or it is no job of $CI_YML any more: drop it from ARCHIVE_JOBS)";;
+    esac
+  done <<<"$bg"
+  while IFS=$'\t' read -r bj bn; do
+    [ -n "$bj" ] && [ "$bj" != build-tests ] || continue
+    case $bj in
+      integration) [ "$bn" = 'test-bins-integration-${{ matrix.run }}' ] || err "the integration cells download '$bn': their archive is test-bins-integration-\${{ matrix.run }}";;
+      *) [ "$bn" = "test-bins-$bj" ] && grep -q "^$bj	" <<<"$bg" || err "job $bj downloads '$bn': a job downloads only its own archive, test-bins-<job id>, and its id is in ARCHIVE_JOBS";;
+    esac
+  done <<<"$bdl"
+  grep -qxF test-bins <<<"$bup" && err "build-tests still uploads the one archive for every job (test-bins): each job downloads its own test-bins-<group>"
+  for r in $(cells_json full | grep -oE '"run":"[^"]*"' | cut -d'"' -f4 | sort -u); do
+    case " $CELL_RUNS " in *" $r "*) ;; *) err "the cells have run '$r', which has no archive (CELL_RUNS / cell_archive)";; esac
+  done
+  bcell=" $(awk -F'\t' '$1 ~ /^integration-/ { print $2 }' <<<"$bg" | tr '\n' ' ') "
+  for binv in $(invocations | awk -F'\t' '$1 == "integration" && $7 == "run" { print $2 }' | sort -u); do
+    case $bcell in *" $binv "*) ;; *) err "an integration step runs suite $binv, which no cells' archive holds (cell_archive): that step would refuse it";; esac
+  done
+  if [ -n "$manifest" ] && [ -f "$manifest" ]; then
+    for binv in $(cut -f2 <<<"$bg" | tr ' ' '\n' | grep . | sort -u); do
+      cut -f1 "$manifest" | grep -qxF "$binv" || err "an archive names suite $binv, which the build does not have ($manifest)"
+    done
+  fi
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }
@@ -2452,6 +2519,7 @@ case ${1:-} in
   --required) [ $# -eq 3 ] || die "usage: --required BASE HEAD"; required "$2" "$3";;
   --scope) scope;;
   --binaries) [ $# -eq 2 ] || die "usage: --binaries RUN"; binaries "$2";;
+  --bin-groups) bin_groups;;
   --skips) skips;;
   --explain) shift; explain "$@";;
   --self-test) shift; self_test "$@";;
