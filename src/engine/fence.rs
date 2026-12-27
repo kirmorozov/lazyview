@@ -825,9 +825,21 @@ impl Engine {
                             // on that dead session: the next operation can return SourceLost through
                             // `?`, ending the stream before it drains the build report. Heal through
                             // the existing bounded reconnect path and let the next stream turn take
-                            // the queued report. The successful fence path is unchanged; this costs
-                            // one connection-loss classification and, only on failure, one existing
-                            // heal attempt.
+                            // the queued report. The successful fence path is unchanged. On this
+                            // failure path, one heal_src call either honors the existing backoff hold
+                            // or makes one connect_source_role attempt. The MySQL arm reaches
+                            // connect_source -> target::init_session -> retrying_mut with
+                            // Policy::STATEMENTS: at most four tries under the outer CONNECT_TIMEOUT,
+                            // each with one sql-mode read and the fixed isolation/mode/lock-wait
+                            // statements (the mode SET is conditional); the PostgreSQL arm keeps its
+                            // existing bounded connect. Setup allocates fixed statement strings and
+                            // boxed retry futures, plus a vector for the server's sql_mode flags (M).
+                            // With a read role, the optional guard is one variable read plus at most
+                            // two fixed SETs, the writer ping is one query, and a failed ping can add
+                            // one further bounded connect_source; RoleConn's existing probe bound
+                            // applies. No step walks workload data: failed-fence cost is O(D+Q+M),
+                            // where D is error-chain depth, Q is those fixed queries and tries, and
+                            // M is the sql_mode flag count. The hot binlog path remains O(1) per event.
                             self.heal_src().await;
                             return Ok(false);
                         }
