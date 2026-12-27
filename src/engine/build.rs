@@ -1,7 +1,7 @@
 //! builds and swaps: start the next version, fill its shadow, decide its budget, rename it in.
 use crate::accumulate::{self, KeySet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
-use crate::binlog::{self, Position};
+use crate::binlog::Position;
 use crate::cascade;
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
@@ -135,11 +135,19 @@ impl Engine {
             });
         let read_check = self.slots[idx].read_check_for(!partial && !routine);
         // Side tables (`<name>__lv_new` / `__lv_old`) are only ever ours if a state row of this
-        // definition exists for that name and target; the table itself if we created it.
+        // definition exists for that name and target; the table itself if we created it. The read
+        // uses the name's primary-key prefix; the row's definition_id is still checked below, so a
+        // stale row cannot make a foreign side table ours.
+        // Cost: one query per NON-routine build, never per event; rows are this definition's
+        // current-name targets through the `(name, target)` primary-key prefix (`src/meta.rs:265`).
         let state = if routine {
             HashMap::new()
         } else {
-            match self.meta.run(async |c| meta::load_state(c).await).await {
+            match self
+                .meta
+                .run(async |c| meta::load_state_for_definition(c, name.as_str()).await)
+                .await
+            {
                 Ok(rows) => rows,
                 Err(e) if self.meta.is_postgres() => {
                     self.slot_error(idx, &e).await;
@@ -217,7 +225,7 @@ impl Engine {
         // had consumed at spawn, before the seed and the one big SELECT, on the read
         // connection; the probe DDL runs on a writer session of its own. `None` ⇒ today:
         // one connection, no wait.
-        // The *wait* text, not the set text ([`Engine::executed_wait_text`]): this string is
+        // The *wait* text, not the set text ([`Engine::executed_wait_text_owned`]): this string is
         // handed to the server as the argument of its timed wait, and on MariaDB the set form a
         // cursor carries is the interval grammar (`0-33511-1-9`), which its
         // `MASTER_GTID_WAIT` answers `ERROR 1941: Could not parse GTID list` — every build of a
@@ -226,10 +234,15 @@ impl Engine {
         // grammars spell the same.
         // `ask` is this run's own read-role answer, asked before the render: a run with no read
         // endpoint builds no barrier at all below, so it renders no text for it either.
-        let rb_target = self
-            .executed_wait_text(self.read_role.is_some())
-            .or_else(|| self.last_gtid.clone())
-            .filter(|t| !t.is_empty());
+        let rb_target = match self.executed_wait_text_owned(self.read_role.is_some()) {
+            Ok(target) => target
+                .or_else(|| self.last_gtid.clone())
+                .filter(|t| !t.is_empty()),
+            Err(e) => {
+                self.slot_error(idx, &anyhow!(e)).await;
+                return;
+            }
+        };
         let rb = self.read_role.as_ref().map(|rr| ReadBarrier {
             target: rb_target,
             ceil_s: rr.ceil_s(),
@@ -266,6 +279,7 @@ impl Engine {
             rb,
             self.leader_state.clone(),
             self.cfg.source_family,
+            self.said.clone(),
             read_check,
             test_read_check_misread,
         ));
@@ -1059,7 +1073,7 @@ impl Engine {
             let rest = std::mem::take(&mut b.rest);
             let rest_since = if rest.is_empty() { None } else { handed };
             if let Some(e) = b.err.take() {
-                if binlog::is_transient(&e) {
+                if supervisor::transient_conn(&e) {
                     self.heal_src().await;
                 }
                 n.dirty.merge(rest);
@@ -1159,14 +1173,24 @@ impl Engine {
             n.targets.retain(|x| *x != t);
             if n.partial || !n.targets.is_empty() || n.swapped.contains(&t) {
                 let plan = n.plan.clone();
-                // A maintained Full-mode target that failed the build lags (its own
-                // whole-view refresh catches it up) instead of becoming a `Down` target
-                // that `retry_down` rebuilds onto through the fault (#214).
-                if !self.lag_after_build_fail(i, &t, &plan) {
+                if target::is_key_refused(&e) {
+                    // #570, #945: what is missing is the operator's to give; never retried.
+                    self.target_refused(i, &n.name, &t, Some(&plan), &e).await;
+                } else if !self.lag_after_build_fail(i, &t, &plan) {
+                    // A maintained Full-mode target that failed the build lags (its own
+                    // whole-view refresh catches it up) instead of becoming a `Down` target
+                    // that `retry_down` rebuilds onto through the fault (#214).
                     self.target_down(i, &n.name, &t, Some(&plan), &e).await;
                 }
             }
-            first_err.get_or_insert(e);
+            // The view's error is a refusal only when every target refused (#570, #945): any
+            // other failure keeps the retry it always had.
+            if first_err
+                .as_ref()
+                .is_none_or(|f| target::is_key_refused(f) && !target::is_key_refused(&e))
+            {
+                first_err = Some(e);
+            }
         }
         if n.targets.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to build on"));
@@ -1257,7 +1281,7 @@ impl Engine {
                     }
                 }
                 Err(e) => {
-                    if binlog::is_transient(&e) {
+                    if supervisor::transient_conn(&e) {
                         self.heal_src().await;
                     }
                     n.dirty.merge(dirty);
@@ -2672,6 +2696,42 @@ fn refuse_postgres_at_build(source_family: crate::dialect::Family) -> Result<()>
     Ok(())
 }
 
+/// The start of the WARN a view whose table gets no primary key earns ([`build_task`]); the soak's
+/// WARN rule expects it (`tests/common/soakcheck.rs`, `EXPECTED_WARNS`).
+pub(crate) const NO_KEY_WARN: &str = "the view's table gets no primary key";
+
+/// What this engine has already said of the lines it owes once per view, never once per build
+/// (owner ruling of 2026-12-22): the no-key WARN ([`note_no_key`]) and a target's
+/// [`target::KeyRefused`] ERROR. The engine's own set, not a static: a process runs one engine, so
+/// this is once per process, and a process that embeds more than one engine (the test harness runs
+/// each as a thread) still hears each of them say it. One insert into a small set per build of such
+/// a view, never on the event path.
+#[derive(Clone, Default)]
+pub(super) struct Said(Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>);
+
+impl Said {
+    /// Whether the line `key` names is said here for the first time.
+    fn first_time(&self, key: String) -> bool {
+        self.0
+            .lock()
+            .map(|mut said| said.insert(key))
+            .unwrap_or(true)
+    }
+}
+
+/// Owner ruling of 2026-12-22 (#570, #945): a view whose table gets no primary key — none derived
+/// from its source keys, GROUP BY or DISTINCT, none declared — is told so, on every target and
+/// whatever the target requires, once per view per process: where its layout is first known, by
+/// the build ([`build_task`]) or by the resume that reads it (`Engine::try_resume`).
+pub(super) fn note_no_key(said: &Said, name: &str, layout: &Layout) {
+    if !target::has_primary_key(layout) && said.first_time(format!("no-key\0{name}")) {
+        warn!(view = %name, "{NO_KEY_WARN}: lazyview cannot derive one from the view and the \
+            view declares none. Give it one: {}. A target that requires a primary key gets the \
+            server's generated invisible one for the table where the server has it, and refuses \
+            the view where it has not", target::HOW_TO_KEY);
+    }
+}
+
 /// The server's reading of a definition (`reading`, [`mv::server_reading`]) against the
 /// analyzer's ([`crate::analyzer::validate`]): the same base tables and as many output columns.
 /// A misread would build a silently wrong view, so a difference refuses the definition
@@ -2744,6 +2804,7 @@ pub(super) async fn build_task(
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
     source_family: crate::dialect::Family,
+    said: Said,
     read_check: Option<Arc<ReadCheck>>,
     test_read_check_misread: bool,
 ) {
@@ -2853,6 +2914,7 @@ pub(super) async fn build_task(
             None => (None, None),
         };
         layout.decl_pk = decl_pk;
+        note_no_key(&said, &name, &layout);
         if let Some(r) = pk_refused {
             for s in &targets {
                 refused.push((s.target.clone(), r.clone()));
@@ -3181,7 +3243,13 @@ pub(super) async fn build_task(
         Err(e) => warn!(view = %name, "build failed: {e:#}"),
         Ok(b) => {
             for (t, e) in &b.failed {
-                warn!(view = %name, target = %t, "build failed on this target: {e:#}");
+                if !target::is_key_refused(e) {
+                    warn!(view = %name, target = %t, "build failed on this target: {e:#}");
+                } else if said.first_time(format!("key-refused\0{name}\0{t}")) {
+                    // The refusal's one line (#570, #945): the engine does not try it again
+                    // ([`Engine::next_failed`], [`Engine::target_refused`]).
+                    error!(view = %name, target = %t, "{e:#}");
+                }
             }
         }
     }
@@ -3209,6 +3277,23 @@ pub(super) mod tests {
     use crate::engine::lag::*;
     use crate::engine::slots::tests::*;
     use crate::engine::*;
+
+    #[test]
+    fn non_routine_build_uses_the_definition_state_read() {
+        let src = include_str!("build.rs");
+        let shipped = src
+            .split("\n#[cfg(test)]")
+            .next()
+            .expect("the build module before its tests");
+        assert!(
+            shipped.contains("meta::load_state_for_definition(c, name.as_str())"),
+            "the non-routine build must use the per-definition state read"
+        );
+        assert!(
+            !shipped.contains("meta::load_state(c)"),
+            "the non-routine build must not read every state row"
+        );
+    }
 
     /// The PostgreSQL source's named refusal at the MySQL family's build (the posture S3a set at
     /// the fence): the refusal fires on the family alone, names where this family's first build

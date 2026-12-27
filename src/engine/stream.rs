@@ -996,9 +996,10 @@ impl Engine {
                             if source::is_undecodable(&e) {
                                 // A-02, the owner's ruling: an event the decoder cannot map is a
                                 // bug and the process exits rather than skip it, so this line is
-                                // the whole record the operator needs — kind, table and position
-                                // are in the message (`source::Undecodable`'s own words) — and the
-                                // restart loop is what the alert of the observability plan reads.
+                                // the whole record the operator needs — kind, table, position and
+                                // typed metadata, plus lazyview's own refusal reason and remediation
+                                // when it has one — and the restart loop is what the alert of the
+                                // observability plan reads.
                                 Metrics::add(&self.metrics.events_undecodable, 1);
                                 error!("binlog reader: {e:#}");
                             } else {
@@ -1169,7 +1170,8 @@ impl Engine {
                         stuck_streak = stuck_streak.saturating_add(1);
                     } else {
                         // Named once per position: another round at the same place says nothing
-                        // new, and the counter is what grows. The decoder's own words ride along:
+                        // new, and the counter is what grows. Typed event metadata and, when
+                        // lazyview authored the refusal, its reason and remediation ride along:
                         // the position alone does not tell an operator what to do, and what the
                         // refused event says (a server switch to turn off, a build to replace) is
                         // said once here instead of once per round of the backoff. `read_to` keeps
@@ -3038,11 +3040,10 @@ impl Engine {
     /// No vector rebuild or key allocation; only a vacant key allocates, apart from capacity growth
     /// (ruling 6).
     pub(super) fn consume_gtid(&mut self, g: &str) {
-        if source::merge_gtid(self.flavor, &mut self.executed, g) {
-            // The set grew: both render caches are stale (flags only — the render itself waits for
-            // a save or a fence to ask, never the event path; see [`ExecutedRenders`]).
-            self.executed_renders.changed();
-        }
+        // The set grows and both render caches go stale (flags only — the render itself waits for
+        // a save or a fence to ask, never the event path; see [`ExecutedRenders::merge`]).
+        self.executed_renders
+            .merge(self.flavor, &mut self.executed, g);
     }
 
     /// C-01 (#7): a rows event whose image cannot be read at all (its width matches no
