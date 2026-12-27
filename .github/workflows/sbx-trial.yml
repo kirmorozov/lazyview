@@ -92,8 +92,11 @@ jobs:
       - name: runner preflight (trial)
         run: |
           set -u; nproc; free -m; df -h . | tail -n 1
-          docker version --format "docker {{.Server.Version}}"; docker compose version; zstd --version
           grep -m1 "model name" /proc/cpuinfo || true
+          docker version --format "docker {{.Server.Version}}"; docker compose version
+          miss=""; for t in zstd jq curl openssl git tar timeout awk sed; do command -v "$t" > /dev/null || miss="$miss $t"; done
+          [ -z "$miss" ] || { echo "::error::runner is missing:$miss (the job needs them)"; exit 1; }
+          zstd --version; jq --version; openssl version; git --version
       - name: memory recorder (trial)
         run: |
           f="$RUNNER_TEMP/mem.tsv"; : > "$f"
