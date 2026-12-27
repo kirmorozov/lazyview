@@ -485,16 +485,18 @@ fn register_time_unit_args(
 ) {
     let name = function_name(function);
     for_each_function_arg(function, |index, expr| {
+        if crate::dialect::argument_kind(family, &name, index)
+            != Some(crate::dialect::ArgumentKind::TimeUnit)
+        {
+            return;
+        }
         let is_keyword = match expr {
             Expr::Identifier(id) if id.quote_style.is_none() => {
                 crate::dialect::is_time_unit(family, &ident_name(id))
             }
             _ => false,
         };
-        if is_keyword
-            && crate::dialect::argument_kind(family, &name, index)
-                == Some(crate::dialect::ArgumentKind::TimeUnit)
-        {
+        if is_keyword {
             keywords.push(expr as *const Expr);
         }
     });
