@@ -2223,9 +2223,7 @@ async fn src_blackhole_mid_build_read(
         FAULT_BUDGET,
         || {
             let log = &log;
-            async move {
-                Ok(log_lines_about(log, view, "build report: sending") > reported_before)
-            }
+            async move { Ok(log_lines_about(log, view, "build report: sending") > reported_before) }
         },
     )
     .await?;
