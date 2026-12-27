@@ -616,10 +616,7 @@ fn the_rebuild_rules_set_covers_what_the_engine_treats_as_affected() {
 /// refresh reason lives in whichever concern reports it, so the test below reads all of them: the
 /// text is the same `engine` had as one file, only split.
 fn engine_text() -> String {
-    let root = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/engine/mod.rs"))
-        .parent()
-        .expect("`src/engine/mod.rs` is the module root of `engine`")
-        .to_path_buf();
+    let root = repo_dir().join("src/engine");
     let mut files: Vec<_> = std::fs::read_dir(&root)
         .unwrap_or_else(|e| {
             panic!(
