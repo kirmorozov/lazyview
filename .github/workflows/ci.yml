@@ -1651,7 +1651,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-unit
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448/#532: ONE bounded retry of the whole download after the first attempt failed
@@ -1663,33 +1663,17 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-unit
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
+      - name: unpack the test binaries
+        # One archive per job group (scripts/ci-pack-bins.sh, owner 2026-12-27): it holds exactly the
+        # suites this job runs, their manifest lines and the engine. No per-binary check here any more:
+        # download-artifact verifies the archive's SHA-256 digest, tar fails on a broken archive, and
+        # scripts/ci-run-binaries.sh refuses a suite that is missing from the manifest or not executable
+        # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
+        # archive lacks a suite its steps name before any run.
         if: needs.scope.outputs.code == 'true'
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: lib and bin unit tests
         # `test result: ok` on its own says nothing about the tests that did not run, so the
         # output is teed for the guard step below. The lib tests with the roaring feature are
@@ -2002,14 +1986,14 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-golden-plans
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         if: needs.scope.outputs.code == 'true' && steps.bins-get.outcome == 'failure'
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-golden-plans
           path: ci-bins-tar
       - name: generate the head's plans
         if: needs.scope.outputs.code == 'true'
@@ -2302,8 +2286,10 @@ jobs:
     # "Build once, fan out the runs" (owner 2026-11-26: "fan out via docker or with github actions
     # ci/cd and make sure we efficient on code"). This job compiles the engine binary, the lib tests
     # and EVERY integration-suite binary (tests/*.rs) exactly once, and hands them to the run jobs
-    # as one artifact: ci-bins/ holds the executables plus ci-manifest.tsv (TAB-separated
-    # "<suite name>\t<executable path>"). No run job compiles anything -- they download the artifact
+    # as one artifact PER JOB GROUP, test-bins-<group> (scripts/ci-pack-bins.sh; the groups are
+    # scripts/ci-cells.sh --bin-groups): each holds ci-bins/ with that group's executables, the engine
+    # and their lines of ci-manifest.tsv (TAB-separated "<suite name>\t<executable path>"), and each
+    # job downloads only its own. No run job compiles anything -- they download their artifact
     # and exec the binaries through scripts/ci-run-binaries.sh (no rustup, no rust-cache restore,
     # no cargo in those jobs at all). Draft PRs run no heavy job, so this job is also the cut that
     # makes a draft cheap. On a cache miss the build is ~10-15 min (it was paid inside every matrix
@@ -2382,7 +2368,7 @@ jobs:
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
           scripts/ci-cells.sh --self-test ci-bins/ci-manifest.tsv
-      - name: pack the test binaries (one tar.zst)
+      - name: pack the test binaries (one tar.zst per job group)
         # ONE file instead of 36 (PR #484): upload-artifact zips a directory tree with deflate and
         # every download must re-inflate it file by file; one zstd stream compresses the stripped
         # binaries ~7x further (5.26 GB tree -> ~700 MB here) and each job unpacks in one pass
@@ -2402,19 +2388,120 @@ jobs:
         # step the 39 run jobs use), against 18 min taken off the wall. No --long: it buys 3-4 %
         # (506,677,015 B plain vs 492,266,450 B with a 64 MiB window, both ~10-25 min) and is the
         # part that made level 19 crawl. -T0 uses every runner core.
+        # ONE ARCHIVE PER JOB GROUP (owner 2026-12-27: "the one-package-for-all shape is wrong"): every
+        # job downloaded the whole tree to run 10-30 % of it. scripts/ci-pack-bins.sh packs, per group of
+        # scripts/ci-cells.sh --bin-groups (each job; the integration cells per run), exactly the suites
+        # that group's steps run + their manifest lines + the engine, each archive at the level above.
         run: |
           set -euo pipefail
-          command -v zstd >/dev/null || { echo "::error::zstd missing on the runner" >&2; exit 1; }
           t0=$SECONDS
-          tar -cf - ci-bins | zstd -3 -T0 -q -o test-bins.tar.zst
-          echo "packed $(du -sb ci-bins | cut -f1) B -> $(stat -c %s test-bins.tar.zst) B in $((SECONDS - t0)) s"
-          ls -la test-bins.tar.zst
-      - name: upload the test binaries
+          scripts/ci-pack-bins.sh ci-bins test-bins
+          echo "packed $(du -sb ci-bins | cut -f1) B of binaries into the archives above in $((SECONDS - t0)) s"
+      # One upload per archive (scripts/ci-cells.sh --self-test rule 12 pins this list to --bin-groups).
+      # compression-level 0: the archive is zstd already, so the zip deflate of the action only costs CPU.
+      - name: upload test-bins-integration-a
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-bins
-          path: test-bins.tar.zst
+          name: test-bins-integration-a
+          path: test-bins/integration-a/test-bins.tar.zst
           retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-b
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-b
+          path: test-bins/integration-b/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-c
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-c
+          path: test-bins/integration-c/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-d
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-d
+          path: test-bins/integration-d/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-excl
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-excl
+          path: test-bins/integration-excl/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-chaos
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-chaos
+          path: test-bins/integration-chaos/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-unit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-unit
+          path: test-bins/unit/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-golden-plans
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-golden-plans
+          path: test-bins/golden-plans/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-multi
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-multi
+          path: test-bins/integration-multi/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-pg
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-pg
+          path: test-bins/integration-pg/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-pg-multi
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-pg-multi
+          path: test-bins/integration-pg-multi/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-integration-pgsrc
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-integration-pgsrc
+          path: test-bins/integration-pgsrc/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+      - name: upload test-bins-soak-pr
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-bins-soak-pr
+          path: test-bins/soak-pr/test-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
           if-no-files-found: error
 
   integration:
@@ -2530,7 +2617,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-${{ matrix.run }}
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448/#532: ONE bounded retry of the whole download after the first attempt failed
@@ -2542,32 +2629,16 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-${{ matrix.run }}
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: unpack the test binaries
+        # One archive per job group (scripts/ci-pack-bins.sh, owner 2026-12-27): it holds exactly the
+        # suites this job runs, their manifest lines and the engine. No per-binary check here any more:
+        # download-artifact verifies the archive's SHA-256 digest, tar fails on a broken archive, and
+        # scripts/ci-run-binaries.sh refuses a suite that is missing from the manifest or not executable
+        # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
+        # archive lacks a suite its steps name before any run.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       # The group's LAZYVIEW_TEST_DSNS value: every server of the group, comma-separated, in the
       # harness's label=dsn form (tests/common/mod.rs:164). scenario() then runs each test against
       # all of them in parallel -- this is what the PostgreSQL jobs already do with pg17-pg19.
@@ -3179,7 +3250,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-multi
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448/#532: ONE bounded retry of the whole download after the first attempt failed
@@ -3191,32 +3262,16 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-multi
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: unpack the test binaries
+        # One archive per job group (scripts/ci-pack-bins.sh, owner 2026-12-27): it holds exactly the
+        # suites this job runs, their manifest lines and the engine. No per-binary check here any more:
+        # download-artifact verifies the archive's SHA-256 digest, tar fails on a broken archive, and
+        # scripts/ci-run-binaries.sh refuses a suite that is missing from the manifest or not executable
+        # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
+        # archive lacks a suite its steps name before any run.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: pull the servers' images (one bounded retry)
         # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
         # again, pull), then a clear failure naming the image if the second pull also fails: a
@@ -3381,7 +3436,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-pg
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448/#532: ONE bounded retry of the whole download after the first attempt failed
@@ -3393,32 +3448,16 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-pg
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: unpack the test binaries
+        # One archive per job group (scripts/ci-pack-bins.sh, owner 2026-12-27): it holds exactly the
+        # suites this job runs, their manifest lines and the engine. No per-binary check here any more:
+        # download-artifact verifies the archive's SHA-256 digest, tar fails on a broken archive, and
+        # scripts/ci-run-binaries.sh refuses a suite that is missing from the manifest or not executable
+        # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
+        # archive lacks a suite its steps name before any run.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: pull the servers' images (one bounded retry)
         # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
         # again, pull), then a clear failure naming the image if the second pull also fails: a
@@ -4670,7 +4709,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-pg-multi
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448/#532: ONE bounded retry of the whole download after the first attempt failed
@@ -4682,32 +4721,16 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-pg-multi
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: unpack the test binaries
+        # One archive per job group (scripts/ci-pack-bins.sh, owner 2026-12-27): it holds exactly the
+        # suites this job runs, their manifest lines and the engine. No per-binary check here any more:
+        # download-artifact verifies the archive's SHA-256 digest, tar fails on a broken archive, and
+        # scripts/ci-run-binaries.sh refuses a suite that is missing from the manifest or not executable
+        # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
+        # archive lacks a suite its steps name before any run.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: pull the servers' images (one bounded retry)
         # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
         # again, pull), then a clear failure naming the image if the second pull also fails: a
@@ -4992,7 +5015,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-pgsrc
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448/#532: ONE bounded retry of the whole download after the first attempt failed
@@ -5004,32 +5027,16 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-integration-pgsrc
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. #484: the artifact is now ONE
-        # test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a corrupt archive fails
-        # the tar itself -- and every check below then judges exactly the files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: unpack the test binaries
+        # One archive per job group (scripts/ci-pack-bins.sh, owner 2026-12-27): it holds exactly the
+        # suites this job runs, their manifest lines and the engine. No per-binary check here any more:
+        # download-artifact verifies the archive's SHA-256 digest, tar fails on a broken archive, and
+        # scripts/ci-run-binaries.sh refuses a suite that is missing from the manifest or not executable
+        # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
+        # archive lacks a suite its steps name before any run.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: pull the servers' images (one bounded retry)
         # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
         # again, pull), then a clear failure naming the image if the second pull also fails: a
@@ -5402,7 +5409,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-soak-pr
           path: ci-bins-tar
       - name: get the test binaries (built once by build-tests) (retry)
         # #448/#532: ONE bounded retry of the whole download after the first attempt failed
@@ -5414,35 +5421,16 @@ jobs:
         timeout-minutes: 5
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: test-bins
+          name: test-bins-soak-pr
           path: ci-bins-tar
-      - name: check the test binaries artifact
-        # #448: prove the artifact before any server boots. scripts/ci-run-binaries.sh checks
-        # only the suites this shard NAMES (manifest line + `-x` on that one exe), and only when
-        # the test step runs -- not every line of the manifest, and not before the servers start.
-        # This step proves ci-manifest.tsv is present and EVERY listed binary is there and
-        # executable, so a truncated download dies as one clear infra ::error:: instead of a
-        # confusing suite failure later. chmod first: the run steps chmod these same files
-        # anyway, so this checks what the job will actually exec. It is also this job's only
-        # chmod: #448 folded the job's standalone `chmod +x` step into here, so the matrix's two
-        # flavors each chmod in this step and the PR's own chmod step is not restored. #484: the
-        # artifact is now ONE test-bins.tar.zst (in ci-bins-tar/): this step unpacks it -- a
-        # corrupt archive fails the tar itself -- and every check below then judges exactly the
-        # files the job execs.
-        run: |
-          set -eu
-          [ -f ci-bins-tar/test-bins.tar.zst ] || { echo "::error::ci-bins-tar/test-bins.tar.zst missing: the test-bins artifact never arrived (both download attempts)" >&2; exit 1; }
-          tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
-          [ -d ci-bins/deps ] || { echo "::error::ci-bins/deps missing: the test-bins artifact never unpacked (both download attempts)" >&2; exit 1; }
-          [ -f ci-bins/lazyview ] || { echo "::error::ci-bins/lazyview missing: the engine the harness spawns (LAZYVIEW_TEST_ENGINE_BIN) never arrived" >&2; exit 1; }
-          chmod +x ci-bins/deps/* ci-bins/lazyview
-          m=ci-bins/ci-manifest.tsv
-          [ -s "$m" ] || { echo "::error::$m missing or empty: the test-bins artifact arrived incomplete (both download attempts)" >&2; exit 1; }
-          while IFS=$'\t' read -r n p; do
-            [ -n "$n" ] || continue
-            { [ -f "$p" ] && [ -x "$p" ]; } || { echo "::error::$p (suite $n in $m) is not a present, executable file after both download attempts" >&2; exit 1; }
-          done < "$m"
-          echo "ci-bins ok: $(wc -l < "$m") manifest entries, every listed binary present and executable"
+      - name: unpack the test binaries
+        # One archive per job group (scripts/ci-pack-bins.sh, owner 2026-12-27): it holds exactly the
+        # suites this job runs, their manifest lines and the engine. No per-binary check here any more:
+        # download-artifact verifies the archive's SHA-256 digest, tar fails on a broken archive, and
+        # scripts/ci-run-binaries.sh refuses a suite that is missing from the manifest or not executable
+        # (STRICT) at the step that names it; scripts/ci-cells.sh --self-test rule 12 refuses a job whose
+        # archive lacks a suite its steps name before any run.
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst   # -> ci-bins/ (the archive carries the prefix)
       - name: pull the soak server's image (one bounded retry)
         # #489: ONE bounded retry of the registry pull (pull, bounded wait for the registry to answer
         # again, pull), then a clear failure naming the image if the second pull also fails -- a
