@@ -118,6 +118,7 @@ fn environment_settings() -> Vec<EnvSetting> {
         setting!("LAZYVIEW_TEST_READ_CHECK_MISREAD", "string", "string=unset"),
         setting!("LAZYVIEW_TEST_PANIC_VIEW", "string", "string=unset"),
         setting!("LAZYVIEW_TEST_FLOOR_STALL_MS", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "number", "number=0"),
         setting!("LAZYVIEW_TEST_FAIL_IDENTITY", "number", "number=0"),
         setting!("LAZYVIEW_TEST_FAIL_SNAPSHOT", "number", "number=0"),
         setting!("LAZYVIEW_TEST_FAIL_STATE_READ", "number", "number=0"),
@@ -761,6 +762,11 @@ pub struct Config {
     /// watch a stall mature — or prove that one never matures while a build holds the floor
     /// (#511) — without waiting half a minute for the engine's clock.
     pub test_floor_stall_ms: Option<u64>,
+    /// Test hook `LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS=<ms>`: the floor of the idle position-save
+    /// backstop instead of the production 60 s floor. The ordinary persist interval and its
+    /// multiplier are unchanged, so a test can shorten that backstop without making production
+    /// saves frequent; `0` or unset keeps the production floor.
+    pub test_idle_save_floor_ms: Option<u64>,
     /// The engine's byte budgets — the read-ahead queue, the build hold, the XA hold, the lag
     /// hold, the dedup core and the cascade cache — derived once at startup from
     /// `LAZYVIEW_MEMORY_BUDGET_BYTES`, the container's cgroup limit, or the historical constants
@@ -1337,6 +1343,8 @@ impl Config {
                 .map(|v| TestPanic::parse("LAZYVIEW_TEST_PANIC_VIEW", &v))
                 .transpose()?,
             test_floor_stall_ms: Some(num("LAZYVIEW_TEST_FLOOR_STALL_MS", 0)?).filter(|&v| v > 0),
+            test_idle_save_floor_ms: Some(num("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", 0)?)
+                .filter(|&v| v > 0),
             mem,
             lag_over_budget,
             lag_hold_max,
@@ -2110,8 +2118,12 @@ mod tests {
             Duration::from_millis(DEFAULT_TARGET_LOCK_WAIT_MS)
         );
         assert_eq!(
-            (c.test_build_delay.clone(), c.test_floor_stall_ms),
-            (None, None)
+            (
+                c.test_build_delay.clone(),
+                c.test_floor_stall_ms,
+                c.test_idle_save_floor_ms
+            ),
+            (None, None, None)
         );
         for (env, get) in hold_budgets() {
             assert_eq!(
@@ -2132,6 +2144,7 @@ mod tests {
             ("LAZYVIEW_TEST_LAG_BUILD_HOLD_BYTES", "4096"),
             ("LAZYVIEW_TEST_CASCADE_HOLD_BYTES", "16384"),
             ("LAZYVIEW_TEST_FLOOR_STALL_MS", "1500"),
+            ("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "50"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_SWAP_LOCK_WAIT_S", "3"),
             ("LAZYVIEW_TARGET_LOCK_WAIT_MS", "9000"),
@@ -2178,6 +2191,21 @@ mod tests {
             None
         );
         assert!(cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_FLOOR_STALL_MS", "x")]).is_err());
+        assert_eq!(c.test_idle_save_floor_ms, Some(50));
+        assert_eq!(
+            cfg(&[
+                ("LAZYVIEW_DSN", "x"),
+                ("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "0")
+            ])
+            .unwrap()
+            .test_idle_save_floor_ms,
+            None
+        );
+        assert!(cfg(&[
+            ("LAZYVIEW_DSN", "x"),
+            ("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "x")
+        ])
+        .is_err());
         for bad in ["250", ":250", "m:x"] {
             assert!(
                 cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_TEST_PLAN_DELAY", bad)]).is_err(),
