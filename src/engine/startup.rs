@@ -1,5 +1,5 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
-use crate::accumulate::{KeySet, ViewDirty};
+use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
@@ -931,7 +931,7 @@ impl Engine {
             state_check: false,
             shown: HashMap::new(),
             owed_rows: BTreeSet::new(),
-            replan: HashMap::new(),
+            replan: ReplanQueue::default(),
             failures: HashMap::new(),
             defs_recheck: None,
             // Freshness (review O-01): before the first connect the engine is believed at the
@@ -996,6 +996,7 @@ impl Engine {
             build_tx,
             build_rx: Some(build_rx),
             build_slots: Arc::new(tokio::sync::Semaphore::new(cfg_build_concurrency)),
+            said: Default::default(),
             leader,
             leader_state: leader_rx,
             leader_hold: None,
@@ -1108,6 +1109,7 @@ impl Engine {
             .await?;
         let mut rebuild_all =
             matches!(e.cfg.start_mode, StartMode::Rebuild | StartMode::Once) || stored.is_none();
+        let mut rebuild_all_reason = RebuildReason::Startup;
         let mut start = match &stored {
             Some(p) if !rebuild_all => p.clone(),
             // A PostgreSQL stream starts where its slot does: the admission below answers it.
@@ -1271,6 +1273,11 @@ impl Engine {
                 MissingBinlog::Rebuild => {
                     warn!("{why}; rebuilding all views");
                     rebuild_all = true;
+                    rebuild_all_reason = if gone {
+                        RebuildReason::BinlogPurged
+                    } else {
+                        RebuildReason::BinlogIncident
+                    };
                     start =
                         Cursor::from_position(e.flavor, &e.stream_role().current_position().await?);
                     // The rebuild anchors at this server's own position: nothing adopted is left.
@@ -1387,7 +1394,7 @@ impl Engine {
             .meta
             .run(async |c| meta::load_definitions(c, &e.defs_schema).await)
             .await?;
-        e.load_slots(defs, !rebuild_all).await?;
+        e.load_slots(defs, !rebuild_all, rebuild_all_reason).await?;
         e.rebuild_routes();
 
         if e.slots.is_empty() {
@@ -1769,7 +1776,12 @@ impl Engine {
     /// `_lazyview_state` — per start, never per definition reload or binlog event. The read is
     /// never defaulted: a failure to read the service's own rows must not look like "nothing
     /// served" and turn every acknowledged request into an unasked rebuild (guard R1 of #320).
-    pub(super) async fn load_slots(&mut self, defs: Vec<meta::DefRow>, resume: bool) -> Result<()> {
+    pub(super) async fn load_slots(
+        &mut self,
+        defs: Vec<meta::DefRow>,
+        resume: bool,
+        startup_reason: RebuildReason,
+    ) -> Result<()> {
         let defs: Vec<meta::DefRow> = defs.into_iter().filter(|d| d.enabled).collect();
         self.index_definitions(&defs);
         // One read of the service's own state rows feeds the name fallback and the served
@@ -1827,26 +1839,50 @@ impl Engine {
             // rebuild on every start (guard R1 of #320).
             self.slots[idx].rebuild_served = served_sofar(&states, d.id, &plan.name, &d.targets);
             let mut build = d.targets.clone();
-            if d.rebuild != self.slots[idx].rebuild_served {
+            let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
+            let mut build_reasons = if resume {
+                RebuildReasons::default()
+            } else {
+                RebuildReasons::one(startup_reason)
+            };
+            if rebuild_requested {
+                build_reasons.insert(RebuildReason::OperatorRequest);
                 info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                 self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                 self.slots[idx].rebuild_ack = Some(d.rebuild);
             } else if resume {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
+                    Err(e) if target::is_key_refused(&e) => {
+                        // An existing table that should carry the server's key but has no PRIMARY
+                        // index is an operator migration, not a resume miss. Refuse this view once,
+                        // record the reason, and leave build empty: starting one here would be an
+                        // implicit full rebuild of an incremental view. Other slots continue below.
+                        self.slots[idx].key_refused = Some(self.slots[idx].hash.clone());
+                        self.slot_error(idx, &e).await;
+                        build.clear();
+                    }
                     Err(e) if read::is_read_position_refused(&e) => {
+                        build_reasons.insert(RebuildReason::BuildFailure);
                         debug!(view = %plan.name, "cannot resume, rebuilding: {e:#}")
                     }
-                    Err(e) => warn!(view = %plan.name, "cannot resume, rebuilding: {e:#}"),
+                    Err(e) => {
+                        build_reasons.insert(RebuildReason::BuildFailure);
+                        warn!(view = %plan.name, "cannot resume, rebuilding: {e:#}")
+                    }
                 }
             }
             if build.is_empty() {
                 continue;
             }
+            if build_reasons.is_empty() {
+                // A partial resume still needs a first build for the targets it did not find.
+                build_reasons.insert(RebuildReason::Startup);
+            }
             let name = plan.name.clone();
             if self.slots[idx].live.is_none() {
                 // Nothing was resumed: the view's first build.
-                self.start_next(idx, plan, name, build, BuildKind::Replace)
+                self.start_next(idx, plan, name, build, BuildKind::Replace, build_reasons)
                     .await;
                 continue;
             }
@@ -2070,6 +2106,7 @@ impl Engine {
             rebuild_served: 0,
             rebuild_ack: None,
             plan_timed_out: None,
+            key_refused: None,
             read_check: None,
             stats: Default::default(),
             applied_ts: 0,
@@ -2144,6 +2181,7 @@ impl Engine {
         // A declaration the layout refuses resolves to `None` — the view runs on the key the engine
         // derived, and the pass that records the refusal is the online one.
         layout.decl_pk = self.slots[idx].plan_decl_pk(&layout).0;
+        crate::engine::build::note_no_key(&self.said, &name, &layout);
         let mut resumed = Vec::new();
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
@@ -2158,18 +2196,16 @@ impl Engine {
             // answers (#542): a silent target fails its own check alone.
             let fits = self
                 .on_target(&t, async |conn, srv| {
-                    Ok(match conn.table_columns(&ts, &name).await {
+                    match conn.table_columns(&ts, &name).await {
                         Ok(c) if target::layout_matches(kind, &layout, &c) => {
-                            conn.has_row_index(&ts, &name, &layout).await.unwrap_or(false)
-                                // The three-kind model of 2026-12-04: a table carrying an index
-                                // lazyview never created is STILL the table this definition
-                                // describes — a hand-made index is normal, and rebuilding the view
-                                // to erase the operator's own index is not an answer. What sends a
-                                // view to the build path here is the two things the online pass
-                                // cannot do: a key that is not the declared one, and a declared
-                                // index this family will not create online. `built` is what it reads
-                                // to tell the engine's own indexes from the operator's.
-                                && target::decls::shape_matches(
+                            // The three-kind model of 2026-12-04: a table carrying an index lazyview
+                            // never created is STILL the table this definition describes — a hand-made
+                            // index is normal, and rebuilding the view to erase the operator's own
+                            // index is not an answer. `shape_matches` below retains that model; only
+                            // a key refusal is propagated as an operator action, never collapsed to
+                            // `false` and sent to the build path.
+                            match conn.has_row_index(&ts, &name, &layout).await {
+                                Ok(true) => Ok(target::decls::shape_matches(
                                     conn,
                                     &srv,
                                     &ts,
@@ -2181,21 +2217,31 @@ impl Engine {
                                     &built,
                                 )
                                 .await
-                                .unwrap_or(false)
+                                .unwrap_or(false)),
+                                Ok(false) => Ok(false),
+                                Err(e) if target::is_key_refused(&e) => Err(e),
+                                // Other catalog failures retain the old resume behaviour: this
+                                // target alone is not resumed; it is built when it answers.
+                                Err(_) => Ok(false),
+                            }
                         }
-                        _ => false,
-                    })
+                        _ => Ok(false),
+                    }
                 })
                 .await;
-            // A target that is unreachable or stopped answering is not resumed: its build waits
-            // for it to answer again (`on_target` dropped a silent one's connection).
-            let fits = fits.unwrap_or_else(|e| {
-                if supervisor::timed_out(&e) {
-                    warn!(view = %name, target = %t, "the resume check got no answer from the \
-                           target; it is built once it answers: {e:#}");
-                }
-                false
-            });
+            // A key refusal is an operator action, not a resume miss. Propagate it to load_slots,
+            // which marks this view refused and does not start its build; other errors keep the
+            // existing unreachable-target behaviour below.
+            let fits = match fits {
+                Err(e) if target::is_key_refused(&e) => return Err(e),
+                other => other.unwrap_or_else(|e| {
+                    if supervisor::timed_out(&e) {
+                        warn!(view = %name, target = %t, "the resume check got no answer from the \
+                               target; it is built once it answers: {e:#}");
+                    }
+                    false
+                }),
+            };
             if fits {
                 resumed.push(t);
             }

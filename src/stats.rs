@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::accumulate::UnitSet;
+use crate::accumulate::{RebuildReason, RebuildReasons, UnitSet};
 use crate::binlog::Position;
 use crate::metrics::{lock, unix_now};
 use crate::mv::Applied;
@@ -210,6 +210,9 @@ pub struct Flush {
     work: Work,
     builds: u64,
     whole: u64,
+    /// Typed causes of whole-view rebuilds that replaced a live version. A build with several
+    /// coalesced causes increments each reason once; `whole` remains the total build count.
+    rebuild_reasons: BTreeMap<RebuildReason, u64>,
     /// Whole-view refreshes that ran as a sweep (R-02, `src/engine/sweep.rs`): ONE per completed
     /// sweep, never per chunk (see [`Flush::swept`]). Deliberately separate from `whole`, which
     /// is the rebuild alarm (`assert_no_rebuilds`, `scripts/stats-check.sh`): a sweep is a
@@ -261,9 +264,24 @@ impl Flush {
     /// A build of the view started: `whole` when it replaces a live version (a whole-view
     /// refresh), else its first build.
     pub fn built(&mut self, whole: bool, reason: &'static str) {
+        self.built_with_reasons(whole, reason, RebuildReasons::default());
+    }
+
+    /// A build of the view started, with the typed reasons that led to it. The legacy `reason`
+    /// remains in `last_whole_view_refresh` for the existing soak ledger; the reason counter makes
+    /// the individual causes visible instead of forcing them into that one string.
+    pub fn built_with_reasons(
+        &mut self,
+        whole: bool,
+        reason: &'static str,
+        reasons: RebuildReasons,
+    ) {
         if whole {
             self.whole += 1;
             self.last_whole = Some((reason, unix_now()));
+            for reason in reasons.iter() {
+                *self.rebuild_reasons.entry(reason).or_default() += 1;
+            }
         } else {
             self.builds += 1;
         }
@@ -514,6 +532,7 @@ struct ViewStats {
     work: Work,
     builds: u64,
     whole: u64,
+    rebuild_reasons: BTreeMap<RebuildReason, u64>,
     sweeps: u64,
     sweep_chunks: u64,
     sweep_max_chunk_rows: u64,
@@ -576,6 +595,9 @@ impl ViewStats {
         self.work.add(&flush.work);
         self.builds += flush.builds;
         self.whole += flush.whole;
+        for (reason, count) in flush.rebuild_reasons {
+            *self.rebuild_reasons.entry(reason).or_default() += count;
+        }
         self.sweeps += flush.sweeps;
         self.sweep_chunks += flush.sweep_chunks;
         self.whole_reads += flush.whole_reads;
@@ -616,6 +638,11 @@ impl ViewStats {
             rows_deleted: r.deleted,
             rows_unchanged: r.unchanged,
             whole_view_refreshes: self.whole,
+            rebuild_reasons: self
+                .rebuild_reasons
+                .iter()
+                .map(|(reason, count)| (reason.as_str().to_string(), *count))
+                .collect(),
             whole_view_sweeps: self.sweeps,
             whole_view_reads: self.whole_reads,
             sweep_chunks: self.sweep_chunks,
@@ -709,6 +736,8 @@ macro_rules! view_snapshot_fields {
                 series ("rows_unchanged", "View rows compared and found unchanged.", true);
             whole_view_refreshes: u64, json "whole_view_refreshes",
                 series ("whole_view_refreshes", "Rebuilds of the whole view that replaced a live version.", true);
+            /// Typed causes of those rebuilds, keyed by the stable reason code.
+            rebuild_reasons: BTreeMap<String, u64>, json "rebuild_reasons";
             /// Whole-view refreshes that walked the view a unit chunk at a time (R-02): one per
             /// sweep, never one per chunk. A sweep is a refresh, not a rebuild, so it is counted
             /// here and not in `whole_view_refreshes`, whose non-zero value on an incremental view
@@ -939,6 +968,22 @@ impl Snapshot {
                     "{metric}{{view=\"{}\"}} {}",
                     escape(view),
                     s.series()[k].3
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP lazyview_view_rebuild_reason_total Whole-view rebuilds that replaced a live version, by typed reason.\n# TYPE lazyview_view_rebuild_reason_total counter"
+        );
+        for (view, s) in &self.views {
+            for reason in RebuildReason::ALL {
+                let count = s.rebuild_reasons.get(reason.as_str()).copied().unwrap_or(0);
+                let _ = writeln!(
+                    out,
+                    "lazyview_view_rebuild_reason_total{{view=\"{}\",reason=\"{}\"}} {}",
+                    escape(view),
+                    reason.as_str(),
+                    count
                 );
             }
         }

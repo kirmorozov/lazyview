@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
-use futures_util::TryStreamExt;
 use mysql_async::{Conn, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::types::{private::BytesMut, Format, IsNull, ToSql, Type};
@@ -33,8 +32,8 @@ use crate::source::pgtext::{
     bit_cell, bytes, float_cell, int_cell, parse_bytea, parse_date_text, parse_time_text,
 };
 use crate::target::{
-    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, KeyPart,
-    KeyPlan, Kind, MvFilter, RowIndex, MARKER_PREFIX, PG_KEY_BYTES,
+    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, ColumnInfo,
+    KeyPart, KeyPlan, Kind, MvFilter, RowIndex, TableColumn, MARKER_PREFIX, PG_KEY_BYTES,
 };
 
 mod connect;
@@ -404,21 +403,43 @@ fn keyset_after(
     after: &[Datum],
     types: &[&MvCol],
 ) -> (String, Vec<Option<String>>) {
-    // The placeholder of each cursor value: values are introduced by the term that turns on
-    // their column, in ascending column order, so numbering them here is numbering them in
-    // statement order. A NULL value belongs to no placeholder (its tests are `IS NULL`/absent).
+    keyset_after_from(cols, after, types, 1)
+}
+
+/// As [`keyset_after`], but the first placeholder is `first`: a materialized read already has
+/// the lookup filter's parameters before the resume predicate.
+fn keyset_after_from(
+    cols: &[String],
+    after: &[Datum],
+    types: &[&MvCol],
+    first: usize,
+) -> (String, Vec<Option<String>>) {
     let texts: Vec<Option<String>> = after
         .iter()
         .enumerate()
         .map(|(i, d)| bind_key(d, types.get(i).copied()))
         .collect();
+    keyset_after_text(cols, &texts, first)
+}
+
+/// The same resume predicate over expressions whose values are already text. A materialized
+/// read selects `column::text`, so its cursor is the exact text the next statement must compare;
+/// decoding it back to a `Datum` first could change the value (notably for numeric text).
+fn keyset_after_text(
+    exprs: &[String],
+    after: &[Option<String>],
+    first: usize,
+) -> (String, Vec<Option<String>>) {
+    // The placeholder of each cursor value: values are introduced by the term that turns on
+    // their column, in ascending column order, so numbering them here is numbering them in
+    // statement order. A NULL value belongs to no placeholder (its tests are `IS NULL`/absent).
     let mut params: Vec<Option<String>> = Vec::new();
     let mut slot: Vec<usize> = Vec::with_capacity(after.len());
-    for t in texts.iter() {
-        match t {
+    for text in after {
+        match text {
             Some(s) => {
                 params.push(Some(s.clone()));
-                slot.push(params.len());
+                slot.push(first + params.len() - 1);
             }
             None => slot.push(0),
         }
@@ -426,20 +447,20 @@ fn keyset_after(
     let mut terms: Vec<String> = Vec::new();
     let mut prefix: Vec<String> = Vec::new();
     for i in 0..after.len() {
-        let Some(col) = cols.get(i) else { break };
+        let Some(col) = exprs.get(i) else { break };
         let expr = format!("({col})");
         // The term that turns on this column: everything so far equal, this one strictly later.
-        if texts[i].is_some() {
+        if after[i].is_some() {
             let mut term = prefix.clone();
             term.push(format!("({expr} > ${} OR {expr} IS NULL)", slot[i]));
             terms.push(and_join(term));
         }
-        prefix.push(match texts[i] {
+        prefix.push(match after[i] {
             None => format!("{expr} IS NULL"),
             Some(_) => format!("{expr} = ${}", slot[i]),
         });
     }
-    if !prefix.is_empty() && prefix.len() < cols.len() {
+    if !prefix.is_empty() && prefix.len() < exprs.len() {
         // The cursor is a strict prefix: every row equal on all of it sorts after it.
         terms.push(and_join(prefix));
     }
@@ -1762,13 +1783,12 @@ pub(crate) fn key_part(col: &MvCol) -> KeyPart {
 /// the case of a quoted identifier, which is how lazyview writes them) and the types against the
 /// string [`pg_type`] gives for the source column - `format_type` spells `double precision` and
 /// `numeric(10,2)` the same way (T3.3), so a mismatch is a real difference and never a spelling.
-pub(crate) fn layout_matches(layout: &Layout, existing: &[(String, String)]) -> bool {
+pub(crate) fn layout_matches<C: ColumnInfo>(layout: &Layout, existing: &[C]) -> bool {
     layout.cols.len() == existing.len()
-        && layout
-            .cols
-            .iter()
-            .zip(existing)
-            .all(|(c, (n, t))| &c.name == n && pg_type(c).eq_ignore_ascii_case(t.trim()))
+        && layout.cols.iter().zip(existing).all(|(c, existing)| {
+            c.name == existing.name()
+                && pg_type(c).eq_ignore_ascii_case(existing.column_type().trim())
+        })
 }
 
 /// One index of one table as `pg_index` reports it, before it is bucketed by table
@@ -1854,14 +1874,10 @@ impl PgConn {
             }))
     }
 
-    /// Visible and hidden columns as `(name, format_type)`, in order: the strings [`pg_type`]
+    /// Visible and hidden columns as [`TableColumn`] values, in order: the strings [`pg_type`]
     /// renders for the source types, so [`layout_matches`] compares them verbatim (T3.3).
     /// Reached through `target::Conn::table_columns` (the engine's resume check, M-02).
-    pub(crate) async fn table_columns(
-        &self,
-        schema: &str,
-        name: &str,
-    ) -> Result<Vec<(String, String)>> {
+    pub(crate) async fn table_columns(&self, schema: &str, name: &str) -> Result<Vec<TableColumn>> {
         let rows = self
             .client
             .query(
@@ -1874,15 +1890,15 @@ impl PgConn {
             )
             .await?;
         rows.iter()
-            .map(|r| {
-                Ok((
+            .map(|r| -> Result<TableColumn> {
+                Ok(TableColumn::new(
                     r.try_get::<_, String>(0)
                         .context("reading pg_attribute.attname")?,
                     r.try_get::<_, String>(1)
                         .context("reading format_type(a.atttypid, a.atttypmod)")?,
                 ))
             })
-            .collect::<Result<Vec<_>>>()
+            .collect()
     }
 
     /// Whether `table` has the unique index its rows are upserted by, found by its column list
@@ -2412,28 +2428,35 @@ impl PgConn {
     /// [`crate::target::Conn::read_materialized`], T6): the DISTINCT unit columns of the rows a
     /// chunk of keys, or a pinned cascade child's presence column, selects. Every column comes
     /// back as `col::text` and [`cell_value`] decodes it, as in [`PgConn::read_old`], so the read
-    /// needs no `with-*` type feature and the values are the ones `crate::mv` compares. One
-    /// statement per chunk of a lookup, never per row. Cost per call: one SELECT DISTINCT query;
-    /// SQL/filter construction is O(layout.unit_pos) plus the supplied keys/names. `query_raw`
-    /// streams driver rows one at a time: transient decoding storage is O(layout.unit_pos) values
-    /// for the current row, plus its optional text/Value allocations, and each row is folded into
-    /// the returned `UnitSet` before the next row is requested. Thus neither an unchunked Presence
-    /// filter nor a Keys filter can accumulate a driver-row Vec or a second row-output Vec. The
-    /// `UnitSet` is the lookup's actual deduplicated result, not a retained driver/result buffer;
-    /// decoding work is O(rows × layout.unit_pos) cell steps, plus the primary-key membership scan
-    /// when present. A Keys chunk bounds its filter keys by the chunk; Presence has only its pinned
-    /// value filter, so the result set, rather than a hidden row collection, is the output bound.
+    /// needs no `with-*` type feature and the values are the ones `crate::mv` compares.
+    ///
+    /// The read is keyset-paginated over those exact text expressions. Each statement has
+    /// `ORDER BY <text expressions> NULLS LAST LIMIT per`; the next statement resumes strictly
+    /// after the last text cursor, with the lookup filter's parameters first. Thus neither a Keys
+    /// nor an uncapped Presence filter can collect the whole DISTINCT result. Cost per batch: one
+    /// SELECT, at most `per` driver rows and at most `per` units, one raw cursor row, and the SQL,
+    /// binds and batch allocations for that batch; a final empty probe may answer the last full
+    /// batch. `per` is the existing `query_chunk` bound clamped to the keyset parameter budget.
+    #[allow(clippy::too_many_arguments)] // read_materialized: the batch, metrics and sink are its explicit inputs.
     pub(crate) async fn read_materialized(
         &self,
         schema: &str,
         table: &str,
         layout: &Layout,
         filter: MvFilter<'_>,
-    ) -> Result<UnitSet> {
+        batch: usize,
+        metrics: &Metrics,
+        sink: &mut crate::target::MaterializedSink<'_>,
+    ) -> Result<usize> {
+        if layout.unit_pos.is_empty() {
+            bail!("a materialized lookup needs at least one unit column");
+        }
         let (cols, _) = unit_cols(layout, &layout.unit_pos);
-        let list = cols
+        let list: Vec<String> = cols.iter().map(|c| format!("{c}::text")).collect();
+        let projection = list.join(", ");
+        let order = list
             .iter()
-            .map(|c| format!("{c}::text"))
+            .map(|c| format!("({c}) NULLS LAST"))
             .collect::<Vec<_>>()
             .join(", ");
         let (f, bound) = match filter {
@@ -2443,36 +2466,71 @@ impl PgConn {
             }
             MvFilter::Presence { p, value } => (presence_marks(p, value), Vec::new()),
         };
-        let sql = format!(
-            "SELECT DISTINCT {list} FROM {}.{} WHERE {f}",
-            quote_ident(schema),
-            quote_ident(table)
-        );
-        let params: Vec<Param> = bound.into_iter().map(Param).collect();
-        // `query_raw` is a row stream, not the collecting `query` API. Each decoded row is folded
-        // into the lookup's set before the next driver row is requested; there is no driver Vec
-        // or row-output Vec whose size can grow with an unchunked Presence filter.
-        let mut rows = std::pin::pin!(self.client.query_raw(sql.as_str(), params).await?);
+        let per = crate::mv::chunk_limit(layout.unit_pos.len(), batch).max(1);
         // A unit column is NOT NULL exactly where the build put one (T3.2): what tells a NULL
         // that can only be the zero date from a real one (D5), as in `read_old`.
         let primary = matches!(
             unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
             Some((true, _))
         );
-        let mut out = UnitSet::default();
-        while let Some(r) = rows.try_next().await? {
-            let mut values = Vec::with_capacity(layout.unit_pos.len());
-            for (i, &p) in layout.unit_pos.iter().enumerate() {
-                let nullable = !(primary && layout.unit_pos.contains(&p));
-                let column = &layout.cols[p];
-                let value = r.try_get::<_, Option<String>>(i).with_context(|| {
-                    format!("reading column `{}` of `{schema}.{table}`", column.name)
-                })?;
-                values.push(cell_value(value.as_deref(), column, nullable));
+        let mut after: Option<Vec<Option<String>>> = None;
+        let mut total = 0usize;
+        loop {
+            let (resume, resume_bound) = match after.as_deref() {
+                Some(cursor) if !cursor.is_empty() => {
+                    keyset_after_text(&list, cursor, bound.len() + 1)
+                }
+                _ => (String::new(), Vec::new()),
+            };
+            let where_clause = if resume.is_empty() {
+                f.clone()
+            } else {
+                format!("({f}) AND {resume}")
+            };
+            let sql = format!(
+                "SELECT DISTINCT {projection} FROM {}.{} WHERE {where_clause} \
+                 ORDER BY {order} LIMIT {per}",
+                quote_ident(schema),
+                quote_ident(table)
+            );
+            let params: Vec<Param> = bound
+                .iter()
+                .cloned()
+                .map(Param)
+                .chain(resume_bound.into_iter().map(Param))
+                .collect();
+            let binds = refs(&params);
+            let rows = self.client.query(sql.as_str(), &binds).await?;
+            Metrics::add(&metrics.mv_queries, 1);
+            if rows.is_empty() {
+                return Ok(total);
             }
-            crate::target::insert_materialized_row(&mut out, values);
+            let mut out = UnitSet::default();
+            // Keep only the last row's raw text for the next keyset predicate. Decoding is the
+            // old read's cell_value path; the cursor never goes through a lossy Datum round trip.
+            let mut last_raw = None;
+            for r in &rows {
+                let mut raw = Vec::with_capacity(layout.unit_pos.len());
+                let mut values = Vec::with_capacity(layout.unit_pos.len());
+                for (i, &p) in layout.unit_pos.iter().enumerate() {
+                    let nullable = !(primary && layout.unit_pos.contains(&p));
+                    let column = &layout.cols[p];
+                    let text = r.try_get::<_, Option<String>>(i).with_context(|| {
+                        format!("reading column `{}` of `{schema}.{table}`", column.name)
+                    })?;
+                    raw.push(text.clone());
+                    values.push(cell_value(text.as_deref(), column, nullable));
+                }
+                crate::target::insert_materialized_row(&mut out, values);
+                last_raw = Some(raw);
+            }
+            total += rows.len();
+            sink(out)?;
+            if rows.len() < per {
+                return Ok(total);
+            }
+            after = last_raw;
         }
-        Ok(out)
     }
 }
 
@@ -4995,6 +5053,69 @@ mod live {
             .unwrap()
     }
 
+    /// Collect the bounded batches for a live assertion without making the target return one
+    /// uncapped result. The production callers use the same batch sink.
+    async fn read_all(
+        c: &PgConn,
+        schema: &str,
+        table: &str,
+        layout: &Layout,
+        filter: MvFilter<'_>,
+        batch: usize,
+        metrics: &Metrics,
+    ) -> Result<UnitSet> {
+        let mut out = UnitSet::default();
+        let mut sink = |batch: UnitSet| {
+            out.extend(batch);
+            Ok::<(), anyhow::Error>(())
+        };
+        c.read_materialized(schema, table, layout, filter, batch, metrics, &mut sink)
+            .await?;
+        Ok(out)
+    }
+
+    struct CountedRead {
+        units: UnitSet,
+        peak: usize,
+        batches: usize,
+        rows: usize,
+        statements: u64,
+    }
+
+    /// The counted two-size proof: the sink sees each batch before it is folded into the result,
+    /// so `peak` is the target read's own held-unit bound, not the caller's final set size.
+    async fn read_counted(
+        c: &PgConn,
+        schema: &str,
+        table: &str,
+        layout: &Layout,
+        filter: MvFilter<'_>,
+        batch: usize,
+        metrics: &Metrics,
+    ) -> Result<CountedRead> {
+        let mut out = UnitSet::default();
+        let mut peak = 0usize;
+        let mut batches = 0usize;
+        let mut sink = |batch: UnitSet| {
+            peak = peak.max(batch.len());
+            batches += 1;
+            out.extend(batch);
+            Ok::<(), anyhow::Error>(())
+        };
+        let before = Metrics::get(&metrics.mv_queries);
+        let rows = c
+            .read_materialized(schema, table, layout, filter, batch, metrics, &mut sink)
+            .await?;
+        let statements = Metrics::get(&metrics.mv_queries) - before;
+        Ok(CountedRead {
+            units: out,
+            peak,
+            batches,
+            rows,
+            statements,
+        })
+    }
+
     /// A write pool for a leg: `Endpoint::new`'s shape with the two numbers a leg has no reason to
     /// argue with — 4 backends (no leg here holds more than two at once) and the MySQL pool's own
     /// [`INACTIVE_TTL`](crate::supervisor::INACTIVE_TTL), 30 s. The gauges are the leg's own: these
@@ -6014,55 +6135,164 @@ mod live {
                 k([Datum::Int(2)]),
                 k([Datum::Int(2)]),
             ]);
-            let by_keys = c
-                .read_materialized(
-                    &s,
-                    "wr",
-                    &read,
-                    MvFilter::Keys {
-                        chunk: &kc,
-                        cols: &names,
-                    },
-                )
-                .await
-                .unwrap();
+            let by_keys = read_all(
+                &c,
+                &s,
+                "wr",
+                &read,
+                MvFilter::Keys {
+                    chunk: &kc,
+                    cols: &names,
+                },
+                1,
+                &m,
+            )
+            .await
+            .unwrap();
             let pinned = Presence {
                 name: "_lv_c1".into(),
                 expr: sqlparser::ast::Expr::value(sqlparser::ast::Value::Null),
                 fk: String::new(),
                 counts: None,
             };
-            let by_presence = c
-                .read_materialized(
-                    &s,
-                    "wr",
-                    &read,
-                    MvFilter::Presence {
-                        p: &pinned,
-                        value: &Datum::Int(42),
-                    },
-                )
-                .await
-                .unwrap();
+            let by_presence = read_all(
+                &c,
+                &s,
+                "wr",
+                &read,
+                MvFilter::Presence {
+                    p: &pinned,
+                    value: &Datum::Int(42),
+                },
+                1,
+                &m,
+            )
+            .await
+            .unwrap();
             let counted = Presence {
                 counts: Some(Datum::Int(42)),
                 ..pinned.clone()
             };
-            let by_count = c
-                .read_materialized(
-                    &s,
-                    "wr",
-                    &read,
-                    MvFilter::Presence {
-                        p: &counted,
-                        value: &Datum::Int(42),
-                    },
-                )
-                .await
-                .unwrap();
+            let by_count = read_all(
+                &c,
+                &s,
+                "wr",
+                &read,
+                MvFilter::Presence {
+                    p: &counted,
+                    value: &Datum::Int(42),
+                },
+                1,
+                &m,
+            )
+            .await
+            .unwrap();
+            // Counted bounded-read proof at 1x and 10x the batch. The small Keys read is two
+            // rows with batch=2; the Presence read is twenty rows with the same batch. Each is
+            // compared with a one-statement, large-batch read, and the sink's peak is two.
+            let values = (1..=20)
+                .map(|id| format!("({id}, 1)"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            db.exec(&[
+                &create_table_sql(&read, &s, "wb", None),
+                &format!("INSERT INTO {s}.wb VALUES {values}"),
+            ])
+            .await
+            .unwrap();
+            let small_chunk = UnitChunk::Ints(vec![1, 2]);
+            let small = read_counted(
+                &c,
+                &s,
+                "wb",
+                &read,
+                MvFilter::Keys {
+                    chunk: &small_chunk,
+                    cols: &names,
+                },
+                2,
+                &m,
+            )
+            .await
+            .unwrap();
+            let small_ref = read_all(
+                &c,
+                &s,
+                "wb",
+                &read,
+                MvFilter::Keys {
+                    chunk: &small_chunk,
+                    cols: &names,
+                },
+                1000,
+                &m,
+            )
+            .await
+            .unwrap();
+            let all_presence = Presence {
+                name: "_lv_c1".into(),
+                expr: sqlparser::ast::Expr::value(sqlparser::ast::Value::Null),
+                fk: String::new(),
+                counts: Some(Datum::Int(1)),
+            };
+            let all_value = Datum::Int(1);
+            let many = read_counted(
+                &c,
+                &s,
+                "wb",
+                &read,
+                MvFilter::Presence {
+                    p: &all_presence,
+                    value: &all_value,
+                },
+                2,
+                &m,
+            )
+            .await
+            .unwrap();
+            let many_ref = read_all(
+                &c,
+                &s,
+                "wb",
+                &read,
+                MvFilter::Presence {
+                    p: &all_presence,
+                    value: &all_value,
+                },
+                1000,
+                &m,
+            )
+            .await
+            .unwrap();
+            let f = &server.flavor;
+            assert_eq!(small.rows, 2, "{f}: the 1x result row count");
+            assert_eq!(small.units.len(), 2, "{f}: the 1x distinct units");
+            assert_eq!(
+                (small.peak, small.batches, small.statements),
+                (2, 1, 2),
+                "{f}: the 1x batch, peak and statements (the full batch has an empty probe)"
+            );
+            assert_eq!(small.units.len(), small_ref.len(), "{f}: 1x reference size");
+            for id in [1i64, 2] {
+                let key = [Datum::Int(id)];
+                assert!(small.units.contains(&key), "{f}: 1x unit {id}");
+                assert!(small_ref.contains(&key), "{f}: 1x reference unit {id}");
+            }
+            assert_eq!(many.rows, 20, "{f}: the 10x result row count");
+            assert_eq!(many.units.len(), 20, "{f}: the 10x distinct units");
+            assert_eq!(
+                (many.peak, many.batches, many.statements),
+                (2, 10, 11),
+                "{f}: the 10x batch, peak and statements (ten full batches and an empty probe)"
+            );
+            assert_eq!(many.units.len(), many_ref.len(), "{f}: 10x reference size");
+            for id in 1..=20i64 {
+                let key = [Datum::Int(id)];
+                assert!(many.units.contains(&key), "{f}: 10x unit {id}");
+                assert!(many_ref.contains(&key), "{f}: 10x reference unit {id}");
+            }
             drop(c);
             db.cleanup().await;
-            let f = &server.flavor;
             assert_eq!(applied.units_changed, 1, "{f}: the diff's units");
             // NULL keys deleted (both copies), the vanished key gone, the upsert moved `x` to
             // id 6 and the delete took it with it, `fixed` inserted: the surviving rows.
