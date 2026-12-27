@@ -700,7 +700,11 @@ impl BufferedCtx {
     /// ([`BufferedCtx::shadow_in_window`], asked on the loop that owns the slots) and a `Some`
     /// here is an internal error: reading the shadow from the first target that answers would
     /// then be a quiet wrong answer, which is the one outcome this function must not have.
-    async fn shadow_read(&mut self, filter: MvFilter<'_>) -> Result<UnitSet> {
+    async fn shadow_read(
+        &mut self,
+        filter: MvFilter<'_>,
+        sink: &mut target::MaterializedSink<'_>,
+    ) -> Result<usize> {
         if self.shadow_in_window {
             Metrics::add(&self.metrics.shadow_reads_in_window, 1);
             bail!(
@@ -720,6 +724,8 @@ impl BufferedCtx {
         order.extend((0..self.targets.len()).filter(|k| self.targets[*k].name != SOURCE_TARGET));
         let table = self.table.clone();
         let layout = self.layout.clone();
+        let metrics = self.metrics.clone();
+        let batch_size = self.query_chunk;
         let mut last: Option<anyhow::Error> = None;
         for k in order {
             if self.targets[k].unread {
@@ -733,11 +739,24 @@ impl BufferedCtx {
             let timeout = self.target_timeout;
             let ts = self.targets[k].schema.clone();
             let name = self.targets[k].name.clone();
+            let mut handed = false;
             let r = match &mut self.targets[k].conn {
                 Some(c) => {
+                    let mut target_sink = |batch: UnitSet| {
+                        handed = true;
+                        sink(batch)
+                    };
                     match tokio::time::timeout(
                         timeout,
-                        c.read_materialized(&ts, &table, &layout, filter),
+                        c.read_materialized(
+                            &ts,
+                            &table,
+                            &layout,
+                            filter,
+                            batch_size,
+                            &metrics,
+                            &mut target_sink,
+                        ),
                     )
                     .await
                     {
@@ -747,9 +766,16 @@ impl BufferedCtx {
                 }
                 None => unreachable!("checked above"),
             };
-            Metrics::add(&self.metrics.mv_queries, 1);
             match r {
-                Ok(rows) => return Ok(rows),
+                Ok(n) => return Ok(n),
+                Err(e) if handed => {
+                    // The streaming cursor may still own this session. Do not leave a partial
+                    // result's connection for the next statement on the run.
+                    self.targets[k].conn = None;
+                    return Err(
+                        e.context(format!("reading the materialized table on target {name}"))
+                    );
+                }
                 Err(e) => {
                     if binlog::is_transient(&e) || binlog::is_duplicate_server_id(&e) {
                         self.targets[k].conn = None;
@@ -785,8 +811,9 @@ impl Reads for BufferedCtx {
         _targets: &'a [String],
         _table: &'a str,
         filter: MvFilter<'a>,
+        sink: &'a mut target::MaterializedSink<'a>,
     ) -> MvFut<'a> {
-        Box::pin(self.shadow_read(filter))
+        Box::pin(self.shadow_read(filter, sink))
     }
 
     /// One statement on the run's source session: the instance's counter for the dashboard,
