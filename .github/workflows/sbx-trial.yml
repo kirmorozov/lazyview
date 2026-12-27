@@ -94,6 +94,9 @@ jobs:
           set -u; nproc; free -m; df -h . | tail -n 1
           grep -m1 "model name" /proc/cpuinfo || true
           docker version --format "docker {{.Server.Version}}"; docker compose version
+          # zstd missing (the runner image has none): a shim pipes the stream through a tiny alpine container; tar stays on the host
+          if ! command -v zstd > /dev/null && sudo -n true 2>/dev/null; then sudo -n apt-get update -qq && sudo -n apt-get install -y -qq zstd > /dev/null && echo "zstd: installed with apt"; fi
+          if ! command -v zstd > /dev/null; then mkdir -p "$RUNNER_TEMP/bin"; printf '%s\n' '#!/bin/sh' 'exec docker run --rm -i alpine:3.21 sh -c "apk add -q --no-cache zstd >/dev/null 2>&1 && exec zstd \"\$@\"" sh "$@"' > "$RUNNER_TEMP/bin/zstd"; chmod +x "$RUNNER_TEMP/bin/zstd"; echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"; export PATH="$RUNNER_TEMP/bin:$PATH"; echo "zstd: container shim"; fi
           miss=""; for t in zstd jq curl openssl git tar timeout awk sed; do command -v "$t" > /dev/null || miss="$miss $t"; done
           [ -z "$miss" ] || { echo "::error::runner is missing:$miss (the job needs them)"; exit 1; }
           zstd --version; jq --version; openssl version; git --version
