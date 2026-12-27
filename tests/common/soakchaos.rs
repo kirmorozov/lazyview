@@ -693,15 +693,20 @@ pub async fn run_event<E: SoakEngine>(
                 c.disconnect().await.ok();
                 wait_startup_drained(&mut ev, run.src).await?;
                 let before = ev.reading().await?.counters;
+                let before_views = ev.views().await?;
+                let before_view = before_views
+                    .view(run.src, &blocked)
+                    .cloned()
+                    .with_context(|| format!("{blocked} was not flushed at the outage baseline"))?;
                 let mut block = run.src.conn().await?;
                 install_block(&mut block, &blocked).await?;
                 let log = ev.log_path().to_path_buf();
                 let log_from = std::fs::metadata(&log).map_or(0, |m| m.len());
-                Ok::<_, anyhow::Error>((before, block, log, log_from))
+                Ok::<_, anyhow::Error>((before, before_view, block, log, log_from))
             }
             .await;
             run.writers.resume();
-            let (before, mut block, outage_log, outage_log_from) = match baseline {
+            let (before, before_view, mut block, outage_log, outage_log_from) = match baseline {
                 Ok(v) => v,
                 Err(e) => return Err(e),
             };
@@ -749,18 +754,29 @@ pub async fn run_event<E: SoakEngine>(
             // failure. `/stats` lists only what an engine has flushed itself (`engine.rs:230`), and
             // this engine lived for one outage, so the event reads its own view rather than the
             // whole table: the strict "flushed but not listed in /stats" rule of §4 stays with the
-            // checks, which run on the run's engine after real traffic.
-            let refreshers: Vec<String> = match ev.views().await?.view(run.src, &blocked) {
+            // checks, which run on the run's engine after real traffic. The per-view counter is
+            // cumulative since this engine started, so compare it with the baseline taken after
+            // startup drained; an earlier approved DDL must not be charged to this outage.
+            let after_views = ev.views().await?;
+            let refreshers: Vec<String> = match after_views.view(run.src, &blocked) {
                 None => {
                     problems.push(format!(
                         "{blocked} was never flushed on the engine that saw the outage"
                     ));
                     Vec::new()
                 }
-                Some(vs) if vs.whole_view_refreshes > 0 => {
-                    vec![format!("{blocked}@source = {}", vs.whole_view_refreshes)]
+                Some(vs) => {
+                    let observation = build_observation(&before_view, vs);
+                    extra.push(format!("blocked {blocked} build observation: {observation}"));
+                    if vs.whole_view_refreshes > before_view.whole_view_refreshes {
+                        vec![format!(
+                            "{blocked}@source = {} ({observation})",
+                            vs.whole_view_refreshes - before_view.whole_view_refreshes
+                        )]
+                    } else {
+                        Vec::new()
+                    }
                 }
-                Some(_) => Vec::new(),
             };
             if !refreshers.is_empty() {
                 problems.push(format!(
@@ -1397,7 +1413,7 @@ fn build_observation(before: &ViewNow, after: &ViewNow) -> String {
         .iter()
         .filter_map(|(reason, count)| {
             let old = before.rebuild_reasons.get(reason).copied().unwrap_or(0);
-            (count != &old).then(|| format!("{reason}+{}", count.saturating_sub(old)))
+            (*count != old).then(|| format!("{reason}+{}", count.saturating_sub(old)))
         })
         .collect::<Vec<_>>()
         .join(",");
@@ -1412,7 +1428,7 @@ fn build_observation(before: &ViewNow, after: &ViewNow) -> String {
         after.builds,
         before.whole_view_refreshes,
         after.whole_view_refreshes,
-        if reasons.is_empty() { "none" } else { &reasons },
+        if reasons.is_empty() { "none" } else { reasons.as_str() },
         last
     )
 }
