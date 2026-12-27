@@ -818,6 +818,18 @@ impl Engine {
                                     .expect("the fence park semaphore is never closed");
                             }
                         }
+                        if connection_lost {
+                            // A client-side timeout marks the RoleConn lost without being in
+                            // binlog::is_transient. Do not fall through to another fence mechanism
+                            // on that dead session: the next operation can return SourceLost through
+                            // `?`, ending the stream before it drains the build report. Heal through
+                            // the existing bounded reconnect path and let the next stream turn take
+                            // the queued report. The successful fence path is unchanged; this costs
+                            // one connection-loss classification and, only on failure, one existing
+                            // heal attempt.
+                            self.heal_src().await;
+                            return Ok(false);
+                        }
                         if binlog::is_transient(&e) {
                             // #1005: an answered lock conflict is retried later on the same connection.
                             if supervisor::transient_conn(&e) {
