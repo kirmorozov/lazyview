@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use super::pg_types::CallTypes;
 use super::*;
 use super::{columns::*, expr::*, follow::Statements, parse::*, plan::*, routes::*, vocab::*};
@@ -31,8 +33,9 @@ pub(crate) fn plan_block_normalized(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
+    shape: QueryShape,
 ) -> Result<ViewPlan> {
-    plan_block_impl(def, default_schema, tables, None, false)
+    plan_block_impl(def, default_schema, tables, None, false, shape)
 }
 
 /// [`plan_block`], or the full plan of the statement for the reason `why_full`.
@@ -42,7 +45,182 @@ pub(crate) fn plan_block_or_full(
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     why_full: Option<&str>,
 ) -> Result<ViewPlan> {
-    plan_block_impl(def, default_schema, tables, why_full, true)
+    let shape = QueryShape::of_query(&def.query);
+    plan_block_impl(def, default_schema, tables, why_full, true, shape)
+}
+
+/// The proof pieces collected by the block planner. `distinct_outputs` is filled separately from
+/// the group alternatives because DISTINCT must never inherit the maintenance-unit reduction.
+#[derive(Default)]
+struct ProofState {
+    distinct_outputs: Option<usize>,
+    groups: Vec<Vec<usize>>,
+}
+
+impl ProofState {
+    fn finish(&self) -> QueryProof {
+        let mut alternatives = self.groups.clone();
+        if let Some(n) = self.distinct_outputs.filter(|n| *n > 0) {
+            alternatives.push((0..n).collect());
+        }
+        QueryProof::new(alternatives)
+    }
+}
+
+/// The existing block planner's expression-to-projection matching, factored so both the written
+/// GROUP BY cover and its reduced alternative use exactly the same resolution rules.
+///
+/// Cost: the `.position` matching pass makes at most E*n candidate checks for E input expressions
+/// and n projection entries. Counting each scope resolution or expression-key comparison as one
+/// operation, that is O(E*n), not O(n); if R bounds one resolution/key computation, the matching
+/// cost is O(E*n*R). The initial E resolutions and result collection are additional, with each
+/// resolution retaining its own cost. `visible_projection_positions` only adds the O(E) collection
+/// after `projection_positions` returns.
+fn projection_positions(
+    expressions: &[Expr],
+    projection: &[(&Expr, Option<String>)],
+    scope: &Scope<'_>,
+) -> Vec<Option<usize>> {
+    let columns: Vec<Option<ColRef>> = expressions.iter().map(|e| scope.resolve(e)).collect();
+    expressions
+        .iter()
+        .zip(columns)
+        .map(|(u, uc)| {
+            projection.iter().position(|(e, _)| match uc {
+                Some(uc) => scope.resolve(e) == Some(uc),
+                None => expr_key(e) == expr_key(u),
+            })
+        })
+        .collect()
+}
+
+fn visible_projection_positions(
+    expressions: &[Expr],
+    projection: &[(&Expr, Option<String>)],
+    scope: &Scope<'_>,
+) -> Option<Vec<usize>> {
+    let positions = projection_positions(expressions, projection, scope);
+    if positions.is_empty() {
+        None
+    } else {
+        positions.into_iter().collect()
+    }
+}
+
+/// Number of visible outputs of a top-level DISTINCT SELECT when it can be counted without
+/// flattening a relation. Explicit output lists need no catalog work, even for a Full plan; a
+/// wildcard over base tables uses the same star expansion as the block planner. Unsupported
+/// derived/CTE wildcards return `None`, never a guessed tuple width.
+///
+/// Cost: count catalog lookups and name comparisons as unit-cost operations. Let S bound the
+/// original query's AST/name work, P its original projection items, J its joins, and C bound the
+/// number of aliases, every table's total catalog columns, every accumulated/visible column
+/// vector, and every USING/NATURAL key list. For one join with L accumulated columns, V right
+/// table catalog columns and K keys, expansion costs O(L*V + K*(L+V) + L+V+K): NATURAL discovery
+/// is the L*V term, while key lookups and both key filters are K*(L+V). Thus all joins cost
+/// O(J*C^2), and expanding the original projection costs O(P + P*C). After expansion, an
+/// unexpanded unqualified wildcard rescans all A aliases and their catalog columns (O(A*C) per
+/// item), while a qualified wildcard searches aliases and counts one table's columns (O(A+C)).
+/// Including cloning and the top-select/projection scans, the whole count is
+/// O(S + P + J + J*C^2 + P*C^2); the last term covers the wildcard rescans and expanded walk.
+/// An explicit projection without a wildcard is O(S + P).
+fn distinct_output_count(
+    query: &Query,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    names: crate::dialect::NameCase,
+) -> Option<usize> {
+    fn top_select(query: &Query) -> Option<&Select> {
+        match query.body.as_ref() {
+            SetExpr::Select(select) => Some(select),
+            SetExpr::Query(inner) => top_select(inner),
+            _ => None,
+        }
+    }
+
+    let select = top_select(query)?;
+    // The caller checked the preserved top-level DISTINCT bit. A lowered query has already turned
+    // that bit into GROUP BY, so the AST's current `distinct` field cannot be used here.
+    if select.projection.is_empty() {
+        return None;
+    }
+    if !select.projection.iter().any(|i| {
+        matches!(
+            i,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    }) {
+        return Some(select.projection.len());
+    }
+
+    let mut select = select.clone();
+    let factor = |f: &TableFactor| -> Option<(String, Arc<TableInfo>)> {
+        match f {
+            TableFactor::Table {
+                name,
+                alias,
+                args: None,
+                ..
+            } => {
+                let table = object_table_ref(name, default_schema)?;
+                let info = tables.get(&table)?.clone();
+                let name = alias
+                    .as_ref()
+                    .map(|a| ident_name(&a.name))
+                    .unwrap_or_else(|| table.1.clone());
+                Some((name, info))
+            }
+            _ => None,
+        }
+    };
+    let mut aliases = Vec::new();
+    for twj in &select.from {
+        aliases.push(factor(&twj.relation)?);
+        for join in &twj.joins {
+            aliases.push(factor(&join.relation)?);
+        }
+    }
+    let using_or_natural = select.from.iter().flat_map(|t| &t.joins).any(|j| {
+        matches!(
+            join_constraint(&j.join_operator),
+            Some(JoinConstraint::Using(_) | JoinConstraint::Natural)
+        )
+    });
+    let expanded = expand_star_over_using(&mut select, default_schema, tables).ok()?;
+    if using_or_natural
+        && !expanded
+        && select
+            .projection
+            .iter()
+            .any(|i| matches!(i, SelectItem::Wildcard(_)))
+    {
+        return None;
+    }
+
+    let mut count = 0;
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard(_) => {
+                count += aliases
+                    .iter()
+                    .map(|(_, table)| table.columns.iter().filter(|c| !c.invisible).count())
+                    .sum::<usize>();
+            }
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(on), _) => {
+                let name = match on.0.last() {
+                    Some(ObjectNamePart::Identifier(ident)) => ident_name(ident),
+                    _ => return None,
+                };
+                let (_, table) = aliases
+                    .iter()
+                    .find(|(alias, _)| names.alias_eq(alias, &name))?;
+                count += table.columns.iter().filter(|c| !c.invisible).count();
+            }
+            SelectItem::QualifiedWildcard(..) => return None,
+            _ => count += 1,
+        }
+    }
+    (count > 0).then_some(count)
 }
 
 fn plan_block_impl(
@@ -51,6 +229,7 @@ fn plan_block_impl(
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     why_full: Option<&str>,
     check_functions: bool,
+    shape: QueryShape,
 ) -> Result<ViewPlan> {
     let schema = def
         .schema
@@ -90,6 +269,21 @@ fn plan_block_impl(
     let has_explicit_collate = has_collate(&def.query);
     // Full rebuilds run the statement exactly as written (ORDER BY matters with LIMIT).
     let full_select = full_select_sql(def, default_schema, tables)?;
+    let has_limit = def.query.limit_clause.is_some() || def.query.fetch.is_some();
+    // A source-DDL re-plan of an affected view is rare and computes this proof once per re-plan,
+    // never per row event. With E group/unit expressions and n visible outputs, projection
+    // matching is O(E*n) resolver/key comparisons; DISTINCT wildcard handling is
+    // O(S + P + J + J*C^2 + P*C^2) with the variables defined on `distinct_output_count`.
+    // No query, no rows read, and only the small alternatives Vec is retained; QueryProof::new
+    // canonicalizes those alternatives afterward, separately from these scans.
+    let proof = RefCell::new(ProofState {
+        distinct_outputs: if shape.was_distinct {
+            distinct_output_count(&def.query, default_schema, tables, def.names)
+        } else {
+            None
+        },
+        ..ProofState::default()
+    });
     let full_with = |reason: &str, watched: Vec<TableRef>, columns| ViewPlan {
         family: def.family,
         schema: schema.clone(),
@@ -112,6 +306,7 @@ fn plan_block_impl(
         units: Vec::new(),
         unit_exprs: Vec::new(),
         unit_in_projection: Vec::new(),
+        unique_proof: proof.borrow().finish(),
         lookup_where: None,
         semis: Vec::new(),
         sql: Statements::default(),
@@ -585,6 +780,20 @@ fn plan_block_impl(
         ..
     } = usage;
 
+    // R1's written alternative is based on the resolved written groups, before reduce_unit. A
+    // hidden group expression makes this alternative unknown rather than pointing at a hidden
+    // materialized unit column. LIMIT/FETCH and windowed plans are outside this first proof rule.
+    if shape.had_explicit_group_by
+        && !resolved_groups.is_empty()
+        && !windowed
+        && top_n.is_none()
+        && !has_limit
+    {
+        if let Some(set) = visible_projection_positions(&resolved_groups, &proj_exprs, &scope) {
+            proof.borrow_mut().groups.push(set);
+        }
+    }
+
     let mode = if top_n.is_some()
         || windowed && (partition.is_empty() || has_agg || !resolved_groups.is_empty())
     {
@@ -701,6 +910,27 @@ fn plan_block_impl(
     } else {
         unit_refs
     };
+    // Compute the projection mapping before any later Full fallback, so a grouped Full plan can
+    // still carry the same written/reduced metadata as an incremental one. This is the existing
+    // reduce_unit result, not a second functional-dependency implementation.
+    let unit_cols: Vec<Option<ColRef>> = unit_refs.iter().map(|e| scope.resolve(e)).collect();
+    let unit_in_projection = projection_positions(&unit_refs, &proj_exprs, &scope);
+    if shape.had_explicit_group_by
+        && mode == Mode::Grouped
+        && !windowed
+        && top_n.is_none()
+        && !has_limit
+        && chosen.is_none()
+        && !unit_refs.is_empty()
+    {
+        if let Some(set) = unit_in_projection
+            .iter()
+            .copied()
+            .collect::<Option<Vec<_>>>()
+        {
+            proof.borrow_mut().groups.push(set);
+        }
+    }
     // The plan's equality edges (the WHERE / inner ON, plus each LEFT-joined alias's own ON)
     // and the column refs of the reduced units: the hop paths of `crate::access` walk them.
     let edges: Vec<Edge> = base_edges
@@ -815,18 +1045,7 @@ fn plan_block_impl(
     }
     // (BIT unit keys: binlog values become unsigned integers and are bound as such; both sides
     // of every comparison see the same number.)
-    let unit_cols: Vec<Option<ColRef>> = unit_refs.iter().map(|e| scope.resolve(e)).collect();
     let unit_exprs: Vec<String> = unit_refs.iter().map(|e| e.to_string()).collect();
-    let unit_in_projection: Vec<Option<usize>> = unit_refs
-        .iter()
-        .zip(&unit_cols)
-        .map(|(u, uc)| {
-            proj_exprs.iter().position(|(e, _)| match uc {
-                Some(uc) => scope.resolve(e) == Some(*uc),
-                None => expr_key(e) == expr_key(u),
-            })
-        })
-        .collect();
 
     let mut alias_plans = Vec::new();
     for (ai, (n, t)) in aliases.iter().enumerate() {
@@ -1159,6 +1378,11 @@ fn plan_block_impl(
         view.order_by = order_by;
         view.limit_clause = top_n;
     }
+    if shape.was_distinct {
+        // The lowered projection is authoritative for incremental plans; the earlier count also
+        // covers Full plans that return before wildcard expansion.
+        proof.borrow_mut().distinct_outputs = Some(select.projection.len());
+    }
     let mut plan = ViewPlan {
         family: def.family,
         schema,
@@ -1173,6 +1397,7 @@ fn plan_block_impl(
         units: unit_refs,
         unit_exprs,
         unit_in_projection,
+        unique_proof: proof.borrow().finish(),
         lookup_where: lookup_where.map(Box::new),
         semis: Vec::new(),
         alias_filters,
@@ -1291,6 +1516,15 @@ fn bare_column(item: &SelectItem) -> Option<(String, String)> {
 /// right table first); applied join by join along the chain. Only for a FROM of one chain of base tables with
 /// inner / LEFT / RIGHT joins; anything else is left to the caller's fallback. Whether `*` was
 /// expanded.
+///
+/// Cost: count catalog lookups and name comparisons as unit-cost operations. For one join with L
+/// accumulated visible columns, V right table catalog columns and K keys, the cost is
+/// O(L*V + K*(L+V) + L+V+K): NATURAL discovery is the L*V term, key lookups and both `is_key`
+/// filters are K*(L+V), and vector collection/extension is the remaining term. If C bounds every
+/// accumulated/visible vector, key list and catalog table's columns, this is O(C^2) per join. For
+/// J joins, P original projection items and S table-name/AST work, the whole expansion is
+/// O(S + P + J + J*C^2 + P*C), including the initial scans and final wildcard expansion. These are
+/// planning-time catalog/AST walks, not row work.
 pub(crate) fn expand_star_over_using(
     select: &mut Select,
     default_schema: &str,
