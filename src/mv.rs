@@ -2412,6 +2412,14 @@ fn same_rows(a: &[&Row2], b: &[&Row2]) -> bool {
 
 /// Compares old MV rows with the prepared new rows per unit, and within a changed unit per row
 /// key when the layout has one (pure CPU work).
+///
+/// Cost (guard R3): once per apply/diff chunk (chunk-bounded, never per binlog event), with 0
+/// queries. Grouping is O(R), where R = old + new rows of the chunk. Per unit with k rows,
+/// same_rows' two sorts take O(k log k) comparisons, so the per-chunk worst case is O(R log R);
+/// order::plan and the result-collection Vec sorts take O(m log m) comparisons for m result rows.
+/// Each comparison costs O(W) in the row width W (columns). The allocations are the vectors it
+/// builds: groups, comparison/order vectors, and cloned diff keys, proportional to those rows,
+/// units, and row keys. The sorts are pre-existing on main.
 pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
     let old = group(
         layout,
