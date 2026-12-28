@@ -53,6 +53,7 @@ mod common;
 
 use anyhow::{bail, Context, Result};
 use common::pg;
+use common::pgsrc::pg_lsn;
 use lazyview::pgsrc::resume::{self, ServerIdentity};
 use lazyview::pgsrc::slot;
 use lazyview::pgsrc::transport::Options;
@@ -72,18 +73,6 @@ async fn scalar(admin: &Client, sql: &str) -> Result<String> {
         .try_get(0)
         .with_context(|| format!("reading the answer of `{sql}`"))?;
     text.with_context(|| format!("`{sql}` answered NULL"))
-}
-
-/// `pg_lsn`'s text (`1/C298450`) as the number the guard's API uses — the same reading
-/// `tests/pgsrc_transport.rs` uses, for the same reason (the crate's `pg_lsn` has no
-/// `tokio-postgres` type without a `with-*` feature).
-fn pg_lsn(text: &str) -> Result<u64> {
-    let (hi, lo) = text
-        .split_once('/')
-        .with_context(|| format!("not a pg_lsn: `{text}`"))?;
-    let hi = u64::from_str_radix(hi, 16).with_context(|| format!("bad pg_lsn: `{text}`"))?;
-    let lo = u64::from_str_radix(lo, 16).with_context(|| format!("bad pg_lsn: `{text}`"))?;
-    Ok((hi << 32) | lo)
 }
 
 /// The probe names: never created, only ridden on the session's startup parameters. The suffix is
