@@ -11,6 +11,8 @@ pub(crate) struct Scope<'a> {
     pub(crate) aliases: &'a [(String, Arc<TableInfo>)],
     /// How the source server matches a qualifier to an alias (#979).
     pub(crate) names: crate::dialect::NameCase,
+    /// The source family's function argument vocabulary.
+    pub(crate) family: Family,
 }
 
 impl Scope<'_> {
@@ -79,41 +81,45 @@ impl Usage<'_> {
         set_membership: bool,
         allow_select_alias: bool,
     ) {
-        let _ = visit_expressions(root, |e: &Expr| {
-            if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                match self.scope.resolve(e) {
-                    Some((a, c)) => {
-                        self.referenced[a][c] = true;
-                        if set_membership {
-                            self.membership[a][c] = true;
-                        }
-                        // A generated column changes with its base columns (a VIRTUAL one
-                        // has no image of its own): they count as read too.
-                        let t = &self.scope.aliases[a].1;
-                        if let Some(g) = &t.columns[c].generated {
-                            let deps: Vec<usize> = match &g.deps {
-                                Some(d) => d.clone(),
-                                None => (0..t.columns.len()).collect(),
-                            };
-                            for d in deps {
-                                self.referenced[a][d] = true;
-                                if set_membership {
-                                    self.membership[a][d] = true;
+        let _ = crate::analyzer::visit_expressions_with_argument_kinds(
+            root,
+            self.scope.family,
+            |e: &Expr| {
+                if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+                    match self.scope.resolve(e) {
+                        Some((a, c)) => {
+                            self.referenced[a][c] = true;
+                            if set_membership {
+                                self.membership[a][c] = true;
+                            }
+                            // A generated column changes with its base columns (a VIRTUAL one
+                            // has no image of its own): they count as read too.
+                            let t = &self.scope.aliases[a].1;
+                            if let Some(g) = &t.columns[c].generated {
+                                let deps: Vec<usize> = match &g.deps {
+                                    Some(d) => d.clone(),
+                                    None => (0..t.columns.len()).collect(),
+                                };
+                                for d in deps {
+                                    self.referenced[a][d] = true;
+                                    if set_membership {
+                                        self.membership[a][d] = true;
+                                    }
                                 }
                             }
                         }
-                    }
-                    None => {
-                        let is_alias = matches!(e, Expr::Identifier(id)
+                        None => {
+                            let is_alias = matches!(e, Expr::Identifier(id)
                             if self.select_aliases.iter().any(|a| a.eq_ignore_ascii_case(&ident_name(id))));
-                        if !(allow_select_alias && is_alias) {
-                            self.unresolved.get_or_insert_with(|| e.to_string());
+                            if !(allow_select_alias && is_alias) {
+                                self.unresolved.get_or_insert_with(|| e.to_string());
+                            }
                         }
                     }
                 }
-            }
-            ControlFlow::<()>::Continue(())
-        });
+                ControlFlow::<()>::Continue(())
+            },
+        );
     }
 }
 
@@ -612,7 +618,7 @@ pub(crate) fn filter_or_key_column(column: &crate::catalog::Column) -> bool {
 /// Column references in an expression (unresolvable identifiers are ignored).
 pub(crate) fn col_refs(e: &Expr, scope: &Scope) -> Vec<ColRef> {
     let mut out = Vec::new();
-    let _ = visit_expressions(e, |x: &Expr| {
+    let _ = crate::analyzer::visit_expressions_with_argument_kinds(e, scope.family, |x: &Expr| {
         if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             if let Some(c) = scope.resolve(x) {
                 out.push(c);

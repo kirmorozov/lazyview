@@ -16,6 +16,36 @@ use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
 
+use super::ArgumentKind;
+
+/// Date/time unit keywords accepted in the MySQL timestamp function argument positions below.
+pub(crate) const TIME_UNITS: &[&str] = &[
+    "MICROSECOND",
+    "SECOND",
+    "MINUTE",
+    "HOUR",
+    "DAY",
+    "WEEK",
+    "MONTH",
+    "QUARTER",
+    "YEAR",
+];
+
+/// Function arguments whose SQL role is a keyword rather than a column expression. The position
+/// is zero-based; keeping this table with the function vocabulary lets every analyzer pass apply
+/// the same rule without a function-name special case in the resolver.
+pub(crate) const FUNCTION_ARGUMENT_KINDS: &[(&str, usize, ArgumentKind)] = &[
+    ("TIMESTAMPDIFF", 0, ArgumentKind::TimeUnit),
+    ("TIMESTAMPADD", 0, ArgumentKind::TimeUnit),
+];
+
+pub(crate) fn argument_kind(function: &str, index: usize) -> Option<ArgumentKind> {
+    FUNCTION_ARGUMENT_KINDS
+        .iter()
+        .find(|(name, at, _)| *at == index && name.eq_ignore_ascii_case(function))
+        .map(|(_, _, kind)| *kind)
+}
+
 /// The name a (raw-tokenized) identifier stands for: a doubled quote character inside a quoted
 /// identifier is one character of the name. The owner of both readings of a name, shared with
 /// `crate::analyzer` (see [`ident_name`]).
