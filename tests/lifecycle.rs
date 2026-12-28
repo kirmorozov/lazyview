@@ -870,11 +870,7 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
             "the premise: a view over a table with no row key is kept in full mode: {saved_mode:?}"
         );
         // Changes the 600 s cadence defers; the saved position passes them.
-        exec(
-            &mut c,
-            "INSERT INTO t1 VALUES ('2026-01-01 00:00:03', 3.5)",
-        )
-        .await?;
+        exec(&mut c, "INSERT INTO t1 VALUES ('2026-01-01 00:00:03', 3.5)").await?;
         exec(
             &mut c,
             "UPDATE t1 SET v = v + 10 WHERE id = '2026-01-01 00:00:01'",
@@ -903,11 +899,7 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         // While stopped: the table gets a row key, so the definition now plans incrementally, and
         // one more change.
         exec(&mut c, "ALTER TABLE t1 ADD PRIMARY KEY (id)").await?;
-        exec(
-            &mut c,
-            "INSERT INTO t1 VALUES ('2026-01-01 00:00:04', 4.5)",
-        )
-        .await?;
+        exec(&mut c, "INSERT INTO t1 VALUES ('2026-01-01 00:00:04', 4.5)").await?;
 
         let mut eng = ctx.start_engine(&db, &ov)?;
         let line = eng
