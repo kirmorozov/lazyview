@@ -47,6 +47,52 @@ impl UnitKey {
             Self::Shared(key) => key.as_ref().to_vec().into_boxed_slice(),
         }
     }
+
+    /// The key as an `Arc`: a shared one as it is, an owned one moved in (no payload copy).
+    fn into_shared(self) -> Arc<[Datum]> {
+        match self {
+            Self::Owned(key) => Arc::from(key),
+            Self::Shared(key) => key,
+        }
+    }
+}
+
+/// The next chunk of at most `n` (≥ 1) non-integer keys of `keys` (`left` of them remain), or
+/// `None` when none is left. A chunk takes the next `n` keys whatever they hold, so the number of
+/// chunks — and of statements — a set makes is decided by its size alone, never by the order
+/// its owned and shared keys come out of the hash set (which differs from one set to the next:
+/// a chunk that ended at each change of representation made that count random). A chunk of
+/// owned keys stays [`UnitChunk::Keys`]; one that holds a key shared with the hop answers is
+/// [`UnitChunk::SharedKeys`], and each owned key of that chunk moves into an `Arc` of its own.
+/// Cost: O(n) for the chunk, one Vec of at most `n` keys (two for a chunk that holds both).
+fn key_chunk(
+    keys: &mut impl Iterator<Item = UnitKey>,
+    n: usize,
+    left: usize,
+) -> Option<UnitChunk> {
+    let cap = n.min(left);
+    let mut owned: Vec<Key> = Vec::with_capacity(cap);
+    let mut shared: Option<Vec<Arc<[Datum]>>> = None;
+    for key in keys.take(n) {
+        if let Some(s) = shared.as_mut() {
+            s.push(key.into_shared());
+            continue;
+        }
+        match key {
+            UnitKey::Owned(k) => owned.push(k),
+            UnitKey::Shared(k) => {
+                let mut s = Vec::with_capacity(cap);
+                s.extend(owned.drain(..).map(Arc::<[Datum]>::from));
+                s.push(k);
+                shared = Some(s);
+            }
+        }
+    }
+    match shared {
+        Some(s) => Some(UnitChunk::SharedKeys(s)),
+        None if owned.is_empty() => None,
+        None => Some(UnitChunk::Keys(owned)),
+    }
 }
 
 impl PartialEq for UnitKey {
@@ -147,7 +193,8 @@ impl UnitSet {
         }
     }
 
-    /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys.
+    /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys
+    /// (`⌈ints / n⌉ + ⌈keys / n⌉` chunks, see [`key_chunk`]).
     /// Cost (guard R3): O(K) output work for K keys, with at most `n` keys per chunk allocation.
     /// Shared tuple keys contribute only an `Arc` clone; no whole-set key Vec or payload copy is made.
     pub fn chunks(&self, n: usize) -> Vec<UnitChunk> {
@@ -164,31 +211,12 @@ impl UnitSet {
         if !cur.is_empty() {
             out.push(UnitChunk::Ints(cur));
         }
-        let mut keys = self.keys.iter().peekable();
-        while keys.peek().is_some() {
-            let shared = matches!(keys.peek(), Some(UnitKey::Shared(_)));
-            let mut owned = Vec::new();
-            let mut shared_keys = Vec::new();
-            while owned.len() + shared_keys.len() < n {
-                match (shared, keys.peek()) {
-                    (false, Some(UnitKey::Owned(_))) => {
-                        if let Some(UnitKey::Owned(k)) = keys.next() {
-                            owned.push(Key::clone(k));
-                        }
-                    }
-                    (true, Some(UnitKey::Shared(_))) => {
-                        if let Some(UnitKey::Shared(k)) = keys.next() {
-                            shared_keys.push(Arc::clone(k));
-                        }
-                    }
-                    _ => break,
-                }
-            }
-            if shared {
-                out.push(UnitChunk::SharedKeys(shared_keys));
-            } else {
-                out.push(UnitChunk::Keys(owned));
-            }
+        // (An owned key is cloned, a shared one gives an `Arc` clone.)
+        let mut left = self.keys.len();
+        let mut keys = self.keys.iter().cloned();
+        while let Some(c) = key_chunk(&mut keys, n, left) {
+            left -= c.len();
+            out.push(c);
         }
         out
     }
@@ -218,7 +246,7 @@ impl From<UnitSet> for crate::dedup::IdSet {
 /// sorted integer keys first, then the other keys.
 pub struct ChunkCursor {
     ints: IntSet,
-    keys: std::iter::Peekable<std::collections::hash_set::IntoIter<UnitKey>>,
+    keys: std::collections::hash_set::IntoIter<UnitKey>,
     left: usize,
 }
 
@@ -227,7 +255,7 @@ impl ChunkCursor {
         let left = units.len();
         ChunkCursor {
             ints: units.ints,
-            keys: units.keys.into_iter().peekable(),
+            keys: units.keys.into_iter(),
             left,
         }
     }
@@ -250,27 +278,9 @@ impl ChunkCursor {
             self.left -= v.len();
             return Some(UnitChunk::Ints(v));
         }
-        if self.keys.peek().is_some() {
-            if matches!(self.keys.peek(), Some(UnitKey::Shared(_))) {
-                let mut v = Vec::with_capacity(n.min(self.left));
-                while v.len() < n && matches!(self.keys.peek(), Some(UnitKey::Shared(_))) {
-                    if let Some(UnitKey::Shared(k)) = self.keys.next() {
-                        v.push(k);
-                    }
-                }
-                self.left -= v.len();
-                return Some(UnitChunk::SharedKeys(v));
-            }
-            let mut v = Vec::with_capacity(n.min(self.left));
-            while v.len() < n && matches!(self.keys.peek(), Some(UnitKey::Owned(_))) {
-                if let Some(UnitKey::Owned(k)) = self.keys.next() {
-                    v.push(k);
-                }
-            }
-            self.left -= v.len();
-            return Some(UnitChunk::Keys(v));
-        }
-        None
+        let c = key_chunk(&mut self.keys, n, self.left)?;
+        self.left -= c.len();
+        Some(c)
     }
 
     /// Everything not handed out yet, back as a set (carry-over of an interrupted run).
@@ -5621,6 +5631,53 @@ mod tests {
             cursor_chunks += 1;
         }
         assert_eq!(cursor_chunks, keys.len());
+    }
+
+    /// A set of owned and shared keys makes ⌈keys / n⌉ chunks whatever order the hash set gives
+    /// them in, through `chunks` and the cursor alike: the statement count of a refresh is the
+    /// same for the same units (a split at each change of representation made it random).
+    #[test]
+    fn mixed_key_chunks_count_by_size_alone() {
+        let key = |i: u8| vec![Datum::Bytes(vec![i]), Datum::Int(i64::from(i))];
+        let shared: Vec<Arc<[Datum]>> = (0..3).map(|i| Arc::from(key(i))).collect();
+        let mut set = UnitSet::default();
+        for k in &shared {
+            set.keys.insert(UnitKey::Shared(Arc::clone(k)));
+        }
+        for i in 3..6 {
+            set.insert(key(i).into_boxed_slice());
+        }
+        for n in 1..=7 {
+            let chunks = set.chunks(n);
+            assert_eq!(chunks.len(), 6usize.div_ceil(n), "chunks({n})");
+            let mut cursor = ChunkCursor::new(set.clone());
+            let mut from_cursor = Vec::new();
+            while let Some(c) = cursor.next_chunk(n) {
+                from_cursor.push(c);
+            }
+            assert_eq!(from_cursor.len(), 6usize.div_ceil(n), "cursor({n})");
+            for c in chunks.iter().chain(&from_cursor) {
+                assert!(c.len() <= n);
+                // A chunk holding a shared key keeps that key's `Arc`.
+                if let UnitChunk::SharedKeys(v) = c {
+                    for k in v.iter().filter(|k| shared.iter().any(|s| s[..] == k[..])) {
+                        assert!(shared.iter().any(|s| Arc::ptr_eq(s, k)));
+                    }
+                }
+            }
+            let mut all: Vec<Key> = chunks.iter().flat_map(chunk_keys).collect();
+            all.sort();
+            assert_eq!(all, (0..6).map(|i| key(i).into_boxed_slice()).collect::<Vec<_>>());
+        }
+        // Owned keys alone keep the owned chunk.
+        let mut owned = UnitSet::default();
+        for i in 0..4 {
+            owned.insert(key(i).into_boxed_slice());
+        }
+        assert!(owned
+            .chunks(3)
+            .iter()
+            .all(|c| matches!(c, UnitChunk::Keys(_))));
     }
 
     fn chunk_keys(c: &UnitChunk) -> Vec<Key> {
