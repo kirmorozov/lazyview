@@ -1711,6 +1711,7 @@ pub(super) mod tests {
         let named = accumulate::tests::name_plan();
         let route = accumulate::tests::name_route(&named);
         let metrics = Metrics::default();
+        let targets: &[String] = &[];
         for n in [10usize, 100_000] {
             let want = (n, n.div_ceil(PER) as u64, 1);
             let mut units = UnitSet::default();
@@ -1719,7 +1720,7 @@ pub(super) mod tests {
                 .map(|i| Key::from([Datum::Int(i as i64), Datum::Int(0)]))
                 .collect();
             let mut r = ChunkReads::new(PER);
-            lineage_lookup(&mut r, &lineage, &layout, alias, &keys, (&[], "t"), true, &mut units)
+            lineage_lookup(&mut r, &lineage, &layout, alias, &keys, (targets, "t"), true, &mut units)
                 .await
                 .unwrap();
             let lineage_counts = r.counts();
@@ -1729,7 +1730,7 @@ pub(super) mod tests {
                 .map(|i| (route, Key::from([Datum::Int(i as i64)])))
                 .collect();
             let mut r = ChunkReads::new(PER);
-            name_lookups(&mut r, &metrics, &named, &layout, &pending, (&[], "t"), &mut units)
+            name_lookups(&mut r, &metrics, &named, &layout, &pending, (targets, "t"), &mut units)
                 .await
                 .unwrap();
             let name_counts = r.counts();
