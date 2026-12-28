@@ -22,6 +22,7 @@ mod json_units;
 mod jsonb_units;
 mod naming;
 mod pg_determinism;
+mod proof_metadata;
 mod semi_joins;
 mod virtuals;
 

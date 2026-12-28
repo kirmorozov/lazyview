@@ -138,6 +138,11 @@ impl<'a> Builder<'a> {
             semi_blockers: Vec::new(),
             qualified: false,
             distinct_was: false,
+            proof_shape: if self.depth.get() == 0 {
+                crate::analyze::QueryShape::of_select(s)
+            } else {
+                Default::default()
+            },
             tail,
         };
         normalize::block(self, &mut b, scope)?;

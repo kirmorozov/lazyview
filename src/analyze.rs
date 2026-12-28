@@ -46,10 +46,10 @@ pub use self::parse::{
     is_create_statement_in, parse_definition, parse_definition_in, parse_select, parse_select_in,
     referenced_tables, same_body, same_body_in, select_tables, select_tables_in, ParsedDef,
 };
-pub(crate) use self::plan::int_sql;
+pub(crate) use self::plan::{int_sql, QueryShape};
 pub use self::plan::{
     AliasPlan, CascadeRoute, Clauses, ConstFilter, Edge, LineageKey, MapPlan, Mode, PartialUnits,
-    Pinned, Presence, SemiJoin, ViewPlan,
+    Pinned, Presence, QueryProof, SemiJoin, ViewPlan,
 };
 pub(crate) use self::routes::{cascade_routes, join_constraint};
 pub(crate) use self::vocab::{ident_name, qident, STAR_USING};
