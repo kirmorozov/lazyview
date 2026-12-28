@@ -4,9 +4,9 @@ description: "Materialized views for MySQL and MariaDB: lazyview reads the binlo
 type: application
 # The chart and the application it ships are released together: bump version and appVersion in
 # the same commit, so `helm show chart` and the rendered `app.kubernetes.io/version` agree.
-version: 0.1.0
+version: 0.2.0
 # The lazyview release these manifests are written for; image.tag defaults to it.
-appVersion: "0.1.0"
+appVersion: "0.2.0"
 # policy/v1 PDBs with unhealthyPodEvictionPolicy, the restricted Pod Security Standard and the
 # autoscaling/v2-free manifests this chart renders.
 kubeVersion: ">=1.25.0-0"
