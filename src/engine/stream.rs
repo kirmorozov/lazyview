@@ -631,6 +631,12 @@ impl Engine {
         // #684: a binlog connection that reached another server than this run's (`stream_server`)
         // ends the run with this error, after the shutdown path below.
         let mut switched: Option<anyhow::Error> = None;
+        // A gate of the PostgreSQL stream refused a reconnect's boundary: the run ends with that
+        // error too, but through the whole shutdown path below. Unlike `switched`, the server the
+        // endpoint reaches now is the same cluster, so the final flush and the final save are this
+        // run's own: the row then holds where the views are, and the next start asks the gate the
+        // question this run was refused on instead of one about an older save.
+        let mut refused: Option<anyhow::Error> = None;
         // Since when there is no stream, for the targets that are behind (`lag::source_was_away`).
         let mut away: Option<Instant> = None;
         'reconnect: loop {
@@ -804,9 +810,14 @@ impl Engine {
                 }
                 Err(e) => {
                     // A gate of the PostgreSQL stream refused the position: asking again asks the
-                    // same question, so the run stops with the gate's line.
+                    // same question, so the run stops with the gate's line. The boundary it was
+                    // refused on can be past the last periodic save (up to one persist interval),
+                    // so the run leaves through the shutdown path: its forced save writes the
+                    // applied floor, and a restart is refused on that position, not admitted on
+                    // an older one that lies before a promoted node's branch point.
                     if crate::pgsrc::stream::resume_stop(&e).is_some() {
-                        return Err(e);
+                        refused = Some(e);
+                        break 'reconnect;
                     }
                     // #684: the endpoint reaches another server now (a VIP or DNS failover under a
                     // running stream). Every position this run holds names a place in the binlog
@@ -1297,7 +1308,7 @@ impl Engine {
         // row is given back by the task as it ends, so the process waits for it (bounded).
         self.lock_task.stop_and_wait().await;
         info!("stopped");
-        match switched {
+        match switched.or(refused) {
             Some(e) => Err(e),
             None => Ok(()),
         }
