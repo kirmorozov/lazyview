@@ -2215,13 +2215,28 @@ pub async fn save_position<'a>(
     c: &Cursor,
     epoch: u64,
 ) -> Result<Cursor> {
+    Ok(save_position_at(conn, instance, c, epoch).await?.0)
+}
+
+/// [`save_position`], and where the meta server's WAL stood once the save was committed: `Some` on
+/// the PostgreSQL store (its read-back reads `pg_current_wal_lsn()` after the commit, no round trip
+/// of its own), `None` on the MySQL family's. The engine's flush is the one caller that needs the
+/// second half: when the store is the source cluster, the slot's ack of the saved position waits
+/// until the stream has read up to it ([`crate::pgsrc::ack`], failover finding E).
+pub async fn save_position_at<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    instance: &str,
+    c: &Cursor,
+    epoch: u64,
+) -> Result<(Cursor, Option<u64>)> {
     let conn = match conn.into() {
         MetaConn::Mysql(c) => c,
         MetaConn::Postgres { client, schema } => {
             let epoch = i64::try_from(epoch).context("the leadership epoch is past a BIGINT")?;
-            let kept =
-                postgres::save_position(client, schema, instance, &c.to_string(), epoch).await?;
-            return saved_cursor(c.flavor(), &kept);
+            let (kept, wal) =
+                postgres::save_position_at(client, schema, instance, &c.to_string(), epoch)
+                    .await?;
+            return Ok((saved_cursor(c.flavor(), &kept)?, Some(wal)));
         }
     };
     // `binlog_cursor` is the value a start reads; the two pre-cursor columns stay filled through
@@ -2292,7 +2307,7 @@ pub async fn save_position<'a>(
             chars.unwrap_or(0),
         );
     }
-    Ok(c.clone())
+    Ok((c.clone(), None))
 }
 
 /// The size of the statement [`save_position_pair`] puts on the wire, to within the packet header:

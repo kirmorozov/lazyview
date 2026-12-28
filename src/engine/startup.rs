@@ -876,6 +876,13 @@ impl Engine {
             &metrics.gauges.index_recheck_epoch_ms,
             crate::metrics::unix_millis(),
         );
+        // Failover finding E: a PostgreSQL metadata store on the source's own endpoint writes every
+        // status save into the source's WAL, so the slot's ack of a saved position waits until the
+        // stream has read that save back (`crate::pgsrc::ack`). The metadata role resolves to
+        // `LAZYVIEW_DSN` unless its own DSN is set, so the same text is the same endpoint; a store on
+        // another endpoint keeps acks following saves.
+        let pg_meta_on_source = family == crate::dialect::Family::Postgres
+            && matches!(&meta_opts, target::Opts::Postgres(d) if *d == cfg.dsn);
         let mut e = Engine {
             cfg,
             metrics,
@@ -979,6 +986,9 @@ impl Engine {
             stream_server: String::new(),
             pg_identity: None,
             pg_acked: 0,
+            pg_meta_on_source,
+            pg_ack_hold: Default::default(),
+            pg_ack_recheck: None,
             pg_reopen: false,
             replay_until: None,
             catchup_hooks,

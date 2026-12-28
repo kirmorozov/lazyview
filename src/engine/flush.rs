@@ -330,11 +330,41 @@ impl Engine {
     /// further. The save is this flush's `persist_position`, already done, so the reader's save
     /// step has nothing left to write. A MySQL stream has no slot: one tag read per flush, no
     /// allocation and no query.
+    ///
+    /// Failover finding E (lv-super's S5 ruling): when the meta store is the source cluster
+    /// ([`Engine::pg_meta_on_source`]), the position acked is the newest save the stream has read
+    /// back — its own WAL position at or below the stream's WAL end — so a guarded standby holds
+    /// the status row before its copy of the slot can move past it ([`crate::pgsrc::ack`]). The
+    /// flush's own save is the newest and has rarely come back yet, so in steady state this acks
+    /// the save before it: the ack trails the saved cursor by one save, never more WAL than one
+    /// persist interval's. A held ack arms [`Engine::pg_ack_recheck`], one persist interval out, so
+    /// on a source that has gone quiet the flush looks again and the ack goes out within about one
+    /// interval of the stream reading the save back. Cost: one relaxed load and at most two
+    /// comparisons per flush, one `Option<Instant>` more among the flush deadline's candidates; nothing
+    /// else per event. A meta store elsewhere acks the saved position at once, as before.
     async fn ack_saved(&mut self, reader: &mut Reader) -> Result<()> {
         let Reader::Postgres(r) = reader else {
             return Ok(());
         };
-        let saved = self.persisted_at.pos;
+        let saved = if self.pg_meta_on_source {
+            let read = r.server_wal_end();
+            let at = self.pg_ack_hold.ackable(read);
+            self.pg_ack_recheck = self.pg_ack_hold.held().map(|(pos, save_wal)| {
+                debug!(
+                    saved = pos,
+                    save_wal,
+                    read,
+                    "the slot ack waits for the stream to read the status save back"
+                );
+                Instant::now() + self.cfg.position_persist_interval
+            });
+            match at {
+                Some(at) => at,
+                None => return Ok(()),
+            }
+        } else {
+            self.persisted_at.pos
+        };
         if saved <= self.pg_acked {
             return Ok(());
         }
@@ -740,7 +770,10 @@ impl Engine {
             .into_iter()
             .flatten()
             .max();
-        let next = [urgent, batch, persist, idle_save]
+        // Failover finding E: an ack held behind a status save the stream has not read back is
+        // looked at again one persist interval later (`ack_saved`), so a quiet source does not keep
+        // it waiting for the next change. Cost: one `Option<Instant>` more in this list.
+        let next = [urgent, batch, persist, idle_save, self.pg_ack_recheck]
             .into_iter()
             .flatten()
             .min();

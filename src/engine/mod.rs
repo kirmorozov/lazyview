@@ -1873,6 +1873,19 @@ struct Engine {
     pg_identity: Option<String>,
     /// The last position the PostgreSQL slot was told it may release WAL up to.
     pg_acked: u64,
+    /// The metadata store is the PostgreSQL source's own cluster (its DSN is `LAZYVIEW_DSN`): each
+    /// status save is then WAL of the source, and the slot's ack of a saved position waits until
+    /// the stream has read that save back ([`crate::pgsrc::ack`], failover finding E). `false` for a
+    /// MySQL-family source and for a metadata store on another endpoint, whose acks follow the
+    /// saves as before.
+    pg_meta_on_source: bool,
+    /// The saves whose ack waits for the stream to read them back (only when
+    /// [`Self::pg_meta_on_source`]).
+    pg_ack_hold: crate::pgsrc::ack::AckHold,
+    /// When the flush looks again at an ack [`Self::pg_ack_hold`] still holds: one persist interval
+    /// after the flush that held it, so a held ack goes out without waiting for the next change.
+    /// `None` while nothing is held.
+    pg_ack_recheck: Option<Instant>,
     /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
     pg_reopen: bool,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog

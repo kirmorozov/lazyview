@@ -1118,7 +1118,7 @@ impl Engine {
             let (instance, epoch) = (&self.cfg.instance_id, self.leader.epoch);
             let save = self
                 .meta
-                .run(async |c| meta::save_position(c, instance, &wanted, epoch).await);
+                .run(async |c| meta::save_position_at(c, instance, &wanted, epoch).await);
             // #658: a save the **price** accepted is one the probe measured inside what the data path
             // already allows, and the loop may wait for it as long as it takes. A save the **bound**
             // accepted is one the probe called unaffordable, and nothing but this patience says how
@@ -1183,7 +1183,15 @@ impl Engine {
                     pos != self.persisted_at || self.persisted.gtid() != wanted.gtid();
                 return Ok(());
             };
-            let saved = saved?;
+            let (saved, save_wal) = saved?;
+            // Failover finding E: on a metadata store that is the source cluster, this save is WAL
+            // of the source, and the slot's ack of `pos` waits until the stream has read up to where
+            // the server's WAL stood once it was committed (`ack_saved`). O(1) per save.
+            if self.pg_meta_on_source {
+                if let Some(wal) = save_wal {
+                    self.pg_ack_hold.saved(pos.pos, wal);
+                }
+            }
             // #853: the whole-cursor save is the other statement of the pair that lands on the
             // source; counted with the fixed-size one above (`save_pair_and_time`).
             crate::metrics::Metrics::add(&self.metrics.position_saves, 1);
