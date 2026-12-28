@@ -138,6 +138,11 @@ impl<'a> Builder<'a> {
             semi_blockers: Vec::new(),
             qualified: false,
             distinct_was: false,
+            proof_shape: if self.depth.get() == 0 {
+                crate::analyze::QueryShape::of_select(s)
+            } else {
+                Default::default()
+            },
             tail,
         };
         normalize::block(self, &mut b, scope)?;
@@ -374,6 +379,8 @@ pub(crate) struct Resolver {
     aliases: Vec<String>,
     /// The server's rule for matching a qualifier to an alias.
     names: crate::dialect::NameCase,
+    /// The source family's function argument vocabulary.
+    pub(crate) family: crate::dialect::Family,
     schemas: Vec<Option<String>>,
     /// Items joined with `USING (…)`: their coalesced column names.
     using: Vec<Vec<String>>,
@@ -412,6 +419,7 @@ impl Resolver {
             cols: b.items.iter().map(Item::columns).collect(),
             aliases: b.items.iter().map(|i| i.alias.clone()).collect(),
             names: b.names,
+            family: b.family,
             schemas: b
                 .items
                 .iter()
