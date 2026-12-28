@@ -246,11 +246,14 @@ impl Engine {
 
         // A previously maintained incremental target must not fall through to Rejoin when its
         // build failed before a Lag entry existed. Seed that entry from the live buffer. Known
-        // units use the ordinary retry path; an empty or non-traceable buffer is an explicit
-        // unknown-lag wait, with its floor retained rather than a silent whole-view rebuild.
+        // units use the ordinary retry path. A whole-view debt is bounded when the plan has unit
+        // cursors; an empty, non-traceable or unbounded buffer is an explicit unknown-lag wait,
+        // with its floor retained rather than a silent whole-view rebuild.
         if maintained && plan.is_some_and(|p| p.is_incremental()) {
             if let Some(l) = s.live.as_mut() {
                 if !l.lag.contains_key(t) {
+                    let sweepable =
+                        crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
                     let dirty = &l.dirty;
                     let empty = dirty.units.is_empty()
                         && dirty.partial.iter().all(UnitSet::is_empty)
@@ -269,7 +272,8 @@ impl Engine {
                         && dirty.marks.is_empty()
                         && dirty.holds.is_empty()
                         && dirty.name_pending.is_empty();
-                    let unknown = !traceable;
+                    let bounded_all = dirty.all && !dirty.rebuild && sweepable;
+                    let unknown = dirty.rebuild || (!traceable && !bounded_all);
                     let whole = !empty && (dirty.rebuild || dirty.all || !traceable);
                     let since = l.since.clone().unwrap_or_else(|| boundary.clone());
                     let units = dirty.units.clone();
@@ -292,7 +296,7 @@ impl Engine {
                             posted: UnitSet::default(),
                             posted_partial: Vec::new(),
                             posted_all: whole,
-                            posted_all_bounded: false,
+                            posted_all_bounded: bounded_all,
                             unknown,
                             fed: Default::default(),
                         },

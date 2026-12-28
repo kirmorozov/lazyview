@@ -727,6 +727,9 @@ pub(super) fn owe_excluded_target(
     if l.lag.get(t).is_some_and(|g| g.shed) {
         return false;
     }
+    // `dirty.all` is bounded when this plan has unit cursors. The current outage may prevent a
+    // live sweep, but it does not make the shape unbounded for a later handback.
+    let sweepable = crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
     l.lag.entry(t.to_string()).or_insert_with(|| Lag {
         units: UnitSet::default(),
         partial: Vec::new(),
@@ -772,7 +775,7 @@ pub(super) fn owe_excluded_target(
             g.posted.extend((*units).clone());
             extend_partial(&mut g.posted_partial, partial.to_vec());
             if *all {
-                g.posted_all_bounded = false;
+                g.posted_all_bounded = sweepable;
                 g.posted_all = true;
             }
         }
@@ -4130,6 +4133,44 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    /// Excluded-target debt uses the same proof as a refresh: a plan with unit cursors is bounded,
+    /// while a layout that cannot bind those cursors is not.
+    #[test]
+    fn excluded_whole_view_debt_uses_the_plan_sweep_bound() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let units = UnitSet::default();
+        let debt = RoundDebt::Units {
+            units: &units,
+            partial: &[],
+            all: true,
+        };
+        let mut bounded = live(&p, false, None);
+        bounded.layout.unit_pos = vec![0; p.unit_exprs.len()];
+        assert!(owe_excluded_target(
+            &mut bounded,
+            "t1",
+            &debt,
+            &pos("binlog.000003", 42),
+            Instant::now(),
+        ));
+        let g = bounded.lag.get_mut("t1").expect("the debt was recorded");
+        assert!(g.posted_all_bounded);
+        assert!(g.pay_whole_view(&Mode::Spj).is_some());
+
+        let mut unbounded = live(&p, false, None);
+        assert!(owe_excluded_target(
+            &mut unbounded,
+            "t1",
+            &debt,
+            &pos("binlog.000003", 42),
+            Instant::now(),
+        ));
+        let g = unbounded.lag.get_mut("t1").expect("the debt was recorded");
+        assert!(!g.posted_all_bounded);
+        assert!(g.pay_whole_view(&Mode::Spj).is_none());
+        assert!(g.unknown && g.all && g.posted_all);
     }
 
     /// An unenumerable incremental handback keeps its debt and floor until an explicit replacement
