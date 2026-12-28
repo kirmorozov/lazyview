@@ -1928,6 +1928,8 @@ struct Engine {
     generation: u64,
     build_tx: mpsc::UnboundedSender<BuildReport>,
     build_rx: Option<mpsc::UnboundedReceiver<BuildReport>>,
+    /// One-shot test gate before a connection-class GTID fence error is handled.
+    fence_park: Option<Arc<tokio::sync::Semaphore>>,
     build_slots: Arc<tokio::sync::Semaphore>,
     /// The lines owed once per view, never once per build, this engine has said
     /// ([`build::Said`]: the no-key WARN, a target's key refusal).

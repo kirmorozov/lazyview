@@ -148,6 +148,21 @@ impl Engine {
         }
     }
 
+    /// Lets go the one-shot fence gate of `LAZYVIEW_TEST_FENCE_PARK` after the test has healed
+    /// the source. The gate is the harness's, not a delay in the engine.
+    pub fn release_fence_park(&self) -> Result<()> {
+        match self.cfg.fence_park.as_ref() {
+            Some(gate) => {
+                gate.add_permits(1);
+                Ok(())
+            }
+            None => bail!(
+                "release_fence_park: LAZYVIEW_TEST_FENCE_PARK was not set for this engine, so \
+                 nothing is parked to release"
+            ),
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.metrics.snapshot()
     }
