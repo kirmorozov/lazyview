@@ -38,11 +38,10 @@ name: nightly coverage
 # mysql-family-source x pg17 grid, the
 # pg17 + pg18 + pg19 source job with the S2a-tls walsender-over-TLS leg, the multi-server job, and the unit
 # tests. It skips what cannot add a line of src/: the soaks (timed, not behavioural), the image/e2e/scan jobs,
-# and the cluster lanes (two of the four are gated off behind #568/#569 anyway). One chaos cell per
-# family is enough because the fault paths in src/ are flavor-independent: the same argument that keeps the
-# chaos binary out of the plain shards. `full_matrix` on a manual run switches to `scripts/ci-cells.sh --cells
-# full`, every flavor's DSN in the family cells and the advisory pre-release group included, for anyone who wants the
-# every-flavor number.
+# and the cluster lanes (two of the four are gated off behind #568/#569 anyway). Bounded chaos cells keep
+# each job to at most two flavors; `full_matrix` on a manual run switches to `scripts/ci-cells.sh --cells
+# full`, every flavor's DSN in those cells and the advisory pre-release group included, for anyone who wants
+# the every-flavor number.
 #
 # COST (measured on main run 47672629370, the same jobs UNINSTRUMENTED -- every figure below is that run's own
 # job wall time, checkout and server boot included, so it is what a runner bills and not a guess):
@@ -71,7 +70,7 @@ on:
   workflow_dispatch:
     inputs:
       full_matrix:
-        description: 'every flavor DSN runs in the family chaos cells and the advisory pre-release group runs too (scripts/ci-cells.sh --cells full)'
+        description: 'every flavor DSN runs in the bounded chaos cells and the advisory pre-release group runs too (scripts/ci-cells.sh --cells full)'
         required: false
         type: boolean
         default: false

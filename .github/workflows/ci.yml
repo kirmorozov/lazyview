@@ -43,7 +43,7 @@ name: ci
 #                             branch that predates soak.yml's first merge).
 #   push (main, v*)        -> the comprehensive set (the nightly adds the soak, from soak.yml):
 #                             every supported flavor in the group cells with the slow tier included, the
-#                             chaos binary on EVERY flavor (one cell per family), multi-server, every PostgreSQL
+#                             chaos binary on EVERY flavor (bounded cells of at most two flavors), multi-server, every PostgreSQL
 #                             grid, the bounded soak, the image. Pushes to main queue (the concurrency group
 #                             below): one run goes, at most one waits, a newer merge replaces the waiting
 #                             run, a started run is never cancelled. A red here is handled at once: an
@@ -115,11 +115,11 @@ name: ci
 # the binaries from the build artifact, start their group's servers with ONE `docker compose up`
 # and execute their shard against ALL of them at once, the way the PostgreSQL jobs run pg17-pg19
 # in one job (owner 2026-11-26: "build once, fan out the runs ... make sure we efficient on code";
-# "every supported flavor stays blocking on main"): the comprehensive set is 27 cells -- the
+# "every supported flavor stays blocking on main"): the comprehensive set is 32 cells -- the
 # latest-LTS, mysql, mariadb, advisory and supervisor-off groups x binary shards (23: the latest-LTS
 # five are in it too, lv-super's ruling of 2026-12-06 that main and the nightly run the latest-lts
-# tier; scripts/ci-cells.sh rule 10 pins it) plus one chaos cell per family
-# (4 including the supervisor-off and advisory legs) -- and a PR runs the cells its paths select (scripts/ci-cells.sh
+# tier; scripts/ci-cells.sh rule 10 pins it) plus nine bounded chaos cells
+# (3 mysql + 4 mariadb + the supervisor-off and advisory legs) -- and a PR runs the cells its paths select (scripts/ci-cells.sh
 # is the one definition; the `scope` job feeds it to the matrix). A flavor that goes red on main
 # after a landing is reverted or fixed forward the SAME DAY.
 # Registry and boot discipline (#489): every job that starts compose servers pulls its images first
@@ -132,10 +132,10 @@ name: ci
 # start step, and the cell went on running its chaos suites against a proxy that never existed.
 # The network-chaos suite (tests/chaos.rs) runs on a PR only where its paths select it (chaos2: mysql84 +
 # mariadb1011; chaos: every blocking flavor), and the
-# comprehensive set runs it on EVERY flavor, one cell per family (owner 2026-11-27: each proxy
-# dials its flavor's compose service, tests/common/toxi.rs:70-80, so all family DSNs run in parallel --
-# the cells whose `run: "chaos"` entries start the toxiproxy daemon and every server in their family
-# (compose profile `chaos`). The scenarios are required (scripts/chaos-gate.sh fails the step on any
+# comprehensive set runs it on EVERY flavor, in bounded cells of at most two flavors (owner 2026-11-27:
+# each proxy dials its flavor's compose service, tests/common/toxi.rs:70-80, so all DSNs in a cell run
+# in parallel -- the cells whose `run: "chaos"` entries start the toxiproxy daemon and every server in
+# that cell (compose profile `chaos`). The scenarios are required (scripts/chaos-gate.sh fails the step on any
 # failure tests/chaos-known-red.txt does not list, and prints the listed ones in the job summary), the
 # toxi self-tests required. The
 # plain integration suites of those jobs are gated by the same script, on
@@ -2424,18 +2424,19 @@ jobs:
     #   shard E -- the exclusive suite as a LOOP over the group's flavors: it restarts its server's
     #              container (tests/exclusive.rs:14-20,40 names ONE container per invocation), so
     #              one invocation per flavor, ~2 min each (tmp/out/lv-git-keeper/multi-server-facts.md)
-    #   shard CHAOS-<family> -- the chaos binary over the toxiproxy daemon, ONE CELL PER FAMILY on the
-    #              comprehensive set: every family DSN runs in parallel (tests/common/mod.rs:1434-1452),
-    #              and each proxy dials its own flavor's compose service (tests/common/toxi.rs:70-80).
-    #              These cells start all family servers + the daemon; chaos_tgt_pg_ runs in postgres-target. The
+    #   shard CHAOS-<family>-<n> -- the chaos binary over the toxiproxy daemon, in bounded cells of at
+    #              most two flavors on the comprehensive set: every DSN in a cell runs in parallel
+    #              (tests/common/mod.rs:1434-1452), and each proxy dials its own flavor's compose service
+    #              (tests/common/toxi.rs:70-80). These cells start their cell's servers + the daemon;
+    #              chaos_tgt_pg_ runs in postgres-target. The
     #              kill-recovery binary (chaos_recovery, PR #307) runs its three MySQL-only kills
     #              HERE (its step "recovery kills": m3 needs this cell's daemon), its two-target
     #              kill in the postgres-target job, and in the plain shards only the daemon-free
     #              kills (the other two tests are subject-filtered there, skip-guard style).
     # The comprehensive set is 5+5+5+4+4 = 23 binary-shard cells -- the latest-LTS group's 5 next to
     # the mysql, mariadb, advisory and supervisor-off ones (lv-super's ruling of 2026-12-06: main and
-    # the nightly run the latest-lts tier) -- plus 4 chaos cells (mysql, mariadb, advisory and
-    # supervisor-off) = 27, still more than the 20 runners of the repo. A PR runs the 5 cells of the
+    # the nightly run the latest-lts tier) -- plus 9 bounded chaos cells (3 mysql + 4 mariadb, advisory
+    # and supervisor-off) = 32, still more than the 20 runners of the repo. A PR runs the 5 cells of the
     # latest-LTS group. The cell is named e.g.
     # "integration (mysql group, shard B)" or "integration (advisory group, shard A, advisory)".
     name: integration (${{ matrix.group }} group, shard ${{ matrix.shard }}${{ matrix.supervisor && format(', supervisor {0}', matrix.supervisor) || '' }}${{ matrix.advisory && ', advisory' || '' }})
@@ -2457,7 +2458,8 @@ jobs:
         # selected too), a push or ci:full the comprehensive set. `shard` labels the job title; `run` picks the shard's binaries
         # (a b c d | excl | chaos); `exclusive` means shard D also loops the exclusive suite over the
         # group's flavors (the groups without a shard E); `tier` becomes CI_TIER (fast skips
-        # tests/slow-tier.txt); `chaos_server` is the representative DSN for the sequential toxiproxy self-tests.
+        # tests/slow-tier.txt); `chaos_server` is the representative DSN for the sequential toxiproxy self-tests;
+        # `chaos_timeout` is the cell's measured chaos-scenarios bound (sum of its flavors' p95 + 6 min).
         include: ${{ fromJSON(needs.scope.outputs.cells) }}
     env:
       COMPOSE_FILE: docker-compose.test.yml
@@ -2808,9 +2810,9 @@ jobs:
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.group }} indexes" \
             indexes-tests.log tests/indexes-known-red.txt
       # The chaos binary over the toxiproxy daemon (compose profile `chaos`, started above) runs
-      # only in the run:"chaos" cells, one per family. Each scenario and recovery invocation gets
-      # the family's full DSN list; each proxy dials its own flavor's compose service
-      # (tests/common/toxi.rs:70-80), so scenario() runs every flavor in parallel. always() so a
+      # only in the run:"chaos" cells, one per bounded flavor cell. Each scenario and recovery invocation gets
+      # the cell's full DSN list; each proxy dials its own flavor's compose service
+      # (tests/common/toxi.rs:70-80), so scenario() runs every flavor in the cell in parallel. always() so a
       # suite failing above never hides these results; a dead daemon or a lost opt-in env fails
       # loudly instead of skipping, because LAZYVIEW_TEST_STRICT turns every SKIP into a failure.
       - name: toxi self-tests
@@ -2853,8 +2855,10 @@ jobs:
         # nothing has to be flipped when the last entry leaves the list.
         # The chaos_tgt_pg_ scenarios are filtered out here: this job has no PostgreSQL server, and
         # strict would refuse their skip. They run for real in the postgres-target job.
-        # 9 scenarios x ~120 s worst case + the tee; same bound the separate chaos job used.
-        timeout-minutes: 20
+        # Each chaos cell carries its own bound: the sum of its flavors' measured p95 step times on
+        # main plus a 6-minute margin, rounded up (see the PR's per-cell table). Non-chaos cells do not
+        # run this step; the fallback keeps the expression valid for the other matrix entries.
+        timeout-minutes: ${{ matrix.chaos_timeout || 20 }}
         env:
           LAZYVIEW_TEST_TOXI: 127.0.0.1:18474
           LAZYVIEW_TEST_STRICT: "chaos_,selftest_toxi_"
@@ -2877,7 +2881,7 @@ jobs:
       # REAL binary (SIGKILL at seeded kill points, SIGSTOP for the pull-the-plug takeover) and the
       # M3 leg cuts the engine's source link through this cell's toxiproxy daemon -- exactly the
       # gear the chaos cells start, which the plain shards do not have (that is why m3 is filtered
-      # out there; here strict refuses any SKIP). Each recovery invocation gets the family's full
+      # out there; here strict refuses any SKIP). Each recovery invocation gets the cell's full
       # DSN list, like chaos scenarios, and the supervisor-off leg runs it with
       # LAZYVIEW_SUPERVISOR=off, so the sequential refresh path gets its measured recovery numbers
       # too. The MEASURED lines (boot / lock-wait / streaming / caught-up p50/p95/max per mode) are

@@ -314,7 +314,7 @@ mode_cell() {
 
   case $run in
     chaos)
-      # Self-tests use one representative DSN; scenarios and recovery use every family DSN.
+      # Self-tests use one representative DSN; scenarios and recovery use every DSN in the cell.
       local s=${CHAOS_SERVER:?a chaos cell sets CHAOS_SERVER=<flavor:port> for self-tests}
       local family_dsns="$LAZYVIEW_TEST_DSNS"
       export LAZYVIEW_TEST_TOXI=${LAZYVIEW_TEST_TOXI:-127.0.0.1:18474}
