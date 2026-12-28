@@ -1635,7 +1635,8 @@ pub(super) mod tests {
 
     /// A [`Reads`] that answers every statement with nothing and counts, at each materialized
     /// read, the keys read and the unit chunks alive: built so far ([`accumulate::chunk_work`])
-    /// and not read yet (a lookup drops each chunk once it has read it).
+    /// and not read yet (a lookup drops each chunk once it has read it); and, over the whole
+    /// lookup, the integer keys copied outside the chunk being built ([`crate::intset::copy_work`]).
     struct ChunkReads {
         per: usize,
         reads: u64,
@@ -1646,6 +1647,7 @@ pub(super) mod tests {
     impl ChunkReads {
         fn new(per: usize) -> ChunkReads {
             accumulate::chunk_work::take();
+            crate::intset::copy_work::take();
             ChunkReads {
                 per,
                 reads: 0,
@@ -1654,9 +1656,14 @@ pub(super) mod tests {
             }
         }
 
-        /// (keys read, reads, most chunks alive at one read).
-        fn counts(&self) -> (usize, u64, u64) {
-            (self.keys, self.reads, self.most_live)
+        /// (keys read, reads, most chunks alive at one read, integer keys copied outside a chunk).
+        fn counts(&self) -> (usize, u64, u64, u64) {
+            (
+                self.keys,
+                self.reads,
+                self.most_live,
+                crate::intset::copy_work::take(),
+            )
         }
     }
 
@@ -1694,50 +1701,67 @@ pub(super) mod tests {
     }
 
     /// Bounded memory (guard R3): both chunked lookups — [`lineage_lookup`] over tuple keys and
-    /// [`name_lookups`] over integer keys — hold ONE unit chunk alive at every read, counted at 10
-    /// and 100,000 keys; each reads every key once, in `⌈keys / 3⌉` reads of at most 3 keys.
+    /// over single-column integer keys, and [`name_lookups`] over integer keys — hold ONE unit
+    /// chunk alive at every read and copy no key outside the chunk being built (no whole-set
+    /// sorted copy of the integer keys), counted at 10 and 100,000 keys; each reads every key
+    /// once, in `⌈keys / 3⌉` reads of at most 3 keys. Every count is printed before any is
+    /// checked, so a failing run shows them at both sizes.
     #[tokio::test]
     async fn chunked_lookups_hold_one_live_chunk_at_two_sizes() {
         const PER: usize = 3;
         let layout = crate::engine::slots::tests::layout();
-        let lineage = crate::engine::slots::tests::plan(
+        let tuple = crate::engine::slots::tests::plan(
             "CREATE VIEW v AS SELECT i.id, v.val FROM items i \
              JOIN item_values v ON v.key_id = i.kind_id",
         );
-        // `v` joins on a non-unit column, so it is traced by its two-column row key.
-        let alias = 1;
-        assert_eq!(
-            lineage.lineage_of(alias).map(|k| k.cols.len()),
-            Some(2),
-            "the lineage key is a tuple: {:?}",
-            lineage.lineage
+        let single = crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT o.id, i.kind_id FROM owners o \
+             JOIN items i ON i.owner_id = o.id",
         );
+        // `v` joins on a non-unit column, so it is traced by its two-column row key; `i` by its
+        // one integer column.
+        let alias = 1;
+        for (plan, cols) in [(&tuple, 2), (&single, 1)] {
+            assert_eq!(
+                plan.lineage_of(alias).map(|k| k.cols.len()),
+                Some(cols),
+                "the lineage key has {cols} column(s): {:?}",
+                plan.lineage
+            );
+        }
         let named = accumulate::tests::name_plan();
         let route = accumulate::tests::name_route(&named);
         let metrics = Metrics::default();
         let targets: &[String] = &[];
+        let mut got = Vec::new();
         for n in [10usize, 100_000] {
-            let want = (n, n.div_ceil(PER) as u64, 1);
+            let want = (n, n.div_ceil(PER) as u64, 1, 0);
             let mut units = UnitSet::default();
 
-            let keys: KeySet = (0..n)
-                .map(|i| Key::from([Datum::Int(i as i64), Datum::Int(0)]))
-                .collect();
-            let mut r = ChunkReads::new(PER);
-            lineage_lookup(
-                &mut r,
-                &lineage,
-                &layout,
-                alias,
-                &keys,
-                (targets, "t"),
-                true,
-                &mut units,
-            )
-            .await
-            .unwrap();
-            let lineage_counts = r.counts();
-            assert_eq!(lineage_counts, want, "lineage lookup at {n} keys");
+            for (lookup, plan, cols) in [("lineage tuple", &tuple, 2), ("lineage int", &single, 1)]
+            {
+                let keys: KeySet = (0..n)
+                    .map(|i| {
+                        let mut k = vec![Datum::Int(i as i64)];
+                        k.resize(cols, Datum::Int(0));
+                        k.into_boxed_slice()
+                    })
+                    .collect();
+                let mut r = ChunkReads::new(PER);
+                lineage_lookup(
+                    &mut r,
+                    plan,
+                    &layout,
+                    alias,
+                    &keys,
+                    (targets, "t"),
+                    true,
+                    &mut units,
+                )
+                .await
+                .unwrap();
+                got.push((lookup, n, r.counts(), want));
+            }
 
             let pending: Vec<(usize, Key)> = (0..n)
                 .map(|i| (route, Key::from([Datum::Int(i as i64)])))
@@ -1754,12 +1778,16 @@ pub(super) mod tests {
             )
             .await
             .unwrap();
-            let name_counts = r.counts();
-            assert_eq!(name_counts, want, "name lookups at {n} keys");
+            got.push(("name", n, r.counts(), want));
+        }
+        for (lookup, n, counts, _) in &got {
             println!(
-                "keys={n}: (keys read, reads, most live chunks) lineage={lineage_counts:?} \
-                 name={name_counts:?}"
+                "{lookup} lookup keys={n}: (keys read, reads, most live chunks, keys copied) \
+                 = {counts:?}"
             );
+        }
+        for (lookup, n, counts, want) in got {
+            assert_eq!(counts, want, "{lookup} lookup at {n} keys");
         }
     }
 

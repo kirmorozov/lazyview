@@ -41,6 +41,27 @@ pub fn to_i64(u: u64) -> i64 {
     (u ^ (1 << 63)) as i64
 }
 
+/// Test-only count of the keys this thread's sets copied whole, outside any chunk being built:
+/// the sorted-cache rebuild of `pop_smallest` and the `Vec` of `to_sorted_vec`. The counted
+/// lookup tests check that a streamed read of a set copies none of its keys this way.
+#[cfg(test)]
+pub(crate) mod copy_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COPIED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn copied(n: usize) {
+        COPIED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    /// The keys copied since the last call.
+    pub(crate) fn take() -> u64 {
+        COPIED.with(|v| v.replace(0))
+    }
+}
+
 #[cfg(not(feature = "roaring"))]
 #[derive(Default, Clone, Debug)]
 pub struct IntSet {
@@ -127,6 +148,8 @@ impl IntSet {
 
     /// The elements, ascending.
     pub fn to_sorted_vec(&self) -> Vec<u64> {
+        #[cfg(test)]
+        copy_work::copied(self.set.len());
         if self.fresh {
             // One linear merge of two ascending runs: `sorted` walked from
             // its end, and the pending values sorted once.
@@ -167,6 +190,8 @@ impl IntSet {
         if !self.fresh {
             // One sort rebuilds the cache; `pending` is empty whenever
             // stale.
+            #[cfg(test)]
+            copy_work::copied(self.set.len());
             self.sorted = self.set.iter().copied().collect();
             self.sorted.sort_unstable();
             self.sorted.reverse();
@@ -246,6 +271,8 @@ impl IntSet {
 
     /// The elements, ascending.
     pub fn to_sorted_vec(&self) -> Vec<u64> {
+        #[cfg(test)]
+        copy_work::copied(self.set.len() as usize);
         self.set.iter().collect()
     }
 
