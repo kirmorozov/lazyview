@@ -139,15 +139,42 @@ pub(super) fn answer_refusal(
 }
 
 impl Engine {
+    /// Rebuild the route maps after a plan or core-target change.
+    ///
+    /// Cost (guard R3), including the panic-halt call (once per caught panic, never per event):
+    /// let S be the slot count, P all plan/access-plan/column/cache/layout walks below, R emitted
+    /// route entries, U distinct table keys, E core entries, F refused ids, K lost-cache ids,
+    /// W waiting-cache ids, and N added/replaced ids.
+    /// The live vector pass is O(S), with at most one Arc clone per eligible live version
+    /// (`src/engine/routes.rs:145-155`); `Dedup::sync` walks that vector and the E core entries
+    /// (`src/exec.rs:578-725`), with its plan/access/refusal walks included in P. The route pass
+    /// is O(S) slots and at most two versions per slot (`src/engine/routes.rs:186-198`), then walks
+    /// aliases (207-212 and 228-250), whole-view tables (252-273), untraced cascades (276-294), and
+    /// mapped children (295-314). `NeedAcc` walks the referenced columns/masks
+    /// (`src/engine/stream.rs:40-113`), included in P, so this portion is O(P+R+U), not O(R) alone.
+    /// Each route clones schema/name strings and pushes a RouteT; routes/needs are HashMaps of
+    /// Vecs and are Arc-wrapped at lines 326-352. NeedAcc allocates unit vectors/boxes and optional
+    /// column masks (`src/engine/mod.rs:862-870`, `src/engine/stream.rs:40-59`). The refused-name
+    /// loop at lines 157-163 does one linear slot find per F id. `restore_lost_caches` does one
+    /// linear `idx_of` per K lost cache (`src/engine/routes.rs:369-386`;
+    /// `src/engine/startup.rs:1570-1572`), and `move_core_caches` does a linear slot find for each
+    /// W and N id plus cache-route walks (`src/engine/routes.rs:388-425`): O((F+K+W+N)*S). A
+    /// conservative total is O(S + P + R + U + E + (F+K+W+N)*S), with hash lookups average O(1),
+    /// plus cache-content walks included in P. Allocations are the live/stale/waiting vectors and
+    /// sets, Arc clones (refcount only), cloned TableRef/refused names, RouteT/NeedAcc vectors and
+    /// masks, and core TargetSpec/refusal allocations. This function issues no SQL itself.
     pub(super) fn rebuild_routes(&mut self) {
         // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
+        // A panicking view is omitted until an explicit rebuild clears the halt; otherwise its
+        // error row would keep receiving events and due jobs without a rebuild.
         let live: Vec<(u64, Arc<ViewPlan>)> = self
             .slots
             .iter()
-            .filter_map(|s| {
+            .enumerate()
+            .filter_map(|(i, s)| {
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen && l.plan.branches.is_none())
+                    .filter(|l| !l.frozen && l.plan.branches.is_none() && !self.panic_halted(i))
                     .map(|l| (s.def_id, l.plan.clone()))
             })
             .collect();
@@ -185,9 +212,12 @@ impl Engine {
             let versions = [
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen)
+                    .filter(|l| !l.frozen && !self.panic_halted(si))
                     .map(|l| (false, &l.plan)),
-                s.next.as_ref().map(|n| (true, &n.plan)),
+                s.next
+                    .as_ref()
+                    .filter(|_| !self.panic_halted(si))
+                    .map(|n| (true, &n.plan)),
             ];
             for (next, plan) in versions.into_iter().flatten() {
                 let on_core = plan.branches.is_none()
@@ -311,7 +341,10 @@ impl Engine {
                     }
                     continue;
                 }
-                if !next && !self.dedup.is_refused(s.def_id) && self.dedup.entry(s.def_id).is_some()
+                if !next
+                    && !self.panic_halted(si)
+                    && !self.dedup.is_refused(s.def_id)
+                    && self.dedup.entry(s.def_id).is_some()
                 {
                     // The executor takes the rows while the core still runs the old plan (a
                     // re-plan waits for the queue to drain): the version's cascade cache went
@@ -671,7 +704,7 @@ impl Engine {
             // replay the DDL into a plan read from the newer catalog and force a whole-view build.
             let durable_at = self.boundary.to_position();
             self.persist_needed = true;
-            self.flush().await?;
+            on_heap(|| self.flush()).await?;
             self.persist_position(true).await?;
             for id in swapped {
                 let Some(name) = self
