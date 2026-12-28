@@ -3980,10 +3980,9 @@ impl Engine {
     /// `CoreEvent::CascadeGap` handling lives in `tmp/out/lvs-step6/6t/cg-core-partial.patch`
     /// until cascade-gap-core moves map cascades onto the core.
     ///
-    /// Cost (guard R3): once per feed call, one pass over the core's event list. Each Unknown event
-    /// does O(D + V) definition/slot lookups, where D is the registered-definition count and V the
-    /// slot count (one scan of each), plus at most one String clone for its log name; the changed
-    /// reason marking itself is O(1) (Copy enum + u64 bit OR), with no allocation, query, or
+    /// Cost (guard R3): once per feed call, one pass over the core's event list; D is the registered-definition
+    /// count and V the slot count; per Unknown event: one O(D) def_of scan, at most two O(V) idx_of scans (the branch and on_core), at most one String clone - all pre-existing on main
+    /// The changed reason marking itself is O(1) (Copy enum + u64 bit OR), with no allocation, query, or
     /// additional collection walk for the sidecar. The event bound is the core events produced by
     /// that feed, not the number of scheduled re-plans.
     pub(super) fn core_events(&mut self) {
