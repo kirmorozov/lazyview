@@ -293,11 +293,12 @@ async fn leg(pair: &pg_ha::HaPair, container: &str) -> Result<()> {
         },
     )
     .await?;
+    let log = eng.log_path.clone();
     eng.stop().await?;
 
     // Exactly once, at the stream: the two rows, each once, and nothing at or before the cursor the
     // promoted node held.
-    let ends = applied_ends(&eng.log_path)?;
+    let ends = applied_ends(&log)?;
     ensure!(
         ends.iter().all(|&e| e > resume_at),
         "the restart re-applied a transaction at or before the saved cursor {}: {:?}",
