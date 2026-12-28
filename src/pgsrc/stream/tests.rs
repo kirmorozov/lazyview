@@ -795,3 +795,32 @@ async fn a_refused_flush_saves_nothing_and_acks_nothing() {
     .expect("the save succeeds");
     assert_eq!((saved, out.acked), (Some(THROUGH), Some(THROUGH)));
 }
+
+/// A node in recovery is a wait, not a stop: the gates' finder does not see it, the connect retry
+/// does, and the line names the node without its password and the operator's play.
+#[test]
+fn in_recovery_is_not_a_resume_stop() {
+    let e = anyhow::Error::new(super::InRecovery {
+        node: crate::config::safe_dsn("postgres://lv:secret@standby.example:5432/app"),
+    })
+    .context("connecting the binlog stream");
+    assert!(super::resume_stop(&e).is_none(), "{e:#}");
+    assert!(super::in_recovery(&e).is_some(), "{e:#}");
+    assert!(crate::supervisor::is_overload(&e), "{e:#}");
+    let line = format!("{e:#}");
+    for want in [
+        "postgres://lv@standby.example:5432/app",
+        "pg_is_in_recovery() is true",
+        "point the source DSN at the primary",
+    ] {
+        assert!(line.contains(want), "{want} missing from: {line}");
+    }
+    assert!(!line.contains("secret"), "{line}");
+    // A gate's stop is not a wait.
+    let stop = anyhow::Error::new(super::ResumeStop {
+        line: "replication slot lv_s does not exist on the server".into(),
+        slot: true,
+    });
+    assert!(super::in_recovery(&stop).is_none());
+    assert!(!crate::supervisor::is_overload(&stop));
+}

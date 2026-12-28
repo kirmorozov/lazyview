@@ -260,6 +260,15 @@ pub struct SlotState {
     /// [`SlotState::wal_status`], is what lets a lost slot be reported as a lost slot rather than as
     /// a missing one or a merely stalled one.
     pub invalidation_reason: Option<String>,
+    /// `pg_replication_slots.synced` (17+): the row is a copy the slot-sync worker of a standby made
+    /// from the primary's failover slot. It is recorded and never gated: after a promote the copy
+    /// keeps `true` and is the slot a resume reads. NULL reads as `false`.
+    pub synced: bool,
+    /// `pg_replication_slots.temporary`: the slot ends with the session that holds it. A synced copy
+    /// stays temporary until the standby could persist it, and PostgreSQL 17 §47.2.3 says such a
+    /// copy "cannot be used for logical decoding", so [`admission`] stops on it
+    /// ([`ResumeVerdict::NotPersisted`]). NULL reads as `false`.
+    pub temporary: bool,
 }
 
 /// What resuming a stream from its own slot's position can do, as [`Slot::resume_verdict`] reads it
@@ -381,6 +390,14 @@ pub enum ResumeVerdict {
         /// be checked, beside the row that made the check impossible.
         saved: u64,
     },
+    /// The row is there and ours, but it is **temporary**: it ends with the session that holds it.
+    /// After a promote this is a synced copy the standby never persisted, and PostgreSQL 17 §47.2.3
+    /// says "Temporary synced slots cannot be used for logical decoding". A stop, never a resume and
+    /// never a rebuild; `START_REPLICATION` would otherwise die on the server's own refusal.
+    NotPersisted {
+        /// Whether the row says it is a synced copy, for the line.
+        synced: bool,
+    },
 }
 
 impl ResumeVerdict {
@@ -389,16 +406,21 @@ impl ResumeVerdict {
     pub fn is_stop(&self) -> bool {
         matches!(
             self,
-            Self::Lost { .. } | Self::Gone | Self::Recreated { .. } | Self::NoFlushPosition { .. }
+            Self::Lost { .. }
+                | Self::Gone
+                | Self::Recreated { .. }
+                | Self::NoFlushPosition { .. }
+                | Self::NotPersisted { .. }
         )
     }
 
-    /// Whether this verdict means "do not resume from this slot" — the two lost shapes together.
-    /// Both are a clean stop, never a rebuild. A slot that is merely ahead of the saved cursor is
+    /// Whether this verdict means "do not resume from this slot" — the lost shapes together, the
+    /// temporary row that dies with its session among them ([`Self::NotPersisted`]). Each is a clean
+    /// stop, never a rebuild. A slot that is merely ahead of the saved cursor is
     /// not one of them: its WAL is there, which is why [`Self::is_stop`] is the question a stream
     /// asks before it starts.
     pub fn is_lost(&self) -> bool {
-        matches!(self, Self::Lost { .. } | Self::Gone)
+        matches!(self, Self::Lost { .. } | Self::Gone | Self::NotPersisted { .. })
     }
 
     /// The line the operator reads: the slot, what the server said, the position that is gone, and
@@ -478,6 +500,27 @@ impl ResumeVerdict {
                  never does that by itself",
                 cursor_text(*saved)
             ),
+            ResumeVerdict::NotPersisted { synced } => {
+                let what = if *synced {
+                    "a synced copy the standby never made persistent before it was promoted"
+                } else {
+                    "a temporary slot, which ends with the session that holds it"
+                };
+                format!(
+                    "replication slot {slot} is temporary on this server ({what}). PostgreSQL \
+                     17 §47.2.3: \"Temporary synced slots cannot be used for logical decoding\", \
+                     so the position it holds cannot be resumed from and the changes after the \
+                     position the client last confirmed cannot be replayed here — creating the slot \
+                     again does not bring them back. lazyview stops here and touches nothing: it \
+                     never creates, advances or drops a slot of this name, and the saved cursor \
+                     stays where it is. The operator's play: drop the temporary slot, create the slot \
+                     again and start ONCE with LAZYVIEW_START_MODE=rebuild, which rebuilds the views \
+                     from a new snapshot; lazyview never does that by itself. Before the next \
+                     switchover, check the copy on the standby with SELECT slot_name, (synced AND NOT \
+                     temporary AND invalidation_reason IS NULL) AS failover_ready FROM \
+                     pg_replication_slots WHERE slot_name = '{slot}' and promote only when it is true"
+                )
+            }
         }
     }
 }
@@ -497,6 +540,9 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
             reason: st.lost_cause().unwrap_or(LOST_WAL_STATUS).to_string(),
             flushed_at: st.confirmed_flush_lsn,
         },
+        // Lost outranks it (the cause is the thing to fix); a temporary row is the server's own
+        // "not usable for decoding" otherwise.
+        Some(st) if st.temporary => ResumeVerdict::NotPersisted { synced: st.synced },
         Some(_) => ResumeVerdict::Usable,
     }
 }
@@ -534,6 +580,8 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
 ///    claimed. Nothing to compare the claim against, and the server's restored point is exactly what
 ///    the comparison protects, so this is the same silence as the fourth case: stop. It is *not* the
 ///    state of a new slot on this floor — see [`ResumeVerdict::NoFlushPosition`].
+/// 6. **not persisted** — a temporary row (a synced copy the standby never made persistent): the
+///    server cannot decode from it, so stop — see [`ResumeVerdict::NotPersisted`].
 ///
 /// No answer rebuilds anything: see the enum's "**There is no rebuild arm**" above, and the
 /// save-then-ack ordering this fourth case exists to protect. The server-identity check that asks
@@ -1162,6 +1210,13 @@ impl<C: GenericClient> Slot<C> {
         let wal_status: Option<String> = row.try_get(9).context(
             "pg_replication_slots.wal_status (text, NULL while no WAL is reserved for the slot)",
         )?;
+        // The failover-copy columns (17+, the floor), nullable like `failover`: NULL is `false`.
+        let synced: Option<bool> = row
+            .try_get(10)
+            .context("pg_replication_slots.synced (bool, NULL where the server has no answer)")?;
+        let temporary: Option<bool> = row
+            .try_get(11)
+            .context("pg_replication_slots.temporary (bool, NULL where the server has no answer)")?;
         Ok(Some(SlotState {
             name: self.name.clone(),
             active,
@@ -1170,6 +1225,8 @@ impl<C: GenericClient> Slot<C> {
             failover: failover.unwrap_or(false),
             wal_status,
             invalidation_reason,
+            synced: synced.unwrap_or(false),
+            temporary: temporary.unwrap_or(false),
         }))
     }
 
@@ -1245,10 +1302,12 @@ const CREATE_SQL: &str =
 /// `invalidation_reason` is the column that names why the server gave up on the slot — nullable
 /// text, NULL while the slot is usable — and it is what lets [`Slot::current`] tell a lost slot
 /// (the server's row, with the cause) from a dropped one (no row at all), with `wal_status` beside
-/// it for the rows whose cause the server leaves NULL; see [`ResumeVerdict`].
+/// it for the rows whose cause the server leaves NULL; see [`ResumeVerdict`]. `synced` and
+/// `temporary` ride in it too: a temporary row (a synced copy the standby never persisted) is
+/// [`ResumeVerdict::NotPersisted`].
 const CURRENT_SQL: &str = "SELECT active, restart_lsn::text, confirmed_flush_lsn::text, failover, \
                            slot_type, plugin::text, database::text, current_database()::text, \
-                           invalidation_reason, wal_status \
+                           invalidation_reason, wal_status, synced, temporary \
                            FROM pg_catalog.pg_replication_slots WHERE slot_name::text = $1";
 /// The one statement that removes one.
 const DROP_SQL: &str = "SELECT pg_drop_replication_slot($1)";
@@ -1469,6 +1528,8 @@ mod tests {
             // a_lost_slot_is_a_stop_that_names_its_position.
             wal_status: Some("reserved".into()),
             invalidation_reason: None,
+            synced: false,
+            temporary: false,
         };
         let fix = state.ensure_failover().expect("not failover-ready");
         assert!(
@@ -1515,6 +1576,8 @@ mod tests {
                 failover: true,
                 wal_status: wal_status.map(str::to_string),
                 invalidation_reason: reason.map(str::to_string),
+                synced: false,
+                temporary: false,
             };
 
         // A healthy row is not a stop, and its line says nothing about loss: an operator reading it
@@ -1853,6 +1916,8 @@ mod tests {
             failover: true,
             wal_status: Some("reserved".into()),
             invalidation_reason: None,
+            synced: false,
+            temporary: false,
         };
         let ahead = row(Some(at));
 
@@ -2341,5 +2406,99 @@ mod tests {
         // exist to prevent).
         assert!(Flavor::Postgres.parse_cursor("binlog.000004:228").is_none());
         assert!(parse_cursor("binlog.000004:228").is_err());
+    }
+
+    /// A usable, persistent row of our slot, for the failover-copy tests below.
+    fn copy_row(synced: bool, temporary: bool) -> SlotState {
+        SlotState {
+            name: "lv_orders_eu_1".into(),
+            active: false,
+            restart_lsn: Some(0x1C29_8000),
+            confirmed_flush_lsn: Some(0x1C29_8628),
+            failover: true,
+            wal_status: Some("reserved".into()),
+            invalidation_reason: None,
+            synced,
+            temporary,
+        }
+    }
+
+    /// PostgreSQL 17 §47.2.3: "Temporary synced slots cannot be used for logical decoding". A
+    /// temporary row is a stop with or without a saved cursor, and a lost one keeps its own stop.
+    #[test]
+    fn admission_a_temporary_synced_copy_is_not_persisted() {
+        let at = 0x1C29_8628u64;
+        let copy = copy_row(true, true);
+        let stop = ResumeVerdict::NotPersisted { synced: true };
+        assert_eq!(verdict_of(Some(&copy)), stop);
+        assert_eq!(admission(Some(&copy), Some(at)), stop);
+        assert_eq!(admission(Some(&copy), None), stop);
+        assert!(stop.is_stop() && stop.is_lost());
+        // Any temporary row, synced or not: it ends with the session that holds it.
+        assert_eq!(
+            admission(Some(&copy_row(false, true)), Some(at)),
+            ResumeVerdict::NotPersisted { synced: false }
+        );
+        let lost = SlotState {
+            wal_status: Some("lost".into()),
+            invalidation_reason: Some("wal_removed".into()),
+            ..copy
+        };
+        assert!(matches!(
+            admission(Some(&lost), Some(at)),
+            ResumeVerdict::Lost { .. }
+        ));
+    }
+
+    /// The copy a promote leaves is persistent and keeps `synced = true`: that row is the slot a
+    /// resume reads, so `synced` is recorded and never gated.
+    #[test]
+    fn admission_a_persistent_synced_copy_is_usable() {
+        let at = 0x1C29_8628u64;
+        assert_eq!(
+            admission(Some(&copy_row(true, false)), Some(at)),
+            ResumeVerdict::Usable
+        );
+        assert_eq!(
+            admission(Some(&copy_row(false, false)), Some(at)),
+            ResumeVerdict::Usable
+        );
+    }
+
+    /// The stop's line names what the row is, the docs' sentence, the standby-side readiness query
+    /// of PostgreSQL 17 §29.3 and the rebuild-once play lazyview never runs itself.
+    #[test]
+    fn not_persisted_names_the_standby_query() {
+        let line = ResumeVerdict::NotPersisted { synced: true }.message("lv_orders_eu_1");
+        for want in [
+            "lv_orders_eu_1",
+            "synced copy the standby never made persistent",
+            "Temporary synced slots cannot be used for logical decoding",
+            "(synced AND NOT temporary AND invalidation_reason IS NULL) AS failover_ready",
+            "slot_name = 'lv_orders_eu_1'",
+            "LAZYVIEW_START_MODE=rebuild",
+            "lazyview never does that by itself",
+        ] {
+            assert!(line.contains(want), "{want} missing from: {line}");
+        }
+        let other = ResumeVerdict::NotPersisted { synced: false }.message("lv_s");
+        assert!(other.contains("ends with the session that holds it"), "{other}");
+    }
+
+    /// The one slot read carries the two failover-copy columns, at the positions
+    /// [`Slot::current`] reads them from.
+    #[test]
+    fn current_sql_reads_synced_and_temporary() {
+        let cols = CURRENT_SQL
+            .split(" FROM ")
+            .next()
+            .expect("a SELECT list")
+            .trim_start_matches("SELECT ")
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        assert_eq!(cols.get(10), Some(&"synced"), "{CURRENT_SQL}");
+        assert_eq!(cols.get(11), Some(&"temporary"), "{CURRENT_SQL}");
+        assert_eq!(cols.len(), 12, "{CURRENT_SQL}");
     }
 }

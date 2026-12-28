@@ -280,9 +280,15 @@ pub(crate) fn transient_conn(e: &anyhow::Error) -> bool {
 /// lost arms — [`pg_backend_lost`] — and its retried lock conflicts — [`pg_lock_conflict`], #772,
 /// #1005 — are added at this caller site, so one statement-edge policy retries a lost or
 /// deadlocked write of either family the same way (owner: one retry policy); the same lost
-/// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]).
+/// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]). A PostgreSQL source still
+/// in recovery ([`crate::pgsrc::stream::InRecovery`]) is the source edge's arm: a failover address
+/// that has not reached the primary yet, so the connect policy waits for it.
 pub fn is_overload(e: &anyhow::Error) -> bool {
-    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e) || pg_lock_conflict(e)
+    timed_out(e)
+        || crate::binlog::is_transient(e)
+        || pg_backend_lost(e)
+        || pg_lock_conflict(e)
+        || crate::pgsrc::stream::in_recovery(e).is_some()
 }
 
 /// A connection-class failure: the connection is unusable (and a transaction it began may or
