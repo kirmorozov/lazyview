@@ -420,7 +420,10 @@ impl ResumeVerdict {
     /// not one of them: its WAL is there, which is why [`Self::is_stop`] is the question a stream
     /// asks before it starts.
     pub fn is_lost(&self) -> bool {
-        matches!(self, Self::Lost { .. } | Self::Gone | Self::NotPersisted { .. })
+        matches!(
+            self,
+            Self::Lost { .. } | Self::Gone | Self::NotPersisted { .. }
+        )
     }
 
     /// The line the operator reads: the slot, what the server said, the position that is gone, and
@@ -1214,9 +1217,9 @@ impl<C: GenericClient> Slot<C> {
         let synced: Option<bool> = row
             .try_get(10)
             .context("pg_replication_slots.synced (bool, NULL where the server has no answer)")?;
-        let temporary: Option<bool> = row
-            .try_get(11)
-            .context("pg_replication_slots.temporary (bool, NULL where the server has no answer)")?;
+        let temporary: Option<bool> = row.try_get(11).context(
+            "pg_replication_slots.temporary (bool, NULL where the server has no answer)",
+        )?;
         Ok(Some(SlotState {
             name: self.name.clone(),
             active,
@@ -1777,12 +1780,13 @@ mod tests {
             "{line}: the gone arm names the same one start the lost arm names"
         );
 
-        // The guarantee is structural, not a string: the enum has exactly these five arms, so a
+        // The guarantee is structural, not a string: the enum has exactly these six arms, so a
         // future "or just rebuild it" has nowhere to go but a compile error here. (The match below
-        // is exhaustive, which is the assertion; the tags only make which five arms visible.) None
-        // of the five is a rebuild: PR S3c's fourth arm is the stop that keeps it that way, and
-        // H3's fifth is the row this gate must not guess about (see
-        // [`ResumeVerdict::NoFlushPosition`]).
+        // is exhaustive, which is the assertion; the tags only make which six arms visible.) None
+        // of the six is a rebuild: PR S3c's fourth arm is the stop that keeps it that way, H3's
+        // fifth is the row this gate must not guess about (see
+        // [`ResumeVerdict::NoFlushPosition`]), and the sixth is a temporary row the server cannot
+        // decode from (see [`ResumeVerdict::NotPersisted`]).
         fn arm(v: &ResumeVerdict) -> &'static str {
             match v {
                 ResumeVerdict::Usable => "usable",
@@ -1790,6 +1794,7 @@ mod tests {
                 ResumeVerdict::Gone => "gone",
                 ResumeVerdict::Recreated { .. } => "recreated",
                 ResumeVerdict::NoFlushPosition { .. } => "no flush position",
+                ResumeVerdict::NotPersisted { .. } => "not persisted",
             }
         }
         let arms: Vec<&str> = [&ok, &whyless, &fresh, &gone]
@@ -2482,7 +2487,10 @@ mod tests {
             assert!(line.contains(want), "{want} missing from: {line}");
         }
         let other = ResumeVerdict::NotPersisted { synced: false }.message("lv_s");
-        assert!(other.contains("ends with the session that holds it"), "{other}");
+        assert!(
+            other.contains("ends with the session that holds it"),
+            "{other}"
+        );
     }
 
     /// The one slot read carries the two failover-copy columns, at the positions

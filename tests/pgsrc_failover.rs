@@ -1080,9 +1080,13 @@ async fn pgsrc_failover_a_standby_is_waited_for_and_an_unpersisted_copy_stops() 
         panic!("a slot the standby never persisted admitted a resume on the promoted node: {row:?}")
     });
     let line = format!("{e:#}");
-    let stop = stream::resume_stop(&e)
-        .unwrap_or_else(|| panic!("the answer is the slot gate's stop, not a server error: {line}"));
-    assert!(stop.slot, "the slot gate answers, not the identity gate: {line}");
+    let stop = stream::resume_stop(&e).unwrap_or_else(|| {
+        panic!("the answer is the slot gate's stop, not a server error: {line}")
+    });
+    assert!(
+        stop.slot,
+        "the slot gate answers, not the identity gate: {line}"
+    );
     let want = match &row {
         None => "does not exist on the server",
         Some(r) if r.3 => "is temporary on this server",
