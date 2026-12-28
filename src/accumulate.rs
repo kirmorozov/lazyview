@@ -978,6 +978,7 @@ impl ViewDirty {
         let mut out = ViewDirty::for_aliases(self.images.len());
         out.all = self.all;
         out.rebuild = self.rebuild;
+        out.rebuild_reasons = self.rebuild_reasons;
         let mut left = limit.max(1);
         self.clone_keys_bounded_into(&mut out, &mut left);
         out.rebalance();
@@ -1072,6 +1073,7 @@ impl ViewDirty {
             }
             target.all = source.all;
             target.rebuild = source.rebuild;
+            target.rebuild_reasons = source.rebuild_reasons;
             source.clone_keys_bounded_into(target, left);
         }
     }
@@ -1115,6 +1117,9 @@ impl ViewDirty {
             self.rebuild = false;
         } else {
             self.rebuild &= !claimed.rebuild;
+        }
+        if claimed.all || claimed.rebuild {
+            self.rebuild_reasons = RebuildReasons::default();
         }
         for (branch, claimed) in claimed.branches.iter().enumerate() {
             if let Some(dirty) = self.branches.get_mut(branch) {
@@ -1707,6 +1712,7 @@ impl ViewDirty {
         self.account(added as isize, (added * KEY_BYTES) as isize, 0);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
+        self.rebuild_reasons |= other.rebuild_reasons;
         if fold_tally {
             self.tally.merge_round(&other.tally);
         }

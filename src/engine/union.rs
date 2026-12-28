@@ -36,6 +36,7 @@ impl Engine {
         // debt; the shadow reader streams whichever branch owes the read.
         if dirty.rebuild {
             dirty.rebuild = false;
+            dirty.rebuild_reasons = Default::default();
             for (b, bp) in branches.plans.iter().enumerate() {
                 dirty.branch_mut(b, bp.aliases.len()).all = true;
             }
@@ -57,6 +58,7 @@ impl Engine {
             // another branch's units and never by the synthetic plan's rebuild flag.
             if bd.rebuild {
                 bd.rebuild = false;
+                bd.rebuild_reasons = Default::default();
                 bd.all = true;
             }
             let mut bp = branch.clone();
@@ -101,6 +103,7 @@ impl Engine {
                             // This debt was allowed before the target failed; retain that cause.
                             bd.all = true;
                             bd.rebuild = false;
+                            bd.rebuild_reasons = Default::default();
                         } else {
                             // A chunked failure owes exactly that chunk's keys. Convert one
                             // distinct Arc'd batch once (O(K) key insertions and one ViewDirty /
@@ -276,6 +279,7 @@ impl Engine {
             dirty.branches.clear();
             dirty.all = false;
             dirty.rebuild = false;
+            dirty.rebuild_reasons = Default::default();
         } else {
             // A failed target still owes a fresh copy of this branch, not another branch.
             dirty.all = true;
