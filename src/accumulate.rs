@@ -65,11 +65,7 @@ impl UnitKey {
 /// owned keys stays [`UnitChunk::Keys`]; one that holds a key shared with the hop answers is
 /// [`UnitChunk::SharedKeys`], and each owned key of that chunk moves into an `Arc` of its own.
 /// Cost: O(n) for the chunk, one Vec of at most `n` keys (two for a chunk that holds both).
-fn key_chunk(
-    keys: &mut impl Iterator<Item = UnitKey>,
-    n: usize,
-    left: usize,
-) -> Option<UnitChunk> {
+fn key_chunk(keys: &mut impl Iterator<Item = UnitKey>, n: usize, left: usize) -> Option<UnitChunk> {
     let cap = n.min(left);
     let mut owned: Vec<Key> = Vec::with_capacity(cap);
     let mut shared: Option<Vec<Arc<[Datum]>>> = None;
@@ -5667,7 +5663,12 @@ mod tests {
             }
             let mut all: Vec<Key> = chunks.iter().flat_map(chunk_keys).collect();
             all.sort();
-            assert_eq!(all, (0..6).map(|i| key(i).into_boxed_slice()).collect::<Vec<_>>());
+            assert_eq!(
+                all,
+                (0..6)
+                    .map(|i| key(i).into_boxed_slice())
+                    .collect::<Vec<_>>()
+            );
         }
         // Owned keys alone keep the owned chunk.
         let mut owned = UnitSet::default();
