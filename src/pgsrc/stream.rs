@@ -75,6 +75,7 @@ use bytes::Bytes;
 use tracing::{info, warn};
 
 use super::ddl_check::{DdlCheck, Verdict};
+use super::fence::ERROR_LINKS;
 use super::relation::{RelationMaps, RowAnswer};
 use super::slot::{Crossing, KeepSize, Slot};
 use super::transport::{Event, Options, Pending, ReplicationStream};
@@ -553,23 +554,35 @@ pub struct Flushed {
     /// save failed), the slot still holds the WAL a restart will read again, and the saved cursor
     /// still names where the views really are.
     pub acked: Option<u64>,
-    /// Re-open the stream at the saved cursor before the next flush: the stream delivered a transaction
-    /// the fence can never answer for (xid 0), and an ack is the one thing that must never happen on
-    /// such a batch. The length of a backlog is no reason for it. The reader keeps no state a reconnect
-    /// cannot rebuild, so this is the caller's `close` and a fresh [`PgReader::connect`] with the same
+    /// Re-open the stream at the saved cursor before the next flush
+    /// ([`super::fence::FlushStep::Reopen`]): the stream delivered a transaction the fence can never
+    /// answer for (xid 0), and an ack is the one thing that must never happen on such a batch — or
+    /// the session that asks the fence is closed, so no later flush on this reader can be answered.
+    /// The length of a backlog is no reason for it. The reader keeps no state a reconnect cannot
+    /// rebuild, so this is the caller's `close` and a fresh [`PgReader::connect`] with the same
     /// [`ResumeFrom::Saved`] — which the gate then re-checks.
     pub restart: bool,
 }
 
-/// A stream start that one of the two gates refused ([`PgReader::admit`]): the operator's line,
-/// and whether the slot's row (rather than the server's identity) refused it. Permanent: the same
-/// start asks the same gate the same question.
-#[derive(Debug)]
+/// A stream start that one of the two gates refused ([`gate`], asked by [`PgReader::admit`]): the
+/// operator's line, whether the slot's row (rather than the server's identity) refused it, and
+/// whether that refusal proves the saved cursor is no longer served. Permanent: the same start asks
+/// the same gate the same question.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ResumeStop {
     /// The gate's own message.
     pub line: String,
-    /// The slot is lost, gone or ahead of the saved position.
+    /// The slot's row refused it: lost, gone, ahead of the saved position, or with no flush position.
     pub slot: bool,
+    /// The saved cursor is verifiably no longer served — the slot is lost or gone
+    /// ([`super::slot::ResumeVerdict::is_lost`]), so the WAL after the saved position is gone for
+    /// good and no server or slot coming back brings it. The one stop that makes the views stale:
+    /// the engine records it in their state rows (`mark_unusable`) before it returns the clean
+    /// error, the PostgreSQL twin of the MySQL "a purged file" rule. Every other stop leaves the
+    /// state rows as they were: another cluster, a branch, a cursor with no identity (the right
+    /// server back resumes), a slot ahead of the cursor (the operator judges the skipped range, its
+    /// line says so) and a row with no flush position (a row the gate cannot read is no proof).
+    pub gone: bool,
 }
 
 impl std::fmt::Display for ResumeStop {
@@ -613,12 +626,69 @@ impl std::fmt::Display for InRecovery {
 impl std::error::Error for InRecovery {}
 
 /// The in-recovery wait in `e`'s chain, if the node was a standby.
+///
+/// Cost: one bounded `chain().take(ERROR_LINKS)` pass, at most [`ERROR_LINKS`] links and
+/// O(min(D, ERROR_LINKS)), where D is the error's context depth. `PgReader::admit` constructs
+/// `InRecovery` directly with no source, and `pg_admit`'s retry passes it through without adding
+/// context; fixed connect/reconnect wrappers add only their own fixed layers, never rows, chunks
+/// or events. The walk and downcast allocate nothing and issue no SQL. `is_overload` calls this
+/// only on a failed retry/write-op try, never per event or per successful row.
 pub fn in_recovery(e: &anyhow::Error) -> Option<&InRecovery> {
-    e.chain().find_map(|c| c.downcast_ref::<InRecovery>())
+    e.chain()
+        .take(ERROR_LINKS)
+        .find_map(|c| c.downcast_ref::<InRecovery>())
 }
 
 /// The one recovery read of a stream start ([`PgReader::admit`]).
 const IN_RECOVERY_SQL: &str = "SELECT pg_catalog.pg_is_in_recovery()";
+
+/// The two saved-cursor gates as one answer, apart from the sessions that read their facts (#57,
+/// E3c). [`PgReader::admit`] asks it once its reads are in, and every other question the engine has
+/// about the saved cursor (a start, a running reconnect's stop, whether the cursor is gone) is meant
+/// to ask this same function, so no caller can put the two gates in another order or read a stop
+/// another way.
+///
+/// `claim` is the saved cursor — `None` is [`ResumeFrom::FirstStream`], which claims no position, so
+/// the identity gate has nothing to attribute; `facts` is what the walsender session's
+/// `IDENTIFY_SYSTEM` (and `TIMELINE_HISTORY`) answered; `state` is the slot row of our name and kind
+/// (`None`: no row); `slot` is the slot's name, for the lines.
+///
+/// 1. [`super::resume::verdict`] first: a cluster or a branch the cursor does not belong to stops,
+///    whatever the slot row looks like (a promoted standby carries the row) — `slot: false`,
+///    `gone: false`, because the right server back resumes;
+/// 2. [`super::slot::admission`] second: lost, gone, ahead of the cursor, or no flush position —
+///    `slot: true`, and [`ResumeStop::gone`] only for lost or gone.
+///
+/// Pure: once per stream start, never per event; the one allocation is the stop's line.
+pub fn gate(
+    claim: Option<&super::resume::Saved>,
+    facts: &super::resume::ServerFacts,
+    state: Option<&super::slot::SlotState>,
+    slot: &str,
+) -> std::result::Result<(), ResumeStop> {
+    if let Some(claim) = claim {
+        let verdict = super::resume::verdict(claim, facts);
+        if !verdict.is_go_on() {
+            return Err(ResumeStop {
+                line: format!(
+                    "cannot resume the slot `{slot}` from the saved cursor: {}",
+                    verdict.message()
+                ),
+                slot: false,
+                gone: false,
+            });
+        }
+    }
+    let verdict = super::slot::admission(state, claim.map(|c| c.at));
+    if verdict.is_stop() {
+        return Err(ResumeStop {
+            line: verdict.message(slot),
+            slot: true,
+            gone: verdict.is_lost(),
+        });
+    }
+    Ok(())
+}
 
 /// What a stream is opened on: where, as what, and how long to wait for it.
 pub struct Config<'a> {
@@ -637,7 +707,7 @@ pub struct Config<'a> {
     /// [`ResumeFrom`]. For [`ResumeFrom::Saved`] this is the whole saved cursor — the number
     /// [`super::slot::admission`] compares the slot's `confirmed_flush_lsn` against, and the carried
     /// identity [`super::resume::verdict`] compares the session's own `IDENTIFY_SYSTEM` answer
-    /// against. Both run before `START_REPLICATION`, one function and one call site each.
+    /// against. Both run before `START_REPLICATION`, in [`gate`], one function and one call site each.
     pub resume_from: ResumeFrom,
 }
 
@@ -662,7 +732,7 @@ impl PgReader {
     ///    silently moved forward and a slot that is lost, gone or recreated would deliver a silently
     ///    short stream and views that report themselves fresh.
     ///
-    /// Each is one function with one call site, this one: the identity check runs IN FRONT of the slot
+    /// Each is one function with one call site, [`gate`]: the identity check runs IN FRONT of the slot
     /// check, so the two can never disagree about what a saved position means. Every stop returns
     /// one `Err` whose message is that gate's own [`super::resume::ServerIdentity::message`] or
     /// [`super::slot::ResumeVerdict::message`]: what happened, the positions, and the play. A stop
@@ -832,36 +902,19 @@ impl PgReader {
                 slot.name()
             )
         })?;
-        if let ResumeFrom::Saved(claim) = &cfg.resume_from {
-            let verdict = super::resume::verdict(claim, &facts);
-            if !verdict.is_go_on() {
-                return Err(anyhow::Error::new(ResumeStop {
-                    line: format!(
-                        "cannot resume the slot `{}` from the saved cursor: {}",
-                        slot.name(),
-                        verdict.message()
-                    ),
-                    slot: false,
-                }));
-            }
-        }
-        // 4. GATE TWO, one function and one call site: the slot's own answer about the position.
-        //    Second, because a slot row that looks usable is not proof about the server (a promoted
-        //    standby carries the slot, its name and its `confirmed_flush_lsn`), while the identity
-        //    alone says nothing about whether the WAL behind the position is still reservable.
-        let saved = match cfg.resume_from {
-            ResumeFrom::Saved(ref claim) => Some(claim.at),
+        // 4. GATE TWO: the slot's own answer about the position. Second, because a slot row that
+        //    looks usable is not proof about the server (a promoted standby carries the slot, its
+        //    name and its `confirmed_flush_lsn`), while the identity alone says nothing about
+        //    whether the WAL behind the position is still reservable.
+        //
+        //    Both gates are [`gate`], in that order, one function for every caller: a stop is one
+        //    line, the operator's whole path, and nothing changed — no slot made or moved, no view
+        //    touched, nothing rebuilt, the saved cursor where it was.
+        let claim = match &cfg.resume_from {
+            ResumeFrom::Saved(claim) => Some(claim),
             ResumeFrom::FirstStream => None,
         };
-        let verdict = super::slot::admission(state.as_ref(), saved);
-        if verdict.is_stop() {
-            // One line, the operator's whole path, and nothing changed: no slot made or moved, no
-            // view touched, nothing rebuilt, the saved cursor where it was.
-            return Err(anyhow::Error::new(ResumeStop {
-                line: verdict.message(slot.name()),
-                slot: true,
-            }));
-        }
+        gate(claim, &facts, state.as_ref(), slot.name()).map_err(anyhow::Error::new)?;
         Ok(Admitted {
             slot,
             stream,
@@ -1400,6 +1453,20 @@ async fn describe(
 /// What [`PgReader::flush_and_ack`] does before its ack: the fence's answer for `batch`, and on an
 /// `Exact` alone the caller's save of `through`. [`Flushed::acked`] is the position the ack may name;
 /// `None`: the save was never called.
+///
+/// Once per flush, never per event. Cost per call, step by step:
+/// - [`super::fence::verdict_from`]: nothing at all when the batch owes no verdict. Otherwise one
+///   statement (`fence::SNAPSHOT_SQL` on the slot's ordinary session; the driver prepares and executes
+///   a `&str`: two round trips), one `String` of at most `fence::MAX_SNAPSHOT_TEXT` bytes, one
+///   `Vec<u32>` of at most [`super::fence::MAX_UNPROVEN`] running ids sorted in place, and an in-place
+///   `retain` over at most [`super::fence::MAX_UNPROVEN`] batch ids with one binary search each. A
+///   failed statement or an xid-0 batch (no statement) adds the error and the two allocations of
+///   `fence::unknown`'s context (its `String` and its box).
+/// - [`super::fence::flush_step`]: one tag test, one `bool` read, and at most `fence::ERROR_LINKS`
+///   (4) links of the error read, each by one type-id compare. No allocation, no query.
+/// - On `Read`: one call of `persist`, the caller's durable save.
+/// - Otherwise: at most one `warn!` line, and none on a `NotYet` (it carries no error). Its reason is
+///   [`super::fence::Outcome::reason`]: at most `fence::ERROR_LINKS` links formatted.
 async fn prove_and_save<S, F, Fut>(
     server: &mut S,
     batch: &mut super::fence::Batch,
@@ -1412,20 +1479,29 @@ where
     Fut: std::future::Future<Output = Result<()>>,
 {
     let outcome = super::fence::verdict_from(server, batch).await;
-    if outcome.verdict != crate::source::FenceVerdict::Exact {
-        let restart = batch.is_unsure();
-        if restart {
+    let step = super::fence::flush_step(&outcome, batch);
+    if step != super::fence::FlushStep::Read {
+        let restart = step == super::fence::FlushStep::Reopen;
+        if batch.is_unsure() {
             warn!(
                 "the stream delivered a transaction with no id, which the fence cannot answer for: \
                  the stream must be re-opened at the saved cursor before the next flush (nothing was \
                  acked)"
             );
-        } else if let Some(e) = &outcome.error {
-            warn!(
-                "the PostgreSQL xid fence did not answer Exact for this flush ({:?}): {e:#}, nothing \
-                 saved and nothing acked",
-                outcome.verdict,
-            );
+        } else if let Some(e) = outcome.reason() {
+            if restart {
+                warn!(
+                    "the session that asks the PostgreSQL xid fence is closed ({e}): the stream \
+                     must be re-opened at the saved cursor before the next flush (nothing saved and \
+                     nothing acked)"
+                );
+            } else {
+                warn!(
+                    "the PostgreSQL xid fence did not answer Exact for this flush ({:?}): {e}, \
+                     nothing saved and nothing acked",
+                    outcome.verdict,
+                );
+            }
         }
         return Ok(Flushed {
             verdict: outcome.verdict,

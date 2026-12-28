@@ -824,3 +824,120 @@ fn in_recovery_is_not_a_resume_stop() {
     assert!(super::in_recovery(&stop).is_none());
     assert!(!crate::supervisor::is_overload(&stop));
 }
+
+/// What the walsender session of [`gate`]'s tests answered: one cluster, on timeline 1.
+fn gate_facts(system_identifier: &str) -> crate::pgsrc::resume::ServerFacts {
+    crate::pgsrc::resume::ServerFacts {
+        system_identifier: system_identifier.to_string(),
+        database: "lvsrc".to_string(),
+        timeline: 1,
+        xlogpos: 0x0400_0000,
+        history: Vec::new(),
+    }
+}
+
+/// A saved cursor of cluster `7` at `at`, as [`crate::pgsrc::resume::saved`] reads one a stream wrote.
+fn gate_claim(at: u64) -> crate::pgsrc::resume::Saved {
+    crate::pgsrc::resume::Saved {
+        at,
+        system_identifier: Some("7".to_string()),
+        database: Some("lvsrc".to_string()),
+        timeline: Some(1),
+    }
+}
+
+/// The slot row of our name: `lost` names the server's cause, `flushed` its `confirmed_flush_lsn`.
+fn gate_row(lost: Option<&str>, flushed: Option<u64>) -> crate::pgsrc::slot::SlotState {
+    crate::pgsrc::slot::SlotState {
+        name: "lv_gate".to_string(),
+        active: false,
+        restart_lsn: flushed,
+        confirmed_flush_lsn: flushed,
+        failover: true,
+        wal_status: Some(if lost.is_some() { "lost" } else { "reserved" }.to_string()),
+        invalidation_reason: lost.map(str::to_string),
+    }
+}
+
+/// E3c: the two saved-cursor gates are one function, identity first. A cursor of another cluster
+/// stops on its own line even when the slot row would stop too (a promoted standby carries the row,
+/// so the row is no proof about the server), and a first stream claims nothing, so the identity
+/// gate asks it nothing and only the slot decides.
+#[test]
+fn the_gate_asks_the_identity_before_the_slot() {
+    const AT: u64 = 0x0300_0000;
+    let lost = gate_row(Some("wal_removed"), Some(AT));
+    let usable = gate_row(None, Some(AT));
+
+    let stop = super::gate(
+        Some(&gate_claim(AT)),
+        &gate_facts("8"),
+        Some(&lost),
+        "lv_gate",
+    )
+    .expect_err("another cluster stops");
+    assert!(
+        stop.line
+            .starts_with("cannot resume the slot `lv_gate` from the saved cursor: ")
+            && stop.line.contains("cluster 8")
+            && stop.line.contains("cluster 7"),
+        "the identity gate answered first: {}",
+        stop.line
+    );
+    assert!(!stop.slot && !stop.gone, "{stop:?}");
+
+    assert_eq!(
+        super::gate(
+            Some(&gate_claim(AT)),
+            &gate_facts("7"),
+            Some(&usable),
+            "lv_gate"
+        ),
+        Ok(()),
+        "the same cluster and a slot at the saved cursor: the stream may start"
+    );
+    assert_eq!(
+        super::gate(None, &gate_facts("8"), Some(&usable), "lv_gate"),
+        Ok(()),
+        "a first stream claims no position, so no cluster is asked about one"
+    );
+    let first = super::gate(None, &gate_facts("8"), Some(&lost), "lv_gate")
+        .expect_err("a lost slot stops a first stream too");
+    assert!(first.slot && first.gone, "{first:?}");
+}
+
+/// E3c: which stops prove the saved cursor is no longer served — the one question that decides
+/// whether the views' state rows are marked stale. A lost slot and a missing slot are; a slot ahead
+/// of the cursor (the operator judges the skipped range) and a row with no flush position (a row the
+/// gate cannot read) stop as cleanly but prove nothing, so they leave the rows alone. Each stop's
+/// line is the slot verdict's own, unchanged.
+#[test]
+fn only_a_lost_or_gone_slot_proves_the_saved_cursor_gone() {
+    use crate::pgsrc::slot::admission;
+    const AT: u64 = 0x0300_0000;
+    for (row, gone, arm) in [
+        (Some(gate_row(Some("wal_removed"), Some(AT))), true, "lost"),
+        (None, true, "gone"),
+        (Some(gate_row(None, Some(AT + 0x100))), false, "recreated"),
+        (Some(gate_row(None, None)), false, "no flush position"),
+    ] {
+        let verdict = admission(row.as_ref(), Some(AT));
+        assert!(verdict.is_stop(), "{arm}: {verdict:?}");
+        let stop = super::gate(
+            Some(&gate_claim(AT)),
+            &gate_facts("7"),
+            row.as_ref(),
+            "lv_gate",
+        )
+        .expect_err("every slot stop is a stop");
+        assert_eq!(
+            stop,
+            super::ResumeStop {
+                line: verdict.message("lv_gate"),
+                slot: true,
+                gone,
+            },
+            "{arm}"
+        );
+    }
+}

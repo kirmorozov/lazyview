@@ -283,11 +283,20 @@ pub(crate) fn transient_conn(e: &anyhow::Error) -> bool {
 /// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]). A PostgreSQL source still
 /// in recovery ([`crate::pgsrc::stream::InRecovery`]) is the source edge's arm: a failover address
 /// that has not reached the primary yet, so the connect policy waits for it.
+///
+/// Cost on a failed retry/write-op try, never per event or per successful row: the five
+/// classifiers have a fixed upper bound of six chain passes—`timed_out` one,
+/// `binlog::is_transient` at most two, and `pg_backend_lost`, `pg_lock_conflict` and the new
+/// InRecovery arm one each—with `||` short-circuiting. The InRecovery arm is one bounded
+/// `chain().take(ERROR_LINKS)` pass, O(min(D, ERROR_LINKS)), with no allocation or SQL; D is the
+/// error's context depth, bounded by the fixed error construction described by `in_recovery`.
 pub fn is_overload(e: &anyhow::Error) -> bool {
     timed_out(e)
         || crate::binlog::is_transient(e)
         || pg_backend_lost(e)
         || pg_lock_conflict(e)
+        // One bounded chain pass: at most ERROR_LINKS links, O(min(D, ERROR_LINKS)), no
+        // allocation and no SQL; only a failed retry/write-op try reaches this arm.
         || crate::pgsrc::stream::in_recovery(e).is_some()
 }
 
