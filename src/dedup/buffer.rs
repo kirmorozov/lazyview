@@ -550,20 +550,11 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
     /// Cost (guard R3): per returned item, one move and zero clones; with empty pending items zero
     /// comparisons and no new allocation. The checked fallback is expected O(1) hash work per item,
     /// with only hash-probe or duplicate comparisons; ID handling is unchanged.
-    pub(super) fn done_retry_all(
-        &mut self,
-        retry: Vec<(SpaceId, IdSet)>,
-        items: Vec<Item<U>>,
-    ) {
+    pub(super) fn done_retry_all(&mut self, retry: Vec<(SpaceId, IdSet)>, items: Vec<Item<U>>) {
         self.done_impl(retry, items, true);
     }
 
-    fn done_impl(
-        &mut self,
-        retry: Vec<(SpaceId, IdSet)>,
-        items: Vec<Item<U>>,
-        known_unique: bool,
-    ) {
+    fn done_impl(&mut self, retry: Vec<(SpaceId, IdSet)>, items: Vec<Item<U>>, known_unique: bool) {
         let origin = self
             .flight
             .as_ref()
