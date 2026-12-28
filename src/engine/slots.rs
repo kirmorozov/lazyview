@@ -420,6 +420,7 @@ pub(super) mod tests {
             partial: false,
             catch_up: false,
             build_reasons: RebuildReasons::default(),
+            build_kind: "replace",
             hash: "h".to_string(),
             // #278: the declarations this build started with. It equals the slot's own
             // `decl_hash` here, so these floor tests describe a view whose index set is

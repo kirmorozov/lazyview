@@ -120,6 +120,11 @@ impl Engine {
         mut reasons: RebuildReasons,
     ) {
         let replacing = matches!(kind, BuildKind::Replace);
+        let build_kind = match &kind {
+            BuildKind::Replace => "replace",
+            BuildKind::Rejoin => "rejoin",
+            BuildKind::LagCatchUp => "lag-catch-up",
+        };
         // Starting a replacement can abort the build already in this slot. Keep the causes owed by
         // either version alongside the new request: the new build may be the one that reports the
         // routine rebuild, and dropping the sidecar would make that rebuild invisible again. A
@@ -389,6 +394,7 @@ impl Engine {
             partial,
             catch_up: matches!(kind, BuildKind::LagCatchUp),
             build_reasons: reasons,
+            build_kind,
             hash,
             decl_hash,
             refused: Vec::new(),
@@ -1873,9 +1879,9 @@ impl Engine {
             }
         }
         if was_live_same_plan && !n.partial {
-            debug!(view = %n.name, "rebuilt");
+            info!(view = %n.name, build_kind = %n.build_kind, "rebuilt");
         } else {
-            info!(view = %n.name, targets = %swapped.join(","), "live");
+            info!(view = %n.name, targets = %swapped.join(","), build_kind = %n.build_kind, "live");
         }
         // Changes that arrived after the buffered ones were applied (swap retries).
         let mut live_dirty = ViewDirty {

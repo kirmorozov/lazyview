@@ -216,6 +216,7 @@ impl Lag {
         self.posted = UnitSet::default();
         self.posted_partial = Vec::new();
         self.posted_all = false;
+        self.posted_all_bounded = false;
     }
 
     /// What this target is owed is the whole view from here on, and no list of keys beside it: the
@@ -267,6 +268,7 @@ impl Lag {
             };
             self.all = false;
             self.posted_all = false;
+            self.posted_all_bounded = false;
             self.unknown = false;
             self.answered();
             return Some(out);
@@ -275,9 +277,11 @@ impl Lag {
             return None;
         }
         if self.posted_all {
-            if matches!(mode, Mode::Spj | Mode::Grouped) {
-                // There is no honest per-key or bounded representation for this ask. Keep the
-                // debt and its floor; the engine reports the target for an operator, not a rebuild.
+            // Global and Full views can pay their own whole-view ask. An incremental ask can be
+            // handed back only when the refresh that posted it was bounded by a cursor sweep (or
+            // was the one-row global read); otherwise keep its debt and floor for the operator.
+            let payable = matches!(mode, Mode::Global | Mode::Full(_)) || self.posted_all_bounded;
+            if !payable {
                 self.unknown = true;
                 return None;
             }
@@ -294,13 +298,14 @@ impl Lag {
 
     /// Ends this debt. What the flushes fed while its last payment was under way (the `posted*` marks)
     /// becomes the live version's to write, like every change of a target that is not behind.
-    /// Global and Full views hand back their whole-view ask; an incremental ask never reaches this
-    /// function because it is unknown until an explicit replacement consumes it.
-    fn hand_back(&mut self, mode: &Mode) -> ViewDirty {
+    /// Global, Full and bounded incremental sweeps hand back their whole-view ask. An unbounded
+    /// incremental read is marked `unknown` by `pay_whole_view_inner` and never reaches this
+    /// function.
+    fn hand_back(&mut self, _mode: &Mode) -> ViewDirty {
         ViewDirty {
             units: std::mem::take(&mut self.posted),
             partial: std::mem::take(&mut self.posted_partial),
-            all: self.posted_all && matches!(mode, Mode::Global | Mode::Full(_)),
+            all: self.posted_all,
             ..Default::default()
         }
     }
@@ -668,7 +673,13 @@ pub(super) fn hand_kept_keys(
         // this refresh; post the same sets so the fold of that claim keeps them owed. The marks
         // OVERLAP the debt by construction, which is why [`Engine::lag_held_bytes`] takes the larger
         // of the two per entry and never their sum.
-        g.posted_all |= r.all;
+        if r.all {
+            // A later whole-view read subsumes the earlier posted debt. Its own boundedness is
+            // therefore the one that matters: a bounded sweep can pay the collapsed `posted_all`,
+            // while a later unbounded read makes it unknown again.
+            g.posted_all_bounded = r.all_bounded;
+            g.posted_all = true;
+        }
         if carried {
             let f = fed.get_or_insert_with(|| Fed::moved(&mut r.units, &mut r.partial));
             g.feed(f, owed);
@@ -728,6 +739,7 @@ pub(super) fn owe_excluded_target(
         posted: UnitSet::default(),
         posted_partial: Vec::new(),
         posted_all: false,
+        posted_all_bounded: false,
         unknown: false,
         fed: Default::default(),
         held_since: now,
@@ -740,6 +752,9 @@ pub(super) fn owe_excluded_target(
         RoundDebt::WholeView { posted } => {
             g.all = true;
             if *posted {
+                // This debt came from a rebuild or another untraceable round, not from a completed
+                // bounded sweep. It is not proof that a later incremental handback is payable.
+                g.posted_all_bounded = false;
                 g.posted_all = true;
             }
         }
@@ -756,7 +771,10 @@ pub(super) fn owe_excluded_target(
             // claim — `lag_subtract` re-adds exactly what was posted.
             g.posted.extend((*units).clone());
             extend_partial(&mut g.posted_partial, partial.to_vec());
-            g.posted_all |= *all;
+            if *all {
+                g.posted_all_bounded = false;
+                g.posted_all = true;
+            }
         }
     }
     true
@@ -2169,6 +2187,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    posted_all_bounded: false,
                     unknown: false,
                     fed: Default::default(),
                 };
@@ -2341,6 +2360,7 @@ impl Engine {
         g.posted = UnitSet::default();
         g.posted_partial = Vec::new();
         g.posted_all = false;
+        g.posted_all_bounded = false;
         g.fed.clear();
         g.shed = true;
         if held > 0 {
@@ -2411,6 +2431,8 @@ impl Engine {
         g.units.extend(std::mem::take(&mut g.posted));
         extend_partial(&mut g.partial, std::mem::take(&mut g.posted_partial));
         g.all |= std::mem::take(&mut g.posted_all);
+        // The following streamed build starts after this fold and reads that whole-view debt.
+        g.posted_all_bounded = false;
         g.units.is_empty() && g.partial.iter().all(UnitSet::is_empty) && !g.all
     }
 
@@ -2469,6 +2491,7 @@ impl Engine {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
             unknown: false,
             fed: Default::default(),
             held_since: Instant::now(),
@@ -3769,6 +3792,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
             unknown: false,
             fed: Default::default(),
         }
@@ -4044,27 +4068,66 @@ pub(super) mod tests {
     }
 
     /// A whole-view ask that came while the build ran is never converted into an incremental
-    /// rebuild. Global and Full views hand their ask back; an incremental view either refreshes the
-    /// named units or keeps the unknown debt for the explicit operator path.
+    /// rebuild. Global, Full and bounded incremental sweeps hand their ask back as `all`; an
+    /// unbounded incremental ask is covered by the explicit-unknown test below.
     #[test]
     pub(crate) fn a_whole_view_ask_during_the_build_does_not_keep_the_debt() {
-        for (mode, all) in [
-            (Mode::Global, true),
-            (Mode::Full("a test".into()), true),
-            (Mode::Spj, false),
-            (Mode::Grouped, false),
+        for mode in [
+            Mode::Global,
+            Mode::Full("a test".into()),
+            Mode::Spj,
+            Mode::Grouped,
         ] {
             let mut g = lag(("binlog.000003", 100), false);
             (g.all, g.posted_all) = (true, true);
+            g.posted_all_bounded = matches!(mode, Mode::Spj | Mode::Grouped);
             g.posted.insert_int(21);
-            if let Some(back) = g.pay_whole_view(&mode) {
-                assert!(!back.rebuild, "{mode:?}: an incremental handback rebuilt");
-                assert_eq!(back.all, all, "{mode:?}");
-                assert_eq!(back.units.len(), 1, "{mode:?}: nothing that came is lost");
+            let back = g
+                .pay_whole_view(&mode)
+                .expect("a payable whole-view ask is handed back");
+            assert!(!back.rebuild, "{mode:?}: a handback rebuilt");
+            assert!(back.all, "{mode:?}: the bounded ask stays whole-view");
+            assert_eq!(back.units.len(), 1, "{mode:?}: nothing that came is lost");
+        }
+    }
+
+    /// The refresh result's boundedness survives the Lag feed. A completed cursor sweep can be
+    /// handed back as `all`; an unbounded whole read keeps the debt for the operator instead.
+    #[test]
+    fn posted_whole_view_boundedness_survives_the_lag_feed() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        for (first, second, payable) in [
+            (false, false, false),
+            (true, true, true),
+            (false, true, true),
+            (true, false, false),
+        ] {
+            let mut l = live(&p, false, None);
+            l.lag
+                .insert("t1".to_string(), lag(("binlog.000003", 100), false));
+            for bounded in [first, second] {
+                let mut r = Refreshed {
+                    all: true,
+                    all_bounded: bounded,
+                    ..Default::default()
+                };
+                hand_kept_keys(&mut l, &mut r, &["t1".to_string()], usize::MAX);
+            }
+            let g = l.lag.get_mut("t1").expect("the feed kept its entry");
+            assert_eq!(g.posted_all_bounded, second);
+            let back = g.pay_whole_view(&Mode::Spj);
+            assert_eq!(back.is_some(), payable, "sequence={first}->{second}");
+            if payable {
+                assert!(back.expect("payable handback").all);
             } else {
-                assert!(!all, "{mode:?}: only an incremental ask can stay unknown");
-                assert!(g.all && g.posted_all, "{mode:?}: the debt and floor remain");
-                assert_eq!(g.posted.len(), 1, "{mode:?}: named units remain owed");
+                assert!(
+                    g.unknown,
+                    "sequence={first}->{second}: unknown state is explicit"
+                );
+                assert!(
+                    g.all && g.posted_all,
+                    "sequence={first}->{second}: debt remains"
+                );
             }
         }
     }
@@ -4857,6 +4920,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all,
+            posted_all_bounded: false,
             unknown: false,
             fed: Default::default(),
         };
@@ -4927,6 +4991,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                posted_all_bounded: false,
                 unknown: false,
                 fed: Default::default(),
             },
@@ -4952,6 +5017,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: true,
+                posted_all_bounded: false,
                 unknown: false,
                 fed: Default::default(),
             },
@@ -4978,6 +5044,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                posted_all_bounded: false,
                 unknown: false,
                 fed: Default::default(),
             },
@@ -5061,6 +5128,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
             unknown: false,
             fed: Default::default(),
         };
@@ -5182,6 +5250,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
             unknown: false,
             fed: Default::default(),
         };
@@ -5689,6 +5758,7 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
             unknown: false,
             fed: Default::default(),
         };

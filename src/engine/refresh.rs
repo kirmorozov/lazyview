@@ -292,6 +292,7 @@ impl Engine {
                             posted: UnitSet::default(),
                             posted_partial: Vec::new(),
                             posted_all: whole,
+                            posted_all_bounded: false,
                             unknown,
                             fed: Default::default(),
                         },
@@ -931,6 +932,7 @@ impl Engine {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                posted_all_bounded: false,
                 unknown: false,
                 fed: Default::default(),
             });
@@ -993,6 +995,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    posted_all_bounded: false,
                     unknown: false,
                     fed: Default::default(),
                 },
@@ -1438,6 +1441,7 @@ impl Engine {
                 units: UnitSet::default(),
                 partial: Vec::new(),
                 all: true,
+                all_bounded: true,
                 failed,
                 work,
                 ..Default::default()
@@ -1711,6 +1715,7 @@ impl Engine {
             // it: the units the buffer kept (the changes that arrived while the cursors ran) are
             // refreshed here, in the same round, so nothing of the view waits for a later wake-up.
             all: swept,
+            all_bounded: swept,
             failed,
             work,
             looked_up,
@@ -2212,6 +2217,7 @@ pub(super) fn finish_refresh(
             return Err(out.failed.remove(at).1);
         }
     }
+    let swept = out.swept;
     failed.extend(out.failed);
     let mut work = p.work;
     work.source_queries += out.chunks as u64;
@@ -2223,6 +2229,7 @@ pub(super) fn finish_refresh(
             units: UnitSet::default(),
             partial: Vec::new(),
             all: true,
+            all_bounded: true,
             failed,
             work,
             ..Default::default()
@@ -2243,6 +2250,7 @@ pub(super) fn finish_refresh(
             units: UnitSet::default(),
             partial: Vec::new(),
             all: true,
+            all_bounded: swept,
             failed,
             work,
             ..Default::default()
@@ -2253,6 +2261,7 @@ pub(super) fn finish_refresh(
         units: p.units.unwrap_or_default(),
         partial: p.partial,
         all: false,
+        all_bounded: false,
         failed,
         work,
         looked_up,

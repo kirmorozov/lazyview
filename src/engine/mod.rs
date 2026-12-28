@@ -290,6 +290,9 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// Every whole-view ask posted since the last claim was bounded (a cursor sweep or the
+    /// one-row global read). An unbounded incremental ask is left for the explicit operator path.
+    posted_all_bounded: bool,
     /// An incremental whole-view ask that cannot be enumerated or bounded. The entry and its
     /// floor stay here until a real definition/schema change or an operator rebuild consumes it.
     unknown: bool,
@@ -413,6 +416,9 @@ struct Next {
     /// The typed reasons that started this build. They distinguish an explicit definition,
     /// schema or operator replacement from a routine unknown-rows replacement.
     build_reasons: RebuildReasons,
+    /// Stable internal label for the build-kind witness in engine logs (`replace`, `rejoin`, or
+    /// `lag-catch-up`). It is deliberately not a public `/stats` field.
+    build_kind: &'static str,
     hash: String,
     /// The declarations the build was started with ([`Slot::decl_hash`]): a build that was under
     /// way while the user appended a declaration created its shadow table without it, so the swap
@@ -2156,6 +2162,10 @@ struct Refreshed {
     partial: Vec<UnitSet>,
     /// Global view recomputed.
     all: bool,
+    /// Whether `all` was answered by a bounded cursor sweep (or the one-row global read), rather
+    /// than an unbounded whole-view read. Lag handback uses this to distinguish a refresh it can
+    /// pay from an unknown debt that needs the explicit operator path.
+    all_bounded: bool,
     /// Targets whose writes failed.
     failed: Vec<(String, anyhow::Error)>,
     /// Queries and rows written, for the view's statistics.

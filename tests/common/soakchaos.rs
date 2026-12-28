@@ -790,6 +790,28 @@ pub async fn run_event<E: SoakEngine>(
             // WARN window only after the engine has stopped, so its last housekeeping report is
             // included and no partial line can be mistaken for a crossing.
             ev.stop().await?;
+            let build_kinds = build_kinds_in_window(&outage_log, outage_log_from, &blocked)?;
+            let kind_note = build_kinds
+                .iter()
+                .map(|(kind, count)| format!("{kind}={count}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let kind_note = if kind_note.is_empty() {
+                "none".to_string()
+            } else {
+                kind_note
+            };
+            extra.push(format!("blocked {blocked} build kinds: {kind_note}"));
+            let rebuilt_kinds = ["replace", "rejoin"]
+                .into_iter()
+                .filter(|kind| build_kinds.get(*kind).copied().unwrap_or(0) > 0)
+                .collect::<Vec<_>>();
+            if !rebuilt_kinds.is_empty() {
+                problems.push(format!(
+                    "an incremental view was rebuilt instead of kept: {} ({kind_note})",
+                    rebuilt_kinds.join(",")
+                ));
+            }
             let blocked_crossings =
                 lag_warnings_in_window(&outage_log, outage_log_from, &blocked, &blocked_targets)?;
             if blocked_crossings != crossings {
@@ -1560,6 +1582,23 @@ fn log_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Count the completed builds of `view` by their internal kind in the outage log window. Only the
+/// info-level `rebuilt`/`live` completion records carry `build_kind`; build-start and partial lines
+/// therefore cannot inflate the observation.
+fn build_kinds_in_window(path: &Path, from: u64, view: &str) -> Result<BTreeMap<String, u64>> {
+    let mut at = from;
+    let mut kinds = BTreeMap::new();
+    while let Some(line) = engineproc::first_line_with(path, "lazyview::engine::build:", &mut at) {
+        if log_field(&line, "view") != Some(view) {
+            continue;
+        }
+        if let Some(kind) = log_field(&line, "build_kind") {
+            *kinds.entry(kind.to_string()).or_default() += 1;
+        }
+    }
+    Ok(kinds)
+}
+
 /// The engine log's lines, once, for a witness that asks the same question of several views (one
 /// pass per view, one read of the file): the owner's rule on test waiting — poll through
 /// `wait_until`, never a sleep loop — covers reading a growing log file inside a loop as well.
@@ -1892,7 +1931,10 @@ async fn wait_server_up(db: &Db) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lag_warnings_in_window, plan, reads_column, Builds, Chaos, BUILDS_TO_SETTLE};
+    use super::{
+        build_kinds_in_window, lag_warnings_in_window, plan, reads_column, Builds, Chaos,
+        BUILDS_TO_SETTLE,
+    };
     use crate::common::{Kind, ViewSpec};
 
     /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only
@@ -1961,6 +2003,39 @@ mod tests {
         log.write_all(b" targets=source\n").unwrap();
         b.read().unwrap();
         assert_eq!(b.to_string(), "w_a 6x, w_b 1x, w_full 6x");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn build_kinds_are_counted_only_in_the_outage_window() {
+        use std::io::Write as _;
+        let dir = crate::common::logs_root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_id = rand::random::<u64>();
+        let path = dir.join(format!("build-kinds-{}-{run_id}.log", std::process::id()));
+        let mut log = std::fs::File::create(&path).unwrap();
+        let line = |what: &str, view: &str, kind: &str| {
+            format!("2026-12-17T06:30:31Z  INFO lazyview::engine::build: {what} view={view} build_kind={kind}\n")
+        };
+        log.write_all(line("rebuilt", "w_a", "replace").as_bytes())
+            .unwrap();
+        let from = std::fs::metadata(&path).unwrap().len();
+        log.write_all(line("live", "w_a", "lag-catch-up").as_bytes())
+            .unwrap();
+        log.write_all(line("live", "w_b", "rejoin").as_bytes())
+            .unwrap();
+        log.write_all(
+            b"2026-12-17T06:30:32Z  INFO lazyview::engine::build: live view=w_a build_kind=replace",
+        )
+        .unwrap();
+
+        let all = build_kinds_in_window(&path, 0, "w_a").unwrap();
+        assert_eq!(all.get("replace"), Some(&1));
+        assert_eq!(all.get("lag-catch-up"), Some(&1));
+        assert!(!all.contains_key("rejoin"));
+        let window = build_kinds_in_window(&path, from, "w_a").unwrap();
+        assert_eq!(window.get("lag-catch-up"), Some(&1));
+        assert!(!window.contains_key("replace"));
         std::fs::remove_file(&path).ok();
     }
 
