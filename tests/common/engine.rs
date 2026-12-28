@@ -1368,6 +1368,40 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// #1052: a refusal can be visible before its writer has finished the line. The reader must
+    /// leave that partial line for the next poll, then return the complete line with its position.
+    #[test]
+    fn an_unfinished_refusal_is_not_a_complete_error_line() {
+        let dir = super::super::logs_root().join("harness-selftest");
+        std::fs::create_dir_all(&dir).expect("the harness's own log dir");
+        let path = dir.join(format!(
+            "first-line-with-refusal-{}.log",
+            std::process::id()
+        ));
+        let prefix = "2026-12-27T07:03:52.571848Z ERROR lazyview::engine::stream: binlog event cannot be decoded";
+        std::fs::write(&path, prefix).expect("write the partial refusal");
+
+        let mut from = 0;
+        assert_eq!(
+            engineproc::first_line_with(&path, "binlog event cannot be decoded", &mut from),
+            None,
+            "a partial line is not a complete refusal"
+        );
+        assert_eq!(from, 0, "the partial line stays for the next poll");
+
+        let complete = format!(
+            "{prefix}; the reader stays here position=binlog.000003:554076 read_to=binlog.000003:554383\n"
+        );
+        std::fs::write(&path, complete).expect("finish the refusal");
+        let line = engineproc::first_line_with(&path, "binlog event cannot be decoded", &mut from)
+            .expect("the completed refusal");
+        assert!(
+            line.contains("position=binlog.000003:554076"),
+            "the completed refusal names its position: {line}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
     /// #346: what a streaming wait is allowed to *say* about a stream loop. The number it prints
     /// when it gives up, and the number a scenario asserts on, have to mean "what this loop
     /// published while I watched it": a count of one poll reports 0 about a loop that has written

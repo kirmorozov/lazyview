@@ -1093,22 +1093,18 @@ async fn undecodable_rounds(ctx: &Ctx, tag: &str, persist_ms: Option<&str>) -> R
     };
     // Wait for the first refusal's report, not just its counter: the report names the boundary
     // from which the next round reads. Earlier status-save and apply work can still be settling
-    // when setup returns, so pin only after that work has reached this boundary.
-    let refusal = loop {
-        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
-        if let Some(line) = log
-            .lines()
-            .find(|l| l.contains("binlog event cannot be decoded"))
-        {
-            break line.to_string();
-        }
-        ensure!(
-            t0.elapsed() < Duration::from_secs(60),
-            "the reader never reported an undecodable round — log {}",
-            eng.log_path.display()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    // when setup returns, so pin only after that work has reached this boundary. The wait uses
+    // complete lines only: reading the growing file with `read_to_string(...).lines()` can return
+    // a prefix of the same ERROR event, making its position fields look absent (#1052).
+    let refusal = eng
+        .wait_log_line("binlog event cannot be decoded", Duration::from_secs(60))
+        .await
+        .with_context(|| {
+            format!(
+                "the reader never reported an undecodable round — log {}",
+                eng.log_path.display()
+            )
+        })?;
     let stuck = field(&refusal, "position=")
         .with_context(|| format!("the refusal line names no position: {refusal}"))?;
     let (file, pos) = stuck
