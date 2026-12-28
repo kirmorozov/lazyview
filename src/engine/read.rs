@@ -1698,8 +1698,9 @@ pub(super) mod tests {
         let layout = crate::engine::slots::tests::layout();
         let lineage = crate::engine::slots::tests::plan(
             "CREATE VIEW v AS SELECT i.id, v.val FROM items i \
-             JOIN item_values v ON v.item_id = i.id",
+             JOIN item_values v ON v.key_id = i.kind_id",
         );
+        // `v` joins on a non-unit column, so it is traced by its two-column row key.
         let alias = 1;
         assert_eq!(
             lineage.lineage_of(alias).map(|k| k.cols.len()),
