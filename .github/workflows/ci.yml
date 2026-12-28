@@ -1909,7 +1909,7 @@ jobs:
         # The base side of the diff, when a main run (or a re-run of this PR) already generated it.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push'
         id: base-plans
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: gp/base
           key: ${{ steps.keys.outputs.key }}
@@ -1997,7 +1997,7 @@ jobs:
         # Only re-runs of THIS PR read a pull-request-scoped entry — which is exactly the point:
         # a retry after an unrelated failure does not pay for the base build twice.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: gp/base
           key: ${{ steps.keys.outputs.key }}
@@ -2005,7 +2005,7 @@ jobs:
         # Written from main, so pull requests may restore it (cache restore crosses from the
         # default branch; writes never cross into it).
         if: needs.scope.outputs.code == 'true' && github.event_name == 'push'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: gp/head
           key: ${{ steps.keys.outputs.key }}
