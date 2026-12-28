@@ -1292,7 +1292,9 @@ mod tests {
             for defined in [false, true] {
                 let start = start_admission(Resume, &prior(cursor, defined, true));
                 assert_eq!(start, StartAdmission::MissingCursor, "{cursor:?} {defined}");
-                let line = start.stop_line("lv_orders_eu_1").expect("a stop has a line");
+                let line = start
+                    .stop_line("lv_orders_eu_1")
+                    .expect("a stop has a line");
                 for part in [
                     "_lazyview_state rows read ready",
                     "_lazyview_status holds no saved cursor",

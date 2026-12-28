@@ -840,8 +840,13 @@ fn the_gate_asks_the_identity_before_the_slot() {
     let lost = gate_row(Some("wal_removed"), Some(AT));
     let usable = gate_row(None, Some(AT));
 
-    let stop = super::gate(Some(&gate_claim(AT)), &gate_facts("8"), Some(&lost), "lv_gate")
-        .expect_err("another cluster stops");
+    let stop = super::gate(
+        Some(&gate_claim(AT)),
+        &gate_facts("8"),
+        Some(&lost),
+        "lv_gate",
+    )
+    .expect_err("another cluster stops");
     assert!(
         stop.line
             .starts_with("cannot resume the slot `lv_gate` from the saved cursor: ")
@@ -853,7 +858,12 @@ fn the_gate_asks_the_identity_before_the_slot() {
     assert!(!stop.slot && !stop.gone, "{stop:?}");
 
     assert_eq!(
-        super::gate(Some(&gate_claim(AT)), &gate_facts("7"), Some(&usable), "lv_gate"),
+        super::gate(
+            Some(&gate_claim(AT)),
+            &gate_facts("7"),
+            Some(&usable),
+            "lv_gate"
+        ),
         Ok(()),
         "the same cluster and a slot at the saved cursor: the stream may start"
     );
@@ -884,8 +894,13 @@ fn only_a_lost_or_gone_slot_proves_the_saved_cursor_gone() {
     ] {
         let verdict = admission(row.as_ref(), Some(AT));
         assert!(verdict.is_stop(), "{arm}: {verdict:?}");
-        let stop = super::gate(Some(&gate_claim(AT)), &gate_facts("7"), row.as_ref(), "lv_gate")
-            .expect_err("every slot stop is a stop");
+        let stop = super::gate(
+            Some(&gate_claim(AT)),
+            &gate_facts("7"),
+            row.as_ref(),
+            "lv_gate",
+        )
+        .expect_err("every slot stop is a stop");
         assert_eq!(
             stop,
             super::ResumeStop {
