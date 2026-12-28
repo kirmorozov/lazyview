@@ -55,7 +55,7 @@ options for a MySQL / MariaDB source.
   current state, for old rows").
 * **Foreign-key cascades are followed** where the server does not log the child rows a cascading foreign
   key changes: through the parent's row where the plan can trace it, otherwise through an in-memory cascade
-  cache when it can keep the child, or an online rebuild when no route can be mapped (`docs/views.md`
+  cache when it can keep the child, or one in-place whole-view refresh of the view when no route can be mapped - never a rebuild (`docs/views.md`
   "Foreign-key cascades"; `docs/internals.md` "Cascade cache").
 * **Online changes, many targets, resume.** A changed definition or an `ALTER` / `TRUNCATE` / `RENAME` of a source
   table builds a new table next to the live one and swaps it in online (an atomic `RENAME TABLE` on
