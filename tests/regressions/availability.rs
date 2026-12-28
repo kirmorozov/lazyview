@@ -1471,7 +1471,7 @@ fn reg_panic_in_one_view_leaves_the_other_running() {
             "the error row does not document the operator rebuild: {row:?}"
         );
         // The neighbour still applies while the halted view remains untouched.
-        exec(&mut c, "INSERT INTO entities VALUES (22, 5, 'paid')").await?;
+        exec(&mut c, "INSERT INTO entities VALUES (22, 5, 'done')").await?;
         verify(
             &ctx,
             &mut eng,
@@ -1531,7 +1531,7 @@ fn reg_panic_replan_halts_until_operator_rebuild() {
             ViewSpec::new(
                 "r_quiet",
                 Kind::Incremental,
-                "SELECT id, grp FROM entities WHERE status = 'paid'",
+                "SELECT id, grp FROM entities WHERE status = 'done'",
             ),
         ];
         let ov = [("LAZYVIEW_TEST_PANIC_VIEW", "/*boom*/:replan:0:1")];
@@ -1584,7 +1584,7 @@ fn reg_panic_replan_halts_until_operator_rebuild() {
             "the halted view's error row does not name the panic: {row:?}"
         );
         // The neighbour is independent of the halted view, and the binlog loop was not restarted.
-        exec(&mut c, "INSERT INTO entities VALUES (200, 5, 'paid')").await?;
+        exec(&mut c, "INSERT INTO entities VALUES (200, 5, 'done')").await?;
         verify(
             &ctx,
             &mut eng,

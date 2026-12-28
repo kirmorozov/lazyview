@@ -877,6 +877,9 @@ impl Engine {
         let Some(l) = s.live.as_mut() else {
             return;
         };
+        // Cost (guard R3): the dedup caller reuses its target buffer, so this owned snapshot
+        // allocates/clones O(targets) here once per successful refresh. `flush_wrote` is cleared at
+        // the start of the next flush, bounding the snapshot by that flush's successful refreshes.
         self.flush_wrote.push((i, targets.to_vec()));
         // Outside the replay window a target that did not answer is owed the keys it was asked for
         // (#811), which [`hand_kept_keys`] keeps for a target that answers for itself.

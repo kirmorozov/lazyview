@@ -1056,8 +1056,9 @@ impl Engine {
     // second allocation per due job without putting the large future on the caller's stack.
     #[allow(clippy::large_futures)]
     pub(super) async fn flush_dedup(&mut self) {
-        // Reuse the exclusion set and target buffer for every due job in this flush. In particular,
-        // no due job allocates a fresh Vec for the target list.
+        // Reuse the exclusion set and target buffer for every due job in this flush. The filtering
+        // buffer itself does not grow per job; `note_refresh` makes its own owned snapshot for
+        // `flush_wrote`, as documented there.
         let mut lagging = HashSet::new();
         let mut targets = Vec::new();
         loop {
@@ -1319,10 +1320,14 @@ impl Engine {
             // the `Policy::CONNECT` shape already bound.
             //
             // Cost (guard R3): `flush_dedup` owns one HashSet and one target Vec for the whole
-            // due-job loop; each job clears and reuses them, so there is no per-job Vec allocation.
-            // Building the set is O(lag), each membership check in the target filter is average
-            // O(1), and there is no nested `lagging.contains` scan. The target Vec is the owned
-            // slice required by refresh/note_refresh; no lagging Vec is constructed.
+            // due-job loop; each job clears and reuses those filtering collections. Building the
+            // set is O(lag), each membership check in the target filter is average O(1), and there
+            // is no nested `lagging.contains` scan. `note_refresh` separately snapshots the selected
+            // targets into `flush_wrote`: `targets.to_vec()` allocates the inner target Vec when
+            // nonempty and clones O(targets) strings, and pushing may grow the outer Vec. The outer
+            // list is cleared at the start of the next flush, dropping those snapshots; their work is
+            // bounded by that flush's successful refreshes and target lists. No lagging Vec is
+            // constructed.
             lagging.clear();
             lagging.extend(l.lag.keys().cloned());
             dedup_target_list(&l.targets, lagging, targets);
