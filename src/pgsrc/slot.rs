@@ -2505,8 +2505,8 @@ mod tests {
             .split(',')
             .map(str::trim)
             .collect::<Vec<_>>();
-        assert_eq!(cols.get(10), Some(&"synced"), "{CURRENT_SQL}");
-        assert_eq!(cols.get(11), Some(&"temporary"), "{CURRENT_SQL}");
         assert_eq!(cols.len(), 12, "{CURRENT_SQL}");
+        assert_eq!(cols[10], "synced", "{CURRENT_SQL}");
+        assert_eq!(cols[11], "temporary", "{CURRENT_SQL}");
     }
 }
