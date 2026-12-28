@@ -836,10 +836,14 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         let mut c = db.conn().await?;
         exec(
             &mut c,
-            "CREATE TABLE t1 (id INT NOT NULL, v DOUBLE NOT NULL)",
+            "CREATE TABLE t1 (id TIMESTAMP(6) NOT NULL, v DOUBLE NOT NULL)",
         )
         .await?;
-        exec(&mut c, "INSERT INTO t1 VALUES (1, 1.5), (2, 2.5)").await?;
+        exec(
+            &mut c,
+            "INSERT INTO t1 VALUES ('2026-01-01 00:00:01', 1.5), ('2026-01-01 00:00:02', 2.5)",
+        )
+        .await?;
         let specs = vec![ViewSpec::new(
             "v_items_days",
             Kind::Full,
@@ -866,8 +870,16 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
             "the premise: a view over a table with no row key is kept in full mode: {saved_mode:?}"
         );
         // Changes the 600 s cadence defers; the saved position passes them.
-        exec(&mut c, "INSERT INTO t1 VALUES (3, 3.5)").await?;
-        exec(&mut c, "UPDATE t1 SET v = v + 10 WHERE id = 1").await?;
+        exec(
+            &mut c,
+            "INSERT INTO t1 VALUES ('2026-01-01 00:00:03', 3.5)",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "UPDATE t1 SET v = v + 10 WHERE id = '2026-01-01 00:00:01'",
+        )
+        .await?;
         let end = server_position(&mut c).await?;
         wait_until(
             "the saved position past the deferred changes",
@@ -891,7 +903,11 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         // While stopped: the table gets a row key, so the definition now plans incrementally, and
         // one more change.
         exec(&mut c, "ALTER TABLE t1 ADD PRIMARY KEY (id)").await?;
-        exec(&mut c, "INSERT INTO t1 VALUES (4, 4.5)").await?;
+        exec(
+            &mut c,
+            "INSERT INTO t1 VALUES ('2026-01-01 00:00:04', 4.5)",
+        )
+        .await?;
 
         let mut eng = ctx.start_engine(&db, &ov)?;
         let line = eng
