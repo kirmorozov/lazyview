@@ -55,12 +55,11 @@ options for a MySQL / MariaDB source.
   current state, for old rows").
 * **Foreign-key cascades are followed** where the server does not log the child rows a cascading foreign
   key changes: through the parent's row where the plan can trace it or through an in-memory cascade cache
-  when it can keep the child; when the cache is over its byte budget and the route is latched as a gap, a
-  delete on a route that can name gets a bounded naming read, otherwise the view gets at most one in-place
-  whole-view refresh per flush (a refresh, never a rebuild). Only when a parent or kept row image is short
-  because the server did not log every column the cache needs (`binlog_row_image` not `FULL`, counted as
-  short image #321 and logged with a WARN), the cache is distrusted, the moved units are unknown, and the
-  view is rebuilt (`RebuildReason::CascadeCacheDistrust`) and that rebuild seeds the cache again
+  when it can keep the child. Over its byte budget, a route latched as a gap costs a bounded naming read
+  or one in-place whole-view refresh per flush, never a rebuild. When the logged row images do not carry
+  what the cascade needs (for example `binlog_row_image` not `FULL`, or a partial JSON update), lazyview
+  cannot tell which child rows moved, logs a WARN and rebuilds that view from the source, which also
+  re-seeds the cache
   (`docs/views.md` "Foreign-key cascades"; `docs/internals.md` "Cascade cache").
 * **Online changes, many targets, resume.** A changed definition or an `ALTER` / `TRUNCATE` / `RENAME` of a source
   table builds a new table next to the live one and swaps it in online (an atomic `RENAME TABLE` on
