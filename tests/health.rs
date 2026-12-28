@@ -1005,14 +1005,15 @@ async fn lag_reader_held(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
     ov.extend_from_slice(&[
         ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
         ("LAZYVIEW_HEARTBEAT_MS", "500"),
+        ("LAZYVIEW_POSITION_PERSIST_MS", "200"),
         ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
-        ("LAZYVIEW_TEST_BUILD_DELAY", "/*hold_reader*/:45000"),
+        ("LAZYVIEW_TEST_BUILD_DELAY", "/*hold_reader*/:10000"),
     ]);
     let (mut eng, _) = start_with_views(ctx, &db, std::slice::from_ref(&spec_lag), &ov).await?;
     let addr = eng.wait_health_addr().await?;
     let key = format!("{}.vs_lag", db.name);
     lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
-    // The second view's build sleeps 45 s; every change queued for it during that time sits
+    // The second view's build sleeps 10 s; every change queued for it during that time sits
     // past the 1-byte build budget, which is what holds the reader. It is that building
     // view whose gauge must speak: the changes handed to it wait undelivered, while the
     // ready view keeps applying what it is handed and reads its honest 0 throughout.
@@ -1027,7 +1028,7 @@ async fn lag_reader_held(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
         Duration::from_secs(60),
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(1500)).await; // into the build's sleep
+    // The building condition, not a fixed pause into the build's sleep, arms the backlog write.
     lag_rows(&db, 1001, 300).await?; // the backlog that queues behind the held reader
                                      // Above zero while the reader is held (ruling 1: not "green while a backlog sits").
     let t = Instant::now();
@@ -1179,16 +1180,18 @@ async fn lag_gap_restart(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
     let mut ov2: Vec<(&str, &str)> = ov_refs(&env).iter().map(|(a, b)| (*a, *b)).collect();
     ov2.extend_from_slice(&[
         ("LAZYVIEW_HEARTBEAT_MS", "500"),
+        ("LAZYVIEW_POSITION_PERSIST_MS", "200"),
         ("LAZYVIEW_TEST_LAG_HOLD_BYTES", "256"),
     ]);
     let (mut eng, addr2) = start_engine_with_health(ctx, &db, &ov2).await?;
     let mut c = db.conn().await?;
     wait_ready(&mut c, &mut eng, &["vs_lag"], t_ready()).await?;
-    // Sample the replay: the figure is the age of the gap, not the idle 0. (Samples that
-    // land before the first publish carry no views yet and do not count.)
+    // Sample the replay until the same evidence is present, rather than for a fixed window.
+    // The short position-save cadence makes the gauge publish often enough for this condition.
+    // (Samples that land before the first publish carry no views yet and do not count.)
     let (mut samples, mut high, mut maxg) = (0u32, 0u32, 0u64);
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(30) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
         if let Ok(g) = lag_of(&addr2, &key).await {
             samples += 1;
             if g >= gap.saturating_sub(10) {
@@ -1200,7 +1203,14 @@ async fn lag_gap_restart(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
                 "{key} reports {g} s behind the source — no gap of {gap} s explains that"
             );
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        if samples >= 40 && high >= 8 {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the replay sample condition was not reached: {samples} samples, {high} high-lag samples"
+        );
+        tokio::time::sleep(HARNESS_POLL).await;
     }
     ctx.log(format!(
         "lag_gap_restart{}: {samples} samples while the backlog sat, {high} at >= \
