@@ -372,6 +372,8 @@ metric|lazyview_stream_reconnect_transient_total|type=counter;labels=
 metric|lazyview_stream_reconnect_undecodable_total|type=counter;labels=
 metric|lazyview_streaming|type=gauge;labels=
 metric|lazyview_supervisor_connections|type=gauge;labels=endpoint,pool
+metric|lazyview_supervisor_cpu_offload_wait_ns_total|type=counter;labels=
+metric|lazyview_supervisor_cpu_offload_waits_total|type=counter;labels=
 metric|lazyview_supervisor_cpu_offloads_total|type=counter;labels=
 metric|lazyview_supervisor_decreases_total|type=counter;labels=
 metric|lazyview_supervisor_idle|type=gauge;labels=endpoint,pool

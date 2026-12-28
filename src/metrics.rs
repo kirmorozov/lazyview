@@ -126,6 +126,10 @@ counters!(
     supervisor_retries,
     supervisor_zombie_kills,
     supervisor_cpu_offloads,
+    // Time spent waiting for the CPU permit before an offloaded diff/prepare, in nanoseconds.
+    // One acquisition is recorded per offload, including an immediately available permit.
+    supervisor_cpu_offload_wait_ns,
+    supervisor_cpu_offload_waits,
     // #1005: lock conflicts the server ANSWERED (a lock wait at its bound, a deadlock; MySQL
     // 1205 / 1213, PostgreSQL 55P03 / 40P01 / 40001) on any of the engine's retried statements —
     // a target write, or its own commit-order fence write, which a held metadata lock answers too —
