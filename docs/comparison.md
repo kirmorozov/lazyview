@@ -54,9 +54,14 @@ options for a MySQL / MariaDB source.
   rules instead of an unbounded join with current state (`docs/internals.md` "Lineage, not the
   current state, for old rows").
 * **Foreign-key cascades are followed** where the server does not log the child rows a cascading foreign
-  key changes: through the parent's row where the plan can trace it, otherwise through an in-memory cascade
-  cache when it can keep the child, or one in-place whole-view refresh of the view when no route can be mapped - never a rebuild (`docs/views.md`
-  "Foreign-key cascades"; `docs/internals.md` "Cascade cache").
+  key changes: through the parent's row where the plan can trace it or through an in-memory cascade cache
+  when it can keep the child; when the cache is over its byte budget and the route is latched as a gap, a
+  delete on a route that can name gets a bounded naming read, otherwise the view gets at most one in-place
+  whole-view refresh per flush (a refresh, never a rebuild). Only when a parent or kept row image is short
+  because the server did not log every column the cache needs (`binlog_row_image` not `FULL`, counted as
+  short image #321 and logged with a WARN), the cache is distrusted, the moved units are unknown, and the
+  view is rebuilt (`RebuildReason::CascadeCacheDistrust`) and that rebuild seeds the cache again
+  (`docs/views.md` "Foreign-key cascades"; `docs/internals.md` "Cascade cache").
 * **Online changes, many targets, resume.** A changed definition or an `ALTER` / `TRUNCATE` / `RENAME` of a source
   table builds a new table next to the live one and swaps it in online (an atomic `RENAME TABLE` on
   MySQL-family targets, a transactional rename on PostgreSQL targets); a view can be written to several
