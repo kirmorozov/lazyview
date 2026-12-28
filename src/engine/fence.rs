@@ -740,6 +740,28 @@ impl Engine {
             || self.commit_fence == Some(true)
     }
 
+    /// A lost fence session must not fall through to another mechanism on the dead connection.
+    /// The optional test gate holds that error before the existing bounded heal; production has
+    /// no gate and pays only the connection-loss check on this error path.
+    async fn heal_lost_fence(&mut self, e: &anyhow::Error, stream_role: bool) -> bool {
+        let lost = match (&self.read_role, stream_role) {
+            (Some(rr), true) => rr.ctrl.gone(e),
+            _ => self.src.gone(e),
+        };
+        if !lost {
+            return false;
+        }
+        if let Some(park) = self.fence_park.take() {
+            debug!("test fence park: failed source fence");
+            let _permit = park
+                .acquire()
+                .await
+                .expect("the fence park semaphore is never closed");
+        }
+        self.heal_src().await;
+        true
+    }
+
     /// `Ok(false)`: the last transaction read is not visible yet (a wait timed out), so nothing
     /// may be read from the sources now. `Err`: the source is not one this function can fence at
     /// all — see [`refuse_postgres_at_fence`], the PostgreSQL guard at its entry.
@@ -809,38 +831,7 @@ impl Engine {
                     Ok(_) => debug!("gtid fence returned NULL"),
                     Err(e) => {
                         debug!("gtid fence unavailable: {e}");
-                        let connection_lost = self.src.gone(&e);
-                        if connection_lost {
-                            if let Some(park) = self.fence_park.take() {
-                                debug!("test fence park: failed GTID wait");
-                                let _permit = park
-                                    .acquire()
-                                    .await
-                                    .expect("the fence park semaphore is never closed");
-                            }
-                        }
-                        if connection_lost {
-                            // A client-side timeout marks the RoleConn lost without being in
-                            // binlog::is_transient. Do not fall through to another fence mechanism
-                            // on that dead session: the next operation can return SourceLost through
-                            // `?`, ending the stream before it drains the build report. Heal through
-                            // the existing bounded reconnect path and let the next stream turn take
-                            // the queued report. The successful fence path is unchanged. On this
-                            // failure path, one heal_src call either honors the existing backoff hold
-                            // or makes one connect_source_role attempt. The MySQL arm reaches
-                            // connect_source -> target::init_session -> retrying_mut with
-                            // Policy::STATEMENTS: at most four tries under the outer CONNECT_TIMEOUT,
-                            // each with one sql-mode read and the fixed isolation/mode/lock-wait
-                            // statements (the mode SET is conditional); the PostgreSQL arm keeps its
-                            // existing bounded connect. Setup allocates fixed statement strings and
-                            // boxed retry futures, plus a vector for the server's sql_mode flags (M).
-                            // With a read role, the optional guard is one variable read plus at most
-                            // two fixed SETs, the writer ping is one query, and a failed ping can add
-                            // one further bounded connect_source; RoleConn's existing probe bound
-                            // applies. No step walks workload data: failed-fence cost is O(D+Q+M),
-                            // where D is error-chain depth, Q is those fixed queries and tries, and
-                            // M is the sql_mode flag count. The hot binlog path remains O(1) per event.
-                            self.heal_src().await;
+                        if self.heal_lost_fence(&e, false).await {
                             return Ok(false);
                         }
                         if binlog::is_transient(&e) {
@@ -888,6 +879,9 @@ impl Engine {
                     }
                     Err(e) => {
                         debug!("snapshot fence unavailable: {e:#}");
+                        if self.heal_lost_fence(&e, true).await {
+                            return Ok(false);
+                        }
                         if binlog::is_transient(&e) {
                             // #1005: an answered lock conflict is retried later on the same connection.
                             if supervisor::transient_conn(&e) {
@@ -916,7 +910,15 @@ impl Engine {
                 // Asked of the stream server: the reader is read-only by definition, and a
                 // read-only answer from it would rule this fence out for the whole connection
                 // ([`Engine::on_stream`]).
-                self.read_node = self.stream_role().read_node().await?;
+                match self.stream_role().read_node().await {
+                    Ok(read_node) => self.read_node = read_node,
+                    Err(e) => {
+                        if self.heal_lost_fence(&e, true).await {
+                            return Ok(false);
+                        }
+                        return Err(e);
+                    }
+                }
             }
             if self.read_node != Some(true) {
                 let mut state = FenceState {
@@ -955,6 +957,9 @@ impl Engine {
                     }
                     Err(e) => {
                         self.keep_fence_state(state);
+                        if self.heal_lost_fence(&e, true).await {
+                            return Ok(false);
+                        }
                         if supervisor::transient_conn(&e) {
                             self.heal_src().await;
                         }
