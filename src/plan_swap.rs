@@ -4,7 +4,8 @@
 //! needs no rebuild: only the column positions the binlog rows are decoded with change.
 //!
 //! Every plan and catalog struct is destructured without `..`: a field added to one of them does
-//! not compile here until it is compared, so two plans that differ in it never look the same.
+//! not compile here until it is compared or explicitly identified as derived metadata, so two
+//! plans that differ in a read never look the same.
 
 use std::collections::BTreeSet;
 
@@ -73,6 +74,8 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         unit_in_projection,
         full_select,
         unit_unique,
+        // Derived planning metadata, not a read: `adopt` installs the new proof on a swap.
+        unique_proof: _,
         lineage,
         cascades,
         output_names,
@@ -102,6 +105,8 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
     eq("units", unit_in_projection, &new.unit_in_projection)?;
     eq("full rebuild statement", full_select, &new.full_select)?;
     eq("unit uniqueness", unit_unique, &new.unit_unique)?;
+    // QueryProof is derived planning metadata, not another read. A proof-only difference must not
+    // turn a same-reads swap into an online rebuild.
     eq("lineage", lineage, &new.lineage)?;
     eq("output names", output_names, &new.output_names)?;
     eq("lookup WHERE", lookup_where, &new.lookup_where)?;

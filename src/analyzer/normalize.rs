@@ -934,7 +934,12 @@ fn merge_up(b: &mut Block) -> Result<()> {
     inner.outputs = outputs;
     inner.ordered = b.ordered;
     inner.rewritten = true;
+    // The inner relation supplied the rows, not the outer query's proof shape. In particular, a
+    // DISTINCT or GROUP BY written inside a derived table must not become a proof of the outer
+    // projection when this block is replaced by the flattened inner block.
+    let proof_shape = b.proof_shape;
     *b = inner;
+    b.proof_shape = proof_shape;
     Ok(())
 }
 
