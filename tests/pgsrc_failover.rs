@@ -40,7 +40,7 @@ use common::{pg_ha, wait_until};
 use lazyview::datum::Datum;
 use lazyview::pgsrc::resume;
 use lazyview::pgsrc::slot::{self, cursor_text, parse_cursor, slot_name, ResumeVerdict, Slot};
-use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgReader, ResumeFrom};
+use lazyview::pgsrc::stream::{self, Config, DecodedRow, PgItem, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport;
 use tokio_postgres::error::SqlState;
 
@@ -840,6 +840,270 @@ async fn pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork() {
         .query("SELECT pg_drop_replication_slot($1)", &[&slot])
         .await;
     let _ = new_primary
+        .batch_execute(&format!(
+            "DROP PUBLICATION IF EXISTS {publication}; \
+             DROP TABLE IF EXISTS {tbl}; DROP TABLE IF EXISTS {scratch}"
+        ))
+        .await;
+}
+
+/// One row of `pg_replication_slots` as this test compares it before and after an admission:
+/// `(active, confirmed_flush_lsn, synced, temporary)`, or `None` for no row. Read in SQL rather than
+/// through `Slot::current`, so the comparison does not depend on the reader under test.
+async fn slot_row(
+    c: &tokio_postgres::Client,
+    slot: &str,
+) -> Option<(bool, Option<String>, bool, bool)> {
+    c.query_opt(
+        "SELECT active, confirmed_flush_lsn::text, coalesce(synced, false), \
+                coalesce(temporary, false) \
+         FROM pg_replication_slots WHERE slot_name = $1",
+        &[&slot],
+    )
+    .await
+    .expect("read pg_replication_slots")
+    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+}
+
+/// A NODE IN RECOVERY IS WAITED FOR, AND A COPY THE STANDBY NEVER PERSISTED STOPS.
+///
+/// Phase 1, on the standby before any promote (a DSN pointed at a standby, or a failover address that
+/// moved before the promote finished). Two admissions:
+///
+/// * `Saved`, with the claim of a slot that was consumed on the primary and whose copy the standby
+///   holds `synced AND NOT temporary` at that position. The copy reads like a usable slot, and
+///   PostgreSQL refuses to decode a synced slot while the node is in recovery. The answer must be
+///   the reader's in-recovery wait, not an admission that `START_REPLICATION` then loses.
+/// * `FirstStream`, which may create a slot: a failover slot cannot be created on a standby, and
+///   lazyview must not try. The answer is the same wait, and no row of that name appears on either
+///   node.
+///
+/// Neither is a gate's stop (`resume_stop` is `None`): the same start succeeds once the address
+/// reaches a primary. Neither changes a slot row on either node.
+///
+/// Phase 2, after the promote: a failover slot made on the old primary and never consumed, so the
+/// standby never made its copy persistent. The promoted node then has no row of that name, or a
+/// temporary one. `Saved` must stop with the slot gate's line for the row the promoted node holds
+/// (`Gone`, or the temporary row's line), never with a server error, and must leave the row as it was.
+#[tokio::test]
+async fn pgsrc_failover_a_standby_is_waited_for_and_an_unpersisted_copy_stops() {
+    const TEST: &str = "pgsrc_failover_a_standby_is_waited_for_and_an_unpersisted_copy_stops";
+    let Some(pair) = pg_ha::pair_or_skip(TEST) else {
+        return;
+    };
+
+    let sfx: u32 = rand::random();
+    let instance = format!("hawait{sfx}");
+    let slot = slot_name(&instance);
+    let first_instance = format!("hafirst{sfx}");
+    let first = slot_name(&first_instance);
+    let fresh_instance = format!("hafresh{sfx}");
+    let fresh = slot_name(&fresh_instance);
+    let tbl = format!("lvsrc_wait_t_{sfx}");
+    let scratch = format!("lvsrc_wait_scratch_{sfx}");
+    let publication = format!("lvsrc_wait_pub_{sfx}");
+    let opts = transport::Options {
+        connect_timeout: Duration::from_secs(20),
+        status_interval: Duration::from_millis(200),
+    };
+    let cfg = |instance_id, resume_from| Config {
+        dsn: &pair.standby_dsn,
+        instance_id,
+        publication: &publication,
+        connect_timeout: Duration::from_secs(20),
+        status_interval: Duration::from_millis(200),
+        resume_from,
+    };
+    // The in-recovery answer: a wait with the reader's own line, never a gate's stop.
+    let assert_waited = |e: &anyhow::Error, what: &str| {
+        let line = format!("{e:#}");
+        assert!(
+            stream::resume_stop(e).is_none(),
+            "{what}: a standby is a wait, not a gate's stop: {line}"
+        );
+        for want in [
+            "is in recovery",
+            "pg_is_in_recovery() is true",
+            "point the source DSN at the primary",
+        ] {
+            assert!(
+                line.contains(want),
+                "{what}: the in-recovery line must carry {want}: {line}"
+            );
+        }
+    };
+
+    let primary = pair.primary().await.expect("connect the HA primary");
+    primary
+        .batch_execute(&format!("SET statement_timeout = '{READ_TIMEOUT}'"))
+        .await
+        .expect("bound the primary session");
+    let standby = pair.standby().await.expect("connect the HA standby");
+
+    // 1. A failover slot whose copy the standby holds persistent, at a position consumed on the
+    //    primary: the claim a run would have saved.
+    primary
+        .query(
+            "SELECT pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)",
+            &[&slot],
+        )
+        .await
+        .expect("create the failover logical slot on the primary");
+    primary
+        .batch_execute(&format!(
+            "CREATE TABLE {scratch}(id bigint primary key, v text); \
+             CREATE TABLE {tbl}(id bigint primary key, v text); \
+             CREATE PUBLICATION {publication} FOR ALL TABLES"
+        ))
+        .await
+        .expect("create the tables and the publication");
+    pair.advance_until_synchronized(&slot, &publication, &scratch)
+        .await
+        .expect("the standby never took a usable copy of the failover slot");
+    primary
+        .execute(
+            &format!("INSERT INTO {tbl} SELECT g, 'a' || g FROM generate_series(1, 20) g"),
+            &[],
+        )
+        .await
+        .expect("write a batch");
+    primary
+        .query_one(
+            "SELECT count(*) FROM pg_logical_slot_get_binary_changes( \
+               $1, NULL, NULL, 'proto_version', '1', 'publication_names', $2)",
+            &[&slot, &publication],
+        )
+        .await
+        .expect("consume the batch out of the failover slot");
+    let x = parse_cursor(
+        &slot_row(&primary, &slot)
+            .await
+            .expect("the slot is there")
+            .1
+            .expect("a consumed logical slot has a flush position"),
+    )
+    .expect("confirmed_flush_lsn prints an LSN");
+    pair.wait_failover_slot_at(&slot, &cursor_text(x))
+        .await
+        .expect("the standby's persistent copy never carried the saved position");
+    let primary_facts = resume::server_facts(&pair.primary_dsn, &slot, &publication, &opts)
+        .await
+        .expect("the primary answers its own identity");
+    let claim = primary_facts.identity().saved_at(x);
+
+    // 2. PHASE 1: the standby, in recovery. Rows before, both admissions, rows after.
+    let rows_before = (
+        slot_row(&primary, &slot).await,
+        slot_row(&standby, &slot).await,
+    );
+    assert_eq!(
+        rows_before.1.as_ref().map(|r| (r.2, r.3)),
+        Some((true, false)),
+        "the premise: the standby holds a persistent synced copy, which reads like a usable slot"
+    );
+    match PgReader::admit(&cfg(&instance, ResumeFrom::Saved(claim.clone()))).await {
+        Ok(admitted) => {
+            let started = match admitted.start().await {
+                Ok(_) => "a running stream".to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            panic!(
+                "a standby admitted a saved cursor: its synced copy read as usable, and the start \
+                 that follows answered: {started}"
+            );
+        }
+        Err(e) => assert_waited(&e, "Saved on the standby"),
+    }
+    let e = PgReader::admit(&cfg(&first_instance, ResumeFrom::FirstStream))
+        .await
+        .err()
+        .expect("a standby admits no first stream");
+    assert_waited(&e, "FirstStream on the standby");
+    assert_eq!(
+        (
+            slot_row(&primary, &first).await,
+            slot_row(&standby, &first).await
+        ),
+        (None, None),
+        "a first stream on a standby made a slot"
+    );
+    assert_eq!(
+        (
+            slot_row(&primary, &slot).await,
+            slot_row(&standby, &slot).await
+        ),
+        rows_before,
+        "an admission on a standby changed a slot row"
+    );
+
+    // 3. PHASE 2: a failover slot never consumed, so the standby never persists its copy; its
+    //    creation flushed on the standby, so the claim at its position is before the fork.
+    primary
+        .query(
+            "SELECT pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)",
+            &[&fresh],
+        )
+        .await
+        .expect("create the second failover slot on the primary");
+    let fresh_x = parse_cursor(
+        &slot_row(&primary, &fresh)
+            .await
+            .expect("the second slot is there")
+            .1
+            .expect("a new logical slot has a flush position"),
+    )
+    .expect("confirmed_flush_lsn prints an LSN");
+    let lsn = pair
+        .primary_wal_lsn()
+        .await
+        .expect("the primary's position after the second slot");
+    pair.wait_standby_flushed(&lsn)
+        .await
+        .expect("the standby never flushed the second slot's creation");
+    let copy_before = slot_row(&standby, &fresh).await;
+    eprintln!("[pgsrc_failover] the standby's copy of {fresh} before the promote: {copy_before:?}");
+    assert!(
+        copy_before.as_ref().is_none_or(|r| r.3),
+        "the premise: a slot never consumed has no persistent copy on the standby: {copy_before:?}"
+    );
+    pair.promote().await.expect("promote the standby");
+    let promoted = pair.standby().await.expect("connect the new primary");
+    let row = slot_row(&promoted, &fresh).await;
+    eprintln!("[pgsrc_failover] the promoted node's row of {fresh}: {row:?}");
+    let e = PgReader::admit(&cfg(
+        &fresh_instance,
+        ResumeFrom::Saved(primary_facts.identity().saved_at(fresh_x)),
+    ))
+    .await
+    .err()
+    .unwrap_or_else(|| {
+        panic!("a slot the standby never persisted admitted a resume on the promoted node: {row:?}")
+    });
+    let line = format!("{e:#}");
+    let stop = stream::resume_stop(&e)
+        .unwrap_or_else(|| panic!("the answer is the slot gate's stop, not a server error: {line}"));
+    assert!(stop.slot, "the slot gate answers, not the identity gate: {line}");
+    let want = match &row {
+        None => "does not exist on the server",
+        Some(r) if r.3 => "is temporary on this server",
+        Some(r) => panic!("the premise: the promoted node holds a persistent copy: {r:?}"),
+    };
+    for want in [want, fresh.as_str(), "LAZYVIEW_START_MODE=rebuild"] {
+        assert!(line.contains(want), "the stop must carry {want}: {line}");
+    }
+    assert_eq!(
+        slot_row(&promoted, &fresh).await,
+        row,
+        "the stop changed the promoted node's slot row"
+    );
+
+    // Best-effort cleanup: the leg resets the pair regardless.
+    for name in [&slot, &fresh] {
+        let _ = promoted
+            .query("SELECT pg_drop_replication_slot($1)", &[name])
+            .await;
+    }
+    let _ = promoted
         .batch_execute(&format!(
             "DROP PUBLICATION IF EXISTS {publication}; \
              DROP TABLE IF EXISTS {tbl}; DROP TABLE IF EXISTS {scratch}"

@@ -156,6 +156,7 @@ PGSRC_LEGS_PINNED=(
   export-snapshot
   failover-promote
   failover-resume-gate
+  failover-standby-admit
   fence
   flags
   generic
