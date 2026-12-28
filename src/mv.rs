@@ -2046,6 +2046,11 @@ pub async fn vanished(
     let keys: Vec<Key> = match chunk {
         UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
         UnitChunk::Keys(k) => k.to_vec(),
+        // `Vanished::Keys` owns its result; this is one bounded chunk, not a whole-set conversion.
+        UnitChunk::SharedKeys(k) => k
+            .iter()
+            .map(|key| key.as_ref().to_vec().into_boxed_slice())
+            .collect(),
         // (A partial chunk constrains only some unit columns: it cannot say which *units* are
         // there, which is the one question this read answers.)
         UnitChunk::Partial(..) => {

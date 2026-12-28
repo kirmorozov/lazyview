@@ -256,30 +256,6 @@ fn filter_bind_keys(
     }
     let exprs: Vec<String> = cols.iter().map(|e| format!("({e})")).collect();
     let mut params: Vec<Option<String>> = Vec::new();
-    // One key as `((c)) = $n` per column, and one key as the `($1,$2)` row of an `IN` list.
-    let conj = |params: &mut Vec<Option<String>>, k: &Key| -> Vec<String> {
-        exprs
-            .iter()
-            .zip(k.iter())
-            .enumerate()
-            .map(|(i, (e, d))| match bind_key(d, types.get(i).copied()) {
-                None => format!("{e} IS NULL"),
-                Some(t) => {
-                    params.push(Some(t));
-                    format!("{e} = ${}", first + params.len() - 1)
-                }
-            })
-            .collect()
-    };
-    let row = |params: &mut Vec<Option<String>>, k: &Key| -> Vec<String> {
-        k.iter()
-            .enumerate()
-            .map(|(i, d)| {
-                params.push(bind_key(d, types.get(i).copied()));
-                format!("${}", first + params.len() - 1)
-            })
-            .collect()
-    };
     let parts = match chunk {
         crate::accumulate::UnitChunkKeysRef::Ints(v) => {
             let e = &exprs[0];
@@ -303,39 +279,84 @@ fn filter_bind_keys(
             }
             parts // the runs are literals: no parameter, exactly as the MySQL form
         }
-        crate::accumulate::UnitChunkKeysRef::Keys(keys) => {
-            // A component that binds as NULL cannot sit in a row-value `IN` list (NULL equals
-            // nothing there), so those keys go one by one. MySQL's partition adds the TIME and the
-            // local-timestamp keys; PostgreSQL needs neither.
-            let (null_safe, plain): (Vec<&Key>, Vec<&Key>) = keys.iter().partition(|k| {
-                k.iter()
-                    .enumerate()
-                    .any(|(i, d)| bind_key(d, types.get(i).copied()).is_none())
-            });
-            let mut parts: Vec<String> = Vec::new();
-            if !plain.is_empty() {
-                if plain.len() == 1 {
-                    parts.push(format!("({})", conj(&mut params, plain[0]).join(" AND ")));
-                } else {
-                    let items: Vec<String> = plain
-                        .iter()
-                        .map(|k| format!("({})", row(&mut params, k).join(",")))
-                        .collect();
-                    let lhs = if exprs.len() == 1 {
-                        exprs[0].clone()
-                    } else {
-                        format!("({})", exprs.join(", "))
-                    };
-                    parts.push(format!("{lhs} IN ({})", items.join(",")));
-                }
-            }
-            for k in &null_safe {
-                parts.push(format!("({})", conj(&mut params, k).join(" AND ")));
-            }
-            parts
-        }
+        crate::accumulate::UnitChunkKeysRef::Keys(keys) => bind_key_parts(
+            keys.iter().map(|k| k.as_ref()),
+            &exprs,
+            types,
+            first,
+            &mut params,
+        ),
+        crate::accumulate::UnitChunkKeysRef::SharedKeys(keys) => bind_key_parts(
+            keys.iter().map(|k| k.as_ref()),
+            &exprs,
+            types,
+            first,
+            &mut params,
+        ),
     };
     (or_join(parts), params)
+}
+
+fn bind_key_parts<'a>(
+    keys: impl Iterator<Item = &'a [Datum]>,
+    exprs: &[String],
+    types: &[&MvCol],
+    first: usize,
+    params: &mut Vec<Option<String>>,
+) -> Vec<String> {
+    // One key as `((c)) = $n` per column, and one key as the `($1,$2)` row of an `IN` list.
+    let conj = |params: &mut Vec<Option<String>>, k: &[Datum]| -> Vec<String> {
+        exprs
+            .iter()
+            .zip(k.iter())
+            .enumerate()
+            .map(|(i, (e, d))| match bind_key(d, types.get(i).copied()) {
+                None => format!("{e} IS NULL"),
+                Some(t) => {
+                    params.push(Some(t));
+                    format!("{e} = ${}", first + params.len() - 1)
+                }
+            })
+            .collect()
+    };
+    let row = |params: &mut Vec<Option<String>>, k: &[Datum]| -> Vec<String> {
+        k.iter()
+            .enumerate()
+            .map(|(i, d)| {
+                params.push(bind_key(d, types.get(i).copied()));
+                format!("${}", first + params.len() - 1)
+            })
+            .collect()
+    };
+    // A component that binds as NULL cannot sit in a row-value `IN` list (NULL equals
+    // nothing there), so those keys go one by one. MySQL's partition adds the TIME and the
+    // local-timestamp keys; PostgreSQL needs neither.
+    let (null_safe, plain): (Vec<&[Datum]>, Vec<&[Datum]>) = keys.partition(|k| {
+        k.iter()
+            .enumerate()
+            .any(|(i, d)| bind_key(d, types.get(i).copied()).is_none())
+    });
+    let mut parts: Vec<String> = Vec::new();
+    if !plain.is_empty() {
+        if plain.len() == 1 {
+            parts.push(format!("({})", conj(params, plain[0]).join(" AND ")));
+        } else {
+            let items: Vec<String> = plain
+                .iter()
+                .map(|k| format!("({})", row(params, k).join(",")))
+                .collect();
+            let lhs = if exprs.len() == 1 {
+                exprs[0].clone()
+            } else {
+                format!("({})", exprs.join(", "))
+            };
+            parts.push(format!("{lhs} IN ({})", items.join(",")));
+        }
+    }
+    for k in &null_safe {
+        parts.push(format!("({})", conj(params, k).join(" AND ")));
+    }
+    parts
 }
 
 /// The text one key component is bound as, or `None` when the target stores a NULL for it (the

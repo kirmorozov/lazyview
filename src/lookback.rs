@@ -516,17 +516,22 @@ impl HopAnswers {
     }
 
     /// Brings the pot to what the cache holds now (once per statement or clear, never per link).
+    /// Cost (guard R3): O(1) gauge settlement from the incremental byte counters. The optional
+    /// full recount is debug-only; release hot paths never walk aliases or cached answers.
     fn settle(&mut self) {
         debug_assert_eq!(
             self.entries,
             self.cache.iter().map(HashMap::len).sum::<usize>()
         );
-        for (alias, map) in self.cache.iter().enumerate() {
-            let bytes = map
-                .iter()
-                .map(|(link, ids)| shared_entry_bytes(link, ids))
-                .sum::<usize>();
-            debug_assert_eq!(self.hop_bytes[alias], bytes);
+        #[cfg(debug_assertions)]
+        {
+            for (alias, map) in self.cache.iter().enumerate() {
+                let bytes = map
+                    .iter()
+                    .map(|(link, ids)| shared_entry_bytes(link, ids))
+                    .sum::<usize>();
+                debug_assert_eq!(self.hop_bytes[alias], bytes);
+            }
         }
         debug_assert_eq!(self.bytes, self.hop_bytes.iter().sum::<usize>());
         let now = self.bytes as u64;

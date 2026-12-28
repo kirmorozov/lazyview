@@ -41,13 +41,6 @@ impl UnitKey {
         }
     }
 
-    fn owned(&self) -> Key {
-        match self {
-            Self::Owned(key) => key.clone(),
-            Self::Shared(key) => key.as_ref().to_vec().into_boxed_slice(),
-        }
-    }
-
     fn into_owned(self) -> Key {
         match self {
             Self::Owned(key) => key,
@@ -155,7 +148,10 @@ impl UnitSet {
     }
 
     /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys.
+    /// Cost (guard R3): O(K) output work for K keys, with at most `n` keys per chunk allocation.
+    /// Shared tuple keys contribute only an `Arc` clone; no whole-set key Vec or payload copy is made.
     pub fn chunks(&self, n: usize) -> Vec<UnitChunk> {
+        let n = n.max(1);
         let mut out = Vec::new();
         let ints = self.ints.to_sorted_vec();
         let mut cur = Vec::with_capacity(n.min(ints.len()));
@@ -168,9 +164,31 @@ impl UnitSet {
         if !cur.is_empty() {
             out.push(UnitChunk::Ints(cur));
         }
-        let keys: Vec<Key> = self.keys.iter().map(UnitKey::owned).collect();
-        for c in keys.chunks(n) {
-            out.push(UnitChunk::Keys(c.to_vec()));
+        let mut keys = self.keys.iter().peekable();
+        while keys.peek().is_some() {
+            let shared = matches!(keys.peek(), Some(UnitKey::Shared(_)));
+            let mut owned = Vec::new();
+            let mut shared_keys = Vec::new();
+            while owned.len() + shared_keys.len() < n {
+                match (shared, keys.peek()) {
+                    (false, Some(UnitKey::Owned(_))) => {
+                        if let Some(UnitKey::Owned(k)) = keys.next() {
+                            owned.push(Key::clone(k));
+                        }
+                    }
+                    (true, Some(UnitKey::Shared(_))) => {
+                        if let Some(UnitKey::Shared(k)) = keys.next() {
+                            shared_keys.push(Arc::clone(k));
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            if shared {
+                out.push(UnitChunk::SharedKeys(shared_keys));
+            } else {
+                out.push(UnitChunk::Keys(owned));
+            }
         }
         out
     }
@@ -233,12 +251,22 @@ impl ChunkCursor {
             return Some(UnitChunk::Ints(v));
         }
         if self.keys.peek().is_some() {
-            let v: Vec<Key> = self
-                .keys
-                .by_ref()
-                .take(n)
-                .map(UnitKey::into_owned)
-                .collect();
+            if matches!(self.keys.peek(), Some(UnitKey::Shared(_))) {
+                let mut v = Vec::with_capacity(n.min(self.left));
+                while v.len() < n && matches!(self.keys.peek(), Some(UnitKey::Shared(_))) {
+                    if let Some(UnitKey::Shared(k)) = self.keys.next() {
+                        v.push(k);
+                    }
+                }
+                self.left -= v.len();
+                return Some(UnitChunk::SharedKeys(v));
+            }
+            let mut v = Vec::with_capacity(n.min(self.left));
+            while v.len() < n && matches!(self.keys.peek(), Some(UnitKey::Owned(_))) {
+                if let Some(UnitKey::Owned(k)) = self.keys.next() {
+                    v.push(k);
+                }
+            }
             self.left -= v.len();
             return Some(UnitChunk::Keys(v));
         }
@@ -259,6 +287,7 @@ pub enum UnitChunk {
     /// Sorted ascending.
     Ints(Vec<i64>),
     Keys(Vec<Key>),
+    SharedKeys(Vec<Arc<[Datum]>>),
     /// Keys of some unit positions only (ascending): the chunk is every unit matching one.
     /// The positions are shared by all chunks of one partial set; the inner keys are non-partial,
     /// so a chunk moves on the stack instead of cloning the positions or boxing the inner chunk.
@@ -272,6 +301,7 @@ pub enum UnitChunkKeys {
     /// Sorted ascending.
     Ints(Vec<i64>),
     Keys(Vec<Key>),
+    SharedKeys(Vec<Arc<[Datum]>>),
 }
 
 /// A borrowed view of either non-partial representation, for the shared filter and carry-over
@@ -280,6 +310,7 @@ pub enum UnitChunkKeys {
 pub(crate) enum UnitChunkKeysRef<'a> {
     Ints(&'a [i64]),
     Keys(&'a [Key]),
+    SharedKeys(&'a [Arc<[Datum]>]),
 }
 
 impl From<UnitChunkKeys> for UnitChunk {
@@ -287,6 +318,7 @@ impl From<UnitChunkKeys> for UnitChunk {
         match c {
             UnitChunkKeys::Ints(v) => UnitChunk::Ints(v),
             UnitChunkKeys::Keys(v) => UnitChunk::Keys(v),
+            UnitChunkKeys::SharedKeys(v) => UnitChunk::SharedKeys(v),
         }
     }
 }
@@ -296,6 +328,7 @@ impl From<UnitChunk> for UnitChunkKeys {
         match c {
             UnitChunk::Ints(v) => UnitChunkKeys::Ints(v),
             UnitChunk::Keys(v) => UnitChunkKeys::Keys(v),
+            UnitChunk::SharedKeys(v) => UnitChunkKeys::SharedKeys(v),
             UnitChunk::Partial(..) => {
                 unreachable!("a partial chunk cannot be nested inside another partial chunk")
             }
@@ -329,6 +362,7 @@ impl UnitChunk {
         match self {
             UnitChunk::Ints(v) => UnitChunkKeysRef::Ints(v),
             UnitChunk::Keys(v) => UnitChunkKeysRef::Keys(v),
+            UnitChunk::SharedKeys(v) => UnitChunkKeysRef::SharedKeys(v),
             UnitChunk::Partial(..) => unreachable!("partial keys are rendered above"),
         }
     }
@@ -381,6 +415,7 @@ impl UnitChunkKeys {
         match self {
             UnitChunkKeys::Ints(v) => UnitChunkKeysRef::Ints(v),
             UnitChunkKeys::Keys(v) => UnitChunkKeysRef::Keys(v),
+            UnitChunkKeys::SharedKeys(v) => UnitChunkKeysRef::SharedKeys(v),
         }
     }
 
@@ -423,6 +458,11 @@ impl UnitChunkKeysRef<'_> {
                     set.insert(k.clone());
                 }
             }
+            UnitChunkKeysRef::SharedKeys(v) => {
+                for k in v {
+                    set.insert_shared(Arc::clone(k));
+                }
+            }
         }
     }
 
@@ -430,6 +470,7 @@ impl UnitChunkKeysRef<'_> {
         match self {
             UnitChunkKeysRef::Ints(v) => v.len(),
             UnitChunkKeysRef::Keys(v) => v.len(),
+            UnitChunkKeysRef::SharedKeys(v) => v.len(),
         }
     }
 
@@ -453,16 +494,6 @@ impl UnitChunkKeysRef<'_> {
         kinds: &[UnitKind],
     ) -> (String, Vec<mysql_async::Value>) {
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
-        let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
-        let local = |i: usize, d: &Datum| {
-            kind(i) == UnitKind::Timestamp
-                && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
-        };
-        // Parameter placeholder for a key of unit `i`.
-        let param = |i: usize| match kind(i) {
-            UnitKind::Json => "CAST(? AS JSON)",
-            _ => "?",
-        };
         match self {
             UnitChunkKeysRef::Ints(v) => {
                 let e = &exprs[0];
@@ -487,58 +518,78 @@ impl UnitChunkKeysRef<'_> {
                 (or_join(parts), Vec::new())
             }
             UnitChunkKeysRef::Keys(keys) => {
-                let mut params = Vec::new();
-                let mut parts = Vec::new();
-                // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
-                // of two or more TIME(fsp > 0) parameters matches nothing.
-                let (null_safe, plain): (Vec<&Key>, Vec<&Key>) = keys.iter().partition(|k| {
-                    k.iter()
-                        .enumerate()
-                        .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
-                });
-                if !plain.is_empty() {
-                    let holders: Vec<&str> = (0..exprs.len()).map(param).collect();
-                    let tuple = if exprs.len() == 1 {
-                        holders[0].to_string()
-                    } else {
-                        format!("({})", holders.join(","))
-                    };
-                    let lhs = if exprs.len() == 1 {
-                        exprs[0].clone()
-                    } else {
-                        format!("({})", exprs.join(", "))
-                    };
-                    let items: Vec<String> = plain.iter().map(|_| tuple.clone()).collect();
-                    parts.push(format!("{lhs} IN ({})", items.join(",")));
-                    for k in &plain {
-                        params.extend(k.iter().map(Datum::to_value));
-                    }
-                }
-                for k in null_safe {
-                    let mut conj = Vec::with_capacity(exprs.len());
-                    for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
-                        if matches!(d, Datum::Null) {
-                            // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
-                            // that prepared comparison on a NULLable UNIQUE index as a one-row
-                            // lookup and miss the other NULL rows.
-                            conj.push(format!("{e} IS NULL"));
-                        } else if local(i, d) {
-                            conj.push(format!(
-                                "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
-                                 AND CAST({e} AS DATETIME(6)) = ?"
-                            ));
-                            params.extend([d.to_value(), d.to_value(), d.to_value()]);
-                        } else {
-                            conj.push(format!("{e} <=> {}", param(i)));
-                            params.push(d.to_value());
-                        }
-                    }
-                    parts.push(format!("({})", conj.join(" AND ")));
-                }
-                (or_join(parts), params)
+                filter_key_slices(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
+            }
+            UnitChunkKeysRef::SharedKeys(keys) => {
+                filter_key_slices(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
             }
         }
     }
+}
+
+fn filter_key_slices<'a>(
+    keys: impl Iterator<Item = &'a [Datum]>,
+    exprs: &[String],
+    kinds: &[UnitKind],
+) -> (String, Vec<mysql_async::Value>) {
+    let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
+    let local = |i: usize, d: &Datum| {
+        kind(i) == UnitKind::Timestamp && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+    };
+    // Parameter placeholder for a key of unit `i`.
+    let param = |i: usize| match kind(i) {
+        UnitKind::Json => "CAST(? AS JSON)",
+        _ => "?",
+    };
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
+    // of two or more TIME(fsp > 0) parameters matches nothing.
+    let (null_safe, plain): (Vec<&[Datum]>, Vec<&[Datum]>) = keys.partition(|k| {
+        k.iter()
+            .enumerate()
+            .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
+    });
+    if !plain.is_empty() {
+        let holders: Vec<&str> = (0..exprs.len()).map(param).collect();
+        let tuple = if exprs.len() == 1 {
+            holders[0].to_string()
+        } else {
+            format!("({})", holders.join(","))
+        };
+        let lhs = if exprs.len() == 1 {
+            exprs[0].clone()
+        } else {
+            format!("({})", exprs.join(", "))
+        };
+        let items: Vec<String> = plain.iter().map(|_| tuple.clone()).collect();
+        parts.push(format!("{lhs} IN ({})", items.join(",")));
+        for k in &plain {
+            params.extend(k.iter().map(Datum::to_value));
+        }
+    }
+    for k in null_safe {
+        let mut conj = Vec::with_capacity(exprs.len());
+        for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
+            if matches!(d, Datum::Null) {
+                // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
+                // that prepared comparison on a NULLable UNIQUE index as a one-row
+                // lookup and miss the other NULL rows.
+                conj.push(format!("{e} IS NULL"));
+            } else if local(i, d) {
+                conj.push(format!(
+                    "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
+                     AND CAST({e} AS DATETIME(6)) = ?"
+                ));
+                params.extend([d.to_value(), d.to_value(), d.to_value()]);
+            } else {
+                conj.push(format!("{e} <=> {}", param(i)));
+                params.push(d.to_value());
+            }
+        }
+        parts.push(format!("({})", conj.join(" AND ")));
+    }
+    (or_join(parts), params)
 }
 
 fn or_join(parts: Vec<String>) -> String {
@@ -5537,13 +5588,56 @@ mod tests {
         assert!(s.contains(&[Datum::Int(-5)]));
     }
 
+    /// Shared tuple keys remain Arc-backed in bounded chunks and in cursor carry-over.
+    #[test]
+    fn shared_chunks_stay_arc_backed_and_bounded() {
+        let keys = [
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![1]), Datum::Int(1)]),
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![2]), Datum::Int(2)]),
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![3]), Datum::Int(3)]),
+        ];
+        let mut set = UnitSet::default();
+        for key in &keys {
+            set.keys.insert(UnitKey::Shared(Arc::clone(key)));
+        }
+        let chunks = set.chunks(2);
+        assert!(chunks.iter().all(|c| c.len() <= 2));
+        let mut seen = 0;
+        for chunk in &chunks {
+            let UnitChunk::SharedKeys(shared) = chunk else {
+                panic!("shared keys were converted to owned keys");
+            };
+            for key in shared {
+                assert!(keys.iter().any(|original| Arc::ptr_eq(original, key)));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, keys.len());
+
+        let mut cursor = ChunkCursor::new(set);
+        let mut cursor_chunks = 0;
+        while let Some(chunk) = cursor.next_chunk(1) {
+            assert!(matches!(chunk, UnitChunk::SharedKeys(_)));
+            cursor_chunks += 1;
+        }
+        assert_eq!(cursor_chunks, keys.len());
+    }
+
     fn chunk_keys(c: &UnitChunk) -> Vec<Key> {
         match c {
             UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
             UnitChunk::Keys(v) => v.clone(),
+            UnitChunk::SharedKeys(v) => v
+                .iter()
+                .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                .collect(),
             UnitChunk::Partial(_, c) => match c {
                 UnitChunkKeys::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
                 UnitChunkKeys::Keys(v) => v.clone(),
+                UnitChunkKeys::SharedKeys(v) => v
+                    .iter()
+                    .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                    .collect(),
             },
         }
     }
