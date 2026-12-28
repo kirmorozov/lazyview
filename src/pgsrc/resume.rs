@@ -637,8 +637,9 @@ impl ServerIdentity {
 ///   point to name — [`ServerIdentity::BranchBeyond`]; the WAL is not here, and the history file
 ///   is the server's proof of that.
 ///
-/// Its one call site is [`crate::pgsrc::stream::PgReader::connect`], IN FRONT of
-/// [`super::slot::admission`], and it is asked only of
+/// Its one call site is [`crate::pgsrc::stream::gate`] (which
+/// [`crate::pgsrc::stream::PgReader::connect`] asks), IN FRONT of [`super::slot::admission`], and it
+/// is asked only of
 /// [`crate::pgsrc::stream::ResumeFrom::Saved`]: a first stream claims no position, so there is
 /// nothing to attribute to a cluster.
 pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
@@ -702,6 +703,104 @@ pub fn verdict(saved: &Saved, facts: &ServerFacts) -> ServerIdentity {
             at: saved.at,
             branch_point: None,
         },
+    }
+}
+
+/// What this instance's own meta store says before a PostgreSQL stream is admitted (#57, E3c): the
+/// facts [`start_admission`] decides on, all read from the meta store and none from the source — the
+/// source's half of the question is [`crate::pgsrc::stream::gate`]'s.
+#[derive(Debug, Clone, Copy)]
+pub struct Prior<'a> {
+    /// The saved cursor (`_lazyview_status.binlog_cursor` of this instance), `None` when the row
+    /// holds none.
+    pub cursor: Option<&'a Cursor>,
+    /// `_lazyview` holds at least one definition.
+    pub defined: bool,
+    /// At least one view's `_lazyview_state` row reads `ready`: that view applied changes up to the
+    /// saved cursor and resumes from it, so the cursor is the only record of where it stands.
+    pub applied: bool,
+}
+
+/// How a PostgreSQL run starts (#57, E3c): the instance's first start, a resume, the operator's
+/// rebuild, or a start that must not happen. The point of the type is the line between the first two
+/// and the last: "no saved cursor" means a first start only for an instance that never applied
+/// anything, and for one that did it means the record of where its views stand is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartAdmission {
+    /// Nothing defined, nothing applied, no saved cursor: the first start of an instance with no
+    /// view — E2's zero-view stream, [`crate::pgsrc::stream::ResumeFrom::FirstStream`], whose slot is
+    /// made at the server's point (or taken when it is there).
+    FirstStream,
+    /// Definitions wait, nothing was ever applied, no saved cursor: the first build, from ONE exported
+    /// snapshot whose consistent point the stream then starts at (`crate::pgsrc::build`). Never
+    /// [`Self::FirstStream`]: a slot made without a snapshot has no point a build could start from.
+    FirstBuild,
+    /// A saved position: [`crate::pgsrc::stream::ResumeFrom::Saved`], which the two gates of
+    /// [`crate::pgsrc::stream::gate`] judge. A saved `0/0` is a claim too, and the slot gate stops it.
+    Resume(Saved),
+    /// The operator asked for every view to be built (`LAZYVIEW_START_MODE=rebuild`, or `once`, which
+    /// builds every view and exits): a new exported snapshot. Never a resume from the saved cursor,
+    /// and never [`Self::FirstStream`]'s reuse of whatever slot is there, which nobody examined.
+    Rebuild,
+    /// Views applied changes, but no saved cursor names where they stand: a clean stop that touches
+    /// nothing ([`Self::stop_line`]). Not [`Self::FirstStream`] (a slot made now starts at the server's
+    /// current point and skips everything in between) and not [`Self::FirstBuild`] (that is a rebuild
+    /// of views that hold rows, which only the operator starts).
+    MissingCursor,
+}
+
+impl StartAdmission {
+    /// The operator's line when the start must not happen ([`Self::MissingCursor`]), in #781's shape:
+    /// what happened, why no start can be proven safe, that lazyview touched nothing, and the one way
+    /// out — start ONCE by hand with `LAZYVIEW_START_MODE=rebuild`. `None` for every start that may go
+    /// on. `slot` is this instance's slot name ([`super::slot::slot_name`]).
+    pub fn stop_line(&self, slot: &str) -> Option<String> {
+        match self {
+            StartAdmission::MissingCursor => Some(format!(
+                "views of this instance applied changes (their _lazyview_state rows read ready), but \
+                 _lazyview_status holds no saved cursor for it: the position those changes were \
+                 applied up to is unknown, so no start can be proven to continue where the views \
+                 are — the slot {slot}, if it is still there, cannot be compared with a position \
+                 nobody saved (a slot recreated or advanced since would skip changes the views never \
+                 applied), and a new slot would start at the server's current point and skip every \
+                 change in between. lazyview stops here and touches nothing: no slot is created, \
+                 advanced or dropped, no view is rebuilt or marked, and no position is written. The \
+                 operator's play: find out what removed the saved cursor (a hand-edited status row, \
+                 a meta store restored without it), then start ONCE with \
+                 LAZYVIEW_START_MODE=rebuild, which rebuilds the views from a new snapshot; lazyview \
+                 never does that by itself"
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// The restart admission of a PostgreSQL run, pure (#57, E3c):
+///
+/// * `LAZYVIEW_START_MODE=rebuild` or `once`: [`StartAdmission::Rebuild`], whatever is saved;
+/// * a saved cursor with a position: [`StartAdmission::Resume`] with what it claims, whether or not
+///   views are defined — the gates judge the claim, not this function;
+/// * no position saved, and a view applied changes: [`StartAdmission::MissingCursor`], the stop;
+/// * no position saved, nothing applied, definitions waiting: [`StartAdmission::FirstBuild`];
+/// * no position saved, nothing applied, nothing defined: [`StartAdmission::FirstStream`].
+///
+/// A cursor that holds no position ([`saved`] answers `None`) is no saved cursor. On main before this
+/// function, every start without a saved position (and every rebuild) took the first-stream arm,
+/// which is how a run whose saved cursor was deleted would have streamed on from wherever the slot
+/// happened to stand.
+///
+/// Once per start, never per event; no allocation but the claim it returns.
+pub fn start_admission(mode: crate::config::StartMode, prior: &Prior<'_>) -> StartAdmission {
+    if mode != crate::config::StartMode::Resume {
+        return StartAdmission::Rebuild;
+    }
+    if let Some(claim) = prior.cursor.and_then(saved) {
+        return StartAdmission::Resume(claim);
+    }
+    match (prior.applied, prior.defined) {
+        (true, _) => StartAdmission::MissingCursor,
+        (false, true) => StartAdmission::FirstBuild,
+        (false, false) => StartAdmission::FirstStream,
     }
 }
 
@@ -1151,5 +1250,85 @@ mod tests {
         let s = saved_on(0x0300_0120, Some(2));
         let msg = verdict(&s, &recorded_facts()).message();
         assert!(msg.contains("saved position"), "{msg}");
+    }
+
+    // ---- E3c: the restart admission, one test per line that changed from the first-stream arm.
+
+    /// What the meta store holds, for [`start_admission`].
+    fn prior(cursor: Option<&Cursor>, defined: bool, applied: bool) -> Prior<'_> {
+        Prior {
+            cursor,
+            defined,
+            applied,
+        }
+    }
+
+    /// A first start is the first stream only when nothing is defined; with definitions waiting it
+    /// is the first build, from an exported snapshot — never the first stream's bare slot.
+    #[test]
+    fn a_first_start_streams_with_no_view_and_builds_with_definitions() {
+        use crate::config::StartMode::Resume;
+        assert_eq!(
+            start_admission(Resume, &prior(None, false, false)),
+            StartAdmission::FirstStream
+        );
+        assert_eq!(
+            start_admission(Resume, &prior(None, true, false)),
+            StartAdmission::FirstBuild
+        );
+        for first in [StartAdmission::FirstStream, StartAdmission::FirstBuild] {
+            assert_eq!(first.stop_line("lv_x"), None, "{first:?} goes on");
+        }
+    }
+
+    /// Views that applied changes and no saved cursor — no status row, or a row whose cursor names
+    /// no position — is a stop, defined or not, and its line says lazyview touched nothing and names
+    /// the operator's one way out. It never says `mark_unusable`: nothing proves the views stale.
+    #[test]
+    fn views_that_applied_changes_without_a_saved_cursor_stop_and_touch_nothing() {
+        use crate::config::StartMode::Resume;
+        let no_position = Cursor::none(Flavor::Postgres);
+        for cursor in [None, Some(&no_position)] {
+            for defined in [false, true] {
+                let start = start_admission(Resume, &prior(cursor, defined, true));
+                assert_eq!(start, StartAdmission::MissingCursor, "{cursor:?} {defined}");
+                let line = start.stop_line("lv_orders_eu_1").expect("a stop has a line");
+                for part in [
+                    "_lazyview_state rows read ready",
+                    "_lazyview_status holds no saved cursor",
+                    "the slot lv_orders_eu_1",
+                    "lazyview stops here and touches nothing",
+                    "start ONCE with LAZYVIEW_START_MODE=rebuild",
+                    "lazyview never does that by itself",
+                ] {
+                    assert!(line.contains(part), "missing `{part}`: {line}");
+                }
+                assert!(!line.contains("mark_unusable"), "{line}");
+            }
+        }
+    }
+
+    /// A saved position resumes with exactly what it claims, whatever is defined or applied, and the
+    /// operator's `rebuild` or `once` is a rebuild whatever is saved — never a resume, never the first
+    /// stream's reuse of the slot that is there.
+    #[test]
+    fn a_saved_cursor_resumes_and_the_operators_rebuild_never_does() {
+        use crate::config::StartMode::{Once, Rebuild, Resume};
+        let cursor = saved_cursor("0/3000120", Some("7719574348750512156:lvsrc:timeline=2"));
+        let claim = saved(&cursor).expect("a position");
+        for (defined, applied) in [(false, false), (true, false), (true, true), (false, true)] {
+            assert_eq!(
+                start_admission(Resume, &prior(Some(&cursor), defined, applied)),
+                StartAdmission::Resume(claim.clone()),
+                "{defined} {applied}"
+            );
+            for mode in [Rebuild, Once] {
+                for c in [None, Some(&cursor)] {
+                    let start = start_admission(mode, &prior(c, defined, applied));
+                    assert_eq!(start, StartAdmission::Rebuild, "{mode:?} {c:?}");
+                    assert_eq!(start.stop_line("lv_x"), None);
+                }
+            }
+        }
     }
 }
