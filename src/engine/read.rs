@@ -1172,7 +1172,8 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         .query_chunk()
         .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
         .max(1);
-    for chunk in set.chunks(per) {
+    // One chunk alive at a time: each is built when the previous one has been read.
+    for chunk in set.into_chunks(per) {
         // Old rows: the materialized rows that contain them.
         let mut sink = unit_sink(units);
         r.mv_read(
@@ -1314,25 +1315,28 @@ pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<mysql_async::
 /// the chunk bound of its statement. What [`Engine::name_lookups`] and the catch-up task's name
 /// lookups walk is this; each runs the read on its own session (the engine's targets inside a
 /// possible replay window, the task's own sessions outside one).
+///
+/// Cost (guard R3): one pass over `pending` to group it (each old key cloned once into its route's
+/// set), then O(chunk) per item: the chunks are built one at a time, each when the previous one
+/// has been read ([`UnitSet::into_chunks`]), so one chunk is alive at a time, never all of them.
 pub(super) fn name_lookup_chunks<'a>(
     plan: &'a ViewPlan,
     pending: &[(usize, Key)],
     query_chunk: usize,
-) -> Vec<(UnitChunk, &'a [String])> {
+) -> impl Iterator<Item = (UnitChunk, &'a [String])> + 'a {
     // Group by route so a flush with many windows pays one chunked read per route, not per key.
     let mut by_route: BTreeMap<usize, UnitSet> = BTreeMap::new();
     for (ci, old) in pending {
         by_route.entry(*ci).or_default().insert(old.clone());
     }
-    let mut out = Vec::new();
-    for (ci, set) in by_route {
-        let Some(cols) = plan.cascades[ci].name_cols.as_ref() else {
-            continue;
-        };
-        let per = name_chunk_per(query_chunk, cols.len());
-        out.extend(set.chunks(per).into_iter().map(|c| (c, cols.as_slice())));
-    }
-    out
+    by_route
+        .into_iter()
+        .filter_map(move |(ci, set)| {
+            let cols = plan.cascades[ci].name_cols.as_deref()?;
+            let per = name_chunk_per(query_chunk, cols.len());
+            Some(set.into_chunks(per).map(move |c| (c, cols)))
+        })
+        .flatten()
 }
 
 /// One alias of a combination lookup: its images in chunks of `per`, the new ones first (chunks
@@ -1720,9 +1724,18 @@ pub(super) mod tests {
                 .map(|i| Key::from([Datum::Int(i as i64), Datum::Int(0)]))
                 .collect();
             let mut r = ChunkReads::new(PER);
-            lineage_lookup(&mut r, &lineage, &layout, alias, &keys, (targets, "t"), true, &mut units)
-                .await
-                .unwrap();
+            lineage_lookup(
+                &mut r,
+                &lineage,
+                &layout,
+                alias,
+                &keys,
+                (targets, "t"),
+                true,
+                &mut units,
+            )
+            .await
+            .unwrap();
             let lineage_counts = r.counts();
             assert_eq!(lineage_counts, want, "lineage lookup at {n} keys");
 
@@ -1730,9 +1743,17 @@ pub(super) mod tests {
                 .map(|i| (route, Key::from([Datum::Int(i as i64)])))
                 .collect();
             let mut r = ChunkReads::new(PER);
-            name_lookups(&mut r, &metrics, &named, &layout, &pending, (targets, "t"), &mut units)
-                .await
-                .unwrap();
+            name_lookups(
+                &mut r,
+                &metrics,
+                &named,
+                &layout,
+                &pending,
+                (targets, "t"),
+                &mut units,
+            )
+            .await
+            .unwrap();
             let name_counts = r.counts();
             assert_eq!(name_counts, want, "name lookups at {n} keys");
             println!(

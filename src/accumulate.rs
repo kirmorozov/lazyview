@@ -190,9 +190,11 @@ impl UnitSet {
     }
 
     /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys
-    /// (`⌈ints / n⌉ + ⌈keys / n⌉` chunks, see [`key_chunk`]).
-    /// Cost (guard R3): O(K) output work for K keys, with at most `n` keys per chunk allocation.
-    /// Shared tuple keys contribute only an `Arc` clone; no whole-set key Vec or payload copy is made.
+    /// (`⌈ints / n⌉ + ⌈keys / n⌉` chunks, see [`key_chunk`]), all of them at once, keeping the set.
+    /// Cost (guard R3): O(K) work for K keys and every chunk alive at once — one more copy of the
+    /// keys (a shared tuple key only an `Arc` clone). It is for a caller that still needs the set
+    /// afterwards (the refresh write loop of src/engine/refresh.rs returns its units); a reader
+    /// that is done with the set streams it with [`Self::into_chunks`], one chunk at a time.
     pub fn chunks(&self, n: usize) -> Vec<UnitChunk> {
         let n = n.max(1);
         let mut out = Vec::new();
@@ -217,6 +219,36 @@ impl UnitSet {
         #[cfg(test)]
         chunk_work::built(out.len() as u64);
         out
+    }
+
+    /// The chunks of [`Self::chunks`] — the same chunks in the same order, at most `n` keys each,
+    /// sorted integer chunks first, then the other keys by count — built one at a time, each when
+    /// the next is asked for, from the keys moved out of the set.
+    /// Cost (guard R3): ONE chunk alive at a time, whatever the set's size: no Vec of chunks and no
+    /// key copied (each key moves into its chunk). O(n) per chunk ([`ChunkCursor::next_chunk`]),
+    /// plus, before the first integer chunk, one sort of the integer keys into the set's own order
+    /// cache ([`IntSet::pop_smallest`]; `chunks` sorts them into a Vec of its own instead).
+    /// The chunked lookups read their keys this way: `lineage_lookup` and `name_lookups` (through
+    /// `name_lookup_chunks`), src/engine/read.rs.
+    pub fn into_chunks(self, n: usize) -> UnitChunks {
+        UnitChunks {
+            cursor: ChunkCursor::new(self),
+            n,
+        }
+    }
+}
+
+/// The chunks of a set, each built when it is asked for ([`UnitSet::into_chunks`]).
+pub struct UnitChunks {
+    cursor: ChunkCursor,
+    n: usize,
+}
+
+impl Iterator for UnitChunks {
+    type Item = UnitChunk;
+
+    fn next(&mut self) -> Option<UnitChunk> {
+        self.cursor.next_chunk(self.n)
     }
 }
 
