@@ -154,6 +154,7 @@ PGSRC_LEGS_PINNED=(
   ddl-check
   engine-stream
   export-snapshot
+  failover-engine-branch-stop
   failover-promote
   failover-resume-gate
   fence
