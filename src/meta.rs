@@ -2234,8 +2234,7 @@ pub async fn save_position_at<'a>(
         MetaConn::Postgres { client, schema } => {
             let epoch = i64::try_from(epoch).context("the leadership epoch is past a BIGINT")?;
             let (kept, wal) =
-                postgres::save_position_at(client, schema, instance, &c.to_string(), epoch)
-                    .await?;
+                postgres::save_position_at(client, schema, instance, &c.to_string(), epoch).await?;
             return Ok((saved_cursor(c.flavor(), &kept)?, Some(wal)));
         }
     };

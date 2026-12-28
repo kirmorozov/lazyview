@@ -919,7 +919,9 @@ pub async fn save_position(
     text: &str,
     epoch: i64,
 ) -> Result<String> {
-    Ok(save_position_at(client, schema, instance, text, epoch).await?.0)
+    Ok(save_position_at(client, schema, instance, text, epoch)
+        .await?
+        .0)
 }
 
 /// [`save_position`], and this server's WAL position once the save is committed (the read-back's

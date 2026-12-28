@@ -116,7 +116,11 @@ mod tests {
         assert_eq!(hold.ackable(u64::MAX), None, "no save, no ack");
         hold.saved(100, 500);
         hold.saved(200, 900);
-        assert_eq!(hold.ackable(u64::MAX), Some(200), "the newest save, not the read position");
+        assert_eq!(
+            hold.ackable(u64::MAX),
+            Some(200),
+            "the newest save, not the read position"
+        );
         assert_eq!(hold.ackable(u64::MAX), None);
     }
 
@@ -162,7 +166,11 @@ mod tests {
         let mut hold = AckHold::default();
         hold.saved(100, 500);
         hold.saved(100, 700);
-        assert_eq!(hold.ackable(600), None, "the re-save's record is not read yet");
+        assert_eq!(
+            hold.ackable(600),
+            None,
+            "the re-save's record is not read yet"
+        );
         assert_eq!(hold.ackable(700), Some(100));
     }
 

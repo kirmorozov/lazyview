@@ -279,19 +279,15 @@ async fn leg(pair: &pg_ha::HaPair, container: &str) -> Result<()> {
         .await?;
         end.get().context("the row after the restart")?
     };
-    wait_until(
-        "the promoted slot to confirm past both rows",
-        BOUND,
-        || {
-            let alive = eng.check_alive();
-            let promoted = &promoted;
-            let slot = &slot;
-            async move {
-                alive?;
-                Ok(confirmed(promoted, slot).await? >= after_end)
-            }
-        },
-    )
+    wait_until("the promoted slot to confirm past both rows", BOUND, || {
+        let alive = eng.check_alive();
+        let promoted = &promoted;
+        let slot = &slot;
+        async move {
+            alive?;
+            Ok(confirmed(promoted, slot).await? >= after_end)
+        }
+    })
     .await?;
     let log = eng.log_path.clone();
     eng.stop().await?;
@@ -438,7 +434,8 @@ fn end_of(line: &str) -> Result<u64> {
         .split_whitespace()
         .find_map(|w| w.strip_prefix("end="))
         .with_context(|| format!("no end= in `{line}`"))?;
-    v.parse().with_context(|| format!("end= is no number in `{line}`"))
+    v.parse()
+        .with_context(|| format!("end= is no number in `{line}`"))
 }
 
 /// The paused physical walsender, resumed when the leg ends however it ends.
@@ -460,7 +457,10 @@ impl Paused {
 impl Drop for Paused {
     fn drop(&mut self) {
         if let Err(e) = signal(&self.container, self.pid, "CONT") {
-            eprintln!("[pgsrc_failover_meta] could not resume walsender {}: {e:#}", self.pid);
+            eprintln!(
+                "[pgsrc_failover_meta] could not resume walsender {}: {e:#}",
+                self.pid
+            );
         }
     }
 }
