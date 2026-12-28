@@ -84,7 +84,8 @@ async fn leg(pair: &pg_ha::HaPair, mysql_dsn: &str) -> Result<()> {
     let mut my = mysql_async::Conn::from_url(mysql_dsn).await?;
     my.query_drop(format!("CREATE DATABASE IF NOT EXISTS `{}`", n.schema))
         .await?;
-    my.query_drop(format!("CREATE DATABASE `{}`", n.defs)).await?;
+    my.query_drop(format!("CREATE DATABASE `{}`", n.defs))
+        .await?;
     lazyview::meta::ensure(&mut my, &n.schema, &n.defs).await?;
     let r = run(pair, mysql_dsn, &n, &mut my).await;
     // Best effort: the run's own objects go with it (the leg resets the pair anyway).
