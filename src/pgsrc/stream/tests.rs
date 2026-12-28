@@ -820,6 +820,7 @@ fn in_recovery_is_not_a_resume_stop() {
     let stop = anyhow::Error::new(super::ResumeStop {
         line: "replication slot lv_s does not exist on the server".into(),
         slot: true,
+        gone: true,
     });
     assert!(super::in_recovery(&stop).is_none());
     assert!(!crate::supervisor::is_overload(&stop));
@@ -856,6 +857,9 @@ fn gate_row(lost: Option<&str>, flushed: Option<u64>) -> crate::pgsrc::slot::Slo
         failover: true,
         wal_status: Some(if lost.is_some() { "lost" } else { "reserved" }.to_string()),
         invalidation_reason: lost.map(str::to_string),
+        // E3c's gate rows are persistent and non-temporary; S1's temporary arm has its own tests.
+        synced: false,
+        temporary: false,
     }
 }
 
