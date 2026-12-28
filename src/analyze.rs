@@ -8,9 +8,9 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use sqlparser::ast::{
-    visit_expressions, visit_expressions_mut, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
-    NamedWindowExpr, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select, SelectItem,
+    visit_expressions, BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName,
+    ObjectNamePart, OrderBy, OrderByKind, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableFactor, UnaryOperator, Value, Visit, Visitor,
     WindowType,
 };
@@ -45,10 +45,10 @@ pub use self::parse::{
     is_create_statement, parse_definition, parse_select, referenced_tables, same_body,
     select_tables, ParsedDef,
 };
-pub(crate) use self::plan::int_sql;
+pub(crate) use self::plan::{int_sql, QueryShape};
 pub use self::plan::{
     AliasPlan, CascadeRoute, Clauses, ConstFilter, Edge, LineageKey, MapPlan, Mode, PartialUnits,
-    Pinned, Presence, SemiJoin, ViewPlan,
+    Pinned, Presence, QueryProof, SemiJoin, ViewPlan,
 };
 pub(crate) use self::routes::{cascade_routes, join_constraint};
 pub(crate) use self::vocab::{ident_name, qident, STAR_USING};
