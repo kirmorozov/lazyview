@@ -505,28 +505,54 @@ fn lifecycle_start_modes() {
 }
 
 /// The views of the full-mode proofs: one kept incrementally, one in full mode with a row key
-/// (`UNION`), and one in full mode with no key at all (`UNION ALL` of bare names: duplicates are
+/// (`UNION`), and one in full mode with no key at all (`UNION ALL` of bare values: duplicates are
 /// rows of their own, so the table has no unique index to upsert by).
 fn full_mode_proof_views() -> Vec<ViewSpec> {
     vec![
-        spec_named("v_payment_days"),
-        spec_named("v_union_names"),
         ViewSpec::new(
-            "v_name_list",
+            "v_items_days",
+            Kind::Incremental,
+            "SELECT id, kind, n FROM t3",
+        ),
+        ViewSpec::new(
+            "v_union_items",
             Kind::Full,
-            "SELECT name FROM customers WHERE tier = 'gold' UNION ALL SELECT name FROM products WHERE active = 1",
+            "SELECT 'a' AS src, id, kind FROM t1 UNION SELECT 'b', id, kind FROM t2",
+        ),
+        ViewSpec::new(
+            "v_kind_list",
+            Kind::Full,
+            "SELECT kind FROM t1 WHERE kind = 'a' UNION ALL SELECT kind FROM t2 WHERE active = 1",
         ),
     ]
 }
 
-/// One controlled write window: a new gold customer and a renamed product (rows of both full-mode
-/// views) and paid payments moved (rows of the incremental view). The same statements whatever the
-/// engine's settings, so two windows of two runs are the same binlog work.
+const FULL_MODE_PROOF_DDL: &[&str] = &[
+    "CREATE TABLE t1 (id INT PRIMARY KEY, kind VARCHAR(10) NOT NULL, active TINYINT NOT NULL DEFAULT 1, n INT NOT NULL DEFAULT 0)",
+    "CREATE TABLE t2 (id INT PRIMARY KEY, kind VARCHAR(10) NOT NULL, active TINYINT NOT NULL DEFAULT 1, n INT NOT NULL DEFAULT 0)",
+    "CREATE TABLE t3 (id INT PRIMARY KEY, kind VARCHAR(10) NOT NULL, n INT NOT NULL DEFAULT 0)",
+    "INSERT INTO t1 VALUES (1, 'a', 1, 0), (2, 'b', 1, 0), (3, 'a', 1, 0)",
+    "INSERT INTO t2 VALUES (11, 'a', 1, 0), (12, 'b', 0, 0), (13, 'a', 1, 0)",
+    "INSERT INTO t3 VALUES (1, 'a', 0), (2, 'b', 0), (3, 'a', 0), (4, 'b', 0), (5, 'a', 0)",
+];
+
+async fn setup_full_mode_proof(db: &Db) -> Result<()> {
+    let mut c = db.conn().await?;
+    exec_all(&mut c, FULL_MODE_PROOF_DDL).await?;
+    ensure_lazyview_table(&mut c).await?;
+    add_views(&mut c, &full_mode_proof_views()).await?;
+    c.disconnect().await.ok();
+    Ok(())
+}
+
+/// One controlled write window: rows in t1 and t2 feed both full-mode views, and rows in t3 feed
+/// the incremental view. The same statements whatever the engine's settings, so two windows of two
+/// runs are the same binlog work.
 async fn full_mode_window(c: &mut mysql_async::Conn, k: u64) -> Result<lazyview::binlog::Position> {
     exec(
         c,
         &format!(
-            "INSERT INTO customers (id, name, tier, region_id) VALUES ({}, 'window {k}', 'gold', 1)",
+            "INSERT INTO t1 (id, kind, active, n) VALUES ({}, 'a', 1, 0)",
             9_000_000 + k
         ),
     )
@@ -534,13 +560,13 @@ async fn full_mode_window(c: &mut mysql_async::Conn, k: u64) -> Result<lazyview:
     exec(
         c,
         &format!(
-            "UPDATE products SET name = CONCAT('w{k} ', id) WHERE active = 1 ORDER BY id LIMIT 3"
+            "UPDATE t2 SET kind = CONCAT('w{k} ', id) WHERE active = 1 ORDER BY id LIMIT 3"
         ),
     )
     .await?;
     exec(
         c,
-        "UPDATE payments SET amount = amount + 1 WHERE paid_at IS NOT NULL ORDER BY id LIMIT 5",
+        "UPDATE t3 SET n = n + 1 WHERE n >= 0 ORDER BY id LIMIT 5",
     )
     .await?;
     server_position(c).await
@@ -641,12 +667,10 @@ async fn row_events_between(
 fn lifecycle_full_mode_view_rebuilds_at_start_and_loses_no_change() {
     scenario("lc_full_start", |ctx| async move {
         let db = ctx.new_db("lc_full_start").await?;
-        setup_ecommerce(&db, ctx.sub_seed("seed"), Sizes::scaled()).await?;
+        setup_full_mode_proof(&db).await?;
         let specs = full_mode_proof_views();
-        let full = ["v_union_names", "v_name_list"];
+        let full = ["v_union_items", "v_kind_list"];
         let mut c = db.conn().await?;
-        ensure_lazyview_table(&mut c).await?;
-        add_views(&mut c, &specs).await?;
         let ov = [
             ("LAZYVIEW_FULL_REFRESH_MS", "600000"),
             ("LAZYVIEW_POSITION_PERSIST_MS", "300"),
@@ -668,12 +692,12 @@ fn lifecycle_full_mode_view_rebuilds_at_start_and_loses_no_change() {
         let keys: Vec<Vec<Option<String>>> = rows(
             &mut c,
             "SELECT INDEX_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() \
-             AND TABLE_NAME = 'v_name_list' AND NON_UNIQUE = 0",
+             AND TABLE_NAME = 'v_kind_list' AND NON_UNIQUE = 0",
         )
         .await?;
         ensure!(
             keys.is_empty(),
-            "the premise: v_name_list has no unique index: {keys:?}"
+            "the premise: v_kind_list has no unique index: {keys:?}"
         );
 
         // (1) A window the full-mode views defer for the rest of this engine's life.
@@ -753,7 +777,7 @@ fn lifecycle_full_mode_view_rebuilds_at_start_and_loses_no_change() {
             })
         };
         ensure!(
-            resumed("v_payment_days"),
+            resumed("v_items_days"),
             "the incremental view resumes its table"
         );
         for v in full {
@@ -777,7 +801,7 @@ fn lifecycle_full_mode_view_rebuilds_at_start_and_loses_no_change() {
             );
         }
         ensure!(
-            eng.stats_of(&db, "v_payment_days")?.builds == 0,
+            eng.stats_of(&db, "v_items_days")?.builds == 0,
             "the incremental view is not built again"
         );
         ensure!(
@@ -814,18 +838,18 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         let mut c = db.conn().await?;
         exec(
             &mut c,
-            "CREATE TABLE readings (at TIMESTAMP(6) NOT NULL, v DOUBLE NOT NULL)",
+            "CREATE TABLE t1 (id INT NOT NULL, v DOUBLE NOT NULL)",
         )
         .await?;
         exec(
             &mut c,
-            "INSERT INTO readings VALUES ('2026-01-01 00:00:01', 1.5), ('2026-01-01 00:00:02', 2.5)",
+            "INSERT INTO t1 VALUES (1, 1.5), (2, 2.5)",
         )
         .await?;
         let specs = vec![ViewSpec::new(
-            "v_readings",
+            "v_items_days",
             Kind::Full,
-            "SELECT at, v FROM readings",
+            "SELECT id, v FROM t1",
         )];
         ensure_lazyview_table(&mut c).await?;
         add_views(&mut c, &specs).await?;
@@ -836,7 +860,7 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         async fn mode(c: &mut mysql_async::Conn) -> Result<Vec<Vec<Option<String>>>> {
             rows(
                 c,
-                "SELECT CAST(mode AS CHAR) FROM _lazyview_state WHERE name = 'v_readings'",
+                "SELECT CAST(mode AS CHAR) FROM _lazyview_state WHERE name = 'v_items_days'",
             )
             .await
         }
@@ -850,12 +874,12 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         // Changes the 600 s cadence defers; the saved position passes them.
         exec(
             &mut c,
-            "INSERT INTO readings VALUES ('2026-01-01 00:00:03', 3.5)",
+            "INSERT INTO t1 VALUES (3, 3.5)",
         )
         .await?;
         exec(
             &mut c,
-            "UPDATE readings SET v = v + 10 WHERE at = '2026-01-01 00:00:01'",
+            "UPDATE t1 SET v = v + 10 WHERE id = 1",
         )
         .await?;
         let end = server_position(&mut c).await?;
@@ -880,10 +904,10 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
 
         // While stopped: the table gets a row key, so the definition now plans incrementally, and
         // one more change.
-        exec(&mut c, "ALTER TABLE readings ADD PRIMARY KEY (at)").await?;
+        exec(&mut c, "ALTER TABLE t1 ADD PRIMARY KEY (id)").await?;
         exec(
             &mut c,
-            "INSERT INTO readings VALUES ('2026-01-01 00:00:04', 4.5)",
+            "INSERT INTO t1 VALUES (4, 4.5)",
         )
         .await?;
 
@@ -893,7 +917,7 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
             .await
             .context("the start's whole read of the view saved in full mode")?;
         ensure!(
-            line.contains("view=v_readings"),
+            line.contains("view=v_items_days"),
             "the line names the view: {line}"
         );
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
@@ -929,7 +953,7 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         // The ALTER is after the saved position, so the new engine reads it too and re-plans the
         // view by the DDL's own rule (a build of the new version, `last_build` says which); that
         // build is the DDL's, not the start's.
-        let st = eng.stats_of(&db, "v_readings")?;
+        let st = eng.stats_of(&db, "v_items_days")?;
         ctx.log(format!(
             "after the start: builds {} last {:?}",
             st.builds, st.last_build
@@ -953,15 +977,13 @@ fn lifecycle_full_mode_replay_does_not_grow_with_its_interval() {
         let mut replays = Vec::new();
         for (i, every) in ["2000", "600000"].into_iter().enumerate() {
             let db = ctx.new_db(&format!("lc_full_replay_{i}")).await?;
-            setup_ecommerce(&db, ctx.sub_seed("seed"), Sizes::scaled()).await?;
+            setup_full_mode_proof(&db).await?;
             let specs = full_mode_proof_views();
-            let read: Vec<String> = ["customers", "products", "payments"]
+            let read: Vec<String> = ["t1", "t2", "t3"]
                 .iter()
                 .map(|t| format!("{}.{t}", db.name))
                 .collect();
             let mut c = db.conn().await?;
-            ensure_lazyview_table(&mut c).await?;
-            add_views(&mut c, &specs).await?;
             let ov = [
                 ("LAZYVIEW_FULL_REFRESH_MS", every),
                 ("LAZYVIEW_POSITION_PERSIST_MS", "300"),

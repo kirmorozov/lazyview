@@ -399,12 +399,15 @@ fn reg_stuck_full_mode_view_reports_its_own_staleness() {
         let specs = vec![ViewSpec::new(
             "r_stuck_full",
             Kind::Full,
-            "SELECT DISTINCT sku FROM products WHERE active = 1 AND NOW() > '2000-01-01'",
+            "SELECT DISTINCT kind FROM t1 WHERE active = 1 AND NOW() > '2000-01-01'",
         )];
         let (db, mut eng) = setup(
             &ctx,
             "reg_stuck_full_staleness",
-            &[],
+            &[
+                "CREATE TABLE t1 (id INT PRIMARY KEY, kind VARCHAR(10) NOT NULL, active TINYINT NOT NULL DEFAULT 1)",
+                "INSERT INTO t1 VALUES (1, 'a', 1), (2, 'b', 1)",
+            ],
             &specs,
             &[
                 ("LAZYVIEW_FULL_REFRESH_MS", "1000"),
@@ -423,7 +426,7 @@ fn reg_stuck_full_mode_view_reports_its_own_staleness() {
         let mut reader = db.conn().await?;
         exec(&mut reader, "START TRANSACTION").await?;
         let _: Option<i64> = typed_first(&mut reader, "SELECT COUNT(*) FROM r_stuck_full").await?;
-        exec(&mut c, "INSERT INTO products VALUES (7, 'stuck', 1.00, 1)").await?;
+        exec(&mut c, "INSERT INTO t1 VALUES (7, 'a', 1)").await?;
 
         // The open reader transaction makes every swap wait for its metadata lock. Keep it until
         // the view has been deferred past the one-second slot and its own freshness gauge is on.
