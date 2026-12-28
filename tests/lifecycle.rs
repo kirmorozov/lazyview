@@ -559,9 +559,7 @@ async fn full_mode_window(c: &mut mysql_async::Conn, k: u64) -> Result<lazyview:
     .await?;
     exec(
         c,
-        &format!(
-            "UPDATE t2 SET kind = CONCAT('w{k} ', id) WHERE active = 1 ORDER BY id LIMIT 3"
-        ),
+        &format!("UPDATE t2 SET kind = CONCAT('w{k} ', id) WHERE active = 1 ORDER BY id LIMIT 3"),
     )
     .await?;
     exec(
@@ -841,11 +839,7 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
             "CREATE TABLE t1 (id INT NOT NULL, v DOUBLE NOT NULL)",
         )
         .await?;
-        exec(
-            &mut c,
-            "INSERT INTO t1 VALUES (1, 1.5), (2, 2.5)",
-        )
-        .await?;
+        exec(&mut c, "INSERT INTO t1 VALUES (1, 1.5), (2, 2.5)").await?;
         let specs = vec![ViewSpec::new(
             "v_items_days",
             Kind::Full,
@@ -872,16 +866,8 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
             "the premise: a view over a table with no row key is kept in full mode: {saved_mode:?}"
         );
         // Changes the 600 s cadence defers; the saved position passes them.
-        exec(
-            &mut c,
-            "INSERT INTO t1 VALUES (3, 3.5)",
-        )
-        .await?;
-        exec(
-            &mut c,
-            "UPDATE t1 SET v = v + 10 WHERE id = 1",
-        )
-        .await?;
+        exec(&mut c, "INSERT INTO t1 VALUES (3, 3.5)").await?;
+        exec(&mut c, "UPDATE t1 SET v = v + 10 WHERE id = 1").await?;
         let end = server_position(&mut c).await?;
         wait_until(
             "the saved position past the deferred changes",
@@ -905,11 +891,7 @@ fn lifecycle_view_saved_in_full_mode_is_built_at_start_when_its_plan_turns_incre
         // While stopped: the table gets a row key, so the definition now plans incrementally, and
         // one more change.
         exec(&mut c, "ALTER TABLE t1 ADD PRIMARY KEY (id)").await?;
-        exec(
-            &mut c,
-            "INSERT INTO t1 VALUES (4, 4.5)",
-        )
-        .await?;
+        exec(&mut c, "INSERT INTO t1 VALUES (4, 4.5)").await?;
 
         let mut eng = ctx.start_engine(&db, &ov)?;
         let line = eng
