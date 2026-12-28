@@ -1266,21 +1266,22 @@ mod tests {
         static ITEM_COMPARISONS: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// An item that makes an accidental clone or `Vec::contains` walk visible to a test.
+    /// An item that makes an accidental clone or `Vec::contains` walk visible to a test. The second
+    /// field selects a constant hash for the deterministic collision case.
     #[derive(Debug)]
-    struct CountedItem(usize);
+    struct CountedItem(usize, bool);
 
     impl Clone for CountedItem {
         fn clone(&self) -> Self {
             ITEM_CLONES.with(|n| n.set(n.get() + 1));
-            Self(self.0)
+            Self(self.0, self.1)
         }
     }
 
     impl PartialEq for CountedItem {
         fn eq(&self, other: &Self) -> bool {
             ITEM_COMPARISONS.with(|n| n.set(n.get() + 1));
-            self.0 == other.0
+            self.0 == other.0 && self.1 == other.1
         }
     }
 
@@ -1288,7 +1289,11 @@ mod tests {
 
     impl std::hash::Hash for CountedItem {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            std::hash::Hash::hash(&self.0, state);
+            if self.1 {
+                state.write_u8(0);
+            } else {
+                std::hash::Hash::hash(&self.0, state);
+            }
         }
     }
 
@@ -2046,7 +2051,7 @@ mod tests {
             let t = core.add_target(s).unwrap();
             for i in 0..n {
                 core.stage_key(t, SpaceId::FULL, Key::Int(i as u64), Op::Update);
-                core.stage_item(t, CountedItem(i));
+                core.stage_item(t, CountedItem(i, false));
             }
             let now = Instant::now();
             core.commit(1, true, now);
@@ -2080,6 +2085,49 @@ mod tests {
                 "the retry counters describe the moved chunk"
             );
         }
+    }
+
+    /// A fixed colliding hash and an explicitly reversed running vector make the old retry path do
+    /// every pairwise comparison, without depending on foldhash's random seed.
+    #[test]
+    fn retry_all_moves_colliding_items_without_probe_comparisons() {
+        let n = 64usize;
+        let mut core = Core::<u64, CountedItem, NoJob>::new(0, CoreConfig::direct(8 << 20));
+        let mut s = spec(vec![testkit::plan(VIEW_SIMPLE)]);
+        s.schedule = Schedule::immediate(n, n);
+        let t = core.add_target(s).unwrap();
+        for i in 0..n {
+            core.stage_key(t, SpaceId::FULL, Key::Int(i as u64), Op::Update);
+            core.stage_item(t, CountedItem(i, true));
+        }
+        let now = Instant::now();
+        core.commit(1, true, now);
+        let jobs = core.due(now);
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.into_iter().next().unwrap();
+        assert!(matches!(&job.kind, JobKind::Flush(c) if c.items.len() == n));
+        // Feed the completion in the reverse order explicitly; the constant hash makes every
+        // pair collide, so this does not depend on foldhash's random seed.
+        core.targets[t.slot as usize]
+            .as_mut()
+            .unwrap()
+            .running
+            .as_mut()
+            .unwrap()
+            .items
+            .reverse();
+        reset_counted_item_work();
+        assert_eq!(
+            core.complete(job.id, JobResult::failed(None)),
+            Completed::Done
+        );
+        let (clones, comparisons) = counted_item_work();
+        assert_eq!(clones, 0);
+        assert_eq!(
+            comparisons, 0,
+            "retry_all compared items {comparisons} times at {n} colliding items"
+        );
+        assert_eq!(core.pending(t), 2 * n, "ids and items are owed again");
     }
 
     /// The whole-chunk retry's hop pass, at 1k and 10k hop items: one visit per moved item forgets
