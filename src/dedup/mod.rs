@@ -1041,7 +1041,10 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                 if let Some(f) = copy.facts {
                     tg.buffer.retry_facts(f);
                 }
-                tg.buffer.done(copy.ids, copy.items);
+                // Cost (guard R3): stale whole-chunk return moves each item once with no clone;
+                // the empty-pending path has zero comparisons, otherwise checked insertion is
+                // expected O(1) hash work per item with only probe or duplicate comparisons.
+                tg.buffer.done_retry_all(copy.ids, copy.items);
                 if !tg.buffer.in_flight() && tg.buffer.pending_len() > 0 {
                     // retried work: a new generation at once, so the lane is due again.
                     tg.buffer.begin();
@@ -1086,7 +1089,10 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
             }
             let n_ids = running_ids.iter().map(|(_, s)| s.len() as u64).sum::<u64>();
             let n_items = running_items.len() as u64;
-            tg.buffer.done(running_ids, running_items);
+            // Cost (guard R3): the hop pass visits each item once and the buffer moves it once with
+            // no clone or nested scan; empty pending items give zero comparisons, otherwise checked
+            // insertion is expected O(1) hash work per item with only probe or duplicate comparisons.
+            tg.buffer.done_retry_all(running_ids, running_items);
             if !tg.buffer.in_flight() && tg.buffer.pending_len() > 0 {
                 // Retried work starts a new generation at once, as on the partial-retry path.
                 tg.buffer.begin();
@@ -2038,10 +2044,10 @@ mod tests {
     }
 
     /// A whole-chunk retry moves the running item vector. Counted on the completion call itself at
-    /// 1k and 10k items: zero clones (the old `copy.items.clone()` made n), and equality checks
-    /// bounded by n. The only comparisons left are the pending item set's hash probes on a tag
-    /// collision as each moved item goes back in (expected O(1) per item, seed-dependent, so a bound
-    /// and not an exact count); a `Vec::contains` walk over the chunk would make about n²/2.
+    /// 1k and 10k items: zero clones (the old `copy.items.clone()` made n), and zero equality checks
+    /// when no new pending items arrived: the buffer keeps the known-unique vector instead of
+    /// reinserting it into a hash set. If new pending items exist, checked insertion is still required;
+    /// a `Vec::contains` walk over the chunk would make about n²/2.
     #[test]
     fn retry_all_moves_items_without_clone_or_nested_scan() {
         for n in [1_000usize, 10_000] {

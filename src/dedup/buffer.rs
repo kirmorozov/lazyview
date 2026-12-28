@@ -293,6 +293,69 @@ struct Generation<P, U> {
     bytes: usize,
 }
 
+/// Pending items, either indexed for deduplication or known to be unique.
+///
+/// A whole running chunk comes from a set (or from another unique vector), so when it returns to
+/// an empty pending set its vector can be kept without hash probes. The first new item converts
+/// the vector back to a set, moving its items and preserving duplicate detection.
+///
+/// Cost (guard R3): `len` and `is_empty` are O(1) with no allocation or item comparisons.
+#[derive(Debug)]
+enum PendingItems<U> {
+    Set(HashSet<Item<U>, foldhash::fast::RandomState>),
+    Unique(Vec<Item<U>>),
+}
+
+impl<U: Hash + Eq> PendingItems<U> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Set(set) => set.len(),
+            Self::Unique(items) => items.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Cost (guard R3): Unique moves its Vec in O(1) with no allocation; Set drains into one Vec
+    /// in O(n) with no item equality checks.
+    fn drain(&mut self) -> Vec<Item<U>> {
+        match self {
+            Self::Set(set) => set.drain().collect(),
+            Self::Unique(items) => std::mem::take(items),
+        }
+    }
+
+    /// Cost (guard R3): Set insertion is expected O(1) hash work with no item clone. A Unique vector
+    /// is converted once in O(n) expected hash work and one set allocation, then the checked insert
+    /// is expected O(1); hash probes and duplicate checks are the only comparisons.
+    fn insert(&mut self, item: Item<U>) -> bool {
+        if let Self::Set(set) = self {
+            return set.insert(item);
+        }
+        let old = std::mem::replace(self, Self::Set(HashSet::default()));
+        let Self::Unique(items) = old else {
+            unreachable!("the set arm returned above");
+        };
+        // Conversion happens once, on the first checked insert after a unique retry. It moves
+        // every item; subsequent inserts use the ordinary hash-set path.
+        let mut set: HashSet<Item<U>, foldhash::fast::RandomState> =
+            HashSet::with_capacity_and_hasher(items.len().saturating_add(1), Default::default());
+        set.extend(items);
+        let inserted = set.insert(item);
+        *self = Self::Set(set);
+        inserted
+    }
+
+    /// Cost (guard R3): O(1), no allocation and no item comparisons; the caller proves empty and
+    /// unique input.
+    fn insert_unique(&mut self, items: Vec<Item<U>>) {
+        debug_assert!(self.is_empty());
+        *self = Self::Unique(items);
+    }
+}
+
 /// One target's buffer.
 #[derive(Debug)]
 pub struct Buffer<P, U> {
@@ -301,7 +364,7 @@ pub struct Buffer<P, U> {
     /// read-loop item (the core's byte bound), so it must not walk every pending tuple.
     pending_bytes: usize,
     facts: Option<Vec<Facts>>,
-    items: HashSet<Item<U>, foldhash::fast::RandomState>,
+    items: PendingItems<U>,
     origin: Option<P>,
     high: Option<P>,
     flight: Option<Generation<P, U>>,
@@ -314,7 +377,7 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
             pending: vec![IdSet::default(); spaces],
             pending_bytes: 0,
             facts: facts.then(|| vec![Facts::default(); spaces]),
-            items: HashSet::default(),
+            items: PendingItems::Set(HashSet::default()),
             origin: None,
             high: None,
             flight: None,
@@ -399,8 +462,12 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
         }
     }
 
-    /// Moves everything pending into a new generation (O(1)). `false`: one is in flight, or
-    /// nothing is pending.
+    /// Moves everything pending into a new generation. `false`: one is in flight, or nothing is
+    /// pending.
+    ///
+    /// Cost (guard R3): the existing pending-ID Vec allocation and set swaps are unchanged. The
+    /// changed item transfer moves in O(1) without allocation for Unique, or drains into one Vec in
+    /// O(n) without item comparisons for Set.
     pub fn begin(&mut self) -> bool {
         if self.flight.is_some() || self.pending_len() == 0 {
             return false;
@@ -415,7 +482,7 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
                 .facts
                 .as_mut()
                 .map(|f| std::mem::replace(f, vec![Facts::default(); n])),
-            items: self.items.drain().collect(),
+            items: self.items.drain(),
             origin,
             high,
             out: 0,
@@ -473,6 +540,30 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
     /// A taken chunk completed: `retry` ids and `items` go back to pending with the generation's
     /// origin. The generation ends once nothing is left in it and every chunk completed.
     pub fn done(&mut self, retry: Vec<(SpaceId, IdSet)>, items: Vec<Item<U>>) {
+        self.done_impl(retry, items, false);
+    }
+
+    /// Put back a whole running chunk. Its items are unique because they came from one taken
+    /// generation; if no new pending items arrived, keep that uniqueness instead of inserting every
+    /// item into a hash set and probing for duplicates.
+    ///
+    /// Cost (guard R3): per returned item, one move and zero clones; with empty pending items zero
+    /// comparisons and no new allocation. The checked fallback is expected O(1) hash work per item,
+    /// with only hash-probe or duplicate comparisons; ID handling is unchanged.
+    pub(super) fn done_retry_all(
+        &mut self,
+        retry: Vec<(SpaceId, IdSet)>,
+        items: Vec<Item<U>>,
+    ) {
+        self.done_impl(retry, items, true);
+    }
+
+    fn done_impl(
+        &mut self,
+        retry: Vec<(SpaceId, IdSet)>,
+        items: Vec<Item<U>>,
+        known_unique: bool,
+    ) {
         let origin = self
             .flight
             .as_ref()
@@ -491,8 +582,12 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
         if !items.is_empty() {
             back = true;
         }
-        for i in items {
-            self.items.insert(i);
+        if known_unique && self.items.is_empty() {
+            self.items.insert_unique(items);
+        } else {
+            for i in items {
+                self.items.insert(i);
+            }
         }
         if back {
             self.pin(&origin);
@@ -568,9 +663,13 @@ impl<P: Ord + Clone, U: Hash + Eq + Clone> Buffer<P, U> {
 
     /// Everything held (pending and the generation's rest), per space, and the items. For a target
     /// being removed: the buffer is empty afterwards; `done` must not follow.
+    ///
+    /// Cost (guard R3): the item path moves in O(n), with at most two Vec allocations (collection and
+    /// growth) and no item comparisons or clones; generation items are appended by moving them. The
+    /// existing buffer reinitialization is unchanged.
     pub fn drain(&mut self) -> (Vec<IdSet>, Vec<Item<U>>) {
         let n = self.pending.len();
-        let mut items: Vec<Item<U>> = self.items.drain().collect();
+        let mut items = self.items.drain();
         if let Some(g) = self.flight.take() {
             for (s, set) in self.pending.iter_mut().zip(g.sets) {
                 s.extend(set);
@@ -802,6 +901,21 @@ mod tests {
             chunks += 1;
         }
         assert_eq!(chunks, 3, "25 items at 10 at a time give 3 chunks");
+    }
+
+    #[test]
+    fn retry_all_unique_items_keep_dedup_for_new_marks() {
+        let mut b = Buffer::<u64, u64>::new(1, false);
+        assert!(b.item(Item::User(1), &10));
+        assert!(b.begin());
+        let taken = b.take(0, 1).unwrap();
+        b.done_retry_all(taken.ids, taken.items);
+        assert!(
+            !b.item(Item::User(1), &20),
+            "the returned item is still pending"
+        );
+        assert!(b.item(Item::User(2), &20));
+        assert_eq!(b.pending_len(), 2);
     }
 
     #[test]
