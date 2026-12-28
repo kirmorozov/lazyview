@@ -2378,8 +2378,9 @@ jobs:
             build.json | sort -u -k1,1 > ci-bins/ci-manifest.tsv
           while IFS=$'\t' read -r name exe; do
             [ -n "$name" ] || continue
-            cp "$exe" "ci-bins/deps/$(basename "$exe")"
-            printf '%s\t%s\n' "$name" "ci-bins/deps/$(basename "$exe")"
+            dest="ci-bins/deps/$(basename "$exe")"
+            strip --strip-debug -o "$dest" "$exe"
+            printf '%s\t%s\n' "$name" "$dest"
           done < ci-bins/ci-manifest.tsv > ci-bins/ci-manifest.new
           mv ci-bins/ci-manifest.new ci-bins/ci-manifest.tsv
           # An empty manifest here would turn into 18 confusing "suite not in manifest" errors in
@@ -2387,7 +2388,7 @@ jobs:
           [ -s ci-bins/ci-manifest.tsv ] || { echo "::error::ci-manifest.tsv is empty: the jq above matched no compiler-artifact in build.json (first lines):"; head -5 build.json; exit 1; }
           # The engine the harness spawns (tests/common/engineproc.rs engine_binary(): no cargo in the
           # run jobs, so they name it with LAZYVIEW_TEST_ENGINE_BIN, which points here).
-          cp target/debug/lazyview ci-bins/lazyview
+          strip --strip-debug -o ci-bins/lazyview target/debug/lazyview
           echo "manifest:"; column -t -s $'\t' ci-bins/ci-manifest.tsv
           # No debuginfo in what CI ships (measured on run 46950737146, PR #484): the dev/test
           # profile carries full DWARF -- 432 MiB of the 636 MiB health binary (71%), and the 36
@@ -2401,8 +2402,6 @@ jobs:
           # binaries. debug = "line-tables-only" is NOT picked: it keeps only ~10 MiB/binary of
           # line tables over this, and recompiling every dependency costs the shared rust-cache.
           # Stripped HERE, so the two checks below and every job exercise exactly what ships.
-          echo "ci-bins before strip: $(du -sb ci-bins | cut -f1) bytes"
-          strip --strip-debug ci-bins/lazyview ci-bins/deps/*
           echo "ci-bins after strip:  $(du -sb ci-bins | cut -f1) bytes"
           # tests/slow-tier.txt: every line must name exactly one test of its suite, or the fast tier
           # would silently run (or skip) the wrong ones. Listing runs no test and needs no server.
@@ -2411,7 +2410,7 @@ jobs:
           # skip runs where its leg says, a leg's filter matches a test, a test outside every filter
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
-          scripts/ci-cells.sh --self-test ci-bins/ci-manifest.tsv
+          scripts/ci-cells.sh --self-test-manifest ci-bins/ci-manifest.tsv
           wait "$groups_pid" || { echo "::error::scripts/ci-cells.sh --bin-groups failed" >&2; exit 1; }
       - name: pack the test binaries (one tar.zst per job group)
         # One archive per job group (scripts/ci-pack-bins.sh), zstd -3 -T0: the fast level, this step is on every run's critical path (#484).
