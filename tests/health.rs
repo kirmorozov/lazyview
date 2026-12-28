@@ -645,34 +645,6 @@ fn health_database_outage() {
 // the figure is the age of the SOURCE position the view has not applied, so the family of the fan
 // must not move it — the gauge, the hold and the alert that reads them are proven on both.
 
-/// The target of a PostgreSQL family leg, and the rule that keeps such a leg from being a green
-/// that measured nothing (the helper of the same name in tests/indexes.rs, whose shape it is):
-/// `Some` when `LAZYVIEW_TEST_PG_DSNS` publishes one; otherwise a note naming the step that runs
-/// the leg for real, so the cells (which have no PostgreSQL server and run these tests for their
-/// MySQL legs) stay green with a note. `LAZYVIEW_TEST_REQUIRE_PG=1` — the env of the CI step that
-/// DOES run these legs (`health (postgres target)`, ci.yml) — turns a missing target into a FAILED
-/// test instead of a note: a leg that cannot reach its server must never be the run that ships
-/// the feature (the owner's rule of pg-parity row 2, 2026-12-13). The harness `SKIP` line is kept
-/// out on purpose: the cells run these tests without a target and their skip guard reads `SKIP`.
-fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
-    match pg::pg_servers().and_then(|v| v.into_iter().next()) {
-        Some(server) => Some(server),
-        None => {
-            if std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1") {
-                panic!(
-                    "{} {leg}: LAZYVIEW_TEST_REQUIRE_PG=1 but LAZYVIEW_TEST_PG_DSNS lists no server",
-                    ctx.test
-                );
-            }
-            ctx.log(format!(
-                "{leg}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
-                 integration-pg job, step `health (postgres target)`)"
-            ));
-            None
-        }
-    }
-}
-
 /// The view spec of a family leg: materialized on the `pg` target when the leg runs over one,
 /// exactly as tests/targets.rs declares a PostgreSQL-target view.
 fn on_target(spec: ViewSpec, on_pg: bool) -> ViewSpec {
@@ -989,7 +961,11 @@ fn lag_grows_while_the_reader_is_held() {
         // with the fan writing to PostgreSQL. The figure the gauge serves is the age of the
         // SOURCE position the view has not applied; where the fan writes must not move it. CI
         // runs this leg for real in the integration-pg job, step `health (postgres target)`.
-        if let Some(server) = pg_target_or_note(&ctx, "lag_reader_held (postgres target)") {
+        if let Some(server) = pg::pg_target_or_note(
+            &ctx,
+            "lag_reader_held (postgres target)",
+            "health (postgres target)",
+        ) {
             let pgdb = pg::new_pg_db(&server, "lag_reader_held_pg").await?;
             pg::leg_ran(&ctx.test, "lag_reader_held (postgres target)", &server);
             let r = lag_reader_held(&ctx, Some(&pgdb)).await;
@@ -1141,7 +1117,11 @@ fn lag_reports_the_gap_after_a_restart() {
         // — the restarted engine must still read the gap's length, not the idle 0, and replay it
         // into the target in full. CI runs this leg for real in the integration-pg job, step
         // `health (postgres target)`.
-        if let Some(server) = pg_target_or_note(&ctx, "lag_gap_restart (postgres target)") {
+        if let Some(server) = pg::pg_target_or_note(
+            &ctx,
+            "lag_gap_restart (postgres target)",
+            "health (postgres target)",
+        ) {
             let pgdb = pg::new_pg_db(&server, "lag_gap_restart_pg").await?;
             pg::leg_ran(&ctx.test, "lag_gap_restart (postgres target)", &server);
             let r = lag_gap_restart(&ctx, Some(&pgdb)).await;
@@ -1551,7 +1531,11 @@ fn alert_rules_behind_source_and_paused_reader() {
             // when the view's table lives on PostgreSQL. An alert that fires only while the fan is
             // MySQL is a blind spot of the same family the gauge would be. CI runs this leg for real
             // in the integration-pg job, step `health (postgres target)`.
-            if let Some(server) = pg_target_or_note(&ctx, "alert_behind_source (postgres target)") {
+            if let Some(server) = pg::pg_target_or_note(
+                &ctx,
+                "alert_behind_source (postgres target)",
+                "health (postgres target)",
+            ) {
                 let pgdb = pg::new_pg_db(&server, "alert_behind_pg").await?;
                 pg::leg_ran(&ctx.test, "alert_behind_source (postgres target)", &server);
                 let r = alert_behind_source(&ctx, Some(&pgdb)).await;

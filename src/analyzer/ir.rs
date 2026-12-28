@@ -155,6 +155,9 @@ pub(crate) struct Block {
     pub qualified: bool,
     /// DISTINCT was turned into GROUP BY (reasons still name DISTINCT).
     pub distinct_was: bool,
+    /// Original top-level DISTINCT / explicit-GROUP-BY shape for query-local UNIQUE proofs.
+    /// Nested relations keep the default so their proofs cannot leak into the outer output.
+    pub proof_shape: crate::analyze::QueryShape,
     /// Whether the SELECT differs from the source.
     pub rewritten: bool,
 }

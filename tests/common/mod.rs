@@ -37,6 +37,7 @@ pub mod soakengine;
 pub mod soakwork;
 pub mod toxi;
 pub mod typed;
+pub mod units;
 pub mod workload;
 
 /// Numeric suffix of a binlog file name (`binlog.000012` → 12): the file's place in the index.
