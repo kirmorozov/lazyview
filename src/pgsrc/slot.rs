@@ -58,7 +58,7 @@
 //! slot's own `confirmed_flush_lsn` ([`crate::pgsrc::transport::ReplicationStream::open_at`]): a saved
 //! cursor behind the slot's is moved forward silently, never back. [`admission`] is the ONE answer to
 //! "may this stream start from the saved cursor?" — the only place the saved cursor and the slot's
-//! position are compared, with one call site in [`crate::pgsrc::stream::PgReader::connect`]. It is
+//! position are compared, with one call site in [`crate::pgsrc::stream::gate`]. It is
 //! the gate that protects the engine's save-then-ack ordering (save the position durably, only then
 //! let the server discard WAL), which the enum's doc quotes from `src/engine/flush.rs` and
 //! `src/engine/state.rs`; the live legs of both are named there.
@@ -539,8 +539,8 @@ fn verdict_of(state: Option<&SlotState>) -> ResumeVerdict {
 /// save-then-ack ordering this fourth case exists to protect. The server-identity check that asks
 /// the other half of the question (another cluster, a diverged timeline: [`super::resume::verdict`])
 /// runs IN FRONT of this function rather than beside it, at its one call site in
-/// [`crate::pgsrc::stream::PgReader::connect`]: one gate, one
-/// call site, so the two can never disagree.
+/// [`crate::pgsrc::stream::gate`] (which [`crate::pgsrc::stream::PgReader::connect`] asks): one gate,
+/// one call site, so the two can never disagree.
 pub fn admission(state: Option<&SlotState>, saved: Option<u64>) -> ResumeVerdict {
     let verdict = verdict_of(state);
     // The stops the server itself reports come first: their line names the gone position and the
