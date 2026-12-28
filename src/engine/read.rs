@@ -1716,11 +1716,19 @@ pub(super) mod tests {
             "CREATE VIEW v AS SELECT i.id, v.val FROM items i \
              JOIN item_values v ON v.key_id = i.kind_id",
         );
-        let single = crate::engine::slots::tests::plan(
-            "CREATE VIEW v AS SELECT o.id, i.kind_id FROM owners o \
-             JOIN items i ON i.owner_id = o.id",
-        );
-        // `v` joins on a non-unit column, so it is traced by its two-column row key; `i` by its
+        // The view of the analyzer's `spj_lineage_keys`, over its catalog.
+        let single = crate::analyze::plan_block(
+            &crate::analyze::parse_definition(
+                "CREATE VIEW v AS SELECT o.id, c.name, r.name AS region FROM orders o \
+                 JOIN customers c ON c.id = o.customer_id \
+                 LEFT JOIN regions r ON r.id = c.region_id",
+            )
+            .unwrap(),
+            "db",
+            &crate::catalog::test_catalog::catalog(),
+        )
+        .unwrap();
+        // `v` joins on a non-unit column, so it is traced by its two-column row key; `c` by its
         // one integer column.
         let alias = 1;
         for (plan, cols) in [(&tuple, 2), (&single, 1)] {
