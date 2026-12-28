@@ -1663,9 +1663,7 @@ fn reg_panic_repeated_replan_is_bounded() {
         let automatic_retry = wait_until(
             "automatic retry after the first repeated panic",
             Duration::from_secs(15),
-            || async {
-                Ok(view_builds(&eng, "r_boom") > builds_before || replan_panics(&eng) > 1)
-            },
+            || async { Ok(view_builds(&eng, "r_boom") > builds_before || replan_panics(&eng) > 1) },
         )
         .await
         .is_ok();
@@ -1678,17 +1676,17 @@ fn reg_panic_repeated_replan_is_bounded() {
         // A newer explicit counter is a new episode. The hook fires twice more, then stays quiet.
         for expected in 2..=3 {
             request_rebuild(&mut c, "r_boom").await?;
-            wait_until(&format!("re-plan panic {expected}"), t_catchup(), || async {
-                Ok(replan_panics(&eng) == expected)
-            })
+            wait_until(
+                &format!("re-plan panic {expected}"),
+                t_catchup(),
+                || async { Ok(replan_panics(&eng) == expected) },
+            )
             .await?;
         }
         let automatic_retry = wait_until(
             "automatic retry after the third repeated panic",
             Duration::from_secs(15),
-            || async {
-                Ok(view_builds(&eng, "r_boom") > builds_before || replan_panics(&eng) > 3)
-            },
+            || async { Ok(view_builds(&eng, "r_boom") > builds_before || replan_panics(&eng) > 3) },
         )
         .await
         .is_ok();
