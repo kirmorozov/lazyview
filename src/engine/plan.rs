@@ -77,6 +77,14 @@ fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err:
 /// `replan_slot(!freeze)`; keeping it pure makes the in-flight regression testable without a server.
 /// Deferral records a pending request, not rebuild debt: the running build keeps its buffered
 /// changes and the request retains the reasons and floor for the later plan comparison.
+///
+/// Cost (guard R3): once per non-freezing due re-plan entry, never per row or event. There is no
+/// collection walk or SQL. The fixed-u64 reason merge and deadline minimum are O(1). `stale_since`
+/// is cloned at most once (O(file-name bytes and one String allocation), even when `next` is None),
+/// and at most one further Position clone is made into `next.since`; `pending_replan.take` and the
+/// assignment move the fixed-size request and its Option<Position>, allocating no collection. The
+/// function returns true when `next` exists, stopping `replan_slot` before route rebuilding,
+/// planning and `start_next`; false lets that path continue. The `due` argument is the #1070 change.
 fn defer_replan_at(slot: &mut Slot, reasons: RebuildReasons, due: Instant) -> bool {
     let Some(n) = slot.next.as_mut() else {
         return false;
@@ -143,6 +151,28 @@ impl Engine {
     /// [`Self::parse_and_plan`], with the analyzer's reading the plan was made from: what the
     /// first build of the plan compares with the server's ([`ReadCheck`], the planning of a slot
     /// and its re-plans).
+    ///
+    /// Cost (guard R3): once for one non-deferred re-plan (or initial plan), never per row/event.
+    /// Let A be AST nodes/definition bytes, T the largest target-list length examined, S slots,
+    /// B the parsed/catalog info entries, C distinct calls, R routine rows, V view-base entries
+    /// visited, Q cascade-parent entries visited, Z distinct dependency names, M reason strings,
+    /// and P the total plan/access/cascade entries inspected. Parsing is O(A); target validation is O(T) target
+    /// entries plus name-byte hashing and stops at the first unknown target. The parsed-table loop
+    /// is O(B*(S+T)) in the worst case for chained-view slot/target scans, with early errors;
+    /// infos/vq and cache-miss table_info reads allocate in proportion to B/V and issue only the
+    /// existing catalog reads (plus table_marker/table_kind on the self-name error path). The
+    /// view-base queue is O(V) with depth cap 16; the cascade-parent queue is O(Q) with depth cap
+    /// 8, with infos/queue allocations and catalog reads on misses. function_calls is O(A) and
+    /// allocates O(C); non-PostgreSQL C>0 issues one ROUTINES query for R rows and allocates O(R),
+    /// then expected-O(1) lookups per call and at most two lowercase key Strings per call when
+    /// readable; reserved/stored calls stop early. Dependency traversal scans S slots for each of
+    /// Z names and the matching plans' table lists: O(Z*S + P) when P counts all those entries,
+    /// with seen/stack allocations in O(Z+P) and no unbounded cycle walk. infos.clone is O(B)
+    /// entries plus key bytes/Arc refcounts. plan_bounded clones O(A+schema bytes), starts one
+    /// planner thread/channel, and analyze::plan/refuse_for_source allocate in proportion to A/B/P
+    /// and walk the resulting plan/access entries; the planner itself issues no SQL. Final
+    /// cascade reason/mapped vectors walk O(P), sort/dedup the M reason strings in O(M log M),
+    /// and allocate their Strings/Vecs. No row or event collection is walked.
     pub(super) async fn plan_and_read(
         &mut self,
         definition: &str,
@@ -445,7 +475,7 @@ impl Engine {
                 self.refuse_for_source(&plan)?;
                 Ok(plan)
             }
-            Ok(Err(_)) => Err(anyhow!("planning failed: the planner panicked")),
+            Ok(Err(_)) => Err(crate::engine::planner_panic_error()),
             Err(_) => {
                 Metrics::add(&self.metrics.plans_timed_out, 1);
                 Err(PlanTimedOut(self.cfg.plan_timeout).into())
@@ -513,6 +543,17 @@ impl Engine {
         since: &Position,
         reason: RebuildReason,
     ) {
+        // A halted view has no automatic re-plan, including one requested by DDL, an incident,
+        // or reconciliation. An explicit operator rebuild and a changed definition clear the
+        // halt before reaching this function. The check is one slot walk per re-plan request,
+        // never per row event.
+        if self
+            .slots
+            .iter()
+            .any(|s| s.def_id == def_id && s.panic_halt)
+        {
+            return;
+        }
         let delay = if retry {
             let n = self.failures.entry(def_id).or_insert(0);
             *n += 1;
@@ -538,6 +579,15 @@ impl Engine {
     /// remains in the build buffer; as with `schedule_replan`, the new queue entry starts at the
     /// current boundary rather than resurrecting a floor that build already consumed.
     pub(super) fn schedule_pending_replan(&mut self, def_id: u64, pending: PendingReplan) {
+        // A halted view keeps no deferred request and its panic funnel has already removed the
+        // due entry. Do not arm another automatic re-plan after the build reports back.
+        if self
+            .slots
+            .iter()
+            .any(|s| s.def_id == def_id && s.panic_halt)
+        {
+            return;
+        }
         let PendingReplan {
             freeze,
             reasons,
@@ -770,6 +820,19 @@ impl Engine {
             }
     }
 
+    /// Cost (guard R3): this runs once for each DUE entry in the flush's ready snapshot (D entries
+    /// in total), not per row/event and not merely because a flush occurred. It can stop before the
+    /// route/plan/build path on `panic_halted`, `plan_timed_out`, `key_refused`, or a successful
+    /// `defer_replan_at`. The initial definition clone is O(L) bytes and one String allocation; the
+    /// target-list clone is O(T_s) entries plus target-name allocations. Reason merges are fixed-u64
+    /// O(1). A non-deferred entry calls `rebuild_routes` once before `plan_and_read`; a successful
+    /// plan calls `start_next` once, whose end calls `rebuild_routes` again (at most two route
+    /// rebuilds on this path). `plan_and_read`'s AST/table/dependency/target walks, allocations and
+    /// catalog SQL are bounded at its cost comment below. `start_next`'s old/new target lists, asked
+    /// map, declaration/built records, plan/access metadata and cache routes are bounded at
+    /// `start_next` (build.rs:113-419). No row or event collection is walked by this dispatcher.
+    /// Only `due` is threaded through this call.
+    /// pre-existing on main, unchanged by #1070.
     pub(super) async fn replan_slot(
         &mut self,
         i: usize,
@@ -777,10 +840,16 @@ impl Engine {
         freeze: bool,
         reasons: RebuildReasons,
     ) -> Result<()> {
+        // A panic halt has no automatic re-plan left. Only an explicit operator rebuild (or a
+        // changed definition) clears the episode before scheduling this call; an automatic
+        // non-retry re-plan must not keep planning behind the error row.
+        if self.panic_halted(i) {
+            return Ok(());
+        }
         // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:replan` hook: the view's re-plan is the op that
         // retries it after a caught panic, so a panic inside the planner or the build it starts is
-        // the case that must not end the run — and must not leave the view without a next try
-        // either, which is what `view_panic`'s `schedule_replan` answers.
+        // the case that must not end the run. The panic funnel halts this view and leaves its
+        // recovery to the documented operator rebuild.
         self.test_panic(i, crate::config::TestPanicOp::Replan);
         let (def, targets, id) = {
             let s = &self.slots[i];
@@ -838,6 +907,12 @@ impl Engine {
                 self.slots[i].pending_replan = None;
                 self.start_next(i, plan, name, targets, BuildKind::Replace, reasons)
                     .await;
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // A planner-thread panic is the same untrusted view state as a panic caught by
+                // view_op. Route it through the halt funnel instead of the ordinary infinite
+                // re-plan retry; initial planning still uses plan_failed and keeps its old text.
+                self.view_panic(i, &e).await;
             }
             Err(e)
                 if e.downcast_ref::<WaitingFor>().is_some()
@@ -930,6 +1005,7 @@ pub(super) mod tests {
             &mut s,
             RebuildReasons::one(RebuildReason::UpstreamReplaced),
         ));
+        assert!(s.pending_replan.is_some());
         let n = s.next.as_ref().expect("the build stays in flight");
         assert!(!n.dirty.rebuild, "deferral must not invent rebuild debt");
         assert_eq!(n.since, Some(stale));

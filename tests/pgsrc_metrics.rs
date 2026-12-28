@@ -72,6 +72,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use common::pgsrc::{drop_slot, pg_lsn};
 use common::{pg, wait_until};
 use lazyview::pgsrc::slot::Slot;
 use lazyview::pgsrc::stream::{Config, PgItem, PgReader, ResumeFrom, SlotLag};
@@ -122,18 +123,6 @@ const FLUSHES_AFTER_DRAIN: usize = 8;
 /// this binary side by side, so they take turns on the server instead (the process-local lock
 /// `tests/xa.rs` uses for state that is not one test's to measure at once).
 static SERVER: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
-
-/// `pg_lsn`'s text (`1/C298450`) as the number the transport's API uses. Text because the crate's
-/// `pg_lsn` has no `tokio-postgres` type without a `with-*` feature (the same reason
-/// `lazyview::target::postgres` keeps LSNs in text form).
-fn pg_lsn(text: &str) -> Result<u64> {
-    let (hi, lo) = text
-        .split_once('/')
-        .with_context(|| format!("not a pg_lsn: `{text}`"))?;
-    let hi = u64::from_str_radix(hi, 16).with_context(|| format!("bad pg_lsn: `{text}`"))?;
-    let lo = u64::from_str_radix(lo, 16).with_context(|| format!("bad pg_lsn: `{text}`"))?;
-    Ok((hi << 32) | lo)
-}
 
 /// The slot's `confirmed_flush_lsn`, or `None` when the slot is not there. `try_get` and an exact
 /// `Option<String>`: the column is `pg_lsn`, which really is NULL until a slot reaches its
@@ -309,26 +298,6 @@ async fn reset_keep_size(admin: &Client) {
         .batch_execute("SELECT pg_catalog.pg_reload_conf()")
         .await
         .expect("the server re-reads its file so the reset reaches the processes that enforce it");
-}
-
-/// Drops the slot, retrying while the server still calls it `active`: a walsender told to stop can
-/// outlive [`PgReader::close`], and PostgreSQL refuses to drop an active slot.
-async fn drop_slot(admin: &Client, slot: &str) -> Result<()> {
-    wait_until(
-        &format!("the slot `{slot}` to be droppable"),
-        SERVER_DEADLINE,
-        || {
-            let admin = &admin;
-            let slot = slot.to_string();
-            async move {
-                Ok(admin
-                    .query("SELECT pg_catalog.pg_drop_replication_slot($1)", &[&slot])
-                    .await
-                    .is_ok())
-            }
-        },
-    )
-    .await
 }
 
 /// The reader this leg streams with: both sessions on `dsn`, the slot named for `instance`, and an
@@ -722,7 +691,7 @@ async fn pgsrc_metrics_publishes_the_slots_positions_for_the_gauges() {
 
     // --- teardown first: a failure above leaves no slot holding WAL, no publication, no table ---
     let closed = reader.close().await;
-    let dropped = drop_slot(&admin, &slot).await;
+    let dropped = drop_slot(&admin, &slot, SERVER_DEADLINE).await;
     closed.expect("both sessions of the reader close");
     dropped.expect("the slot is droppable once its session is gone");
     drop_source(&admin, &tbl, &publication).await;
@@ -935,7 +904,7 @@ async fn pgsrc_metrics_warns_once_when_the_slot_crosses_max_slot_wal_keep_size()
              passed its bound)"
         );
     }
-    let dropped = drop_slot(&admin, &slot).await;
+    let dropped = drop_slot(&admin, &slot, SERVER_DEADLINE).await;
     dropped.expect("the slot is droppable once its session is gone");
     drop_source(&admin, &tbl, &publication).await;
 

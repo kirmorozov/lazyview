@@ -110,6 +110,43 @@ impl Engine {
     /// the unchanged live version). Each target is prepared independently by the build: one
     /// that is unreachable, or holds a table lazyview does not own, is reported back and retried
     /// later while the view is built on the others.
+    ///
+    /// Cost (guard R3): called once for a successful non-deferred re-plan and for other explicit
+    /// build requests, never per row/event. It can return before spawning on `panic_halted`, a
+    /// PostgreSQL state-read error, or a read-barrier error, skipping the final route rebuild. Let
+    /// S be slots, T the largest old/new/live/slot target-list length, A asked entries, D/F/B the
+    /// slot's declaration/failed/built record counts, X total slot-target entries and N total slot
+    /// declarations, O owners entries for one target, M current-view declarations, H state rows
+    /// returned by the metadata query, and P plan/access entries (including aliases and cascades).
+    /// Replacing reads live/next dirty
+    /// reason bits in O(1). Comparing/taking the old next is O(T+name bytes); if its name/targets
+    /// differ, the drop loop makes at most T `drop_shadow` calls, each with schema/shadow-name
+    /// allocations and at most one best-effort target DROP TABLE (a leadership hold issues none).
+    /// `asked.retain` walks A entries and each `targets.contains` scans T targets: O(A*T) target
+    /// comparisons plus string bytes, in place and with no SQL.
+    /// Hash/decl-hash clones cost their string bytes. On this re-plan path `plan_head` does one Arc
+    /// pointer check and at most one Position clone; its generic live fallback walks table_heads
+    /// and clones candidate positions. `read_check_for` is O(1) plus an Arc clone. A non-routine
+    /// build issues one `load_state_for_definition` query returning H rows (O(H) rows plus field
+    /// bytes), then one `set_state` per T target. Each `set_state` computes `AccessPlan::of` (O(P)
+    /// and allocations), clones its row/key strings, scans S slots in `write_row`, and issues at
+    /// most two metadata statements; a leadership hold issues none and records an owed row. This
+    /// part is O(T*(P+S)) plus O(H) row work and at most 2T metadata writes, not per event.
+    /// The specs map walks T targets. For each it does a live-target contains scan O(T),
+    /// `decls_for` O(D*(F+1)) plus declaration/fingerprint bytes and clones, `pk_for_build` O(T*F),
+    /// `built_names` O(B) plus matching-name clones, and target setting/string clones. On PostgreSQL, `decl_naming` also
+    /// scans S slots, X slot-target entries and N declarations to build owners/mine, then can do
+    /// O(M*O + M^2 + O^2) owner comparisons per target (O<=N, M<=D); summed over the T targets,
+    /// this is O(T*(S+X+N+D*N+D^2+N^2)) in the worst case, with owner/name String allocations.
+    /// State/owned hash lookups are average O(1) plus key hashing. These are slot/declaration/
+    /// target walks, never row/event walks. Logging/target joining and `AccessPlan::of` add O(T+P)
+    /// work and target-name/access allocations. Next initialization allocates one dirty image per
+    /// plan alias (bounded by P), scans plan cascades until a mapped one (also bounded by P), and
+    /// clones one boundary Position file String. The final `rebuild_routes` has its separate bound
+    /// above. The optional `update_blocked` tail uses its depth-16/S-slot and per-target state-write
+    /// bounds at state.rs:443-452. The spawned `build_task` is separate asynchronous work with its
+    /// own chunk/target bounds, not a hidden per-event walk here.
+    /// pre-existing on main, unchanged by #1070.
     pub(super) async fn start_next(
         &mut self,
         idx: usize,
@@ -119,6 +156,11 @@ impl Engine {
         kind: BuildKind,
         mut reasons: RebuildReasons,
     ) {
+        // A panicking view has no automatic build to start. An explicit definition change or
+        // operator rebuild clears the halt before this function is reached.
+        if self.panic_halted(idx) {
+            return;
+        }
         let replacing = matches!(kind, BuildKind::Replace);
         // Starting a replacement can abort the build already in this slot. Keep the causes owed by
         // either version alongside the new request: the new build may be the one that reports the
@@ -508,7 +550,8 @@ impl Engine {
         // replaces the target in place instead of holding it: a held equal-shape replace leaves
         // `on_core` false and executor (b) takes the view over with a rebuild.
         if !self.in_txn && self.on_core(id) {
-            self.flush_dedup().await;
+            // One heap future for the whole due-job loop, not one Box per job.
+            on_heap(|| self.flush_dedup()).await;
         }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
@@ -1091,7 +1134,7 @@ impl Engine {
                     let e = anyhow!(
                         "the catch-up of the changes buffered during the build reported nothing"
                     );
-                    self.next_failed(i, n, e).await;
+                    on_heap(|| self.next_failed(i, n, e)).await;
                     return;
                 }
             };
@@ -1130,7 +1173,7 @@ impl Engine {
                 }
                 n.dirty.merge(rest);
                 lower_since(&mut n.since, rest_since);
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
             let was_live_same_plan = self.slots[i]
@@ -1143,17 +1186,19 @@ impl Engine {
             n.recent = std::mem::take(&mut b.recent);
             // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
             // replaces it.
-            self.finish_serving(
-                i,
-                n,
-                layout,
-                rest,
-                rest_since,
-                first_err,
-                was_live_same_plan,
-                false,
-                true,
-            )
+            on_heap(|| {
+                self.finish_serving(
+                    i,
+                    n,
+                    layout,
+                    rest,
+                    rest_since,
+                    first_err,
+                    was_live_same_plan,
+                    false,
+                    true,
+                )
+            })
             .await;
             return;
         }
@@ -1174,7 +1219,7 @@ impl Engine {
             // above, and no version is ever left waiting for two reports at once.
             Ok(b) => b,
             Err(e) => {
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
         };
@@ -1246,7 +1291,7 @@ impl Engine {
         }
         if n.targets.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to build on"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         let was_live_same_plan = self.slots[i]
@@ -1338,23 +1383,27 @@ impl Engine {
                     }
                     n.dirty.merge(dirty);
                     n.since = since;
-                    self.next_failed(i, n, e.context("applying changes buffered during build"))
-                        .await;
+                    on_heap(|| {
+                        self.next_failed(i, n, e.context("applying changes buffered during build"))
+                    })
+                    .await;
                     return;
                 }
             }
         }
-        self.finish_serving(
-            i,
-            n,
-            layout,
-            dirty,
-            since,
-            first_err,
-            was_live_same_plan,
-            full_again,
-            catch_up,
-        )
+        on_heap(|| {
+            self.finish_serving(
+                i,
+                n,
+                layout,
+                dirty,
+                since,
+                first_err,
+                was_live_same_plan,
+                full_again,
+                catch_up,
+            )
+        })
         .await;
     }
 
@@ -1628,7 +1677,7 @@ impl Engine {
         drop(build_writes);
         if n.swapped.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         // A swap put a NEW table where the old one's indexes stood, so whatever the engine remembers
@@ -1979,6 +2028,9 @@ impl Engine {
     ///
     /// Cost (guard R3): one call per due whole-view entry per backoff period, nothing per event.
     pub(super) async fn lag_build(&mut self, i: usize, t: &str) {
+        if self.panic_halted(i) {
+            return;
+        }
         let (name, plan) = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
             Some(l) => (l.name.clone(), l.plan.clone()),
             None => return,
@@ -2458,6 +2510,8 @@ pub(super) async fn swap_task(
         // engine", which the next rebuild tries again — and the report this task owes still goes
         // out for the rest. A panic that unwound the task instead would leave the version waiting
         // for a report that never comes.
+        // Cost: one catch_unwind and one Box::pin per target rename, bounded by this build's target
+        // list and the target connect/answer and lock-wait bounds, never by binlog events.
         let r = view_op(
             "swap",
             Box::pin(async {
@@ -2528,6 +2582,12 @@ pub(super) async fn swap_task(
                 let e = e.context(format!(
                     "swapping the shadow table on target {t}: no answer"
                 ));
+                failed.push((t, e));
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // Keep the typed panic in the report so a wholly failed swap reaches the halt
+                // funnel instead of becoming a generic 'no target to swap in' error.
+                warn!(view = %name, target = %t, "swap panicked: {e:#}");
                 failed.push((t, e));
             }
             Err(e) => debug!(view = %name, target = %t, "swap left to the engine: {e:#}"),
@@ -2867,8 +2927,11 @@ pub(super) async fn build_task(
     // the existing backoff. Without it the panic only kills the task: the version is left without a
     // report, and the round that finds its task over without one has to notice it twice
     // ([`Engine::lost_build_report`]) before the view is rebuilt, with no message anywhere to say
-    // what died. The box is what makes the future `Unpin` for `catch_unwind`; the frame this task
+    // what died. The box keeps this large task future off the caller's stack; the frame this task
     // has of its own is already the reason the op is off the binlog loop.
+    // Cost: one catch_unwind and one Box::pin per build task, never per source/target chunk. The
+    // build semaphore bounds concurrent builds; the configured chunk and target-list bounds bound
+    // the work inside this one invocation.
     let result = view_op(
         "build",
         Box::pin(async {

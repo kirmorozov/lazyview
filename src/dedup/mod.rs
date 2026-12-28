@@ -1185,6 +1185,13 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         n
     }
 
+    /// Whether any core target still holds work. Cost (guard R3): called at most once per flush
+    /// `has_reads` evaluation and skipped when the due re-plan snapshot is nonempty. With T target
+    /// vector entries and Q the total pending/flight key-space sets visited, this is O(T + Q), not
+    /// a walk of every id or item: `pending_len`/`flight_len` scan those space vectors, set lengths
+    /// are O(1), and running ids/items are checked only for emptiness. `any` stops at the first
+    /// nonempty target. It allocates nothing and issues no SQL.
+    /// pre-existing on main, unchanged by #1070.
     pub fn pending_any(&self) -> bool {
         self.targets.iter().flatten().any(|tg| {
             tg.buffer.pending_len() + tg.buffer.flight_len() > 0

@@ -115,15 +115,53 @@ pub(super) fn answer_refusal(
 }
 
 impl Engine {
+    /// Rebuild the route maps after a plan or core-target change.
+    ///
+    /// Cost (guard R3): called once before `plan_and_read` for each non-deferred due re-plan and
+    /// once at the end of `start_next` (at most twice on that path), and once per caught panic;
+    /// other plan/core changes call it too, never per row/event. Each helper below runs once per
+    /// such call, with the early exits noted. It issues no SQL itself. The walks are bounded
+    /// separately rather than hidden in one O(routes) claim. Let S be slots, E core
+    /// entries, F refused ids, K lost caches, W waiting-cache ids, N added/replaced ids, R route
+    /// entries, U distinct table keys, and P_route the plan/alias/table/cascade/column/layout
+    /// entries inspected by the direct route pass. For the helper walks, P counts plan/access
+    /// entries, Q pending/flight/running key-space/id/item entries, X watched occurrence/cascade/map
+    /// entries, H hop entries, G staged/starting entries, C kept cache rows plus datum parts, C_route
+    /// cache-route entries, and I table_ids entries.
+    /// The initial live vector pass is O(S), allocates one Vec of at most S entries and at most S
+    /// Arc clones (refcount only). `Dedup::sync` walks L<=S live plans and E core entries. Its
+    /// linear plan/access/refusal walks are O(P) entries, but a busy replacement's unordered
+    /// multiset comparison is O(P^2) worst-case (P entries across the two plans), with an O(P) rest
+    /// Vec and AccessPlan allocations; it stops on a length mismatch or first unmatched item. Core
+    /// pending checks and target-removal drains walk Q pending/flight/running key-space, id and item
+    /// entries; consumer/hop removal walks X watched occurrence/cascade/map and H hop entries, and
+    /// stage/starting removal walks G staged/starting entries. Those helpers can allocate drained
+    /// buffer/hop/consumer collections and AccessPlan/TargetSpec vectors, but issue no SQL.
+    /// The refused-name loop is O(F*S) linear slot finds and clones at most F names.
+    /// `restore_lost_caches` is O(K*S + C), where C is kept cache rows plus datum parts priced by
+    /// `cache_bytes`; it moves K cache entries and issues no SQL. `move_core_caches` collects W
+    /// waiting ids in an O(W) Vec, then does O((W+N)*S) linear slot finds and O(C_route) cache-route
+    /// checks, moving caches and allocating only that Vec and any cache growth; it issues no SQL.
+    /// The direct route pass is O(S + P_route + R + U) with average-O(1) hash lookups: at most two
+    /// versions per slot, aliases, whole-view tables, untraced and mapped cascades, and NeedAcc
+    /// referenced columns/masks/layouts. It clones schema/name strings and allocates RouteT,
+    /// NeedAcc vectors/boxes, masks and Arc maps in proportion to P_route/R/U; the on_core `continue`
+    /// and frozen/halted filters skip route arms early. `stolen_cache` has at most S entries, each
+    /// able to clone one Position (file-name bytes) when `since` is None. Final map conversions are
+    /// O(R+U), and `table_ids.clear` drops I entries in O(I).
+    /// pre-existing on main, unchanged by #1070.
     pub(super) fn rebuild_routes(&mut self) {
         // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
+        // A panicking view is omitted until an explicit rebuild clears the halt; otherwise its
+        // error row would keep receiving events and due jobs without a rebuild.
         let live: Vec<(u64, Arc<ViewPlan>)> = self
             .slots
             .iter()
-            .filter_map(|s| {
+            .enumerate()
+            .filter_map(|(i, s)| {
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen)
+                    .filter(|l| !l.frozen && !self.panic_halted(i))
                     .map(|l| (s.def_id, l.plan.clone()))
             })
             .collect();
@@ -161,9 +199,12 @@ impl Engine {
             let versions = [
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen)
+                    .filter(|l| !l.frozen && !self.panic_halted(si))
                     .map(|l| (false, &l.plan)),
-                s.next.as_ref().map(|n| (true, &n.plan)),
+                s.next
+                    .as_ref()
+                    .filter(|_| !self.panic_halted(si))
+                    .map(|n| (true, &n.plan)),
             ];
             for (next, plan) in versions.into_iter().flatten() {
                 let on_core = !next
@@ -184,7 +225,10 @@ impl Engine {
                     }
                     continue;
                 }
-                if !next && !self.dedup.is_refused(s.def_id) && self.dedup.entry(s.def_id).is_some()
+                if !next
+                    && !self.panic_halted(si)
+                    && !self.dedup.is_refused(s.def_id)
+                    && self.dedup.entry(s.def_id).is_some()
                 {
                     // The executor takes the rows while the core still runs the old plan (a
                     // re-plan waits for the queue to drain): the version's cascade cache went
@@ -538,7 +582,7 @@ impl Engine {
             // replay the DDL into a plan read from the newer catalog and force a whole-view build.
             let durable_at = self.boundary.to_position();
             self.persist_needed = true;
-            self.flush().await?;
+            on_heap(|| self.flush()).await?;
             self.persist_position(true).await?;
             for id in swapped {
                 let Some(name) = self

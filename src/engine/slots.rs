@@ -166,15 +166,23 @@ impl Engine {
                             self.note_ignored(idx, ignored);
                         }
                         if d.rebuild != self.slots[idx].rebuild_served
-                            && self.slots[idx].rebuild_asked.is_none()
+                            && (self.slots[idx].rebuild_asked.is_none()
+                                || (self.slots[idx].panic_halt
+                                    && self.slots[idx].rebuild_ack != Some(d.rebuild)))
                         {
+                            // A panic abandons the request without acknowledging it. The same
+                            // counter stays unserved but is not retried automatically; a newer
+                            // counter is a new operator request and starts a new panic episode.
                             info!(view = %name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                             self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                             self.slots[idx].rebuild_ack = Some(d.rebuild);
                             // Also plans a definition again whose planning timed out, and builds
                             // one again that its targets refused for want of a key (#570, #945).
+                            // An explicit operator rebuild is a new panic episode; automatic
+                            // non-retry re-plans do not clear a panic halt.
                             self.slots[idx].plan_timed_out = None;
                             self.slots[idx].key_refused = None;
+                            self.clear_panic_halt(id);
                             self.schedule_replan(
                                 id,
                                 false,
@@ -184,6 +192,9 @@ impl Engine {
                         }
                         continue;
                     }
+                    // A changed definition is a new episode, even though the slot id stays the
+                    // same; a halted old definition must not block its replacement.
+                    self.slots[idx].panic_halt = false;
                     idx
                 }
                 None => self.new_slot(d),
@@ -459,6 +470,7 @@ pub(super) mod tests {
             live,
             next,
             error: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,
