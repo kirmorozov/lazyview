@@ -332,32 +332,6 @@ fn peak_writes(eng: &Engine) -> u64 {
 // Both target families (pg-parity inventory row 9, V2, 2026-12-14)
 // ---------------------------------------------------------------------------------------------
 
-/// The PostgreSQL target of a leg, or `None` after a note — never a `SKIP` line: the ordinary
-/// integration cells run these tests too, and their skip guard of #285 reads a `SKIP` as a red
-/// with no allowlist (the same reason, and nearly the same wording, as `tests/indexes.rs:1198`
-/// `pg_target_or_note`). Where the leg DOES have its subject — the `integration-pg` job's step
-/// `supervisor (postgres target)`, which sets `LAZYVIEW_TEST_REQUIRE_PG=1` — a missing server
-/// PANICS instead: a leg that quietly ran nothing is the vacuous green pg-parity row 1 found, and
-/// the one thing this suite's PostgreSQL legs must never be.
-fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
-    match pg::pg_servers().and_then(|v| v.into_iter().next()) {
-        Some(server) => Some(server),
-        None => {
-            if std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1") {
-                panic!(
-                    "{} {leg}: LAZYVIEW_TEST_REQUIRE_PG=1 but LAZYVIEW_TEST_PG_DSNS lists no server",
-                    ctx.test
-                );
-            }
-            ctx.log(format!(
-                "{leg}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
-                 integration-pg job, step `supervisor (postgres target)`)"
-            ));
-            None
-        }
-    }
-}
-
 /// Which target family a leg materializes its views on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Family {
@@ -436,7 +410,8 @@ impl Run {
         let (specs, env, pgdb) = match family {
             Family::Mysql => (specs.to_vec(), Vec::new(), None),
             Family::Pg => {
-                let Some(server) = pg_target_or_note(ctx, tag) else {
+                let Some(server) = pg::pg_target_or_note(ctx, tag, "supervisor (postgres target)")
+                else {
                     return Ok(None);
                 };
                 let pgdb = pg::new_pg_db(&server, tag).await?;
@@ -1545,7 +1520,7 @@ async fn far_target(
             let db = ctx.new_db(&format!("{tag}_far")).await?;
             Some((Some(db.clone()), None, db.dsn))
         }
-        Family::Pg => match pg_target_or_note(ctx, tag) {
+        Family::Pg => match pg::pg_target_or_note(ctx, tag, "supervisor (postgres target)") {
             None => None,
             Some(server) => {
                 let pgdb = pg::new_pg_db(&server, tag).await?;
@@ -2916,7 +2891,8 @@ impl LateRow {
                 (Some(db.clone()), None, db.dsn)
             }
             Family::Pg => {
-                let Some(server) = pg_target_or_note(ctx, tag) else {
+                let Some(server) = pg::pg_target_or_note(ctx, tag, "supervisor (postgres target)")
+                else {
                     return Ok(None);
                 };
                 let pgdb = pg::new_pg_db(&server, tag).await?;
