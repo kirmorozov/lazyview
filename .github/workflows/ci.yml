@@ -1824,7 +1824,7 @@ jobs:
     # The golden plan-equivalence check (PR0): the plans are GENERATED, never committed (owner
     # 2026-12-20: "if generated, can we commit generator instead?"). This job runs the corpus
     # command — the golden_plan_corpus_dump test of the lib test binary, in dump mode
-    # (src/analyzer/tests/golden_plans.rs) — at the merge base with main and at this head, and
+    # (src/analyzer/tests/golden_plans.rs) — at the base tree and at this head, and
     # diffs the two printings: same plans green; different plans RED with the first lines and the
     # count in the job summary, unless the PR carries the `plans-change` label (owner: a planned
     # change is a reviewed diff, and the label is how the author says so). Both sides render the
@@ -1847,6 +1847,10 @@ jobs:
     # this job downloads THIS run's `test-bins` artifact, so a run that builds must run it.
     if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.covered != 'true' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     # The script is loaded from gp/tool (the workflow commit), while its code-tree arguments stay
     # rooted at the PR head checkout. This matters for PRs whose head predates #874.
     env:
@@ -1864,8 +1868,8 @@ jobs:
         with:
           persist-credentials: false
           # the PR's own head (not the merge ref): the head side must be the PR's code. Full
-          # history for a pull request / dispatch run, because the base is the MERGE BASE with
-          # main (git merge-base below); a push needs neither.
+          # history for a pull request / dispatch run: a pull request base is the merge ref's
+          # FIRST PARENT (fetched below), while a dispatch keeps its merge base; a push needs neither.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
       - name: checkout the workflow's golden-plans tooling
@@ -1898,7 +1902,14 @@ jobs:
           set -euo pipefail
           if [ "$EVENT" = push ]; then
             base=$GITHUB_SHA   # a push has no base to compare (job header): it CACHES its own plans
+          elif [ "$EVENT" = pull_request ]; then
+            # The head binary was built from this run's pull_request MERGE REF. Fetch that exact
+            # commit and use its FIRST PARENT: the main tree the head binary was built on top of,
+            # not the PR head's older merge-base with main.
+            git fetch --no-tags origin "$GITHUB_SHA"
+            base=$(git rev-parse "$GITHUB_SHA^1")
           else
+            # Keep the existing workflow_dispatch behaviour.
             base=$(git merge-base origin/main HEAD)
           fi
           key=$(gp/tool/scripts/golden-plans.sh key "$base")
@@ -1935,9 +1946,34 @@ jobs:
         # without it the job is red.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
         env:
-          PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          EVENT_PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
         run: |
           set -euo pipefail
+          # A re-run reuses the event payload. Read the PR's CURRENT labels, and retain the
+          # event value only when the API cannot decide.
+          PLANS_CHANGE=$EVENT_PLANS_CHANGE
+          PLANS_CHANGE_SOURCE=event
+          if [ "$EVENT" = pull_request ]; then
+            if live=$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name] | index("plans-change") != null'); then
+              case "$live" in
+                true) PLANS_CHANGE=1; PLANS_CHANGE_SOURCE=API ;;
+                false) PLANS_CHANGE=0; PLANS_CHANGE_SOURCE=API ;;
+                *)
+                  echo "plans-change API returned an unexpected value; using the event payload" >&2
+                  PLANS_CHANGE_SOURCE=event-fallback
+                  ;;
+              esac
+            else
+              echo "plans-change API lookup failed; using the event payload" >&2
+              PLANS_CHANGE_SOURCE=event-fallback
+            fi
+          fi
+          export PLANS_CHANGE
+          echo "PLANS_CHANGE=$PLANS_CHANGE (from $PLANS_CHANGE_SOURCE)" | tee -a "$GITHUB_STEP_SUMMARY"
           drift() {
             echo "::warning::the base's tree does not build the head's command: the planner internals moved, and with them what the command can compile against — no comparison is possible"
             echo "- the base tree does not build the command (planner internals drifted): no comparison possible; the \`plans-change\` label was taken as saying this is planned" >> "$GITHUB_STEP_SUMMARY"
@@ -1988,11 +2024,38 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: same plans at the base and at the head
         # The check. A push to main never lands here (job header: nothing to compare); a
-        # workflow_dispatch compares against its merge base, like a pull request.
+        # workflow_dispatch keeps its merge base, while a pull request uses the merge ref's first parent.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push'
         env:
-          PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
-        run: gp/tool/scripts/golden-plans.sh compare gp/base gp/head
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          EVENT_PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          # Decide again at the comparison: a label added after the first attempt must be seen
+          # on a re-run even though the event payload is the original one.
+          PLANS_CHANGE=$EVENT_PLANS_CHANGE
+          PLANS_CHANGE_SOURCE=event
+          if [ "$EVENT" = pull_request ]; then
+            if live=$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name] | index("plans-change") != null'); then
+              case "$live" in
+                true) PLANS_CHANGE=1; PLANS_CHANGE_SOURCE=API ;;
+                false) PLANS_CHANGE=0; PLANS_CHANGE_SOURCE=API ;;
+                *)
+                  echo "plans-change API returned an unexpected value; using the event payload" >&2
+                  PLANS_CHANGE_SOURCE=event-fallback
+                  ;;
+              esac
+            else
+              echo "plans-change API lookup failed; using the event payload" >&2
+              PLANS_CHANGE_SOURCE=event-fallback
+            fi
+          fi
+          export PLANS_CHANGE
+          echo "PLANS_CHANGE=$PLANS_CHANGE (from $PLANS_CHANGE_SOURCE)" | tee -a "$GITHUB_STEP_SUMMARY"
+          gp/tool/scripts/golden-plans.sh compare gp/base gp/head
       - name: cache the generated base plans (miss)
         # Only re-runs of THIS PR read a pull-request-scoped entry — which is exactly the point:
         # a retry after an unrelated failure does not pay for the base build twice.
