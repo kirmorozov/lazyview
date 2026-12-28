@@ -77,6 +77,19 @@ pub(super) fn build_hold(name: &str) -> anyhow::Error {
     )))
 }
 
+fn adopt_same_reads(
+    live: &mut Version,
+    new: ViewPlan,
+) -> std::result::Result<Arc<ViewPlan>, String> {
+    plan_swap::same_reads(&live.plan, &new)?;
+    let plan = Arc::new(plan_swap::adopt(&live.plan, &new));
+    // A same-reads swap keeps the physical layout; its derived proof metadata is new with the
+    // plan. Keep the two together so a proof-only re-plan does not leave the old proof behind.
+    live.layout.unique_proof = plan.unique_proof.clone();
+    live.plan = plan.clone();
+    Ok(plan)
+}
+
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
     /// the same leadership gate as every other write (lv-super ruling 1, A-06): a replaced or
@@ -511,12 +524,13 @@ impl Engine {
         let Some(l) = self.slots[i].live.as_mut() else {
             return Ok(false);
         };
-        if let Err(why) = plan_swap::same_reads(&l.plan, &plan) {
-            info!(view = %l.name, "source schema changed ({why}); rebuilding online");
-            return Ok(false);
-        }
-        let plan = Arc::new(plan_swap::adopt(&l.plan, &plan));
-        l.plan = plan.clone();
+        let plan = match adopt_same_reads(l, plan) {
+            Ok(plan) => plan,
+            Err(why) => {
+                info!(view = %l.name, "source schema changed ({why}); rebuilding online");
+                return Ok(false);
+            }
+        };
         let ahead = head > *at;
         for t in &touched {
             l.table_heads.insert(t.clone(), (head.clone(), at.clone()));
@@ -3351,6 +3365,27 @@ pub(super) mod tests {
             assert!(msg.contains(what), "the refusal must name {what}: {msg}");
         }
         refuse_postgres_at_build(crate::dialect::Family::Mysql).unwrap();
+    }
+
+    /// A re-plan whose only difference is the derived proof takes the in-place swap branch, not
+    /// the rebuild branch, and both the installed plan and its live layout carry the new proof.
+    #[test]
+    fn proof_only_replan_adopts_the_new_proof_without_rebuild() {
+        let old = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut new = (*old).clone();
+        new.unique_proof = crate::analyze::QueryProof::new(vec![vec![0]]);
+        assert_ne!(old.unique_proof, new.unique_proof);
+        let mut live = live(&old, false, None);
+        live.layout.unique_proof = old.unique_proof.clone();
+
+        // `Ok` is the `swap_in_place` branch; `Err` is what makes its caller schedule a rebuild.
+        let put = match adopt_same_reads(&mut live, new.clone()) {
+            Ok(put) => put,
+            Err(why) => panic!("proof metadata alone must not schedule a rebuild: {why}"),
+        };
+        assert_eq!(put.unique_proof, new.unique_proof);
+        assert_eq!(live.plan.unique_proof, new.unique_proof);
+        assert_eq!(live.layout.unique_proof, new.unique_proof);
     }
 
     /// #677: a `DROP TABLE` or `TRUNCATE` of a view's own name is a loss of its table only when it
