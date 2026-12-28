@@ -1600,6 +1600,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
+            unique_proof: Default::default(),
             decl_pk: None,
             union: None,
         };
@@ -1632,6 +1633,7 @@ mod tests {
             epoch: Vec::new(),
             reads: Default::default(),
             identity: Vec::new(),
+            unique_proof: Default::default(),
             partial: Vec::new(),
             key_budget: MY_KEY_BYTES,
             declared_unique: Vec::new(),
@@ -1706,6 +1708,7 @@ mod tests {
                 partial: Vec::new(),
                 key_budget: budget,
                 declared_unique: Vec::new(),
+                unique_proof: Default::default(),
                 decl_pk: None,
                 union: None,
             };
@@ -1865,6 +1868,7 @@ mod tests {
                 partial: Vec::new(),
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
+                unique_proof: Default::default(),
                 decl_pk: None,
                 union: None,
             };

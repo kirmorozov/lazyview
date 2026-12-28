@@ -13,7 +13,7 @@ use mysql_async::prelude::*;
 use mysql_async::{BinaryProtocol, Conn, QueryResult, Row, Value};
 
 use crate::accumulate::{UnitChunk, UnitKind};
-use crate::analyze::{follow, qident, quote_ident as q, Mode, ParsedDef, ViewPlan};
+use crate::analyze::{follow, qident, quote_ident as q, Mode, ParsedDef, QueryProof, ViewPlan};
 use crate::datum::{Datum, Key};
 use crate::dialect::text::Template;
 use crate::metrics::Metrics;
@@ -77,6 +77,9 @@ pub struct Layout {
     /// identify (see [`ViewPlan::rows_identified`]). Empty when rows have no identity. Rows are
     /// upserted by it when it can be a unique index (see [`Layout::row_key`]).
     pub identity: Vec<usize>,
+    /// Query-local UNIQUE proof alternatives over visible output positions, copied from the plan.
+    /// Empty when the query has no proof; these are not the join/lineage [`Layout::identity`].
+    pub unique_proof: QueryProof,
     /// Sets of unit positions refreshed by partial unit keys (the plan's `partial.sets`): each
     /// gets an index unless the unit index starts with it.
     pub partial: Vec<Vec<usize>>,
@@ -788,6 +791,7 @@ fn union_layout_from(plan: &ViewPlan, visible: Vec<MvCol>, mut cols: Vec<MvCol>)
         epoch: Vec::new(),
         reads: Arc::default(),
         identity: Vec::new(),
+        unique_proof: plan.unique_proof.clone(),
         partial: Vec::new(),
         key_budget: crate::target::MY_KEY_BYTES,
         declared_unique: Vec::new(),
@@ -1045,6 +1049,7 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         epoch,
         reads: Arc::default(),
         identity,
+        unique_proof: plan.unique_proof.clone(),
         partial: plan.partial.sets.clone(),
         key_budget: crate::target::MY_KEY_BYTES,
         declared_unique: Vec::new(),
@@ -4173,6 +4178,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
             declared_unique: Vec::new(),
+            unique_proof: Default::default(),
             decl_pk: None,
             union: None,
         }

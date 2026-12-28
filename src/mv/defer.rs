@@ -231,6 +231,7 @@ mod tests {
             } else {
                 Vec::new()
             },
+            unique_proof: Default::default(),
             decl_pk: None,
             union: None,
         }

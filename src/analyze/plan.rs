@@ -264,6 +264,71 @@ pub struct SemiJoin {
     pub on: Option<Expr>,
 }
 
+/// Query-local proofs that a set of visible output columns identifies at most one row.
+///
+/// Each inner vector is one alternative set of positions in the visible SELECT projection. The
+/// outer vector is empty when the query does not provide a proof. These positions deliberately do
+/// not include hidden unit or lineage columns. The metadata is computed only while planning or
+/// replanning, from the SELECT expressions and the existing catalog/FD analysis: it sends no query,
+/// reads no rows, and does no per-event or flush work. The retained sets are linear in the SELECT
+/// expressions and candidate keys and are never recomputed per row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QueryProof {
+    pub alternatives: Vec<Vec<usize>>,
+}
+
+impl QueryProof {
+    /// Makes a canonical set of alternatives, ignoring column order within each set.
+    pub fn new(alternatives: Vec<Vec<usize>>) -> Self {
+        let mut alternatives = alternatives;
+        for set in &mut alternatives {
+            set.sort_unstable();
+            set.dedup();
+        }
+        alternatives.retain(|set| !set.is_empty());
+        alternatives.sort();
+        alternatives.dedup();
+        Self { alternatives }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.alternatives.is_empty()
+    }
+}
+
+/// The original top-level query shape needed by the proof rules.
+///
+/// This is separate from `Block::distinct_was`: normalization also records DISTINCTs in nested
+/// relations, while these flags describe only the query whose output the plan materializes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct QueryShape {
+    pub was_distinct: bool,
+    pub had_explicit_group_by: bool,
+}
+
+impl QueryShape {
+    pub(crate) fn of_query(query: &Query) -> Self {
+        fn top_select(query: &Query) -> Option<&Select> {
+            match query.body.as_ref() {
+                SetExpr::Select(select) => Some(select),
+                SetExpr::Query(inner) => top_select(inner),
+                _ => None,
+            }
+        }
+        top_select(query).map_or_else(Self::default, Self::of_select)
+    }
+
+    pub(crate) fn of_select(select: &Select) -> Self {
+        Self {
+            was_distinct: matches!(&select.distinct, Some(sqlparser::ast::Distinct::Distinct)),
+            had_explicit_group_by: matches!(
+                &select.group_by,
+                GroupByExpr::Expressions(expressions, _) if !expressions.is_empty()
+            ),
+        }
+    }
+}
+
 /// The branch plans of one UNION ALL view. A synthetic [`ViewPlan`] carries this value; each
 /// branch plan used by the engine also carries its zero-based `branch` number.
 #[derive(Debug, Clone)]
@@ -302,6 +367,9 @@ pub struct ViewPlan {
     pub unit_exprs: Vec<String>,
     /// Projection index that already yields each unit expression, if any.
     pub unit_in_projection: Vec<Option<usize>>,
+    /// Query-local uniqueness alternatives over visible output positions (empty when unknown).
+    /// This is not [`ViewPlan::rows_identified`], which describes join/lineage identity.
+    pub unique_proof: QueryProof,
     /// Whether one unit maps to at most one materialized row.
     pub unit_unique: bool,
     /// Lineage keys of the lookup-resolved aliases that have a primary key (select/join views).

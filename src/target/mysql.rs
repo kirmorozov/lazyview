@@ -1208,6 +1208,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: crate::target::MY_KEY_BYTES,
             declared_unique: Vec::new(),
+            unique_proof: Default::default(),
             decl_pk: None,
             union: None,
         }
