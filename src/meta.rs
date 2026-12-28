@@ -1537,6 +1537,11 @@ pub fn parse_failed_indexes(target: &str, text: Option<&str>) -> Vec<FailedIndex
 ///
 /// `column` is a literal chosen by the public setter; the rendered JSON is bounded only on the
 /// MySQL family, whose text columns can silently truncate an over-long value.
+///
+/// Cost (guard R3): this helper does O(identifier/name/target/rendered bytes) work and allocates
+/// the formatted SQL and any bounded state text, with no collection walk. MySQL issues one
+/// exec_drop; Postgres delegates to postgres::set_index_record, which issues one three-parameter
+/// client.execute.
 async fn set_index_record<'a>(
     conn: MetaConn<'a>,
     column: &str,
