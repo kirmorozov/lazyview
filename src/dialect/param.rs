@@ -181,6 +181,16 @@ pub fn write_key(family: Family, json: bool, n: usize, out: &mut String) {
     }
 }
 
+/// The length of what [`write_key`] appends for the same arguments, so a caller sizes its buffer
+/// once: O(1) on the MySQL family, O(digits of `n`) on PostgreSQL. No allocation.
+pub fn key_len(family: Family, json: bool, n: usize) -> usize {
+    match (family, json) {
+        (Family::Mysql, false) => 1,
+        (Family::Mysql, true) => super::mysql::json_param().len(),
+        (Family::Postgres, _) => 1 + n.checked_ilog10().map_or(1, |d| d as usize + 1),
+    }
+}
+
 /// Whether a TIMESTAMP key may be matched by its local time within an hour around it (MySQL: a
 /// local time of the session's zone is two instants in a DST fall-back hour, and an index lookup
 /// of `ts = ?` finds only the first). PostgreSQL has no measured counterpart of that window: a
@@ -292,6 +302,24 @@ mod tests {
         ] {
             let e = pg(&p, 1).unwrap_err().to_string();
             assert!(e.contains(form), "{e}");
+        }
+    }
+
+    /// A key filter sizes its buffers with `key_len`: it must be exactly what `write_key` appends.
+    #[test]
+    fn key_len_is_what_write_key_appends() {
+        for family in [Family::Mysql, Family::Postgres] {
+            for json in [false, true] {
+                for n in [0, 1, 9, 10, 99, 100, 59_999, 60_000, usize::MAX] {
+                    let mut s = String::from("x");
+                    write_key(family, json, n, &mut s);
+                    assert_eq!(
+                        s.len() - 1,
+                        key_len(family, json, n),
+                        "{family:?} {json} {n}"
+                    );
+                }
+            }
         }
     }
 
