@@ -767,7 +767,9 @@ pub async fn run_event<E: SoakEngine>(
                 }
                 Some(vs) => {
                     let observation = build_observation(&before_view, vs);
-                    extra.push(format!("blocked {blocked} build observation: {observation}"));
+                    extra.push(format!(
+                        "blocked {blocked} build observation: {observation}"
+                    ));
                     if vs.whole_view_refreshes > before_view.whole_view_refreshes {
                         vec![format!(
                             "{blocked}@source = {} ({observation})",
@@ -1428,7 +1430,11 @@ fn build_observation(before: &ViewNow, after: &ViewNow) -> String {
         after.builds,
         before.whole_view_refreshes,
         after.whole_view_refreshes,
-        if reasons.is_empty() { "none" } else { reasons.as_str() },
+        if reasons.is_empty() {
+            "none"
+        } else {
+            reasons.as_str()
+        },
         last
     )
 }

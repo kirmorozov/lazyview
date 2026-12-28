@@ -728,7 +728,7 @@ pub(super) fn owe_excluded_target(
         posted: UnitSet::default(),
         posted_partial: Vec::new(),
         posted_all: false,
-            unknown: false,
+        unknown: false,
         fed: Default::default(),
         held_since: now,
         last_try: false,
@@ -2169,7 +2169,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
-            unknown: false,
+                    unknown: false,
                     fed: Default::default(),
                 };
                 l.lag.entry(t).or_insert(seed);
@@ -2186,10 +2186,7 @@ impl Engine {
                 // `hand_kept_keys` hands it nothing in the meantime.
                 // One asked for a connect has its attempt under way (#789).
                 .filter(|(t, g)| {
-                    !g.shed
-                        && !g.unknown
-                        && g.retry_at <= now
-                        && !asked.contains_key(t.as_str())
+                    !g.shed && !g.unknown && g.retry_at <= now && !asked.contains_key(t.as_str())
                 })
                 .map(|(t, _)| t.clone())
                 .collect(),
@@ -4089,7 +4086,10 @@ pub(super) mod tests {
             let back = g
                 .pay_replaced_whole_view(&mode)
                 .expect("the explicit replacement consumes the debt");
-            assert!(!back.rebuild, "{mode:?}: no replacement rebuild was manufactured");
+            assert!(
+                !back.rebuild,
+                "{mode:?}: no replacement rebuild was manufactured"
+            );
             assert!(back.all, "{mode:?}: a later whole-view ask is not dropped");
             assert_eq!(back.units.len(), 1, "{mode:?}: posted units survive");
             assert!(!g.unknown && !g.all && !g.posted_all, "{mode:?}");
@@ -4927,7 +4927,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
-            unknown: false,
+                unknown: false,
                 fed: Default::default(),
             },
         );
@@ -4978,7 +4978,7 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
-            unknown: false,
+                unknown: false,
                 fed: Default::default(),
             },
         );

@@ -230,9 +230,9 @@ impl Engine {
         let now = Instant::now();
         let s = &mut self.slots[i];
         let maintained = s.down.get(t).is_some_and(|d| d.maintained)
-            || s.live.as_ref().is_some_and(|l| {
-                l.targets.iter().any(|x| x == t) || l.lag.contains_key(t)
-            });
+            || s.live
+                .as_ref()
+                .is_some_and(|l| l.targets.iter().any(|x| x == t) || l.lag.contains_key(t));
         let d = s.down.entry(t.to_string()).or_insert(Down {
             failures: 0,
             retry_at: now,
@@ -993,7 +993,7 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
-                unknown: false,
+                    unknown: false,
                     fed: Default::default(),
                 },
             );
@@ -1135,18 +1135,17 @@ impl Engine {
                     .clone()
                     .unwrap_or_else(|| self.boundary.to_position());
                 self.note_refresh(i, &name, r, &lagging, floor, &targets);
+                let unknown_lag = self.slots[i].has_unknown_lag();
                 let s = &mut self.slots[i];
                 let Some(l) = s.live.as_mut() else {
                     return;
                 };
-                if dirty.rebuild && self.slots[i].has_unknown_lag() {
+                if dirty.rebuild && unknown_lag {
                     // An unknown incremental lag debt is not a licence for a routine replacement.
                     // Keep the live buffer and its floor, and wait for the explicit operator or
                     // definition/schema path instead of handing the rebuild to this build.
-                    if let Some(l) = self.slots[i].live.as_mut() {
-                        l.dirty.inherit_rebuild(&dirty);
-                    }
-                    self.slots[i].retry_at = Some(Instant::now() + connect_retry_delay(1));
+                    l.dirty.inherit_rebuild(&dirty);
+                    s.retry_at = Some(Instant::now() + connect_retry_delay(1));
                 } else if dirty.rebuild {
                     let rebuild_reasons = dirty.reasons_for_build();
                     let live_since = l.since.clone();

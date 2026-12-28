@@ -1724,13 +1724,26 @@ impl Engine {
                     (paid, g.down, g.unknown, was_unknown)
                 })
                 .unwrap_or((None, false, false, false));
+            if !unknown {
+                // Preserve the existing readmission accounting for a known, still-owed unit set.
+                // Only an unknown whole-view handback keeps the Down entry until the operator path.
+                self.slots[i].down.remove(t);
+            }
             if unknown {
                 let msg = "the whole-view change during the lag catch-up is not enumerable; the target stays in error until a definition/schema change or UPDATE _lazyview SET rebuild = rebuild + 1";
                 if !was_unknown {
                     error!(view = %n.name, target = %t, "{msg}");
                 }
-                self.set_state(&n.name, t, def_id, &n.hash, Some(&n.plan), "error", Some(msg))
-                    .await;
+                self.set_state(
+                    &n.name,
+                    t,
+                    def_id,
+                    &n.hash,
+                    Some(&n.plan),
+                    "error",
+                    Some(msg),
+                )
+                .await;
             } else if let Some(handed) = paid {
                 back.merge(handed);
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
@@ -2320,9 +2333,10 @@ fn whole_view_owed(s: &Slot, t: &str) -> Option<BuildKind> {
             // `Down` alone does not make a target never built. A previously maintained
             // incremental target has to recover from its Lag/live buffer; only a genuinely new
             // target (or the existing Full/Global down path) may be rejoined as a whole build.
-            let maintained_down = s.down.get(t).is_some_and(|d| {
-                d.maintained && l.plan.is_incremental()
-            });
+            let maintained_down = s
+                .down
+                .get(t)
+                .is_some_and(|d| d.maintained && l.plan.is_incremental());
             let never_built = !l.targets.iter().any(|x| x == t) && !maintained_down;
             (never_built && s.targets.iter().any(|x| x == t)).then_some(BuildKind::Rejoin)
         }
@@ -3619,10 +3633,7 @@ pub(super) mod tests {
         );
         assert!(whole_view_owed(&s, "t1").is_none());
         s.down.get_mut("t1").unwrap().maintained = false;
-        assert!(matches!(
-            whole_view_owed(&s, "t1"),
-            Some(BuildKind::Rejoin)
-        ));
+        assert!(matches!(whole_view_owed(&s, "t1"), Some(BuildKind::Rejoin)));
 
         let mut g = lag(("binlog.000002", 7), true);
         g.all = true;
@@ -3642,11 +3653,7 @@ pub(super) mod tests {
         g.posted.insert_int(21);
         let mut old = BTreeMap::new();
         old.insert("t1".to_string(), g);
-        let owed = still_owed(
-            old,
-            &["t1".to_string()],
-            &["t1".to_string()],
-        );
+        let owed = still_owed(old, &["t1".to_string()], &["t1".to_string()]);
         let g = &owed["t1"];
         assert!(g.unknown && g.all && g.posted_all);
         assert_eq!(g.posted.len(), 1);
