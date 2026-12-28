@@ -1629,6 +1629,117 @@ pub(super) mod tests {
         }
     }
 
+    /// A [`Reads`] that answers every statement with nothing and counts, at each materialized
+    /// read, the keys read and the unit chunks alive: built so far ([`accumulate::chunk_work`])
+    /// and not read yet (a lookup drops each chunk once it has read it).
+    struct ChunkReads {
+        per: usize,
+        reads: u64,
+        keys: usize,
+        most_live: u64,
+    }
+
+    impl ChunkReads {
+        fn new(per: usize) -> ChunkReads {
+            accumulate::chunk_work::take();
+            ChunkReads {
+                per,
+                reads: 0,
+                keys: 0,
+                most_live: 0,
+            }
+        }
+
+        /// (keys read, reads, most chunks alive at one read).
+        fn counts(&self) -> (usize, u64, u64) {
+            (self.keys, self.reads, self.most_live)
+        }
+    }
+
+    impl Reads for ChunkReads {
+        fn mv_read<'a>(
+            &'a mut self,
+            _: &'a Layout,
+            _: &'a [String],
+            _: &'a str,
+            filter: target::MvFilter<'a>,
+            _: &'a mut target::MaterializedSink<'a>,
+        ) -> MvFut<'a> {
+            let target::MvFilter::Keys { chunk, .. } = filter else {
+                panic!("a chunked lookup reads by keys");
+            };
+            assert!(chunk.len() <= self.per, "a chunk of {} keys", chunk.len());
+            self.keys += chunk.len();
+            let live = accumulate::chunk_work::get() - self.reads;
+            self.most_live = self.most_live.max(live);
+            self.reads += 1;
+            Box::pin(async { Ok(0) })
+        }
+
+        fn source(&mut self, _: String, _: Vec<Value>) -> RowsFut<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn snapshot(&mut self) -> PosFut<'_> {
+            unreachable!("a chunked lookup asks for no position")
+        }
+
+        fn query_chunk(&self) -> usize {
+            self.per
+        }
+    }
+
+    /// Bounded memory (guard R3): both chunked lookups — [`lineage_lookup`] over tuple keys and
+    /// [`name_lookups`] over integer keys — hold ONE unit chunk alive at every read, counted at 10
+    /// and 100,000 keys; each reads every key once, in `⌈keys / 3⌉` reads of at most 3 keys.
+    #[tokio::test]
+    async fn chunked_lookups_hold_one_live_chunk_at_two_sizes() {
+        const PER: usize = 3;
+        let layout = crate::engine::slots::tests::layout();
+        let lineage = crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id, v.val FROM items i \
+             JOIN item_values v ON v.item_id = i.id",
+        );
+        let alias = 1;
+        assert_eq!(
+            lineage.lineage_of(alias).map(|k| k.cols.len()),
+            Some(2),
+            "the lineage key is a tuple: {:?}",
+            lineage.lineage
+        );
+        let named = accumulate::tests::name_plan();
+        let route = accumulate::tests::name_route(&named);
+        let metrics = Metrics::default();
+        for n in [10usize, 100_000] {
+            let want = (n, n.div_ceil(PER) as u64, 1);
+            let mut units = UnitSet::default();
+
+            let keys: KeySet = (0..n)
+                .map(|i| Key::from([Datum::Int(i as i64), Datum::Int(0)]))
+                .collect();
+            let mut r = ChunkReads::new(PER);
+            lineage_lookup(&mut r, &lineage, &layout, alias, &keys, (&[], "t"), true, &mut units)
+                .await
+                .unwrap();
+            let lineage_counts = r.counts();
+            assert_eq!(lineage_counts, want, "lineage lookup at {n} keys");
+
+            let pending: Vec<(usize, Key)> = (0..n)
+                .map(|i| (route, Key::from([Datum::Int(i as i64)])))
+                .collect();
+            let mut r = ChunkReads::new(PER);
+            name_lookups(&mut r, &metrics, &named, &layout, &pending, (&[], "t"), &mut units)
+                .await
+                .unwrap();
+            let name_counts = r.counts();
+            assert_eq!(name_counts, want, "name lookups at {n} keys");
+            println!(
+                "keys={n}: (keys read, reads, most live chunks) lineage={lineage_counts:?} \
+                 name={name_counts:?}"
+            );
+        }
+    }
+
     /// Counted at N and 10N pending keys: the reusable chunk is the only key Vec, and its live
     /// capacity stays at most `per` at both sizes. Every key is visited exactly once.
     #[test]

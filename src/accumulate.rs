@@ -214,7 +214,35 @@ impl UnitSet {
             left -= c.len();
             out.push(c);
         }
+        #[cfg(test)]
+        chunk_work::built(out.len() as u64);
         out
+    }
+}
+
+/// Test-only count of the unit chunks built on this thread, by [`UnitSet::chunks`] and
+/// [`ChunkCursor::next_chunk`]: a reader that has read `r` chunks when `built()` is `b` holds
+/// `b - r` of them alive, so the counted tests check that bound at every read, without timing.
+#[cfg(test)]
+pub(crate) mod chunk_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn built(n: u64) {
+        BUILT.with(|v| v.set(v.get() + n));
+    }
+
+    /// The chunks built since the last call.
+    pub(crate) fn take() -> u64 {
+        BUILT.with(|v| v.replace(0))
+    }
+
+    /// The chunks built since the last [`take`].
+    pub(crate) fn get() -> u64 {
+        BUILT.with(Cell::get)
     }
 }
 
@@ -272,10 +300,14 @@ impl ChunkCursor {
                 .map(intset::to_i64)
                 .collect();
             self.left -= v.len();
+            #[cfg(test)]
+            chunk_work::built(1);
             return Some(UnitChunk::Ints(v));
         }
         let c = key_chunk(&mut self.keys, n, self.left)?;
         self.left -= c.len();
+        #[cfg(test)]
+        chunk_work::built(1);
         Some(c)
     }
 
@@ -3182,7 +3214,7 @@ fn partial_parent_image(view: &str, parent: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     // The fixtures below build `BinlogRow`s cell by cell; the top-level import went when the feed
     // helpers stopped naming a binlog type (PR S2j), and this is the only place that still does.
@@ -6520,7 +6552,7 @@ mod tests {
     /// table (see [`CascadeRoute::name_cols`]). `ent` is a parent the view does not read; `notes`
     /// hangs under it on `eid` (a CASCADE delete), `eid` being the leading column of the primary
     /// key `(eid, seq)` and a projected column.
-    fn name_plan() -> ViewPlan {
+    pub(crate) fn name_plan() -> ViewPlan {
         use crate::catalog::Column;
         let int = |n: &str| Column::new(n, "int", "int unsigned", None, None, None, false);
         gate_plan(
@@ -6533,7 +6565,7 @@ mod tests {
 
     /// The nameable route: `Spj`, a map, and the projected FK `eid` gives its materialized column
     /// name — the fact the fix turns a gap-window `mark_all` into one bounded nameable read.
-    fn name_route(p: &ViewPlan) -> usize {
+    pub(crate) fn name_route(p: &ViewPlan) -> usize {
         let ci = p
             .cascades
             .iter()
