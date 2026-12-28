@@ -1317,8 +1317,10 @@ pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<mysql_async::
 /// possible replay window, the task's own sessions outside one).
 ///
 /// Cost (guard R3): one pass over `pending` to group it (each old key cloned once into its route's
-/// set), then O(chunk) per item: the chunks are built one at a time, each when the previous one
-/// has been read ([`UnitSet::into_chunks`]), so one chunk is alive at a time, never all of them.
+/// set), then per item O(chunk log chunk) for an integer chunk (its sort, bounded by the chunk)
+/// and O(chunk) for another: the chunks are built one at a time, each when the previous one has
+/// been read ([`UnitSet::into_chunks`]), so one chunk is alive at a time, never all of them, and
+/// no key is copied or sorted outside its chunk.
 pub(super) fn name_lookup_chunks<'a>(
     plan: &'a ViewPlan,
     pending: &[(usize, Key)],

@@ -219,6 +219,43 @@ impl IntSet {
     }
 }
 
+/// The elements of an [`IntSet`] moved out, in the hash set's own order (no order at all): the
+/// set's table, never a copy of it. Its sorted cache is dropped unread. Cost: O(1) per element;
+/// the table stays allocated until the iterator is dropped (std's `IntoIter` frees it then).
+#[cfg(not(feature = "roaring"))]
+pub struct IntoIter(std::collections::hash_set::IntoIter<u64>);
+
+/// The elements of an [`IntSet`] moved out, ascending (the treemap's own order): the treemap's
+/// containers, never a copy of them. Cost: one pass over the bitmaps' lengths when it starts (the
+/// treemap's size hint: its containers, not its keys), then O(1) per element; each container is
+/// freed once its elements have been handed out.
+#[cfg(feature = "roaring")]
+pub struct IntoIter(roaring::treemap::IntoIter);
+
+impl Iterator for IntoIter {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+/// Moves the elements out (see [`IntoIter`]): for a reader that needs them in no order, such as
+/// a lookup that streams them in bounded chunks. A reader that needs them ascending pops them
+/// with `pop_smallest`.
+impl IntoIterator for IntSet {
+    type Item = u64;
+    type IntoIter = IntoIter;
+
+    fn into_iter(self) -> IntoIter {
+        IntoIter(self.set.into_iter())
+    }
+}
+
 #[cfg(not(feature = "roaring"))]
 impl PartialEq for IntSet {
     /// By contents only; the cache is ignored.

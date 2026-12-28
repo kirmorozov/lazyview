@@ -221,39 +221,64 @@ impl UnitSet {
         out
     }
 
-    /// The chunks of [`Self::chunks`] — the same chunks in the same order, at most `n` keys each,
-    /// sorted integer chunks first, then the other keys by count — built one at a time, each when
-    /// the next is asked for, from the keys moved out of the set.
-    /// Cost (guard R3): ONE chunk alive at a time, whatever the set's size: no Vec of chunks and no
-    /// key copied (each key moves into its chunk). O(n) per chunk ([`ChunkCursor::next_chunk`]),
-    /// plus, before the first integer chunk, one sort of the integer keys into the set's own order
-    /// cache ([`IntSet::pop_smallest`]; `chunks` sorts them into a Vec of its own instead).
+    /// The keys of [`Self::chunks`] in as many chunks of at most `n` keys — integer chunks first,
+    /// then the other keys by count — built one at a time, each when the next is asked for, from
+    /// the set's own consuming iterators. A lookup needs its keys in no order, so the integer keys
+    /// come in the integer set's own order (hash order by default, ascending under the `roaring`
+    /// feature) and each integer chunk is sorted within itself ([`UnitChunk::Ints`] is ascending:
+    /// its filter folds runs of consecutive keys into `BETWEEN` ranges).
+    /// Cost (guard R3): ONE chunk alive at a time, whatever the set's size: no Vec of chunks, no
+    /// whole-set sort or sorted cache, and no key copied outside the chunk being built (each key
+    /// moves into its chunk). O(n log n) per integer chunk (the sort, bounded by the chunk) and
+    /// O(n) per other chunk ([`key_chunk`]); starting the stream walks no key (see
+    /// [`intset::IntoIter`] for the integer set's memory). A reader that needs ascending integer
+    /// keys across chunks uses [`ChunkCursor`] instead.
     /// The chunked lookups read their keys this way: `lineage_lookup` and `name_lookups` (through
     /// `name_lookup_chunks`), src/engine/read.rs.
     pub fn into_chunks(self, n: usize) -> UnitChunks {
         UnitChunks {
-            cursor: ChunkCursor::new(self),
-            n,
+            ints_left: self.ints.len() as usize,
+            ints: self.ints.into_iter(),
+            keys_left: self.keys.len(),
+            keys: self.keys.into_iter(),
+            n: n.max(1),
         }
     }
 }
 
 /// The chunks of a set, each built when it is asked for ([`UnitSet::into_chunks`]).
 pub struct UnitChunks {
-    cursor: ChunkCursor,
+    ints: intset::IntoIter,
+    ints_left: usize,
+    keys: std::collections::hash_set::IntoIter<UnitKey>,
+    keys_left: usize,
     n: usize,
 }
 
 impl Iterator for UnitChunks {
     type Item = UnitChunk;
 
+    /// The next chunk of at most `n` keys; integer and other keys are never mixed.
     fn next(&mut self) -> Option<UnitChunk> {
-        self.cursor.next_chunk(self.n)
+        if self.ints_left > 0 {
+            let mut v: Vec<i64> = Vec::with_capacity(self.n.min(self.ints_left));
+            v.extend(self.ints.by_ref().take(self.n).map(intset::to_i64));
+            v.sort_unstable();
+            self.ints_left -= v.len();
+            #[cfg(test)]
+            chunk_work::built(1);
+            return Some(UnitChunk::Ints(v));
+        }
+        let c = key_chunk(&mut self.keys, self.n, self.keys_left)?;
+        self.keys_left -= c.len();
+        #[cfg(test)]
+        chunk_work::built(1);
+        Some(c)
     }
 }
 
-/// Test-only count of the unit chunks built on this thread, by [`UnitSet::chunks`] and
-/// [`ChunkCursor::next_chunk`]: a reader that has read `r` chunks when `built()` is `b` holds
+/// Test-only count of the unit chunks built on this thread, by [`UnitSet::chunks`], [`UnitChunks`]
+/// and [`ChunkCursor::next_chunk`]: a reader that has read `r` chunks when `built()` is `b` holds
 /// `b - r` of them alive, so the counted tests check that bound at every read, without timing.
 #[cfg(test)]
 pub(crate) mod chunk_work {
@@ -5765,7 +5790,8 @@ pub(crate) mod tests {
     }
 
     /// Random unit sets chunk disjointly and completely for every chunk size sequence, and an
-    /// interrupted cursor returns exactly the keys not handed out.
+    /// interrupted cursor returns exactly the keys not handed out. Streamed (`into_chunks`), they
+    /// make the same number of chunks, integer chunks first, each sorted within itself.
     #[test]
     fn cursor_chunks_disjoint_and_complete() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -5840,6 +5866,26 @@ pub(crate) mod tests {
             }
             back.extend(rest);
             assert_eq!(back.len(), total);
+
+            let k = 1 + (rnd() % 40) as usize;
+            let int_chunks = (s.ints.len() as usize).div_ceil(k);
+            let chunks: Vec<UnitChunk> = s.clone().into_chunks(k).collect();
+            assert_eq!(chunks.len(), int_chunks + s.keys.len().div_ceil(k));
+            let mut streamed: HashSet<Key> = HashSet::new();
+            for (i, c) in chunks.iter().enumerate() {
+                assert!(!c.is_empty() && c.len() <= k);
+                assert_eq!(matches!(c, UnitChunk::Ints(_)), i < int_chunks);
+                if let UnitChunk::Ints(v) = c {
+                    assert!(v.windows(2).all(|w| w[0] < w[1]), "sorted within the chunk");
+                }
+                for key in chunk_keys(c) {
+                    assert!(
+                        streamed.insert(key),
+                        "a unit is in exactly one streamed chunk"
+                    );
+                }
+            }
+            assert_eq!(streamed, all);
         }
     }
 
