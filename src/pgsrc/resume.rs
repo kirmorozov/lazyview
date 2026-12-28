@@ -1293,12 +1293,12 @@ mod tests {
                 let start = start_admission(Resume, &prior(cursor, defined, true));
                 assert_eq!(start, StartAdmission::MissingCursor, "{cursor:?} {defined}");
                 let line = start
-                    .stop_line("lv_orders_eu_1")
+                    .stop_line("lv_slot_a_1")
                     .expect("a stop has a line");
                 for part in [
                     "_lazyview_state rows read ready",
                     "_lazyview_status holds no saved cursor",
-                    "the slot lv_orders_eu_1",
+                    "the slot lv_slot_a_1",
                     "lazyview stops here and touches nothing",
                     "start ONCE with LAZYVIEW_START_MODE=rebuild",
                     "lazyview never does that by itself",

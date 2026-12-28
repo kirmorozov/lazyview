@@ -1393,6 +1393,20 @@ async fn describe(
 /// What [`PgReader::flush_and_ack`] does before its ack: the fence's answer for `batch`, and on an
 /// `Exact` alone the caller's save of `through`. [`Flushed::acked`] is the position the ack may name;
 /// `None`: the save was never called.
+///
+/// Once per flush, never per event. Cost per call, step by step:
+/// - [`super::fence::verdict_from`]: nothing at all when the batch owes no verdict. Otherwise one
+///   statement (`fence::SNAPSHOT_SQL` on the slot's ordinary session; the driver prepares and executes
+///   a `&str`: two round trips), one `String` of at most `fence::MAX_SNAPSHOT_TEXT` bytes, one
+///   `Vec<u32>` of at most [`super::fence::MAX_UNPROVEN`] running ids sorted in place, and an in-place
+///   `retain` over at most [`super::fence::MAX_UNPROVEN`] batch ids with one binary search each. A
+///   failed statement or an xid-0 batch (no statement) adds the error and the two allocations of
+///   `fence::unknown`'s context (its `String` and its box).
+/// - [`super::fence::flush_step`]: one tag test, one `bool` read, and at most `fence::ERROR_LINKS`
+///   (4) links of the error read, each by one type-id compare. No allocation, no query.
+/// - On `Read`: one call of `persist`, the caller's durable save.
+/// - Otherwise: at most one `warn!` line, and none on a `NotYet` (it carries no error). Its reason is
+///   [`super::fence::Outcome::reason`]: at most `fence::ERROR_LINKS` links formatted.
 async fn prove_and_save<S, F, Fut>(
     server: &mut S,
     batch: &mut super::fence::Batch,
@@ -1414,16 +1428,16 @@ where
                  the stream must be re-opened at the saved cursor before the next flush (nothing was \
                  acked)"
             );
-        } else if let Some(e) = &outcome.error {
+        } else if let Some(e) = outcome.reason() {
             if restart {
                 warn!(
-                    "the session that asks the PostgreSQL xid fence is closed ({e:#}): the stream \
+                    "the session that asks the PostgreSQL xid fence is closed ({e}): the stream \
                      must be re-opened at the saved cursor before the next flush (nothing saved and \
                      nothing acked)"
                 );
             } else {
                 warn!(
-                    "the PostgreSQL xid fence did not answer Exact for this flush ({:?}): {e:#}, \
+                    "the PostgreSQL xid fence did not answer Exact for this flush ({:?}): {e}, \
                      nothing saved and nothing acked",
                     outcome.verdict,
                 );

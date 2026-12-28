@@ -263,25 +263,20 @@ impl Outcome {
     /// never a retry — the one policy is the supervisor's at the network edge, the way
     /// [`super::transport::is_transient`] is the walsender's list.
     pub fn transient(&self) -> bool {
-        self.error.as_ref().is_some_and(|e| {
-            e.chain().any(|c| {
-                let Some(pe) = c.downcast_ref::<tokio_postgres::Error>() else {
-                    return false;
-                };
-                pe.is_closed()
-                    || pe.as_db_error().is_some_and(|db| {
-                        db.code().code().starts_with("08")
-                            || [
-                                SqlState::ADMIN_SHUTDOWN,
-                                SqlState::CRASH_SHUTDOWN,
-                                SqlState::CANNOT_CONNECT_NOW,
-                                SqlState::T_R_SERIALIZATION_FAILURE,
-                                SqlState::T_R_DEADLOCK_DETECTED,
-                            ]
-                            .iter()
-                            .any(|s| db.code() == s)
-                    })
-            })
+        self.driver_errors().any(|pe| {
+            pe.is_closed()
+                || pe.as_db_error().is_some_and(|db| {
+                    db.code().code().starts_with("08")
+                        || [
+                            SqlState::ADMIN_SHUTDOWN,
+                            SqlState::CRASH_SHUTDOWN,
+                            SqlState::CANNOT_CONNECT_NOW,
+                            SqlState::T_R_SERIALIZATION_FAILURE,
+                            SqlState::T_R_DEADLOCK_DETECTED,
+                        ]
+                        .iter()
+                        .any(|s| db.code() == s)
+                })
         })
     }
 
@@ -291,11 +286,59 @@ impl Outcome {
     /// policy — [`flush_step`] turns it into a re-open, which is the one way to a session that can
     /// be asked again.
     pub fn session_closed(&self) -> bool {
-        self.error.as_ref().is_some_and(|e| {
-            e.chain()
-                .filter_map(|c| c.downcast_ref::<tokio_postgres::Error>())
-                .any(tokio_postgres::Error::is_closed)
-        })
+        self.driver_errors().any(tokio_postgres::Error::is_closed)
+    }
+
+    /// Why the fence answered `Unknown`, for the operator's line: the first [`ERROR_LINKS`] links of
+    /// [`Self::error`] joined with `": "`, as `{:#}` joins them, and nothing past them. `None` on every
+    /// `Exact`/`NotYet`.
+    pub(crate) fn reason(&self) -> Option<Reason<'_>> {
+        self.error.as_ref().map(Reason)
+    }
+
+    /// The driver errors among the first [`ERROR_LINKS`] links of [`Self::error`]: what the two
+    /// classifiers read. At most [`ERROR_LINKS`] downcasts (a type-id compare each), no allocation.
+    fn driver_errors(&self) -> impl Iterator<Item = &tokio_postgres::Error> {
+        self.error
+            .iter()
+            .flat_map(|e| e.chain().take(ERROR_LINKS))
+            .filter_map(|c| c.downcast_ref::<tokio_postgres::Error>())
+    }
+}
+
+/// How many links of an [`Outcome::error`] this module ever reads ([`Outcome::transient`],
+/// [`Outcome::session_closed`], [`Outcome::reason`]): each reads `chain().take(ERROR_LINKS)`, so its
+/// cost is this constant, whatever the error says it was caused by. The bound comes from
+/// construction: every `Outcome::error` is made by [`unknown`] in this file, from one of the failures
+/// [`verdict_from`] meets, so its links are known —
+/// - link 0, on every error: the context [`unknown`] adds;
+/// - link 1: the driver's `tokio_postgres::Error` of a failed statement (the `?` on `query_one` in
+///   [`PgSession::snapshot`]); or the column context of its `try_get`; or the whole reason when no
+///   driver took part ([`Snapshot::parse`]'s refusal, the xid-0 refusal in [`verdict_from`]);
+/// - link 2: the driver's error under that column context, or the cause the driver keeps under a
+///   statement's error (`tokio_postgres::Error::source`: its `DbError`, `io::Error`, ...);
+/// - link 3: the cause the driver keeps under the `try_get` error.
+///
+/// So the driver's own error is never past link 2, and its cause, where tokio-postgres keeps the
+/// reason (its `Display` names the kind alone, 0.7.19 `src/error/mod.rs` 380-411), never past link 3.
+/// What lies deeper is that cause's own `source()` chain, built by the driver's dependencies.
+/// `a_closed_fence_session_and_an_xid_zero_reopen_the_stream` and
+/// `a_session_that_cannot_be_reached_is_unknown_not_a_dead_stream` find the real driver's closed flag
+/// inside this bound.
+const ERROR_LINKS: usize = 4;
+
+/// [`Outcome::reason`]: at most [`ERROR_LINKS`] links of the error, joined with `": "`.
+pub(crate) struct Reason<'a>(&'a Error);
+
+impl std::fmt::Display for Reason<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, link) in self.0.chain().take(ERROR_LINKS).enumerate() {
+            if i > 0 {
+                f.write_str(": ")?;
+            }
+            write!(f, "{link}")?;
+        }
+        Ok(())
     }
 }
 
@@ -325,8 +368,10 @@ pub enum FlushStep {
 /// The one mapping from a fence answer to a flush's step ([`FlushStep`]). `batch` is the batch the
 /// answer was given for, asked after the answer: it says whether xid 0 made it unanswerable.
 ///
-/// Pure, and asked once per flush (never per event): one tag test, plus a walk of the `Unknown`'s
-/// error chain — a handful of links — when there is one. No allocation.
+/// Pure, and asked once per flush (never per event). Cost per call: one tag test on `Exact`; on any
+/// other verdict one `bool` read ([`Batch::is_unsure`]) and, when it is false and an error is
+/// carried, [`Outcome::session_closed`]: at most [`ERROR_LINKS`] links, one type-id compare and, on a
+/// driver error, one field compare each. No allocation, no query.
 pub fn flush_step(outcome: &Outcome, batch: &Batch) -> FlushStep {
     match outcome.verdict {
         FenceVerdict::Exact => FlushStep::Read,
