@@ -119,6 +119,11 @@ impl Engine {
         kind: BuildKind,
         mut reasons: RebuildReasons,
     ) {
+        // A panicking view has no automatic build to start. An explicit definition change or
+        // operator rebuild clears the halt before this function is reached.
+        if self.panic_halted(idx) {
+            return;
+        }
         let replacing = matches!(kind, BuildKind::Replace);
         // Starting a replacement can abort the build already in this slot. Keep the causes owed by
         // either version alongside the new request: the new build may be the one that reports the
@@ -508,7 +513,8 @@ impl Engine {
         // replaces the target in place instead of holding it: a held equal-shape replace leaves
         // `on_core` false and executor (b) takes the view over with a rebuild.
         if !self.in_txn && self.on_core(id) {
-            self.flush_dedup().await;
+            // One heap future for the whole due-job loop, not one Box per job.
+            on_heap(|| self.flush_dedup()).await;
         }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
@@ -1091,7 +1097,7 @@ impl Engine {
                     let e = anyhow!(
                         "the catch-up of the changes buffered during the build reported nothing"
                     );
-                    self.next_failed(i, n, e).await;
+                    on_heap(|| self.next_failed(i, n, e)).await;
                     return;
                 }
             };
@@ -1130,7 +1136,7 @@ impl Engine {
                 }
                 n.dirty.merge(rest);
                 lower_since(&mut n.since, rest_since);
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
             let was_live_same_plan = self.slots[i]
@@ -1143,17 +1149,19 @@ impl Engine {
             n.recent = std::mem::take(&mut b.recent);
             // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
             // replaces it.
-            self.finish_serving(
-                i,
-                n,
-                layout,
-                rest,
-                rest_since,
-                first_err,
-                was_live_same_plan,
-                false,
-                true,
-            )
+            on_heap(|| {
+                self.finish_serving(
+                    i,
+                    n,
+                    layout,
+                    rest,
+                    rest_since,
+                    first_err,
+                    was_live_same_plan,
+                    false,
+                    true,
+                )
+            })
             .await;
             return;
         }
@@ -1174,7 +1182,7 @@ impl Engine {
             // above, and no version is ever left waiting for two reports at once.
             Ok(b) => b,
             Err(e) => {
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
         };
@@ -1246,7 +1254,7 @@ impl Engine {
         }
         if n.targets.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to build on"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         let was_live_same_plan = self.slots[i]
@@ -1338,23 +1346,27 @@ impl Engine {
                     }
                     n.dirty.merge(dirty);
                     n.since = since;
-                    self.next_failed(i, n, e.context("applying changes buffered during build"))
-                        .await;
+                    on_heap(|| {
+                        self.next_failed(i, n, e.context("applying changes buffered during build"))
+                    })
+                    .await;
                     return;
                 }
             }
         }
-        self.finish_serving(
-            i,
-            n,
-            layout,
-            dirty,
-            since,
-            first_err,
-            was_live_same_plan,
-            full_again,
-            catch_up,
-        )
+        on_heap(|| {
+            self.finish_serving(
+                i,
+                n,
+                layout,
+                dirty,
+                since,
+                first_err,
+                was_live_same_plan,
+                full_again,
+                catch_up,
+            )
+        })
         .await;
     }
 
@@ -1628,7 +1640,7 @@ impl Engine {
         drop(build_writes);
         if n.swapped.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         // A swap put a NEW table where the old one's indexes stood, so whatever the engine remembers
@@ -1979,6 +1991,9 @@ impl Engine {
     ///
     /// Cost (guard R3): one call per due whole-view entry per backoff period, nothing per event.
     pub(super) async fn lag_build(&mut self, i: usize, t: &str) {
+        if self.panic_halted(i) {
+            return;
+        }
         let (name, plan) = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
             Some(l) => (l.name.clone(), l.plan.clone()),
             None => return,
@@ -2458,6 +2473,8 @@ pub(super) async fn swap_task(
         // engine", which the next rebuild tries again — and the report this task owes still goes
         // out for the rest. A panic that unwound the task instead would leave the version waiting
         // for a report that never comes.
+        // Cost: one catch_unwind and one Box::pin per target rename, bounded by this build's target
+        // list and the target connect/answer and lock-wait bounds, never by binlog events.
         let r = view_op(
             "swap",
             Box::pin(async {
@@ -2528,6 +2545,12 @@ pub(super) async fn swap_task(
                 let e = e.context(format!(
                     "swapping the shadow table on target {t}: no answer"
                 ));
+                failed.push((t, e));
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // Keep the typed panic in the report so a wholly failed swap reaches the halt
+                // funnel instead of becoming a generic 'no target to swap in' error.
+                warn!(view = %name, target = %t, "swap panicked: {e:#}");
                 failed.push((t, e));
             }
             Err(e) => debug!(view = %name, target = %t, "swap left to the engine: {e:#}"),
@@ -2867,8 +2890,11 @@ pub(super) async fn build_task(
     // the existing backoff. Without it the panic only kills the task: the version is left without a
     // report, and the round that finds its task over without one has to notice it twice
     // ([`Engine::lost_build_report`]) before the view is rebuilt, with no message anywhere to say
-    // what died. The box is what makes the future `Unpin` for `catch_unwind`; the frame this task
+    // what died. The box keeps this large task future off the caller's stack; the frame this task
     // has of its own is already the reason the op is off the binlog loop.
+    // Cost: one catch_unwind and one Box::pin per build task, never per source/target chunk. The
+    // build semaphore bounds concurrent builds; the configured chunk and target-list bounds bound
+    // the work inside this one invocation.
     let result = view_op(
         "build",
         Box::pin(async {

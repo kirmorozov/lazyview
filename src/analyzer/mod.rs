@@ -32,7 +32,8 @@ pub(crate) use normalize::is_semi_marker;
 
 pub(crate) use ast::{
     and_all, binary, call, cast, exists, function_name, has_subquery, is_in, number,
-    object_table_ref, one_when, table_factor,
+    object_table_ref, one_when, table_factor, visit_expressions_mut_with_argument_kinds,
+    visit_expressions_with_argument_kinds,
 };
 #[cfg(test)]
 pub(crate) use names::has_comment_in;

@@ -146,32 +146,6 @@ impl Leg {
     }
 }
 
-/// The PostgreSQL target of this run, or `None` after a note (never a `SKIP` line: the ordinary
-/// `integration` cells run these six names too, and their skip guard of #285 reads a `SKIP` as a
-/// red with no allowlist — the same reason and the same wording as `tests/indexes.rs:1197`
-/// `pg_target_or_note`). Where the leg HAS its subject — the `integration-pg` step
-/// `efficiency (postgres target)`, which sets `LAZYVIEW_TEST_REQUIRE_PG=1` — a missing server
-/// PANICS instead: a leg that quietly ran nothing is the P2 finding of the parity inventory, and
-/// the one thing this suite must never do.
-fn pg_target_or_note(ctx: &Ctx, leg: &str) -> Option<pg::Server> {
-    match pg::pg_servers().and_then(|v| v.into_iter().next()) {
-        Some(server) => Some(server),
-        None => {
-            if std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1") {
-                panic!(
-                    "{} {leg}: LAZYVIEW_TEST_REQUIRE_PG=1 but LAZYVIEW_TEST_PG_DSNS lists no server",
-                    ctx.test
-                );
-            }
-            ctx.log(format!(
-                "{leg}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
-                 integration-pg job, step `efficiency (postgres target)`)"
-            ));
-            None
-        }
-    }
-}
-
 /// Builds one leg: a fresh source schema, the seeded ecommerce corpus, `pre` (the statements a
 /// case wants already applied before the engine starts), and an engine whose views are
 /// materialized on `family` — on the source, or on the PostgreSQL schema `pgdb` (declared
@@ -301,7 +275,7 @@ where
     let leg = start_leg(ctx, tag, specs, sizes, pre, ov, Family::Mysql, None).await?;
     case(ctx.clone(), leg).await?;
 
-    let Some(server) = pg_target_or_note(ctx, tag) else {
+    let Some(server) = pg::pg_target_or_note(ctx, tag, "efficiency (postgres target)") else {
         return Ok(());
     };
     let pgdb = pg::new_pg_db(&server, &format!("{tag}_pg")).await?;
