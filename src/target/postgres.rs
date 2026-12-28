@@ -3890,6 +3890,7 @@ mod tests {
             partial: Vec::new(),
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
+            unique_proof: Default::default(),
             decl_pk: None,
         }
     }
@@ -5009,6 +5010,7 @@ mod live {
             partial: vec![vec![0]],
             key_budget: PG_KEY_BYTES,
             declared_unique: Vec::new(),
+            unique_proof: Default::default(),
             decl_pk: None,
         }
     }
@@ -5526,6 +5528,7 @@ mod live {
                     name: "wd_u_code".into(),
                     pos: vec![1],
                 }],
+                unique_proof: Default::default(),
                 decl_pk: None,
             };
             for t in ["wd", "we"] {
@@ -5953,6 +5956,7 @@ mod live {
                 partial: vec![],
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
+                unique_proof: Default::default(),
                 decl_pk: None,
             };
             db.exec(&[&create_table_sql(&keyed, &s, "wk", None)])
@@ -6116,6 +6120,7 @@ mod live {
                 partial: vec![],
                 key_budget: PG_KEY_BYTES,
                 declared_unique: Vec::new(),
+                unique_proof: Default::default(),
                 decl_pk: None,
             };
             db.exec(&[

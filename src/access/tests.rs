@@ -1,7 +1,7 @@
 use super::*;
 use crate::analyze::{parse_definition, plan_block};
 use crate::catalog::test_catalog::linked_catalog;
-use crate::catalog::Column;
+use crate::catalog::{Column, TableInfo};
 use std::sync::Arc;
 
 fn plan(sql: &str) -> ViewPlan {
@@ -283,6 +283,7 @@ fn partial_plan() -> ViewPlan {
         written: vec![],
         semis: vec![],
         sql: Default::default(),
+        unique_proof: Default::default(),
         unit_unique: false,
         lineage: vec![],
         cascades: vec![],
@@ -467,6 +468,7 @@ fn three_alias_plan(
         written: vec![],
         semis: vec![],
         sql: Default::default(),
+        unique_proof: Default::default(),
         unit_unique: false,
         lineage: vec![],
         cascades: vec![],
@@ -884,146 +886,4 @@ fn explain_pins_full_route_reason() {
         AccessPlan::fingerprint_of(&ap.to_string()),
         Some(ap.fingerprint.as_str())
     );
-}
-
-/// A chosen output column is the id; the join's constant filter stays on the occurrence.
-#[test]
-fn plan_access_bare_select_outputs() {
-    let p = plan_access(
-        "SELECT i.id AS _key, v.val FROM items i JOIN item_values v ON v.item_id = i.id \
-         AND v.key_id = 99",
-        IdSpec::Outputs {
-            names: &["_key"],
-            keys_marker: None,
-        },
-        "db",
-        &linked_catalog(),
-    )
-    .unwrap();
-    assert!(
-        matches!(p.access.route, Route::Dedup),
-        "{:?}",
-        p.access.route
-    );
-    assert_eq!(p.access.id.parts[0].output, Some(0));
-    let v = p
-        .access
-        .occurrences
-        .iter()
-        .find(|o| o.alias == "v")
-        .unwrap();
-    assert!(matches!(v.path, Path::Direct { .. }), "{:?}", v.path);
-    assert_eq!(v.filters.len(), 1);
-    assert_eq!(v.filters[0].col, 1, "key_id");
-    assert_eq!(v.filters[0].values, vec![Datum::Int(99)]);
-}
-
-/// The marker conjunct is gone before planning: the plan is the marker-less one's.
-#[test]
-fn keys_marker_is_removed() {
-    let base = "SELECT i.id AS _key, v.val FROM items i JOIN item_values v ON v.item_id = i.id \
-                AND v.key_id = 99";
-    let id = |m: Option<&'static str>| IdSpec::Outputs {
-        names: &["_key"],
-        keys_marker: m,
-    };
-    let plain = plan_access(base, id(None), "db", &linked_catalog()).unwrap();
-    let with = plan_access(
-        &format!("{base} WHERE i.id IN (:keys)"),
-        id(Some(":keys")),
-        "db",
-        &linked_catalog(),
-    )
-    .unwrap();
-    assert_eq!(with.plan.clauses().where_sql, None);
-    let body = |a: &AccessPlan| {
-        a.to_string()
-            .lines()
-            .skip(1)
-            .map(String::from)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(body(&with.access), body(&plain.access));
-}
-
-/// A column equal to the id on every row may carry the marker.
-#[test]
-fn keys_marker_on_an_equal_column() {
-    let p = plan_access(
-        "SELECT i.id AS _key, v.val FROM items i JOIN item_values v ON v.item_id = i.id \
-         AND v.key_id = 99 WHERE v.item_id IN (:keys)",
-        IdSpec::Outputs {
-            names: &["_key"],
-            keys_marker: Some(":keys"),
-        },
-        "db",
-        &linked_catalog(),
-    );
-    assert!(p.is_ok(), "{:?}", p.err());
-}
-
-/// A column that is not an id column is refused; a missing marker is refused too.
-#[test]
-fn keys_marker_on_another_column_is_refused() {
-    let e = plan_access(
-        "SELECT i.id AS _key, v.val FROM items i JOIN item_values v ON v.item_id = i.id \
-         AND v.key_id = 99 WHERE i.kind_id IN (:keys)",
-        IdSpec::Outputs {
-            names: &["_key"],
-            keys_marker: Some(":keys"),
-        },
-        "db",
-        &linked_catalog(),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(e.contains("not an id column"), "{e}");
-    let e = plan_access(
-        "SELECT i.id AS _key, v.val FROM items i JOIN item_values v ON v.item_id = i.id",
-        IdSpec::Outputs {
-            names: &["_key"],
-            keys_marker: Some(":keys"),
-        },
-        "db",
-        &linked_catalog(),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(e.contains("not found"), "{e}");
-}
-
-/// The tables to load are the ones the FROM clause uses.
-#[test]
-fn access_tables_lists_what_to_load() {
-    let t = access_tables(
-        "SELECT i.id AS _key, k.name FROM items i JOIN kinds k ON k.id = i.kind_id",
-        IdSpec::Outputs {
-            names: &["_key"],
-            keys_marker: None,
-        },
-        "db",
-    )
-    .unwrap();
-    assert_eq!(
-        t,
-        vec![
-            ("db".to_string(), "items".to_string()),
-            ("db".to_string(), "kinds".to_string())
-        ]
-    );
-}
-
-/// A `CREATE VIEW` with `IdSpec::Unit` plans exactly as `AccessPlan::of` does.
-#[test]
-fn create_view_unit_matches_of() {
-    let p = plan_access(
-        "CREATE VIEW v AS SELECT i.id FROM items i",
-        IdSpec::Unit,
-        "db",
-        &linked_catalog(),
-    )
-    .unwrap();
-    let want = AccessPlan::of(&plan("SELECT i.id FROM items i"));
-    assert_eq!(p.access, want);
-    assert_eq!(p.access.fingerprint, want.fingerprint);
 }

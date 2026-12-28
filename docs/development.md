@@ -224,6 +224,15 @@ line naming what was ignored (`src/config.rs`).
 * `LAZYVIEW_TEST_GLOBAL_SQL_MODE=1` enables the regression test that changes the servers' GLOBAL
   `sql_mode` (`tests/regressions.rs`, ANSI quotes); same rule: no other suite on the same servers
   at the same time.
+* `LAZYVIEW_TEST_GLOBAL_REQUIRE_PK=1` enables the key-rule regressions in
+  `tests/regressions/keys.rs`: `reg_required_primary_key_server_key_or_one_refusal`,
+  `reg_gipk_name_collision_is_one_server_refusal`, and
+  `reg_existing_keyless_table_is_refused_without_rebuild`. These scenarios may change GLOBAL
+  `sql_require_primary_key`, `innodb_force_primary_key`, and `sql_generate_invisible_primary_key`;
+  the first also creates and drops two temporary engine accounts.
+  Same rule: no other suite on the same servers at the same time. CI sets the opt-in on the
+  integration step, which runs one test binary at a time
+  ([`ci.yml`](../.github/workflows/ci.yml)).
 * `LAZYVIEW_TEST_GLOBAL_BINLOG_COMPRESS=1` enables `lifecycle_refuses_log_bin_compress`, which
   turns MariaDB's GLOBAL `log_bin_compress` on for a moment; same rule (CI sets it). Compressed
   events other sessions write meanwhile would stop every engine reading them.
