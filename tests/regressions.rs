@@ -137,6 +137,7 @@ async fn probe(
         declared_unique: Vec::new(),
         unique_proof: Default::default(),
         decl_pk: None,
+        union: None,
     })
 }
 

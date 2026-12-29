@@ -988,7 +988,23 @@ async fn position_round_trip(client: &Client, schema: &str) -> Result<()> {
         .parse_cursor(&canonical)
         .context("the canonical text is a cursor")?;
     let epoch = u64::try_from(EPOCH)?;
-    let saved = meta::save_position(arm(client, schema), INSTANCE, &cursor, epoch).await?;
+    // Failover finding E: the save also reports where this server's WAL stood once it was
+    // committed (the read-back's `pg_current_wal_lsn()`), which is past a position read before it,
+    // since the save is itself WAL. The engine holds the slot's ack until the stream reads that far.
+    let before: String = client
+        .query_one("SELECT pg_catalog.pg_current_wal_lsn()::text", &[])
+        .await?
+        .try_get(0)?;
+    let before = lazyview::pgsrc::slot::parse_cursor(&before)?;
+    let (saved, wal) =
+        meta::save_position_at(arm(client, schema), INSTANCE, &cursor, epoch).await?;
+    let wal = wal.context("a PostgreSQL store's save reports its WAL position")?;
+    ensure!(
+        wal > before,
+        "the save reported WAL position {} — not past {}, read before the save",
+        cursor_text(wal),
+        cursor_text(before)
+    );
     let loaded = meta::load_position(arm(client, schema), INSTANCE, Flavor::Postgres).await?;
     ensure!(
         saved == cursor && loaded.as_ref() == Some(&cursor),
