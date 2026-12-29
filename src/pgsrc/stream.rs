@@ -75,6 +75,7 @@ use bytes::Bytes;
 use tracing::{info, warn};
 
 use super::ddl_check::{DdlCheck, Verdict};
+use super::fence::ERROR_LINKS;
 use super::relation::{RelationMaps, RowAnswer};
 use super::slot::{Crossing, KeepSize, Slot};
 use super::transport::{Event, Options, Pending, ReplicationStream};
@@ -597,6 +598,50 @@ pub fn resume_stop(e: &anyhow::Error) -> Option<&ResumeStop> {
     e.chain().find_map(|c| c.downcast_ref::<ResumeStop>())
 }
 
+/// A stream start that reached a node still in recovery ([`PgReader::admit`]): a standby, or a
+/// failover address that moved before the promote finished. This is a wait, not a stop. The same
+/// start asks again once the endpoint reaches a primary, so it is not a [`ResumeStop`], and the
+/// connect retry of [`crate::supervisor::is_overload`] repeats it. Nothing was read, created or
+/// judged: no slot row on a standby is evidence about the primary's slot (a synced copy cannot
+/// stream while the node is in recovery), and a failover slot cannot be created on one.
+#[derive(Debug)]
+pub struct InRecovery {
+    /// The node, as it may be printed ([`crate::config::safe_dsn`]).
+    pub node: String,
+}
+
+impl std::fmt::Display for InRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the PostgreSQL source {} is in recovery (pg_is_in_recovery() is true): it is a \
+             standby, or the address has not reached the promoted node yet. lazyview reads only \
+             from a primary, so it does not open the stream here and changes nothing on this node; \
+             it retries the connect. The operator's play: point the source DSN at the primary",
+            self.node
+        )
+    }
+}
+
+impl std::error::Error for InRecovery {}
+
+/// The in-recovery wait in `e`'s chain, if the node was a standby.
+///
+/// Cost: one bounded `chain().take(ERROR_LINKS)` pass, at most [`ERROR_LINKS`] links and
+/// O(min(D, ERROR_LINKS)), where D is the error's context depth. `PgReader::admit` constructs
+/// `InRecovery` directly with no source, and `pg_admit`'s retry passes it through without adding
+/// context; fixed connect/reconnect wrappers add only their own fixed layers, never rows, chunks
+/// or events. The walk and downcast allocate nothing and issue no SQL. `is_overload` calls this
+/// only on a failed retry/write-op try, never per event or per successful row.
+pub fn in_recovery(e: &anyhow::Error) -> Option<&InRecovery> {
+    e.chain()
+        .take(ERROR_LINKS)
+        .find_map(|c| c.downcast_ref::<InRecovery>())
+}
+
+/// The one recovery read of a stream start ([`PgReader::admit`]).
+const IN_RECOVERY_SQL: &str = "SELECT pg_catalog.pg_is_in_recovery()";
+
 /// The two saved-cursor gates as one answer, apart from the sessions that read their facts (#57,
 /// E3c). [`PgReader::admit`] asks it once its reads are in, and every other question the engine has
 /// about the saved cursor (a start, a running reconnect's stop, whether the cursor is gone) is meant
@@ -714,6 +759,7 @@ impl PgReader {
     /// [`PgReader::connect`] up to `START_REPLICATION`: the slot (made only for
     /// [`ResumeFrom::FirstStream`]), the walsender session and both gates. A start that stops here
     /// never became the slot's active session, so dropping the answer leaves the slot as it was.
+    /// A node in recovery answers [`InRecovery`] before the slot is read or made.
     pub async fn admit(cfg: &Config<'_>) -> Result<Admitted> {
         // The target's own connect: one definition of what a PostgreSQL session's TLS means in this
         // crate (`crate::tls` is the one client-config builder), and the same session settings;
@@ -734,6 +780,20 @@ impl PgReader {
             .execute(&statement_timeout, &[])
             .await
             .context("bounding the PostgreSQL source catalog statements")?;
+        // 0. A node in recovery is waited for, before any slot is read or made. One statement per
+        //    stream start, on the session opened above.
+        let in_recovery: bool = conn
+            .client
+            .query_one(IN_RECOVERY_SQL, &[])
+            .await
+            .context("asking the PostgreSQL source whether it is in recovery")?
+            .try_get(0)
+            .context("pg_is_in_recovery() (bool)")?;
+        if in_recovery {
+            return Err(anyhow::Error::new(InRecovery {
+                node: crate::config::safe_dsn(cfg.dsn),
+            }));
+        }
         let slot = Slot::for_instance(conn.client, cfg.instance_id);
         // 1. What the server has under this instance's name. The two arms differ in exactly one
         //    thing: [`ResumeFrom::FirstStream`] may make the slot, [`ResumeFrom::Saved`] may not.
@@ -1267,6 +1327,15 @@ impl PgReader {
             self.acknowledge(saved);
         }
         Ok(flushed)
+    }
+
+    /// How far this stream has read the server's WAL: the highest `wal_end` the walsender session
+    /// heard (`XLogData` and `KeepAlive` both carry it), `0` before the first. One relaxed load.
+    /// Under a guarded failover slot every position the server sends is already on the standby, so
+    /// this is what the engine's flush compares a status save's own WAL position with before the
+    /// slot may be acked past that save ([`super::ack`]).
+    pub fn server_wal_end(&self) -> u64 {
+        self.stream.server_wal_end()
     }
 
     /// What this instance's slot looks like from here, measured once per flush (PR S2i): the two

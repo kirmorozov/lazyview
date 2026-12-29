@@ -394,6 +394,7 @@ pub(super) mod tests {
             declared_unique: Vec::new(),
             unique_proof: Default::default(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -405,7 +406,7 @@ pub(super) mod tests {
             layout: layout(),
             name: plan.name.clone(),
             targets: vec!["t1".to_string()],
-            dirty: ViewDirty::for_aliases(plan.aliases.len()),
+            dirty: ViewDirty::for_plan(plan),
             frozen,
             since,
             lag: BTreeMap::new(),
@@ -428,7 +429,7 @@ pub(super) mod tests {
             plan: plan.clone(),
             name: plan.name.clone(),
             targets: vec!["t1".to_string()],
-            dirty: ViewDirty::for_aliases(plan.aliases.len()),
+            dirty: ViewDirty::for_plan(plan),
             generation: 1,
             task: idle_task().into(),
             done: None,

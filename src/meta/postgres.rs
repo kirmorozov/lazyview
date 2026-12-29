@@ -245,9 +245,21 @@ pub(crate) fn save_position_sql(schema: &str) -> String {
 /// server says it returned, and asking for another width there is a panic in the service
 /// rather than an error (which is how the servers answered the first run of
 /// `tests/pgsrc_meta_ddl.rs` — the statement, and with it every position save, was dead).
+///
+/// The third column is where this server's WAL stands once the save is committed (failover finding
+/// E): `pg_current_wal_lsn()` read here, by the statement that already follows the `UPDATE`, costs
+/// no round trip of its own, and it is read AFTER the commit — the `UPDATE` ran in its own implicit
+/// transaction, which ended before this statement began. A `RETURNING` on the `UPDATE` would be
+/// evaluated before the commit record exists, so the reader passing it would say nothing about the
+/// save. With `synchronous_commit` on (the default; any value but `off` flushes locally) the commit
+/// is written by the time the `UPDATE` returns, so this position is at or past the save's commit
+/// record. When the meta store is the source cluster, a stream that has read up to it has read the
+/// save, and the engine holds the slot's ack of the saved position until then
+/// ([`crate::pgsrc::ack`]).
 pub(crate) fn saved_position_sql(schema: &str) -> String {
     format!(
-        "SELECT pg_catalog.octet_length(\"binlog_cursor\")::pg_catalog.int8, \"epoch\" \
+        "SELECT pg_catalog.octet_length(\"binlog_cursor\")::pg_catalog.int8, \"epoch\", \
+         pg_catalog.pg_current_wal_lsn()::pg_catalog.text \
          FROM {} WHERE \"instance_id\" = $1",
         qname(schema, STATUS)
     )
@@ -897,6 +909,7 @@ pub async fn load_position(
 /// the 63-byte database name, the numeric system identifier and the LSN), so no width bound is
 /// enforced here. `epoch` is `i64`: the row's `BIGINT` (a takeover counter, never near the sign
 /// bit), where the MySQL arm keeps the engine's `u64`.
+///
 pub async fn save_position(
     client: &Client,
     schema: &str,
@@ -904,6 +917,21 @@ pub async fn save_position(
     text: &str,
     epoch: i64,
 ) -> Result<String> {
+    Ok(save_position_at(client, schema, instance, text, epoch)
+        .await?
+        .0)
+}
+
+/// [`save_position`], and this server's WAL position once the save is committed (the read-back's
+/// third column, [`saved_position_sql`]): what the engine's slot ack waits for when this store is
+/// the source cluster ([`crate::pgsrc::ack`]).
+pub async fn save_position_at(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+    text: &str,
+    epoch: i64,
+) -> Result<(String, u64)> {
     let at = Flavor::Postgres.parse_cursor(text).with_context(|| {
         format!(
             "the position a PostgreSQL source saves must be an LSN (`0/1C298628`), its `[g=…]` \
@@ -939,7 +967,11 @@ pub async fn save_position(
             qname(schema, STATUS)
         );
     }
-    Ok(canonical)
+    let wal = field::<Option<String>>(&row, 2, "pg_current_wal_lsn()")?
+        .context("pg_current_wal_lsn() answered NULL after the position save")?;
+    let wal = crate::pgsrc::slot::parse_cursor(&wal)
+        .context("the server's WAL position after the position save")?;
+    Ok((canonical, wal))
 }
 
 /// Marks the listed `targets` of one definition as served up to `served`, under the same guards as
@@ -1519,6 +1551,17 @@ mod tests {
         assert!(
             sql.contains("WHERE \"instance_id\" = $1"),
             "one row, by its key: {sql}"
+        );
+        // Failover finding E: the server's WAL position comes from the read-back, the statement
+        // that runs after the `UPDATE` committed, never from a `RETURNING` on the `UPDATE` (which
+        // the server evaluates before the commit record exists).
+        assert!(
+            sql.contains("pg_catalog.pg_current_wal_lsn()::pg_catalog.text"),
+            "the read-back reports where the WAL stands after the save: {sql}"
+        );
+        assert!(
+            !save_position_sql("app").contains("RETURNING"),
+            "the save's WAL position is read after its commit, not before it"
         );
     }
 

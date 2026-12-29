@@ -474,6 +474,29 @@ fn join_syntax_normalized() {
     );
 }
 
+fn neutral_union_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    let mut cat = wide_catalog();
+    cat.extend([
+        table(
+            "items",
+            &[
+                ("id", "int"),
+                ("entity_id", "int"),
+                ("state", "varchar"),
+                ("amount", "decimal"),
+                ("name", "varchar"),
+            ],
+            &[0],
+        ),
+        table(
+            "entities",
+            &[("id", "int"), ("name", "varchar"), ("grp", "int")],
+            &[0],
+        ),
+    ]);
+    cat
+}
+
 /// UNION ALL: one plan per branch (names from the first branch); any other set operation is
 /// not split.
 #[test]
@@ -484,13 +507,13 @@ fn union_all_branch_plans() {
     };
     let go = |sql: &str| {
         let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
-        super::analyze(&d, "db", &wide_catalog(), &opts).unwrap()
+        super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap()
     };
     let super::Outcome::Branches(b) = go(
-        "WITH paid AS (SELECT id, customer_id FROM orders WHERE status = 'paid') \
-         SELECT id, customer_id AS who, 'o' AS src FROM paid \
-         UNION ALL SELECT o.id, c.id, 'c' FROM orders o JOIN customers c ON c.id = o.customer_id \
-         UNION ALL (SELECT customer_id, COUNT(*), 'g' FROM orders GROUP BY customer_id)",
+        "WITH active_rows AS (SELECT id, entity_id FROM items WHERE state = 'active') \
+         SELECT id, entity_id AS who, 'i' AS src FROM active_rows \
+         UNION ALL SELECT i.id, e.id, 'e' FROM items i JOIN entities e ON e.id = i.entity_id \
+         UNION ALL (SELECT entity_id, COUNT(*), 'g' FROM items GROUP BY entity_id)",
     ) else {
         panic!("expected branch plans")
     };
@@ -501,12 +524,264 @@ fn union_all_branch_plans() {
     );
     assert_eq!(
         b.plans[1].clauses().projection,
-        ["`o`.id AS `id`", "`c`.id AS `who`", "'c' AS `src`"]
+        ["`i`.id AS `id`", "`e`.id AS `who`", "'e' AS `src`"]
     );
     assert!(b.probe_sql.contains("UNION ALL"), "{}", b.probe_sql);
     // Not a UNION ALL chain: planned as before.
     assert!(matches!(
-        go("SELECT id FROM orders UNION SELECT id FROM customers"),
+        go("SELECT id FROM items UNION SELECT id FROM entities"),
+        super::Outcome::Plan(ViewPlan {
+            mode: Mode::Full(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn union_all_equivalent_formulations_keep_branch_semantics() {
+    let opts = super::Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let branches = |sql: &str| {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        let super::Outcome::Branches(b) =
+            super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap()
+        else {
+            panic!("expected branch plans for {sql}")
+        };
+        b
+    };
+    let modes =
+        |b: &crate::analyzer::Branches| b.plans.iter().map(|p| p.mode.clone()).collect::<Vec<_>>();
+    let base = branches(
+        "SELECT i.id, i.entity_id FROM items i WHERE i.state = 'active' \
+         UNION ALL SELECT e.id AS id, e.id AS entity_id FROM entities e GROUP BY e.id",
+    );
+    for sql in [
+        // The CTE is inlined independently in each branch.
+        "WITH active_rows AS (SELECT id, entity_id FROM items WHERE state = 'active') \
+         SELECT id, entity_id FROM active_rows \
+         UNION ALL SELECT e.id AS id, e.id AS entity_id FROM entities e GROUP BY e.id",
+        // Alias renaming changes names, not the branch plans or their source tables.
+        "SELECT x.id AS renamed_id, x.entity_id AS renamed_entity FROM items x \
+         WHERE x.state = 'active' \
+         UNION ALL SELECT y.id AS renamed_id, y.id AS renamed_entity FROM entities y \
+         GROUP BY y.id",
+    ] {
+        let b = branches(sql);
+        assert_eq!(modes(&b), modes(&base), "{sql}");
+        assert_eq!(b.plans.len(), base.plans.len(), "{sql}");
+        for (actual, expected) in b.plans.iter().zip(&base.plans) {
+            let mut actual_tables = actual.tables.clone();
+            let mut expected_tables = expected.tables.clone();
+            actual_tables.sort();
+            expected_tables.sort();
+            assert_eq!(actual_tables, expected_tables, "{sql}");
+        }
+    }
+
+    // Join order, ON versus WHERE, and comma joins are equivalent branch formulations too.
+    let join = branches(
+        "SELECT i.id AS item_id, e.id AS entity_id FROM items i JOIN entities e ON e.id = i.entity_id \
+         UNION ALL SELECT i.id AS item_id, e.id AS entity_id FROM items i JOIN entities e ON e.id = i.entity_id",
+    );
+    for sql in [
+        "SELECT e.id AS entity_id, i.id AS item_id FROM entities e JOIN items i ON i.entity_id = e.id \
+         UNION ALL SELECT e.id AS entity_id, i.id AS item_id FROM entities e JOIN items i ON i.entity_id = e.id",
+        "SELECT i.id AS item_id, e.id AS entity_id FROM items i, entities e WHERE e.id = i.entity_id \
+         UNION ALL SELECT i.id AS item_id, e.id AS entity_id FROM items i, entities e WHERE e.id = i.entity_id",
+    ] {
+        let b = branches(sql);
+        assert_eq!(b.plans.len(), join.plans.len(), "{sql}");
+        assert!(b.plans.iter().all(|p| p.mode == Mode::Spj), "{sql}");
+    }
+
+    // A derived table either retains the same branch semantics after inlining or is refused for
+    // the same derived-table reason when its alias is renamed.
+    for sql in [
+        "SELECT d.id, d.entity_id FROM (SELECT id, entity_id FROM items \
+         WHERE state = 'active') d UNION ALL SELECT e.id AS id, e.id AS entity_id \
+         FROM entities e GROUP BY e.id",
+        "SELECT x.id, x.entity_id FROM (SELECT id, entity_id FROM items \
+         WHERE state = 'active') x UNION ALL SELECT e.id AS id, e.id AS entity_id \
+         FROM entities e GROUP BY e.id",
+    ] {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        match super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap() {
+            super::Outcome::Branches(b) => {
+                assert_eq!(modes(&b), modes(&base), "{sql}");
+                assert_eq!(b.plans.len(), base.plans.len(), "{sql}");
+            }
+            super::Outcome::Plan(p) => {
+                assert!(
+                    matches!(&p.mode, Mode::Full(reason) if reason.to_ascii_lowercase().contains("derived")),
+                    "{sql}: {}",
+                    p.mode
+                );
+            }
+            _ => panic!("unexpected derived-table outcome for {sql}"),
+        }
+    }
+}
+
+/// The branch planner does not depend on a particular key shape or integer representation.
+/// Equivalent formulations have the same execution shape; near misses that omit one part of a
+/// composite target key are treated the same way as one another.
+#[test]
+fn union_all_equivalent_key_shapes_and_integer_widths() {
+    use crate::catalog::{test_catalog::typed, Column};
+
+    let mut cat = wide_catalog();
+    let (key, pair) = typed(
+        "pair",
+        vec![
+            Column::simple("a", "int"),
+            Column::simple("b", "int"),
+            Column::simple("v", "int"),
+        ],
+        &[0, 1],
+    );
+    cat.insert(key, pair);
+    for (name, data_type, column_type) in [
+        ("signed_entity", "int", "int"),
+        ("unsigned_entity", "bigint", "bigint unsigned"),
+        ("small_entity", "smallint", "smallint"),
+        ("big_entity", "bigint", "bigint"),
+    ] {
+        let (key, table) = typed(
+            name,
+            vec![
+                Column::new("id", data_type, column_type, None, None, None, false),
+                Column::simple("v", "int"),
+            ],
+            &[0],
+        );
+        cat.insert(key, table);
+    }
+
+    let opts = super::Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let kind = |mode: &Mode| match mode {
+        Mode::Spj => "spj",
+        Mode::Grouped => "grouped",
+        Mode::Global => "global",
+        Mode::Full(_) => "full",
+    };
+    let shape = |sql: &str| {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        match super::analyze(&d, "db", &cat, &opts).unwrap() {
+            super::Outcome::Branches(b) => b
+                .plans
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}:{}:{}",
+                        kind(&p.mode),
+                        p.rows_identified(),
+                        p.unit_exprs.len()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+            super::Outcome::Plan(p) => format!(
+                "plan:{}:{}:{}",
+                kind(&p.mode),
+                p.rows_identified(),
+                p.unit_exprs.len()
+            ),
+            super::Outcome::NeedsInternal(_) => "internal".to_string(),
+        }
+    };
+    let same = |plain: &str, formulation: &str| {
+        assert_eq!(shape(plain), shape(formulation), "{formulation}");
+    };
+
+    // Composite target ids, including a branch that omits one component of that id.
+    same(
+        "SELECT a, b FROM pair UNION ALL SELECT a, b FROM pair",
+        "SELECT b AS b, a AS a FROM pair UNION ALL SELECT b AS b, a AS a FROM pair",
+    );
+    same(
+        "SELECT a FROM pair UNION ALL SELECT a FROM pair",
+        "SELECT b FROM pair UNION ALL SELECT b FROM pair",
+    );
+    // One branch keeps its table's id and the other omits it: the qualified and aliased spelling
+    // of the same two branches plans each branch the same way.
+    same(
+        "SELECT id AS k, v FROM signed_entity UNION ALL SELECT v AS k, v FROM signed_entity",
+        "SELECT e.id AS k, e.v AS v FROM signed_entity AS e \
+         UNION ALL SELECT e.v AS k, e.v AS v FROM signed_entity e",
+    );
+
+    // An expression group key is treated like the same key written through its alias; the plain
+    // column form has the same planning shape as its aliased form.
+    same(
+        "SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY a + 0 \
+         UNION ALL SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY a + 0",
+        "SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY k \
+         UNION ALL SELECT a + 0 AS k, COUNT(*) FROM pair GROUP BY k",
+    );
+    same(
+        "SELECT a AS k, COUNT(*) FROM pair GROUP BY a \
+         UNION ALL SELECT a AS k, COUNT(*) FROM pair GROUP BY a",
+        "SELECT a AS k, COUNT(*) FROM pair GROUP BY k \
+         UNION ALL SELECT a AS k, COUNT(*) FROM pair GROUP BY k",
+    );
+
+    // Signed, unsigned and different-width integer keys across branches do not change the
+    // branch planner's execution shape.
+    same(
+        "SELECT id AS k FROM signed_entity UNION ALL SELECT id AS k FROM signed_entity \
+         UNION ALL SELECT id AS k FROM signed_entity UNION ALL SELECT id AS k FROM signed_entity",
+        "SELECT id AS k FROM signed_entity UNION ALL SELECT id AS k FROM unsigned_entity \
+         UNION ALL SELECT id AS k FROM small_entity UNION ALL SELECT id AS k FROM big_entity",
+    );
+}
+
+#[test]
+fn union_all_keeps_a_deterministic_full_branch() {
+    let opts = super::Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let d = parse_definition(
+        "CREATE VIEW v AS SELECT entity_id, COUNT(*) FROM items GROUP BY entity_id \
+         UNION ALL SELECT entity_id, COUNT(*) FROM items GROUP BY entity_id WITH ROLLUP",
+    )
+    .unwrap();
+    let super::Outcome::Branches(b) =
+        super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap()
+    else {
+        panic!("expected branch plans, including a deterministic Full branch")
+    };
+    assert_eq!(b.plans.len(), 2);
+    assert!(matches!(b.plans[0].mode, Mode::Grouped));
+    assert!(matches!(
+        &b.plans[1].mode,
+        Mode::Full(reason) if reason.contains("ROLLUP")
+    ));
+    assert!(!b.plans[1]
+        .full_select
+        .as_deref()
+        .unwrap_or_default()
+        .contains("UNION ALL"));
+}
+
+#[test]
+fn union_all_does_not_make_a_nondeterministic_branch_incremental() {
+    let opts = super::Options {
+        branch_plans: true,
+        ..Default::default()
+    };
+    let d = parse_definition(
+        "CREATE VIEW v AS SELECT id FROM items UNION ALL SELECT RAND() AS id FROM entities",
+    )
+    .unwrap();
+    assert!(matches!(
+        super::analyze(&d, "db", &neutral_union_catalog(), &opts).unwrap(),
         super::Outcome::Plan(ViewPlan {
             mode: Mode::Full(_),
             ..
