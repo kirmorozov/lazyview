@@ -1097,8 +1097,8 @@ pub(super) fn floor_pins_of<'a>(
                 // A routine full-mode rebuild has no separate `building_floor` pin. Keep its
                 // live buffer in the engine floor while such a build exists, or the reported
                 // position can pass the change before the shadow build and swap have finished.
-                let engine = !engine_floor_skips(l)
-                    || (s.next.is_some() && building_floor(s).is_none());
+                let engine =
+                    !engine_floor_skips(l) || (s.next.is_some() && building_floor(s).is_none());
                 visit(
                     FloorPin::LiveSince { def_id: s.def_id },
                     Cow::Borrowed(p),
