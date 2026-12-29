@@ -1694,7 +1694,12 @@ mod tests {
             !hop_chain_tables(&one).is_empty(),
             "the branch's statement alone keeps hop answers"
         );
-        let union = crate::dedup::testkit::plan(&format!("{HOP_VIEW} UNION ALL {HOP_VIEW}"));
+        // The engine's planner (`analyze::plan`) is the one that gives a UNION ALL branch plans.
+        let def = crate::analyze::parse_definition(&format!(
+            "CREATE VIEW v AS {HOP_VIEW} UNION ALL {HOP_VIEW}"
+        ))
+        .unwrap();
+        let union = crate::analyze::plan(&def, "db", &crate::dedup::testkit::catalog()).unwrap();
         let branches = union
             .branches
             .as_ref()
