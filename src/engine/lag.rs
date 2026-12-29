@@ -884,7 +884,11 @@ pub(super) fn owe_excluded_target(
 ///
 /// The buffer is read only for what kind of debt it is: owed nothing, known units, a whole view a
 /// cursor can sweep (`bounded_all`), or a debt that is neither (`unknown`), which waits for an
-/// explicit definition/schema change or operator rebuild with its floor (`since`) held.
+/// explicit definition/schema change or operator rebuild with its floor (`since`) held. An empty
+/// buffer is the first kind, known units with none in them yet, never `unknown`: it is what every
+/// failed swap of a rebuild meets (the round before the swap wrote the buffer), and an `unknown`
+/// entry is never retried (`lag_due`), so the target kept every key handed to it and never wrote
+/// one (chaos `chaos_tgt_blackhole_mid_swap_incremental` on #1086).
 ///
 /// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
 /// one target, or the lag retry that reports it down), never per binlog event and never per
@@ -913,12 +917,11 @@ pub(super) fn seed_down_target(
         && d.marks.is_empty()
         && d.holds.is_empty()
         && d.name_pending.is_empty());
-    let units = !(d.units.is_empty() && d.partial.iter().all(UnitSet::is_empty));
-    let empty = !units && !unresolved && !d.all && !d.rebuild;
-    let traceable = !empty && !unresolved && !d.all && !d.rebuild;
+    // Known units, none at all included: the keys reach the entry by the round that writes them.
+    let traceable = !unresolved && !d.all && !d.rebuild;
     let bounded_all = d.all && !d.rebuild && sweepable;
     let unknown = d.rebuild || (!traceable && !bounded_all);
-    let whole = !empty && (d.rebuild || d.all || !traceable);
+    let whole = !traceable;
     let since = l.since.clone().unwrap_or_else(|| boundary.clone());
     l.lag.insert(
         t.to_string(),
