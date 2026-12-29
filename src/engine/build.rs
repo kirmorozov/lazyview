@@ -119,6 +119,11 @@ impl Engine {
         kind: BuildKind,
         mut reasons: RebuildReasons,
     ) {
+        // A panicking view has no automatic build to start. An explicit definition change or
+        // operator rebuild clears the halt before this function is reached.
+        if self.panic_halted(idx) {
+            return;
+        }
         let replacing = matches!(kind, BuildKind::Replace);
         let build_kind = match &kind {
             BuildKind::Replace => "replace",
@@ -375,16 +380,12 @@ impl Engine {
         // Building again: views waiting for this one no longer show its error.
         let unblocked =
             self.slots[idx].error.take().is_some() | self.slots[idx].blocked.take().is_some();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        if plan.branches.is_none() && plan.cascades.iter().any(|c| c.map.is_some()) {
+            dirty.cache = cascade::Cache::seeding();
+        }
         self.slots[idx].next = Some(Next {
-            dirty: ViewDirty {
-                images: vec![KeySet::default(); plan.aliases.len()],
-                cache: if plan.cascades.iter().any(|c| c.map.is_some()) {
-                    cascade::Cache::seeding()
-                } else {
-                    cascade::Cache::default()
-                },
-                ..Default::default()
-            },
+            dirty,
             plan,
             name,
             targets,
@@ -513,7 +514,8 @@ impl Engine {
         // replaces the target in place instead of holding it: a held equal-shape replace leaves
         // `on_core` false and executor (b) takes the view over with a rebuild.
         if !self.in_txn && self.on_core(id) {
-            self.flush_dedup().await;
+            // One heap future for the whole due-job loop, not one Box per job.
+            on_heap(|| self.flush_dedup()).await;
         }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
@@ -1096,7 +1098,7 @@ impl Engine {
                     let e = anyhow!(
                         "the catch-up of the changes buffered during the build reported nothing"
                     );
-                    self.next_failed(i, n, e).await;
+                    on_heap(|| self.next_failed(i, n, e)).await;
                     return;
                 }
             };
@@ -1135,7 +1137,7 @@ impl Engine {
                 }
                 n.dirty.merge(rest);
                 lower_since(&mut n.since, rest_since);
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
             let was_live_same_plan = self.slots[i]
@@ -1148,17 +1150,19 @@ impl Engine {
             n.recent = std::mem::take(&mut b.recent);
             // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
             // replaces it.
-            self.finish_serving(
-                i,
-                n,
-                layout,
-                rest,
-                rest_since,
-                first_err,
-                was_live_same_plan,
-                false,
-                true,
-            )
+            on_heap(|| {
+                self.finish_serving(
+                    i,
+                    n,
+                    layout,
+                    rest,
+                    rest_since,
+                    first_err,
+                    was_live_same_plan,
+                    false,
+                    true,
+                )
+            })
             .await;
             return;
         }
@@ -1179,7 +1183,7 @@ impl Engine {
             // above, and no version is ever left waiting for two reports at once.
             Ok(b) => b,
             Err(e) => {
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
         };
@@ -1251,7 +1255,7 @@ impl Engine {
         }
         if n.targets.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to build on"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         let was_live_same_plan = self.slots[i]
@@ -1274,7 +1278,7 @@ impl Engine {
         let catch_up = !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty();
         if catch_up {
             let pending: Vec<String> = n.targets.clone();
-            if self.sup.is_some() {
+            if self.sup.is_some() && n.plan.branches.is_none() {
                 // N-03 (review work list #9): the apply goes to a task of its own, the way the
                 // build and the swap already did. It owns the buffer, the lookback and the
                 // layout, dials its own source and target sessions, and reports on the build
@@ -1343,23 +1347,27 @@ impl Engine {
                     }
                     n.dirty.merge(dirty);
                     n.since = since;
-                    self.next_failed(i, n, e.context("applying changes buffered during build"))
-                        .await;
+                    on_heap(|| {
+                        self.next_failed(i, n, e.context("applying changes buffered during build"))
+                    })
+                    .await;
                     return;
                 }
             }
         }
-        self.finish_serving(
-            i,
-            n,
-            layout,
-            dirty,
-            since,
-            first_err,
-            was_live_same_plan,
-            full_again,
-            catch_up,
-        )
+        on_heap(|| {
+            self.finish_serving(
+                i,
+                n,
+                layout,
+                dirty,
+                since,
+                first_err,
+                was_live_same_plan,
+                full_again,
+                catch_up,
+            )
+        })
         .await;
     }
 
@@ -1633,7 +1641,7 @@ impl Engine {
         drop(build_writes);
         if n.swapped.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         // A swap put a NEW table where the old one's indexes stood, so whatever the engine remembers
@@ -2019,6 +2027,9 @@ impl Engine {
     ///
     /// Cost (guard R3): one call per due whole-view entry per backoff period, nothing per event.
     pub(super) async fn lag_build(&mut self, i: usize, t: &str) {
+        if self.panic_halted(i) {
+            return;
+        }
         let (name, plan) = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
             Some(l) => (l.name.clone(), l.plan.clone()),
             None => return,
@@ -2508,6 +2519,8 @@ pub(super) async fn swap_task(
         // engine", which the next rebuild tries again — and the report this task owes still goes
         // out for the rest. A panic that unwound the task instead would leave the version waiting
         // for a report that never comes.
+        // Cost: one catch_unwind and one Box::pin per target rename, bounded by this build's target
+        // list and the target connect/answer and lock-wait bounds, never by binlog events.
         let r = view_op(
             "swap",
             Box::pin(async {
@@ -2578,6 +2591,12 @@ pub(super) async fn swap_task(
                 let e = e.context(format!(
                     "swapping the shadow table on target {t}: no answer"
                 ));
+                failed.push((t, e));
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // Keep the typed panic in the report so a wholly failed swap reaches the halt
+                // funnel instead of becoming a generic 'no target to swap in' error.
+                warn!(view = %name, target = %t, "swap panicked: {e:#}");
                 failed.push((t, e));
             }
             Err(e) => debug!(view = %name, target = %t, "swap left to the engine: {e:#}"),
@@ -2695,11 +2714,16 @@ pub(super) async fn prepare_target(
 /// cascade after this read is in the binlog this version replays, so none falls between the
 /// two reads. Plain reads, no transaction: the caller reads the binlog position AFTER the seed,
 /// so the gap window covers every change the seed may have seen (replay re-derives the rest).
-pub(super) async fn seed_cache(
+pub async fn seed_cache(
     conn: &mut Conn,
     plan: &ViewPlan,
     skipped: &mut Vec<bool>,
 ) -> Result<cascade::Cache> {
+    if plan.branches.is_some() {
+        // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+        // cache shared by differently shaped branch plans.
+        return Ok(cascade::Cache::default());
+    }
     let mut cache = cascade::Cache::default();
     // The byte budget (R-01, budget PR M4): the seed read keeps rows only while they fit it,
     // cumulatively over the routes, so a build of a view over a huge child table cannot fill
@@ -2917,8 +2941,11 @@ pub(super) async fn build_task(
     // the existing backoff. Without it the panic only kills the task: the version is left without a
     // report, and the round that finds its task over without one has to notice it twice
     // ([`Engine::lost_build_report`]) before the view is rebuilt, with no message anywhere to say
-    // what died. The box is what makes the future `Unpin` for `catch_unwind`; the frame this task
+    // what died. The box keeps this large task future off the caller's stack; the frame this task
     // has of its own is already the reason the op is off the binlog loop.
+    // Cost: one catch_unwind and one Box::pin per build task, never per source/target chunk. The
+    // build semaphore bounds concurrent builds; the configured chunk and target-list bounds bound
+    // the work inside this one invocation.
     let result = view_op(
         "build",
         Box::pin(async {
@@ -3067,13 +3094,19 @@ pub(super) async fn build_task(
             }
         }
         let mut seed_gap = Vec::new();
-        let cache = on_source(
-            &src_peer,
-            every,
-            m,
-            seed_cache(&mut src, &plan, &mut seed_gap),
-        )
-        .await?;
+        let cache = if plan.branches.is_some() {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+            // cache shared by differently shaped branch plans.
+            cascade::Cache::default()
+        } else {
+            on_source(
+                &src_peer,
+                every,
+                m,
+                seed_cache(&mut src, &plan, &mut seed_gap),
+            )
+            .await?
+        };
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -3114,18 +3147,34 @@ pub(super) async fn build_task(
                     kind: spec.kind,
                 });
             }
-            let filled = mv::fill(
-                &mut src,
-                &src_peer,
-                &layout,
-                &mut bt,
-                &name,
-                batch.0,
-                target_timeout,
-                &metrics,
-                &hold,
-            )
-            .await?;
+            let filled = if plan.branches.is_some() {
+                mv::fill_union(
+                    &mut src,
+                    &src_peer,
+                    &plan,
+                    &layout,
+                    &mut bt,
+                    &name,
+                    batch.0,
+                    target_timeout,
+                    &metrics,
+                    &hold,
+                )
+                .await?
+            } else {
+                mv::fill(
+                    &mut src,
+                    &src_peer,
+                    &layout,
+                    &mut bt,
+                    &name,
+                    batch.0,
+                    target_timeout,
+                    &metrics,
+                    &hold,
+                )
+                .await?
+            };
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
             // #278 (D6, owner 2026-12-01): the declared indexes are built on the filled shadow
@@ -3772,7 +3821,7 @@ pub(super) mod tests {
 
         let mut l = live(&p, false, Some(pos("binlog.000002", 7)));
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         l.take_back(owed, Some(at.clone()));
         assert_eq!(
             l.since,
@@ -3780,7 +3829,7 @@ pub(super) mod tests {
             "the version's older position stands: it is owed something even earlier"
         );
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         let mut l = live(&p, false, Some(at.clone()));
         l.take_back(owed, Some(pos("binlog.000001", 5)));
         assert_eq!(
@@ -3886,10 +3935,10 @@ pub(super) mod tests {
         // 5:500. The reader fed that change to BOTH versions — `rebuild_routes` gives a table's rows to
         // the live version and to the one in flight — which is the premise the abandonment leans on.
         let mut l = live(&p, false, Some(owed.clone()));
-        l.dirty.units.insert_int(7);
+        l.dirty.insert_unit_int(7);
         let mut n = next(&p, pos("binlog.000006", 600), Some(owed.clone()));
         n.generation = 41;
-        n.dirty.units.insert_int(7);
+        n.dirty.insert_unit_int(7);
         let mut slots = [slot(Some(l), Some(n))];
 
         // The source DDL's re-plan, as `replan_slot(freeze)` + `start_next` leave the slot: the live

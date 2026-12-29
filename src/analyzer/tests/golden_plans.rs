@@ -247,6 +247,21 @@ fn golden_catalog(dir: &Path) -> HashMap<TableRef, Arc<TableInfo>> {
     cat
 }
 
+/// The engine-facing planner is the behavior under comparison here. It exists on both sides of
+/// the base/head build: on the base it is the legacy analyzer wrapper, and on the head it enables
+/// UNION ALL branch plans. Keeping this call in the overlaid golden command lets the base build
+/// compile without importing the head-only `plan_engine` name.
+fn engine_plan_for(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    family: Family,
+) -> anyhow::Result<ViewPlan> {
+    let mut def = def.clone();
+    def.family = family;
+    crate::analyze::plan(&def, default_schema, tables)
+}
+
 /// One definition's block: `parse-error` / `plan-error`, or the `ViewPlan`
 /// Debug, the `AccessPlan` Display and the Full reason; on success the plan
 /// and the output column names as far as they can be named statically (the
@@ -258,7 +273,7 @@ fn dump(
 ) -> (String, Option<(ViewPlan, Vec<String>)>) {
     match parse_definition(def) {
         Err(e) => (format!("parse-error: {e:#}\n"), None),
-        Ok(d) => match plan_for(&d, "db", cat, family) {
+        Ok(d) => match engine_plan_for(&d, "db", cat, family) {
             Err(e) => (format!("plan-error: {e:#}\n"), None),
             Ok(p) => {
                 let mut s = String::new();

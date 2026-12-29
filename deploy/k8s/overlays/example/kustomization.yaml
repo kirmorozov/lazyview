@@ -20,8 +20,8 @@ components:
   # add prometheus-thresholds.yaml to the `patches:` below when you enable this):
   # - ../../components/prometheus
 
-# `edge` is the latest build of main. After the first release (git tag v0.1.0) use
-# `newTag: 0.1.0`, or pin an exact build: `newTag: sha-1234567` or `digest: sha256:…`.
+# `edge` is the latest build of main. Use `newTag: 0.2.0` for the published release, or pin
+# an exact build: `newTag: sha-1234567` or `digest: sha256:…`.
 images:
   - name: ghcr.io/kirmorozov/lazyview
     newTag: edge

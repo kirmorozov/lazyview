@@ -1824,7 +1824,7 @@ jobs:
     # The golden plan-equivalence check (PR0): the plans are GENERATED, never committed (owner
     # 2026-12-20: "if generated, can we commit generator instead?"). This job runs the corpus
     # command — the golden_plan_corpus_dump test of the lib test binary, in dump mode
-    # (src/analyzer/tests/golden_plans.rs) — at the merge base with main and at this head, and
+    # (src/analyzer/tests/golden_plans.rs) — at the base tree and at this head, and
     # diffs the two printings: same plans green; different plans RED with the first lines and the
     # count in the job summary, unless the PR carries the `plans-change` label (owner: a planned
     # change is a reviewed diff, and the label is how the author says so). Both sides render the
@@ -1847,6 +1847,10 @@ jobs:
     # this job downloads THIS run's `test-bins` artifact, so a run that builds must run it.
     if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.covered != 'true' && (needs.scope.outputs.code != 'true' || needs.build-tests.result == 'success') }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     # The script is loaded from gp/tool (the workflow commit), while its code-tree arguments stay
     # rooted at the PR head checkout. This matters for PRs whose head predates #874.
     env:
@@ -1864,8 +1868,8 @@ jobs:
         with:
           persist-credentials: false
           # the PR's own head (not the merge ref): the head side must be the PR's code. Full
-          # history for a pull request / dispatch run, because the base is the MERGE BASE with
-          # main (git merge-base below); a push needs neither.
+          # history for a pull request / dispatch run: a pull request base is the merge ref's
+          # FIRST PARENT (fetched below), while a dispatch keeps its merge base; a push needs neither.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
       - name: checkout the workflow's golden-plans tooling
@@ -1898,7 +1902,14 @@ jobs:
           set -euo pipefail
           if [ "$EVENT" = push ]; then
             base=$GITHUB_SHA   # a push has no base to compare (job header): it CACHES its own plans
+          elif [ "$EVENT" = pull_request ]; then
+            # The head binary was built from this run's pull_request MERGE REF. Fetch that exact
+            # commit and use its FIRST PARENT: the main tree the head binary was built on top of,
+            # not the PR head's older merge-base with main.
+            git fetch --no-tags origin "$GITHUB_SHA"
+            base=$(git rev-parse "$GITHUB_SHA^1")
           else
+            # Keep the existing workflow_dispatch behaviour.
             base=$(git merge-base origin/main HEAD)
           fi
           key=$(gp/tool/scripts/golden-plans.sh key "$base")
@@ -1909,7 +1920,7 @@ jobs:
         # The base side of the diff, when a main run (or a re-run of this PR) already generated it.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push'
         id: base-plans
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: gp/base
           key: ${{ steps.keys.outputs.key }}
@@ -1935,9 +1946,34 @@ jobs:
         # without it the job is red.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
         env:
-          PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          EVENT_PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
         run: |
           set -euo pipefail
+          # A re-run reuses the event payload. Read the PR's CURRENT labels, and retain the
+          # event value only when the API cannot decide.
+          PLANS_CHANGE=$EVENT_PLANS_CHANGE
+          PLANS_CHANGE_SOURCE=event
+          if [ "$EVENT" = pull_request ]; then
+            if live=$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name] | index("plans-change") != null'); then
+              case "$live" in
+                true) PLANS_CHANGE=1; PLANS_CHANGE_SOURCE=API ;;
+                false) PLANS_CHANGE=0; PLANS_CHANGE_SOURCE=API ;;
+                *)
+                  echo "plans-change API returned an unexpected value; using the event payload" >&2
+                  PLANS_CHANGE_SOURCE=event-fallback
+                  ;;
+              esac
+            else
+              echo "plans-change API lookup failed; using the event payload" >&2
+              PLANS_CHANGE_SOURCE=event-fallback
+            fi
+          fi
+          export PLANS_CHANGE
+          echo "PLANS_CHANGE=$PLANS_CHANGE (from $PLANS_CHANGE_SOURCE)" | tee -a "$GITHUB_STEP_SUMMARY"
           drift() {
             echo "::warning::the base's tree does not build the head's command: the planner internals moved, and with them what the command can compile against — no comparison is possible"
             echo "- the base tree does not build the command (planner internals drifted): no comparison possible; the \`plans-change\` label was taken as saying this is planned" >> "$GITHUB_STEP_SUMMARY"
@@ -1988,16 +2024,43 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: same plans at the base and at the head
         # The check. A push to main never lands here (job header: nothing to compare); a
-        # workflow_dispatch compares against its merge base, like a pull request.
+        # workflow_dispatch keeps its merge base, while a pull request uses the merge ref's first parent.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push'
         env:
-          PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
-        run: gp/tool/scripts/golden-plans.sh compare gp/base gp/head
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          EVENT_PLANS_CHANGE: ${{ contains(github.event.pull_request.labels.*.name, 'plans-change') && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          # Decide again at the comparison: a label added after the first attempt must be seen
+          # on a re-run even though the event payload is the original one.
+          PLANS_CHANGE=$EVENT_PLANS_CHANGE
+          PLANS_CHANGE_SOURCE=event
+          if [ "$EVENT" = pull_request ]; then
+            if live=$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name] | index("plans-change") != null'); then
+              case "$live" in
+                true) PLANS_CHANGE=1; PLANS_CHANGE_SOURCE=API ;;
+                false) PLANS_CHANGE=0; PLANS_CHANGE_SOURCE=API ;;
+                *)
+                  echo "plans-change API returned an unexpected value; using the event payload" >&2
+                  PLANS_CHANGE_SOURCE=event-fallback
+                  ;;
+              esac
+            else
+              echo "plans-change API lookup failed; using the event payload" >&2
+              PLANS_CHANGE_SOURCE=event-fallback
+            fi
+          fi
+          export PLANS_CHANGE
+          echo "PLANS_CHANGE=$PLANS_CHANGE (from $PLANS_CHANGE_SOURCE)" | tee -a "$GITHUB_STEP_SUMMARY"
+          gp/tool/scripts/golden-plans.sh compare gp/base gp/head
       - name: cache the generated base plans (miss)
         # Only re-runs of THIS PR read a pull-request-scoped entry — which is exactly the point:
         # a retry after an unrelated failure does not pay for the base build twice.
         if: needs.scope.outputs.code == 'true' && github.event_name != 'push' && steps.base-plans.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: gp/base
           key: ${{ steps.keys.outputs.key }}
@@ -2005,7 +2068,7 @@ jobs:
         # Written from main, so pull requests may restore it (cache restore crosses from the
         # default branch; writes never cross into it).
         if: needs.scope.outputs.code == 'true' && github.event_name == 'push'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: gp/head
           key: ${{ steps.keys.outputs.key }}
@@ -2315,8 +2378,9 @@ jobs:
             build.json | sort -u -k1,1 > ci-bins/ci-manifest.tsv
           while IFS=$'\t' read -r name exe; do
             [ -n "$name" ] || continue
-            cp "$exe" "ci-bins/deps/$(basename "$exe")"
-            printf '%s\t%s\n' "$name" "ci-bins/deps/$(basename "$exe")"
+            dest="ci-bins/deps/$(basename "$exe")"
+            strip --strip-debug -o "$dest" "$exe"
+            printf '%s\t%s\n' "$name" "$dest"
           done < ci-bins/ci-manifest.tsv > ci-bins/ci-manifest.new
           mv ci-bins/ci-manifest.new ci-bins/ci-manifest.tsv
           # An empty manifest here would turn into 18 confusing "suite not in manifest" errors in
@@ -2324,7 +2388,7 @@ jobs:
           [ -s ci-bins/ci-manifest.tsv ] || { echo "::error::ci-manifest.tsv is empty: the jq above matched no compiler-artifact in build.json (first lines):"; head -5 build.json; exit 1; }
           # The engine the harness spawns (tests/common/engineproc.rs engine_binary(): no cargo in the
           # run jobs, so they name it with LAZYVIEW_TEST_ENGINE_BIN, which points here).
-          cp target/debug/lazyview ci-bins/lazyview
+          strip --strip-debug -o ci-bins/lazyview target/debug/lazyview
           echo "manifest:"; column -t -s $'\t' ci-bins/ci-manifest.tsv
           # No debuginfo in what CI ships (measured on run 46950737146, PR #484): the dev/test
           # profile carries full DWARF -- 432 MiB of the 636 MiB health binary (71%), and the 36
@@ -2338,8 +2402,6 @@ jobs:
           # binaries. debug = "line-tables-only" is NOT picked: it keeps only ~10 MiB/binary of
           # line tables over this, and recompiling every dependency costs the shared rust-cache.
           # Stripped HERE, so the two checks below and every job exercise exactly what ships.
-          echo "ci-bins before strip: $(du -sb ci-bins | cut -f1) bytes"
-          strip --strip-debug ci-bins/lazyview ci-bins/deps/*
           echo "ci-bins after strip:  $(du -sb ci-bins | cut -f1) bytes"
           # tests/slow-tier.txt: every line must name exactly one test of its suite, or the fast tier
           # would silently run (or skip) the wrong ones. Listing runs no test and needs no server.
@@ -2348,7 +2410,7 @@ jobs:
           # skip runs where its leg says, a leg's filter matches a test, a test outside every filter
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
-          scripts/ci-cells.sh --self-test ci-bins/ci-manifest.tsv
+          scripts/ci-cells.sh --self-test-manifest ci-bins/ci-manifest.tsv
           wait "$groups_pid" || { echo "::error::scripts/ci-cells.sh --bin-groups failed" >&2; exit 1; }
       - name: pack the test binaries (one tar.zst per job group)
         # One archive per job group (scripts/ci-pack-bins.sh), zstd -3 -T0: the fast level, this step is on every run's critical path (#484).
@@ -4091,7 +4153,7 @@ jobs:
           # The engine runs on the grants of docs/server-setup.md, as in the cells and the legs above.
           LAZYVIEW_TEST_ENGINE_USER: lvdoc:doc
           LAZYVIEW_HEALTH_ADDR: "off"
-        # --color never: the greps below read these files as plain text. --exact with the six names:
+        # --color never: the greps below read these files as plain text. --exact with the nine names:
         # only this suite's budget cases run, so no other test of the binary can put a line into the
         # files the step reads. The run writes stdout and stderr to SEPARATE files, never a merged
         # 2>&1 tee — the reason is the one the throughput step above gives: libtest prints the
@@ -4117,6 +4179,9 @@ jobs:
             efficiency_output_neutral_updates_write_nothing \
             efficiency_big_transaction \
             efficiency_full_refresh_cadence \
+            efficiency_union_all_branch_exact \
+            efficiency_union_all_branch_cost \
+            efficiency_union_all_equivalent_shapes \
             >"$log" 2>"$eff" || rc=$?
           cat "$log" "$eff"   # the step's console output: both streams, one after the other
           # Required by name, the gate of the XA and throughput steps above: REQUIRE_PG plus STRICT
@@ -4132,7 +4197,10 @@ jobs:
                    efficiency_one_row_fans_out_once_per_view \
                    efficiency_output_neutral_updates_write_nothing \
                    efficiency_big_transaction \
-                   efficiency_full_refresh_cadence; do
+                   efficiency_full_refresh_cadence \
+                   efficiency_union_all_branch_exact \
+                   efficiency_union_all_branch_cost \
+                   efficiency_union_all_equivalent_shapes; do
             grep -qF "SKIP $t:" "$log" "$eff" \
               && { echo "::error::$t reported SKIP: LAZYVIEW_TEST_REQUIRE_PG=1 and LAZYVIEW_TEST_STRICT=efficiency_ must fail, not skip (see $log, $eff)"; exit 1; }
             grep -q "^test $t \.\.\. ok\$" "$log" \
@@ -4140,8 +4208,8 @@ jobs:
           done
           # The libtest summary beside the by-name greps: every case passed and none failed, so no name
           # slipped into the step and none was counted as ignored (the shape of the skip guard below).
-          grep -q 'test result: ok\. 6 passed; 0 failed; 0 ignored' "$log" \
-            || { echo "::error::the budget cases of this step did not all pass (no 'test result: ok. 6 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
+          grep -q 'test result: ok\. 9 passed; 0 failed; 0 ignored' "$log" \
+            || { echo "::error::the budget cases of this step did not all pass (no 'test result: ok. 9 passed; 0 failed; 0 ignored' line in $log)"; exit 1; }
           # The pin of the indexes step above: one PG-LEG line per case that reached a real PostgreSQL
           # server. Zero means the target was never there; fewer than the names above means the
           # case measured its budgets against its MySQL leg alone — the vacuous green the P4 finding
@@ -4152,7 +4220,7 @@ jobs:
             printf '%s\n' "$legs" | sed 's/^/- /'; } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$legs"
           echo "efficiency (postgres target): ${n} PostgreSQL leg(s) executed"
-          [ "$n" -eq 6 ] || { echo "::error::efficiency (postgres target): ${n} PG-LEG line(s), not one per case of this step (LAZYVIEW_TEST_PG_DSNS lost?) (see $eff)"; exit 1; }
+          [ "$n" -eq 9 ] || { echo "::error::efficiency (postgres target): ${n} PG-LEG line(s), not one per case of this step (LAZYVIEW_TEST_PG_DSNS lost?) (see $eff)"; exit 1; }
           exit "$rc"
       # pg-parity inventory row 9 (V2, 2026-12-14): the supervisor's own suite with the views on a
       # PostgreSQL target, for real. Before row 9 nothing in tests/supervisor.rs named a PostgreSQL

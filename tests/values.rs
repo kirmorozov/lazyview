@@ -906,6 +906,121 @@ fn values_binary_padding() {
     });
 }
 
+/// The shared setup and first five steps of the two non-UTF8 scenarios. The callers keep their
+/// own remaining steps and checks; the tag is passed through so schema and log names stay distinct.
+async fn non_utf8_scenario_prefix(
+    ctx: &Ctx,
+    tag: &str,
+) -> Result<(Db, Engine, Conn, Vec<ViewSpec>)> {
+    let mut specs = vec![
+        ViewSpec::new(
+            "v_entity",
+            Kind::Incremental,
+            "SELECT id, a, b, c, d, g FROM entity",
+        ),
+        ViewSpec::new(
+            "v_entity_by_g",
+            Kind::Incremental,
+            "SELECT g % 3 AS k, COUNT(*) AS n, GROUP_CONCAT(a ORDER BY id SEPARATOR '|') AS la, \
+             GROUP_CONCAT(c ORDER BY id SEPARATOR '|') AS lc FROM entity GROUP BY g % 3",
+        ),
+    ];
+    let keys = vec![
+        ViewSpec::new(
+            "v_entity_by_a",
+            Kind::Incremental,
+            "SELECT MIN(id) AS k, COUNT(*) AS n, SUM(g) AS sg FROM entity GROUP BY a",
+        ),
+        ViewSpec::new(
+            "v_entity_by_c",
+            Kind::Incremental,
+            "SELECT MIN(id) AS k, COUNT(*) AS n, MAX(LENGTH(d)) AS ld FROM entity GROUP BY c",
+        ),
+        ViewSpec::new(
+            "v_entity_item",
+            Kind::Incremental,
+            "SELECT e.id, e.a, i.attr, i.label FROM entity e JOIN item i ON i.attr = e.a",
+        ),
+        ViewSpec::new(
+            "v_item",
+            Kind::Incremental,
+            "SELECT attr, label FROM item WHERE label <> '表'",
+        ),
+    ];
+    specs.extend(keys);
+    let ddl = [
+        "CREATE TABLE entity (id INT PRIMARY KEY, a VARCHAR(10) CHARACTER SET latin1 NULL, \
+         b CHAR(10) CHARACTER SET latin1 NULL, c VARCHAR(10) CHARACTER SET sjis NULL, \
+         d CHAR(150) CHARACTER SET sjis NULL, g INT NULL, KEY k_a (a), KEY k_c (c))",
+        "CREATE TABLE item (attr VARCHAR(10) CHARACTER SET latin1 NOT NULL PRIMARY KEY, \
+         label VARCHAR(10) CHARACTER SET sjis NULL)",
+        "INSERT INTO entity VALUES (1, 'café', 'É', '表', REPEAT('表', 150), 1), \
+         (2, 'CAFE', 'e', 'ソ', 'ソ', 2), (3, 'cafe ', 'ü ', '能', '', 3), \
+         (4, 'naïve', 'ß', 'ﾊﾟ', NULL, 4), (5, 'ÿ', NULL, '\\\\', '表\\\\', 5), \
+         (6, 'y', 'y', 'a\\\\b', 'ﾊﾟ', 6), (7, 'ü', '×÷', '表', '能', 7), (8, '', '', '', '', 8), \
+         (9, NULL, NULL, NULL, NULL, 9), (10, _latin1 X'E9FFD7', _latin1 X'F7', '能能', REPEAT('ソ', 149), 10)",
+        "INSERT INTO item VALUES ('café', '表'), ('naïve', 'ソ'), ('ÿ', 'ﾊﾟ'), ('', '\\\\'), ('×', NULL)",
+    ];
+    let (db, mut eng) = setup_views(
+        ctx,
+        tag,
+        &ddl,
+        &specs,
+        &[
+            ("LAZYVIEW_QUERY_CHUNK", "2"),
+            ("LAZYVIEW_BATCH_WINDOW_MS", "0"),
+        ],
+    )
+    .await?;
+    let mut c = db.conn().await?;
+    ensure_incremental(&mut c, &specs).await?;
+    let steps: &[(&str, &[&str])] = &[
+        (
+            "other column changes, keys unchanged",
+            &["UPDATE entity SET g = g + 10 WHERE id <= 5"],
+        ),
+        (
+            "case / accent / trailing-space-only key changes",
+            &[
+                "UPDATE entity SET a = 'CAFÉ' WHERE id = 1",
+                "UPDATE entity SET a = 'cafe' WHERE id = 3",
+                "UPDATE entity SET a = 'Y' WHERE id = 7",
+                "UPDATE entity SET b = 'É ' WHERE id = 1",
+            ],
+        ),
+        (
+            "join partner PK changes to an equal key",
+            &[
+                "UPDATE item SET attr = 'CAFE' WHERE attr = 'café'",
+                "UPDATE item SET label = 'ソ' WHERE attr = 'ÿ'",
+            ],
+        ),
+        (
+            "sjis keys with a 0x5C second byte",
+            &[
+                "UPDATE entity SET c = '能' WHERE c = '表'",
+                "UPDATE entity SET d = CONCAT(d, 'ソ') WHERE id = 2",
+                "UPDATE entity SET c = '表\\\\' WHERE id = 5",
+                "DELETE FROM entity WHERE c = 'ソ'",
+            ],
+        ),
+        (
+            "latin1 PK by value, non-UTF8 bytes as keys",
+            &[
+                "DELETE FROM item WHERE attr = 'NAÏVE'",
+                "INSERT INTO item VALUES (_latin1 X'E9FFD7', '能')",
+                "UPDATE entity SET a = _latin1 X'E9FFD7' WHERE id = 4",
+                "UPDATE item SET attr = 'y' WHERE attr = 'ÿ'",
+            ],
+        ),
+    ];
+    for (what, stmts) in steps {
+        exec_all(&mut c, stmts).await?;
+        verify(ctx, &mut eng, &db, &specs, what).await?;
+    }
+    Ok((db, eng, c, specs))
+}
+
 /// Non-UTF8 character sets end to end: latin1 (bytes >= 0x80 are not UTF-8; latin1_swedish_ci
 /// has `e` = `é`, `ü` = `y` and pads with spaces) and sjis (two-byte characters whose second
 /// byte is 0x5C, the backslash, e.g. 表 = 0x955C; `CHAR(150)` is 300 bytes, a two-byte length
@@ -917,116 +1032,15 @@ fn values_binary_padding() {
 #[test]
 fn values_non_utf8_charsets() {
     scenario("val_charsets", |ctx| async move {
-        let mut specs = vec![
-            ViewSpec::new(
-                "v_entity",
-                Kind::Incremental,
-                "SELECT id, a, b, c, d, g FROM entity",
-            ),
-            ViewSpec::new(
-                "v_entity_by_g",
-                Kind::Incremental,
-                "SELECT g % 3 AS k, COUNT(*) AS n, GROUP_CONCAT(a ORDER BY id SEPARATOR '|') AS la, \
-                 GROUP_CONCAT(c ORDER BY id SEPARATOR '|') AS lc FROM entity GROUP BY g % 3",
-            ),
-        ];
-        let keys = vec![
-            ViewSpec::new(
-                "v_entity_by_a",
-                Kind::Incremental,
-                "SELECT MIN(id) AS k, COUNT(*) AS n, SUM(g) AS sg FROM entity GROUP BY a",
-            ),
-            ViewSpec::new(
-                "v_entity_by_c",
-                Kind::Incremental,
-                "SELECT MIN(id) AS k, COUNT(*) AS n, MAX(LENGTH(d)) AS ld FROM entity GROUP BY c",
-            ),
-            ViewSpec::new(
-                "v_entity_item",
-                Kind::Incremental,
-                "SELECT e.id, e.a, i.attr, i.label FROM entity e JOIN item i ON i.attr = e.a",
-            ),
-            ViewSpec::new(
-                "v_item",
-                Kind::Incremental,
-                "SELECT attr, label FROM item WHERE label <> '表'",
-            ),
-        ];
-        specs.extend(keys);
-        let ddl = [
-            "CREATE TABLE entity (id INT PRIMARY KEY, a VARCHAR(10) CHARACTER SET latin1 NULL, \
-             b CHAR(10) CHARACTER SET latin1 NULL, c VARCHAR(10) CHARACTER SET sjis NULL, \
-             d CHAR(150) CHARACTER SET sjis NULL, g INT NULL, KEY k_a (a), KEY k_c (c))",
-            "CREATE TABLE item (attr VARCHAR(10) CHARACTER SET latin1 NOT NULL PRIMARY KEY, \
-             label VARCHAR(10) CHARACTER SET sjis NULL)",
-            "INSERT INTO entity VALUES (1, 'café', 'É', '表', REPEAT('表', 150), 1), \
-             (2, 'CAFE', 'e', 'ソ', 'ソ', 2), (3, 'cafe ', 'ü ', '能', '', 3), \
-             (4, 'naïve', 'ß', 'ﾊﾟ', NULL, 4), (5, 'ÿ', NULL, '\\\\', '表\\\\', 5), \
-             (6, 'y', 'y', 'a\\\\b', 'ﾊﾟ', 6), (7, 'ü', '×÷', '表', '能', 7), (8, '', '', '', '', 8), \
-             (9, NULL, NULL, NULL, NULL, 9), (10, _latin1 X'E9FFD7', _latin1 X'F7', '能能', REPEAT('ソ', 149), 10)",
-            "INSERT INTO item VALUES ('café', '表'), ('naïve', 'ソ'), ('ÿ', 'ﾊﾟ'), ('', '\\\\'), ('×', NULL)",
-        ];
-        let (db, mut eng) = setup_views(
-            &ctx,
-            "val_charsets",
-            &ddl,
-            &specs,
+        let (db, mut eng, mut c, specs) = non_utf8_scenario_prefix(&ctx, "val_charsets").await?;
+        let steps: &[(&str, &[&str])] = &[(
+            "insert / delete a group of equal keys",
             &[
-                ("LAZYVIEW_QUERY_CHUNK", "2"),
-                ("LAZYVIEW_BATCH_WINDOW_MS", "0"),
+                "INSERT INTO entity VALUES (11, 'É', 'e', 'ソ', 'ソ', 11), (12, 'ü ', NULL, '表', NULL, 12)",
+                "DELETE FROM entity WHERE a = 'e'",
+                "DELETE FROM entity WHERE a = 'cafe'",
             ],
-        )
-        .await?;
-        let mut c = db.conn().await?;
-        ensure_incremental(&mut c, &specs).await?;
-        let steps: &[(&str, &[&str])] = &[
-            (
-                "other column changes, keys unchanged",
-                &["UPDATE entity SET g = g + 10 WHERE id <= 5"],
-            ),
-            (
-                "case / accent / trailing-space-only key changes",
-                &[
-                    "UPDATE entity SET a = 'CAFÉ' WHERE id = 1",
-                    "UPDATE entity SET a = 'cafe' WHERE id = 3",
-                    "UPDATE entity SET a = 'Y' WHERE id = 7",
-                    "UPDATE entity SET b = 'É ' WHERE id = 1",
-                ],
-            ),
-            (
-                "join partner PK changes to an equal key",
-                &[
-                    "UPDATE item SET attr = 'CAFE' WHERE attr = 'café'",
-                    "UPDATE item SET label = 'ソ' WHERE attr = 'ÿ'",
-                ],
-            ),
-            (
-                "sjis keys with a 0x5C second byte",
-                &[
-                    "UPDATE entity SET c = '能' WHERE c = '表'",
-                    "UPDATE entity SET d = CONCAT(d, 'ソ') WHERE id = 2",
-                    "UPDATE entity SET c = '表\\\\' WHERE id = 5",
-                    "DELETE FROM entity WHERE c = 'ソ'",
-                ],
-            ),
-            (
-                "latin1 PK by value, non-UTF8 bytes as keys",
-                &[
-                    "DELETE FROM item WHERE attr = 'NAÏVE'",
-                    "INSERT INTO item VALUES (_latin1 X'E9FFD7', '能')",
-                    "UPDATE entity SET a = _latin1 X'E9FFD7' WHERE id = 4",
-                    "UPDATE item SET attr = 'y' WHERE attr = 'ÿ'",
-                ],
-            ),
-            (
-                "insert / delete a group of equal keys",
-                &[
-                    "INSERT INTO entity VALUES (11, 'É', 'e', 'ソ', 'ソ', 11), (12, 'ü ', NULL, '表', NULL, 12)",
-                    "DELETE FROM entity WHERE a = 'e'",
-                    "DELETE FROM entity WHERE a = 'cafe'",
-                ],
-            ),
-        ];
+        )];
         for (what, stmts) in steps {
             exec_all(&mut c, stmts).await?;
             verify(&ctx, &mut eng, &db, &specs, what).await?;
@@ -1041,10 +1055,10 @@ fn values_non_utf8_charsets() {
 /// characters, of which the latin1 `É` (0xC9) has none: the literal row held `''`, the lookup
 /// named the unit `''`, and the `É` group of the INSERT of row 11 never reached `v_entity_by_a`
 /// (the CI red at 9a09166 was the same miss on the DELETE that followed it, as a kept extra row).
-/// The key now travels as hex (`crate::catalog::HEX_PARAM`). The scenario is
-/// `values_non_utf8_charsets` copied verbatim up to its last step, which is split so a `verify`
-/// lands between the INSERT of row 11 and the `DELETE … a = 'e'`; the split drops two things with
-/// it: the INSERT's row 12 (`'ü '`, a group of its own) and the step's `DELETE … a = 'cafe'`. The
+/// The key now travels as hex (`crate::catalog::HEX_PARAM`). The scenario shares the setup and
+/// first five steps with `values_non_utf8_charsets`; its last steps are split so a `verify` lands
+/// between the INSERT of row 11 and the `DELETE … a = 'e'`. The split drops two things with it:
+/// the INSERT's row 12 (`'ü '`, a group of its own) and the step's `DELETE … a = 'cafe'`. The
 /// red shows at the insert check, before either would matter. The steps after the split sweep the
 /// keys the rule bites: every latin1 byte that begins a multi-byte character (0xC2..=0xF4) alone,
 /// a two- and a three-byte start, sjis half-width katakana (`ﾊ` 0xCA, `ﾂ` 0xC2), as group keys,
@@ -1053,68 +1067,7 @@ fn values_non_utf8_charsets() {
 #[test]
 fn values_non_utf8_group_by_a_survives() {
     scenario("val_charsets394", |ctx| async move {
-        let mut specs = vec![
-            ViewSpec::new(
-                "v_entity",
-                Kind::Incremental,
-                "SELECT id, a, b, c, d, g FROM entity",
-            ),
-            ViewSpec::new(
-                "v_entity_by_g",
-                Kind::Incremental,
-                "SELECT g % 3 AS k, COUNT(*) AS n, GROUP_CONCAT(a ORDER BY id SEPARATOR '|') AS la, \
-                 GROUP_CONCAT(c ORDER BY id SEPARATOR '|') AS lc FROM entity GROUP BY g % 3",
-            ),
-        ];
-        let keys = vec![
-            ViewSpec::new(
-                "v_entity_by_a",
-                Kind::Incremental,
-                "SELECT MIN(id) AS k, COUNT(*) AS n, SUM(g) AS sg FROM entity GROUP BY a",
-            ),
-            ViewSpec::new(
-                "v_entity_by_c",
-                Kind::Incremental,
-                "SELECT MIN(id) AS k, COUNT(*) AS n, MAX(LENGTH(d)) AS ld FROM entity GROUP BY c",
-            ),
-            ViewSpec::new(
-                "v_entity_item",
-                Kind::Incremental,
-                "SELECT e.id, e.a, i.attr, i.label FROM entity e JOIN item i ON i.attr = e.a",
-            ),
-            ViewSpec::new(
-                "v_item",
-                Kind::Incremental,
-                "SELECT attr, label FROM item WHERE label <> '表'",
-            ),
-        ];
-        specs.extend(keys);
-        let ddl = [
-            "CREATE TABLE entity (id INT PRIMARY KEY, a VARCHAR(10) CHARACTER SET latin1 NULL, \
-             b CHAR(10) CHARACTER SET latin1 NULL, c VARCHAR(10) CHARACTER SET sjis NULL, \
-             d CHAR(150) CHARACTER SET sjis NULL, g INT NULL, KEY k_a (a), KEY k_c (c))",
-            "CREATE TABLE item (attr VARCHAR(10) CHARACTER SET latin1 NOT NULL PRIMARY KEY, \
-             label VARCHAR(10) CHARACTER SET sjis NULL)",
-            "INSERT INTO entity VALUES (1, 'café', 'É', '表', REPEAT('表', 150), 1), \
-             (2, 'CAFE', 'e', 'ソ', 'ソ', 2), (3, 'cafe ', 'ü ', '能', '', 3), \
-             (4, 'naïve', 'ß', 'ﾊﾟ', NULL, 4), (5, 'ÿ', NULL, '\\\\', '表\\\\', 5), \
-             (6, 'y', 'y', 'a\\\\b', 'ﾊﾟ', 6), (7, 'ü', '×÷', '表', '能', 7), (8, '', '', '', '', 8), \
-             (9, NULL, NULL, NULL, NULL, 9), (10, _latin1 X'E9FFD7', _latin1 X'F7', '能能', REPEAT('ソ', 149), 10)",
-            "INSERT INTO item VALUES ('café', '表'), ('naïve', 'ソ'), ('ÿ', 'ﾊﾟ'), ('', '\\\\'), ('×', NULL)",
-        ];
-        let (db, mut eng) = setup_views(
-            &ctx,
-            "val_charsets394",
-            &ddl,
-            &specs,
-            &[
-                ("LAZYVIEW_QUERY_CHUNK", "2"),
-                ("LAZYVIEW_BATCH_WINDOW_MS", "0"),
-            ],
-        )
-        .await?;
-        let mut c = db.conn().await?;
-        ensure_incremental(&mut c, &specs).await?;
+        let (db, mut eng, mut c, specs) = non_utf8_scenario_prefix(&ctx, "val_charsets394").await?;
         // Every latin1 byte that begins a multi-byte UTF-8 character, alone, as `a` of row `id`
         // = the byte (194..=244).
         let starts = format!(
@@ -1125,44 +1078,6 @@ fn values_non_utf8_group_by_a_survives() {
                 .join(", ")
         );
         let steps: &[(&str, &[&str])] = &[
-            (
-                "other column changes, keys unchanged",
-                &["UPDATE entity SET g = g + 10 WHERE id <= 5"],
-            ),
-            (
-                "case / accent / trailing-space-only key changes",
-                &[
-                    "UPDATE entity SET a = 'CAFÉ' WHERE id = 1",
-                    "UPDATE entity SET a = 'cafe' WHERE id = 3",
-                    "UPDATE entity SET a = 'Y' WHERE id = 7",
-                    "UPDATE entity SET b = 'É ' WHERE id = 1",
-                ],
-            ),
-            (
-                "join partner PK changes to an equal key",
-                &[
-                    "UPDATE item SET attr = 'CAFE' WHERE attr = 'café'",
-                    "UPDATE item SET label = 'ソ' WHERE attr = 'ÿ'",
-                ],
-            ),
-            (
-                "sjis keys with a 0x5C second byte",
-                &[
-                    "UPDATE entity SET c = '能' WHERE c = '表'",
-                    "UPDATE entity SET d = CONCAT(d, 'ソ') WHERE id = 2",
-                    "UPDATE entity SET c = '表\\\\' WHERE id = 5",
-                    "DELETE FROM entity WHERE c = 'ソ'",
-                ],
-            ),
-            (
-                "latin1 PK by value, non-UTF8 bytes as keys",
-                &[
-                    "DELETE FROM item WHERE attr = 'NAÏVE'",
-                    "INSERT INTO item VALUES (_latin1 X'E9FFD7', '能')",
-                    "UPDATE entity SET a = _latin1 X'E9FFD7' WHERE id = 4",
-                    "UPDATE item SET attr = 'y' WHERE attr = 'ÿ'",
-                ],
-            ),
             // #394: a verify lands between the insert and the delete of the original step.
             // The latin1 'É' (byte 0xC9, = 'e' under latin1_swedish_ci)
             // group holds row 11 alone, so it is (11,1,11) after the insert and gone after.

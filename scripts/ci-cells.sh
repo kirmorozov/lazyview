@@ -27,6 +27,7 @@
 #                                               with a diff, how each of its paths routes
 #   scripts/ci-cells.sh --self-test [MANIFEST]  fails on a gap (see self_test below); with the build-tests
 #                                               manifest it also lists every test and finds its job
+#   scripts/ci-cells.sh --self-test-manifest MANIFEST  binary-listing checks only; lint runs the full static half
 #
 # THE UNITS (what a path selects; a run is the union over its paths):
 #   none    prose only: lint, `unit tests` and `golden plans` report, nothing is built
@@ -375,9 +376,9 @@ tests/bench_throughput.rs                base lts slow pg
 # back to base lts slow: a change to the suite would then stop running the leg while the cells
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/exclusive.rs                       base lts slow pgall
-# the efficiency budgets (pg-parity inventory row 7, P4, 2026-12-14): each of the six cases now
+# the efficiency budgets (pg-parity inventory row 7, P4, 2026-12-14): each of the nine cases now
 # measures the same work over BOTH target families, so the route is the one tests/indexes.rs,
-# tests/xa.rs and tests/bench_throughput.rs above use. The LEGS line below keeps the six names in
+# tests/xa.rs and tests/bench_throughput.rs above use. The LEGS line below keeps the nine names in
 # the cells (their MySQL-family legs, exactly as before row 7 -- the row names cells, so the cells
 # never --skip them) and hands the same filter to integration-pg, whose step efficiency (postgres
 # target) runs them with the views materialized on a PostgreSQL server; where no such server
@@ -779,7 +780,7 @@ src/lib.rs                               base lts
 # (LAZYVIEW_TEST_REQUIRE_PG=1), skipping is what strict turns into a failure — the leg cannot pass
 # vacuously. The file's rule above gained `pgall` for the same reason rule 2 asks it of
 # tests/indexes.rs.
-# efficiency_* (pg-parity inventory row 7, P4, 2026-12-14): the six statement-count and work-budget
+# efficiency_* (pg-parity inventory row 7, P4, 2026-12-14): the nine statement-count and work-budget
 # cases of tests/efficiency.rs, measured over BOTH target families. Unlike every other row here the
 # SAME filter is a leg of two jobs, because each case body now runs twice: once with the views on the
 # MySQL-family source — what these budgets judged before row 7, and what the integration cells still
@@ -788,12 +789,12 @@ src/lib.rs                               base lts
 # PostgreSQL target, which is the ci.yml step "efficiency (postgres target)" of integration-pg:
 # mysql84 next to pg17 on the full tier and pg19 on the fast one, the pair the throughput leg above
 # uses, with LAZYVIEW_TEST_STRICT=efficiency_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is
-# a FAILED test instead of a skip, the six names required BY NAME, and the PG-LEG count pin of the
+# a FAILED test instead of a skip, the nine names required BY NAME, and the PG-LEG count pin of the
 # indexes step above (tests/common/pg.rs leg_ran) refusing a run where no case ever reached a server
 # — the vacuous-green class row 1 found, which a budget test is exactly the tool to catch, since
 # mv_queries is bumped both by src/mv.rs and by src/target/postgres.rs and only this step sets the
 # second path running. A cell has no PostgreSQL target to point a view at, and there the leg must say
-# so WITHOUT a SKIP line: the cells hold these six names for their MySQL proof, and the skip guard of
+# so WITHOUT a SKIP line: the cells hold these nine names for their MySQL proof, and the skip guard of
 # #285 reads a SKIP in a job that holds the test as a red with no allowlist (run 47557707367), so
 # tests/efficiency.rs pg_target_or_note logs a note through Ctx::log — the shape of tests/indexes.rs
 # pg_target_or_note, whose own rule gained `pg` the same way.
@@ -1441,6 +1442,7 @@ explain() {
   echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min, then soak_source_pause, 2 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the nine efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eight both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eleven both-family legs of the supervisor's own suite (including the answered-lock-wait and overlapping-chunk cases) (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
@@ -1642,6 +1644,54 @@ soak_guard_verdict() {
 }
 
 # ---- the self-test ------------------------------------------------------------------------------------
+self_test_manifest() {
+  local rc=0 manifest=${1:-} tests units_jobs out bg binv
+  err() { echo "::error title=ci-cells self-test::$*" >&2; rc=1; }
+  [ -n "$manifest" ] && [ -f "$manifest" ] || { err "no manifest at $manifest"; return 1; }
+  tests=$(while IFS=$'\t' read -r b exe; do
+      [ -n "$b" ] || continue
+      "$exe" --list 2>/dev/null | sed -n "s/: test\$//p" | sed "s/^/$b\t/"
+    done < "$manifest")
+  units_jobs=$(for x in $UNITS cells; do printf '%s\t%s\n' "$x" "$(unit_job_ids "$x")"; done)
+  out=$(awk -F'\t' -v cs=" $(cell_suites) " -v sk="$(skips)" -v manifest_bins=" $(cut -f1 "$manifest" | tr '\n' ' ') " '
+    FILENAME == ARGV[1] { n = split($0, w, " "); b = w[1]; f = w[2]; u = ""
+                          for (i = 3; i <= n; i++) { if (w[i] == "none" || w[i] == "child") { u = (u == "" ? "none" : u); break } u = u (u == "" ? "" : " ") w[i] }
+                          if (f == "*") star[b] = u; else { nl[b]++; lf[b, nl[b]] = f; lu[b, nl[b]] = u }; next }
+    FILENAME == ARGV[2] { uj[$1] = " " $2 " "; next }
+    FILENAME == ARGV[3] { ni++; ij[ni] = $1; ib[ni] = $2; ie[ni] = $3; ifl[ni] = $4; isk[ni] = $5; next }
+    { b = $1; t = $2; seen[b] = 1
+      best = 0; bl = -1
+      for (i = 1; i <= nl[b]; i++) if (index(t, lf[b, i]) && length(lf[b, i]) > bl) { best = i; bl = length(lf[b, i]) }
+      if (best) { u = lu[b, best]; hit[b, best] = 1 } else if (b in star) u = star[b]; else u = "cells"
+      if (u == "none") next
+      if (u == "" || u == "-") { orphan[b] = orphan[b] " " t; norph[b]++; next }
+      ran = 0; m = split(u, U, " ")
+      for (k = 1; k <= m && !ran; k++) {
+        if (U[k] == "cells") {
+          if (index(cs, " " b " ")) { ok = 1; ns = split(sk, S, " "); for (q = 1; q <= ns; q++) if (S[q] != "--skip" && index(t, S[q])) ok = 0; if (ok) ran = 1 }
+          continue
+        }
+        for (x = 1; x <= ni && !ran; x++) {
+          if (ib[x] != b || !index(uj[U[k]], " " ij[x] " ")) continue
+          ok = 1; ns = split(isk[x], S, " "); for (q = 1; q <= ns; q++) if (index(t, S[q])) ok = 0
+          if (ok && ifl[x] != "") { ok = 0; nf = split(ifl[x], F, " "); for (q = 1; q <= nf; q++) if (ie[x] ? t == F[q] : index(t, F[q])) ok = 1 }
+          if (ok) ran = 1 } }
+      if (!ran) { miss[b] = miss[b] " " t; nmiss[b]++; mu[b] = u } }
+    END {
+      for (b in norph) printf "%s: %d test(s) belong to no leg, so no job runs them:%s\n", b, norph[b], substr(orphan[b], 1, 300)
+      for (b in nmiss) printf "%s: %d test(s) belong to [%s], but no job of those units selects them (the cells skip them, or the job filters run others):%s\n", b, nmiss[b], mu[b], substr(miss[b], 1, 300)
+      for (key in lf) { split(key, kk, SUBSEP); b = kk[1]
+        if (!index(manifest_bins, " " b " ")) printf "the leg %s %s names a binary the build does not have\n", b, lf[key]
+        else if (!((b, kk[2]) in hit)) printf "the leg %s %s matches no test of %s (renamed or deleted: fix the leg)\n", b, lf[key], b } }
+  ' <(legs) <(printf '%s\n' "$units_jobs") <(invocations) <(printf '%s\n' "$tests"))
+  while read -r line; do [ -n "$line" ] && err "$line"; done <<<"$out"
+  bg=$(bin_groups)
+  for binv in $(cut -f2 <<<"$bg" | tr ' ' '\n' | grep . | sort -u); do
+    cut -f1 "$manifest" | grep -qxF "$binv" || err "an archive names suite $binv, which the build does not have ($manifest)"
+  done
+  return $rc
+}
+
 self_test() {
   local rc=0 p r b t u j s manifest=${1:-}
   err() { echo "::error title=ci-cells self-test::$*" >&2; rc=1; }
@@ -1835,44 +1885,7 @@ self_test() {
   #    it (the cells: unless a cell --skip matches it; any other job: its invocation's own filters);
   #    no leg's filter is stale
   if [ -n "$manifest" ]; then
-    [ -f "$manifest" ] || { err "no manifest at $manifest"; return 1; }
-    local tests; tests=$(while IFS=$'\t' read -r b exe; do
-        [ -n "$b" ] || continue
-        "$exe" --list 2>/dev/null | sed -n "s/: test\$//p" | sed "s/^/$b\t/"
-      done < "$manifest")
-    local units_jobs; units_jobs=$(for x in $UNITS cells; do printf '%s\t%s\n' "$x" "$(unit_job_ids "$x")"; done)
-    local out
-    out=$(awk -F'\t' -v cs=" $(cell_suites) " -v sk="$(skips)" -v manifest_bins=" $(cut -f1 "$manifest" | tr '\n' ' ') " '
-      FILENAME == ARGV[1] { n = split($0, w, " "); b = w[1]; f = w[2]; u = ""
-                            for (i = 3; i <= n; i++) { if (w[i] == "none" || w[i] == "child") { u = (u == "" ? "none" : u); break } u = u (u == "" ? "" : " ") w[i] }
-                            if (f == "*") star[b] = u; else { nl[b]++; lf[b, nl[b]] = f; lu[b, nl[b]] = u }; next }
-      FILENAME == ARGV[2] { uj[$1] = " " $2 " "; next }
-      FILENAME == ARGV[3] { ni++; ij[ni] = $1; ib[ni] = $2; ie[ni] = $3; ifl[ni] = $4; isk[ni] = $5; next }
-      { b = $1; t = $2; seen[b] = 1
-        best = 0; bl = -1
-        for (i = 1; i <= nl[b]; i++) if (index(t, lf[b, i]) && length(lf[b, i]) > bl) { best = i; bl = length(lf[b, i]) }
-        if (best) { u = lu[b, best]; hit[b, best] = 1 } else if (b in star) u = star[b]; else u = "cells"
-        if (u == "none") next
-        if (u == "" || u == "-") { orphan[b] = orphan[b] " " t; norph[b]++; next }
-        ran = 0; m = split(u, U, " ")
-        for (k = 1; k <= m && !ran; k++) {
-          if (U[k] == "cells") {
-            if (index(cs, " " b " ")) { ok = 1; ns = split(sk, S, " "); for (q = 1; q <= ns; q++) if (S[q] != "--skip" && index(t, S[q])) ok = 0; if (ok) ran = 1 }
-            continue }
-          for (x = 1; x <= ni && !ran; x++) {
-            if (ib[x] != b || !index(uj[U[k]], " " ij[x] " ")) continue
-            ok = 1; ns = split(isk[x], S, " "); for (q = 1; q <= ns; q++) if (index(t, S[q])) ok = 0
-            if (ok && ifl[x] != "") { ok = 0; nf = split(ifl[x], F, " "); for (q = 1; q <= nf; q++) if (ie[x] ? t == F[q] : index(t, F[q])) ok = 1 }
-            if (ok) ran = 1 } }
-        if (!ran) { miss[b] = miss[b] " " t; nmiss[b]++; mu[b] = u } }
-      END {
-        for (b in norph) printf "%s: %d test(s) belong to no leg, so no job runs them:%s\n", b, norph[b], substr(orphan[b], 1, 300)
-        for (b in nmiss) printf "%s: %d test(s) belong to [%s], but no job of those units selects them (the cells skip them, or the job filters run others):%s\n", b, nmiss[b], mu[b], substr(miss[b], 1, 300)
-        for (key in lf) { split(key, kk, SUBSEP); b = kk[1]
-          if (!index(manifest_bins, " " b " ")) printf "the leg %s %s names a binary the build does not have\n", b, lf[key]
-          else if (!((b, kk[2]) in hit)) printf "the leg %s %s matches no test of %s (renamed or deleted: fix the leg)\n", b, lf[key], b } }
-    ' <(legs) <(printf '%s\n' "$units_jobs") <(invocations) <(printf '%s\n' "$tests"))
-    while read -r line; do [ -n "$line" ] && err "$line"; done <<<"$out"
+    self_test_manifest "$manifest"
   fi
   # 6. no run of ci.yml runs a long soak. soak_smoke_30m (30 min) and soak_long (the local release
   #    gate, scripts/soak.sh long, #424) are not the cells' and not a pull request's: shard d's catch-all
@@ -2499,11 +2512,6 @@ src/totally_new_module.rs                 | full                                
   for binv in $(invocations | awk -F'\t' '$1 == "integration" && $7 == "run" { print $2 }' | sort -u); do
     case $bcell in *" $binv "*) ;; *) err "an integration step runs suite $binv, which no cells' archive holds (cell_archive): that step would refuse it";; esac
   done
-  if [ -n "$manifest" ] && [ -f "$manifest" ]; then
-    for binv in $(cut -f2 <<<"$bg" | tr ' ' '\n' | grep . | sort -u); do
-      cut -f1 "$manifest" | grep -qxF "$binv" || err "an archive names suite $binv, which the build does not have ($manifest)"
-    done
-  fi
   [ $rc = 0 ] && echo "ci-cells self-test: ok ($(rules | wc -l) path rules, $(legs | wc -l) legs, $(git ls-files src tests | wc -l) tracked src/tests paths${manifest:+, every test of $(grep -c . "$manifest") binaries placed})"
   return $rc
 }
@@ -2522,5 +2530,11 @@ case ${1:-} in
   --skips) skips;;
   --explain) shift; explain "$@";;
   --self-test) shift; self_test "$@";;
+  --self-test-manifest)
+    shift
+    [ $# -eq 1 ] || die "usage: --self-test-manifest MANIFEST"
+    self_test_manifest "$1"
+    echo "ci-cells manifest self-test: ok ($(grep -c . "$1") binaries placed)"
+    ;;
   *) sed -n '2,20p' "$0" >&2; exit 2;;
 esac

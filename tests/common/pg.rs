@@ -105,6 +105,28 @@ pub fn servers_or_skip(test: &str) -> Option<Vec<Server>> {
     }
 }
 
+/// The PostgreSQL target of a leg, or `None` after a note (never a `SKIP` line). A missing target
+/// is a failure when `LAZYVIEW_TEST_REQUIRE_PG=1`; otherwise `step` names the CI step that runs
+/// the leg for real.
+pub fn pg_target_or_note(ctx: &super::Ctx, leg: &str, step: &str) -> Option<Server> {
+    match pg_servers().and_then(|v| v.into_iter().next()) {
+        Some(server) => Some(server),
+        None => {
+            if std::env::var("LAZYVIEW_TEST_REQUIRE_PG").is_ok_and(|v| v.trim() == "1") {
+                panic!(
+                    "{} {leg}: LAZYVIEW_TEST_REQUIRE_PG=1 but LAZYVIEW_TEST_PG_DSNS lists no server",
+                    ctx.test
+                );
+            }
+            ctx.log(format!(
+                "{leg}: PostgreSQL leg skipped (LAZYVIEW_TEST_PG_DSNS unset; CI runs it in the \
+                 integration-pg job, step `{step}`)"
+            ));
+            None
+        }
+    }
+}
+
 /// One line per PostgreSQL leg that ran for real, written past libtest's capture (like `SKIP`),
 /// so a CI step counts from its own output the legs it executed instead of trusting a skip note.
 /// The one writer of the `PG-LEG` line the grid counts (`integration-pg`, steps

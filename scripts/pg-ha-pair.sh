@@ -8,7 +8,8 @@
 #   scripts/pg-ha-pair.sh down  <pg17|pg18|pg19>     remove the trio's containers (volumes kept)
 #   scripts/pg-ha-pair.sh reset <pg17|pg18|pg19>     drop the data volumes and bring a fresh trio up
 #   scripts/pg-ha-pair.sh status <pg17|pg18|pg19>    state + health of each side
-#   scripts/pg-ha-pair.sh dsns  <pg17|pg18|pg19>     the two LAZYVIEW_TEST_PG_HA_*_DSN assignments
+#   scripts/pg-ha-pair.sh dsns  <pg17|pg18|pg19>     the two LAZYVIEW_TEST_PG_HA_*_DSN assignments (and the
+#                                                    primary's LAZYVIEW_TEST_PG_HA_PRIMARY_CONTAINER)
 #
 # `up` and `reset` print the two DSN assignments on their last lines, so a caller can run them and
 # export what comes back (that is how the promotion leg gets its servers). `reset` ENDS WITH A RUNNING
@@ -145,6 +146,10 @@ dsns() {
   sp=$(published_port "$STANDBY") || die "$STANDBY publishes no 5432 port in $COMPOSE_FILE_PATH"
   printf 'LAZYVIEW_TEST_PG_HA_PRIMARY_DSN=postgres://lv:lv@127.0.0.1:%s/lvtest\n' "$pp"
   printf 'LAZYVIEW_TEST_PG_HA_STANDBY_DSN=postgres://lv:lv@127.0.0.1:%s/lvtest\n' "$sp"
+  # The primary's container, for a leg that has to act inside it (tests/pgsrc_failover_meta.rs pauses
+  # the physical walsender there). Printed only when the trio runs: a pair that is down has none.
+  local pc; pc=$(container_of "$PRIMARY")
+  [ -z "$pc" ] || printf 'LAZYVIEW_TEST_PG_HA_PRIMARY_CONTAINER=%s\n' "$pc"
 }
 
 pair_up() { # the staged bring-up: each stage on its own condition, so a half-built pair names
