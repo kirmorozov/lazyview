@@ -2172,14 +2172,15 @@ impl Engine {
     /// read as ahead of it once the binlog numbering started over), so it is cleared. One read per
     /// start, plus one statement per record cleared.
     pub(super) async fn load_resume_points(&mut self) -> Result<()> {
-        let rows = self.meta.run(async |c| meta::load_resume_at(c).await).await?;
+        let rows = self
+            .meta
+            .run(async |c| meta::load_resume_at(c).await)
+            .await?;
         let start = self.boundary.to_position();
         for ((name, target), text) in rows {
             let at = self.flavor.parse_cursor(&text).map(|c| c.to_position());
             match at {
-                Some(at)
-                    if at > start && self.replay_until.as_ref().is_some_and(|u| at <= *u) =>
-                {
+                Some(at) if at > start && self.replay_until.as_ref().is_some_and(|u| at <= *u) => {
                     self.resume_points.insert((name, target), at);
                 }
                 _ => {

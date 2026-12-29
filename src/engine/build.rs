@@ -116,7 +116,10 @@ impl Engine {
     /// leaves the record, which stays true of any later table of the view (a build reads the
     /// source after the position was recorded), so it is said at DEBUG and not retried.
     pub(super) async fn clear_resume_at(&mut self, idx: usize) {
-        let (name, targets) = (self.slots[idx].name.clone(), self.slots[idx].targets.clone());
+        let (name, targets) = (
+            self.slots[idx].name.clone(),
+            self.slots[idx].targets.clone(),
+        );
         for t in &targets {
             let cleared = self
                 .meta

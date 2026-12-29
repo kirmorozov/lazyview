@@ -811,17 +811,22 @@ impl Engine {
 }
 
 /// #1089: whether slot `s` holds every change logged before `at` in its own table: no pin the
-/// position save waits for on this view (its live buffer, a stale table, a build in flight, a
-/// target behind, the dedup core's buffer, the images kept for lookups —
-/// [`crate::engine::lag::floor_pins_of`] with the images held, as the save reads it) is below
-/// `at`. A view in error holds nothing ([`crate::engine::lag::floor_pins_of`] skips it), so it is
-/// never claimed to. One walk over this one slot's pins.
+/// position save waits for on this view (its live buffer, a stale table, a build in flight, the
+/// dedup core's buffer, the images kept for lookups — [`crate::engine::lag::floor_pins_of`] with
+/// the images held, as the save reads it) is below `at`, and no target of it is behind, down or
+/// owed the whole view. A view in error holds nothing, so it is never claimed to. One walk over
+/// this one slot's pins.
 pub(super) fn holds_everything_before<'a>(
     s: &'a Slot,
     pinned: impl FnMut(u64) -> Option<std::borrow::Cow<'a, Position>>,
     at: &Position,
 ) -> bool {
-    if s.error.is_some() || s.live.is_none() {
+    // A target behind, reported down or owed the whole view (a shed lag entry, which pins
+    // nothing: its keys are gone) is a table that does not hold every change: no claim at all.
+    let Some(l) = s.live.as_ref() else {
+        return false;
+    };
+    if s.error.is_some() || !s.down.is_empty() || !l.lag.is_empty() || !l.behind.is_empty() {
         return false;
     }
     let mut below = false;
@@ -848,12 +853,10 @@ pub(super) fn feed_resumed(slots: &mut [Slot], at: &Position) -> (bool, Option<P
                 l.resume_at = None;
                 fed = true;
             }
-            Some(r) => {
-                if wait.as_ref().is_none_or(|w| r < w) {
-                    wait = Some(r.clone());
-                }
+            Some(r) if wait.as_ref().is_none_or(|w| r < w) => {
+                wait = Some(r.clone());
             }
-            None => {}
+            _ => {}
         }
     }
     (fed, wait)
@@ -1006,9 +1009,9 @@ pub(super) mod tests {
     }
 
     /// #1089: a view swapped in place by a DDL claims its table holds every change before the DDL
-    /// only when none of its own holds is below it: a change in its buffer, a stale table or a
-    /// build in flight from before the DDL each keep the claim from being recorded; a view in error
-    /// claims nothing.
+    /// only when none of its own holds is below it: a change in its buffer, a stale table, a build
+    /// in flight from before the DDL or a target behind each keep the claim from being recorded; a
+    /// view in error claims nothing.
     #[test]
     fn a_resume_position_is_claimed_only_when_the_views_own_holds_are_past_it() {
         use crate::engine::slots::tests::*;
@@ -1036,10 +1039,18 @@ pub(super) mod tests {
             |_| Some(std::borrow::Cow::Borrowed(&core_owed)),
             &ddl_end
         ));
+        let mut slow = live(&p, false, None);
+        slow.behind
+            .insert("t1".to_string(), std::time::Instant::now());
+        assert!(!holds_everything_before(&slot(Some(slow), None), |_| None, &ddl_end));
         let mut failed = slot(Some(live(&p, false, None)), None);
         failed.error = Some("down".to_string());
         assert!(!holds_everything_before(&failed, |_| None, &ddl_end));
-        assert!(!holds_everything_before(&slot(None, None), |_| None, &ddl_end));
+        assert!(!holds_everything_before(
+            &slot(None, None),
+            |_| None,
+            &ddl_end
+        ));
     }
 
     /// #1089: a resumed version waits for its own resume position and is fed once the stream has
@@ -1082,6 +1093,9 @@ pub(super) mod tests {
             (true, None)
         );
         assert_eq!(resume_of(&slots), vec![None, None, None]);
-        assert_eq!(feed_resumed(&mut slots, &pos("binlog.000005", 4)), (false, None));
+        assert_eq!(
+            feed_resumed(&mut slots, &pos("binlog.000005", 4)),
+            (false, None)
+        );
     }
 }

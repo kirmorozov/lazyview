@@ -427,8 +427,7 @@ fn reg_same_reads_ddl_resumes_after_crash_during_another_views_rebuild() {
                 async move {
                     let mut pc = connect(&dsn).await?;
                     let n: Option<i64> =
-                        typed_first(&mut pc, "SELECT COUNT(*) FROM r_status WHERE id = 14")
-                            .await?;
+                        typed_first(&mut pc, "SELECT COUNT(*) FROM r_status WHERE id = 14").await?;
                     Ok(n == Some(1))
                 }
             },
