@@ -1273,13 +1273,15 @@ async fn stream_resume_by_gtid() {
                 pos: 4,
             }
         };
-        let mut reader = BinlogReader::connect_gtid(
+        let mut reader = BinlogReader::connect_session(
             replica_opts(&dsn)?,
             server_id(),
             info.flavor,
             &from,
             saved.as_deref(),
             Duration::from_secs(5),
+            None,
+            &[],
         )
         .await?;
         let mut items: HashMap<u64, String> = HashMap::new();
@@ -1387,13 +1389,15 @@ async fn stream_gtid_start_refuses_unusable_set() {
             let info = server_info(&mut c).await?;
             let pos = current_position(&mut c).await?;
             // A blank (or blank-after-trim) set is no set: the old path runs, unchanged.
-            let r = BinlogReader::connect_gtid(
+            let r = BinlogReader::connect_session(
                 replica_opts(&dsn)?,
                 server_id(),
                 info.flavor,
                 &pos,
                 Some("   "),
                 Duration::from_secs(5),
+                None,
+                &[],
             )
             .await?;
             r.close().await?;
@@ -1410,13 +1414,15 @@ async fn stream_gtid_start_refuses_unusable_set() {
                 ]
             };
             for &bad in bad {
-                let e = BinlogReader::connect_gtid(
+                let e = BinlogReader::connect_session(
                     replica_opts(&dsn)?,
                     server_id(),
                     info.flavor,
                     &pos,
                     Some(bad),
                     Duration::from_secs(5),
+                    None,
+                    &[],
                 )
                 .await
                 .err()

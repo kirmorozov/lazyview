@@ -1987,7 +1987,6 @@ impl Engine {
                 );
             jobs.push(supervisor::TargetJob {
                 name: t.clone(),
-                kind: target.kind,
                 schema,
                 write,
                 endpoint,

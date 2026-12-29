@@ -1038,13 +1038,13 @@ pub struct BinlogReader {
     /// embedder's own read-loop span, so a copied reader hangs its spans under it.
     parent: Option<otel::TraceParent>,
     /// The identity of the server this connection reached, read before the dump was requested
-    /// ([`BinlogReader::connect_on`], #684); `None` when the connect was not asked to check one.
+    /// ([`BinlogReader::connect_session`], #684); `None` when the connect was not asked to check one.
     server: Option<String>,
 }
 
 impl BinlogReader {
     /// Opens a dedicated connection and starts streaming from `from` as replica `server_id`.
-    /// This is the file/pos dump; [`BinlogReader::connect_gtid`] adds the GTID start.
+    /// This is the file/pos dump; [`BinlogReader::connect_session`] also accepts a GTID start.
     ///
     /// The first event is awaited here, so a purged/missing binlog fails `connect` with an error
     /// for which [`crate::source::is_missing_binlog`] is true. With a non-zero `heartbeat` the server sends a
@@ -1058,67 +1058,17 @@ impl BinlogReader {
         from: &Position,
         heartbeat: Duration,
     ) -> Result<Self> {
-        Self::connect_gtid(opts, server_id, flavor, from, None, heartbeat).await
+        Self::connect_session(opts, server_id, flavor, from, None, heartbeat, None, &[]).await
     }
 
-    /// [`BinlogReader::connect`] with a GTID start: when `gtid` carries the `[g=…]` set of the
-    /// start cursor (its text, as [`Cursor`](crate::source::Cursor) stores it), the dump is
-    /// requested as `COM_BINLOG_DUMP_GTID` with that set, an empty file name and position
-    /// [`BINLOG_START_POS`] — the server picks the start from the set, so `from` means nothing to
-    /// the request and is kept only for the tracker's bookkeeping and error text. Without a set
-    /// (or with a blank one) this is exactly `connect`: the file/pos dump of pre-GTID days.
+    /// Opens a replication connection with an optional GTID start and expected server identity,
+    /// and puts the session variables `settings` on the connection **before** the dump is requested
+    /// (#567, #684).
     ///
-    /// On MariaDB the same start is the flavor module's own request: `source/maria.rs` renders
-    /// the `domain-server-seq` list and sets the session variables the server reads, and
-    /// the packet stays the ordinary dump with an empty file name — MariaDB has no GTID payload
-    /// there, so no core branch and no raw-stream access is needed.
-    ///
-    /// A GTID text with no usable transaction is refused here, not sent: an empty GTID dump
-    /// means "from the start of my oldest binlog" to the server, and a silent wrong resume is
-    /// the one outcome the resume bar forbids.
-    ///
-    /// Cost note (owner rule): the set is parsed **once per connection**, here; no event path
-    /// gains a byte, an allocation or a branch.
-    pub async fn connect_gtid(
-        opts: Opts,
-        server_id: u32,
-        flavor: Flavor,
-        from: &Position,
-        gtid: Option<&str>,
-        heartbeat: Duration,
-    ) -> Result<Self> {
-        Self::connect_on(opts, server_id, flavor, from, gtid, heartbeat, None).await
-    }
-
-    /// [`BinlogReader::connect_gtid`] on a named server (#684). `from` and `gtid` belong to one
-    /// server: a binlog position means something only in the binlog it names, and a set is
-    /// continuous only on a server whose history holds it. An endpoint name does not pin that
-    /// server — a VIP or DNS failover, or a proxy, moves it under a running stream, and the next
-    /// connect lands on another server with the same name. So with `server` given, the connection
-    /// reads the identity of the server it reached ([`server_identity`]) first, and when `server`
-    /// is not empty and names another server it is refused with [`ServerChanged`]: no dump is
-    /// requested, so the other server's file and position never reach this one. An empty
-    /// `server` reads the identity without refusing (a caller that has none yet learns it from
-    /// [`BinlogReader::server_identity`]); `None` reads nothing and is `connect_gtid` exactly.
-    ///
-    /// An identity that cannot be read fails the connect, like any other failed step of it: an
-    /// unanswered question never opens the stream.
-    ///
-    /// Cost: one `SELECT` per connection, on the connect path; nothing per event.
-    pub async fn connect_on(
-        opts: Opts,
-        server_id: u32,
-        flavor: Flavor,
-        from: &Position,
-        gtid: Option<&str>,
-        heartbeat: Duration,
-        server: Option<&str>,
-    ) -> Result<Self> {
-        Self::connect_session(opts, server_id, flavor, from, gtid, heartbeat, server, &[]).await
-    }
-
-    /// [`BinlogReader::connect_on`] with the session variables `settings` put on the replication
-    /// connection **before** the dump is requested (#567).
+    /// A non-empty `gtid` requests `COM_BINLOG_DUMP_GTID` (or the MariaDB flavor's equivalent); a
+    /// blank one is the file/pos path. An unusable set is refused before a dump is requested. With
+    /// `server`, the connection's identity is read first and a mismatch is refused with
+    /// [`ServerChanged`]; an empty expected name learns the identity without refusing.
     ///
     /// Why before, and why here: the server's dump thread writes the stream over this connection's
     /// net, whose write timeout the server takes from this session, so a setting that arrives after
@@ -1266,7 +1216,7 @@ impl BinlogReader {
     }
 
     /// The identity of the server this connection reached, read before the dump was requested
-    /// ([`BinlogReader::connect_on`]); `None` when the connect was not asked to check one.
+    /// ([`BinlogReader::connect_session`]); `None` when the connect was not asked to check one.
     pub fn server_identity(&self) -> Option<&str> {
         self.server.as_deref()
     }

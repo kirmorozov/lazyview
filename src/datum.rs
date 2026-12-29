@@ -401,11 +401,6 @@ impl<'a> PgRowImage<'a> {
         matches!(self.cell(c), Some(crate::pgoutput::Column::Unchanged))
     }
 
-    /// Whether column `c` can be read: [`Self::present_at`] and not [`Self::partial_at`].
-    pub fn readable_at(&self, c: usize) -> bool {
-        self.present_at(c) && !self.partial_at(c)
-    }
-
     /// Column `c` as the [`Datum`] the core keys and binds it by, decoded as `col` declares it.
     /// A column past the image and an unchanged TOAST cell both give `Datum::Null`, as
     /// [`Datum::from_binlog`] does for the two shapes of absence beside a SQL NULL; a SQL NULL

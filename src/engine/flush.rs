@@ -1176,7 +1176,7 @@ impl Engine {
         Ok((by_hop.into_iter().collect(), stmts))
     }
 
-    /// One job: its hop items answered on the source (the caller's fence covers `Chunk::high`),
+    /// One job: its hop items answered on the source (the caller's fence covers the chunk),
     /// then its ids refreshed on every target database of the version through `refresh`, as
     /// executor (b) refreshes units.
     ///

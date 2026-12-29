@@ -29,16 +29,23 @@ static PROFILE: PostgreSqlDialect = PostgreSqlDialect {};
 /// here, so no definition of them can reach the plan. Which ones those are is [`super::Scoping`]
 /// ([`unsupported_construct`]), not a list of this file's own.
 pub(crate) fn tokenize_view(sql: &str) -> anyhow::Result<Vec<TokenWithSpan>> {
-    let tokens = Tokenizer::new(&PROFILE, sql)
-        .with_unescape(false)
-        .tokenize_with_location()
-        .map_err(|_| anyhow!("tokenize: the text does not tokenize"))?;
+    let tokens = tokenize(sql).ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))?;
     if let Some(what) = unsupported_construct(&tokens, super::scoping(super::Family::Postgres)) {
         return Err(anyhow!(
             "the definition uses `{what}`, which only a PostgreSQL server has and lazyview does not accept yet: write the view without it"
         ));
     }
     Ok(tokens)
+}
+
+/// Tokens of any text of this family with locations, without unescaping and without the
+/// definition's refusals: a part of a definition already read (a select item, a follow-up
+/// statement), a generated column's expression.
+pub(crate) fn tokenize(sql: &str) -> Option<Vec<TokenWithSpan>> {
+    Tokenizer::new(&PROFILE, sql)
+        .with_unescape(false)
+        .tokenize_with_location()
+        .ok()
 }
 
 /// A query parser over tokens with locations on the PostgreSQL-family profile: the
@@ -1083,7 +1090,30 @@ fn labeled_item(
 /// A double-quoted identifier: the name `a"b` renders as `"a""b"`, which is how this family's
 /// server writes a name that needs quotes and how [`tokenize_view`] leaves it.
 fn qident(id: &str) -> String {
-    format!("\"{}\"", id.replace('"', "\"\""))
+    quote_ident(id)
+}
+
+/// A double-quoted identifier (the case of a quoted name is kept, unlike an unquoted one), a
+/// doubled `"` inside: the name `a"b` renders as `"a""b"`. The family's one quoting rule, which
+/// `crate::target`'s dispatch and the AST constructors ask.
+pub(crate) fn quote_ident(id: &str) -> String {
+    let mut s = String::with_capacity(id.len() + 2);
+    s.push('"');
+    for c in id.chars() {
+        if c == '"' {
+            s.push('"');
+        }
+        s.push(c);
+    }
+    s.push('"');
+    s
+}
+
+/// A double-quoted identifier for the AST. The stored value keeps the doubled `"` a name needs
+/// inside quotes, exactly as [`tokenize_view`] leaves it (no unescaping), so a constructed
+/// identifier and a parsed one of the same name hold the same value.
+pub(crate) fn ast_ident(id: &str) -> sqlparser::ast::Ident {
+    sqlparser::ast::Ident::with_quote('"', id.replace('"', "\"\""))
 }
 
 /// A plan's text the way a refusal names it: whole when a message can hold it, its first
