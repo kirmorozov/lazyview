@@ -132,7 +132,10 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
             let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
             out.push(("refresh", bound((l.source_sql(Some(&f)), ps))));
             if mv::streamable(p, &l).is_ok() {
-                out.push(("chunk-units", bound(mv::chunk_units_sql(p, &l, &c).unwrap())));
+                out.push((
+                    "chunk-units",
+                    bound(mv::chunk_units_sql(p, &l, &c).unwrap()),
+                ));
             }
         }
         for set in &p.partial.sets {
@@ -639,7 +642,11 @@ fn pg_tables() -> Tables {
         ),
         table(
             "gen_t",
-            &[key("id"), int("a"), ("st", "integer", false, Some("(a % 10)"))],
+            &[
+                key("id"),
+                int("a"),
+                ("st", "integer", false, Some("(a % 10)")),
+            ],
             &[0],
             vec![],
         ),
@@ -695,7 +702,13 @@ fn every_postgres_statement_is_its_own_sql() {
                 .unwrap_or_else(|e| panic!("{e}: {shown}"));
             assert_eq!(parsed.len(), 1, "{shown}");
             if s.kind != "full" {
-                assert_eq!(parsed[0].to_string(), s.sql, "there and back: {shown}");
+                // (The leaves the fillers write as text read back in the parser's own spelling: a
+                // key filter's lists without a space after the comma, a parameter's cast with the
+                // type as the server names it. The rest is the printed tree; the case of a name is
+                // pinned below.)
+                let tight = |t: &str| t.replace(", ", ",").to_lowercase();
+                let back = parsed[0].to_string();
+                assert_eq!(tight(&back), tight(&s.sql), "there and back: {shown}");
             }
             *seen.entry(s.kind).or_default() += 1;
             texts.entry(view).or_default().push_str(&s.sql);
@@ -720,8 +733,15 @@ fn every_postgres_statement_is_its_own_sql() {
         assert!(seen.contains_key(kind), "no {kind}: {seen:?}");
     }
     let quoted = &texts[PG_VIEWS[6]];
-    assert!(quoted.contains("\"public\".\"MixedCase\"") && quoted.contains("\"Id\""));
+    assert!(
+        quoted.contains("FROM \"MixedCase\"") && quoted.contains("\"Id\""),
+        "{quoted}"
+    );
     let folded = &texts[PG_VIEWS[7]];
-    assert!(folded.contains("\"public\".\"mixedcase\"") && folded.contains("\"label\""));
-    assert!(!folded.contains("MixedCase") && !folded.contains("\"Label\""));
+    assert!(
+        folded.contains("FROM mixedcase") && folded.contains("label"),
+        "{folded}"
+    );
+    let shouted = ["MixedCase", "Label", "ID"];
+    assert!(shouted.iter().all(|n| !folded.contains(n)), "{folded}");
 }

@@ -1417,14 +1417,18 @@ fn plan_block_impl(
         || has_collate(&*select)
         || order_usage.as_ref().is_some_and(has_collate);
     // Unaliased expressions as written: the server names the column after the text (or
-    // `Name_exp_<n>`, or a unique variant of a duplicate), as for the real view.
+    // `Name_exp_<n>`, or a unique variant of a duplicate), as for the real view. The text is the
+    // definition's, so a statement carries it only when it is the plan's own family's: a
+    // definition text of another family (the cross-family planner tests) is never printed into
+    // this family's statements, whose items then print from the tree.
+    let same_text = def.text_family == def.family;
     let written = select
         .projection
         .iter()
         .zip(&item_sql)
         .map(|(item, src)| match item {
             SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => None,
-            SelectItem::UnnamedExpr(_) => src.map(str::to_string),
+            SelectItem::UnnamedExpr(_) if same_text => src.map(str::to_string),
             _ => None,
         })
         .collect();

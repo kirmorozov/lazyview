@@ -12,8 +12,7 @@ use super::*;
 use crate::analyzer::{binary, call, cast, exists, is_in, number, table_factor};
 use crate::dialect::rewrite::Unsupported;
 use crate::dialect::text::{
-    keys_place, nth_place, print, rows as changed_rows, select, template, Cell, Statement,
-    Template,
+    keys_place, nth_place, print, rows as changed_rows, select, template, Cell, Statement, Template,
 };
 
 /// The finished statements of a plan that do not depend on the types of its columns (those are

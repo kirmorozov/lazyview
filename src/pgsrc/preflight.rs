@@ -1448,9 +1448,24 @@ mod tests {
             on_update: FkAction::Restrict,
         };
         [
-            table("MixedCase", &[("Id", true), ("Label", false)], vec![0], vec![]),
-            table("mixedcase", &[("id", true), ("label", false)], vec![0], vec![]),
-            table("items", &[("id", true), ("kind_id", false)], vec![0], vec![]),
+            table(
+                "MixedCase",
+                &[("Id", true), ("Label", false)],
+                vec![0],
+                vec![],
+            ),
+            table(
+                "mixedcase",
+                &[("id", true), ("label", false)],
+                vec![0],
+                vec![],
+            ),
+            table(
+                "items",
+                &[("id", true), ("kind_id", false)],
+                vec![0],
+                vec![],
+            ),
             table(
                 "item_values",
                 &[("item_id", true), ("key_id", true), ("val", false)],
@@ -1459,7 +1474,12 @@ mod tests {
             ),
         ]
         .into_iter()
-        .map(|t| (("public".to_string(), t.name.clone()), std::sync::Arc::new(t)))
+        .map(|t| {
+            (
+                ("public".to_string(), t.name.clone()),
+                std::sync::Arc::new(t),
+            )
+        })
         .collect()
     }
 
@@ -1475,22 +1495,31 @@ mod tests {
     /// its plan: a select view answers a change from the old row, a full one does not.
     #[test]
     fn from_view_names_the_tables_as_the_catalog_does() {
-        let quoted = planned_of("CREATE VIEW v AS SELECT \"Id\", \"Label\" FROM \"MixedCase\"").unwrap();
+        let quoted =
+            planned_of("CREATE VIEW v AS SELECT \"Id\", \"Label\" FROM \"MixedCase\"").unwrap();
         let shown: Vec<_> = quoted
             .iter()
             .map(|p| (p.qualified(), p.view.clone(), p.needs_before_image))
             .collect();
         assert_eq!(
             shown,
-            vec![("\"public\".\"MixedCase\"".to_string(), Some("v".to_string()), true)]
+            vec![(
+                "\"public\".\"MixedCase\"".to_string(),
+                Some("v".to_string()),
+                true
+            )]
         );
         let folded = planned_of("CREATE VIEW w AS SELECT ID, Label FROM MixedCase").unwrap();
         assert_eq!(folded.len(), 1);
         assert_eq!(folded[0].qualified(), "\"public\".\"mixedcase\"");
         let full =
-            planned_of("CREATE VIEW f AS SELECT id FROM mixedcase ORDER BY random() LIMIT 2").unwrap();
+            planned_of("CREATE VIEW f AS SELECT id FROM mixedcase ORDER BY random() LIMIT 2")
+                .unwrap();
         assert_eq!(full.len(), 1);
-        assert_eq!((full[0].table.as_str(), full[0].needs_before_image), ("mixedcase", false));
+        assert_eq!(
+            (full[0].table.as_str(), full[0].needs_before_image),
+            ("mixedcase", false)
+        );
     }
 
     /// The watched set is the plan's tables and the tables its routes read, each once: a join of
@@ -1523,6 +1552,9 @@ mod tests {
         let plan = crate::analyzer::plan(&d, "public", &cat).unwrap();
         cat.remove(&("public".to_string(), "mixedcase".to_string()));
         let e = Planned::from_view(&plan, &cat).unwrap_err().to_string();
-        assert!(e.contains("view `v`") && e.contains("`public`.`mixedcase`"), "{e}");
+        assert!(
+            e.contains("view `v`") && e.contains("`public`.`mixedcase`"),
+            "{e}"
+        );
     }
 }

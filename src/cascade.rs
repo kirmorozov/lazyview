@@ -729,9 +729,10 @@ mod tests {
             "UNIX_TIMESTAMP(`ts`)"
         );
         assert_eq!(
-            seed_expr(Family::Mysql, &Column::new(
-                "flag", "bit", "bit(4)", None, None, None, false
-            ))
+            seed_expr(
+                Family::Mysql,
+                &Column::new("flag", "bit", "bit(4)", None, None, None, false)
+            )
             .to_string(),
             "CAST(`flag` AS UNSIGNED)"
         );

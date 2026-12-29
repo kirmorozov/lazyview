@@ -1164,7 +1164,10 @@ async fn pgsrc_preflight_plans_the_tables_a_view_names() {
         return;
     };
     let db = pg::new_pg_db(&servers[0], "pfview").await.unwrap();
-    let client = db.client().await.expect("a connection to the source schema");
+    let client = db
+        .client()
+        .await
+        .expect("a connection to the source schema");
     client
         .batch_execute(
             "CREATE TABLE \"MixedCase\" (\"Id\" integer PRIMARY KEY, \"Label\" text); \

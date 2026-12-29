@@ -622,7 +622,10 @@ async fn pgsrc_source_select_refuses_an_unnamed_item() {
 /// SET NULL one (`customers` on `regions`), a STORED generated column (`gen_t.st`), and the
 /// mixed-case table `"MixedCase"` beside its folded twin `mixedcase`.
 const STATEMENT_DDL: &[(&str, &str)] = &[
-    ("regions", "CREATE TABLE regions (id integer PRIMARY KEY, name text)"),
+    (
+        "regions",
+        "CREATE TABLE regions (id integer PRIMARY KEY, name text)",
+    ),
     (
         "customers",
         "CREATE TABLE customers (id integer PRIMARY KEY, name text, \
@@ -827,7 +830,10 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
         return;
     };
     let db = pg::new_pg_db(&servers[0], "srcselkinds").await.unwrap();
-    let pg = db.client().await.expect("a connection to the source schema");
+    let pg = db
+        .client()
+        .await
+        .expect("a connection to the source schema");
     setup_session(&pg).await.expect("the session GUCs");
     for (_, ddl) in STATEMENT_DDL {
         pg.batch_execute(ddl).await.expect(ddl);
@@ -849,9 +855,15 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
         let samples = lazyview::engine::samples::samples(&p, &layout, INTS)
             .unwrap_or_else(|e| panic!("{TEST}: {view}: {e:#}"));
         let shown = |s: &lazyview::engine::samples::Sample| {
-            format!("{} of `{view}` ({:?}): {} {:?}", s.kind, p.mode, s.sql, s.values)
+            format!(
+                "{} of `{view}` ({:?}): {} {:?}",
+                s.kind, p.mode, s.sql, s.values
+            )
         };
-        let build = samples.iter().find(|s| s.kind == "build").map(|s| s.sql.clone());
+        let build = samples
+            .iter()
+            .find(|s| s.kind == "build")
+            .map(|s| s.sql.clone());
         let (mut lineage, mut partial) = (p.lineage.iter(), p.partial.sets.iter());
         for s in &samples {
             let (names, rows) = run_rows(&pg, &s.sql, &s.values, None)
@@ -863,18 +875,40 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
             let units: Vec<usize> = layout.unit_pos.clone();
             let n = units.len();
             let want = match s.kind {
-                "refresh" => keyed_oracle(&pg, build, &bnames, &units, &(0..bnames.len()).collect::<Vec<_>>(), INTS).await,
+                "refresh" => {
+                    keyed_oracle(
+                        &pg,
+                        build,
+                        &bnames,
+                        &units,
+                        &(0..bnames.len()).collect::<Vec<_>>(),
+                        INTS,
+                    )
+                    .await
+                }
                 "chunk-units" => keyed_oracle(&pg, build, &bnames, &units, &units, INTS).await,
                 "units" => run_rows(&pg, build, &[], Some(&units)).await.map(|r| r.1),
                 "keys" => {
                     let k = lineage.next().expect("one key lookup per lineage key");
-                    let at: Vec<usize> = k.cols.iter().map(|c| bnames.iter().position(|b| b == c).unwrap()).collect();
+                    let at: Vec<usize> = k
+                        .cols
+                        .iter()
+                        .map(|c| bnames.iter().position(|b| b == c).unwrap())
+                        .collect();
                     keyed_oracle(&pg, build, &bnames, &at, &units, INTS).await
                 }
                 "partial" => {
                     let set = partial.next().expect("one partial read per set");
                     let at: Vec<usize> = set.iter().map(|&u| units[u]).collect();
-                    keyed_oracle(&pg, build, &bnames, &at, &(0..bnames.len()).collect::<Vec<_>>(), INTS).await
+                    keyed_oracle(
+                        &pg,
+                        build,
+                        &bnames,
+                        &at,
+                        &(0..bnames.len()).collect::<Vec<_>>(),
+                        INTS,
+                    )
+                    .await
                 }
                 _ => continue,
             }
@@ -882,7 +916,10 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
             let got = match s.kind {
                 "chunk-units" | "units" | "keys" => {
                     let pick: Vec<usize> = (0..n).collect();
-                    run_rows(&pg, &s.sql, &s.values, Some(&pick)).await.unwrap().1
+                    run_rows(&pg, &s.sql, &s.values, Some(&pick))
+                        .await
+                        .unwrap()
+                        .1
                 }
                 _ => rows,
             };
@@ -890,9 +927,20 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
         }
         for s in samples.iter().filter(|s| s.kind == "seed") {
             let (_, rows) = run_rows(&pg, &s.sql, &s.values, None).await.unwrap();
-            let child = p.cascades.iter().find_map(|c| c.map.as_ref().map(|_| &c.child)).unwrap();
+            let child = p
+                .cascades
+                .iter()
+                .find_map(|c| c.map.as_ref().map(|_| &c.child))
+                .unwrap();
             let count: i64 = pg
-                .query_one(&format!("SELECT count(*) FROM {}.{}", quote(&child.0), quote(&child.1)), &[])
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM {}.{}",
+                        quote(&child.0),
+                        quote(&child.1)
+                    ),
+                    &[],
+                )
                 .await
                 .unwrap()
                 .get(0);
@@ -901,10 +949,17 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
         for s in samples.iter().filter(|s| s.kind == "derive") {
             let st = pg.prepare(&s.sql).await.unwrap();
             let params: Vec<TextParam> = s.values.iter().map(text_param).collect();
-            let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-                params.iter().map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+            let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+                .iter()
+                .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
+                .collect();
             let rows = pg.query(&st, &refs).await.unwrap();
-            assert_eq!(rows.len(), INTS.len(), "{TEST}: one value per row: {}", shown(s));
+            assert_eq!(
+                rows.len(),
+                INTS.len(),
+                "{TEST}: one value per row: {}",
+                shown(s)
+            );
         }
         if view.contains("\"MixedCase\"") {
             let build = build.as_deref().unwrap();
@@ -913,14 +968,25 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
             assert_eq!(rows, vec!["(1,Upper)", "(2,Case)"], "{build}");
         } else if view.contains("MixedCase") {
             let build = build.as_deref().unwrap();
-            assert!(build.contains("\"mixedcase\""), "{build}");
+            assert!(build.contains("FROM mixedcase"), "{build}");
             let (_, rows) = run_rows(&pg, build, &[], Some(&[0, 1])).await.unwrap();
             assert_eq!(rows, vec!["(1,lower)", "(2,case)", "(3,only)"], "{build}");
         }
     }
     for kind in [
-        "full", "build", "refresh", "chunk-units", "partial", "units", "keys", "presence",
-        "lookup", "combination", "derive", "hop", "seed",
+        "full",
+        "build",
+        "refresh",
+        "chunk-units",
+        "partial",
+        "units",
+        "keys",
+        "presence",
+        "lookup",
+        "combination",
+        "derive",
+        "hop",
+        "seed",
     ] {
         assert!(seen.contains_key(kind), "{TEST}: no {kind} ran: {seen:?}");
     }

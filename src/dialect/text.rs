@@ -441,7 +441,10 @@ mod tests {
         let t = |e: Expr| template(Family::Mysql, &e, &[]).unwrap().with_keys("K");
         let text = |s: &str| Expr::Identifier(Ident::new(s));
         assert_eq!(t(text("a \u{E000} b")), "a \u{E000} b");
-        assert_eq!(t(text("a \u{E000}x\u{E000}keys\u{E000} b")), "a \u{E000}xK b");
+        assert_eq!(
+            t(text("a \u{E000}x\u{E000}keys\u{E000} b")),
+            "a \u{E000}xK b"
+        );
         let place = crate::analyzer::binary(
             keys_place(),
             sqlparser::ast::BinaryOperator::Eq,
@@ -477,6 +480,8 @@ mod tests {
         let mut next = 4;
         t.write_from(&mut out, &mut next, "", |_| 3);
         assert_eq!(next, 7);
-        assert!(out.contains("CAST($4 AS DATE) AS \"a\"") && out.ends_with("CAST($6 AS DATE), 1) AS r"));
+        assert!(
+            out.contains("CAST($4 AS DATE) AS \"a\"") && out.ends_with("CAST($6 AS DATE), 1) AS r")
+        );
     }
 }

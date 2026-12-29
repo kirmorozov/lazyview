@@ -704,7 +704,12 @@ impl ViewPlan {
         }
         match found {
             true => Ok(true),
-            false if self.cascades.iter().any(|c| named(&c.parent.schema, &c.parent.name)) => {
+            false
+                if self
+                    .cascades
+                    .iter()
+                    .any(|c| named(&c.parent.schema, &c.parent.name)) =>
+            {
                 // A parent whose cascade rebuilds the view: no old row is read.
                 Ok(false)
             }

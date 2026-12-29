@@ -78,7 +78,11 @@ pub fn samples(p: &ViewPlan, l: &Layout, ints: &[i64]) -> anyhow::Result<Vec<Sam
     }
     for x in &p.presence {
         let v = Datum::Int(ints.first().copied().unwrap_or_default());
-        out.push(sample("presence", p.key_lookup_sql(&x.holds(&v)), Vec::new()));
+        out.push(sample(
+            "presence",
+            p.key_lookup_sql(&x.holds(&v)),
+            Vec::new(),
+        ));
     }
     let plain: Vec<usize> = plain_lookups(p)
         .filter(|&a| {
@@ -97,7 +101,11 @@ pub fn samples(p: &ViewPlan, l: &Layout, ints: &[i64]) -> anyhow::Result<Vec<Sam
         sets.push(plain.clone());
     }
     for set in sets {
-        let kind = if set.len() == 1 { "lookup" } else { "combination" };
+        let kind = if set.len() == 1 {
+            "lookup"
+        } else {
+            "combination"
+        };
         let parts: Vec<_> = set.iter().map(|&a| (a, &images[a], &[][..])).collect();
         for (sql, values) in LookupRun::new(p, &parts, usize::MAX)? {
             out.push(sample(kind, sql, values));
@@ -109,7 +117,11 @@ pub fn samples(p: &ViewPlan, l: &Layout, ints: &[i64]) -> anyhow::Result<Vec<Sam
         };
         let d = d.as_ref().map_err(|why| anyhow::anyhow!("derive: {why}"))?;
         let rows = keys(d.cols.len());
-        out.push(sample("derive", d.sql(rows.len()), d.params(t, rows.iter())));
+        out.push(sample(
+            "derive",
+            d.sql(rows.len()),
+            d.params(t, rows.iter()),
+        ));
     }
     for o in AccessPlan::of(p).occurrences {
         if let Path::Hop(hop) = o.path {

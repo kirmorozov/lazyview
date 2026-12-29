@@ -409,7 +409,9 @@ fn hop(p: &ViewPlan, y: usize) -> Result<Hop, String> {
     Ok(Hop {
         link_cols: c.links.iter().map(|&(col, _)| col).collect(),
         partner,
-        select: select(keys_place()).template(&[]).map_err(|e| printed(&e))?,
+        select: select(keys_place())
+            .template(&[])
+            .map_err(|e| printed(&e))?,
         labelled: follow::labelled(select(nested))
             .template(&[])
             .map_err(|e| printed(&e))?,
