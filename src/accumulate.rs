@@ -822,8 +822,7 @@ fn filter_key_slices_in<'a>(
     let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
     let json = |i: usize| kind(i) == UnitKind::Json;
     let local = |i: usize, d: &Datum| {
-        kind(i) == UnitKind::Timestamp
-            && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+        kind(i) == UnitKind::Timestamp && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
     };
     // The parameter of a key part of unit `i`, and the number of the next one.
     let mut next = first;
@@ -968,16 +967,17 @@ impl UnitChunkKeysRef<'_> {
                 (or_join(parts), Vec::new())
             }
             UnitChunkKeysRef::Keys(keys) => {
-                filter_key_slices(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
+                filter_key_slices_main(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
             }
             UnitChunkKeysRef::SharedKeys(keys) => {
-                filter_key_slices(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
+                filter_key_slices_main(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
             }
         }
     }
 }
 
-fn filter_key_slices<'a>(
+#[cfg(test)]
+fn filter_key_slices_main<'a>(
     keys: impl Iterator<Item = &'a [Datum]>,
     exprs: &[String],
     kinds: &[UnitKind],
