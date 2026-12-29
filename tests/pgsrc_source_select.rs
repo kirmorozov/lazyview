@@ -747,13 +747,12 @@ async fn run_rows(
     let names: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
     let items = match pick {
         None => "s.*".to_string(),
-        Some(at) => at
-            .iter()
-            .map(|&i| format!("s.{}", quote(&names[i])))
-            .collect::<Vec<_>>()
-            .join(", "),
+        Some(at) => positions(at),
     };
-    let wrapped = format!("SELECT DISTINCT ROW({items})::text FROM ({sql}) AS s");
+    let wrapped = format!(
+        "SELECT DISTINCT ROW({items})::text FROM {}",
+        by_position(sql, names.len())
+    );
     let params: Vec<TextParam> = values.iter().map(text_param).collect();
     let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
         .iter()
@@ -771,6 +770,21 @@ async fn run_rows(
     Ok((names, rows))
 }
 
+/// `(sql) AS s(c0, c1, ...)`: the statement's columns named by position, so two of its items that
+/// share a name (a grouped view's units cursor reads a unit and the item it is) stay two columns.
+fn by_position(sql: &str, columns: usize) -> String {
+    let names: Vec<String> = (0..columns).map(|i| format!("c{i}")).collect();
+    format!("({sql}) AS s({})", names.join(", "))
+}
+
+/// `s.c<i>, ...` of [`by_position`] for the positions `at`.
+fn positions(at: &[usize]) -> String {
+    at.iter()
+        .map(|i| format!("s.c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -786,19 +800,17 @@ async fn keyed_oracle(
     out: &[usize],
     ints: &[i64],
 ) -> Result<Vec<String>> {
-    let cols = |ps: &[usize]| {
-        ps.iter()
-            .map(|&i| format!("s.{}", quote(&names[i])))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let cols = positions;
     let keys: Vec<String> = ints
         .iter()
-        .map(|i| format!("ROW({})", vec![i.to_string(); at.len()].join(", ")))
+        // (A quoted literal: the server types it as the column it is compared with, as it
+        // types the statements' own untyped parameters.)
+        .map(|i| format!("ROW({})", vec![format!("'{i}'"); at.len()].join(", ")))
         .collect();
     let sql = format!(
-        "SELECT DISTINCT ROW({})::text FROM ({build}) AS s WHERE ROW({}) IN ({})",
+        "SELECT DISTINCT ROW({})::text FROM {} WHERE ROW({}) IN ({})",
         cols(out),
+        by_position(build, names.len()),
         cols(at),
         keys.join(", ")
     );
@@ -927,17 +939,21 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
         }
         for s in samples.iter().filter(|s| s.kind == "seed") {
             let (_, rows) = run_rows(&pg, &s.sql, &s.values, None).await.unwrap();
-            let child = p
-                .cascades
+            // Every child row that holds a parent (its FK not NULL: a row without one is no
+            // cascade's), the map's filters being none here.
+            let c = p.cascades.iter().find(|c| c.map.is_some()).unwrap();
+            let held: Vec<String> = c
+                .child_cols
                 .iter()
-                .find_map(|c| c.map.as_ref().map(|_| &c.child))
-                .unwrap();
+                .map(|&k| format!("{} IS NOT NULL", quote(&c.child_table.columns[k].name)))
+                .collect();
             let count: i64 = pg
                 .query_one(
                     &format!(
-                        "SELECT count(*) FROM {}.{}",
-                        quote(&child.0),
-                        quote(&child.1)
+                        "SELECT count(*) FROM {}.{} WHERE {}",
+                        quote(&c.child.0),
+                        quote(&c.child.1),
+                        held.join(" AND ")
                     ),
                     &[],
                 )

@@ -51,7 +51,17 @@ pub fn samples(p: &ViewPlan, l: &Layout, ints: &[i64]) -> anyhow::Result<Vec<Sam
     let n = p.unit_exprs.len();
     if n > 0 {
         let mut chunks = vec![UnitChunk::Keys(keys(n))];
-        if n == 1 {
+        // An integer run (literals, no parameter) is what the keys of an integer unit column
+        // become; a key of any other column never decodes to integers.
+        let integer = |&(a, c): &(usize, usize)| {
+            let ty = p.aliases[a].table.columns[c].data_type.as_str();
+            matches!(
+                ty,
+                "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
+            )
+        };
+        let reads = p.unit_refs.first();
+        if n == 1 && reads.is_some_and(|r| !r.is_empty() && r.iter().all(integer)) {
             chunks.push(UnitChunk::Ints(ints.to_vec()));
         }
         for c in &chunks {
