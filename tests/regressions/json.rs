@@ -3,7 +3,7 @@ use super::*;
 /// JSON unit keys (MySQL/Percona) must be matched as JSON values: the server groups JSON-equal
 /// values (`{"a": 1}` with `{"a": 1.0}`) but compares a JSON column with a plain string
 /// parameter as text, so the refresh filters (source read, MV read and the DELETE) never found a
-/// dirty unit's rows and the MV went stale. Drives `mv::apply` directly with the filters the
+/// dirty unit's rows and the MV went stale. Drives `mv::apply_prepared` directly with the filters the
 /// engine uses: the planner still runs JSON group keys in full mode, so no engine path reaches
 /// them yet. MariaDB (JSON is LONGTEXT) runs the plain path.
 #[test]
@@ -57,13 +57,14 @@ fn reg_json_unit_filters_match_json_equal_groups() {
         let key = |mysql: &str, mariadb: &str| j(if maria { mariadb } else { mysql });
         // Initial fill of the single-column view (the whole view).
         let r = rows(&mut c, &l_j, sel_j, &["doc"], None).await?;
-        mv::apply(
+        let prepared = mv::prepare(&l_j, r.clone());
+        mv::apply_prepared(
             &mut c,
             &db.name,
             &name_for(&db, "mv_j"),
             &l_j,
             None,
-            &r,
+            &prepared,
             &w,
             &metrics,
             mv::Gate::OPEN,
@@ -82,13 +83,14 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             "source read of the two dirty JSON units found {} groups, expected 1",
             r.len()
         );
-        mv::apply(
+        let prepared = mv::prepare(&l_j, r.clone());
+        mv::apply_prepared(
             &mut c,
             &db.name,
             &name_for(&db, "mv_j"),
             &l_j,
             Some(&chunk),
-            &r,
+            &prepared,
             &w,
             &metrics,
             mv::Gate::OPEN,
@@ -119,13 +121,14 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             "deleted JSON unit still has {} source groups",
             r.len()
         );
-        mv::apply(
+        let prepared = mv::prepare(&l_j, r.clone());
+        mv::apply_prepared(
             &mut c,
             &db.name,
             &name_for(&db, "mv_j"),
             &l_j,
             Some(&chunk),
-            &r,
+            &prepared,
             &w,
             &metrics,
             mv::Gate::OPEN,
@@ -134,13 +137,14 @@ fn reg_json_unit_filters_match_json_equal_groups() {
         check(&mut c, "mv_j", orc_j, on_j, "delete of a JSON group").await?;
         // Composite units with NULLs: plain tuples and the null-safe branch bind per position.
         let r = rows(&mut c, &l_gj, sel_gj, &["g", "doc"], None).await?;
-        mv::apply(
+        let prepared = mv::prepare(&l_gj, r.clone());
+        mv::apply_prepared(
             &mut c,
             &db.name,
             &name_for(&db, "mv_gj"),
             &l_gj,
             None,
-            &r,
+            &prepared,
             &w,
             &metrics,
             mv::Gate::OPEN,
@@ -168,13 +172,14 @@ fn reg_json_unit_filters_match_json_equal_groups() {
             "source read of the composite JSON units found {} groups, expected 3",
             r.len()
         );
-        mv::apply(
+        let prepared = mv::prepare(&l_gj, r.clone());
+        mv::apply_prepared(
             &mut c,
             &db.name,
             &name_for(&db, "mv_gj"),
             &l_gj,
             Some(&chunk),
-            &r,
+            &prepared,
             &w,
             &metrics,
             mv::Gate::OPEN,
@@ -244,7 +249,7 @@ fn reg_json_group_key_view() {
 /// A JSON unit key in a layout that also reads TIMESTAMP columns as epochs: the DELETE of a
 /// changed unit runs in the `+00:00` session with the keys from the rows and bound JSON keys as
 /// plain strings, which a MySQL JSON column never equals, so the unit's old row stayed next to
-/// the new one. Drives `mv::apply` directly (the planner runs JSON group keys in full mode).
+/// the new one. Drives `mv::apply_prepared` directly (the planner runs JSON group keys in full mode).
 #[test]
 fn reg_json_unit_delete_with_epoch_timestamps() {
     scenario("reg_json_epoch", |ctx| async move {
@@ -278,13 +283,14 @@ fn reg_json_unit_delete_with_epoch_timestamps() {
         )
         .await?;
         let r = rows(&mut c, &l, sel, &["doc"], None).await?;
-        mv::apply(
+        let prepared = mv::prepare(&l, r.clone());
+        mv::apply_prepared(
             &mut c,
             &db.name,
             &name_for(&db, "mv_jt"),
             &l,
             None,
-            &r,
+            &prepared,
             &w,
             &metrics,
             mv::Gate::OPEN,
@@ -320,13 +326,14 @@ fn reg_json_unit_delete_with_epoch_timestamps() {
             exec(&mut c, stmt).await?;
             let chunk = UnitChunk::Keys(keys.into_iter().map(|k| Box::new([k]) as _).collect());
             let r = rows(&mut c, &l, sel, &["doc"], Some(&chunk)).await?;
-            mv::apply(
+            let prepared = mv::prepare(&l, r.clone());
+            mv::apply_prepared(
                 &mut c,
                 &db.name,
                 &name_for(&db, "mv_jt"),
                 &l,
                 Some(&chunk),
-                &r,
+                &prepared,
                 &w,
                 &metrics,
                 mv::Gate::OPEN,

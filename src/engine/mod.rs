@@ -1945,7 +1945,7 @@ struct Engine {
     /// makes the commit-order fence row — a writer-side mechanism — skip; visibility is then
     /// the GTID wait or the snapshot position. `None` until probed on this connection.
     read_node: Option<bool>,
-    /// Whether the current stream round opened by GTID dump (`connect_gtid` with a set): an
+    /// Whether the current stream round opened by GTID dump (`connect_session` with a set): an
     /// XA COMMIT that arrives without its prepared transaction over such a dump is the
     /// server's own redelivery artifact (it does not resend the body of a transaction it
     /// logged prepared before this connect), not a failover to answer with rebuilds.

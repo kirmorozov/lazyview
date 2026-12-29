@@ -48,8 +48,8 @@ pub use self::parse::{
 };
 pub(crate) use self::plan::{int_sql, QueryShape};
 pub use self::plan::{
-    AliasPlan, CascadeRoute, Clauses, ConstFilter, Edge, LineageKey, MapPlan, Mode, PartialUnits,
-    Pinned, Presence, QueryProof, SemiJoin, UnionBranches, ViewPlan,
+    AliasPlan, CascadeRoute, ConstFilter, Edge, LineageKey, MapPlan, Mode, PartialUnits, Pinned,
+    Presence, QueryProof, SemiJoin, UnionBranches, ViewPlan,
 };
 pub(crate) use self::routes::{cascade_routes, join_constraint};
 pub(crate) use self::vocab::{ident_name, qident, STAR_USING};

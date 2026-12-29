@@ -372,7 +372,7 @@ impl Cache {
     }
 
     /// Keeps `row` under `key` of route `ci`, growing `routes` on first use; a kept key whose
-    /// FK moved (feed_map passes old = None) leaves no stale entry in `by_fk`.
+    /// FK moved (feed_map_with_image passes old = None) leaves no stale entry in `by_fk`.
     pub fn put(&mut self, ci: usize, key: Key, row: KeptRow) {
         self.ensure_route(ci);
         let route = &mut self.routes[ci];

@@ -2937,8 +2937,6 @@ pub struct Diff {
     /// [`insert_new_rows`]) and upserts on PostgreSQL, whose conflict target is the row key alone
     /// and whose keys compare by their bytes. Empty for every other table.
     pub inserts_new: Vec<Vec<Value>>,
-    /// Rows compared (old + new), for statistics.
-    pub compared: usize,
     /// With a declared UNIQUE only (#650, see [`order`]): the changed rows of the first group that
     /// keep a unique value, each moved in place by one UPDATE, after its inserts and before its
     /// vanished keys (keyless: its surplus old copies).
@@ -3197,8 +3195,60 @@ fn same_rows(a: &[&Row2], b: &[&Row2]) -> bool {
 
 /// Compares old MV rows with the prepared new rows per unit, and within a changed unit per row
 /// key when the layout has one (pure CPU work).
+///
+/// Cost (guard R3; file:line references are to 043f9634): `diff` itself does 0 queries and runs
+/// once per apply/diff chunk invocation, never per binlog event (`src/mv.rs:3271-3273`). Let R =
+/// old + new rows of the chunk, m = the diff's row-level ops (`ops.len()` when `order::plan` runs),
+/// U = the target's declared UNIQUE sets, E = the edges `order::plan` builds, and B = bytes of
+/// values read by an operation; B_row is the combined bytes of the values inspected in two compared
+/// rows and B_key that of a compared/hashed key. `Datum::Bytes(Vec<u8>)` ordering/hash
+/// (`src/datum.rs:18-28`) and collate's text walk (`src/mv/collate.rs:46-65,197-225`) make the
+/// value walk of one row comparison O(B_row), not O(W) columns, and one key hash O(B_key).
+/// ENUM/SET label lookup can additionally scan the column's `column_type` string
+/// (`src/mv/collate.rs:325-373`), so that schema-dependent cost is separate.
+///
+/// Grouping old rows at `src/mv.rs:2049-2054,2424-2429`, the unit lookups at
+/// `src/mv.rs:2442-2448`, and new rows in `prepare` at `src/mv.rs:2079-2091` perform O(R) expected
+/// HashMap operations, with key construction/hash costing O(B_key) (O(B_row) for a whole-row key).
+/// The keyless counts/left maps and keyed `by_key` maps (`src/mv.rs:2461-2466,2500-2506,2565-2572`)
+/// add O(R) expected inserts/lookups, with whole-row hashes O(B_row) or row-key hashes O(B_key).
+/// `same_rows` (`src/mv.rs:2402-2410`) sorts two
+/// vectors in O(k log k) comparisons for a unit with k rows, plus O(k) equality comparisons; the
+/// unit and row-key calls at `src/mv.rs:2449,2587,2633` sum to O(R log R) comparisons, each
+/// O(B_row). The other diff/result sorts at `src/mv.rs:2475-2476,2540-2554` are O(R log R)
+/// comparisons, or O(m log m) for planned op/result vectors, with the same byte-aware cost.
+/// One keyless planned Delete does `o.iter().filter(...).take(1)` per surplus value
+/// (`src/mv.rs:2486`), so that nested scan can cost O(R*m) row comparisons (O(R^2) since m=O(R)).
+///
+/// `order::plan` (`src/mv/order.rs:132-227`) has O(m) passes over ops in `pair_moves`
+/// (`src/mv/order.rs:265-330`), `locked_units` (`src/mv/order.rs:144-148`), the `by_unit`/`after`
+/// pass (`src/mv/order.rs:151-169`), and `emit` (`src/mv/order.rs:545-553`). `pair_moves` and
+/// `frees_before_takes` also iterate the U sets (`src/mv/order.rs:282-297,343-388`), hence O(U*m)
+/// op iterations; the latter also visits old-row values, at most R per set. HashMap inserts and
+/// lookups are expected O(1) each: an ordinary pass has O(m) expected map work for the by-unit/left
+/// maps, and the per-set maps together have O(U*(m+R)) entries/operations (including old-row
+/// values) (`src/mv/order.rs:279-285,304-315,344-378`), with each key hash O(B_key). The `.find`
+/// over a takers vector (`src/mv/order.rs:290-297`) can scan O(U*m^2) entries in the worst case.
+/// Keyless pair sorts (`src/mv/order.rs:317-318`) and emit's per-group key/row/move/delete sorts
+/// (`src/mv/order.rs:557-597`) take O(m log m) comparisons in total, each O(B_row) or O(B_key).
+///
+/// `after` edges and the two per-unit barriers add O(m) edges (`src/mv/order.rs:154-192`).
+/// `frees_before_takes` expands a free list only for a singleton taker
+/// (`src/mv/order.rs:376-387`), so its edges are bounded by the per-set free-entry count; with at
+/// most R old-row references, E is O(m + U*(m+R)) (the R term is needed because an op can carry
+/// multiple old rows). `levels` (`src/mv/order.rs:393-413`) is a topological traversal in
+/// O(n+E)=O(m+E) node/edge operations per call, n=O(m), called once and again after cycle removal;
+/// its `step` callback can add O(E) byte-aware comparisons. `emit` (`src/mv/order.rs:543-621`)
+/// allocates O(m) group/output vectors and does the sorts above. Cycle-only `describe`
+/// (`src/mv/order.rs:418-539`) adds an O(E) edge pass, an O(m) op scan/min, an O(c log c) row sort
+/// for c<=m, O(m*U) name-list checks, and byte-proportional error formatting.
+///
+/// Allocation counts (entries, not cloned byte payloads): diff's individual vectors/maps are O(R);
+/// plan's per-pass vectors/maps are O(m), while the combined per-set maps (including `takers`) are
+/// O(U*(m+R)) and edge/adjacency/cycle-map storage is O(E). Cloned keys/rows also allocate their
+/// byte payloads. All these passes, sorts, maps, edges, and levels/emit are pre-existing on main;
+/// this change is comment-only.
 pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
-    let compared = old.len() + new.rows;
     let old = group(
         layout,
         old.into_iter()
@@ -3208,7 +3258,6 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
     let row_key = layout.row_key();
     let mut d = Diff {
         by_unit: row_key.is_none(),
-        compared,
         ..Default::default()
     };
     let none: Vec<Row2> = Vec::new();
@@ -4034,7 +4083,7 @@ async fn flush_parked_mysql(
 /// Brings `table` in line with the already-converted new rows of a chunk, for the units in
 /// `chunk` (all rows when `None`), writing only units whose rows differ. `new` comes from
 /// [`prepare`] and is immutable ([`diff`] only reads it), so one chunk prepares once and every
-/// target of the chunk shares it (see [`apply`] for rows that are not converted yet).
+/// target of the chunk shares it.
 #[allow(clippy::too_many_arguments)] // apply_prepared: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn apply_prepared(
     conn: &mut Conn,
@@ -4061,25 +4110,6 @@ pub async fn apply_prepared(
         gate,
     )
     .await
-}
-
-/// [`apply_prepared`] for new rows that still need converting: one copy of `new_rows` for
-/// [`prepare`]. A caller with several targets of the same chunk prepares once and calls
-/// [`apply_prepared`] per target instead.
-#[allow(clippy::too_many_arguments)] // apply: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
-pub async fn apply(
-    conn: &mut Conn,
-    schema: &str,
-    table: &str,
-    layout: &Layout,
-    chunk: Option<&UnitChunk>,
-    new_rows: &[Vec<Value>],
-    w: &WriteOpts,
-    metrics: &Metrics,
-    gate: Gate<'_>,
-) -> Result<Applied> {
-    let new = prepare(layout, new_rows.to_vec());
-    apply_prepared(conn, schema, table, layout, chunk, &new, w, metrics, gate).await
 }
 
 /// [`apply_prepared`] on a target connection of either family (the unsupervised refresh, M-02):
