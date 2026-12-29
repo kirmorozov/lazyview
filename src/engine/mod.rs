@@ -239,6 +239,13 @@ struct Version {
     /// head and the build's start ([`table_from_build`]); a version this run resumed holds every
     /// change before the run's resume position, so it is that position.
     table_from: Position,
+    /// #1089: a version this run resumed whose table already holds every change logged before
+    /// this position, which is past the run's resume position (`_lazyview_state.resume_at`, see
+    /// [`crate::meta::set_resume_at`]). Until the stream has read up to it, what the stream
+    /// replays is history the table holds: the version gets no route and no DDL re-plan, so a
+    /// source DDL it adopted in place before the crash is not replayed into its plan, which was
+    /// read from the catalog after that DDL. `None` for every other version.
+    resume_at: Option<Position>,
 }
 
 /// [`Version::table_from`] of a version this run built: its build started at `started` and read
@@ -1686,6 +1693,19 @@ struct Engine {
     /// rows between that DDL and the next one were decoded with a layout that may be a later
     /// one's. Empty (and free per event) outside such a window; see [`Engine::swap_in_place`].
     readahead: HashMap<TableRef, bool>,
+    /// #1089: the `_lazyview_state.resume_at` records of this server read at the start, by
+    /// `(view, target)`: where each one's table holds every change before
+    /// ([`Engine::try_resume`] takes the ones past the resume position).
+    resume_points: HashMap<(String, String), Position>,
+    /// #1089: the lowest [`Version::resume_at`] still waiting, `None` once every resumed version is
+    /// routed (outside a restart's replay of such records, always): the one compare
+    /// [`Engine::after_boundary`] makes per boundary. Always the lowest one still set
+    /// ([`routes::waiting_min`]): [`Engine::unmute_due`] moves it after each walk, and
+    /// [`Engine::reset_resume_wait`] when a waiting version leaves the slots.
+    resume_wait: Option<Position>,
+    /// #1089: definitions whose state rows hold a `resume_at` record (read at the start or
+    /// written by this run): the next build of one clears it ([`Engine::clear_resume_at`]).
+    resume_recorded: HashSet<u64>,
     /// C-01 (#7), R1: the refused-row-image decisions made so far, one entry per table whose
     /// images sit outside every layout this server logs — the engine's mirror of the reader's
     /// `TableMaps` memo, so a stream of such images costs one decision instead of one per rows
