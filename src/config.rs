@@ -614,12 +614,30 @@ impl TestPanic {
     }
 }
 
-/// `min(4, max(1, cores / 4))`.
+/// Default for a single-target configuration: `min(4, max(1, cores))`.
+///
+/// The engine uses [`default_cpu_workers_for_targets`] to account for per-target diff fan-out.
 pub fn default_cpu_workers() -> usize {
-    let cores = std::thread::available_parallelism()
+    default_cpu_workers_for(visible_cores(), 1)
+}
+
+/// Default CPU workers for the configured target fan-out.
+///
+/// The formula is `min(4, max(1, cores * targets))`. One target selects up to one worker per
+/// visible CPU; ten targets select four workers on two or four visible CPUs. Zero targets is
+/// treated as one effective target.
+pub(crate) fn default_cpu_workers_for_targets(targets: usize) -> usize {
+    default_cpu_workers_for(visible_cores(), targets)
+}
+
+fn visible_cores() -> usize {
+    std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(1);
-    (cores / 4).clamp(1, 4)
+        .unwrap_or(1)
+}
+
+fn default_cpu_workers_for(cores: usize, targets: usize) -> usize {
+    cores.max(1).saturating_mul(targets.max(1)).clamp(1, 4)
 }
 
 /// The engine's settings, all from the environment. The `test_*` fields are the test hooks
@@ -1186,7 +1204,10 @@ impl Config {
                 .max(1),
             max_target_override,
             max_inflight_rows: (num("LAZYVIEW_MAX_INFLIGHT_ROWS", 200_000)? as usize).max(1),
-            cpu_workers: (num("LAZYVIEW_CPU_WORKERS", default_cpu_workers() as u64)? as usize)
+            cpu_workers: (num(
+                "LAZYVIEW_CPU_WORKERS",
+                default_cpu_workers_for_targets(targets.len()) as u64,
+            )? as usize)
                 .max(1),
         };
         // `<marker>:<ms>` of the LAZYVIEW_TEST_*_DELAY hooks.
@@ -3083,6 +3104,19 @@ mod tests {
         let c = cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_SUPERVISOR", "off")]).unwrap();
         assert_eq!(c.supervisor.mode, SupervisorMode::Off);
         assert!(cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_SUPERVISOR", "fast")]).is_err());
+    }
+
+    #[test]
+    fn cpu_worker_default_scales_with_cores_and_targets() {
+        assert_eq!(default_cpu_workers_for(1, 1), 1);
+        assert_eq!(default_cpu_workers_for(2, 1), 2);
+        assert_eq!(default_cpu_workers_for(4, 1), 4);
+        assert_eq!(default_cpu_workers_for(8, 1), 4);
+        assert_eq!(default_cpu_workers_for(4, 10), 4);
+        assert_eq!(default_cpu_workers_for(2, 10), 4);
+        assert_eq!(default_cpu_workers_for(1, 10), 4);
+        assert_eq!(default_cpu_workers_for(4, 0), 4);
+        assert_eq!(default_cpu_workers_for(usize::MAX, usize::MAX), 4);
     }
 
     /// The password of a DSN as the driver would read it.
