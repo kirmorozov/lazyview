@@ -367,6 +367,96 @@ fn reg_same_reads_ddl_resumes_after_crash() {
     });
 }
 
+/// #1089: the same column move, with the save held below the DDL by another view. A full-mode view
+/// over another table has a change deferred to its refresh slot (600 s away) when the DDL arrives,
+/// so the engine's forced save at the same-reads swap cannot pass the DDL on its account. A crash
+/// before that slot must still resume the incremental view on its table: the restart may rebuild
+/// the full-mode view, never the incremental one whose reads the DDL left alone (owner rule: only a
+/// real read change builds a new version of an incremental view). The DDL's decision is waited for
+/// on its log line (one of the two the swap writes), the row written after it on the view's table;
+/// nothing waits on a clock.
+#[test]
+fn reg_same_reads_ddl_resumes_after_crash_while_a_full_view_holds_the_save() {
+    scenario("reg_ddl_held", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "r_entities",
+                Kind::Incremental,
+                "SELECT id, grp, status FROM entities",
+            ),
+            ViewSpec::new(
+                "r_notes_full",
+                Kind::Full,
+                // NOW() keeps it a full-mode view (DISTINCT alone is maintained incrementally).
+                "SELECT DISTINCT body FROM notes WHERE NOW() > '2000-01-01'",
+            ),
+        ];
+        let mut ddl: Vec<&str> = ENTITIES.to_vec();
+        ddl.extend([
+            "CREATE TABLE notes (id INT PRIMARY KEY, body VARCHAR(10) NOT NULL)",
+            "INSERT INTO notes VALUES (1, 'a'), (2, 'b')",
+        ]);
+        // The refresh slot is far away, and only the saves the engine forces move the position.
+        let ov = [
+            ("LAZYVIEW_FULL_REFRESH_MS", "600000"),
+            ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_ddl_held", &ddl, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("ready: 2 view(s) live", t_ready())
+            .await?;
+        let before = eng.snapshot();
+        // Deferred to the full-mode view's refresh slot: its change waits there across the DDL.
+        exec(&mut c, "INSERT INTO notes VALUES (3, 'c')").await?;
+        exec(
+            &mut c,
+            "ALTER TABLE entities MODIFY status VARCHAR(10) NOT NULL AFTER id",
+        )
+        .await?;
+        // Either outcome of the swap's save: durable ("... no rebuild") or held ("... still held").
+        let decided = eng
+            .wait_log_line("source schema changed; the ", t_ready())
+            .await?;
+        ensure!(
+            decided.contains("r_entities"),
+            "the same-reads decision named another view: {decided}"
+        );
+        exec(&mut c, "INSERT INTO entities VALUES (14, 4, 'new')").await?;
+        wait_until("the row written after the DDL in r_entities", t_ready(), || {
+            let dsn = db.dsn.clone();
+            async move {
+                let mut pc = connect(&dsn).await?;
+                let n: Option<i64> =
+                    typed_first(&mut pc, "SELECT COUNT(*) FROM r_entities WHERE id = 14").await?;
+                Ok(n == Some(1))
+            }
+        })
+        .await?;
+        ensure!(
+            eng.snapshot().since(&before).full_rebuilds == 0,
+            "the live column move rebuilt a view: {}",
+            fmt_snapshot(&eng.snapshot().since(&before))
+        );
+        eng.crash().await?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("ready: 2 view(s) live", t_ready())
+            .await?;
+        // A change after the restart: the incremental view applies it on the table it resumed.
+        exec(&mut c, "INSERT INTO entities VALUES (15, 5, 'paid')").await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the crash restart").await?;
+        let s = eng.stats_of(&db, "r_entities")?;
+        ensure!(
+            s.whole_view_refreshes == 0,
+            "the restart gave the incremental view a new version after a same-reads DDL whose save \
+             another view held: {s:?}; {}",
+            fmt_snapshot(&eng.snapshot())
+        );
+        eng.stop().await
+    });
+}
+
 /// A source DDL that keeps every row and leaves what a view reads alone (an added index, an added
 /// column, columns moved) must not rebuild the views that read the table. The re-planned view
 /// reads the same columns, keys and SQL, so its plan is put in place with the new column
