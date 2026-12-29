@@ -154,14 +154,17 @@ PGSRC_LEGS_PINNED=(
   ddl-check
   engine-stream
   export-snapshot
+  failover-engine-branch-stop
   failover-promote
   failover-resume-gate
+  failover-standby-admit
   fence
   flags
   generic
   harness-selftest
   items
   meta-engine
+  meta-on-source-failover
   meta-twin
   metrics
   pg-source-tests

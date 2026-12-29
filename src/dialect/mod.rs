@@ -196,6 +196,32 @@ pub(crate) fn deterministic(family: Family) -> &'static [&'static str] {
     }
 }
 
+/// The syntactic role of one function argument. These are keywords of the SQL grammar, not
+/// expressions that a column resolver may try to resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArgumentKind {
+    /// A date/time unit such as `SECOND` or `DAY`.
+    TimeUnit,
+}
+
+/// The argument kinds declared by `family` for a function and its zero-based argument position.
+pub(crate) fn argument_kind(family: Family, function: &str, index: usize) -> Option<ArgumentKind> {
+    match family {
+        Family::Mysql => mysql::argument_kind(function, index),
+        Family::Postgres => None,
+    }
+}
+
+/// Whether `name` is one of the date/time unit keywords of `family`.
+pub(crate) fn is_time_unit(family: Family, name: &str) -> bool {
+    match family {
+        Family::Mysql => mysql::TIME_UNITS
+            .iter()
+            .any(|unit| unit.eq_ignore_ascii_case(name)),
+        Family::Postgres => false,
+    }
+}
+
 /// The builtins that are NULL whenever one of their arguments is NULL. Each family's own list:
 /// PostgreSQL folds away what MySQL's `CONCAT` would NULL, so the two are not the same set.
 pub(crate) fn null_strict(family: Family) -> &'static [&'static str] {

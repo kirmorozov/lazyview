@@ -295,6 +295,16 @@ impl Engine {
 
     /// The whole view is in error (state `error` on every target, keeping the mode of its latest
     /// plan); it no longer holds back the saved position.
+    ///
+    /// Cost (guard R3): a whole-view error, including a caught panic, runs once per error rather
+    /// than per event. With T targets, S slots, and P the plan/access walk, the tuple at lines
+    /// 320-326 clones the target names in O(T) and the plan Arc in O(1). Each of the T `set_state`
+    /// calls computes AccessPlan, allocates/clones its row fields, scans S slots in `write_row`,
+    /// and issues one metadata write (lines 126-177 and 182-210); the direct path is therefore
+    /// O(T * (P + S)) plus T metadata writes, not merely O(T). `update_blocked` scans S slots per
+    /// level and may write the blocked descendants' targets, recursively capped at depth 16
+    /// (lines 404-447); those writes are included in the per-panic cost. There is no per-event
+    /// state write on this path.
     pub(super) async fn slot_error(&mut self, idx: usize, err: &anyhow::Error) {
         let msg = format!("{err:#}");
         if read::is_read_position_refused(err) {
@@ -625,6 +635,8 @@ impl Engine {
         )
     }
 
+    /// Cost (guard R3): one cached total read per live slot, bounded by the configured view list;
+    /// no dirty collection is walked. Each `ViewDirty::key_count` is an atomic load.
     pub(super) fn key_count(&self) -> usize {
         self.slots
             .iter()
@@ -1108,7 +1120,7 @@ impl Engine {
             let (instance, epoch) = (&self.cfg.instance_id, self.leader.epoch);
             let save = self
                 .meta
-                .run(async |c| meta::save_position(c, instance, &wanted, epoch).await);
+                .run(async |c| meta::save_position_at(c, instance, &wanted, epoch).await);
             // #658: a save the **price** accepted is one the probe measured inside what the data path
             // already allows, and the loop may wait for it as long as it takes. A save the **bound**
             // accepted is one the probe called unaffordable, and nothing but this patience says how
@@ -1173,7 +1185,15 @@ impl Engine {
                     pos != self.persisted_at || self.persisted.gtid() != wanted.gtid();
                 return Ok(());
             };
-            let saved = saved?;
+            let (saved, save_wal) = saved?;
+            // Failover finding E: on a metadata store that is the source cluster, this save is WAL
+            // of the source, and the slot's ack of `pos` waits until the stream has read up to where
+            // the server's WAL stood once it was committed (`ack_saved`). O(1) per save.
+            if self.pg_meta_on_source {
+                if let Some(wal) = save_wal {
+                    self.pg_ack_hold.saved(pos.pos, wal);
+                }
+            }
             // #853: the whole-cursor save is the other statement of the pair that lands on the
             // source; counted with the fixed-size one above (`save_pair_and_time`).
             crate::metrics::Metrics::add(&self.metrics.position_saves, 1);

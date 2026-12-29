@@ -35,6 +35,14 @@ if [[ ! -f "$CHART/Chart.yaml" ]]; then
   exit 2
 fi
 
+# The default image tag follows the chart's appVersion. Read it here instead of
+# repeating a release number that would go stale on the next release bump.
+APP_VERSION=$(sed -n "s/^appVersion:[[:space:]]*[\"']*\\([^\"']*\\)[\"']*[[:space:]]*$/\\1/p" "$CHART/Chart.yaml")
+if [[ -z "$APP_VERSION" ]]; then
+  echo "::error::no appVersion in $CHART/Chart.yaml" >&2
+  exit 2
+fi
+
 rm -rf "$OUT"
 mkdir -p "$OUT"
 "$HELM" version --short 2>/dev/null | head -n 1 || true
@@ -193,7 +201,7 @@ has "$OUT/defaults.yaml" 'terminationGracePeriodSeconds: 60'
 has "$OUT/defaults.yaml" 'unhealthyPodEvictionPolicy: AlwaysAllow'
 has "$OUT/defaults.yaml" 'app.kubernetes.io/part-of: lazyview'
 has "$OUT/defaults.yaml" 'app.kubernetes.io/managed-by: Helm'
-has "$OUT/defaults.yaml" 'image: ghcr.io/kirmorozov/lazyview:0.1.0'
+has "$OUT/defaults.yaml" "image: ghcr.io/kirmorozov/lazyview:${APP_VERSION}"
 # The two runs: the setup initContainer before the service container.
 has "$OUT/defaults.yaml" '- setup$'
 # The pod anti-affinity that keeps an active pod and its standby on different nodes.

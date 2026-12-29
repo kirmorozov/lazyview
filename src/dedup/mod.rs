@@ -31,7 +31,7 @@ pub mod testkit;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::access::{AccessPlan, Route};
 use crate::analyze::ViewPlan;
@@ -81,14 +81,12 @@ pub struct TargetSpec<P> {
 /// Core-wide settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreConfig {
-    /// Stage normal transactions too (released at COMMIT, dropped at ROLLBACK).
+    /// Stage normal transactions too (released at COMMIT).
     pub stage_txns: bool,
     /// The byte bound of every buffer, running chunk and the hop cache together (`over_bound`).
     pub max_bytes: usize,
     /// Hop cache entries before the cache is dropped.
     pub max_hop_entries: usize,
-    /// An XA PREPARE older than this stops pinning the floor.
-    pub max_prepared_age: Duration,
     /// The source replays a foreign key's cascades into its own stream itself, so the child rows a
     /// parent change took arrive as the stream's own row events.
     ///
@@ -108,15 +106,14 @@ pub struct CoreConfig {
 }
 
 impl CoreConfig {
-    /// lazyview's: direct mode, `max_bytes`, 1,000,000 hop entries, XA pins for one hour, and no
-    /// cascade in the source's own stream — the MySQL family's answer, and the safe default for a
-    /// core built by hand (a test), which keeps the mapped cascade it has always kept.
+    /// lazyview's: direct mode, `max_bytes`, 1,000,000 hop entries, and no cascade in the source's
+    /// own stream — the MySQL family's answer, and the safe default for a core built by hand (a
+    /// test), which keeps the mapped cascade it has always kept.
     pub fn direct(max_bytes: usize) -> CoreConfig {
         CoreConfig {
             stage_txns: false,
             max_bytes,
             max_hop_entries: 1_000_000,
-            max_prepared_age: Duration::from_secs(3600),
             cascades_logged: false,
         }
     }
@@ -146,11 +143,7 @@ pub struct TargetStats {
 
 /// What the caller must know.
 #[derive(Debug, Clone, PartialEq)]
-pub enum CoreEvent<P> {
-    /// XA COMMIT of an xid the core never saw prepared.
-    UnknownPrepare { xid: String, at: P },
-    /// A PREPARE older than `max_prepared_age` stopped pinning the floor.
-    PrepareTooOld { xid: String, origin: P },
+pub enum CoreEvent {
     /// The ids of a change of `target` are unknown (`why`): the caller's safety net.
     Unknown { target: TargetId, why: &'static str },
     /// A mapped cascade's parent changed during its cache's restart gap.
@@ -205,7 +198,7 @@ pub struct Core<P, U = NoItem, J = NoJob> {
     consumer: Consumer,
     hops: Hops,
     stage: Stage<P, U>,
-    events: Vec<CoreEvent<P>>,
+    events: Vec<CoreEvent>,
     /// Slots of targets not started yet (their `start` is ahead of the boundary).
     starting: Vec<usize>,
     next_job: u64,
@@ -548,7 +541,7 @@ struct Feed<'a, P, U, J> {
     origin: &'a P,
     staged: Option<&'a mut stage::Staged<U>>,
     touched: &'a mut Vec<usize>,
-    events: &'a mut Vec<CoreEvent<P>>,
+    events: &'a mut Vec<CoreEvent>,
 }
 
 impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Sink<U> for Feed<'_, P, U, J> {
@@ -784,38 +777,6 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         self.ended(&end, now);
     }
 
-    pub fn rollback(&mut self, end: P, now: Instant) {
-        // cost: one `P` per boundary, as in `commit`.
-        if let Some(r) = self.stage.rollback(end.clone()) {
-            self.release(r, &end, now);
-        }
-        self.ended(&end, now);
-    }
-
-    pub fn xa_start(&mut self, xid: &str) {
-        self.stage.xa_start(xid);
-    }
-
-    pub fn xa_prepare(&mut self, xid: &str, end: P, now: Instant) {
-        // cost: one `P` per boundary, as in `commit`.
-        self.stage.xa_prepare(xid, end.clone(), now);
-        self.ended(&end, now);
-    }
-
-    pub fn xa_end(&mut self, xid: &str, commit: bool, end: P, now: Instant) {
-        // cost: one `P` per boundary, as in `commit`; the `Unknown` arm adds a second copy of it
-        // and an `xid.to_string()`, on the un-prepared-XA path alone.
-        match self.stage.xa_end(xid, commit, end.clone()) {
-            stage::XaEnd::Released(r) => self.release(r, &end, now),
-            stage::XaEnd::Unknown => self.events.push(CoreEvent::UnknownPrepare {
-                xid: xid.to_string(),
-                at: end.clone(),
-            }),
-            stage::XaEnd::RolledBack => {}
-        }
-        self.ended(&end, now);
-    }
-
     /// The reader restarted at `to`: the open transaction is read again.
     pub fn rewound(&mut self, to: P) {
         self.stage.rewound(to);
@@ -849,7 +810,7 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
     }
 
     /// The events since the last call.
-    pub fn events(&mut self) -> Vec<CoreEvent<P>> {
+    pub fn events(&mut self) -> Vec<CoreEvent> {
         std::mem::take(&mut self.events)
     }
 
@@ -877,7 +838,7 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         }
     }
 
-    /// After every boundary: touched targets release, starting targets may start, old prepares unpin.
+    /// After every boundary: touched targets release and starting targets may start.
     fn ended(&mut self, end: &P, now: Instant) {
         for slot in self.stage.take_touched() {
             if let Some(tg) = self.targets[slot].as_mut() {
@@ -904,9 +865,6 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                 // not there yet, or gone (remove_target drops it from the list): kept, as before
                 _ => true,
             });
-        }
-        for (xid, origin) in self.stage.unpin_older(now, self.cfg.max_prepared_age) {
-            self.events.push(CoreEvent::PrepareTooOld { xid, origin });
         }
     }
 }
@@ -1130,14 +1088,9 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         self.pinned_ref(t).cloned()
     }
 
-    /// Where a restart must read from: the oldest pin of every target and prepare, else the boundary.
+    /// Where a restart must read from: the oldest pin of every target, else the boundary.
     pub fn floor(&self) -> P {
         let mut f = self.stage.boundary().clone();
-        if let Some(p) = self.stage.pin() {
-            if p < &f {
-                f = p.clone();
-            }
-        }
         for tg in self.targets.iter().flatten() {
             for p in tg.buffer.pinned().into_iter().chain(tg.seed_pin.as_ref()) {
                 if p < &f {
@@ -1576,23 +1529,6 @@ mod tests {
         ("db".into(), "items".into())
     }
 
-    fn pending(core: &Core<u64>, t: TargetId) -> usize {
-        core.targets[t.slot as usize]
-            .as_ref()
-            .unwrap()
-            .buffer
-            .pending_len()
-    }
-
-    fn pinned(core: &Core<u64>, t: TargetId) -> Option<u64> {
-        core.targets[t.slot as usize]
-            .as_ref()
-            .unwrap()
-            .buffer
-            .pinned()
-            .copied()
-    }
-
     fn seed_pinned(core: &Core<u64>, t: TargetId) -> bool {
         core.targets[t.slot as usize]
             .as_ref()
@@ -1656,72 +1592,6 @@ mod tests {
             tg.lane.due(now, &Schedule::immediate(10, 10), true, false),
             Some(lane::Due::Flush),
             "the lane's timer is set"
-        );
-    }
-
-    #[test]
-    fn xa_ids_wait_for_xa_commit() {
-        // proposal §9 case 7: an XA transaction's ids wait for its XA COMMIT, pinned at its origin.
-        let mut core = core();
-        let t = core
-            .add_target(spec(vec![testkit::plan(VIEW_SIMPLE)]))
-            .unwrap();
-        let _links = core
-            .add_target(spec(vec![testkit::plan(
-                "SELECT l.child_id FROM item_links l",
-            )]))
-            .unwrap();
-        let src = core.source(&items_ref(), None).unwrap();
-        let ls = core
-            .source(&("db".into(), "item_links".into()), None)
-            .unwrap();
-        let now = Instant::now();
-        core.xa_start("x");
-        core.row(
-            &src,
-            None,
-            Some(RowImage::Binlog(&testkit::row(&[
-                Some(1),
-                Some(7),
-                Some(1),
-            ]))),
-        );
-        core.xa_prepare("x", 5, now);
-        for n in 0..1_000u64 {
-            core.row(
-                &ls,
-                None,
-                Some(RowImage::Binlog(&testkit::row(&[
-                    Some(2 + n as i64),
-                    Some(3),
-                ]))),
-            );
-            core.commit(6 + n, true, now);
-        }
-        assert_eq!(pending(&core, t), 0, "the XA id is not in the buffer");
-        core.xa_end("x", true, 2_000, now);
-        assert_eq!(pending(&core, t), 1, "the XA COMMIT releases the id");
-        assert_eq!(pinned(&core, t), Some(0), "pinned at the XA's origin");
-        core.xa_start("z");
-        core.row(
-            &src,
-            None,
-            Some(RowImage::Binlog(&testkit::row(&[
-                Some(2),
-                Some(7),
-                Some(1),
-            ]))),
-        );
-        core.xa_prepare("z", 2_001, now);
-        core.xa_end("z", false, 2_002, now);
-        assert_eq!(pending(&core, t), 1, "a rolled back XA leaves nothing");
-        core.xa_end("y", true, 2_003, now);
-        assert!(
-            core.events().contains(&CoreEvent::UnknownPrepare {
-                xid: "y".into(),
-                at: 2_003
-            }),
-            "an unknown xid is an event"
         );
     }
 
@@ -2254,9 +2124,7 @@ mod tests {
         let src = core.source(&items_ref(), None).unwrap();
         let now = Instant::now();
         core.commit(5, true, now);
-        core.xa_start("x");
-        core.xa_prepare("x", 9, now); // pins where it prepared, then the boundary is 9
-        assert_eq!(core.stage.pin(), Some(&5), "the prepare pins at 5");
+        core.commit(9, true, now);
         core.row_at(
             &3,
             &src,

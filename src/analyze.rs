@@ -8,9 +8,9 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 use sqlparser::ast::{
-    visit_expressions, visit_expressions_mut, BinaryOperator, Expr, FunctionArg, FunctionArgExpr,
-    FunctionArguments, GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator,
-    NamedWindowExpr, ObjectName, ObjectNamePart, OrderBy, OrderByKind, Query, Select, SelectItem,
+    visit_expressions, BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, InTarget, Join, JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName,
+    ObjectNamePart, OrderBy, OrderByKind, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, TableFactor, UnaryOperator, Value, Visit, Visitor,
     WindowType,
 };
@@ -35,7 +35,7 @@ mod routes;
 mod vocab;
 
 pub(crate) use self::build::{expand_star_over_using, plan_block_normalized, plan_block_or_full};
-pub use self::build::{plan, plan_block};
+pub use self::build::{plan, plan_block, plan_engine};
 pub(crate) use self::columns::virtual_expansion;
 pub use self::decls::{parsed_decls, IgnoredClause, IndexDecl, PkDecl, RefusedDecl};
 pub(crate) use self::expr::{determinism_reason, null_propagating};
@@ -48,7 +48,7 @@ pub use self::parse::{
 pub(crate) use self::plan::{int_sql, QueryShape};
 pub use self::plan::{
     AliasPlan, CascadeRoute, ConstFilter, Edge, LineageKey, MapPlan, Mode, PartialUnits, Pinned,
-    Presence, QueryProof, SemiJoin, ViewPlan,
+    Presence, QueryProof, SemiJoin, UnionBranches, ViewPlan,
 };
 pub(crate) use self::routes::{cascade_routes, join_constraint};
 pub(crate) use self::vocab::{ident_name, qident, STAR_USING};
