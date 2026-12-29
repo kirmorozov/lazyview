@@ -303,7 +303,7 @@ fn render(
     base: &HashMap<TableRef, Arc<TableInfo>>,
     family: Family,
 ) -> String {
-    let mut cat = base.clone();
+    let mut cat = crate::catalog::test_catalog::in_family(base, family);
     loop {
         let mut out = String::new();
         let mut added = false;

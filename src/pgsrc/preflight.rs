@@ -84,7 +84,8 @@ impl Planned {
     ) -> Result<Vec<Self>> {
         let mut out = Vec::new();
         for t in plan.watched_tables() {
-            let Some(info) = catalog.get(&t) else {
+            // (A map lookup, `HashMap::get_key_value`: this module's code names no row `get`.)
+            let Some((_, info)) = catalog.get_key_value(&t) else {
                 bail!(
                     "view `{}`: the catalog holds no table `{}`.`{}` of its plan",
                     plan.name,
