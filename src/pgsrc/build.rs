@@ -32,11 +32,11 @@
 //!   `Err` the caller reports, never a rebuild that quietly proceeds without a snapshot (which
 //!   would read tables at a state the slot's position says nothing about — the silent wrong build
 //!   the owner rule forbids).
-//! - **No per-event cost anywhere.** The read's statement is rendered exactly once per build
-//!   ([`BuildRead::start`] — one `Layout::source_sql_family` requote, one `DECLARE CURSOR`), and
-//!   every chunk afterwards is the same fixed `FETCH FORWARD <n>` over the server-side cursor;
-//!   the requote's per-token byte scan is therefore paid once per build, never per chunk, per
-//!   refresh statement, and never per event (the stream itself is [`super::stream`], and this
+//! - **No per-event cost anywhere.** The read's statement is composed exactly once per build
+//!   ([`BuildRead::start`] — one [`build_read_sql`], one `DECLARE CURSOR`), and every chunk
+//!   afterwards is the same fixed `FETCH FORWARD <n>` over the server-side cursor; the
+//!   composition is paid once per build, never per chunk, per refresh statement, and never per
+//!   event (the stream itself is [`super::stream`], and this
 //!   module adds nothing to what it does per message).
 //! - **Every cell is read with `try_get`** (lv-super's rule for the PostgreSQL source): the read
 //!   asks for `Option<&str>` of each column — the exact type the read's `::text` casts produce
@@ -406,6 +406,60 @@ pub fn resume_from(exported: &ExportedSnapshot, saved: Option<u64>) -> Result<u6
     }
 }
 
+/// The statement a build read declares its cursor for (E3a): the plan's own whole-rows statement —
+/// printed in the plan's family when the layout was finished ([`Layout::source_sql`], B2's tree,
+/// every hidden column included) — as a derived table whose columns are renamed by position and each
+/// cast to `text` under this layout's own name:
+///
+/// ```text
+/// SELECT _lv_read.c1::text AS "<name 1>", … FROM (<rows statement>) AS _lv_read(c1, …)
+/// ```
+///
+/// Composition around a finished statement, never a rewrite of it: nothing inside the rows
+/// statement is scanned or requoted (the legacy `dialect::postgres::source_select` scanner is not
+/// on this path), and the column alias list is what lets two items share a label or carry none —
+/// the cells are mapped by position, the labels are for the operator's eyes. Every label is quoted
+/// by the target's one quoting function, so a mixed-case name survives the fold. A count of columns
+/// that differs from the statement's is the server's error naming both, never a misread row.
+///
+/// `Err`: a plan that is not PostgreSQL's (its text is another family's SQL, which this server
+/// would read differently), or a UNION ALL plan, whose branch reads are not written for this family.
+/// Once per build read, never per chunk or event.
+pub fn build_read_sql(layout: &Layout, plan: &ViewPlan) -> Result<String> {
+    anyhow::ensure!(
+        plan.family == Family::Postgres,
+        "view `{}` was planned as {:?} SQL: a PostgreSQL source reads only a plan of its own family",
+        plan.name,
+        plan.family
+    );
+    anyhow::ensure!(
+        plan.branch.is_none() && plan.branches.is_none(),
+        "view `{}`: a UNION ALL read on a PostgreSQL source is not supported",
+        plan.name
+    );
+    Ok(text_read(&layout.source_sql(None), &layout.column_labels()))
+}
+
+/// [`build_read_sql`]'s composition, pure: `rows` as the derived table `_lv_read`, its columns
+/// renamed `c1..cn` by position, each cast to `text` and named `labels[i]`.
+fn text_read(rows: &str, labels: &[String]) -> String {
+    let mut items = String::new();
+    let mut cols = String::new();
+    for (i, label) in labels.iter().enumerate() {
+        if i > 0 {
+            items.push_str(", ");
+            cols.push_str(", ");
+        }
+        let c = format!("c{}", i + 1);
+        items.push_str(&format!(
+            "_lv_read.{c}::text AS {}",
+            crate::target::postgres::quote_ident(label)
+        ));
+        cols.push_str(&c);
+    }
+    format!("SELECT {items} FROM ({rows}) AS _lv_read({cols})")
+}
+
 /// The cursor the build read declares into its snapshot transaction. One per read; the plan's
 /// hash makes it distinctive in `pg_stat_activity` (where an abandoned read shows up) without
 /// making the name depend on anything that has to be re-parsed.
@@ -413,10 +467,10 @@ fn cursor_name(plan: &ViewPlan) -> String {
     format!("lv_build_{}", plan.hash)
 }
 
-/// The `DECLARE` that binds the rendered read to the cursor — the read's statement, rendered by
-/// [`Layout::source_sql_family`] exactly once per build and then never re-read: every chunk
-/// afterwards is [`fetch_sql`]. `read` is the output of the requote, which has already refused
-/// what it could not render; this function adds no SQL of its own around it beyond the cursor.
+/// The `DECLARE` that binds the composed read to the cursor — the read's statement, composed by
+/// [`build_read_sql`] exactly once per build and then never re-read: every chunk afterwards is
+/// [`fetch_sql`]. `read` has already refused what it could not read; this function adds no SQL of
+/// its own around it beyond the cursor.
 fn declare_sql(cursor: &str, read: &str) -> String {
     format!("DECLARE {cursor} CURSOR FOR {read}")
 }
@@ -466,7 +520,7 @@ impl ChunkRows {
 }
 
 /// The build's read itself: the snapshot transaction, the rendered plan as its server-side
-/// cursor, and rows in chunks — each cell arriving as the `text` the requote cast it to, read
+/// cursor, and rows in chunks — each cell arriving as the `text` the read cast it to, read
 /// with `try_get` and turned into a row value by the target's own [`cell_value`].
 ///
 /// The read lives on the session it opened its transaction on, and the transaction is the
@@ -491,7 +545,7 @@ impl<'c> BuildRead<'c> {
     /// Opens the build's read on `client`: the four [`READ_GUCS`], [`BEGIN_SQL`], the snapshot
     /// as the transaction's first real statement ([`set_snapshot_sql`] — the name the export
     /// answered, checked on the way), and the plan rendered **once**
-    /// ([`Layout::source_sql_family`], the layout's own names on every column) bound as a
+    /// ([`build_read_sql`], the layout's own names on every column) bound as a
     /// server-side cursor. From here, everything is [`fetch_sql`].
     ///
     /// The exported snapshot is another session's: it lives on the [`ExportSession`] that ran
@@ -524,11 +578,9 @@ impl<'c> BuildRead<'c> {
             .batch_execute(&set)
             .await
             .with_context(|| format!("setting the exported snapshot `{}`", exported.snapshot))?;
-        // The one rendering per build — see the module doc's cost rule. `filter` is `None`: the
-        // first build reads the whole view; a filtered read is an incremental lookup's, and this
-        // module has none.
-        let read = layout
-            .source_sql_family(Family::Postgres, plan, None)
+        // The one rendering per build — see the module doc's cost rule. The first build reads the
+        // whole view; a filtered read is an incremental lookup's, and this module has none.
+        let read = build_read_sql(layout, plan)
             .with_context(|| format!("the PostgreSQL build read of view `{}`", plan.name))?;
         let cursor = cursor_name(plan);
         client
@@ -544,11 +596,11 @@ impl<'c> BuildRead<'c> {
         })
     }
 
-    /// The next `rows` rows of the read, in layout order: every cell is the `text` the requote
+    /// The next `rows` rows of the read, in layout order: every cell is the `text` the read
     /// cast (asked for as `Option<&str>`, the exact type and nullability — never `Row::get`),
     /// and every cell becomes its row value through the target's own [`cell_value`], which the
     /// PostgreSQL target's diff read already proves against the same forms. The row's cells are
-    /// taken **by position**, the rule the read was built on: the labels the requote wrote are
+    /// taken **by position**, the rule the read was built on: the labels the read wrote are
     /// the layout's names for the operator's benefit, never the key anything is looked up by
     /// (two projection items may share a label).
     ///
@@ -588,7 +640,7 @@ impl<'c> BuildRead<'c> {
             for (i, col) in cols.iter().enumerate() {
                 let cell: Option<&str> = row.try_get(i).with_context(|| {
                     format!(
-                        "the build read's column {i} (`{}`, text from the requote's `::text`, \
+                        "the build read's column {i} (`{}`, text from the read's `::text`, \
                          NULL-able: {})",
                         col.name, col.nullable,
                     )

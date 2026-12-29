@@ -1764,11 +1764,122 @@ pub async fn fill(
     .await
 }
 
+/// [`fill`] over a PostgreSQL source (E3a): the same shadow writes, the same gates and the same
+/// per-target failure contract, with the rows taken from the build's exported-snapshot read
+/// ([`crate::pgsrc::build::BuildRead`], already open on its snapshot) in chunks of the rows one batch
+/// writes. Its cells are the row values the target's own decoder made of the read's text, so no
+/// MySQL normalization applies. Cost: one `FETCH FORWARD` per chunk, a fixed statement (the read
+/// was rendered once when it started); the chunk's rows are the batch the targets write, so memory
+/// stays one batch.
+#[allow(clippy::too_many_arguments)] // fill_pg: the same call-site contract as `fill`.
+pub async fn fill_pg(
+    read: &mut crate::pgsrc::build::BuildRead<'_>,
+    src_opts: &crate::target::Opts,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+) -> Result<Filled> {
+    fill_rows(
+        FillSource::Postgres(read),
+        src_opts,
+        layout,
+        targets,
+        name,
+        batch_rows,
+        bound,
+        metrics,
+        hold,
+        &HashSet::new(),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fill_inner(
     src: &mut Conn,
     src_opts: &crate::target::Opts,
     plan: Option<&ViewPlan>,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+    skip: &HashSet<usize>,
+) -> Result<Filled> {
+    let sql = match plan {
+        Some(plan) => layout.source_sql_for_plan(plan, None),
+        None => layout.source_sql(None),
+    };
+    fill_rows(
+        FillSource::Mysql { conn: src, sql },
+        src_opts,
+        layout,
+        targets,
+        name,
+        batch_rows,
+        bound,
+        metrics,
+        hold,
+        skip,
+    )
+    .await
+}
+
+/// Where a fill's rows come from: the MySQL family's one `SELECT`, or a PostgreSQL build read.
+enum FillSource<'a, 'c> {
+    Mysql { conn: &'a mut Conn, sql: String },
+    Postgres(&'a mut crate::pgsrc::build::BuildRead<'c>),
+}
+
+/// The rows of a started [`FillSource`].
+enum FillRows<'a, 'c> {
+    Mysql(mysql_async::QueryResult<'a, 'static, mysql_async::BinaryProtocol>),
+    Postgres(&'a mut crate::pgsrc::build::BuildRead<'c>),
+}
+
+impl FillRows<'_, '_> {
+    /// Tops `buf` up to `per` rows in the form [`Layout::normalize`] gives; `true` when the read is
+    /// over. A PostgreSQL chunk is one `FETCH FORWARD per`, and a cursor answers fewer rows than
+    /// asked only at its end.
+    async fn chunk(
+        &mut self,
+        layout: &Layout,
+        buf: &mut Vec<Vec<Value>>,
+        per: usize,
+    ) -> Result<bool> {
+        match self {
+            FillRows::Mysql(res) => {
+                while buf.len() < per {
+                    let Some(r) = res.next().await? else {
+                        return Ok(true);
+                    };
+                    buf.push(layout.normalize_source(r.unwrap()));
+                }
+                Ok(false)
+            }
+            FillRows::Postgres(read) => {
+                let want = per - buf.len();
+                let rows = read
+                    .next_chunk(crate::pgsrc::build::ChunkRows::new(want)?)
+                    .await?;
+                let over = rows.len() < want;
+                buf.extend(rows);
+                Ok(over)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fill_rows(
+    source: FillSource<'_, '_>,
+    src_opts: &crate::target::Opts,
     layout: &Layout,
     targets: &mut [BuildTarget<'_>],
     name: &str,
@@ -1802,10 +1913,6 @@ async fn fill_inner(
         }
     };
     let gate = Gate::new(&refused);
-    let sql = match plan {
-        Some(plan) => layout.source_sql_for_plan(plan, None),
-        None => layout.source_sql(None),
-    };
     // Read in pieces of a batch; each target splits them by its own limits.
     let per = rows_per_insert(layout, batch_rows);
     let mut failed: Vec<(usize, anyhow::Error)> = Vec::new();
@@ -1832,26 +1939,26 @@ async fn fill_inner(
     }
     // The source's half (#531), under the rule of the targets' half below: the statement, then
     // each chunk of its rows, runs while the source answers a connect of its own.
-    let conn = &mut *src;
-    let started = async move { Ok(conn.exec_iter(sql, ()).await?) };
-    let mut res = crate::target::while_answering(src_opts, Kind::Mysql, bound, metrics, started)
-        .await
-        .context("the source read stopped after 0 row(s)")?;
+    let src_kind = src_opts.kind();
+    let mut res = match source {
+        FillSource::Mysql { conn, sql } => {
+            let started = async move { Ok(conn.exec_iter(sql, ()).await?) };
+            FillRows::Mysql(
+                crate::target::while_answering(src_opts, src_kind, bound, metrics, started)
+                    .await
+                    .context("the source read stopped after 0 row(s)")?,
+            )
+        }
+        // Its statement already ran: `BuildRead::start` declared the cursor on its snapshot.
+        FillSource::Postgres(read) => FillRows::Postgres(read),
+    };
     Metrics::add(&metrics.source_queries, 1);
     let mut buf: Vec<Vec<Value>> = Vec::with_capacity(per);
     let mut total = 0u64;
     let mut last_log = std::time::Instant::now();
     loop {
-        let chunk = async {
-            while buf.len() < per {
-                let Some(r) = res.next().await? else {
-                    return Ok(true);
-                };
-                buf.push(layout.normalize_source(r.unwrap()));
-            }
-            Ok::<_, anyhow::Error>(false)
-        };
-        let done = crate::target::while_answering(src_opts, Kind::Mysql, bound, metrics, chunk)
+        let chunk = res.chunk(layout, &mut buf, per);
+        let done = crate::target::while_answering(src_opts, src_kind, bound, metrics, chunk)
             .await
             .with_context(|| format!("the source read stopped after {total} row(s)"))?;
         if !buf.is_empty() {
