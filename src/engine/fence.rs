@@ -1446,19 +1446,35 @@ mod render_cache_tests {
         r.mark_past(&at(900), Some("s:1-9".into()));
         r.mark_past(&at(800), Some("s:1-8".into()));
         r.mark_past(&at(950), None);
-        assert_eq!(r.marked(&at(899)), Some("s:1-5"), "below the DDL: the older mark");
+        assert_eq!(
+            r.marked(&at(899)),
+            Some("s:1-5"),
+            "below the DDL: the older mark"
+        );
         assert_eq!(r.marked(&at(900)), Some("s:1-9"), "past the DDL: its own");
         r.saved(&at(600));
-        assert_eq!(r.marked(&at(600)), None, "the covered mark went with the save");
+        assert_eq!(
+            r.marked(&at(600)),
+            None,
+            "the covered mark went with the save"
+        );
         assert_eq!(r.marked(&at(900)), Some("s:1-9"), "the DDL's still waits");
         r.mark(&at(1000), Some("s:1-10".into()));
-        assert_eq!(r.marked(&at(1000)), Some("s:1-9"), "a held save adds none while one waits");
+        assert_eq!(
+            r.marked(&at(1000)),
+            Some("s:1-9"),
+            "a held save adds none while one waits"
+        );
         r.saved(&at(900));
         assert!(!r.has_mark());
         for i in 0..MAX_MARKS as u64 + 2 {
             r.mark_past(&at(2000 + i), Some(format!("s:1-{}", 20 + i)));
         }
-        assert_eq!(r.marked(&at(2001)), None, "the two oldest went: no claim below the rest");
+        assert_eq!(
+            r.marked(&at(2001)),
+            None,
+            "the two oldest went: no claim below the rest"
+        );
         assert_eq!(
             r.marked(&at(2002)).map(str::to_string),
             Some("s:1-22".to_string())
