@@ -422,7 +422,7 @@ fn reg_same_reads_ddl_resumes_after_crash_while_a_full_view_holds_the_save() {
             decided.contains("r_entities"),
             "the same-reads decision named another view: {decided}"
         );
-        exec(&mut c, "INSERT INTO entities VALUES (14, 4, 'new')").await?;
+        exec(&mut c, "INSERT INTO entities (id, grp, status) VALUES (14, 4, 'new')").await?;
         wait_until("the row written after the DDL in r_entities", t_ready(), || {
             let dsn = db.dsn.clone();
             async move {
@@ -444,7 +444,7 @@ fn reg_same_reads_ddl_resumes_after_crash_while_a_full_view_holds_the_save() {
         eng.wait_log_line("ready: 2 view(s) live", t_ready())
             .await?;
         // A change after the restart: the incremental view applies it on the table it resumed.
-        exec(&mut c, "INSERT INTO entities VALUES (15, 5, 'paid')").await?;
+        exec(&mut c, "INSERT INTO entities (id, grp, status) VALUES (15, 5, 'paid')").await?;
         verify(&ctx, &mut eng, &db, &specs, "after the crash restart").await?;
         let s = eng.stats_of(&db, "r_entities")?;
         ensure!(
