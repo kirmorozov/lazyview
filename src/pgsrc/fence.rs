@@ -325,7 +325,7 @@ impl Outcome {
 /// `a_closed_fence_session_and_an_xid_zero_reopen_the_stream` and
 /// `a_session_that_cannot_be_reached_is_unknown_not_a_dead_stream` find the real driver's closed flag
 /// inside this bound.
-const ERROR_LINKS: usize = 4;
+pub(crate) const ERROR_LINKS: usize = 4;
 
 /// [`Outcome::reason`]: at most [`ERROR_LINKS`] links of the error, joined with `": "`.
 pub(crate) struct Reason<'a>(&'a Error);

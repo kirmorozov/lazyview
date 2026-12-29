@@ -157,6 +157,7 @@ PGSRC_LEGS_PINNED=(
   failover-engine-branch-stop
   failover-promote
   failover-resume-gate
+  failover-standby-admit
   fence
   flags
   generic
