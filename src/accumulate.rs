@@ -768,20 +768,7 @@ impl UnitChunkKeysRef<'_> {
         kinds: &[UnitKind],
         first: usize,
     ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
-        use crate::dialect::param::{key_len, local_time_window, null_safe_eq, write_key};
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
-        let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
-        let json = |i: usize| kind(i) == UnitKind::Json;
-        let local = |i: usize, d: &Datum| {
-            kind(i) == UnitKind::Timestamp
-                && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
-        };
-        // The parameter of a key part of unit `i`, and the number of the next one.
-        let mut next = first;
-        let param = |out: &mut String, i: usize, next: &mut usize| {
-            write_key(family, json(i), *next, out);
-            *next += 1;
-        };
         match self {
             UnitChunkKeysRef::Ints(v) => {
                 let e = &exprs[0];
@@ -805,88 +792,123 @@ impl UnitChunkKeysRef<'_> {
                 }
                 Ok((or_join(parts), Vec::new()))
             }
-            UnitChunkKeysRef::Keys(keys) => {
-                let mut params = Vec::new();
-                let mut parts = Vec::new();
-                // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
-                // of two or more TIME(fsp > 0) parameters matches nothing.
-                let (null_safe, plain): (Vec<&Key>, Vec<&Key>) = keys.iter().partition(|k| {
-                    k.iter()
-                        .enumerate()
-                        .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
-                });
-                if !plain.is_empty() {
-                    let lhs = if exprs.len() == 1 {
-                        exprs[0].clone()
-                    } else {
-                        format!("({})", exprs.join(", "))
-                    };
-                    // `?` / `(?,?)` per key, comma-separated, in one buffer sized once: exactly
-                    // on the MySQL family, by the widest parameter number where they are numbered.
-                    let tupled = exprs.len() != 1;
-                    let widest = first + plain.len() * exprs.len();
-                    let tuple = (0..exprs.len())
-                        .map(|i| key_len(family, json(i), widest))
-                        .sum::<usize>()
-                        + exprs.len().saturating_sub(1)
-                        + 2 * usize::from(tupled);
-                    let mut items = String::with_capacity(plain.len() * (tuple + 1) - 1);
-                    for j in 0..plain.len() {
-                        if j > 0 {
-                            items.push(',');
-                        }
-                        if tupled {
-                            items.push('(');
-                        }
-                        for i in 0..exprs.len() {
-                            if i > 0 {
-                                items.push(',');
-                            }
-                            param(&mut items, i, &mut next);
-                        }
-                        if tupled {
-                            items.push(')');
-                        }
-                    }
-                    parts.push(format!("{lhs} IN ({items})"));
-                    for k in &plain {
-                        params.extend(k.iter().map(Datum::to_value));
-                    }
-                }
-                for k in null_safe {
-                    let mut conj = Vec::with_capacity(exprs.len());
-                    for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
-                        if matches!(d, Datum::Null) {
-                            // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
-                            // that prepared comparison on a NULLable UNIQUE index as a one-row
-                            // lookup and miss the other NULL rows.
-                            conj.push(format!("{e} IS NULL"));
-                        } else if local(i, d) {
-                            // The MySQL family's form: the window is refused on any other.
-                            local_time_window(family)?;
-                            conj.push(format!(
-                                "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
-                                 AND CAST({e} AS DATETIME(6)) = ?"
-                            ));
-                            next += 3;
-                            params.extend([d.to_value(), d.to_value(), d.to_value()]);
-                        } else {
-                            let eq = null_safe_eq(family);
-                            let len = e.len() + eq.len() + key_len(family, json(i), next);
-                            let mut c = String::with_capacity(len);
-                            c.push_str(e);
-                            c.push_str(eq);
-                            param(&mut c, i, &mut next);
-                            conj.push(c);
-                            params.push(d.to_value());
-                        }
-                    }
-                    parts.push(format!("({})", conj.join(" AND ")));
-                }
-                Ok((or_join(parts), params))
-            }
+            UnitChunkKeysRef::Keys(keys) => filter_key_slices_in(
+                keys.iter().map(|k| k.as_ref()),
+                family,
+                &exprs,
+                kinds,
+                first,
+            ),
+            UnitChunkKeysRef::SharedKeys(keys) => filter_key_slices_in(
+                keys.iter().map(|k| k.as_ref()),
+                family,
+                &exprs,
+                kinds,
+                first,
+            ),
         }
     }
+}
+
+/// Render either representation of a multi-column key with the same family-aware filter.
+fn filter_key_slices_in<'a>(
+    keys: impl Iterator<Item = &'a [Datum]>,
+    family: crate::dialect::Family,
+    exprs: &[String],
+    kinds: &[UnitKind],
+    first: usize,
+) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
+    use crate::dialect::param::{key_len, local_time_window, null_safe_eq, write_key};
+    let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
+    let json = |i: usize| kind(i) == UnitKind::Json;
+    let local = |i: usize, d: &Datum| {
+        kind(i) == UnitKind::Timestamp
+            && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+    };
+    // The parameter of a key part of unit `i`, and the number of the next one.
+    let mut next = first;
+    let param = |out: &mut String, i: usize, next: &mut usize| {
+        write_key(family, json(i), *next, out);
+        *next += 1;
+    };
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
+    // of two or more TIME(fsp > 0) parameters matches nothing.
+    let (null_safe, plain): (Vec<&[Datum]>, Vec<&[Datum]>) = keys.partition(|k| {
+        k.iter()
+            .enumerate()
+            .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
+    });
+    if !plain.is_empty() {
+        let lhs = if exprs.len() == 1 {
+            exprs[0].clone()
+        } else {
+            format!("({})", exprs.join(", "))
+        };
+        // `?` / `(?,?)` per key, comma-separated, in one buffer sized once: exactly
+        // on the MySQL family, by the widest parameter number where they are numbered.
+        let tupled = exprs.len() != 1;
+        let widest = first + plain.len() * exprs.len();
+        let tuple = (0..exprs.len())
+            .map(|i| key_len(family, json(i), widest))
+            .sum::<usize>()
+            + exprs.len().saturating_sub(1)
+            + 2 * usize::from(tupled);
+        let mut items = String::with_capacity(plain.len() * (tuple + 1) - 1);
+        for j in 0..plain.len() {
+            if j > 0 {
+                items.push(',');
+            }
+            if tupled {
+                items.push('(');
+            }
+            for i in 0..exprs.len() {
+                if i > 0 {
+                    items.push(',');
+                }
+                param(&mut items, i, &mut next);
+            }
+            if tupled {
+                items.push(')');
+            }
+        }
+        parts.push(format!("{lhs} IN ({items})"));
+        for k in &plain {
+            params.extend(k.iter().map(Datum::to_value));
+        }
+    }
+    for k in null_safe {
+        let mut conj = Vec::with_capacity(exprs.len());
+        for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
+            if matches!(d, Datum::Null) {
+                // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
+                // that prepared comparison on a NULLable UNIQUE index as a one-row
+                // lookup and miss the other NULL rows.
+                conj.push(format!("{e} IS NULL"));
+            } else if local(i, d) {
+                // The MySQL family's form: the window is refused on any other.
+                local_time_window(family)?;
+                conj.push(format!(
+                    "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
+                     AND CAST({e} AS DATETIME(6)) = ?"
+                ));
+                next += 3;
+                params.extend([d.to_value(), d.to_value(), d.to_value()]);
+            } else {
+                let eq = null_safe_eq(family);
+                let len = e.len() + eq.len() + key_len(family, json(i), next);
+                let mut c = String::with_capacity(len);
+                c.push_str(e);
+                c.push_str(eq);
+                param(&mut c, i, &mut next);
+                conj.push(c);
+                params.push(d.to_value());
+            }
+        }
+        parts.push(format!("({})", conj.join(" AND ")));
+    }
+    Ok((or_join(parts), params))
 }
 
 /// Main 55890ac5's key filter, verbatim: the reference of the test
