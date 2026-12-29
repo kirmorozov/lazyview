@@ -61,6 +61,10 @@ impl Engine {
             }
             let s = self.slots.remove(i);
             info!(view = %s.name, "definition removed");
+            // #1089: a version still waiting for its resume position leaves with its slot.
+            if s.live.as_ref().is_some_and(|l| l.resume_at.is_some()) {
+                self.reset_resume_wait();
+            }
             self.retire_slot(s).await;
             self.table_ids.clear();
         }

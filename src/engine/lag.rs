@@ -1849,10 +1849,12 @@ impl Engine {
             }
         }
         // #1089: a resumed version waiting for its own resume position is fed once the stream has
-        // read up to it (one `Option` test, and one compare while a version waits).
-        if self.resume_wait.as_ref().is_some_and(|w| *w <= read) {
-            self.unmute_due(&read);
-        }
+        // read up to it. Cost (guard R3): one `Option` test per boundary, and one `Position`
+        // compare while a version waits; the walk over the S slots runs only at the boundary that
+        // reaches the lowest waiting resume position, and feeds that version: at most once per
+        // view resumed with a resume position, per run ([`Engine::unmute_due`]), never per event
+        // or per row.
+        self.unmute_due(&read);
         if self.defs_dirty {
             return;
         }

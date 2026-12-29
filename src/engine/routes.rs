@@ -640,18 +640,35 @@ impl Engine {
 
     /// #1089: feeds again every resumed version whose own resume position ([`Version::resume_at`])
     /// the stream has read up to, `at` being the boundary there (or the start of the statement
-    /// about to be handled), and moves [`Engine::resume_wait`] to the lowest one still waiting.
-    /// Returns at once while that is above `at`: one `Position` compare per call outside the
-    /// moment a version is fed again, which rebuilds the routes once.
+    /// about to be handled), and moves [`Engine::resume_wait`] to the lowest one still waiting
+    /// ([`unmute_due_in`]); rebuilds the routes once when a version is fed.
+    ///
+    /// Cost (guard R3): per call (each boundary, [`Engine::after_boundary`], and each DDL
+    /// statement, [`Engine::on_tables_changed`]) one `Option` test, and one `Position` compare
+    /// while a version waits. The walk of [`feed_resumed`] over all S slots (S = the engine's
+    /// slots, one per enabled view definition: set by the definitions, never by the stream) runs
+    /// only when `resume_wait` is at or below `at`, and every such walk feeds a version, because
+    /// `resume_wait` is always the lowest `resume_at` still set ([`waiting_min`], checked in debug
+    /// builds; [`Engine::reset_resume_wait`] keeps it so when a waiting version leaves). A
+    /// version's `resume_at` is set only by [`Engine::try_resume`] while a restart loads its slots
+    /// (the records it reads are dropped right after), is cleared by the walk that feeds it, and
+    /// no version gets it back. So a run makes at most W walks, W = the views resumed with a
+    /// resume position at its start (W <= S), plus one route rebuild per walk: never per event or
+    /// per row.
     pub(super) fn unmute_due(&mut self, at: &Position) {
-        if self.resume_wait.as_ref().is_none_or(|w| w > at) {
-            return;
-        }
-        let (fed, wait) = feed_resumed(&mut self.slots, at);
-        self.resume_wait = wait;
-        if fed {
+        if unmute_due_in(&mut self.slots, &mut self.resume_wait, at) {
             self.rebuild_routes();
         }
+    }
+
+    /// #1089: sets [`Engine::resume_wait`] again from the slots ([`waiting_min`]) once a version
+    /// still waiting for its resume position has left them (a new version swapped in over it, or
+    /// its definition removed), so it stays the lowest `resume_at` still set and no walk of
+    /// [`Engine::unmute_due`] runs for a version that is gone. Cost: one walk over the S slots,
+    /// only when a waiting version leaves: at most once per view resumed with a resume position,
+    /// per run.
+    pub(super) fn reset_resume_wait(&mut self) {
+        self.resume_wait = waiting_min(&self.slots);
     }
 
     pub(super) async fn on_tables_changed(
@@ -844,10 +861,74 @@ pub(super) fn holds_everything_before<'a>(
     !below
 }
 
-/// #1089: [`Engine::unmute_due`]'s decision over the slots: every live version whose
+/// #1089: [`Engine::unmute_due`] over the slots and its aggregate `wait` ([`Engine::resume_wait`]):
+/// returns whether a version was fed. One `Option` test, and one `Position` compare while a
+/// version waits; the walk of [`feed_resumed`] only when `wait` is at or below `at`. Debug builds
+/// check that `wait` is the lowest `resume_at` still set ([`waiting_min`]): with it, every walk
+/// feeds the version that waits there.
+pub(super) fn unmute_due_in(
+    slots: &mut [Slot],
+    wait: &mut Option<Position>,
+    at: &Position,
+) -> bool {
+    debug_assert_eq!(
+        *wait,
+        waiting_min(slots),
+        "resume_wait is the lowest resume_at still set"
+    );
+    if wait.as_ref().is_none_or(|w| w > at) {
+        return false;
+    }
+    let (fed, next) = feed_resumed(slots, at);
+    *wait = next;
+    fed
+}
+
+/// #1089: the lowest [`Version::resume_at`] still set over the slots, recounted: what
+/// [`Engine::resume_wait`] holds whenever [`unmute_due_in`] reads it (debug builds check it), and
+/// what [`Engine::reset_resume_wait`] sets. One walk over the slots, not counted by
+/// `resume_walk`.
+pub(super) fn waiting_min(slots: &[Slot]) -> Option<Position> {
+    slots
+        .iter()
+        .filter_map(|s| s.live.as_ref()?.resume_at.as_ref())
+        .min()
+        .cloned()
+}
+
+/// Test-only count of [`feed_resumed`]'s walks and of the slots they read: what pins
+/// [`Engine::unmute_due`]'s cost, counted, never timed. [`waiting_min`], the debug check's
+/// recount, does not count.
+#[cfg(test)]
+pub(super) mod resume_walk {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WALKED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn visit(slots: usize) {
+        WALKED.with(|w| {
+            let (walks, read) = w.get();
+            w.set((walks + 1, read + slots as u64));
+        });
+    }
+
+    /// The walks, and the slots they read, on this thread since the last call.
+    pub(super) fn take() -> (u64, u64) {
+        WALKED.with(|w| w.replace((0, 0)))
+    }
+}
+
+/// #1089: [`Engine::unmute_due`]'s walk over the slots: every live version whose
 /// [`Version::resume_at`] is at or below `at` loses it (the stream has read up to where its table
 /// resumes) and is said once; returns whether any did, and the lowest `resume_at` still waiting.
+/// Cost: one pass over the S slots, a `Position` compare per waiting version and a clone of the
+/// new lowest; run only as [`Engine::unmute_due`] says (at most once per view resumed with a
+/// resume position, per run).
 pub(super) fn feed_resumed(slots: &mut [Slot], at: &Position) -> (bool, Option<Position>) {
+    #[cfg(test)]
+    resume_walk::visit(slots.len());
     let mut wait: Option<Position> = None;
     let mut fed = false;
     for l in slots.iter_mut().filter_map(|s| s.live.as_mut()) {
@@ -1109,5 +1190,55 @@ pub(super) mod tests {
             feed_resumed(&mut slots, &pos("binlog.000005", 4)),
             (false, None)
         );
+    }
+
+    /// #1089, guard R3: the slot walk of `unmute_due` is paid once per version fed, never per
+    /// boundary. Streaming E boundaries past W versions waiting at distinct positions among S
+    /// slots walks exactly W times, S slots each, at W/S = 1/10 and 10/100 and at E = 1 000 and
+    /// 10 000 alike (counted, never timed); every other boundary is the one compare. The debug
+    /// check in `unmute_due_in` holds the aggregate to the recounted lowest at every boundary.
+    #[test]
+    fn the_resume_walk_runs_once_per_version_fed_not_per_boundary() {
+        use crate::engine::slots::tests::*;
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        for (waiting, size) in [(1u64, 10u64), (10, 100)] {
+            for events in [1_000u64, 10_000] {
+                // The waiting versions resume at evenly spread positions among the boundaries.
+                let mut slots: Vec<Slot> = (0..size)
+                    .map(|k| {
+                        let mut l = live(&p, false, None);
+                        if k < waiting {
+                            let at = (k + 1) * events / (waiting + 1);
+                            l.resume_at = Some(pos("binlog.000001", at));
+                        }
+                        slot(Some(l), None)
+                    })
+                    .collect();
+                let mut wait = waiting_min(&slots);
+                resume_walk::take();
+                let mut fed = 0;
+                for e in 1..=events {
+                    fed += u64::from(unmute_due_in(
+                        &mut slots,
+                        &mut wait,
+                        &pos("binlog.000001", e),
+                    ));
+                }
+                let case = format!("{waiting} waiting, {size} slots, {events} boundaries");
+                assert_eq!(wait, None, "{case}");
+                assert!(
+                    slots
+                        .iter()
+                        .all(|s| s.live.as_ref().is_some_and(|l| l.resume_at.is_none())),
+                    "{case}"
+                );
+                assert_eq!(fed, waiting, "{case}");
+                assert_eq!(
+                    resume_walk::take(),
+                    (waiting, waiting * size),
+                    "walks and slots read at {case}"
+                );
+            }
+        }
     }
 }

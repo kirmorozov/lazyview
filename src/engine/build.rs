@@ -1941,7 +1941,10 @@ impl Engine {
             None => {
                 let empty = live_dirty.is_empty();
                 let s = &mut self.slots[i];
-                let old = s.live.take().map(|l| l.lag).unwrap_or_default();
+                let old = s.live.take();
+                // #1089: a version still waiting for its resume position leaves with this swap.
+                let waited = old.as_ref().is_some_and(|l| l.resume_at.is_some());
+                let old = old.map(|l| l.lag).unwrap_or_default();
                 let lag = still_owed(old, &swapped, &s.targets);
                 let table_from = table_from_build(&n.started, n.catalog_head.as_ref());
                 self.slots[i].live = Some(Version {
@@ -1963,6 +1966,9 @@ impl Engine {
                     table_from,
                     resume_at: None,
                 });
+                if waited {
+                    self.reset_resume_wait();
+                }
             }
         }
         self.slots[i].stats.carried(carried.0, carried.1);

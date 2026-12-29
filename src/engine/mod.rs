@@ -1699,7 +1699,9 @@ struct Engine {
     resume_points: HashMap<(String, String), Position>,
     /// #1089: the lowest [`Version::resume_at`] still waiting, `None` once every resumed version is
     /// routed (outside a restart's replay of such records, always): the one compare
-    /// [`Engine::after_boundary`] makes per boundary.
+    /// [`Engine::after_boundary`] makes per boundary. Always the lowest one still set
+    /// ([`routes::waiting_min`]): [`Engine::unmute_due`] moves it after each walk, and
+    /// [`Engine::reset_resume_wait`] when a waiting version leaves the slots.
     resume_wait: Option<Position>,
     /// #1089: definitions whose state rows hold a `resume_at` record (read at the start or
     /// written by this run): the next build of one clears it ([`Engine::clear_resume_at`]).
