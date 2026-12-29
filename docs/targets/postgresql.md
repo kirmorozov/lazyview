@@ -16,8 +16,11 @@ user-facing feature.
 `MIN_TARGET_MAJOR` is 17 in `src/target/postgres/connect.rs`; a server below the floor is refused
 at connect with `PostgreSQL 16 as a target is not supported yet; supported: 17 and newer` (or the
 reported older major). The floor accepts newer majors, but only 17–19 are in the tested target
-matrix. CI runs the target grid in `integration-pg` and the source rotation in
-`integration-pg-multi`; see `.github/workflows/ci.yml` and `docker-compose.test.yml`. The
+matrix. CI runs each target major against the baseline source in `integration-pg` and rotates the
+MySQL-family sources against the baseline target in `integration-pg-multi`; the target grid is
+blocking, while the latter marks mysql2610, mariadb130 and mariadb132-pre as advisory legs. See
+`.github/workflows/ci.yml` and `docker-compose.test.yml`. The 19.0 release moved the old advisory
+`pg19rc2` leg into the blocking target set, and the
 [19.0 release notes](https://www.postgresql.org/docs/release/19.0/) give the 2026-11-19 date.
 
 ## Required server settings

@@ -590,8 +590,9 @@ sign of changes that never reached the views.
   `_lazyview_fence` row when `binlog_order_commits=ON`; with the variable off it warns and uses
   the fixed `LAZYVIEW_VISIBILITY_DELAY_MS` (20 ms by default), which is not exact under load.
 * **Retention:** keep binlogs longer than the longest outage you want to survive. The settings are
-  `binlog_expire_logs_seconds` or `expire_logs_days`; a missing saved position follows
-  `LAZYVIEW_ON_MISSING_BINLOG` (`fail` by default, or an explicit `rebuild`).
+  `binlog_expire_logs_seconds` or `expire_logs_days`. If the saved position has been purged, the
+  default `LAZYVIEW_ON_MISSING_BINLOG=fail` exits; an explicit `rebuild` rebuilds every view from
+  the source's current position.
 
 ## Known limitations
 

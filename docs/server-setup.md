@@ -50,7 +50,9 @@ are targets only.
 The source matrix has 13 blocking servers plus one advisory pre-release. Percona has no Innovation
 or pre-release line; its latest GA line is 9.7 LTS. AWS-only lines remain because RDS / Aurora still
 run them. The separate PostgreSQL-target rotation marks mysql2610, mariadb130 and the 13.2
-pre-release as advisory legs; the general source-matrix tiers above are unchanged. Vendor lifecycle sources: [MySQL EOL notices](https://www.mysql.com/support/eol-notice.html),
+pre-release as advisory legs; the general source-matrix tiers above are unchanged. When AWS retires
+an AWS-only line, its matrix entry and compose service are removed; Percona 8.0 remains only an
+opt-in tarball pin. Vendor lifecycle sources: [MySQL EOL notices](https://www.mysql.com/support/eol-notice.html),
 [RDS MySQL](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/MySQL.Concepts.VersionMgmt.html),
 [Aurora MySQL](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraMySQLReleaseNotes/AuroraMySQL.release-calendars.html),
 [Percona lifecycle](https://www.percona.com/release-lifecycle-overview/#mysql),

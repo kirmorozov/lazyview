@@ -48,8 +48,10 @@ SHOW GRANTS;
 SHOW BINARY LOGS;
 ```
 
-Percona shares the MySQL-family preflight. CI tests the 8.4 pin with GTIDs off and the 9.7 pin
-with GTIDs on, so both visibility-fence paths are covered.
+Enabling GTIDs on a running server with existing replicas takes several steps
+(`OFF_PERMISSIVE`, `ON_PERMISSIVE`, then `ON`); follow the MySQL manual. Percona shares the
+MySQL-family preflight. CI tests the 8.4 pin with GTIDs off and the 9.7 pin with GTIDs on, so both
+visibility-fence paths are covered.
 
 ## User and grants
 
@@ -580,8 +582,10 @@ sign of changes that never reached the views.
 * **Visibility and retention:** GTIDs are recommended for an exact `WAIT_FOR_EXECUTED_GTID_SET`
   fence; without them the MySQL-family commit-order fence or its documented fixed-delay fallback
   applies. Keep enough binlogs for the longest outage you want to survive, using
-  `binlog_expire_logs_seconds` or `expire_logs_days`. Percona 8.0 is not in the supported source
-  matrix; its opt-in tarball pin is a test convenience, not a support claim.
+  `binlog_expire_logs_seconds` or `expire_logs_days`. If the saved position has been purged, the
+  default `LAZYVIEW_ON_MISSING_BINLOG=fail` exits; an explicit `rebuild` rebuilds every view from
+  the source's current position. Percona 8.0 is not in the supported source matrix; its opt-in
+  tarball pin is a test convenience, not a support claim.
 
 ## Known limitations
 

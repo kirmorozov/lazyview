@@ -606,7 +606,8 @@ sign of changes that never reached the views.
 * **RDS for MySQL / MariaDB:** binary logging is on when automated backups are enabled (backup
   retention of at least one day). RDS purges binlogs aggressively by default; set retention to at
   least 24 hours with the master-user stored procedure above. lazyview warns when it is under 12
-  hours.
+  hours. If the saved position has been purged, the default `LAZYVIEW_ON_MISSING_BINLOG=fail`
+  exits; an explicit `rebuild` rebuilds every view from the source's current position.
 * **Aurora MySQL:** set `binlog_format=ROW` in the DB cluster parameter group to turn binary
   logging on. Use the cluster writer endpoint directly; RDS Proxy is not supported because lazyview
   connects as a replica and holds a named lock for the session.

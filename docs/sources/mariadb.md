@@ -581,7 +581,9 @@ sign of changes that never reached the views.
 * **All tested versions:** `log_bin_compress` must be OFF. Compressed events already written cannot
   be read; turn it off before starting lazyview and do not rely on old compressed binlogs. Keep
   binlogs longer than the longest outage you want to survive with `binlog_expire_logs_seconds`
-  (10.6+) or `expire_logs_days`; a missing saved position follows `LAZYVIEW_ON_MISSING_BINLOG`.
+  (10.6+) or `expire_logs_days`. If the saved position has been purged, the default
+  `LAZYVIEW_ON_MISSING_BINLOG=fail` exits; an explicit `rebuild` rebuilds every view from the
+  source's current position.
 
 ## Known limitations
 
