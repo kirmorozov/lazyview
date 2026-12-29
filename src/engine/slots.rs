@@ -413,6 +413,7 @@ pub(super) mod tests {
             table_heads: HashMap::new(),
             // No position: every statement is after it (the order of a file-less position).
             table_from: pos("", 0),
+            resume_at: None,
         }
     }
 

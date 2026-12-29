@@ -1848,6 +1848,11 @@ impl Engine {
                 l.recent.prune(&read);
             }
         }
+        // #1089: a resumed version waiting for its own resume position is fed once the stream has
+        // read up to it (one `Option` test, and one compare while a version waits).
+        if self.resume_wait.as_ref().is_some_and(|w| *w <= read) {
+            self.unmute_due(&read);
+        }
         if self.defs_dirty {
             return;
         }
