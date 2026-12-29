@@ -60,6 +60,17 @@ const A: &[&str] = &[
     "INSERT INTO entities VALUES (10,1,'new'),(11,1,'paid'),(12,2,'new'),(13,3,'paid')",
 ];
 
+/// Corpus `A` whose source table carries the NOT NULL UNIQUE key `(grp, status)`: the same rows, so
+/// a `UNIQUE (status, grp)` declared on H2's single-table view is one its SELECT proves (R3, owner
+/// 2026-12-29: the whole key of the one table a plain SELECT reads, projected as itself) and is
+/// built. Over corpus `A` itself the same declaration is refused by the proof gate, whatever rows
+/// the table happens to hold.
+const AU: &[&str] = &[
+    "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL, status VARCHAR(10) NOT NULL, \
+     UNIQUE KEY u_grp_status (grp, status))",
+    "INSERT INTO entities VALUES (10,1,'new'),(11,1,'paid'),(12,2,'new'),(13,3,'paid')",
+];
+
 /// Corpus `B` — `tests/targets.rs:447-450`.
 const B: &[&str] = &[
     "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(64) NOT NULL)",
@@ -1310,7 +1321,7 @@ fn idx_single_at_create() {
 const CASE_H2: Case = Case {
     id: "H2",
     tag: "idx_h2",
-    ddl: A,
+    ddl: AU,
     view: "entity_status",
     select: SEL_STATUS,
     decls: &["CREATE UNIQUE INDEX u_status_grp ON entity_status (status, grp)"],
@@ -1321,9 +1332,10 @@ const CASE_H2: Case = Case {
 
 /// H2 — UNIQUE index, declared at create time. `happy · MYF · PG`
 /// (a) `CREATE VIEW entity_status AS SELECT id, grp, status FROM entities;` + `CREATE UNIQUE INDEX
-/// u_status_grp ON entity_status (status, grp);` (b) corpus `A`; (c) `IDX = E ∪ { u_status_grp
-/// (status, grp) UNIQUE }`, nothing else — the data as seeded satisfies it, so the uniqueness must
-/// not be violated by rows lazyview itself writes (checked through a binlog UPDATE below).
+/// u_status_grp ON entity_status (status, grp);` (b) corpus `AU`, whose `entities` carries the NOT
+/// NULL UNIQUE key `(grp, status)`, so the SELECT proves the declaration (R3); (c) `IDX = E ∪ {
+/// u_status_grp (status, grp) UNIQUE }`, nothing else, and the uniqueness must not be violated by
+/// rows lazyview itself writes (checked through a binlog UPDATE below).
 #[test]
 fn idx_unique_at_create() {
     scenario("idx_unique_at_create", |ctx| async move {
@@ -4409,6 +4421,37 @@ async fn converged(
     }
 }
 
+/// [`converged`] with one row in the view's table the source does not have, `extra` (a row written
+/// there by hand, `(id, grp, status)` as text): the view holds exactly the source's rows and it.
+async fn converged_beside(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &str,
+    pg: Option<(&Client, &str)>,
+    extra: &[Option<String>],
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        eng.check_alive()?;
+        // Compared as sets of rows: the hand-written row has no place in the source's order.
+        let mut want = rows(c, "SELECT id, grp, status FROM entities").await?;
+        want.push(extra.to_vec());
+        want.sort();
+        let mut got = status_rows(c, pg).await?;
+        got.sort();
+        if got == want {
+            return Ok(());
+        }
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "{case} (c): the view never reached the source's rows beside the hand-written one (the \
+             flush must never stall on a declared index, and a row must never replace another): \
+             view {got:?}, wanted {want:?}",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Waits (bounded, 50 ms) until the declared `u_status_grp` is on the view's table.
 async fn unique_built(
     eng: &mut Engine,
@@ -4432,18 +4475,21 @@ async fn unique_built(
     }
 }
 
-/// E12 — a declared UNIQUE index the data does not satisfy. `edge · MYF · PG`
-/// (a) H2's view, the UNIQUE declaration appended **after** the view is live; (b) corpus `A` plus
-/// `INSERT INTO entities VALUES (14, 1, 'new')` through the binlog (a second `('new',1)`); (c) the
-/// owner's failure rule (2026-12-01, 2026-12-02): the server's refusal (MYF 1062 with the duplicate
-/// it names, PG 23505) is ONE ERROR line and the record (`_lazyview_state.failed_indexes`, GET
-/// /stats and its gauge); the view stays `ready`, keeps its rows and its previous index set and is
-/// not rebuilt. The declaration is FORGOTTEN: once the data would allow it, neither the passes, nor
-/// a reload, nor a restart build it — no retry, no repair (a re-attempt would succeed now, so the
-/// index staying absent is the proof that none was made). The record it leaves is what the next
-/// start reads back, and that start says the refusal AGAIN — exactly one line per recorded
+/// E12 — a declared UNIQUE index the view's SELECT does not prove. `edge · MYF · PG`
+/// (a) H2's view, the UNIQUE declaration appended **after** the view is live; (b) corpus `A` (no
+/// source key on `(grp, status)`, so the query proves nothing over those columns) plus `INSERT INTO
+/// entities VALUES (14, 1, 'new')` through the binlog (a second `('new',1)`); (c) the owner's failure
+/// rule (2026-12-01, 2026-12-02) with the proof gate (owner 2026-12-29) as the reason: ONE ERROR line
+/// and the record (`_lazyview_state.failed_indexes`, GET /stats and its gauge) naming what the SELECT
+/// does not prove, no `CREATE` of it in the binlog; the view stays `ready`, keeps its rows and its
+/// previous index set and is not rebuilt. The declaration is FORGOTTEN: whatever the data, neither the
+/// passes, nor a reload, nor a restart build it — no retry, no repair. The record it leaves is what
+/// the next start reads back, and that start says the refusal AGAIN — exactly one line per recorded
 /// declaration per target (owner, 2026-12-04) — while the periodic recheck adds none. A CHANGED
-/// declaration gets its one new attempt, and is built.
+/// declaration — one the SELECT proves, as it holds the view's key `id` — gets its one new attempt,
+/// and is built. The server's own refusal of a proven declaration is
+/// [`idx_unique_proven_refused_by_the_rows_reports_and_survives`]. RED before the gate: the
+/// declaration was built over the seeded rows and refused only by the duplicate.
 #[test]
 fn idx_unique_violated_reports_and_survives() {
     scenario(
@@ -4451,7 +4497,7 @@ fn idx_unique_violated_reports_and_survives() {
         |ctx| async move {
             let spec = ViewSpec::new("entity_status", Kind::Incremental, SEL_STATUS);
             let (db, mut eng, mut sc) = open(&ctx, "idx_e12", A, &spec, &[]).await?;
-            unique_refused(&mut eng, &mut sc, "source", None).await?;
+            unique_refused(&mut eng, &mut sc, "source", None, Refused::Unproven).await?;
             // (c) forgotten: the user fixes the data, and nothing builds the index any more.
             exec(&mut sc, "DELETE FROM entities WHERE id = 14").await?;
             converged(&mut eng, &mut sc, "E12", None).await?;
@@ -4556,15 +4602,15 @@ fn idx_unique_violated_reports_and_survives() {
                     "E12 (c) round {round}: the restart rebuilt the view ({rebuilt})",
                 );
             }
-            // (c) a CHANGED declaration gets its one new attempt — built, now that the data
-            // allows it — and its record is gone.
+            // (c) a CHANGED declaration gets its one new attempt — built, as the SELECT proves
+            // it (it holds the view's key `id`) — and its record is gone.
             set_definition(
                 &mut sc,
                 "entity_status",
                 &script(
                     "entity_status",
                     SEL_STATUS,
-                    &["CREATE UNIQUE INDEX u_status_grp ON entity_status (grp, status)"],
+                    &["CREATE UNIQUE INDEX u_status_grp ON entity_status (grp, status, id)"],
                 ),
             )
             .await?;
@@ -4574,7 +4620,7 @@ fn idx_unique_violated_reports_and_survives() {
                 "E12",
                 "entity_status",
                 "source",
-                &[unique("u_status_grp", &["grp", "status"])],
+                &[unique("u_status_grp", &["grp", "status", "id"])],
                 t_ready(),
             )
             .await?;
@@ -4597,12 +4643,12 @@ fn idx_unique_violated_reports_and_survives() {
                 Some("pg"),
                 &[],
                 |client, schema, mut eng, mut sc| async move {
-                    unique_refused(&mut eng, &mut sc, "pg", Some((&client, &schema))).await?;
+                    let pg = Some((&client, schema.as_str()));
+                    unique_refused(&mut eng, &mut sc, "pg", pg, Refused::Unproven).await?;
                     let invalid = pg_invalid(&client, &schema, "entity_status").await?;
                     ensure!(
                         invalid.is_empty(),
-                        "E12 (c) PG: the refused CONCURRENTLY build left an INVALID index: \
-                         {invalid:?}",
+                        "E12 (c) PG: the refused declaration left an INVALID index: {invalid:?}",
                     );
                     eng.stop().await
                 },
@@ -4625,29 +4671,123 @@ const CASE_E12_PG: Case = Case {
     pg: true,
 };
 
-/// E12 (b)+(c) on one target: the duplicate goes in through the binlog, the UNIQUE is appended,
-/// and the refusal is recorded while the view stays `ready` with its rows and its index set, with
-/// no rebuild.
+/// Who refuses [`unique_refused`]'s declaration.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Refused {
+    /// The proof gate: over corpus `A` the SELECT proves nothing over `(status, grp)`, so the
+    /// declaration is refused before any statement reaches the target, whatever the rows hold.
+    Unproven,
+    /// The target itself: over corpus `AU` the SELECT proves the declaration, and a row written into
+    /// the view's table by hand holds a second `('new',1)`, so the server answers the `CREATE` with
+    /// the duplicate. A source change cannot produce that row: the source key forbids it.
+    ByRows,
+}
+
+/// Writes one row into a view's own table by hand: an operator writing where only lazyview writes,
+/// which is the one way a declaration the SELECT proves meets a duplicate on its target.
+async fn hand_row(
+    sc: &mut Conn,
+    pg: Option<(&Client, &str)>,
+    view: &str,
+    cols: &str,
+    values: &str,
+) -> Result<()> {
+    match pg {
+        None => exec(sc, &format!("INSERT INTO {view} ({cols}) VALUES ({values})")).await,
+        Some((client, schema)) => {
+            client
+                .execute(
+                    &format!("INSERT INTO \"{schema}\".{view} ({cols}) VALUES ({values})"),
+                    &[],
+                )
+                .await
+                .with_context(|| format!("a hand-written row into {view}"))?;
+            Ok(())
+        }
+    }
+}
+
+/// Deletes the rows [`hand_row`] wrote (`cond` names them) from a view's own table.
+async fn drop_hand_row(
+    sc: &mut Conn,
+    pg: Option<(&Client, &str)>,
+    view: &str,
+    cond: &str,
+) -> Result<()> {
+    match pg {
+        None => exec(sc, &format!("DELETE FROM {view} WHERE {cond}")).await,
+        Some((client, schema)) => {
+            client
+                .execute(&format!("DELETE FROM \"{schema}\".{view} WHERE {cond}"), &[])
+                .await
+                .with_context(|| format!("deleting the hand-written row of {view}"))?;
+            Ok(())
+        }
+    }
+}
+
+/// The index DDL of the binlog since `since` that names `index` (MySQL family): what the target was
+/// asked to build. A declaration the gate refuses must leave this empty.
+async fn myf_index_ddl(sc: &mut Conn, since: &(String, u64), index: &str) -> Result<Vec<String>> {
+    let schema = rows(sc, "SELECT DATABASE()")
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next().flatten())
+        .context("SELECT DATABASE()")?;
+    let needle = index.to_ascii_lowercase();
+    Ok(myf_binlog_statements(sc, since, &schema)
+        .await?
+        .into_iter()
+        .filter(|st| {
+            let st = st.to_ascii_lowercase();
+            st.contains(&needle)
+                && (st.contains("create") || st.contains(" add "))
+                && (st.contains("index") || st.contains("key"))
+                && !st.contains("_lazyview")
+        })
+        .collect())
+}
+
+/// E12 (b)+(c) on one target: the UNIQUE is appended to the live view and refused — by the proof
+/// gate or by the target (`how`) — and the refusal is recorded while the view stays `ready` with its
+/// rows and its index set, with no rebuild.
 async fn unique_refused(
     eng: &mut Engine,
     sc: &mut Conn,
     target: &str,
     pg: Option<(&Client, &str)>,
+    how: Refused,
 ) -> Result<()> {
     settle(eng, sc, "E12", "entity_status", target, "ready", t_ready()).await?;
-    // (b) a second ('new',1) through the binlog, in the view before (c) samples what it keeps.
-    exec(sc, "INSERT INTO entities VALUES (14, 1, 'new')").await?;
-    converged(eng, sc, "E12", pg).await?;
+    match how {
+        // (b) a second ('new',1) through the binlog, in the view before (c) samples what it keeps:
+        // the gate's answer does not depend on it.
+        Refused::Unproven => {
+            exec(sc, "INSERT INTO entities VALUES (14, 1, 'new')").await?;
+            converged(eng, sc, "E12", pg).await?;
+        }
+        // (b) the source key forbids a second ('new',1); the view's table gets one by hand.
+        Refused::ByRows => {
+            converged(eng, sc, "E12", pg).await?;
+            hand_row(sc, pg, "entity_status", "id, grp, status", "99, 1, 'new'").await?;
+        }
+    }
     let before = status_idx(sc, pg).await?;
     let rows_before = status_rows(sc, pg).await?;
     let snap = eng.snapshot();
+    let since = match pg {
+        None => Some(myf_binlog_pos(sc).await?),
+        Some(_) => None,
+    };
     // (a) the UNIQUE declaration is appended after the view is live.
     append_statement(sc, "entity_status", UNIQUE_STATUS).await?;
-    // (c) one ERROR, the record naming the server's refusal and, on MySQL, the duplicate itself.
-    let words: &[&str] = if pg.is_some() {
-        &["duplicate"]
-    } else {
-        &["duplicate", "new-1"]
+    // (c) one ERROR, the record naming the gate's reason, or the server's refusal and, on MySQL, the
+    // duplicate itself.
+    let words: &[&str] = match (how, pg.is_some()) {
+        (Refused::Unproven, _) => &["does not prove"],
+        (Refused::ByRows, true) => &["duplicate"],
+        (Refused::ByRows, false) => &["duplicate", "new-1"],
     };
     expect_recorded(
         eng,
@@ -4735,15 +4875,79 @@ async fn unique_refused(
         "E12 (c): the refused UNIQUE rebuilt the view ({})",
         d.full_rebuilds,
     );
+    // (c) the gate's refusal is no statement at all: the target was never asked to build it.
+    if let (Refused::Unproven, Some(since)) = (how, &since) {
+        let ddl = myf_index_ddl(sc, since, "u_status_grp").await?;
+        ensure!(
+            ddl.is_empty(),
+            "E12 (c): the declaration the SELECT does not prove reached the target: {ddl:?}",
+        );
+    }
     Ok(())
 }
 
-/// The view of the apply-time cases: H2's, with the UNIQUE declared at create (corpus `A` allows
-/// it, so it is built).
+/// The server's refusal of a declaration the SELECT proves (owner 2026-12-29: the proof gate keeps
+/// the index-failure rule for what only the target can see). `edge · MYF · PG`
+/// (a) H2's view over corpus `AU`, whose source key `(grp, status)` makes the SELECT prove
+/// `u_status_grp (status, grp)`, appended after the view is live; (b) a row written into the view's
+/// table by hand holds a second `('new',1)` (an operator writing where lazyview writes: no source
+/// change can, the source key forbids it); (c) the gate lets the declaration through and the server
+/// refuses its `CREATE` with the duplicate (MYF 1062 naming `new-1`, PG 23505): ONE ERROR line, the
+/// record, FAILED and never PENDING (/stats and its gauge), the view `ready` with its rows and its
+/// index set, no rebuild, no INVALID index left on PostgreSQL. Not red before the gate: it shows the
+/// target's own refusal still runs, now only for what the query proves.
+#[test]
+fn idx_unique_proven_refused_by_the_rows_reports_and_survives() {
+    scenario(
+        "idx_unique_proven_refused_by_the_rows_reports_and_survives",
+        |ctx| async move {
+            let case = &CASE_E12_ROWS;
+            let (_db, mut eng, mut sc) =
+                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            unique_refused(&mut eng, &mut sc, "source", None, Refused::ByRows).await?;
+            eng.stop().await?;
+            with_pg(
+                &ctx,
+                case,
+                Some("pg"),
+                &[],
+                |client, schema, mut eng, mut sc| async move {
+                    let pg = Some((&client, schema.as_str()));
+                    unique_refused(&mut eng, &mut sc, "pg", pg, Refused::ByRows).await?;
+                    let invalid = pg_invalid(&client, &schema, "entity_status").await?;
+                    ensure!(
+                        invalid.is_empty(),
+                        "E12-rows (c) PG: the refused CONCURRENTLY build left an INVALID index: \
+                         {invalid:?}",
+                    );
+                    eng.stop().await
+                },
+            )
+            .await
+        },
+    );
+}
+
+/// [`idx_unique_proven_refused_by_the_rows_reports_and_survives`]'s view: H2's, nothing declared at
+/// create, over the corpus whose source key proves the declaration appended later.
+const CASE_E12_ROWS: Case = Case {
+    id: "E12-rows",
+    tag: "idx_e12_rows",
+    ddl: AU,
+    view: "entity_status",
+    select: SEL_STATUS,
+    decls: &[],
+    declared: &[],
+    err: &[],
+    pg: true,
+};
+
+/// The view of the apply-time cases: H2's, with the UNIQUE declared at create over corpus `AU`,
+/// whose source key `(grp, status)` makes the SELECT prove it, so it is built.
 const CASE_E12_APPLY: Case = Case {
     id: "E12-apply",
     tag: "idx_e12_apply",
-    ddl: A,
+    ddl: AU,
     view: "entity_status",
     select: SEL_STATUS,
     decls: &[UNIQUE_STATUS],
@@ -4754,12 +4958,16 @@ const CASE_E12_APPLY: Case = Case {
 
 /// E12, at apply time (owner 2026-12-01: "a later violation drops the index the same way"; #463).
 /// `edge · MYF · PG`
-/// (a) H2's view with `u_status_grp (status, grp)` declared and built; (b) corpus `A`, then a
-/// second `('new',1)` through the binlog; (c) the write the UNIQUE refuses does not stall the flush
-/// and does not replace another row (MySQL's `ON DUPLICATE KEY UPDATE` fires on ANY unique index,
-/// so an upsert overwrote row 10 with row 14 — #463): the view reaches the source's rows exactly,
-/// the index is dropped, the failure is recorded and logged once, and later writes neither build it
-/// again nor log it again; nothing is rebuilt.
+/// (a) H2's view with `u_status_grp (status, grp)` declared, proven by corpus `AU`'s source key and
+/// built; (b) a row written into the view's table by hand holds `(5,'h')` (no source change can
+/// break a proven key: an operator writing where lazyview writes can), then the source takes
+/// `(5,'h')` for a new row 14 through the binlog; (c) the write the UNIQUE refuses does not stall
+/// the flush and does not replace another row (MySQL's `ON DUPLICATE KEY UPDATE` fires on ANY
+/// unique index, so an upsert overwrote the holder with row 14 — #463): the view reaches the
+/// source's rows beside the hand-written one, the index is dropped, the failure is recorded and
+/// logged once; once the hand-written row is gone the view is the source exactly, and later writes
+/// neither build the index again nor log it again; nothing is rebuilt. Not red before the gate: it
+/// shows the later-violation defense still runs for a declaration the query proves.
 #[test]
 fn idx_unique_violated_at_apply_drops_the_index() {
     scenario(
@@ -4795,11 +5003,19 @@ async fn apply_violation(
     let id = "E12-apply";
     settle(eng, sc, id, "entity_status", target, "ready", t_ready()).await?;
     unique_built(eng, sc, id, pg).await?;
-    let snap = eng.snapshot();
-    // (b) the duplicate, through the binlog; then the writer stops.
-    exec(sc, "INSERT INTO entities VALUES (14, 1, 'new')").await?;
-    // (c) at convergence the view is the source, row 10 and row 14 both.
     converged(eng, sc, id, pg).await?;
+    let snap = eng.snapshot();
+    // (b) the holder, by hand; then the duplicate, through the binlog; then the writer stops.
+    hand_row(sc, pg, "entity_status", "id, grp, status", "99, 5, 'h'").await?;
+    exec(sc, "INSERT INTO entities VALUES (14, 5, 'h')").await?;
+    // (c) at convergence the view is the source beside the holder: row 14 written, row 99 kept as
+    // it was (no row replaced another through the UNIQUE).
+    let holder = vec![
+        Some("99".to_string()),
+        Some("5".to_string()),
+        Some("h".to_string()),
+    ];
+    converged_beside(eng, sc, id, pg, &holder).await?;
     expect_recorded(
         eng,
         sc,
@@ -4815,6 +5031,9 @@ async fn apply_violation(
         got.is_empty(),
         "{id} (c): the UNIQUE the data broke must be dropped; the table carries {got:?}",
     );
+    // The hand-written row goes; the view is the source exactly.
+    drop_hand_row(sc, pg, "entity_status", "id = 99").await?;
+    converged(eng, sc, id, pg).await?;
     // (c) forgotten: later writes are applied, the index is not built again, the ERROR not repeated.
     for k in [15, 16] {
         exec(sc, &format!("INSERT INTO entities VALUES ({k}, 8, 'w{k}')")).await?;
@@ -4929,8 +5148,9 @@ async fn idx_kept_quietly(
 /// #650 (lv-super 2026-12-08): unique values that change rows inside one flush, none of them a
 /// violation — every source state satisfies `u_status_grp (status, grp)`. Without a transaction the
 /// flush's writes must free a value before a row takes it. `edge · MYF · PG`
-/// (a) H2's view with `u_status_grp` declared and built; (b) corpus `A`, then one source
-/// transaction per step: `('new',2)` handed from a deleted row 12 to a new row 15; values passed
+/// (a) H2's view with `u_status_grp` declared, proven by corpus `AU`'s source key and built;
+/// (b) corpus `AU` (each statement keeps the source key, the flush sees only the final rows), then
+/// one source transaction per step: `('new',2)` handed from a deleted row 12 to a new row 15; values passed
 /// along a chain against the key order (13 gives up `('paid',3)`, 10 takes it and gives up
 /// `('new',1)`, a new row 16 takes that); the row key itself changed (`id` 11 -> 30). (c) after
 /// every step the view is the source and the index is still on the table; nothing is recorded or
@@ -5275,9 +5495,10 @@ async fn rekey_kept(
 
 /// #650 — the case no write order applies without a transaction: two rows that SWAP their unique
 /// values in one flush. `edge · MYF · PG`
-/// (a) H2's view with `u_status_grp (status, grp)` declared and built; (b) corpus `A`, then ONE
-/// statement in which rows 10 and 11 trade their `status` (`('new',1)` <-> `('paid',1)`, both keys
-/// upserted in place); (c) whichever row is written first takes a value the other still holds, so
+/// (a) H2's view with `u_status_grp (status, grp)` declared, proven by corpus `AU`'s source key and
+/// built; (b) ONE source transaction in which rows 10 and 11 trade their `status` (`('new',1)` <->
+/// `('paid',1)`, both keys upserted in place) through a value neither keeps, as the source key
+/// demands — the flush sees only the exchanged rows; (c) whichever row is written first takes a value the other still holds, so
 /// the server refuses it: the index is dropped and recorded once, and the ONE ERROR line and the
 /// record name the swap — both rows — instead of blaming the view's rows; no row is overwritten
 /// through the UNIQUE (the view reaches the source's rows exactly), nothing is rebuilt.
@@ -5321,11 +5542,15 @@ async fn swap_named(
     settle(eng, sc, id, "entity_status", target, "ready", t_ready()).await?;
     unique_built(eng, sc, id, pg).await?;
     let snap = eng.snapshot();
-    exec(
-        sc,
-        "UPDATE entities SET status = CASE id WHEN 10 THEN 'paid' ELSE 'new' END WHERE id IN (10, 11)",
-    )
-    .await?;
+    for sql in [
+        "START TRANSACTION",
+        "UPDATE entities SET status = 'swap' WHERE id = 10",
+        "UPDATE entities SET status = 'new' WHERE id = 11",
+        "UPDATE entities SET status = 'paid' WHERE id = 10",
+        "COMMIT",
+    ] {
+        exec(sc, sql).await?;
+    }
     // (c) at convergence the view is the source: no row replaced another through the UNIQUE.
     converged(eng, sc, id, pg).await?;
     expect_recorded(
@@ -5370,21 +5595,26 @@ async fn swap_named(
 /// `(status, grp)` values, the ids spelled so that a case-only change is collation-equal.
 const ACI: &[&str] = &[
     "CREATE TABLE entities (id VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci \
-     PRIMARY KEY, grp INT NOT NULL, status VARCHAR(10) NOT NULL)",
+     PRIMARY KEY, grp INT NOT NULL, status VARCHAR(10) NOT NULL, \
+     UNIQUE KEY u_grp_status (grp, status))",
     "INSERT INTO entities VALUES ('abc',1,'new'),('abd',1,'paid'),('abe',2,'new'),('xyz',3,'paid')",
 ];
 
 /// #469 (lv-super ruling 2026-12-02: incremental views never rebuild; data = upsert + delete; a
 /// broken index just fails): a row key changed only to a spelling its collation deems equal is
 /// not a new row and not a broken index. `edge · MYF`
-/// (a) H2's view with `u_status_grp (status, grp)` declared and built, over a `_ci` text key;
+/// (a) H2's view with `u_status_grp (status, grp)` declared, proven by the source key
+/// `(grp, status)` of corpus `ACI`, and built, over a `_ci` text key;
 /// (b) corpus `ACI`, then ONE source transaction that changes the case of two keys ('abc' to
 /// 'ABC', 'abe' to 'ABE', their `(status, grp)` unchanged, so the old row collides on the row key
 /// AND on the declared UNIQUE) and adds a truly new key; (c) the view reaches the source's rows
 /// byte for byte (the new spellings), the index is kept, nothing is recorded or logged as ERROR,
-/// and nothing is rebuilt. Then (b') ONE transaction changes the case of 'xyz' and adds a truly
-/// new key that duplicates `('new',1)`: (c') the duplicate is still the declared index failing,
-/// not an overwrite (#463): view == source, the index dropped and recorded once, no rebuild.
+/// and nothing is rebuilt. Then (b') a row written into the view's table by hand holds `(6,'h')`
+/// (the source key forbids a source duplicate; an operator writing where lazyview writes is the one
+/// way a proven key meets one), and ONE transaction changes the case of 'xyz' and adds a truly new
+/// key that takes `(6,'h')`: (c') the duplicate is still the declared index failing, not an
+/// overwrite (#463): the view is the source beside the hand-written row, the index dropped and
+/// recorded once, no rebuild; with the hand-written row gone, view == source.
 /// No PostgreSQL leg (pg-parity row 2, 2026-12-13, note kept and cited): a PostgreSQL target
 /// compares
 /// keys by their bytes, so a case change is a real change of key there — the re-key of 4h 7(b),
@@ -5393,9 +5623,9 @@ const ACI: &[&str] = &[
 /// is left
 /// unproven by the exclusion: the byte-exact re-key of a declared UNIQUE on a PostgreSQL target,
 /// kept
-/// rather than dropped, is `idx_unique_rekey_within_flush_keeps_the_index` (c) PG, and a UNIQUE the
-/// data refuses on that target — recorded once, the index gone, the view `ready` — is
-/// `idx_unique_violated_reports_and_survives` (c) PG.
+/// rather than dropped, is `idx_unique_move_within_flush_keeps_the_index` (c) PG (`id` 11 -> 30),
+/// and a UNIQUE the rows refuse on that target — recorded once, the index gone, the view `ready` —
+/// is `idx_unique_proven_refused_by_the_rows_reports_and_survives` (c) PG.
 #[test]
 fn idx_unique_case_only_rekey_keeps_the_index() {
     scenario(
@@ -5455,17 +5685,24 @@ async fn case_rekey_kept(eng: &mut Engine, sc: &mut Conn) -> Result<()> {
         "{id} (c): the case-only key change rebuilt the view ({})",
         d.full_rebuilds
     );
-    // (b') a case change beside a real duplicate in the same write.
+    // (b') a case change beside a real duplicate in the same write: the holder by hand, the taker
+    // through the binlog.
+    hand_row(sc, None, "entity_status", "id, grp, status", "'h99', 6, 'h'").await?;
     for sql in [
         "START TRANSACTION",
         "UPDATE entities SET id = 'XYZ' WHERE id = 'xyz'",
-        "INSERT INTO entities VALUES ('k16', 1, 'new')",
+        "INSERT INTO entities VALUES ('k16', 6, 'h')",
         "COMMIT",
     ] {
         exec(sc, sql).await?;
     }
-    // (c') no row replaced another through the UNIQUE: 'ABC' and 'k16' both, 'XYZ' respelled.
-    converged(eng, sc, id, None).await?;
+    // (c') no row replaced another through the UNIQUE: 'h99' and 'k16' both, 'XYZ' respelled.
+    let holder = vec![
+        Some("h99".to_string()),
+        Some("6".to_string()),
+        Some("h".to_string()),
+    ];
+    converged_beside(eng, sc, id, None, &holder).await?;
     expect_recorded(
         eng,
         sc,
@@ -5481,6 +5718,8 @@ async fn case_rekey_kept(eng: &mut Engine, sc: &mut Conn) -> Result<()> {
         got.is_empty(),
         "{id} (c'): the UNIQUE the duplicate broke must be dropped; the table carries {got:?}",
     );
+    drop_hand_row(sc, None, "entity_status", "id = 'h99'").await?;
+    converged(eng, sc, id, None).await?;
     let n = failed_error_lines(&eng.log_path, "u_status_grp")?;
     ensure!(
         n == 1,

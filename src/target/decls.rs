@@ -784,6 +784,69 @@ pub(crate) fn covered_by_pk(decls: &[IndexDecl], layout: &Layout) -> Vec<(String
         .collect()
 }
 
+/// The proof gate of a declared B-tree UNIQUE (owner 2026-12-29, the query-based UNIQUE proof):
+/// the declaration is accepted only when its columns contain every column of one set the view's
+/// own SELECT proves unique — an alternative of [`Layout::unique_proof`] (R1 the written or
+/// reduced GROUP BY, R2 a SELECT DISTINCT's whole output, R3 the projected whole key of the one
+/// table a plain SELECT reads) or the table's real PRIMARY KEY ([`pk_key`], which the target
+/// itself enforces). Column order does not matter, and a declaration may add columns to a proven
+/// set. Anything else is refused before any statement reaches a target, by [`desired`]'s one
+/// refusal path: a UNIQUE the rows only happen to satisfy today breaks on a later source change,
+/// which the index-failure rule would then have to drop. Plain and FULLTEXT declarations, and the
+/// exact-key rule of [`covered_by_pk`], never come here.
+///
+/// Cost: planning data only. With D declared columns, n visible columns and S proven positions in
+/// all, the check is O(D*n + S*D) comparisons, once per declaration pass of a view and target;
+/// nothing per row, binlog event or flush.
+fn unique_proven(view: &str, d: &IndexDecl, layout: &Layout) -> Result<()> {
+    let shown: Vec<&crate::mv::MvCol> = layout.cols.iter().take(layout.n_visible).collect();
+    let declared: Vec<usize> = d
+        .cols
+        .iter()
+        .filter_map(|c| shown.iter().position(|m| m.name.eq_ignore_ascii_case(c)))
+        .collect();
+    let pk = pk_key(layout).map(|_| layout.key_cols().to_vec());
+    let sets = || layout.unique_proof.alternatives.iter().chain(pk.as_ref());
+    if sets().any(|set| set.iter().all(|p| declared.contains(p))) {
+        return Ok(());
+    }
+    let mut named: Vec<String> = Vec::new();
+    for set in sets().filter(|set| set.iter().all(|&p| p < shown.len())) {
+        let set = format!(
+            "({})",
+            set.iter()
+                .map(|&p| format!("`{}`", shown[p].name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if !named.contains(&set) {
+            named.push(set);
+        }
+    }
+    let why = if named.is_empty() {
+        "the SELECT makes no set of its columns unique (one row per GROUP BY group, a SELECT \
+         DISTINCT's whole output, or the key of the one table a plain SELECT reads, projected as \
+         that table's own columns)"
+            .to_string()
+    } else {
+        format!(
+            "a UNIQUE must hold every column of one set the SELECT makes unique: {}",
+            named.join(" or ")
+        )
+    };
+    bail!(
+        "index `{}` of view `{view}` is UNIQUE over ({}), which the view's SELECT does not prove \
+         unique: {why}. lazyview builds a UNIQUE only where the query guarantees it; declare it \
+         over such a set, or as a plain INDEX",
+        d.name,
+        d.cols
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 /// The declared set of one target: every statement validated (its columns are columns of the
 /// view, its kind exists on this target's product, and its key satisfies what its index type owes
 /// this family — the byte budget for a B-tree, the FULLTEXT rules of [`fulltext_key`] for a
@@ -872,6 +935,9 @@ fn wanted(
             )
         })?;
         parts.push((col, whole_part(col, plan.part(col))));
+    }
+    if d.unique && !d.fulltext {
+        unique_proven(view, d, layout)?;
     }
     if d.fulltext && matches!(kind, Kind::Postgres) {
         bail!(

@@ -109,16 +109,149 @@ pub(crate) fn plan_block_or_full(
 struct ProofState {
     distinct_outputs: Option<usize>,
     groups: Vec<Vec<usize>>,
+    /// R3: the projected whole keys of the one base table a plain SELECT reads
+    /// ([`source_key_outputs`]).
+    source_keys: Vec<Vec<usize>>,
 }
 
 impl ProofState {
     fn finish(&self) -> QueryProof {
         let mut alternatives = self.groups.clone();
+        alternatives.extend(self.source_keys.iter().cloned());
         if let Some(n) = self.distinct_outputs.filter(|n| *n > 0) {
             alternatives.push((0..n).collect());
         }
         QueryProof::new(alternatives)
     }
+}
+
+/// R3, the single-table key proof: the visible output positions of every whole key of the one
+/// base table a plain SELECT reads, when each column of that key is projected as itself.
+///
+/// The query qualifies only when it is a plain SELECT: no WITH, no set operation, no join (one
+/// FROM table, a base table rather than a SQL view or a derived table), no GROUP BY, DISTINCT or
+/// HAVING, no window function and no LIMIT/FETCH. Each such query returns at most one row per
+/// source row, so a key of the table identifies at most one output row. A key is one of
+/// [`TableInfo::keys`] — the primary key or a whole-column NOT NULL UNIQUE key, never a nullable,
+/// prefix or functional one — and qualifies only when every one of its columns is an output that
+/// is the column itself (an alias or a view column list renames it; `id + 0` or a `COLLATE` is
+/// another value), resolved by the block planner's own [`Scope::resolve`]; a VIRTUAL generated key
+/// column does not qualify. A wildcard expands exactly as the block planner expands it, so the
+/// positions are the materialized table's visible columns. Anything else yields no alternative,
+/// never a guessed one.
+///
+/// Cost: planning time only, once per plan or re-plan. With P projection items (after wildcard
+/// expansion, at most the table's C catalog columns per wildcard) and the table's keys holding K
+/// columns in all, the resolution is O(P*C) name comparisons and the key mapping O(K*P). It sends
+/// no statement, reads no row and adds nothing per binlog event or flush.
+fn source_key_outputs(
+    query: &Query,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    names: crate::dialect::NameCase,
+    family: Family,
+) -> Vec<Vec<usize>> {
+    let plain = query.with.is_none() && query.limit_clause.is_none() && query.fetch.is_none();
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    let ungrouped = matches!(
+        &select.group_by,
+        GroupByExpr::Expressions(es, mods) if es.is_empty() && mods.is_empty()
+    );
+    if !plain
+        || !ungrouped
+        || select.distinct.is_some()
+        || select.top.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || !select.named_window.is_empty()
+        || select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+    {
+        return Vec::new();
+    }
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        ..
+    } = &select.from[0].relation
+    else {
+        return Vec::new();
+    };
+    let Some(info) = object_table_ref(name, default_schema).and_then(|t| tables.get(&t)) else {
+        return Vec::new();
+    };
+    if info.is_view {
+        return Vec::new();
+    }
+    let windowed = visit_expressions(&select.projection, |e: &Expr| match e {
+        Expr::Function(f) if f.over.is_some() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break();
+    if windowed {
+        return Vec::new();
+    }
+    let alias_name = alias
+        .as_ref()
+        .map(|a| ident_name(&a.name))
+        .unwrap_or_else(|| info.name.clone());
+    let aliases = [(alias_name, info.clone())];
+    let scope = Scope {
+        aliases: &aliases,
+        names,
+        family,
+    };
+    let visible: Vec<usize> = (0..info.columns.len())
+        .filter(|&c| !info.columns[c].invisible)
+        .collect();
+    let plain_star = |o: &sqlparser::ast::WildcardAdditionalOptions| {
+        o.opt_ilike.is_none()
+            && o.opt_exclude.is_none()
+            && o.opt_except.is_none()
+            && o.opt_replace.is_none()
+            && o.opt_rename.is_none()
+            && o.opt_alias.is_none()
+    };
+    // The base-table column each output is, if it is one.
+    let mut outputs: Vec<Option<usize>> = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard(o) if plain_star(o) => {
+                outputs.extend(visible.iter().map(|&c| Some(c)))
+            }
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(on), o)
+                if plain_star(o) =>
+            {
+                match on.0.last() {
+                    Some(ObjectNamePart::Identifier(q))
+                        if names.alias_eq(&aliases[0].0, &ident_name(q)) =>
+                    {
+                        outputs.extend(visible.iter().map(|&c| Some(c)))
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                outputs.push(scope.resolve(e).map(|(_, c)| c).filter(|&c| {
+                    !info.columns[c]
+                        .generated
+                        .as_ref()
+                        .is_some_and(|g| !g.stored)
+                }))
+            }
+            _ => return Vec::new(),
+        }
+    }
+    info.keys()
+        .filter_map(|key| {
+            key.iter()
+                .map(|k| outputs.iter().position(|o| *o == Some(*k)))
+                .collect::<Option<Vec<usize>>>()
+        })
+        .collect()
 }
 
 /// The existing block planner's expression-to-projection matching, factored so both the written
@@ -335,6 +468,15 @@ fn plan_block_impl(
             distinct_output_count(&def.query, default_schema, tables, def.names)
         } else {
             None
+        },
+        // R3 reads the statement planned here: a lowered block's query is the flattened one, so a
+        // DISTINCT or GROUP BY of a merged derived table is still in it and keeps R3 out. The
+        // original shape is checked too, so a top-level DISTINCT turned into GROUP BY never counts.
+        // Cost: see `source_key_outputs` (planning time only, no statement, no row).
+        source_keys: if shape.was_distinct || shape.had_explicit_group_by {
+            Vec::new()
+        } else {
+            source_key_outputs(&def.query, default_schema, tables, def.names, def.family)
         },
         ..ProofState::default()
     });
