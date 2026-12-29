@@ -337,6 +337,12 @@ pub struct SlotState {
 /// half buys, that a crash after the save and before the ack re-reads nothing (the re-open asks the
 /// server to start at the saved cursor, and PostgreSQL honours a position ahead of the slot's), is the
 /// same file's `pgsrc_stream_a_crash_between_the_save_and_the_ack_rereads_nothing`.
+///
+/// Across a failover the order needs one more step when lazyview's own tables are on the source
+/// cluster (failover finding E): the save is WAL of the source too, and a guarded standby can carry
+/// the acked position in its copy of the slot before the save's record reaches it — a promoted node
+/// then answers `Recreated` after a healthy failover. So there the engine acks a saved position only
+/// once the stream has read that save back ([`super::ack`]); the gate below stays exactly as strict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeVerdict {
     /// The row is there and the server marks nothing wrong with it: resume from its

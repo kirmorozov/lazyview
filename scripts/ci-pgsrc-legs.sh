@@ -164,6 +164,7 @@ PGSRC_LEGS_PINNED=(
   harness-selftest
   items
   meta-engine
+  meta-on-source-failover
   meta-twin
   metrics
   pg-source-tests

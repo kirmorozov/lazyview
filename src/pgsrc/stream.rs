@@ -1329,6 +1329,15 @@ impl PgReader {
         Ok(flushed)
     }
 
+    /// How far this stream has read the server's WAL: the highest `wal_end` the walsender session
+    /// heard (`XLogData` and `KeepAlive` both carry it), `0` before the first. One relaxed load.
+    /// Under a guarded failover slot every position the server sends is already on the standby, so
+    /// this is what the engine's flush compares a status save's own WAL position with before the
+    /// slot may be acked past that save ([`super::ack`]).
+    pub fn server_wal_end(&self) -> u64 {
+        self.stream.server_wal_end()
+    }
+
     /// What this instance's slot looks like from here, measured once per flush (PR S2i): the two
     /// numbers `/metrics` carries for it, and the `max_slot_wal_keep_size` warning the measurement
     /// crossed — one line when the lag goes past the bound, one when it comes back under, nothing

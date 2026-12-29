@@ -799,6 +799,10 @@ impl Engine {
                     if let Reader::Postgres(p) = &r {
                         self.pg_identity = Some(p.identity().carried());
                         self.pg_acked = 0;
+                        // A save the old session never read back may not be on the node this one
+                        // reaches: its ack is given up, the next save brings the next one.
+                        self.pg_ack_hold.clear();
+                        self.pg_ack_recheck = None;
                     }
                     r
                 }
