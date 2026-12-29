@@ -38,12 +38,12 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use common::endpoint::{host_port, Endpoint};
 use common::{pg_ha, wait_until};
-use tokio_postgres::Client;
 use lazyview::config::Config;
 use lazyview::pgsrc::resume;
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name};
 use lazyview::pgsrc::transport;
 use mysql_async::prelude::*;
+use tokio_postgres::Client;
 
 /// Each bounded wait of this leg: a reconnect, a stop or a start is seconds; this only ends a run that
 /// is not moving at all.

@@ -702,7 +702,10 @@ pub fn log_at_connect(answer: &Result<Readiness>, slot: &str) {
             Verdict::Degraded => error!(slot, "{}; fixes: {}", r.line, r.fixes.join(" | ")),
             Verdict::Unsupported => warn!(slot, "{}", r.line),
         },
-        Err(e) => warn!(slot, "failover: not judged (the readiness reads failed: {e:#})"),
+        Err(e) => warn!(
+            slot,
+            "failover: not judged (the readiness reads failed: {e:#})"
+        ),
     }
 }
 
