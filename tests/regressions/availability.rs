@@ -464,14 +464,13 @@ fn reg_same_reads_ddl_resumes_after_crash_during_another_views_rebuild() {
 
 /// #1091, case A: the saved position passes a same-reads DDL while the GTID set saved with it is
 /// older than the DDL. A restart's dump is anchored on that set, so it re-reads the DDL, into a plan
-/// read from the catalog after it, and the incremental view got a new version. The shape is the
-/// nightly soak's: a full-mode view that reads the same table is rebuilt by the DDL (by design), its
-/// stale table holds the save at that DDL, and the save that later passes it is held below the
-/// boundary by the same view's deferred change, so it carries a mark of the consumed set taken
-/// before the second DDL. The two DDLs leave `r_entities`' reads alone (an added index each); the
-/// full-mode view's swap waits behind a transaction that read its table (a metadata lock, the
-/// gate) until both are handled and the deferred row is written. Everything is waited for on the
-/// engine's own log, the saved position and the gate, never on a clock.
+/// read from the catalog after it, and the incremental view got a new version. The nightly soak's
+/// shape: another view holds the save below the boundary from before the DDL (there a full-mode
+/// view, here a view whose target refuses its write, so it lags), the held save takes its mark of
+/// the consumed set at the boundary of that moment, and the save that later passes the DDL is
+/// held below the boundary again, by a lag that began after the DDL, so it carries the old mark.
+/// Each step is placed by the test: the refusals are triggers on the views' own tables, released
+/// by dropping them, and every wait is on the engine's log or the saved position, never a clock.
 #[test]
 fn reg_same_reads_ddl_resumes_after_crash_when_the_save_passed_it_on_an_older_set() {
     scenario("reg_ddl_mark", |ctx| async move {
@@ -479,100 +478,117 @@ fn reg_same_reads_ddl_resumes_after_crash_when_the_save_passed_it_on_an_older_se
             ViewSpec::new(
                 "r_entities",
                 Kind::Incremental,
-                "SELECT e.id, e.status, l.tag FROM entities e JOIN links l ON l.ref_id = e.id",
+                "SELECT id, grp, status FROM entities",
             ),
-            ViewSpec::new(
-                "r_statuses",
-                Kind::Full,
-                // NOW() keeps it a full-mode view (DISTINCT alone is maintained incrementally).
-                "SELECT DISTINCT status FROM entities WHERE NOW() > '2000-01-01'",
-            ),
+            ViewSpec::new("r_notes", Kind::Incremental, "SELECT id, body FROM notes"),
+            ViewSpec::new("r_links", Kind::Incremental, "SELECT id, tag FROM links"),
         ];
         let mut ddl: Vec<&str> = ENTITIES.to_vec();
         ddl.extend([
-            "CREATE TABLE links (id INT PRIMARY KEY, ref_id INT NOT NULL, tag VARCHAR(10) NOT NULL)",
-            "INSERT INTO links VALUES (1, 10, 'a'), (2, 11, 'b'), (3, 12, 'a')",
+            "CREATE TABLE notes (id INT PRIMARY KEY, body VARCHAR(10) NOT NULL)",
+            "INSERT INTO notes VALUES (1, 'a'), (2, 'b')",
+            "CREATE TABLE links (id INT PRIMARY KEY, tag VARCHAR(10) NOT NULL)",
+            "INSERT INTO links VALUES (1, 'a'), (2, 'b')",
         ]);
-        // The refresh slot is far away, the position is saved as often as it moves, and the gated
-        // swap waits for the gate instead of giving up.
+        // The position is saved as often as it moves; a refused write is not congestion.
         let ov = [
-            ("LAZYVIEW_FULL_REFRESH_MS", "600000"),
             ("LAZYVIEW_POSITION_PERSIST_MS", "50"),
-            ("LAZYVIEW_SWAP_LOCK_WAIT_S", "600"),
+            ("LAZYVIEW_SUPERVISOR", "off"),
         ];
         let (db, mut eng) = setup(&ctx, "reg_ddl_mark", &ddl, &specs, &ov).await?;
         let mut c = db.conn().await?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
-        eng.wait_log_line("ready: 2 view(s) live", t_ready())
+        eng.wait_log_line("ready: 3 view(s) live", t_ready())
             .await?;
         let log = eng.log_path.clone();
-        let said = |needle: &'static str, view: &'static str, n: usize| {
+        let said = |needle: &'static str, view: &'static str| {
             let log = log.clone();
             move || {
-                let log = log.clone();
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                let got = text.lines().any(|l| l.contains(needle) && l.contains(view));
+                async move { Ok(got) }
+            }
+        };
+        let saved_from = |from: &lazyview::source::Position| {
+            let (dsn, from) = (db.dsn.clone(), from.clone());
+            move || {
+                let (dsn, from) = (dsn.clone(), from.clone());
                 async move {
-                    let text = std::fs::read_to_string(&log).unwrap_or_default();
-                    let got = text
-                        .lines()
-                        .filter(|l| l.contains(needle) && l.contains(view))
-                        .count();
-                    Ok(got >= n)
+                    let mut pc = connect(&dsn).await?;
+                    let saved = recovery::saved_position_on(&mut pc).await?;
+                    pc.disconnect().await.ok();
+                    Ok(saved.is_some_and(|s| s >= from))
                 }
             }
         };
-        let mut gate = db.conn().await?;
-        exec(&mut gate, "START TRANSACTION").await?;
-        exec(&mut gate, "SELECT COUNT(*) FROM r_statuses").await?;
+        for (trigger, table) in [
+            ("lv_block_notes", "r_notes"),
+            ("lv_block_links", "r_links"),
+        ] {
+            exec(
+                &mut c,
+                &format!(
+                    "CREATE TRIGGER {trigger} BEFORE INSERT ON {table} FOR EACH ROW \
+                     SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lazyview test: the target \
+                     refuses writes'"
+                ),
+            )
+            .await?;
+        }
         let before = eng.snapshot();
-        exec(&mut c, "ALTER TABLE entities ADD INDEX x_grp (grp)").await?;
+        // `r_notes` lags from its change on: the save is held at that change, below the boundary,
+        // and the held save marks the set consumed through the boundary — all before the DDL. The
+        // engine's own saves are transactions on this server, so the row was below `notes_at` until
+        // the held save (the change is logged after `notes_at`).
+        let notes_at = server_position(&mut c).await?;
+        exec(&mut c, "INSERT INTO notes VALUES (3, 'held')").await?;
         wait_until(
-            "the first DDL's same-reads decision",
+            "r_notes' refused write",
             t_ready(),
-            said("source schema changed; the ", "view=r_entities", 1),
+            said("write failed", "view=r_notes "),
         )
         .await?;
-        exec(&mut c, "ALTER TABLE links ADD INDEX x_tag (tag)").await?;
         wait_until(
-            "the second DDL's same-reads decision",
+            "the save held at r_notes' change",
             t_ready(),
-            said("source schema changed; the ", "view=r_entities", 2),
+            saved_from(&notes_at),
+        )
+        .await?;
+        // The DDL leaves `r_entities`' reads alone: its plan is swapped in place.
+        exec(&mut c, "ALTER TABLE entities ADD INDEX x_grp (grp)").await?;
+        wait_until(
+            "the same-reads decision",
+            t_ready(),
+            said("source schema changed; the ", "view=r_entities"),
         )
         .await?;
         let past_ddl = server_position(&mut c).await?;
-        // Written while the gate holds the rebuild's swap: the rebuilt full-mode view owes this row
-        // to its refresh slot from the moment it is swapped in, so the first save that passes the
-        // DDLs is held below the boundary here (and not a save at the boundary itself).
-        exec(
-            &mut c,
-            "INSERT INTO entities (id, grp, status) VALUES (14, 4, 'held')",
+        // `r_links` lags from a change after the DDL; then `r_notes`' target answers again, and the
+        // save passes the DDL while `r_links` still holds it below the boundary.
+        exec(&mut c, "INSERT INTO links VALUES (3, 'held')").await?;
+        wait_until(
+            "r_links' refused write",
+            t_ready(),
+            said("write failed", "view=r_links "),
         )
         .await?;
-        exec(&mut gate, "COMMIT").await?;
-        wait_until("a save past the second DDL", t_ready(), || {
-            let dsn = db.dsn.clone();
-            let past = past_ddl.clone();
-            async move {
-                let mut pc = connect(&dsn).await?;
-                Ok(recovery::saved_position_on(&mut pc)
-                    .await?
-                    .is_some_and(|saved| saved > past))
-            }
-        })
-        .await?;
+        exec(&mut c, "DROP TRIGGER lv_block_notes").await?;
+        wait_until("a save past the DDL", t_ready(), saved_from(&past_ddl)).await?;
         let s = eng.stats_of(&db, "r_entities")?;
         ensure!(
             s.whole_view_refreshes == 0,
-            "the live DDLs rebuilt the view whose reads they left alone: {s:?}; {}",
+            "the live DDL rebuilt the view whose reads it left alone: {s:?}; {}",
             fmt_snapshot(&eng.snapshot().since(&before))
         );
         eng.crash().await?;
+        exec(&mut c, "DROP TRIGGER lv_block_links").await?;
         let mut eng = ctx.start_engine(&db, &ov)?;
         wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
-        eng.wait_log_line("ready: 2 view(s) live", t_ready())
+        eng.wait_log_line("ready: 3 view(s) live", t_ready())
             .await?;
         exec(
             &mut c,
-            "INSERT INTO links (id, ref_id, tag) VALUES (4, 13, 'c')",
+            "INSERT INTO entities (id, grp, status) VALUES (14, 4, 'after')",
         )
         .await?;
         verify(&ctx, &mut eng, &db, &specs, "after the crash restart").await?;
