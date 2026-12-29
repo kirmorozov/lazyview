@@ -3736,11 +3736,14 @@ mod tests {
 
     /// The rungs end to end (owner 2026-12-29): a definition planned by the engine's planner, its
     /// layout made by [`crate::mv::layout_from`] (every output nullable, so no table key stands in
-    /// for the query's proof), and the UNIQUE declarations judged by [`desired`] — the sets each rung
-    /// proves are wanted, in any order and with more columns, and the narrower or other sets it does
-    /// not prove are refused. RED before the gate: every refused declaration below was wanted.
-    #[test]
-    fn each_rung_proves_its_own_sets_and_refuses_the_rest() {
+    /// for the query's proof), and the UNIQUE declarations judged by [`desired`]: the names wanted
+    /// and the names refused. The catalog: `alpha` keyed by `id` with the NOT NULL UNIQUE `code`, and
+    /// `beta`, whose `alpha_id` is no key.
+    fn rung_verdicts(
+        select: &str,
+        outputs: &[&str],
+        decls: &[(&str, &[&str])],
+    ) -> (Vec<String>, Vec<String>) {
         use crate::catalog::test_catalog::table;
         let mut alpha = table(
             "alpha",
@@ -3759,39 +3762,42 @@ mod tests {
             &[0],
         );
         let cat: std::collections::HashMap<_, _> = [alpha, beta].into_iter().collect();
-        let judge = |select: &str, outputs: &[&str], decls: &[(&str, &[&str])]| {
-            let def = crate::analyze::parse_definition(&format!("CREATE VIEW v AS {select}"))
-                .unwrap_or_else(|e| panic!("{select}: {e:#}"));
-            let plan = crate::analyze::plan(&def, "db", &cat)
-                .unwrap_or_else(|e| panic!("{select}: {e:#}"));
-            let hidden = plan
-                .unit_in_projection
-                .iter()
-                .filter(|p| p.is_none())
-                .count();
-            let cols: Vec<MvCol> = outputs
-                .iter()
-                .map(|n| n.to_string())
-                .chain((0..hidden).map(|u| format!("_lv_u{u}")))
-                .map(|n| MvCol {
-                    nullable: true,
-                    ..col(&n, "int(11)")
-                })
-                .collect();
-            let layout =
-                crate::mv::layout_from(&plan, cols).unwrap_or_else(|e| panic!("{select}: {e:#}"));
-            assert_eq!(layout.n_visible, outputs.len(), "{select}");
-            let decls: Vec<IndexDecl> = decls.iter().map(|(n, c)| unique_decl(n, c)).collect();
-            let (want, refused) = desired("v", &decls, &layout, &srv(MYSQL), &naming());
-            (
-                want.into_iter().map(|w| w.declared).collect::<Vec<_>>(),
-                refused.into_iter().map(|r| r.name).collect::<Vec<_>>(),
-            )
-        };
-        // R1, the written GROUP BY cover: the cover and more are wanted; a part of it, an aggregate,
-        // and anything over a hidden group expression are not.
+        let def = crate::analyze::parse_definition(&format!("CREATE VIEW v AS {select}"))
+            .unwrap_or_else(|e| panic!("{select}: {e:#}"));
+        let plan =
+            crate::analyze::plan(&def, "db", &cat).unwrap_or_else(|e| panic!("{select}: {e:#}"));
+        let hidden = plan
+            .unit_in_projection
+            .iter()
+            .filter(|p| p.is_none())
+            .count();
+        let cols: Vec<MvCol> = outputs
+            .iter()
+            .map(|n| n.to_string())
+            .chain((0..hidden).map(|u| format!("_lv_u{u}")))
+            .map(|n| MvCol {
+                nullable: true,
+                ..col(&n, "int(11)")
+            })
+            .collect();
+        let layout =
+            crate::mv::layout_from(&plan, cols).unwrap_or_else(|e| panic!("{select}: {e:#}"));
+        assert_eq!(layout.n_visible, outputs.len(), "{select}");
+        let decls: Vec<IndexDecl> = decls.iter().map(|(n, c)| unique_decl(n, c)).collect();
+        let (want, refused) = desired("v", &decls, &layout, &srv(MYSQL), &naming());
+        (
+            want.into_iter().map(|w| w.declared).collect(),
+            refused.into_iter().map(|r| r.name).collect(),
+        )
+    }
+
+    /// R1, the written GROUP BY cover, planned for real: the cover and more are wanted; a part of
+    /// it, an aggregate, and anything over a hidden group expression are not. RED before the gate:
+    /// `u_part` and `u_count` were wanted.
+    #[test]
+    fn r1_a_group_by_proves_its_cover_and_refuses_a_part() {
         assert_eq!(
-            judge(
+            rung_verdicts(
                 "SELECT grp, note, COUNT(*) AS n FROM alpha GROUP BY grp, note",
                 &["grp", "note", "n"],
                 &[
@@ -3807,17 +3813,22 @@ mod tests {
             )
         );
         assert_eq!(
-            judge(
+            rung_verdicts(
                 "SELECT COUNT(*) AS n FROM alpha GROUP BY grp",
                 &["n"],
                 &[("u_count", &["n"])],
             ),
             (vec![], vec!["u_count".into()])
         );
-        // R2, the whole DISTINCT tuple: never a part of it, not even the source key `code`, and a
-        // DISTINCT join is not narrowed by its maintenance unit.
+    }
+
+    /// R2, the whole DISTINCT tuple: never a part of it, not even the source key `code`, and a
+    /// DISTINCT join is not narrowed by its maintenance unit. RED before the gate: `u_code` and
+    /// `u_id` were wanted.
+    #[test]
+    fn r2_a_distinct_proves_its_whole_row_only() {
         assert_eq!(
-            judge(
+            rung_verdicts(
                 "SELECT DISTINCT code, note FROM alpha",
                 &["code", "note"],
                 &[("u_all", &["note", "code"]), ("u_code", &["code"])],
@@ -3825,17 +3836,23 @@ mod tests {
             (vec!["u_all".into()], vec!["u_code".into()])
         );
         assert_eq!(
-            judge(
+            rung_verdicts(
                 "SELECT DISTINCT a.id, b.note FROM alpha a JOIN beta b ON b.alpha_id = a.id",
                 &["id", "note"],
                 &[("u_all", &["id", "note"]), ("u_id", &["id"])],
             ),
             (vec!["u_all".into()], vec!["u_id".into()])
         );
-        // R3, a whole key of the one table a plain SELECT reads: the primary key and the NOT NULL
-        // UNIQUE `code` alike; a column that is no key is refused.
+    }
+
+    /// R3, a whole key of the one table a plain SELECT reads: the primary key and the NOT NULL
+    /// UNIQUE `code` alike, with more columns too; a column that is no key is refused, and so is a
+    /// key carried through a join (R4 is not enabled). RED before the gate: `u_note` and the join's
+    /// `u_id` were wanted.
+    #[test]
+    fn r3_a_single_table_key_proves_itself_and_nothing_else() {
         assert_eq!(
-            judge(
+            rung_verdicts(
                 "SELECT id, code, note FROM alpha",
                 &["id", "code", "note"],
                 &[
@@ -3849,9 +3866,8 @@ mod tests {
                 vec!["u_note".into()]
             )
         );
-        // R4 is not enabled: a key carried through a join proves nothing yet.
         assert_eq!(
-            judge(
+            rung_verdicts(
                 "SELECT a.id, b.note FROM alpha a JOIN beta b ON b.alpha_id = a.id",
                 &["id", "note"],
                 &[("u_id", &["id"])],
