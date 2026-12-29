@@ -367,6 +367,102 @@ fn reg_same_reads_ddl_resumes_after_crash() {
     });
 }
 
+/// #1089's residual window: one DDL retypes a column one view reads (`r_grp` is rebuilt for it, by
+/// design) and leaves another view's reads alone (`r_status` is swapped in place). The rebuild holds
+/// the saved position at the DDL until it swaps in, so the swap's own save cannot pass the DDL; a
+/// crash while that rebuild is still in flight must still resume `r_status` on its table (owner
+/// rule: only a real read change builds a new version of an incremental view). The rebuild is held
+/// by the build hook, armed only in the engine life that sees the DDL (the views are built in the
+/// first life, resumed in the second); the test waits on the engine's own log lines and on the row
+/// written after the DDL, never on a clock.
+#[test]
+fn reg_same_reads_ddl_resumes_after_crash_during_another_views_rebuild() {
+    scenario("reg_ddl_rebuild", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "r_status",
+                Kind::Incremental,
+                "SELECT id, status FROM entities",
+            ),
+            ViewSpec::new(
+                "r_grp",
+                Kind::Incremental,
+                "SELECT id, grp FROM entities /*held_build*/",
+            ),
+        ];
+        let (db, eng) = setup(&ctx, "reg_ddl_rebuild", ENTITIES, &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        eng.stop().await?;
+        // The second life resumes both views; only a build of `r_grp` waits in the hook, and only
+        // the saves the engine forces move the position.
+        let held = [
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*held_build*/:600000"),
+            ("LAZYVIEW_POSITION_PERSIST_MS", "600000"),
+        ];
+        let mut eng = ctx.start_engine(&db, &held)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("ready: 2 view(s) live", t_ready())
+            .await?;
+        let before = eng.snapshot();
+        exec(&mut c, "ALTER TABLE entities MODIFY grp BIGINT NOT NULL").await?;
+        // Either outcome of the swap's save: durable ("... no rebuild") or held ("... still held").
+        let decided = eng
+            .wait_log_line("source schema changed; the ", t_ready())
+            .await?;
+        ensure!(
+            decided.contains("r_status"),
+            "the same-reads decision named another view: {decided}"
+        );
+        eng.wait_log_line("building view=r_grp", t_ready()).await?;
+        exec(
+            &mut c,
+            "INSERT INTO entities (id, grp, status) VALUES (14, 4, 'new')",
+        )
+        .await?;
+        wait_until(
+            "the row written after the DDL in r_status",
+            t_ready(),
+            || {
+                let dsn = db.dsn.clone();
+                async move {
+                    let mut pc = connect(&dsn).await?;
+                    let n: Option<i64> =
+                        typed_first(&mut pc, "SELECT COUNT(*) FROM r_status WHERE id = 14")
+                            .await?;
+                    Ok(n == Some(1))
+                }
+            },
+        )
+        .await?;
+        let s = eng.stats_of(&db, "r_status")?;
+        ensure!(
+            s.whole_view_refreshes == 0,
+            "the live DDL rebuilt the view whose reads it left alone: {s:?}; {}",
+            fmt_snapshot(&eng.snapshot().since(&before))
+        );
+        // The crash lands while `r_grp`'s rebuild is still in the hook.
+        eng.crash().await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("ready: 2 view(s) live", t_ready())
+            .await?;
+        exec(
+            &mut c,
+            "INSERT INTO entities (id, grp, status) VALUES (15, 5, 'paid')",
+        )
+        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the crash restart").await?;
+        let s = eng.stats_of(&db, "r_status")?;
+        ensure!(
+            s.whole_view_refreshes == 0,
+            "the restart gave the view whose reads the DDL left alone a new version, because \
+             another view's rebuild held the save at the DDL: {s:?}; {}",
+            fmt_snapshot(&eng.snapshot())
+        );
+        eng.stop().await
+    });
+}
+
 /// A source DDL that keeps every row and leaves what a view reads alone (an added index, an added
 /// column, columns moved) must not rebuild the views that read the table. The re-planned view
 /// reads the same columns, keys and SQL, so its plan is put in place with the new column
