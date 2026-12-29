@@ -709,6 +709,7 @@ fn keyed_layout() -> Layout {
         declared_unique: Vec::new(),
         unique_proof: Default::default(),
         decl_pk: None,
+        union: None,
     }
 }
 
