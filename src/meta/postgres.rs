@@ -39,12 +39,10 @@ use tokio_postgres::types::FromSql;
 use tokio_postgres::{Client, Row};
 
 use crate::meta::{
-    def_row, render_built_indexes, render_carry_indexes, render_failed_indexes,
-    render_pending_indexes, required_cols, state_row, DefRow, SetupRequired, StateRow, StateUpdate,
-    DEFS, STATE, STATUS,
+    def_row, required_cols, state_row, DefRow, SetupRequired, StateRow, StateUpdate, DEFS, STATE,
+    STATUS,
 };
 use crate::source::Flavor;
-use crate::stats::{BuiltIndex, CarryIndex, FailedIndex, PendingIndex};
 use crate::target::postgres::quote_ident;
 
 /// The convenience view, named (the MySQL side spells it inline).
@@ -1029,78 +1027,18 @@ pub async fn set_last_error(
     Ok(())
 }
 
-/// Writes the declared indexes the online pass still owes one view and target — the PostgreSQL
-/// arm of [`crate::meta::set_pending_indexes`]. Only this column and `updated_at` move; the record
-/// is `NULL` when the list is empty (`render_pending_indexes` answers `None`), and a row that does
-/// not exist yet is not created here.
-pub async fn set_pending_indexes(
+/// Executes one rendered index-record update on the PostgreSQL family.
+pub(super) async fn set_index_record(
     client: &Client,
     schema: &str,
+    column: &str,
     name: &str,
     target: &str,
-    list: &[PendingIndex],
+    rendered: Option<String>,
 ) -> Result<()> {
-    let rendered = render_pending_indexes(list);
     client
         .execute(
-            &set_index_list_sql(schema, "pending_indexes"),
-            &[&rendered.as_deref(), &name, &target],
-        )
-        .await?;
-    Ok(())
-}
-
-/// Writes the indexes lazyview built on one view and target — the PostgreSQL arm of
-/// [`crate::meta::set_built_indexes`]. One column and `updated_at`; `NULL` when nothing was built.
-pub async fn set_built_indexes(
-    client: &Client,
-    schema: &str,
-    name: &str,
-    target: &str,
-    list: &[BuiltIndex],
-) -> Result<()> {
-    let rendered = render_built_indexes(list);
-    client
-        .execute(
-            &set_index_list_sql(schema, "built_indexes"),
-            &[&rendered.as_deref(), &name, &target],
-        )
-        .await?;
-    Ok(())
-}
-
-/// Writes the hand-made indexes the online pass owes one view and target — the PostgreSQL arm of
-/// [`crate::meta::set_carry_indexes`]. One column and `updated_at`; `NULL` while nothing is owed.
-pub async fn set_carry_indexes(
-    client: &Client,
-    schema: &str,
-    name: &str,
-    target: &str,
-    list: &[CarryIndex],
-) -> Result<()> {
-    let rendered = render_carry_indexes(list);
-    client
-        .execute(
-            &set_index_list_sql(schema, "carry_indexes"),
-            &[&rendered.as_deref(), &name, &target],
-        )
-        .await?;
-    Ok(())
-}
-
-/// Writes the indexes that failed to build for one view and target — the PostgreSQL arm of
-/// [`crate::meta::set_failed_indexes`]. One column and `updated_at`; `NULL` when none failed.
-pub async fn set_failed_indexes(
-    client: &Client,
-    schema: &str,
-    name: &str,
-    target: &str,
-    list: &[FailedIndex],
-) -> Result<()> {
-    let rendered = render_failed_indexes(list);
-    client
-        .execute(
-            &set_index_list_sql(schema, "failed_indexes"),
+            &set_index_list_sql(schema, column),
             &[&rendered.as_deref(), &name, &target],
         )
         .await?;
