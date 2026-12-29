@@ -521,10 +521,7 @@ fn reg_same_reads_ddl_resumes_after_crash_when_the_save_passed_it_on_an_older_se
                 }
             }
         };
-        for (trigger, table) in [
-            ("lv_block_notes", "r_notes"),
-            ("lv_block_links", "r_links"),
-        ] {
+        for (trigger, table) in [("lv_block_notes", "r_notes"), ("lv_block_links", "r_links")] {
             exec(
                 &mut c,
                 &format!(
