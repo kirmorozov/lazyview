@@ -81,7 +81,7 @@ group_dsns() {
   for s in ${SERVERS:-}; do out+=("${s%%:*}=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest"); done
   (IFS=,; echo "${out[*]}")
 }
-# One server's DSN (a chaos cell's single flavor; the per-flavor loops of ddl and exclusive).
+# One server's DSN (a self-test representative or a per-flavor loop of ddl and exclusive).
 dsn_one() { local s=$1; echo "${s%%:*}=mysql://lv:lv@127.0.0.1:${s##*:}/lvtest"; }
 
 # The host port docker-compose.test.yml maps for one service, read off its `ports: ["127.0.0.1:35433:5432"]` line.
@@ -314,25 +314,22 @@ mode_cell() {
 
   case $run in
     chaos)
-      # ONE server: the flavor the faults are armed on (a chaos cell arms one upstream through the toxiproxy
-      # daemon, tests/common/toxi.rs). toxi self-tests, then the scenarios, then the kill-recovery suite: the
-      # same three steps, filters and gate file as the matrix's chaos cell of ci.yml.
-      local s=${CHAOS_SERVER:?a chaos cell sets CHAOS_SERVER=<flavor:port>}
-      export LAZYVIEW_TEST_DSNS; LAZYVIEW_TEST_DSNS=$(dsn_one "$s")
+      # Self-tests use one representative DSN; scenarios and recovery use every DSN in the cell.
+      local s=${CHAOS_SERVER:?a chaos cell sets CHAOS_SERVER=<flavor:port> for self-tests}
+      local family_dsns="$LAZYVIEW_TEST_DSNS"
       export LAZYVIEW_TEST_TOXI=${LAZYVIEW_TEST_TOXI:-127.0.0.1:18474}
-      # The chaos steps' own env, as ci.yml's chaos cell sets it: REQUIRE_MULTI=0 (a chaos cell has ONE server,
-      # so a multi-target scenario must skip, and strict would call that a failure) and STRICT naming the filters
-      # of THIS step, which is what makes "the chaos suite silently did not run" impossible.
+      export LAZYVIEW_TEST_DSNS="$(dsn_one "$s")"
       LAZYVIEW_TEST_REQUIRE_MULTI=0 LAZYVIEW_TEST_STRICT="chaos_,selftest_toxi_" \
         ci_run toxi-selftests.log chaos -- --test-threads=1 --color never selftest_toxi_
       leg_gate "$s toxi" toxi-selftests.log tests/chaos-known-red.txt
+      export LAZYVIEW_TEST_DSNS="$family_dsns"
       LAZYVIEW_TEST_REQUIRE_MULTI=0 LAZYVIEW_TEST_STRICT="chaos_,selftest_toxi_" \
         ci_run chaos-scenarios.log chaos -- --test-threads=1 --color never chaos_ --skip chaos_tgt_pg_
-      leg_gate "$s chaos" chaos-scenarios.log tests/chaos-known-red.txt
+      leg_gate "$COV_TAG chaos" chaos-scenarios.log tests/chaos-known-red.txt
       LAZYVIEW_TEST_REQUIRE_MULTI=0 LAZYVIEW_TEST_STRICT="rec_" \
         ci_run chaos-recovery.log chaos_recovery -- --test-threads=1 --color never \
         --skip m1_kill_with_a_mysql_and_a_postgresql_target
-      leg_gate "$s recovery" chaos-recovery.log tests/chaos-known-red.txt
+      leg_gate "$COV_TAG recovery" chaos-recovery.log tests/chaos-known-red.txt
       ;;
     excl)
       # tests/exclusive.rs restarts its own server's container, so it is one invocation per flavor (the
