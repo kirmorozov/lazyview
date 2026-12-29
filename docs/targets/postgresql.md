@@ -54,11 +54,11 @@ SELECT current_setting('server_version_num') AS server_version_num,
 Use a `postgres://` or `postgresql://` target DSN, for example:
 
 ```sh
-LAZYVIEW_TARGET_ANALYTICS_DSN=postgres://lazyview_target:change-me@pg.example.com:5432/marts
+LAZYVIEW_TARGET_ANALYTICS_DSN=postgres://lazyview_target:change-me@pg.example.com:5432/lv_views
 ```
 
 The path names both the database to connect to and the schema in which view tables are created:
-`.../marts` connects to database `marts` and builds `marts.items`, not a second schema name. Use
+`.../lv_views` connects to database `lv_views` and builds `lv_views.items`, not a second schema name. Use
 the `_DSN` form for PostgreSQL; the generic separate-variable assembler emits a MySQL URL, so it
 is not a PostgreSQL target configuration path (`src/config.rs` `assemble`, `src/target/mod.rs`
 `schema_of`). lazyview never creates the database or schema.
@@ -67,23 +67,23 @@ is not a PostgreSQL target configuration path (`src/config.rs` `assemble`, `src/
 
 ### Simple setup
 
-Run these statements as an administrator. Create the schema in the `marts` database after creating
+Run these statements as an administrator. Create the schema in the `lv_views` database after creating
 that database; the role owns the schema, which gives it `USAGE` and `CREATE` there:
 
 ```sql
 CREATE ROLE lazyview_target LOGIN PASSWORD 'change-me';
-CREATE DATABASE marts;
--- connect to database marts before the next statement:
-CREATE SCHEMA marts AUTHORIZATION lazyview_target;
-GRANT CONNECT ON DATABASE marts TO lazyview_target;
+CREATE DATABASE lv_views;
+-- connect to database lv_views before the next statement:
+CREATE SCHEMA lv_views AUTHORIZATION lazyview_target;
+GRANT CONNECT ON DATABASE lv_views TO lazyview_target;
 ```
 
 An existing schema owned by another role needs no `CREATE SCHEMA`; grant the two schema rights
 instead and keep `CONNECT`:
 
 ```sql
-GRANT USAGE, CREATE ON SCHEMA marts TO lazyview_target;
-GRANT CONNECT ON DATABASE marts TO lazyview_target;
+GRANT USAGE, CREATE ON SCHEMA lv_views TO lazyview_target;
+GRANT CONNECT ON DATABASE lv_views TO lazyview_target;
 ```
 
 No `SELECT`, `INSERT`, `UPDATE` or `DELETE` grant is needed on the view tables: lazyview creates
@@ -103,11 +103,11 @@ step after it:
 -- Run as an administrator.
 CREATE ROLE lazyview_admin LOGIN PASSWORD 'change-me';
 CREATE ROLE lazyview_target LOGIN PASSWORD 'change-me';
-CREATE DATABASE marts OWNER lazyview_admin;
--- connect to database marts before the next statement:
-CREATE SCHEMA marts AUTHORIZATION lazyview_admin;
-GRANT USAGE, CREATE ON SCHEMA marts TO lazyview_target;
-GRANT CONNECT ON DATABASE marts TO lazyview_target;
+CREATE DATABASE lv_views OWNER lazyview_admin;
+-- connect to database lv_views before the next statement:
+CREATE SCHEMA lv_views AUTHORIZATION lazyview_admin;
+GRANT USAGE, CREATE ON SCHEMA lv_views TO lazyview_target;
+GRANT CONNECT ON DATABASE lv_views TO lazyview_target;
 ```
 
 Keep table ownership with `lazyview_target` when lazyview creates the view tables. A separate
@@ -115,9 +115,9 @@ read-only monitor can be granted deliberately, rather than making the service ro
 
 ```sql
 CREATE ROLE lazyview_monitor LOGIN PASSWORD 'change-me';
-GRANT CONNECT ON DATABASE marts TO lazyview_monitor;
-GRANT USAGE ON SCHEMA marts TO lazyview_monitor;
-GRANT SELECT ON ALL TABLES IN SCHEMA marts TO lazyview_monitor;
+GRANT CONNECT ON DATABASE lv_views TO lazyview_monitor;
+GRANT USAGE ON SCHEMA lv_views TO lazyview_monitor;
+GRANT SELECT ON ALL TABLES IN SCHEMA lv_views TO lazyview_monitor;
 ```
 
 Every path of a view's life uses that one target connection: restart checks the table columns and

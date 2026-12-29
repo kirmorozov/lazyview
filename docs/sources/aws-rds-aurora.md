@@ -266,8 +266,8 @@ GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO 'lazyview_svc'@'%';
 GRANT SELECT ON app.* TO 'lazyview_svc'@'%';              -- the source tables the views read
 GRANT SELECT ON other_schema.* TO 'lazyview_svc'@'%';     -- every other schema a view reads
 -- required by the code as it stands today, for a different reason than the tables above: the
--- service's view tables on the source are built in this same schema (they move out with the
--- definitions table); remove this line when that lands, and grant the view tables per table:
+-- service's view tables on the source are built in this same schema;
+-- the schema-wide grant below covers those tables; narrow it per table if needed:
 GRANT INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, CREATE VIEW, SHOW VIEW
   ON lazyview.* TO 'lazyview_svc'@'%';
 
@@ -287,29 +287,29 @@ global, never per schema: the service sees each source's whole binlog and filter
 #### Definitions in a schema of their own
 
 `LAZYVIEW_DEFINITIONS_DATABASE` places `_lazyview` in a schema of its own —
-`shop_views` below; unset it is the schema of `LAZYVIEW_DSN`, which is the simple setup
+`lv_views` below; unset it is the schema of `LAZYVIEW_DSN`, which is the simple setup
 unchanged. This is the setting to use when the definitions are owned by a migration tool or a
 DBA role and the runtime account should not be able to touch them: the service account holds
 `SELECT` in that schema and nothing else, so it cannot write, widen or rename anything there. Its
 own tables (`_lazyview_state`, `_lazyview_status`, the commit fence, `_lazyview_overview`) and its
 view tables stay in `LAZYVIEW_DATABASE`. The definitions table is always addressed
-schema-qualified (`shop_views`.`_lazyview`), so the service does not need that schema as its
+schema-qualified (`lv_views`.`_lazyview`), so the service does not need that schema as its
 connection schema and unqualified names in a definition still mean `LAZYVIEW_DATABASE`. Rebuild
 requests are read through the same `SELECT` and acknowledged in the service's own
 `_lazyview_state.rebuild_served`, so the definitions schema needs no write grant at all.
 
 ```sh
 LAZYVIEW_DSN=mysql://lazyview_svc:change-me@db:3306/lazyview   # the service's own schema
-LAZYVIEW_DEFINITIONS_DATABASE=shop_views                       # where _lazyview lives
+LAZYVIEW_DEFINITIONS_DATABASE=lv_views                       # where _lazyview lives
 ```
 
 Both runs read the variable, so give the setup run the same value: pointed at no definitions
 schema, it creates `_lazyview` in the service's own schema ([`ensure`](../../src/meta.rs), the
 fallback in `start`, [`src/engine/startup.rs`](../../src/engine/startup.rs)) and the operations run then stops with
-``lazyview's own tables are not ready (table `lazyview`.`_lazyview` is missing). Fix: run
+``lazyview's own tables are not ready (table `lv_views`.`_lazyview` is missing). Fix: run
 `lazyview setup` with the setup account, then start the service again``, exit `2` ([`verify`](../../src/meta.rs) raises
 [`SetupRequired`](../../src/meta.rs) naming it, and `main` turns that into exit `2` ([`src/main.rs`](../../src/main.rs))). A service that started with the setting logs ``definitions table
-`shop_views`.`_lazyview` (the service reads it only)`` (`start`, [`src/engine/startup.rs`](../../src/engine/startup.rs)).
+`lv_views`.`_lazyview` (the service reads it only)`` (`start`, [`src/engine/startup.rs`](../../src/engine/startup.rs)).
 
 And the definitions schema has to be binlogged: a definition you change there reaches the service
 as a binlog event on that table, which the service treats as one of its own for this ([`own_defs`](../../src/engine/stream.rs), the pair built in `start`, [`src/engine/startup.rs`](../../src/engine/startup.rs)), so a `binlog-do-db` / `binlog-ignore-db`
@@ -321,7 +321,7 @@ the service restarts; remove the filter or include {defs_schema}`, `binlog_filte
 
 **GRANT script — setup account, definitions in their own schema.** Run once as an admin. The
 setup run is the only run that does DDL, and it owns the DDL on *both* schemas: lazyview's own
-tables in `lazyview`, and the definitions table in `shop_views` — creating `_lazyview` where it is
+tables in `lazyview`, and the definitions table in `lv_views` — creating `_lazyview` where it is
 missing and running the two migrations that make the counter, `rebuild` widened to `BIGINT UNSIGNED` and
 `rebuild_served BIGINT UNSIGNED NOT NULL DEFAULT 0` added to `_lazyview_state`. The `SELECT` on
 the definitions schema is what lets the run read the definitions to validate them and create
@@ -329,11 +329,11 @@ the definitions schema is what lets the run read the definitions to validate the
 definitions schema, and the management user's table should not be droppable by the installer.
 
 ```sql
-CREATE DATABASE shop_views;                        -- the definitions' own schema
+CREATE DATABASE lv_views;                        -- the definitions' own schema
 CREATE USER 'lazyview_setup'@'%' IDENTIFIED BY 'change-me';
 GRANT SELECT, CREATE, ALTER, INDEX, CREATE VIEW, DROP ON lazyview.* TO 'lazyview_setup'@'%';
 GRANT INSERT, UPDATE ON lazyview._lazyview_status TO 'lazyview_setup'@'%';  -- the instance lock writes the fencing epoch there
-GRANT SELECT, CREATE, ALTER, INDEX ON shop_views.* TO 'lazyview_setup'@'%'; -- creates _lazyview, adds its columns, widens rebuild
+GRANT SELECT, CREATE, ALTER, INDEX ON lv_views.* TO 'lazyview_setup'@'%'; -- creates _lazyview, adds its columns, widens rebuild
 GRANT SELECT ON app.* TO 'lazyview_setup'@'%';            -- the schemas its definitions read
 ```
 
@@ -348,7 +348,7 @@ exactly what the consumption script above grants:
 
 ```sql
 CREATE USER 'lazyview_svc'@'%' IDENTIFIED BY 'change-me';
-GRANT SELECT ON shop_views.* TO 'lazyview_svc'@'%';          -- SELECT only: no write, no DDL
+GRANT SELECT ON lv_views.* TO 'lazyview_svc'@'%';          -- SELECT only: no write, no DDL
 GRANT SELECT, INSERT, UPDATE, DELETE ON lazyview._lazyview_state TO 'lazyview_svc'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE ON lazyview._lazyview_status TO 'lazyview_svc'@'%';
 GRANT SELECT, INSERT, UPDATE, DELETE ON lazyview._lazyview_fence TO 'lazyview_svc'@'%';
@@ -364,7 +364,7 @@ GRANT SELECT ON app.* TO 'lazyview_svc'@'%';
 ```sql
 CREATE USER 'lazyview_control'@'%' IDENTIFIED BY 'change-me';
 GRANT SELECT ON lazyview.* TO 'lazyview_control'@'%';        -- also reads the state tables and the overview
-GRANT SELECT, INSERT, UPDATE, DELETE ON shop_views._lazyview TO 'lazyview_control'@'%';
+GRANT SELECT, INSERT, UPDATE, DELETE ON lv_views._lazyview TO 'lazyview_control'@'%';
 ```
 
 **The pending-check query.** A request is pending while the counter and the acknowledged value
@@ -375,7 +375,7 @@ targets ([`served_sofar`](../../src/engine/startup.rs); the acknowledged `UPDATE
 
 ```sql
 SELECT d.id, d.name, d.rebuild, MIN(s.rebuild_served) AS rebuild_served
-FROM   shop_views._lazyview AS d
+FROM   lv_views._lazyview AS d
 JOIN   lazyview._lazyview_state AS s
        ON s.definition_id = d.id AND s.name = d.name
 WHERE  d.enabled = 1
@@ -442,7 +442,7 @@ the refused CREATE is not a failed start: the fence is ruled out, the run warns 
 One thing to know about this layout: whoever reads `_lazyview_overview` needs the read right in
 **both** schemas. The view is created `SQL SECURITY INVOKER` and joins the definitions table
 ([`create_overview`](../../src/meta.rs)), so its reader is checked against both sides — add
-`GRANT SELECT ON shop_views._lazyview TO 'lazyview_monitor'@'%';` to the monitor script above,
+`GRANT SELECT ON lv_views._lazyview TO 'lazyview_monitor'@'%';` to the monitor script above,
 next to the `SELECT` on `lazyview._lazyview_overview`.
 
 
