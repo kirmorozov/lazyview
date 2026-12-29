@@ -368,17 +368,71 @@ impl UnitChunk {
 
     /// [`Self::filter`] with the unit column kinds. A partial chunk first selects only its shared
     /// positions, then renders the inner keys with the same implementation as a whole chunk.
+    ///
+    /// Cost (guard R3): one `match` over [`Self::filter_in`] in the MySQL family, which is every
+    /// production call of the key filter on this tree; its callers, their frequency and bounds
+    /// are listed there.
     pub fn filter_typed(
         &self,
         exprs: &[String],
         kinds: &[UnitKind],
     ) -> (String, Vec<mysql_async::Value>) {
+        match self.filter_in(crate::dialect::Family::Mysql, exprs, kinds, 1) {
+            Ok(filter) => filter,
+            Err(_) => unreachable!("the MySQL family spells every key filter"),
+        }
+    }
+
+    /// [`Self::filter_typed`] in `family`'s SQL. The shape of the filter (ranges, `IN` lists, the
+    /// NULL parts) is the same on every family; its leaves are the family's: the parameter of a key
+    /// part ([`crate::dialect::param::write_key`], numbered from `first` where the family numbers
+    /// them), the NULL-safe equality ([`crate::dialect::param::null_safe_eq`]) and the TIMESTAMP
+    /// window ([`crate::dialect::param::local_time_window`]). `Err`: a key the family has no
+    /// certain way to match, named. Writes text only: no tokenizing, parsing or tree walk.
+    ///
+    /// Cost (guard R3). C = the unit (or row-key) columns of the layout, fixed at plan time;
+    /// P = the chunk's keys. One call is O(C + P*C): C expressions parenthesized, then O(1) per
+    /// key part (`write_key`, `null_safe_eq`, `local_time_window` are one `match` each). It
+    /// allocates the parenthesized expressions, the two partition lists, the filter `String`
+    /// (its `IN` list and each NULL-safe leaf sized once, exactly on the MySQL family) and the
+    /// bind `Vec`; a partial chunk also its positions' expressions and kinds (O(positions)); a
+    /// UNION ALL branch chunk (`UnitChunk::Branch`) one more `String`, its inner filter (or
+    /// `TRUE`) wrapped in the literal branch scope, with no parameter.
+    /// No caller passes another family than MySQL on this tree (they all enter through
+    /// [`Self::filter_typed`]). Every caller, by frequency and the bound of P:
+    ///
+    /// * once per chunk, P <= `query_chunk.min(MAX_FILTER_PARAMS / C)`: `mv::read_source`
+    ///   (`src/mv.rs:2282`, from the refresh, sweep, supervisor and source-session chunk reads),
+    ///   `mv::chunk_units_sql` (`src/mv.rs:2511`), `mv::read_old` through
+    ///   `target::unit_filter` (`src/mv.rs:3155`), and `target::mysql::read_materialized`
+    ///   (`src/target/mysql.rs:701`, the name and lineage lookups' chunks, `name_chunk_per`);
+    /// * once per DELETE statement, P <= `MAX_PARAMS / C` (`mv::delete_keys`, `src/mv.rs:1484`)
+    ///   or `MAX_PARAMS / C / 4` (`mv::delete_vanished_keys`, `src/mv.rs:1586`), both also cut
+    ///   at `batch_bytes`, through `target::unit_filter` (`src/target/mysql.rs:79`);
+    /// * per item, P = 1: once per delete step of `mv::delete_rows_exact` (`src/mv.rs:1631`,
+    ///   steps <= the chunk's surplus row values), once per moved row of `mv::move_rows_exact`
+    ///   (`src/mv.rs:3685`, keyless) and of `mv::move_rows` (`src/mv.rs:3839`, keyed, through
+    ///   `target::unit_filter`). Each renders one key: O(C), with a filter `String` of O(C)
+    ///   bytes and C bind values (three for a local-time TIMESTAMP part), on the statement the
+    ///   step or row already sends.
+    ///
+    /// Measured against main 55890ac5's renderer (verbatim in the tests) for each of these
+    /// shapes, at P = 1, 40, 1000 (the default `query_chunk`) and the parameter bound (60000
+    /// keys of one column, 20000 of three): the same text and parameters, no more allocations
+    /// and no more bytes (`key_filter_allocates_no_more_than_before`).
+    pub(crate) fn filter_in(
+        &self,
+        family: crate::dialect::Family,
+        exprs: &[String],
+        kinds: &[UnitKind],
+        first: usize,
+    ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
         if let UnitChunk::Branch(branch, inner) = self {
             let (filter, params) = match inner {
-                Some(inner) => inner.filter_typed(exprs, kinds),
+                Some(inner) => inner.filter_in(family, exprs, kinds, first)?,
                 None => ("TRUE".to_string(), Vec::new()),
             };
-            return (format!("({filter}) AND (_lv_branch = {branch})"), params);
+            return Ok((format!("({filter}) AND (_lv_branch = {branch})"), params));
         }
         if let UnitChunk::Partial(at, c) = self {
             let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
@@ -386,9 +440,9 @@ impl UnitChunk {
                 .iter()
                 .map(|&u| kinds.get(u).copied().unwrap_or_default())
                 .collect();
-            return c.filter_typed(&exprs, &kinds);
+            return c.keys_ref().filter_in(family, &exprs, &kinds, first);
         }
-        self.keys_ref().filter_typed(exprs, kinds)
+        self.keys_ref().filter_in(family, exprs, kinds, first)
     }
 }
 
@@ -449,6 +503,18 @@ impl UnitChunkKeysRef<'_> {
         }
     }
 
+    /// [`Self::filter_in`] in the MySQL family's SQL.
+    fn filter_typed(
+        self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
+        match self.filter_in(crate::dialect::Family::Mysql, exprs, kinds, 1) {
+            Ok(filter) => filter,
+            Err(_) => unreachable!("the MySQL family spells every key filter"),
+        }
+    }
+
     /// Renders the non-partial keys. Integer runs become `BETWEEN` ranges and inline literals (no
     /// parameters), NULL key components `IS NULL` literals. Every expression is parenthesized: a
     /// unit can be `NOT a`, `a OR b` or `a BETWEEN b AND c`.
@@ -463,7 +529,169 @@ impl UnitChunkKeysRef<'_> {
     ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
     ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
     ///   MariaDB JSON is LONGTEXT and never of this kind.
-    fn filter_typed(
+    ///
+    /// Written in `family`'s SQL, parameters numbered from `first` (see [`UnitChunk::filter_in`]).
+    ///
+    /// Cost (guard R3): O(C + P*C) per call and the allocations listed at
+    /// [`UnitChunk::filter_in`]. Its callers are that function's (every call on this tree) and
+    /// [`Self::filter_typed`], which only `UnitChunkKeys::filter` / `filter_typed` reach, and no
+    /// code calls those on this tree.
+    fn filter_in(
+        self,
+        family: crate::dialect::Family,
+        exprs: &[String],
+        kinds: &[UnitKind],
+        first: usize,
+    ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
+        use crate::dialect::param::{key_len, local_time_window, null_safe_eq, write_key};
+        let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
+        let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
+        let json = |i: usize| kind(i) == UnitKind::Json;
+        let local = |i: usize, d: &Datum| {
+            kind(i) == UnitKind::Timestamp
+                && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+        };
+        // The parameter of a key part of unit `i`, and the number of the next one.
+        let mut next = first;
+        let param = |out: &mut String, i: usize, next: &mut usize| {
+            write_key(family, json(i), *next, out);
+            *next += 1;
+        };
+        match self {
+            UnitChunkKeysRef::Ints(v) => {
+                let e = &exprs[0];
+                let mut singles = Vec::new();
+                let mut parts = Vec::new();
+                let mut i = 0;
+                while i < v.len() {
+                    let mut j = i;
+                    while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
+                        j += 1;
+                    }
+                    if j - i >= 3 {
+                        parts.push(format!("{e} BETWEEN {} AND {}", v[i], v[j]));
+                    } else {
+                        singles.extend(v[i..=j].iter().map(|x| x.to_string()));
+                    }
+                    i = j + 1;
+                }
+                if !singles.is_empty() {
+                    parts.push(format!("{e} IN ({})", singles.join(",")));
+                }
+                Ok((or_join(parts), Vec::new()))
+            }
+            UnitChunkKeysRef::Keys(keys) => {
+                let mut params = Vec::new();
+                let mut parts = Vec::new();
+                // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
+                // of two or more TIME(fsp > 0) parameters matches nothing.
+                let (null_safe, plain): (Vec<&Key>, Vec<&Key>) = keys.iter().partition(|k| {
+                    k.iter()
+                        .enumerate()
+                        .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
+                });
+                if !plain.is_empty() {
+                    let lhs = if exprs.len() == 1 {
+                        exprs[0].clone()
+                    } else {
+                        format!("({})", exprs.join(", "))
+                    };
+                    // `?` / `(?,?)` per key, comma-separated, in one buffer sized once: exactly
+                    // on the MySQL family, by the widest parameter number where they are numbered.
+                    let tupled = exprs.len() != 1;
+                    let widest = first + plain.len() * exprs.len();
+                    let tuple = (0..exprs.len())
+                        .map(|i| key_len(family, json(i), widest))
+                        .sum::<usize>()
+                        + exprs.len().saturating_sub(1)
+                        + 2 * usize::from(tupled);
+                    let mut items = String::with_capacity(plain.len() * (tuple + 1) - 1);
+                    for j in 0..plain.len() {
+                        if j > 0 {
+                            items.push(',');
+                        }
+                        if tupled {
+                            items.push('(');
+                        }
+                        for i in 0..exprs.len() {
+                            if i > 0 {
+                                items.push(',');
+                            }
+                            param(&mut items, i, &mut next);
+                        }
+                        if tupled {
+                            items.push(')');
+                        }
+                    }
+                    parts.push(format!("{lhs} IN ({items})"));
+                    for k in &plain {
+                        params.extend(k.iter().map(Datum::to_value));
+                    }
+                }
+                for k in null_safe {
+                    let mut conj = Vec::with_capacity(exprs.len());
+                    for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
+                        if matches!(d, Datum::Null) {
+                            // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
+                            // that prepared comparison on a NULLable UNIQUE index as a one-row
+                            // lookup and miss the other NULL rows.
+                            conj.push(format!("{e} IS NULL"));
+                        } else if local(i, d) {
+                            // The MySQL family's form: the window is refused on any other.
+                            local_time_window(family)?;
+                            conj.push(format!(
+                                "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
+                                 AND CAST({e} AS DATETIME(6)) = ?"
+                            ));
+                            next += 3;
+                            params.extend([d.to_value(), d.to_value(), d.to_value()]);
+                        } else {
+                            let eq = null_safe_eq(family);
+                            let len = e.len() + eq.len() + key_len(family, json(i), next);
+                            let mut c = String::with_capacity(len);
+                            c.push_str(e);
+                            c.push_str(eq);
+                            param(&mut c, i, &mut next);
+                            conj.push(c);
+                            params.push(d.to_value());
+                        }
+                    }
+                    parts.push(format!("({})", conj.join(" AND ")));
+                }
+                Ok((or_join(parts), params))
+            }
+        }
+    }
+}
+
+/// Main 55890ac5's key filter, verbatim: the reference of the test
+/// `key_filter_allocates_no_more_than_before`. `UnitChunk::filter_typed` (src/accumulate.rs:285-299
+/// of that commit) and the renderer it calls, `UnitChunkKeysRef::filter_typed` (:373-464), renamed
+/// `filter_typed_main`. The one other change: a partial chunk's inner keys are rendered by
+/// `c.keys_ref().filter_typed_main(..)`, where main called `UnitChunkKeys::filter_typed`, whose
+/// whole body is `self.keys_ref().filter_typed(..)`.
+#[cfg(test)]
+impl UnitChunk {
+    fn filter_typed_main(
+        &self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
+        if let UnitChunk::Partial(at, c) = self {
+            let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
+            let kinds: Vec<UnitKind> = at
+                .iter()
+                .map(|&u| kinds.get(u).copied().unwrap_or_default())
+                .collect();
+            return c.keys_ref().filter_typed_main(&exprs, &kinds);
+        }
+        self.keys_ref().filter_typed_main(exprs, kinds)
+    }
+}
+
+#[cfg(test)]
+impl UnitChunkKeysRef<'_> {
+    fn filter_typed_main(
         self,
         exprs: &[String],
         kinds: &[UnitKind],
@@ -6509,6 +6737,153 @@ mod tests {
         }
     }
 
+    /// The key filter writes the same text and parameters as main 55890ac5's (`filter_typed_main`,
+    /// verbatim) and allocates no more, in count or in bytes, for the shape of every caller listed
+    /// at [`UnitChunk::filter_in`] (guard R3): one key (a delete step of `mv::delete_rows_exact`, a
+    /// moved row of `mv::move_rows_exact` or `mv::move_rows`) of one and of three columns of each
+    /// kind, an integer key, and chunks of 40 keys, of the default `query_chunk` (1000) and of the
+    /// parameter bound `MAX_FILTER_PARAMS / C` (60000 keys of one column, 20000 of three), whole
+    /// and partial. `--nocapture` prints both numbers of every shape.
+    #[test]
+    fn key_filter_allocates_no_more_than_before() {
+        let one = |i: i64| -> Key { vec![Datum::Int(i)].into() };
+        let three = |d: Datum| -> Key { vec![Datum::Int(1), d, Datum::Int(3)].into() };
+        let ts = Datum::Date(2024, 11, 3, 1, 30, 0, 0);
+        let tm = Datum::Time(false, 0, 1, 2, 3, 0);
+        // The middle column takes each NULL-safe kind in turn, every fourth key a plain one.
+        let mixed = |i: i64| -> Key {
+            let mid = match i % 4 {
+                0 => Datum::Null,
+                1 => tm.clone(),
+                2 => ts.clone(),
+                _ => Datum::Int(i),
+            };
+            vec![Datum::Int(i), mid, Datum::Int(3)].into()
+        };
+        let keys = |n: i64, f: &dyn Fn(i64) -> Key| UnitChunk::Keys((0..n).map(f).collect());
+        let c1: Vec<String> = vec!["`id`".into()];
+        let c3: Vec<String> = vec!["a".into(), "t".into(), "c OR d".into()];
+        let k3 = vec![UnitKind::Plain, UnitKind::Timestamp];
+        let plain = Vec::<UnitKind>::new;
+        let json = || vec![UnitKind::Json];
+        let cases: Vec<(&str, UnitChunk, Vec<String>, Vec<UnitKind>)> = vec![
+            // Per item (P = 1): a delete step or a moved row renders its unit's one key.
+            ("1 key x 1 col", keys(1, &one), c1.clone(), plain()),
+            ("1 key x 1 JSON col", keys(1, &one), c1.clone(), json()),
+            (
+                "1 key x 3 cols",
+                keys(1, &|_: i64| three(Datum::Int(2))),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1 key x 3 cols, NULL",
+                keys(1, &|_: i64| three(Datum::Null)),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1 key x 3 cols, TIME",
+                keys(1, &|_: i64| three(tm.clone())),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1 key x 3 cols, TIMESTAMP",
+                keys(1, &|_: i64| three(ts.clone())),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1 integer key",
+                UnitChunk::Ints(vec![7]),
+                c1.clone(),
+                plain(),
+            ),
+            (
+                "1 key x 0 cols",
+                UnitChunk::Keys(vec![Key::default()]),
+                Vec::new(),
+                plain(),
+            ),
+            // Per chunk or per DELETE statement.
+            ("40 keys x 1 col", keys(40, &one), c1.clone(), plain()),
+            ("40 keys x 1 JSON col", keys(40, &one), c1.clone(), json()),
+            (
+                "5 keys x 3 cols, mixed",
+                keys(5, &mixed),
+                c3.clone(),
+                k3.clone(),
+            ),
+            ("1000 keys x 1 col", keys(1000, &one), c1.clone(), plain()),
+            (
+                "1000 keys x 1 JSON col",
+                keys(1000, &one),
+                c1.clone(),
+                json(),
+            ),
+            (
+                "1000 keys x 3 cols, mixed",
+                keys(1000, &mixed),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1000 integers, runs and gaps",
+                UnitChunk::Ints((0..1000).map(|i| i * 3 / 2).collect()),
+                c1.clone(),
+                plain(),
+            ),
+            (
+                "partial, 1000 keys at 2 of 3 positions",
+                UnitChunk::partial(
+                    vec![1, 2],
+                    keys(1000, &|i: i64| -> Key {
+                        let t = if i % 2 == 0 {
+                            ts.clone()
+                        } else {
+                            Datum::Int(i)
+                        };
+                        vec![t, Datum::Int(i)].into()
+                    }),
+                ),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "60000 keys x 1 col",
+                keys(60_000, &one),
+                c1.clone(),
+                plain(),
+            ),
+            (
+                "20000 keys x 3 cols",
+                keys(20_000, &|i: i64| -> Key {
+                    vec![Datum::Int(i), Datum::Int(i), Datum::Int(3)].into()
+                }),
+                c3.clone(),
+                plain(),
+            ),
+        ];
+        for (what, c, exprs, kinds) in &cases {
+            let _ = (
+                c.filter_typed(exprs, kinds),
+                c.filter_typed_main(exprs, kinds),
+            );
+            let (now, after, after_bytes) =
+                crate::alloc_measure::count_bytes(|| c.filter_typed(exprs, kinds));
+            let (was, before, before_bytes) =
+                crate::alloc_measure::count_bytes(|| c.filter_typed_main(exprs, kinds));
+            assert_eq!(now, was, "{what}: the same filter, byte for byte");
+            let main = format!("main 55890ac5 {before}; bytes {after_bytes}, main {before_bytes}");
+            crate::alloc_measure::report(&format!("key filter, {what}"), after, &main);
+            assert!(
+                after <= before && after_bytes <= before_bytes,
+                "{what}: {after} allocations of {after_bytes} bytes, {main}"
+            );
+        }
+    }
+
     #[test]
     fn int_filters_use_ranges() {
         let (f, p) = ints(&[1, 2, 3, 4, 5, 9, 11, 12]).filter(&["u".into()]);
@@ -8697,7 +9072,7 @@ mod tests {
         let dv = Derivation::of(t, &[6], p.family).unwrap();
         assert_eq!(dv.cols, vec![0]);
         let sql = dv.sql(2);
-        let ph = &t.columns[0].param;
+        let ph = t.columns[0].param.mysql();
         assert!(
             sql.starts_with("SELECT ")
                 && sql.contains("`_lv_d`.`a` + 2")
@@ -8736,7 +9111,7 @@ mod tests {
         let p = shifted_plan("CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM t GROUP BY s");
         let t = &p.aliases[0].table;
         let dv = Derivation::of(t, &[6], p.family).unwrap();
-        let ph = &t.columns[0].param;
+        let ph = t.columns[0].param.mysql();
         let sql = dv.sql(1);
         assert!(
             sql.ends_with(&format!(
@@ -8800,7 +9175,8 @@ mod tests {
                 && sql.contains("`_lv_d`.`a` + 2")
                 && sql.ends_with(&format!(
                     "(SELECT {} AS `a` UNION ALL SELECT {}) AS `_lv_d`",
-                    a.table.columns[0].param, a.table.columns[0].param
+                    a.table.columns[0].param.mysql(),
+                    a.table.columns[0].param.mysql()
                 )),
             "the image over (a, s): {sql}"
         );

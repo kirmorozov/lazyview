@@ -82,6 +82,7 @@ pub(crate) fn plan_block(
     }
     let flat = ParsedDef {
         family: def.family,
+        text_family: def.text_family,
         names: def.names,
         schema: def.schema.clone(),
         name: def.name.clone(),
