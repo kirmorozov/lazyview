@@ -84,7 +84,8 @@ fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err:
 /// and at most one further Position clone is made into `next.since`; `pending_replan.take` and the
 /// assignment move the fixed-size request and its Option<Position>, allocating no collection. The
 /// function returns true when `next` exists, stopping `replan_slot` before route rebuilding,
-/// planning and `start_next`; false lets that path continue. The `due` argument is the #1070 change.
+/// planning and `start_next`; false lets that path continue. The `due` argument is the #1070
+/// change.
 fn defer_replan_at(slot: &mut Slot, reasons: RebuildReasons, due: Instant) -> bool {
     let Some(n) = slot.next.as_mut() else {
         return false;
@@ -153,26 +154,41 @@ impl Engine {
     /// and its re-plans).
     ///
     /// Cost (guard R3): once for one non-deferred re-plan (or initial plan), never per row/event.
-    /// Let A be AST nodes/definition bytes, T the largest target-list length examined, S slots,
-    /// B the parsed/catalog info entries, C distinct calls, R routine rows, V view-base entries
-    /// visited, Q cascade-parent entries visited, Z distinct dependency names, M reason strings,
-    /// and P the total plan/access/cascade entries inspected. Parsing is O(A); target validation is O(T) target
-    /// entries plus name-byte hashing and stops at the first unknown target. The parsed-table loop
-    /// is O(B*(S+T)) in the worst case for chained-view slot/target scans, with early errors;
-    /// infos/vq and cache-miss table_info reads allocate in proportion to B/V and issue only the
-    /// existing catalog reads (plus table_marker/table_kind on the self-name error path). The
-    /// view-base queue is O(V) with depth cap 16; the cascade-parent queue is O(Q) with depth cap
-    /// 8, with infos/queue allocations and catalog reads on misses. function_calls is O(A) and
-    /// allocates O(C); non-PostgreSQL C>0 issues one ROUTINES query for R rows and allocates O(R),
-    /// then expected-O(1) lookups per call and at most two lowercase key Strings per call when
-    /// readable; reserved/stored calls stop early. Dependency traversal scans S slots for each of
-    /// Z names and the matching plans' table lists: O(Z*S + P) when P counts all those entries,
-    /// with seen/stack allocations in O(Z+P) and no unbounded cycle walk. infos.clone is O(B)
-    /// entries plus key bytes/Arc refcounts. plan_bounded clones O(A+schema bytes), starts one
-    /// planner thread/channel, and analyze::plan/refuse_for_source allocate in proportion to A/B/P
-    /// and walk the resulting plan/access entries; the planner itself issues no SQL. Final
-    /// cascade reason/mapped vectors walk O(P), sort/dedup the M reason strings in O(M log M),
-    /// and allocate their Strings/Vecs. No row or event collection is walked.
+    /// Sizes are A (AST nodes and definition/schema text bytes), T (largest target-list length), S
+    /// (slots), G (global `Engine.targets` BTreeMap entries), B (parsed/catalog info entries and
+    /// nested metadata bytes), C (distinct calls and name bytes), R (routine rows and schema/name
+    /// bytes), V (view-base entries and name/text bytes), Q (cascade-parent entries and name/text
+    /// bytes), Z (distinct dependency names), E (retired-name entries inspected), M (reason
+    /// strings), P (plan/access/cascade entries and name/text bytes), Y (rendered
+    /// plan/access/catalog/server-error text and cloned plan-metadata bytes), and D
+    /// (default-collation entries and strings). Parsing is O(A). Target validation is O(T log G)
+    /// BTreeMap lookups plus name-byte comparisons and stops at the first unknown target. The
+    /// parsed-table loop's chained-view slot/target scans are O(B*(S+T)) worst-case, with early
+    /// errors; its HashMap lookups are average O(1) plus key hashing. Each `table_info` call
+    /// allocates Catalog lookup key pair(s) and clones Arcs; across initial, view-base and
+    /// cascade-parent calls these are O(B+V+Q) key/name Strings. A miss adds another get key/entry
+    /// and the existing catalog loader statements, and may allocate D default-collation
+    /// entries/strings. infos/vq allocate O(B/V) key/Arc collections. `table_marker`/`table_kind`
+    /// are only on the self-name error path, at most one each with owned/marker/kind
+    /// short-circuits. The view-base queue is O(V) with depth cap 16; the cascade-parent queue is
+    /// O(Q) with depth cap 8, with infos/queue allocations and catalog loader statements on misses.
+    /// `function_calls` is O(A) and allocates O(C). Non-PostgreSQL C>0 issues one ROUTINES query
+    /// for R rows and allocates O(R), then expected-O(1) lookups per call and at most two lowercase
+    /// key Strings per readable call; reserved/stored calls stop early. Dependency traversal scans
+    /// S slots and their retired-name lists for each of Z names and the matching plans' table
+    /// lists: O(Z*S + E + P), with name-byte comparisons and average-O(1) hash lookups. seen/stack
+    /// allocations are O(Z+P), and cycles stop with an error. `infos.clone` is O(B) entries/text
+    /// plus Arc refcounts. `plan_bounded` clones O(A), starts one planner thread with its
+    /// configured 8 MiB stack and allocates its name/channel state, and
+    /// `analyze::plan`/`refuse_for_source` allocate in proportion to A, B, P and Y and walk the resulting
+    /// plan/access entries and O(Y) text; the planner itself issues no SQL. A timeout returns to
+    /// the caller but does not join the thread, so that bounded work can continue asynchronously;
+    /// it is still one thread per call, never per row/event. Final cascade reason/mapped vectors
+    /// walk O(P), sort/dedup the M reason strings in O(M log M) plus string-byte comparisons, and
+    /// allocate their Strings/Vecs in proportion to M and their bytes.
+    /// Parse/schema/target/self-name/catalog errors, `WaitingFor`, reserved/stored calls, cycles
+    /// and source refusals return early; queue entries already present or over the depth cap are
+    /// skipped. No row or event collection is walked.
     pub(super) async fn plan_and_read(
         &mut self,
         definition: &str,
@@ -578,6 +594,15 @@ impl Engine {
     /// Requeues a request deferred by `defer_replan_at` after its build finishes. The old floor
     /// remains in the build buffer; as with `schedule_replan`, the new queue entry starts at the
     /// current boundary rather than resurrecting a floor that build already consumed.
+    ///
+    /// Cost (guard R3): once per completed build that takes a pending request. The halt check scans
+    /// until a halted match or all S slots and returns before queue work on a match, dropping the
+    /// supplied fixed request and at most one Position file String without SQL. Otherwise iterating
+    /// the fixed-u64 reason bits is bounded by 64, with one expected-O(1) hash-map schedule and one
+    /// O(log R) deadline-index update per reason (R queued re-plan entries; O(log R) with that
+    /// fixed bound). The boundary Position clone is O(file-name bytes), followed by one O(S) slot
+    /// find and an O(1) first_dirty update. Queue nodes and the Position String allocate; there is
+    /// no row walk or SQL.
     pub(super) fn schedule_pending_replan(&mut self, def_id: u64, pending: PendingReplan) {
         // A halted view keeps no deferred request and its panic funnel has already removed the
         // due entry. Do not arm another automatic re-plan after the build reports back.
@@ -824,14 +849,35 @@ impl Engine {
     /// in total), not per row/event and not merely because a flush occurred. It can stop before the
     /// route/plan/build path on `panic_halted`, `plan_timed_out`, `key_refused`, or a successful
     /// `defer_replan_at`. The initial definition clone is O(L) bytes and one String allocation; the
-    /// target-list clone is O(T_s) entries plus target-name allocations. Reason merges are fixed-u64
-    /// O(1). A non-deferred entry calls `rebuild_routes` once before `plan_and_read`; a successful
-    /// plan calls `start_next` once, whose end calls `rebuild_routes` again (at most two route
-    /// rebuilds on this path). `plan_and_read`'s AST/table/dependency/target walks, allocations and
-    /// catalog SQL are bounded at its cost comment below. `start_next`'s old/new target lists, asked
-    /// map, declaration/built records, plan/access metadata and cache routes are bounded at
-    /// `start_next` (build.rs:113-419). No row or event collection is walked by this dispatcher.
-    /// Only `due` is threaded through this call.
+    /// target-list clone is O(T_s) entries plus target-name allocations. The optional re-plan test
+    /// hook scans that definition for its marker in O(L) only when configured, updates fixed
+    /// counters in O(1), and allocates one panic-message String on a fired hook. The
+    /// `plan_timed_out` and `key_refused` comparisons are O(H) definition-hash bytes when present.
+    /// Reason merges are fixed-u64 O(1). A non-deferred entry calls `rebuild_routes` once before
+    /// `plan_and_read`; a successful plan calls `start_next` once, whose end calls `rebuild_routes`
+    /// again. That is two on ordinary success; if the outer panic boundary halts after start_next's
+    /// final rebuild, the halt adds one more (at most three for one DUE entry). On success
+    /// `catalog_head` runs once before `start_next`: MySQL tries at most two status statements
+    /// (normally one, with the second only after a parse error), and PostgreSQL issues one
+    /// `pg_current_wal_lsn` query; it allocates/parses one Position file String in O(position-text
+    /// bytes), with parse-error strings on fallback. An error returns before `start_next`. On
+    /// success, with N view-name bytes, the arm allocates one Arc for the plan and one for
+    /// ReadCheck, clones `plan.name` once in O(N), and uses Arc refcount clones for `last_plan`;
+    /// clearing `pending_replan` and `waiting` drops their fixed Option payloads and at most their
+    /// String/Position bytes without allocating a collection. V_replace counts uniquely owned
+    /// entries/nested bytes in replaced read_check/last_plan values; their destruction is
+    /// O(V_replace), with no SQL or new collection allocation. `plan_and_read`'s
+    /// AST/table/dependency/target walks, allocations and catalog SQL are bounded at its cost
+    /// comment below. `start_next`'s old/new target lists, asked map, declaration/built records,
+    /// plan/access metadata and cache routes are bounded at `start_next` (build.rs:113-419). Error
+    /// paths are bounded by their callees: a planner panic uses `view_panic`'s per-panic
+    /// slot-error/halt bounds; `plan_failed`, `slot_building` and `slot_error` clone one slot's
+    /// name/hash/targets/plan, issue at most one `set_state` per target using the bounds at
+    /// `start_next`, and may use `update_blocked`'s 17-depth-value/S-slot walk (state.rs:296-452).
+    /// `schedule_replan` does one O(S) slot find and an O(log R) queue update (R queued re-plan
+    /// entries), with at most one Position clone; all run once for the failed DUE entry, never per
+    /// event. No row or event collection is walked by this dispatcher. Only `due` is threaded
+    /// through this call.
     /// pre-existing on main, unchanged by #1070.
     pub(super) async fn replan_slot(
         &mut self,

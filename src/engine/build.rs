@@ -114,38 +114,84 @@ impl Engine {
     /// Cost (guard R3): called once for a successful non-deferred re-plan and for other explicit
     /// build requests, never per row/event. It can return before spawning on `panic_halted`, a
     /// PostgreSQL state-read error, or a read-barrier error, skipping the final route rebuild. Let
-    /// S be slots, T the largest old/new/live/slot target-list length, A asked entries, D/F/B the
-    /// slot's declaration/failed/built record counts, X total slot-target entries and N total slot
-    /// declarations, O owners entries for one target, M current-view declarations, H state rows
-    /// returned by the metadata query, and P plan/access entries (including aliases and cascades).
-    /// Replacing reads live/next dirty
-    /// reason bits in O(1). Comparing/taking the old next is O(T+name bytes); if its name/targets
-    /// differ, the drop loop makes at most T `drop_shadow` calls, each with schema/shadow-name
-    /// allocations and at most one best-effort target DROP TABLE (a leadership hold issues none).
-    /// `asked.retain` walks A entries and each `targets.contains` scans T targets: O(A*T) target
-    /// comparisons plus string bytes, in place and with no SQL.
-    /// Hash/decl-hash clones cost their string bytes. On this re-plan path `plan_head` does one Arc
-    /// pointer check and at most one Position clone; its generic live fallback walks table_heads
-    /// and clones candidate positions. `read_check_for` is O(1) plus an Arc clone. A non-routine
-    /// build issues one `load_state_for_definition` query returning H rows (O(H) rows plus field
-    /// bytes), then one `set_state` per T target. Each `set_state` computes `AccessPlan::of` (O(P)
-    /// and allocations), clones its row/key strings, scans S slots in `write_row`, and issues at
-    /// most two metadata statements; a leadership hold issues none and records an owed row. This
-    /// part is O(T*(P+S)) plus O(H) row work and at most 2T metadata writes, not per event.
-    /// The specs map walks T targets. For each it does a live-target contains scan O(T),
-    /// `decls_for` O(D*(F+1)) plus declaration/fingerprint bytes and clones, `pk_for_build` O(T*F),
-    /// `built_names` O(B) plus matching-name clones, and target setting/string clones. On PostgreSQL, `decl_naming` also
-    /// scans S slots, X slot-target entries and N declarations to build owners/mine, then can do
-    /// O(M*O + M^2 + O^2) owner comparisons per target (O<=N, M<=D); summed over the T targets,
-    /// this is O(T*(S+X+N+D*N+D^2+N^2)) in the worst case, with owner/name String allocations.
-    /// State/owned hash lookups are average O(1) plus key hashing. These are slot/declaration/
-    /// target walks, never row/event walks. Logging/target joining and `AccessPlan::of` add O(T+P)
-    /// work and target-name/access allocations. Next initialization allocates one dirty image per
-    /// plan alias (bounded by P), scans plan cascades until a mapped one (also bounded by P), and
-    /// clones one boundary Position file String. The final `rebuild_routes` has its separate bound
-    /// above. The optional `update_blocked` tail uses its depth-16/S-slot and per-target state-write
-    /// bounds at state.rs:443-452. The spawned `build_task` is separate asynchronous work with its
-    /// own chunk/target bounds, not a hidden per-event walk here.
+    /// S be slots, T the largest old/new/live/slot target-list length, L slot definition bytes, G
+    /// global `Engine.targets` BTreeMap entries, A asked entries and A_bytes their removed
+    /// key/error payload bytes, D/F/B the slot's declaration/failed/built record counts, X total
+    /// slot-target entries and N total slot declarations, O owners entries for one target, M
+    /// current-view declarations, H state rows returned by the metadata query, R state-row text
+    /// bytes in new or replaced shown rows (including hash/mode/detail/error and key strings), Owed
+    /// owed-row BTreeSet entries, J live table-head entries, Y rendered plan/access text and cloned
+    /// plan-metadata bytes, W GTID entry/token/text work inspected on a dirty wait render, U
+    /// rendered wait-text bytes (capped by `meta::MAX_CURSOR_BYTES`), E
+    /// endpoint/DSN/config/schema/view/target/last-GTID/database-error text bytes, and P
+    /// plan/access entries (including aliases and cascades). V_old counts owned entries and nested
+    /// bytes in the taken Next (dirty/cache/recent/done/refused/carry/swapped/lock_wait/targets and
+    /// any uniquely held plan), F_sweep the sweep's failed-target entries and error-text bytes, and
+    /// Q_sweep keys, target entries and error-text bytes in its at-most-two queued sweep events.
+    /// Replacing reads live/next dirty reason bits in O(1). The routine check does one Arc pointer
+    /// comparison and at most T live-target/name comparisons in O(T+name bytes), stopping at the
+    /// first mismatch. Clearing a sweep aborts one driver in O(1), then drops F_sweep failed
+    /// entries and at most two queued events in O(F_sweep+Q_sweep) plus their payload destructors,
+    /// with no SQL in the drop itself. Taking the old next aborts one task in O(1), and its later
+    /// field destruction deallocates V_old entries/nested bytes with no SQL or new collection
+    /// allocation. Comparing its name/targets is O(T+name bytes), stopping at the first mismatch;
+    /// if they differ, the drop loop makes at most T `drop_shadow` calls, each with an O(log G)
+    /// target-map lookup plus target-name bytes, schema/shadow-name/error allocations, and at most
+    /// one best-effort target DROP TABLE (a leadership hold issues none). `asked.retain` walks A
+    /// entries and each `targets.contains` scans at most T targets, stopping at the first match:
+    /// O(A*T) target comparisons plus string bytes, in place with no SQL or new collection
+    /// allocation; removed key/error payloads are destroyed in O(A_bytes). Hash/decl-hash clones
+    /// cost their string bytes. On this re-plan path `plan_head` does one Arc pointer check and at
+    /// most one Position clone; its generic live fallback walks J table-head entries and clones the
+    /// initial catalog head plus up to J candidates (J+1 Positions, file-name bytes each).
+    /// `read_check_for` is O(1) plus an Arc clone; if it replaces a read_check, V_rc counts
+    /// uniquely owned parsed-AST/catalog-info entries and nested bytes destroyed in O(V_rc), with
+    /// no SQL or new collection allocation. Read-barrier preparation runs once per `start_next`:
+    /// with no read role it returns before any GTID-set walk. Otherwise a clean cache does no set
+    /// walk, while a dirty cache does O(W) entry/token/text work and allocates intermediate/result
+    /// text in O(W+U) once per set change; `executed_wait_text_owned` then clones the cached result
+    /// once in O(U), so a dirty render and owned clone have separate allocations. `last_gtid` is
+    /// cloned at most once when `rb_target` is None. ReadBarrier/task construction allocates one
+    /// struct/task and any task-local channel state, plus O(E)
+    /// endpoint/DSN/config/schema/view/target string clones and Arc refcounts. Optional test
+    /// configuration performs at most three definition-marker scans in O(L) per `start_next` (build
+    /// delay, read-check misread, and panic hook); hooks-off is O(1), and a fired panic allocates
+    /// one message String. Error returns use `slot_error`: one slot name/hash/targets/plan clone
+    /// (O(T) target entries plus string bytes and an Arc clone), then the per-target state-write
+    /// and 17-depth update_blocked bounds above; E bounds error text and Position/String
+    /// destruction is proportional to its bytes. A non-routine build issues one
+    /// `load_state_for_definition` query returning H rows (O(H) rows plus field bytes), then one
+    /// `set_state` per T target. Each `set_state` computes `AccessPlan::of` and formats its access
+    /// text (O(P+Y) work and allocation/destruction), clones its row/key strings (O(R) text bytes),
+    /// scans S slots in `write_row`, allocates any fixed parameter Vec, and may grow the shown map
+    /// and owed-row set (O(log(Owed+1)) set operations per target). It issues at most two metadata
+    /// statements; a leadership hold issues none and records an owed row. This part is
+    /// O(T*(P+Y+R+S+E+log(Owed+1))) plus O(H) row work and at most 2T metadata writes, not per
+    /// event. The specs Vec is allocated in O(T), and construction walks T targets. For each it
+    /// does a live-target contains scan of at most T targets, stopping at the first match, an O(log G) `Engine.targets` BTreeMap lookup plus target-name bytes, `decls_for` O(D*(F+1)) plus
+    /// declaration/fingerprint bytes, clones and fingerprint String allocations, `pk_for_build`
+    /// O(T*F), `built_names` O(B) plus matching-name clones, and target setting/string clones. On
+    /// PostgreSQL, `decl_naming` also scans S slots, X slot-target entries and N declarations to
+    /// build owners/mine, then can do O(M*O + M^2 + O^2) owner comparisons per target (O<=N, M<=D)
+    /// plus string-byte comparisons; summed over the T targets, a conservative bound is O(T*(log G+S+X+N+D*N+D^2+N^2)), with owners/mine/taken/shared Vec allocation/destruction and
+    /// owner/name String allocations. Target/failed-record `any` scans stop at the first match.
+    /// State/owned hash lookups are average O(1) plus key hashing; the target map lookups are the
+    /// O(log G) BTreeMap lookups above. These are slot/declaration/target walks, never row/event
+    /// walks. Logging/target joining and `AccessPlan::of` add O(T+E+P+Y) work and
+    /// target-name/access/text allocations. Reason labels and `built_with_reasons` walk only the
+    /// fixed reason bits (at most 64), with bounded label/counter allocations and expected-O(1) map
+    /// work per set reason. Next initialization allocates one dirty image per plan alias (bounded
+    /// by P), initializes a seeding log option (its Vec is empty until rows are logged), scans plan
+    /// cascades until a mapped one (also bounded by P), and clones one boundary Position file
+    /// String. The final `rebuild_routes` has its separate bound above; a subsequent panic halt or
+    /// caller-owned route rebuild may call it once more outside this function (those are separate
+    /// per-call-site costs). The optional `update_blocked` tail starts at depth 0; its `depth > 16`
+    /// guard permits 17 depth values. With one upstream per slot, that is at most 17S visits, each
+    /// scanning S slots and allocating a waiting Vec (O(17S^2) slot/Vec work), and at most 17X
+    /// target `set_state` calls with the bound above (at most 34X metadata writes). Error/target
+    /// strings and waiting Vec allocations are included in those bounds. The spawned `build_task`
+    /// is separate asynchronous work with its own chunk/target bounds and source/target SQL, not a
+    /// hidden per-event walk or part of the metadata-write count here.
     /// pre-existing on main, unchanged by #1070.
     pub(super) async fn start_next(
         &mut self,

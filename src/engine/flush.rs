@@ -849,16 +849,20 @@ impl Engine {
         // Cost (guard R3): this predicate runs once per flush invocation that reaches it, never per
         // row or event. `ready.is_empty()` is O(1) and skips the rest when D > 0. Otherwise
         // `pending_any` runs at most once, and the slot `any` runs only when it is false. Let S be
-        // slots, T the dedup target-vector length, Q the total pending/flight key-space sets visited,
-        // V the total `images`/`derive`/`partial` entries visited in live dirty buffers, and A the
-        // total asked entries visited. `pending_any` is O(T + Q): it stops at the first nonempty
-        // target; each visited target scans its pending and flight key-space vectors, while set
-        // lengths and running ids/items emptiness are O(1). It does not walk individual pending ids,
-        // running ids or items. The slot pass is O(S + V + A): O(1) option/map checks plus
-        // `ViewDirty::is_empty`'s vector-entry scan (not an O(1) whole-buffer check), and
+        // slots, T the dedup target-vector length, Q the total pending/flight key-space sets
+        // visited, V the total `images`/`derive`/`partial` entries visited in live dirty buffers, A
+        // the total asked entries visited, and W the per-IntSet `len`/`is_empty` bound (at least
+        // one; the default HashSet backend is O(1), while roaring walks its high-key partition
+        // map). `pending_any` is O((T + Q)*W) worst-case, reducing to O(T + Q) on the default
+        // backend: it stops at the first nonempty target; each visited target scans its pending and
+        // flight key-space vectors, while HashSet/Vec lengths and running ids/items emptiness are
+        // O(1). It does not walk individual pending ids, running ids or items. The slot pass is
+        // O((S + V)*W + A), reducing to O(S + V + A) on the default backend: O(1) option/map checks
+        // plus `ViewDirty::is_empty`'s vector-entry scan (not an O(1) whole-buffer check), and
         // `asked.values().any` is O(A_s) only when `next` is None. Every `any`/`||` stops at the
         // first true answer. These predicates allocate nothing and issue no SQL; the later `fence`
-        // is a separate step. pre-existing on main, unchanged by #1070.
+        // is a separate step.
+        // pre-existing on main, unchanged by #1070.
         let has_reads = !ready.is_empty()
             || self.dedup.core.pending_any()
             || self.slots.iter().any(|s| {
