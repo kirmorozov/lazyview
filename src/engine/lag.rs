@@ -882,21 +882,21 @@ pub(super) fn owe_excluded_target(
 /// A retry that comes due before that round carries nothing, and `lag_end`'s #214 rule keeps a
 /// target with `failures` above zero behind instead of readmitting it on an empty claim.
 ///
-/// The buffer is read only for what kind of debt it is: owed nothing, known units, a whole view a
-/// cursor can sweep (`bounded_all`), or a debt that is neither (`unknown`), which waits for an
-/// explicit definition/schema change or operator rebuild with its floor (`since`) held. An empty
-/// buffer is the first kind, known units with none in them yet, never `unknown`: it is what every
-/// failed swap of a rebuild meets (the round before the swap wrote the buffer), and an `unknown`
-/// entry is never retried (`lag_due`), so the target kept every key handed to it and never wrote
-/// one (chaos `chaos_tgt_blackhole_mid_swap_incremental` on #1086).
+/// The buffer is read only for what kind of debt it is: known units, a whole view a cursor can
+/// sweep (`bounded_all`), or a debt that is neither (`unknown`), which waits for an explicit
+/// definition/schema change or operator rebuild with its floor (`since`) held. An empty buffer is
+/// known units with none in them yet, never `unknown`: it is what every failed swap of a rebuild
+/// meets (the round before the swap wrote the buffer), and an `unknown` entry is never retried
+/// (`lag_due`), so the target kept every key handed to it and never wrote one (chaos
+/// `chaos_tgt_blackhole_mid_swap_incremental` on #1086).
 ///
 /// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
 /// one target, or the lag retry that reports it down), never per binlog event and never per
 /// refresh: one lookup and one insert in `lag` (keyed by the view's targets), the O(1) plan and
-/// layout checks of [`crate::engine::sweep::whole_read_reason`], and one O(1) `is_empty` per entry
-/// of the buffer's plan-sized vectors: `images` (one per alias), `derive` (one per derivation
-/// site) and `partial` (one per partial set). No key of the buffer is read or copied; what is
-/// allocated is the target's name and the floor's copy, whatever the buffer holds.
+/// layout checks of [`crate::engine::sweep::whole_read_reason`], one O(1) `is_empty` per entry
+/// of the buffer's plan-sized vectors `images` (one per alias) and `derive` (one per derivation
+/// site), and three more on `marks`, `holds` and `name_pending`. No key of the buffer is read or
+/// copied; what is allocated is the target's name and the floor's copy, whatever the buffer holds.
 pub(super) fn seed_down_target(
     l: &mut Version,
     t: &str,
