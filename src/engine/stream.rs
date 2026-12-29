@@ -631,6 +631,12 @@ impl Engine {
         // #684: a binlog connection that reached another server than this run's (`stream_server`)
         // ends the run with this error, after the shutdown path below.
         let mut switched: Option<anyhow::Error> = None;
+        // A gate of the PostgreSQL stream refused a reconnect's boundary: the run ends with that
+        // error too, but through the whole shutdown path below. Unlike `switched`, the server the
+        // endpoint reaches now is the same cluster, so the final flush and the final save are this
+        // run's own: the row then holds where the views are, and the next start asks the gate the
+        // question this run was refused on instead of one about an older save.
+        let mut refused: Option<anyhow::Error> = None;
         // Since when there is no stream, for the targets that are behind (`lag::source_was_away`).
         let mut away: Option<Instant> = None;
         'reconnect: loop {
@@ -804,9 +810,14 @@ impl Engine {
                 }
                 Err(e) => {
                     // A gate of the PostgreSQL stream refused the position: asking again asks the
-                    // same question, so the run stops with the gate's line.
+                    // same question, so the run stops with the gate's line. The boundary it was
+                    // refused on can be past the last periodic save (up to one persist interval),
+                    // so the run leaves through the shutdown path: its forced save writes the
+                    // applied floor, and a restart is refused on that position, not admitted on
+                    // an older one that lies before a promoted node's branch point.
                     if crate::pgsrc::stream::resume_stop(&e).is_some() {
-                        return Err(e);
+                        refused = Some(e);
+                        break 'reconnect;
                     }
                     // #684: the endpoint reaches another server now (a VIP or DNS failover under a
                     // running stream). Every position this run holds names a place in the binlog
@@ -1297,7 +1308,7 @@ impl Engine {
         // row is given back by the task as it ends, so the process waits for it (bounded).
         self.lock_task.stop_and_wait().await;
         info!("stopped");
-        match switched {
+        match switched.or(refused) {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -3981,11 +3992,11 @@ impl Engine {
     /// `CoreEvent::CascadeGap` handling lives in `tmp/out/lvs-step6/6t/cg-core-partial.patch`
     /// until cascade-gap-core moves map cascades onto the core.
     ///
-    /// Cost (guard R3): once per feed call, one pass over the core's event list. Each Unknown event
-    /// does O(1) definition/slot lookups and at most one String clone for its log name; the changed
-    /// reason marking is O(1) (Copy enum + u64 bit OR), with no allocation, query, or collection
-    /// walk for the sidecar. The event bound is the core events produced by that feed, not the
-    /// number of scheduled re-plans.
+    /// Cost (guard R3): once per feed call, one pass over the core's event list; D is the registered-definition
+    /// count and V the slot count; per Unknown event: one O(D) def_of scan, at most two O(V) idx_of scans (the branch and on_core), at most one String clone - all pre-existing on main
+    /// The changed reason marking itself is O(1) (Copy enum + u64 bit OR), with no allocation, query, or
+    /// additional collection walk for the sidecar. The event bound is the core events produced by
+    /// that feed, not the number of scheduled re-plans.
     pub(super) fn core_events(&mut self) {
         for ev in self.dedup.core.events() {
             // lazyview does not stage XA in the core (F7); other events have no host action.
