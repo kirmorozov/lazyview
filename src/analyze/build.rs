@@ -1101,7 +1101,10 @@ fn plan_block_impl(
     }
     // (BIT unit keys: binlog values become unsigned integers and are bound as such; both sides
     // of every comparison see the same number.)
-    let unit_exprs: Vec<String> = unit_refs.iter().map(|e| e.to_string()).collect();
+    let unit_exprs = unit_refs
+        .iter()
+        .map(|e| crate::dialect::text::print(def.family, e))
+        .collect::<std::result::Result<Vec<String>, _>>()?;
 
     let mut alias_plans = Vec::new();
     for (ai, (n, t)) in aliases.iter().enumerate() {
@@ -1192,7 +1195,10 @@ fn plan_block_impl(
             lineage.push(LineageKey {
                 alias: ai,
                 cols: (0..key.len()).map(|j| format!("_lv_a{ai}_pk{j}")).collect(),
-                exprs: keys.iter().map(Expr::to_string).collect(),
+                exprs: keys
+                    .iter()
+                    .map(|e| crate::dialect::text::print(def.family, e))
+                    .collect::<std::result::Result<_, _>>()?,
                 keys,
             });
             a.image_cols = key;
@@ -1366,9 +1372,10 @@ fn plan_block_impl(
                     grouped: mode == Mode::Grouped && !resolved_groups.is_empty() && !windowed,
                     having: select.having.is_some(),
                     null_side: &null_side,
+                    family: def.family,
                 },
                 &mut presence,
-            );
+            )?;
         }
         continuing.push(continues.is_ok());
     }
@@ -1471,7 +1478,13 @@ fn plan_block_impl(
         branches: None,
         branch: None,
     };
-    plan.sql = Statements::of(&plan);
+    plan.sql = Statements::of(&plan)?;
+    if plan.family != Family::Mysql {
+        // What the refreshes read is the whole tree with every hidden column: printed once here,
+        // so a form the family cannot say refuses the view now, by name, and never a build.
+        let hidden: Vec<usize> = (0..plan.units.len()).collect();
+        plan.rows_template(&hidden, &[], true)?;
+    }
     Ok(plan)
 }
 

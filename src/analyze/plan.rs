@@ -627,6 +627,94 @@ impl ViewPlan {
         }
     }
 
+    /// Every table a change of which the view must see, once each, in a stable order: the tables
+    /// of its statement ([`Self::tables`], for a full plan every table it reads, SQL views
+    /// expanded), then those its cascade routes read (each route's parent, and the child a cascade
+    /// map keeps), and those of its UNION ALL branches. What a source streams for the view.
+    pub fn watched_tables(&self) -> Vec<TableRef> {
+        let mut out: Vec<TableRef> = Vec::new();
+        let mut add = |t: &TableRef| {
+            if !out.contains(t) {
+                out.push(t.clone());
+            }
+        };
+        let mut walk = |p: &ViewPlan| {
+            p.tables.iter().for_each(&mut add);
+            for c in &p.cascades {
+                add(&(c.parent.schema.clone(), c.parent.name.clone()));
+                if c.map.is_some() {
+                    add(&c.child);
+                }
+            }
+        };
+        walk(self);
+        for b in self.branches.iter().flat_map(|b| &b.plans) {
+            walk(b);
+        }
+        out
+    }
+
+    /// Whether the plan answers a change of `table` from its OLD row: a route of the table maps
+    /// the row it had before an UPDATE or a DELETE to the units it was part of. Read from the
+    /// plan's route facts, never from its SQL: an alias of the table with a unit, lineage, partial
+    /// or lookup route (each reads the old row's columns), a cascade route out of it as the parent
+    /// (unit, traced, derived or mapped: the parent's old key), or the child a cascade map keeps.
+    /// A full or single-row plan rebuilds or recomputes, and reads no old row. `Err`: a table of
+    /// the plan whose route the plan does not name (an alias with nothing to look up by, or a
+    /// table no route reads), refused rather than guessed.
+    pub fn reads_old_row(&self, table: &TableRef) -> std::result::Result<bool, String> {
+        if let Some(b) = &self.branches {
+            let mut any = false;
+            for p in &b.plans {
+                if p.watched_tables().contains(table) {
+                    any |= p.reads_old_row(table)?;
+                }
+            }
+            return Ok(any);
+        }
+        if !self.is_incremental() {
+            return Ok(false);
+        }
+        let named = |schema: &str, name: &str| (schema, name) == (&table.0[..], &table.1[..]);
+        let mut found = false;
+        for (i, a) in self.aliases.iter().enumerate() {
+            if !named(&a.table.schema, &a.table.name) {
+                continue;
+            }
+            let routed = a.direct_unit.is_some()
+                || self.lineage_of(i).is_some()
+                || self.partial_of(i).is_some()
+                || !a.image_cols.is_empty();
+            if !routed {
+                return Err(format!(
+                    "the alias `{}` of `{}`.`{}` has no column to look its rows up by",
+                    a.name, table.0, table.1
+                ));
+            }
+            found = true;
+        }
+        for c in &self.cascades {
+            let routed = c.unit_from_parent.is_some() || c.traced || c.derived || c.map.is_some();
+            if named(&c.parent.schema, &c.parent.name) && routed {
+                found = true;
+            }
+            if c.child == *table && c.map.is_some() {
+                found = true;
+            }
+        }
+        match found {
+            true => Ok(true),
+            false if self.cascades.iter().any(|c| named(&c.parent.schema, &c.parent.name)) => {
+                // A parent whose cascade rebuilds the view: no old row is read.
+                Ok(false)
+            }
+            false => Err(format!(
+                "no route of the plan reads `{}`.`{}`",
+                table.0, table.1
+            )),
+        }
+    }
+
     /// The partial unit of `alias`: the index of its set in `partial.sets` and its column for
     /// each position of the set.
     pub fn partial_of(&self, alias: usize) -> Option<(usize, &[usize])> {

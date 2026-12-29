@@ -355,22 +355,6 @@ impl Template {
         self.branch_from(out, next, 0, keys, n);
     }
 
-    /// Whether the template numbers parameters of its own ([`Piece::Param`]): a key filter filled
-    /// into it then numbers its own after them.
-    pub(crate) fn numbered(&self) -> usize {
-        fn count(pieces: &[Piece]) -> usize {
-            pieces
-                .iter()
-                .map(|p| match p {
-                    Piece::Param => 1,
-                    Piece::Row(_, row) => count(row),
-                    _ => 0,
-                })
-                .sum()
-        }
-        count(&self.0)
-    }
-
     /// [`Self::write`] for branch `nth` of a statement that holds several.
     ///
     /// Cost (guard R3): once per labelled hop link in `Dedup::hop_sql` (and once per derive chunk
@@ -475,7 +459,6 @@ mod tests {
         let more = " UNION ALL SELECT CAST(? AS DATE), ?";
         assert_eq!(t.fill("", |_| 1), format!("{one}{more}) AS r"));
         assert_eq!(t.fill("", |_| 3), format!("{one}{more}{more}) AS r"));
-        assert_eq!(t.numbered(), 0);
     }
 
     /// A PostgreSQL template numbers its parameters in the order they stand, its further rows
@@ -490,7 +473,6 @@ mod tests {
             t.fill("", |_| 1),
             format!("{one} UNION ALL SELECT CAST($2 AS DATE), 1) AS r")
         );
-        assert_eq!(t.numbered(), 1);
         let mut out = String::new();
         let mut next = 4;
         t.write_from(&mut out, &mut next, "", |_| 3);

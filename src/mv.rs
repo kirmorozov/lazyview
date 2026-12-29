@@ -254,22 +254,24 @@ impl Layout {
         !self.epoch.is_empty()
     }
 
-    /// Finishes the reads of the source for `plan`, once the layout is known.
-    pub fn finish(&mut self, plan: &ViewPlan) {
+    /// Finishes the reads of the source for `plan`, once the layout is known: printed here, once,
+    /// in the plan's family. `Err`: a form the family cannot say, named.
+    pub fn finish(&mut self, plan: &ViewPlan) -> Result<()> {
         let rows = |keyed| plan.rows_template(&self.hidden, &self.epoch, keyed);
         let mut reads = Reads {
-            whole: rows(false),
-            keyed: rows(true),
+            whole: rows(false)?,
+            keyed: rows(true)?,
             ..Reads::default()
         };
         if streamable(plan, self).is_ok() {
             let (cols, unit) = unit_cols(plan, self);
             let units = |keyed| follow::units(plan, &cols, keyed).template(&[]);
-            reads.units = units(false);
-            reads.chunk_units = units(true);
+            reads.units = units(false)?;
+            reads.chunk_units = units(true)?;
             reads.unit = unit;
         }
         self.reads = Arc::new(reads);
+        Ok(())
     }
 
     /// The SELECT that reads the source rows (filtered by a unit predicate): the plan's SELECT
@@ -1056,7 +1058,7 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         decl_pk: None,
         union: None,
     };
-    layout.finish(plan);
+    layout.finish(plan)?;
     Ok(layout)
 }
 
@@ -2447,8 +2449,12 @@ fn unit_cols(plan: &ViewPlan, layout: &Layout) -> (Vec<Expr>, Vec<UnitRead>) {
         .map(|(e, p)| match follow::column(plan, &layout.hidden, *p) {
             // (The very expression `source_sql` reads, so the key of a TIMESTAMP unit is the key
             // a chunk read gives.)
-            Some(read) if layout.epoch.contains(p) => (follow::epoch(read), UnitRead::Epoch),
-            _ if layout.cols[*p].data_type == "json" => (follow::json_text(e), UnitRead::Json),
+            Some(read) if layout.epoch.contains(p) => {
+                (follow::epoch(plan.family, read), UnitRead::Epoch)
+            }
+            _ if layout.cols[*p].data_type == "json" => {
+                (follow::json_text(plan.family, e), UnitRead::Json)
+            }
             _ => (e.clone(), UnitRead::Raw),
         })
         .unzip()
@@ -2501,15 +2507,17 @@ pub(crate) fn units_sql(plan: &ViewPlan, layout: &Layout) -> Result<(String, Vec
     Ok((sql, layout.reads.unit.clone()))
 }
 
-/// The statement of [`vanished`]: [`units_sql`] for the units of `chunk` alone, with its parameters.
-/// The caller has checked [`streamable`].
+/// The statement of [`vanished`]: [`units_sql`] for the units of `chunk` alone, with its parameters,
+/// in the plan's family (its key filter numbered from 1: the template has no parameter of its own).
+/// The caller has checked [`streamable`]. `Err`: a key the family has no certain way to match.
 pub(crate) fn chunk_units_sql(
     plan: &ViewPlan,
     layout: &Layout,
     chunk: &UnitChunk,
-) -> (String, Vec<Value>) {
-    let (filter, params) = chunk.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
-    (layout.reads.chunk_units.with_keys(&filter), params)
+) -> std::result::Result<(String, Vec<Value>), crate::dialect::Unsupported> {
+    let kinds = layout.unit_kinds();
+    let (filter, params) = chunk.filter_in(plan.family, &plan.unit_exprs, &kinds, 1)?;
+    Ok((layout.reads.chunk_units.with_keys(&filter), params))
 }
 
 /// The unit key of one row of a units cursor ([`units_sql`], [`target_units_sql`], the existence
@@ -2786,7 +2794,7 @@ pub async fn vanished(
             plan.name
         )
     };
-    let (sql, params) = chunk_units_sql(plan, layout, chunk);
+    let (sql, params) = chunk_units_sql(plan, layout, chunk)?;
     let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
     Metrics::add(&metrics.source_queries, 1);
     let types = unit_types(layout);
@@ -4224,7 +4232,7 @@ mod tests {
     /// `l` with the reads of `p`.
     fn finished(l: &Layout, p: &ViewPlan) -> Layout {
         let mut l = l.clone();
-        l.finish(p);
+        l.finish(p).unwrap();
         l
     }
 
@@ -4241,7 +4249,7 @@ mod tests {
         ];
         let mut l = layout(cols, 3, vec![0], true);
         l.epoch = epoch_cols(&p, &l.cols, &[]);
-        l.finish(&p);
+        l.finish(&p).unwrap();
         assert_eq!(l.epoch, vec![1]);
         let plain = p.select_sql(&[], Some("(g) IN (1)"));
         let sql = l.source_sql(Some("(g) IN (1)"));
@@ -4327,7 +4335,7 @@ mod tests {
         ];
         let mut l = layout(cols, 3, vec![0], true);
         l.epoch = epoch_cols(&p, &l.cols, &[]);
-        l.finish(&p);
+        l.finish(&p).unwrap();
         assert!(!l.epoch.is_empty(), "the fixture carries epochs");
         assert_eq!(
             l.source_sql_family(crate::dialect::Family::Mysql, &p, Some("(g) IN (1)"))
@@ -6726,7 +6734,7 @@ mod tests {
         let cols = &p.unit_exprs;
         let build = |c: &UnitChunk| {
             let (f, _) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
-            let (sql, ps) = chunk_units_sql(&p, &l, c);
+            let (sql, ps) = chunk_units_sql(&p, &l, c).unwrap();
             (sql, f, ps)
         };
         // The integer fast path: literals, no parameters, and one bounded index lookup per unit.

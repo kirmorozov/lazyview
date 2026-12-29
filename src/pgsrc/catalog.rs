@@ -213,7 +213,9 @@ async fn read_attributes<C: GenericClient>(
 /// `attgenerated` fills [`Generated`] — `s` stored (in the image), `v` virtual (never in the
 /// image, and `Column::exact_key` keeps it out of keys).
 pub(crate) fn columns_from_pg_rows(rows: Vec<AttributeRow>) -> Vec<Column> {
-    rows.into_iter()
+    let names: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let mut cols: Vec<Column> = rows
+        .into_iter()
         .map(|(name, pg_type, not_null, _identity, generated, expr)| {
             let (data_type, column_type) = catalog_types(&pg_type);
             let gen = match generated.as_str() {
@@ -238,7 +240,39 @@ pub(crate) fn columns_from_pg_rows(rows: Vec<AttributeRow>) -> Vec<Column> {
                 ..col
             }
         })
-        .collect()
+        .collect();
+    for c in &mut cols {
+        if let Some(g) = c.generated.as_mut() {
+            g.deps = generated_deps(&g.expr, &names);
+        }
+    }
+    cols
+}
+
+/// The columns (positions in `names`, the table's own) a generated column's expression reads, as
+/// `pg_get_expr` prints it: parsed on the PostgreSQL profile, its names folded as the server reads
+/// them, each matched exactly. `None`: an expression the parser cannot read (the planner then
+/// refuses what needs its value, naming the column).
+fn generated_deps(expr: &str, names: &[String]) -> Option<Vec<usize>> {
+    use crate::dialect::Family;
+    use sqlparser::ast::{visit_expressions, Expr};
+    let mut e = crate::analyze::parse_sql_in(Family::Postgres, expr, |p| p.parse_expr())?;
+    crate::dialect::fold_names(Family::Postgres, &mut e);
+    let mut deps = Vec::new();
+    let _ = visit_expressions(&e, |x: &Expr| {
+        let id = match x {
+            Expr::Identifier(i) => Some(i),
+            Expr::CompoundIdentifier(parts) => parts.last(),
+            _ => None,
+        };
+        if let Some(c) = id.and_then(|i| names.iter().position(|n| *n == i.value)) {
+            if !deps.contains(&c) {
+                deps.push(c);
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    Some(deps)
 }
 
 /// The `SourceCaps` the public `Column` constructor takes: this family's answers, from the one home

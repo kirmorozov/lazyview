@@ -56,6 +56,8 @@ mod slots;
 mod source_session;
 mod startup;
 mod state;
+#[doc(hidden)]
+pub mod samples;
 #[cfg(test)]
 mod statements;
 mod stream;
