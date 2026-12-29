@@ -1,5 +1,5 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
-use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, ViewDirty};
+use crate::accumulate::{RebuildReason, RebuildReasons, ViewDirty};
 use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
