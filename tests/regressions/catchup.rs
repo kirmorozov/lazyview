@@ -2487,7 +2487,16 @@ fn reg_down_at_rebuild_swap_catches_up() {
             let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
             let specs = vec![spec.clone()];
             let what = format!("{leg}: built on both targets");
-            verify_targets(&ctx, &mut eng, &db, &targets, &HashMap::new(), &specs, &what).await?;
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                &what,
+            )
+            .await?;
             let mut tc = t1.conn().await?;
             exec(&mut tc, "CREATE VIEW r_swap_down__lv_old AS SELECT 1 AS x").await?;
             request_rebuild(&mut c, "r_swap_down").await?;
@@ -2538,7 +2547,16 @@ fn reg_down_at_rebuild_swap_catches_up() {
             .await?;
             wait_ready_tolerant(&mut c, &mut eng, &["r_swap_down"], t_ready()).await?;
             let what = format!("{leg}: after t1 caught up");
-            verify_targets(&ctx, &mut eng, &db, &targets, &HashMap::new(), &specs, &what).await?;
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                &what,
+            )
+            .await?;
             eng.stop().await?;
         }
         Ok(())

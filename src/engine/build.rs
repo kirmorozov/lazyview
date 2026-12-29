@@ -3762,7 +3762,10 @@ pub(super) mod tests {
         let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
         let at = pos("binlog.000003", 42);
         let mut l = live(&p, false, Some(at.clone()));
-        assert!(l.dirty.is_empty(), "the round before the swap wrote the buffer");
+        assert!(
+            l.dirty.is_empty(),
+            "the round before the swap wrote the buffer"
+        );
         let now = Instant::now();
         seed_down_target(&mut l, "t1", 1, now, now, &at);
         let g = &l.lag["t1"];
