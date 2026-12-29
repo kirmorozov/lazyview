@@ -795,9 +795,13 @@ pub(crate) fn covered_by_pk(decls: &[IndexDecl], layout: &Layout) -> Vec<(String
 /// which the index-failure rule would then have to drop. Plain and FULLTEXT declarations, and the
 /// exact-key rule of [`covered_by_pk`], never come here.
 ///
-/// Cost: planning data only. With D declared columns, n visible columns and S proven positions in
-/// all, the check is O(D*n + S*D) comparisons, once per declaration pass of a view and target;
-/// nothing per row, binlog event or flush.
+/// Cost: with D declared columns, n visible columns and S proven positions in all, the check is
+/// O(D*n + S*D) comparisons and does no target I/O. It runs once per declaration validation at
+/// planning/build, start/resume, and each due index pass (including the periodic `RECHECK` pass).
+/// Flush-boundary folds are bounded by completed index-pass jobs. The failed-write collision caller
+/// at `src/engine/indexes.rs:1080` can also run during a flush, once per failed-target entry (and
+/// once for a lag retry's first failure), bounded by the plan-time target list. It is not called
+/// per binlog event or per row.
 fn unique_proven(view: &str, d: &IndexDecl, layout: &Layout) -> Result<()> {
     let shown: Vec<&crate::mv::MvCol> = layout.cols.iter().take(layout.n_visible).collect();
     let declared: Vec<usize> = d
@@ -810,19 +814,28 @@ fn unique_proven(view: &str, d: &IndexDecl, layout: &Layout) -> Result<()> {
     if sets().any(|set| set.iter().all(|p| declared.contains(p))) {
         return Ok(());
     }
-    let mut named: Vec<String> = Vec::new();
+    // Deduplicate the position sets before rendering any names. The query alternatives and the
+    // table key can describe the same set in different orders; identifier text must not decide
+    // whether two alternatives are the same proof.
+    let mut unique = std::collections::BTreeSet::new();
     for set in sets().filter(|set| set.iter().all(|&p| p < shown.len())) {
-        let set = format!(
-            "({})",
-            set.iter()
-                .map(|&p| format!("`{}`", shown[p].name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        if !named.contains(&set) {
-            named.push(set);
-        }
+        let mut numeric = set.clone();
+        numeric.sort_unstable();
+        numeric.dedup();
+        unique.insert(numeric);
     }
+    let named: Vec<String> = unique
+        .into_iter()
+        .map(|set| {
+            format!(
+                "({})",
+                set.iter()
+                    .map(|&p| format!("`{}`", shown[p].name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+        .collect();
     let why = if named.is_empty() {
         "the SELECT makes no set of its columns unique (one row per GROUP BY group, a SELECT \
          DISTINCT's whole output, or the key of the one table a plain SELECT reads, projected as \
@@ -858,6 +871,16 @@ fn unique_proven(view: &str, d: &IndexDecl, layout: &Layout) -> Result<()> {
 /// `srv` is the target's product answer (#332): the kind gate of the MySQL family reads the
 /// **product** ([`rules`]) and only the key budget and the naming rules the SQL [`Kind`], because the
 /// two products of one family answer `FULLTEXT` differently.
+///
+/// Cost (guard R3): validation is O(D*n + S*D) per declaration and has no target I/O. Planning and
+/// build callers validate once per plan/build. The engine's five direct sites are
+/// `src/engine/indexes.rs:414` (start/resume), `:450` (converged index-pass fold), `:481`
+/// (start/resume and converged fold), `:516` (start/resume and converged fold), and `:1080`
+/// (failed-write collision classification). The ordinary sites run at start/resume or when a
+/// completed index pass folds; `idx_service` is called once per flush, but that fold is bounded by
+/// completed target jobs, and periodic rechecks use `RECHECK`. Site `:1080` can run during a flush,
+/// once per failed-target entry (and once for a lag retry's first failure), bounded by the plan-time
+/// target list; none runs per binlog event.
 pub(crate) fn desired(
     view: &str,
     decls: &[IndexDecl],
@@ -3659,6 +3682,25 @@ mod tests {
             MYSQL,
         );
         assert_eq!(want, ["ft_note"], "{refused:?}");
+    }
+
+    /// The query proof and the declared key can contain the same numeric set in different orders.
+    /// Deduplicate those positions before rendering names: comparing the rendered strings would
+    /// incorrectly keep both orderings as different alternatives.
+    #[test]
+    fn unique_refusal_deduplicates_position_sets_before_rendering_names() {
+        let mut layout = key_layout(&trio(), &[0, 1], true);
+        layout.unique_proof = crate::analyze::QueryProof::new(vec![vec![0, 1]]);
+        layout.decl_pk = Some(DeclPk {
+            pos: vec![1, 0],
+            name: None,
+        });
+        let (want, refused) = verdicts(&[unique_decl("u_prefix", &["id"])], &layout, MYSQL);
+        assert!(want.is_empty(), "{want:?}");
+        assert_eq!(refused.len(), 1);
+        let reason = &refused[0].reason;
+        assert_eq!(reason.matches("(`id`, `shop`)").count(), 1, "{reason}");
+        assert!(!reason.contains("(`shop`, `id`)"), "{reason}");
     }
 
     /// No proof at all: every UNIQUE is refused, the reason says the SELECT makes no set unique, and
