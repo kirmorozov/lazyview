@@ -1040,8 +1040,7 @@ pub(super) mod tests {
             &ddl_end
         ));
         let mut slow = live(&p, false, None);
-        slow.behind
-            .insert("t1".to_string(), std::time::Instant::now());
+        slow.behind.insert("t1".to_string(), std::time::Instant::now());
         assert!(!holds_everything_before(&slot(Some(slow), None), |_| None, &ddl_end));
         let mut failed = slot(Some(live(&p, false, None)), None);
         failed.error = Some("down".to_string());
