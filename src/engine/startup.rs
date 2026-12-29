@@ -1,5 +1,5 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
-use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, ViewDirty};
+use crate::accumulate::{RebuildReason, RebuildReasons, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
@@ -867,6 +867,7 @@ impl Engine {
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
         let catchup_hooks = crate::engine::catchup::CatchupHooks::from_cfg(&cfg);
+        let fence_park = cfg.fence_park.clone();
         // The recheck grid's anchor, published with the clock it is anchored on: the two clock
         // reads below happen one after the other, so `idx_epoch` and the gauge are the same
         // instant for every purpose the grid has (`idx_next_due` rounds to it, and anyone reading
@@ -996,6 +997,7 @@ impl Engine {
             generation: 0,
             build_tx,
             build_rx: Some(build_rx),
+            fence_park,
             build_slots: Arc::new(tokio::sync::Semaphore::new(cfg_build_concurrency)),
             said: Default::default(),
             leader,
@@ -1020,6 +1022,7 @@ impl Engine {
             stats_tx,
             sup,
             lag_holders_logged: (0, 0, Instant::now()),
+            feed_blind: Vec::new(),
             lag_retries: Vec::new(),
             lag_claim_seq: 0,
             lag_tx,
@@ -2082,6 +2085,7 @@ impl Engine {
             live: None,
             next: None,
             error: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,
@@ -2261,7 +2265,13 @@ impl Engine {
         // so under the read split the position is read on the writer connection.
         self.read_barrier().await?;
         let mut seed_gap = Vec::new();
-        let mut cache = self.src.seed_cache(plan, &mut seed_gap).await?;
+        let mut cache = if plan.branches.is_some() {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+            // cache shared by differently shaped branch plans.
+            cascade::Cache::default()
+        } else {
+            self.src.seed_cache(plan, &mut seed_gap).await?
+        };
         cache.gap_until = Some(self.stream_role().current_position().await?);
         let rest: Vec<String> = targets
             .iter()
@@ -2322,16 +2332,14 @@ impl Engine {
         }
         self.save_idx_records(idx).await;
         let catalog_head = self.plan_head(idx, plan);
+        let mut dirty = ViewDirty::for_plan(plan);
+        dirty.cache = cache;
         self.slots[idx].live = Some(Version {
             plan: plan.clone(),
             layout,
             name,
             targets: resumed,
-            dirty: ViewDirty {
-                images: vec![KeySet::default(); plan.aliases.len()],
-                cache,
-                ..Default::default()
-            },
+            dirty,
             frozen: false,
             since: None,
             lag: BTreeMap::new(),

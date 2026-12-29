@@ -43,9 +43,22 @@ pub(super) fn unit_cols(plan: &ViewPlan, ai: usize) -> Option<Box<[u16]>> {
 /// view loses a change when the rows events of one table stop being applied to it.
 pub(super) fn plan_reads_table(plan: &ViewPlan, t: &TableRef) -> bool {
     plan.tables.contains(t)
+        || plan
+            .branches
+            .as_ref()
+            .is_some_and(|u| u.plans.iter().any(|p| plan_reads_table(p, t)))
         || plan.cascades.iter().any(|c| {
             (c.parent.schema.as_str(), c.parent.name.as_str()) == (t.0.as_str(), t.1.as_str())
         })
+}
+
+/// Iterate the routes of one table in their route-build order.
+///
+/// The slice comes from the `TableRef` entry of `Engine::routes`, so this is not a walk of the
+/// whole map. Both hot-path route scans use this helper; the two-size test below counts the work
+/// while views on other tables are present in the map.
+pub(super) fn route_scan(route: &[RouteT]) -> impl Iterator<Item = (usize, &RouteT)> + '_ {
+    route.iter().enumerate()
 }
 
 /// C-01 (#7): mark every version that reads `key` — live or building — for a whole-source
@@ -67,8 +80,19 @@ pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Posit
             )
         {
             if plan_reads_table(p, key) {
-                d.mark_rebuild(RebuildReason::UnreadableImage);
-                d.all = true;
+                if let Some(branches) = &p.branches {
+                    // An unreadable image invalidates only the branches that read this table.
+                    // Keep the debt in those branch buffers; never turn it into a synthetic
+                    // whole-UNION rebuild.
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        if plan_reads_table(bp, key) {
+                            d.branch_mut(b, bp.aliases.len()).all = true;
+                        }
+                    }
+                } else {
+                    d.mark_rebuild(RebuildReason::UnreadableImage);
+                    d.all = true;
+                }
                 v.get_or_insert_with(|| since.clone());
                 marked += 1;
             }
@@ -115,15 +139,42 @@ pub(super) fn answer_refusal(
 }
 
 impl Engine {
+    /// Rebuild the route maps after a plan or core-target change.
+    ///
+    /// Cost (guard R3), including the panic-halt call (once per caught panic, never per event):
+    /// let S be the slot count, P all plan/access-plan/column/cache/layout walks below, R emitted
+    /// route entries, U distinct table keys, E core entries, F refused ids, K lost-cache ids,
+    /// W waiting-cache ids, and N added/replaced ids.
+    /// The live vector pass is O(S), with at most one Arc clone per eligible live version
+    /// (`src/engine/routes.rs:145-155`); `Dedup::sync` walks that vector and the E core entries
+    /// (`src/exec.rs:578-725`), with its plan/access/refusal walks included in P. The route pass
+    /// is O(S) slots and at most two versions per slot (`src/engine/routes.rs:186-198`), then walks
+    /// aliases (207-212 and 228-250), whole-view tables (252-273), untraced cascades (276-294), and
+    /// mapped children (295-314). `NeedAcc` walks the referenced columns/masks
+    /// (`src/engine/stream.rs:40-113`), included in P, so this portion is O(P+R+U), not O(R) alone.
+    /// Each route clones schema/name strings and pushes a RouteT; routes/needs are HashMaps of
+    /// Vecs and are Arc-wrapped at lines 326-352. NeedAcc allocates unit vectors/boxes and optional
+    /// column masks (`src/engine/mod.rs:862-870`, `src/engine/stream.rs:40-59`). The refused-name
+    /// loop at lines 157-163 does one linear slot find per F id. `restore_lost_caches` does one
+    /// linear `idx_of` per K lost cache (`src/engine/routes.rs:369-386`;
+    /// `src/engine/startup.rs:1570-1572`), and `move_core_caches` does a linear slot find for each
+    /// W and N id plus cache-route walks (`src/engine/routes.rs:388-425`): O((F+K+W+N)*S). A
+    /// conservative total is O(S + P + R + U + E + (F+K+W+N)*S), with hash lookups average O(1),
+    /// plus cache-content walks included in P. Allocations are the live/stale/waiting vectors and
+    /// sets, Arc clones (refcount only), cloned TableRef/refused names, RouteT/NeedAcc vectors and
+    /// masks, and core TargetSpec/refusal allocations. This function issues no SQL itself.
     pub(super) fn rebuild_routes(&mut self) {
         // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
+        // A panicking view is omitted until an explicit rebuild clears the halt; otherwise its
+        // error row would keep receiving events and due jobs without a rebuild.
         let live: Vec<(u64, Arc<ViewPlan>)> = self
             .slots
             .iter()
-            .filter_map(|s| {
+            .enumerate()
+            .filter_map(|(i, s)| {
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen)
+                    .filter(|l| !l.frozen && l.plan.branches.is_none() && !self.panic_halted(i))
                     .map(|l| (s.def_id, l.plan.clone()))
             })
             .collect();
@@ -173,14 +224,127 @@ impl Engine {
             let versions = [
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen)
+                    .filter(|l| !l.frozen && !self.panic_halted(si))
                     .map(|l| (false, &l.plan)),
-                s.next.as_ref().map(|n| (true, &n.plan)),
+                s.next
+                    .as_ref()
+                    .filter(|_| !self.panic_halted(si))
+                    .map(|n| (true, &n.plan)),
             ];
             for (next, plan) in versions.into_iter().flatten() {
-                let on_core = !next
+                let on_core = plan.branches.is_none()
+                    && !next
                     && self.dedup.plan_matches(s.def_id, plan)
                     && !self.dedup.is_refused(s.def_id);
+                if let Some(branches) = &plan.branches {
+                    // A UNION ALL has one route per (branch, alias), not one route per view.
+                    // The route kind carries the branch so feed_rows can select both the branch
+                    // plan and its nested dirty buffer. A table read by two branches therefore
+                    // produces two constant-time feeds and no whole-view fan-out.
+                    // A branch keeps no hop answers (`lookback::hop_uses`), so none of its
+                    // routes marks a chain table (`RouteT::hops`).
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        match &bp.mode {
+                            Mode::Spj | Mode::Grouped => {
+                                for (ai, a) in bp.aliases.iter().enumerate() {
+                                    let t = (a.table.schema.clone(), a.table.name.clone());
+                                    routes.entry(t.clone()).or_default().push(RouteT {
+                                        slot: si,
+                                        next,
+                                        kind: RouteKind::UnionAlias(b, ai),
+                                        hops: false,
+                                    });
+                                    let nd = needs.entry(t).or_default();
+                                    nd.read_alias(bp, ai);
+                                    nd.omits(
+                                        &a.table.columns,
+                                        self.image_layouts,
+                                        self.refused_layout,
+                                    );
+                                    nd.units.push(unit_cols(bp, ai));
+                                }
+                            }
+                            Mode::Global => {
+                                for (ai, a) in bp.aliases.iter().enumerate() {
+                                    let t = (a.table.schema.clone(), a.table.name.clone());
+                                    routes.entry(t.clone()).or_default().push(RouteT {
+                                        slot: si,
+                                        next,
+                                        kind: RouteKind::UnionGlobal(b, ai),
+                                        hops: false,
+                                    });
+                                    let nd = needs.entry(t).or_default();
+                                    nd.read_alias(bp, ai);
+                                    nd.omits(
+                                        &a.table.columns,
+                                        self.image_layouts,
+                                        self.refused_layout,
+                                    );
+                                    nd.units.push(None);
+                                }
+                            }
+                            Mode::Full(_) => {
+                                for (ti, t) in bp.tables.iter().enumerate() {
+                                    let nd = needs.entry(t.clone()).or_default();
+                                    let kind = match bp.table_columns.get(ti) {
+                                        Some(Some(m)) => {
+                                            nd.read_mask(m);
+                                            RouteKind::UnionFull(b, ti)
+                                        }
+                                        _ => RouteKind::UnionFull(b, ti),
+                                    };
+                                    routes.entry(t.clone()).or_default().push(RouteT {
+                                        slot: si,
+                                        next,
+                                        kind,
+                                        hops: false,
+                                    });
+                                    nd.units.push(None);
+                                }
+                            }
+                        }
+                        // A cascade never uses RouteKind::Any for a UNION branch. The route
+                        // carries both coordinates, so an unreadable parent or child image can
+                        // only make this branch owe a branch-local refresh; it can never ask the
+                        // synthetic plan for a whole-UNION rebuild.
+                        for (ci, c) in bp.cascades.iter().enumerate() {
+                            if !c.traced {
+                                let parent = (c.parent.schema.clone(), c.parent.name.clone());
+                                let nd = needs.entry(parent.clone()).or_default();
+                                nd.read_shape(&c.parent.columns);
+                                nd.omits(
+                                    &c.parent.columns,
+                                    self.image_layouts,
+                                    self.refused_layout,
+                                );
+                                nd.units.push(None);
+                                routes.entry(parent).or_default().push(RouteT {
+                                    slot: si,
+                                    next,
+                                    kind: RouteKind::UnionCascade(b, ci),
+                                    hops: false,
+                                });
+                            }
+                            if c.map.is_some() {
+                                let nd = needs.entry(c.child.clone()).or_default();
+                                nd.read_shape(&c.child_table.columns);
+                                nd.omits(
+                                    &c.child_table.columns,
+                                    self.image_layouts,
+                                    self.refused_layout,
+                                );
+                                nd.units.push(None);
+                                routes.entry(c.child.clone()).or_default().push(RouteT {
+                                    slot: si,
+                                    next,
+                                    kind: RouteKind::UnionMapChild(b, ci),
+                                    hops: false,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if on_core {
                     // A live version on the core: its rows go to the core's consumer, not to a
                     // `RouteT` fan-out (a refused plan keeps its routes, draining entry or not).
@@ -196,7 +360,10 @@ impl Engine {
                     }
                     continue;
                 }
-                if !next && !self.dedup.is_refused(s.def_id) && self.dedup.entry(s.def_id).is_some()
+                if !next
+                    && !self.panic_halted(si)
+                    && !self.dedup.is_refused(s.def_id)
+                    && self.dedup.entry(s.def_id).is_some()
                 {
                     // The executor takes the rows while the core still runs the old plan (a
                     // re-plan waits for the queue to drain): the version's cascade cache went
@@ -305,7 +472,13 @@ impl Engine {
         }
         for si in stolen_cache {
             if let Some(l) = self.slots[si].live.as_mut().filter(|l| !l.frozen) {
-                l.dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
+                if let Some(branches) = &l.plan.branches {
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        l.dirty.branch_mut(b, bp.aliases.len()).all = true;
+                    }
+                } else {
+                    l.dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
+                }
                 if l.since.is_none() {
                     let b = self.boundary.to_position();
                     l.since = Some(b);
@@ -559,7 +732,7 @@ impl Engine {
             // replay the DDL into a plan read from the newer catalog and force a whole-view build.
             let durable_at = self.boundary.to_position();
             self.persist_needed = true;
-            self.flush().await?;
+            on_heap(|| self.flush()).await?;
             self.persist_position(true).await?;
             for id in swapped {
                 let Some(name) = self
@@ -686,5 +859,56 @@ pub(super) mod tests {
         assert!(!absent_exactly([2].into_iter(), &mask));
         assert!(!absent_exactly([1, 2, 3, 4].into_iter(), &mask));
         assert!(!absent_exactly(std::iter::empty(), &mask));
+    }
+
+    /// The hot paths receive the `TableRef` entry, not the whole route map. Count the actual
+    /// `route_scan` iteration at two sizes while other tables' views are present: neither the
+    /// per-row feed scan nor the non-row `Any` scan may grow with those unrelated views.
+    #[test]
+    fn per_table_route_scan_work_is_independent_of_other_views() {
+        let target: TableRef = ("db".to_string(), "items".to_string());
+        let target_routes = vec![
+            RouteT {
+                slot: 0,
+                next: false,
+                kind: RouteKind::Any,
+                hops: false,
+            },
+            RouteT {
+                slot: 1,
+                next: false,
+                kind: RouteKind::Any,
+                hops: false,
+            },
+        ];
+        let mut counts = Vec::new();
+        for other_views in [10usize, 100] {
+            let mut routes: HashMap<TableRef, Arc<Vec<RouteT>>> = HashMap::new();
+            routes.insert(target.clone(), Arc::new(target_routes.clone()));
+            for i in 0..other_views {
+                let table = ("db".to_string(), format!("other_{i}"));
+                routes.insert(
+                    table,
+                    Arc::new(vec![RouteT {
+                        slot: i + 2,
+                        next: false,
+                        kind: RouteKind::Any,
+                        hops: false,
+                    }]),
+                );
+            }
+            let selected = routes.get(&target).expect("the row's table has routes");
+            let all = route_scan(selected.as_slice()).count();
+            let any = route_scan(selected.as_slice())
+                .filter(|(_, r)| r.kind == RouteKind::Any)
+                .count();
+            counts.push((all, any));
+            assert_eq!(
+                routes.values().map(|r| r.len()).sum::<usize>(),
+                other_views + 2,
+                "the unrelated views really are in the map"
+            );
+        }
+        assert_eq!(counts, vec![(2, 2), (2, 2)]);
     }
 }

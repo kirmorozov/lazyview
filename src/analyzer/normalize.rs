@@ -23,7 +23,8 @@ use super::ast::{
     and_all, binary, call, compared, conjuncts, count_rows, exprs_of, factor_alias, factors,
     for_each_expr_mut, function_name, has_column_ref, has_subquery, join_constraint,
     join_constraint_mut, join_kind, kind_at, nested, null_without_row, number, qcol, qident,
-    table_factor, JoinKind,
+    table_factor, visit_expressions_mut_with_argument_kinds, visit_expressions_with_argument_kinds,
+    JoinKind,
 };
 use super::build::{star_with_using, Builder, Res, Resolver};
 use super::ir::{Block, Item, Origin, Rel, Semi, SemiTable, Source};
@@ -396,7 +397,7 @@ fn resolve_aliases_for(
         }
     }
     if let Some(h) = &mut b.select.having {
-        let _ = visit_expressions_mut(h, |x: &mut Expr| {
+        let _ = visit_expressions_mut_with_argument_kinds(h, r.family, |x: &mut Expr| {
             if let Expr::Identifier(id) = &*x {
                 if r.resolve(x) == Res::Unknown {
                     if let Some(n) = having_alias(id) {
@@ -419,7 +420,7 @@ fn rewrite_expr(
     subst: &HashMap<(usize, usize), Expr>,
 ) -> Result<()> {
     let mut err = None;
-    let _ = visit_expressions_mut(e, |x: &mut Expr| {
+    let _ = visit_expressions_mut_with_argument_kinds(e, r.family, |x: &mut Expr| {
         if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             match r.resolve(x) {
                 Res::Col(i, c) => {
@@ -891,7 +892,7 @@ fn merge_up(b: &mut Block) -> Result<()> {
     let (mut to_where, mut to_having) = (Vec::new(), Vec::new());
     for c in b.select.selection.take().iter().flat_map(conjuncts) {
         let mut over_keys = true;
-        let _ = visit_expressions(&c, |x: &Expr| {
+        let _ = visit_expressions_with_argument_kinds(&c, r.family, |x: &Expr| {
             if let Res::Col(_, col) = r.resolve(x) {
                 over_keys &= is_key[col];
             }
@@ -961,7 +962,7 @@ fn simple_aggregate(inner: &Block) -> bool {
 /// Whether an expression reads an aggregate output of the derived item at index `d`.
 fn pull_up_refs_agg(e: &Expr, r: &Resolver, d: usize, out_agg: &[bool]) -> bool {
     let mut agg = false;
-    let _ = visit_expressions(e, |x: &Expr| {
+    let _ = visit_expressions_with_argument_kinds(e, r.family, |x: &Expr| {
         if let Res::Col(i, c) = r.resolve(x) {
             agg |= i == d && out_agg[c];
         }
@@ -1130,7 +1131,7 @@ fn pull_up_having(b: &mut Block, r: &Resolver, d: usize, out_agg: &[bool]) {
     let mut extra_keys: Vec<Expr> = Vec::new();
     let mut seen = HashSet::new();
     for e in b.outputs.iter().map(|o| &o.expr).chain(having.iter()) {
-        let _ = visit_expressions(e, |x: &Expr| {
+        let _ = visit_expressions_with_argument_kinds(e, r.family, |x: &Expr| {
             if let Res::Col(i, c) = r.resolve(x) {
                 if i != d {
                     let it = &b.items[i];
@@ -1229,7 +1230,7 @@ fn pull_up(b: &mut Block) -> Result<()> {
     // server knows the rule) a column the grouped key determines.
     let refs_ok = |e: &Expr| {
         let mut ok = true;
-        let _ = visit_expressions(e, |x: &Expr| {
+        let _ = visit_expressions_with_argument_kinds(e, r.family, |x: &Expr| {
             if let Res::Col(i, c) = r.resolve(x) {
                 ok &= i != d || out_key[c] || out_agg[c] || out_determined[c];
             }
@@ -1426,7 +1427,7 @@ type ScalarJoin = std::result::Result<(Expr, Join, Item), Option<String>>;
 /// of outer columns it reads, and whether anything resolves in neither scope.
 fn scalar_scan(e: &Expr, inner: &Resolver, outer: &Resolver) -> (Vec<usize>, usize, bool) {
     let (mut inner_refs, mut outer_refs, mut unknown) = (Vec::new(), 0usize, false);
-    let _ = visit_expressions(e, |x: &Expr| {
+    let _ = visit_expressions_with_argument_kinds(e, inner.family, |x: &Expr| {
         if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
             match inner.resolve(x) {
                 Res::Col(_, c) => inner_refs.push(c),
@@ -1493,7 +1494,7 @@ fn scalar(
     if aggregated(&sb) && !windowed(&sb) && !sb.limit {
         let inner = Resolver::new(&sb);
         let mut correlated = false;
-        let _ = visit_expressions(&sb.select, |x: &Expr| {
+        let _ = visit_expressions_with_argument_kinds(&sb.select, inner.family, |x: &Expr| {
             if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
                 && inner.resolve(x) == Res::Unknown
                 && matches!(outer.resolve(x), Res::Col(..))
@@ -1547,7 +1548,7 @@ fn scalar(
     taken.insert(alias.to_lowercase());
     // Qualify the inner columns with the alias; outer references stay as written.
     let localize = |mut e: Expr| {
-        let _ = visit_expressions_mut(&mut e, |x: &mut Expr| {
+        let _ = visit_expressions_mut_with_argument_kinds(&mut e, inner.family, |x: &mut Expr| {
             if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
                 if let Res::Col(_, c) = inner.resolve(x) {
                     *x = qcol(&alias, &qident(&info.columns[c].name));
@@ -1904,7 +1905,7 @@ fn semi_expand_virtual(
         .chain(where_.iter_mut())
         .chain(proj.iter_mut())
     {
-        let _ = visit_expressions_mut(e, |x: &mut Expr| {
+        let _ = visit_expressions_mut_with_argument_kinds(e, inner.family, |x: &mut Expr| {
             if let Res::Col(i, col) = inner.resolve(x) {
                 let t = &tables[i];
                 if t.info.columns[col]
@@ -1949,7 +1950,7 @@ fn semi_localize(
     let mut referenced: Vec<Vec<bool>> = tables.iter().map(|t| t.referenced.clone()).collect();
     let mut localize =
         |e: &mut Expr, outer_exprs: &mut Vec<Expr>, referenced: &mut Vec<Vec<bool>>| {
-            let _ = visit_expressions_mut(e, |x: &mut Expr| {
+            let _ = visit_expressions_mut_with_argument_kinds(e, inner.family, |x: &mut Expr| {
                 if matches!(x, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
                     && placeholder_index(x).is_none()
                 {

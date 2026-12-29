@@ -351,6 +351,9 @@ impl WholeReason {
 /// PostgreSQL target walks its units by keyset pagination
 /// ([`crate::target::postgres::TargetUnitsPg`]) like any other target.
 pub(crate) fn whole_read_reason(plan: &ViewPlan, layout: &Layout) -> Option<WholeReason> {
+    if plan.branches.is_some() || plan.branch.is_some() {
+        return Some(WholeReason::NotIncremental);
+    }
     if !plan.is_incremental() {
         return Some(WholeReason::NotIncremental);
     }
@@ -670,7 +673,7 @@ impl Engine {
                             continue;
                         }
                         match self
-                            .apply_target(t, table, layout, Some(&chunk), &new)
+                            .apply_target(t, table, layout, plan, Some(&chunk), &new)
                             .await
                         {
                             Ok(a) => work.rows.applied(&a),
@@ -708,7 +711,7 @@ impl Engine {
                             sweep.max_chunk_rows = sweep.max_chunk_rows.max(rows.len() as u64);
                             let new = mv::prepare(layout, rows);
                             match self
-                                .apply_target(&target, table, layout, Some(&chunk), &new)
+                                .apply_target(&target, table, layout, plan, Some(&chunk), &new)
                                 .await
                             {
                                 Ok(a) => work.rows.applied(&a),
@@ -721,7 +724,7 @@ impl Engine {
                     if !gone.is_empty() {
                         let del = mv::keys_chunk(&gone);
                         match self
-                            .apply_target(&target, table, layout, Some(&del), &empty)
+                            .apply_target(&target, table, layout, plan, Some(&del), &empty)
                             .await
                         {
                             Ok(a) => {

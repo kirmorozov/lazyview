@@ -40,9 +40,10 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use common::pg;
+use common::pgsrc::load_table;
 use lazyview::analyze::{parse_definition, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
-use lazyview::catalog::{Column, TableInfo};
+use lazyview::catalog::TableInfo;
 use lazyview::dialect;
 use tokio_postgres::{Client, Row};
 
@@ -90,126 +91,6 @@ async fn setup_session(pg: &Client) -> Result<()> {
         anyhow::ensure!(got == want, "{name} is {got:?}, the read expects {want:?}");
     }
     Ok(())
-}
-
-/// The `(data_type, column_type)` pair `crate::pgsrc::catalog`'s `catalog_types` answers for a
-/// `format_type` text — the target's type map read backwards, in the rows these fixtures use, with
-/// the map's own folds (`boolean` answers the map's `tinyint(1)` row, TIME its `text` row, the
-/// JSONs their `json` row). The one thing this copy does differently is its default: the real map
-/// folds every type it does not know to `text` (a source column of a type nobody mapped must stay
-/// visible), and here an unmapped type is a fixture this suite does not know, so it fails instead
-/// of quietly planning a column on a guessed kind.
-fn catalog_types(pg_type: &str) -> Result<(String, String)> {
-    let t = pg_type.trim().to_ascii_lowercase();
-    let paren = match (t.find('('), t.rfind(')')) {
-        (Some(o), Some(c)) if c > o => t[o..=c].to_string(),
-        _ => String::new(),
-    };
-    let base = t.split('(').next().unwrap_or(t.as_str()).trim();
-    let plain = |my: &str| Ok((my.to_string(), format!("{my}{paren}")));
-    if base.starts_with("timestamp") {
-        return if t.ends_with("with time zone") {
-            plain("timestamp")
-        } else {
-            plain("datetime")
-        };
-    }
-    if base.starts_with("time") {
-        return plain("time");
-    }
-    match base {
-        "smallint" => plain("smallint"),
-        "integer" => plain("integer"),
-        "bigint" => plain("bigint"),
-        "boolean" => Ok(("tinyint".into(), "tinyint(1)".into())),
-        "numeric" | "decimal" => plain("decimal"),
-        "real" => Ok(("float".into(), "float".into())),
-        "double precision" => Ok(("double".into(), "double".into())),
-        "date" => plain("date"),
-        "bytea" => Ok(("varbinary".into(), "varbinary".into())),
-        "json" | "jsonb" => Ok(("json".into(), "json".into())),
-        "character varying" => plain("varchar"),
-        "character" => plain("char"),
-        // What the real map folds to `text`, spelled out for the columns these fixtures have.
-        "text" | "uuid" => Ok(("text".into(), "text".into())),
-        other => bail!("the suite's catalog map has no row for {other:?}"),
-    }
-}
-
-/// One table as the loader reads it: `pg_catalog.pg_attribute` for the columns (name, the
-/// `format_type` text, NOT NULL) and `pg_catalog.pg_index` for the primary key. Every cell is asked
-/// for as the exact type the catalog column has: a catalog read that guesses reads a wrong catalog,
-/// and a wrong catalog plans a wrong view.
-async fn load_table(pg: &Client, schema: &str, name: &str) -> Result<TableInfo> {
-    let rows = pg
-        .query(
-            "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)::text, \
-                    a.attnotnull \
-               FROM pg_catalog.pg_attribute a \
-               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-              WHERE n.nspname::text = $1 AND c.relname::text = $2 \
-                AND a.attnum > 0 AND NOT a.attisdropped \
-              ORDER BY a.attnum",
-            &[&schema, &name],
-        )
-        .await
-        .with_context(|| format!("pg_attribute of {schema}.{name}"))?;
-    let mut columns = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let att: Option<String> = r.try_get(0)?;
-        let ty: Option<String> = r.try_get(1)?;
-        let not_null: Option<bool> = r.try_get(2)?;
-        let (att, ty, not_null) = match (att, ty, not_null) {
-            (Some(n), Some(t), Some(nn)) => (n, t, nn),
-            _ => bail!("{schema}.{name}: a pg_attribute row came back NULL"),
-        };
-        let (data_type, column_type) = catalog_types(&ty)?;
-        // The constructor of `src/analyzer/tests_rename.rs`, the crate's idiom for a column built by
-        // hand: `false` is the source-capability argument, and it feeds only the write-side `?`
-        // rendering — a build read reads, it binds nothing. `nullable` is the loader's own fold of
-        // `attnotnull`, the same one `columns_from_pg_rows` makes.
-        let mut col = Column::new(&att, &data_type, &column_type, None, None, None, false);
-        col.nullable = !not_null;
-        columns.push(col);
-    }
-    anyhow::ensure!(!columns.is_empty(), "{schema}.{name} has no columns");
-    let pk_rows = pg
-        .query(
-            "SELECT a.attname::text \
-               FROM pg_catalog.pg_index i \
-               JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid \
-               JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace \
-               JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid \
-                 AND a.attnum = ANY(i.indkey) \
-              WHERE n.nspname::text = $1 AND tc.relname::text = $2 AND i.indisprimary \
-              ORDER BY array_position(i.indkey, a.attnum)",
-            &[&schema, &name],
-        )
-        .await
-        .with_context(|| format!("pg_index of {schema}.{name}"))?;
-    let mut pk = Vec::with_capacity(pk_rows.len());
-    for r in &pk_rows {
-        let col: Option<String> = r.try_get(0)?;
-        pk.push(
-            columns
-                .iter()
-                .position(|c| Some(&c.name) == col.as_ref())
-                .with_context(|| {
-                    format!("{schema}.{name}: a primary key column outside pg_attribute")
-                })?,
-        );
-    }
-    Ok(TableInfo {
-        schema: schema.into(),
-        name: name.into(),
-        columns,
-        pk,
-        unique_keys: vec![],
-        cascades: vec![],
-        is_view: false,
-        view_bases: vec![],
-    })
 }
 
 /// The plan the analyzer makes of `def` over `cat` (every table `referenced_tables` names) and the

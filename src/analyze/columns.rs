@@ -390,6 +390,7 @@ pub(crate) fn virtual_expansion(
     fn size(
         t: &TableInfo,
         c: usize,
+        family: Family,
         memo: &mut HashMap<usize, Option<usize>>,
         depth: usize,
     ) -> Option<usize> {
@@ -403,29 +404,33 @@ pub(crate) fn virtual_expansion(
             parse_sql(&g.expr, |p| p.parse_expr()).and_then(|e| {
                 let mut n = 0usize;
                 let mut ok = true;
-                let _ = visit_expressions(&e, |x: &Expr| {
-                    let name = match x {
-                        Expr::Identifier(i) => Some(ident_name(i)),
-                        Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
-                        _ => None,
-                    };
-                    if let Some(i) = name.and_then(|n| t.col_index(&n)) {
-                        let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                        match nested.then(|| size(t, i, memo, depth + 1)) {
-                            Some(Some(k)) => n = n.saturating_add(k),
-                            Some(None) => ok = false,
-                            None => n = n.saturating_add(1),
+                let _ = crate::analyzer::visit_expressions_with_argument_kinds(
+                    &e,
+                    family,
+                    |x: &Expr| {
+                        let name = match x {
+                            Expr::Identifier(i) => Some(ident_name(i)),
+                            Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
+                            _ => None,
+                        };
+                        if let Some(i) = name.and_then(|n| t.col_index(&n)) {
+                            let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
+                            match nested.then(|| size(t, i, family, memo, depth + 1)) {
+                                Some(Some(k)) => n = n.saturating_add(k),
+                                Some(None) => ok = false,
+                                None => n = n.saturating_add(1),
+                            }
                         }
-                    }
-                    ControlFlow::<()>::Continue(())
-                });
+                        ControlFlow::<()>::Continue(())
+                    },
+                );
                 ok.then_some(n)
             })
         };
         memo.insert(c, n);
         n
     }
-    if let Some(n) = size(t, c, &mut HashMap::new(), 0) {
+    if let Some(n) = size(t, c, family, &mut HashMap::new(), 0) {
         if n > VIRTUAL_BUDGET {
             return Err(format!(
                 "VIRTUAL generated column `{}`.`{}` expands to {n} base-column references (budget {VIRTUAL_BUDGET}): its nested VIRTUAL columns are copied per reference",
@@ -460,28 +465,32 @@ pub(crate) fn virtual_expansion(
             )
         })?;
         let mut failed = None;
-        let _ = visit_expressions_mut(&mut e, |x: &mut Expr| {
-            let name = match &*x {
-                Expr::Identifier(i) => Some(ident_name(i)),
-                Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
-                _ => None,
-            };
-            if let Some(i) = name.and_then(|n| t.col_index(&n)) {
-                let nested_virtual = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                *x = if nested_virtual {
-                    match expand(alias, t, i, family, depth + 1) {
-                        Ok(v) => v,
-                        Err(r) => {
-                            failed.get_or_insert(r);
-                            return ControlFlow::Break(());
-                        }
-                    }
-                } else {
-                    Expr::CompoundIdentifier(vec![qident(alias), qident(&t.columns[i].name)])
+        let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+            &mut e,
+            family,
+            |x: &mut Expr| {
+                let name = match &*x {
+                    Expr::Identifier(i) => Some(ident_name(i)),
+                    Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
+                    _ => None,
                 };
-            }
-            ControlFlow::Continue(())
-        });
+                if let Some(i) = name.and_then(|n| t.col_index(&n)) {
+                    let nested_virtual = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
+                    *x = if nested_virtual {
+                        match expand(alias, t, i, family, depth + 1) {
+                            Ok(v) => v,
+                            Err(r) => {
+                                failed.get_or_insert(r);
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    } else {
+                        Expr::CompoundIdentifier(vec![qident(alias), qident(&t.columns[i].name)])
+                    };
+                }
+                ControlFlow::Continue(())
+            },
+        );
         if let Some(r) = failed {
             return Err(r);
         }
@@ -490,12 +499,16 @@ pub(crate) fn virtual_expansion(
             _ => Expr::Nested(Box::new(e)),
         };
         let place = value_place();
-        let _ = visit_expressions_mut(&mut converted, |x: &mut Expr| {
-            if *x == place {
-                *x = value.clone();
-            }
-            ControlFlow::<()>::Continue(())
-        });
+        let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+            &mut converted,
+            family,
+            |x: &mut Expr| {
+                if *x == place {
+                    *x = value.clone();
+                }
+                ControlFlow::<()>::Continue(())
+            },
+        );
         Ok(Expr::Nested(Box::new(converted)))
     }
     expand(alias, t, c, family, 0)
@@ -573,10 +586,15 @@ pub(crate) fn inline_virtual_columns(
         }
         ControlFlow::<()>::Continue(())
     };
-    let _ = visit_expressions_mut(select, &mut replace);
+    let _ =
+        crate::analyzer::visit_expressions_mut_with_argument_kinds(select, family, &mut replace);
     if let Some(OrderByKind::Expressions(es)) = order_by.map(|o| &mut o.kind) {
         for e in es.iter_mut().filter(|e| !has_subquery(&e.expr)) {
-            let _ = visit_expressions_mut(&mut e.expr, &mut replace);
+            let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+                &mut e.expr,
+                family,
+                &mut replace,
+            );
         }
     }
     if failed.is_some() {
@@ -595,18 +613,22 @@ pub(crate) fn inline_virtual_columns(
 /// `db.t.col` -> `t`.`col` for columns of the FROM clause: lookups replace a table by derived
 /// rows, which can only be referenced through the alias.
 pub(crate) fn strip_column_schemas(select: &mut Select, scope: &Scope) {
-    let _ = visit_expressions_mut(select, |e: &mut Expr| {
-        let resolved = match &*e {
-            Expr::CompoundIdentifier(parts) if parts.len() == 3 => {
-                scope.resolve(e).map(|(a, _)| (a, parts[2].clone()))
+    let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+        select,
+        scope.family,
+        |e: &mut Expr| {
+            let resolved = match &*e {
+                Expr::CompoundIdentifier(parts) if parts.len() == 3 => {
+                    scope.resolve(e).map(|(a, _)| (a, parts[2].clone()))
+                }
+                _ => None,
+            };
+            if let Some((a, col)) = resolved {
+                *e = Expr::CompoundIdentifier(vec![qident(&scope.aliases[a].0), col]);
             }
-            _ => None,
-        };
-        if let Some((a, col)) = resolved {
-            *e = Expr::CompoundIdentifier(vec![qident(&scope.aliases[a].0), col]);
-        }
-        ControlFlow::<()>::Continue(())
-    });
+            ControlFlow::<()>::Continue(())
+        },
+    );
 }
 
 /// Statement for full rebuilds: the SELECT as written, with the view's column list applied by a
