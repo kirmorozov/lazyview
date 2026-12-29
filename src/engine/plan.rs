@@ -44,12 +44,39 @@ pub(super) fn columns_changed<'a, R: accumulate::FeedRow<'a>>(
 
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
 /// row.
+///
+/// Cost (guard R3): for an ordinary plan, P_partial counts the units and partial entries inspected
+/// and W is the per-IntSet len/bytes bound (at least one; default backend O(1), roaring walks its
+/// high-key partitions), so this is O(P_partial*W), with the global flag and mode check O(1).
+/// For a synthetic UNION plan, N_union counts the analyzer branch plans and their alias/image
+/// entries visited recursively: each branch reads
+/// its running `pending_count` in O(1) in release and missing dirty buffers are skipped, so this is
+/// O(N_union), with no key walk, allocation or SQL. Debug assertions may additionally recount dirty
+/// vectors and branch buffers recursively, bounded by their entries and IntSet partitions rather
+/// than by individual keys. UNION branch handling is pre-existing on main, unchanged by #1070.
 pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
+    if let Some(branches) = &plan.branches {
+        return d.pending_for_branches(&branches.plans);
+    }
     (d.units.len() + d.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
         + u64::from(d.all && matches!(plan.mode, Mode::Global))
 }
 
 pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
+    if let Some(branches) = &plan.branches {
+        let detail = branches
+            .plans
+            .iter()
+            .map(|p| match &p.mode {
+                Mode::Spj => "spj".to_string(),
+                Mode::Grouped => "grouped".to_string(),
+                Mode::Global => "global".to_string(),
+                Mode::Full(reason) => format!("full({reason})"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return ("incremental", Some(format!("union all: {detail}")));
+    }
     match &plan.mode {
         Mode::Spj => ("incremental", Some("spj".into())),
         Mode::Grouped => ("incremental", Some("grouped".into())),
@@ -159,9 +186,10 @@ impl Engine {
     /// nested metadata bytes), C (distinct calls and name bytes), R (routine rows and schema/name
     /// bytes), V (view-base entries and name/text bytes), Q (cascade-parent entries and name/text
     /// bytes), Z (distinct dependency names), E (retired-name entries inspected), M (reason
-    /// strings), P (plan/access/cascade entries and name/text bytes), Y (rendered
-    /// plan/access/catalog/server-error text and cloned plan-metadata bytes), and D
-    /// (default-collation entries and strings). Parsing is O(A). Target validation is O(T log G)
+    /// strings), P (top-level plan/access/cascade entries and name/text bytes), N_union (UNION
+    /// branch plans visited recursively), P_union (their plan/access/cascade entries and name/text
+    /// bytes), Y (rendered plan/access/catalog/server-error text and cloned plan-metadata bytes),
+    /// and D (default-collation entries and strings). Parsing is O(A). Target validation is O(T log G)
     /// BTreeMap lookups plus name-byte comparisons and stops at the first unknown target. The
     /// parsed-table loop's chained-view slot/target scans are O(B*(S+T)) worst-case, with early
     /// errors; its HashMap lookups are average O(1) plus key hashing. Each `table_info` call
@@ -180,11 +208,15 @@ impl Engine {
     /// allocations are O(Z+P), and cycles stop with an error. `infos.clone` is O(B) entries/text
     /// plus Arc refcounts. `plan_bounded` clones O(A), starts one planner thread with its
     /// configured 8 MiB stack and allocates its name/channel state, and
-    /// `analyze::plan`/`refuse_for_source` allocate in proportion to A, B, P and Y and walk the resulting
+    /// `analyze::plan_engine`/`refuse_for_source` allocate in proportion to A, B, P and Y and walk the resulting
     /// plan/access entries and O(Y) text; the planner itself issues no SQL. A timeout returns to
     /// the caller but does not join the thread, so that bounded work can continue asynchronously;
-    /// it is still one thread per call, never per row/event. Final cascade reason/mapped vectors
-    /// walk O(P), sort/dedup the M reason strings in O(M log M) plus string-byte comparisons, and
+    /// it is still one thread per call, never per row/event. For a synthetic UNION plan,
+    /// `plan_engine` and `refuse_for_source` recursively visit N_union branch plans; P_union counts
+    /// their plan/access/cascade entries and name/text bytes, so branch planning/refusal work is
+    /// O(A + P + P_union + N_union + Y), with branch-prefix/text allocations included in Y. Final
+    /// cascade reason/mapped vectors walk O(P), sort/dedup the M reason strings in O(M log M) plus
+    /// string-byte comparisons, and
     /// allocate their Strings/Vecs in proportion to M and their bytes.
     /// Parse/schema/target/self-name/catalog errors, `WaitingFor`, reserved/stored calls, cycles
     /// and source refusals return early; queue entries already present or over the depth cap are
@@ -479,7 +511,7 @@ impl Engine {
                 if let Some(d) = delay {
                     std::thread::sleep(d);
                 }
-                let _ = tx.send(analyze::plan(&parsed, &schema, &infos));
+                let _ = tx.send(analyze::plan_engine(&parsed, &schema, &infos));
             })
             .context("starting the planner thread")?;
         self.metrics.beat();
@@ -509,6 +541,12 @@ impl Engine {
     /// #7): the reader maps an image of any logged width by name and the planner inlines the
     /// VIRTUAL column to its exact declared form, so such a plan is maintained like any other.
     pub(super) fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
+        if let Some(branches) = &plan.branches {
+            for branch in &branches.plans {
+                self.refuse_for_source(branch)?;
+            }
+            return Ok(());
+        }
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
         }
@@ -765,6 +803,31 @@ impl Engine {
             RouteKind::Cascade(c) => Some(plan.cascades[c].parent.columns.len()),
             RouteKind::MapChild(c) => Some(plan.cascades[c].child_table.columns.len()),
             RouteKind::All(ti) => plan.table_columns[ti].as_ref().map(Vec::len),
+            RouteKind::UnionAlias(b, a) | RouteKind::UnionGlobal(b, a) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.aliases.get(a))
+                .map(|a| a.table.columns.len()),
+            RouteKind::UnionFull(b, ti) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.table_columns.get(ti))
+                .and_then(|c| c.as_ref())
+                .map(Vec::len),
+            RouteKind::UnionCascade(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.parent.columns.len()),
+            RouteKind::UnionMapChild(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.child_table.columns.len()),
             RouteKind::Any => None,
         };
         let mismatch =
@@ -1026,6 +1089,67 @@ pub(super) mod tests {
             &base(1, 2),
             &[false, false, true, false]
         ));
+    }
+
+    #[test]
+    fn union_pending_counts_are_independent_at_two_sizes() {
+        use crate::accumulate::dirty_work;
+        use crate::catalog::test_catalog::linked_catalog;
+        use crate::datum::Datum;
+        use std::hint::black_box;
+
+        const BRANCHES: usize = 2;
+        for size in [1_000usize, 10_000] {
+            let sql = format!(
+                "CREATE VIEW v AS {}",
+                (0..BRANCHES)
+                    .map(|i| format!("SELECT id FROM items WHERE id > {i}"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            );
+            let def = crate::analyze::parse_definition(&sql).unwrap();
+            let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
+            assert!(plan.branches.is_some(), "{sql}");
+            let mut dirty = ViewDirty::for_plan(&plan);
+            dirty_work::take();
+            for b in 0..BRANCHES {
+                for k in 0..size / BRANCHES {
+                    dirty
+                        .branch_mut(b, 0)
+                        .mark(vec![Datum::Int(k as i64)].into());
+                }
+            }
+            assert_eq!(
+                dirty_work::take(),
+                size as u64,
+                "one visited key per inserted pending id at {size}"
+            );
+            assert_eq!(pending_ids(&dirty, &plan), size as u64);
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(pending_ids(&dirty, &plan));
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "pending checks walked keys at {size}"
+            );
+            dirty
+                .branch_mut(0, 0)
+                .mark(vec![Datum::Int(999_999)].into());
+            assert_eq!(pending_ids(&dirty, &plan), size as u64 + 1);
+        }
+
+        let def = crate::analyze::parse_definition(
+            "CREATE VIEW v AS SELECT id FROM items UNION ALL SELECT id FROM kinds",
+        )
+        .unwrap();
+        let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        for i in 0..10 {
+            dirty.branch_mut(0, 0).mark(vec![Datum::Int(i)].into());
+        }
+        assert_eq!(pending_ids(&dirty, &plan), 10);
     }
 
     /// A non-freezing re-plan that arrives during a build is a request to reconsider the plan,

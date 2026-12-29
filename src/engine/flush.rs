@@ -20,7 +20,6 @@ use crate::pgsrc::stream::PgItem;
 use crate::source::liveness::Liveness;
 use crate::source::{mysql, Reader, SourceItem};
 use anyhow::{anyhow, Result};
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -116,15 +115,10 @@ fn named(tables: &[TableRef]) -> String {
         .join(", ")
 }
 
-/// Estimated memory of a change buffer, from the sizes of its sets (no walk over the keys).
+/// Estimated memory of a change buffer. `ViewDirty` maintains this total on every insert, remove,
+/// take and bulk merge, so a flush check is one atomic load rather than a recursive walk.
 pub(super) fn buffer_bytes(d: &ViewDirty) -> usize {
-    units_bytes(&d.units, &d.partial)
-        + (d.images.iter().map(HashSet::len).sum::<usize>()
-            + d.derive.iter().map(HashSet::len).sum::<usize>()
-            + d.marks.len()
-            + d.holds.len()
-            + d.name_pending.len())
-            * KEY_BYTES
+    d.buffer_bytes()
 }
 
 impl Engine {
@@ -330,11 +324,41 @@ impl Engine {
     /// further. The save is this flush's `persist_position`, already done, so the reader's save
     /// step has nothing left to write. A MySQL stream has no slot: one tag read per flush, no
     /// allocation and no query.
+    ///
+    /// Failover finding E (lv-super's S5 ruling): when the meta store is the source cluster
+    /// ([`Engine::pg_meta_on_source`]), the position acked is the newest save the stream has read
+    /// back — its own WAL position at or below the stream's WAL end — so a guarded standby holds
+    /// the status row before its copy of the slot can move past it ([`crate::pgsrc::ack`]). The
+    /// flush's own save is the newest and has rarely come back yet, so in steady state this acks
+    /// the save before it: the ack trails the saved cursor by one save, never more WAL than one
+    /// persist interval's. A held ack arms [`Engine::pg_ack_recheck`], one persist interval out, so
+    /// on a source that has gone quiet the flush looks again and the ack goes out within about one
+    /// interval of the stream reading the save back. Cost: one relaxed load and at most two
+    /// comparisons per flush, one `Option<Instant>` more among the flush deadline's candidates; nothing
+    /// else per event. A meta store elsewhere acks the saved position at once, as before.
     async fn ack_saved(&mut self, reader: &mut Reader) -> Result<()> {
         let Reader::Postgres(r) = reader else {
             return Ok(());
         };
-        let saved = self.persisted_at.pos;
+        let saved = if self.pg_meta_on_source {
+            let read = r.server_wal_end();
+            let at = self.pg_ack_hold.ackable(read);
+            self.pg_ack_recheck = self.pg_ack_hold.held().map(|(pos, save_wal)| {
+                debug!(
+                    saved = pos,
+                    save_wal,
+                    read,
+                    "the slot ack waits for the stream to read the status save back"
+                );
+                Instant::now() + self.cfg.position_persist_interval
+            });
+            match at {
+                Some(at) => at,
+                None => return Ok(()),
+            }
+        } else {
+            self.persisted_at.pos
+        };
         if saved <= self.pg_acked {
             return Ok(());
         }
@@ -740,7 +764,10 @@ impl Engine {
             .into_iter()
             .flatten()
             .max();
-        let next = [urgent, batch, persist, idle_save]
+        // Failover finding E: an ack held behind a status save the stream has not read back is
+        // looked at again one persist interval later (`ack_saved`), so a quiet source does not keep
+        // it waiting for the next change. Cost: one `Option<Instant>` more in this list.
+        let next = [urgent, batch, persist, idle_save, self.pg_ack_recheck]
             .into_iter()
             .flatten()
             .min();
@@ -849,16 +876,20 @@ impl Engine {
         // Cost (guard R3): this predicate runs once per flush invocation that reaches it, never per
         // row or event. `ready.is_empty()` is O(1) and skips the rest when D > 0. Otherwise
         // `pending_any` runs at most once, and the slot `any` runs only when it is false. Let S be
-        // slots, T the dedup target-vector length, Q the total pending/flight key-space sets
-        // visited, V the total `images`/`derive`/`partial` entries visited in live dirty buffers, A
-        // the total asked entries visited, and W the per-IntSet `len`/`is_empty` bound (at least
-        // one; the default HashSet backend is O(1), while roaring walks its high-key partition
-        // map). `pending_any` is O((T + Q)*W) worst-case, reducing to O(T + Q) on the default
-        // backend: it stops at the first nonempty target; each visited target scans its pending and
-        // flight key-space vectors, while HashSet/Vec lengths and running ids/items emptiness are
-        // O(1). It does not walk individual pending ids, running ids or items. The slot pass is
-        // O((S + V)*W + A), reducing to O(S + V + A) on the default backend: O(1) option/map checks
-        // plus `ViewDirty::is_empty`'s vector-entry scan (not an O(1) whole-buffer check), and
+        // slots, T the dedup target-vector length, Q the total pending/flight key-space sets visited,
+        // V the total dirty UNION branch buffers and their alias/image entries visited recursively
+        // by `has_whole_debt` and debug recounting, A the total
+        // asked entries visited, and W the per-IntSet `len`/`is_empty`/bytes bound (at least one;
+        // the default HashSet backend is O(1), while roaring walks its high-key partition map).
+        // `pending_any` is O((T + Q)*W) worst-case, reducing to O(T + Q) on the default backend: it
+        // stops at the first nonempty target; each visited target scans its pending and flight
+        // key-space vectors, while HashSet/Vec lengths and running ids/items emptiness are O(1). It
+        // does not walk individual pending ids, running ids or items. The slot pass is O(S+V+A) in
+        // release: O(1) option/map checks plus `ViewDirty::is_empty`, which recursively checks
+        // whole-debt flags in O(V), stopping at the first whole debt, then reads the running
+        // `key_count` in O(1). It does not scan `images`/`derive`/`partial` or individual keys in
+        // release. Debug assertions may recursively recount those vectors and branch buffers, adding
+        // O((S+V)*W+A), bounded by entries and IntSet partitions rather than individual keys.
         // `asked.values().any` is O(A_s) only when `next` is None. Every `any`/`||` stops at the
         // first true answer. These predicates allocate nothing and issue no SQL; the later `fence`
         // is a separate step.
@@ -1608,14 +1639,13 @@ pub(super) mod tests {
                 0 => kept.rebuild = true,
                 1 => kept.all = true,
                 2 => {
-                    kept.units.insert_int(3);
+                    kept.insert_unit_int(3);
                 }
                 3 => {
-                    kept.images[0].insert(Key::from([Datum::Int(7), Datum::Null]));
+                    kept.insert_image(0, Key::from([Datum::Int(7), Datum::Null]));
                 }
                 _ => {
-                    kept.partial.push(UnitSet::default());
-                    kept.partial[0].insert_int(3);
+                    kept.insert_partial_int(0, 3);
                 }
             }
             assert!(
@@ -1635,13 +1665,12 @@ pub(super) mod tests {
     pub(crate) fn buffer_bytes_by_kind() {
         let mut d = ViewDirty::for_aliases(1);
         assert_eq!(buffer_bytes(&d), 0);
-        d.units.insert_int(1);
-        d.units.insert_int(2);
-        d.units.insert(Key::from([Datum::Bytes(b"k".to_vec())]));
-        d.images[0].insert(Key::from([Datum::Int(7), Datum::Null]));
-        d.partial.push(UnitSet::default());
-        d.partial[0].insert_int(3);
-        d.marks.push((0, Datum::Int(1)));
+        d.insert_unit_int(1);
+        d.insert_unit_int(2);
+        d.insert_unit(Key::from([Datum::Bytes(b"k".to_vec())]));
+        d.insert_image(0, Key::from([Datum::Int(7), Datum::Null]));
+        d.insert_partial_int(0, 3);
+        d.push_mark((0, Datum::Int(1)));
         assert_eq!(buffer_bytes(&d), 3 * INT_KEY_BYTES + 3 * KEY_BYTES);
         // With no container limit the budgets are the constants the engine carried before the
         // total existed (the property `crate::mem` exists to keep).
@@ -1656,6 +1685,36 @@ pub(super) mod tests {
             64 << 20,
             "the catch-up hold is a quarter of the build hold"
         );
+    }
+
+    #[test]
+    fn union_buffer_bytes_scale_with_branches_and_keys() {
+        use crate::accumulate::dirty_work;
+        use std::hint::black_box;
+
+        const BRANCHES: usize = 10;
+        for size in [1_000usize, 10_000] {
+            let mut dirty = ViewDirty::for_aliases(0);
+            dirty_work::take();
+            for b in 0..BRANCHES {
+                for k in 0..size / BRANCHES {
+                    dirty
+                        .branch_mut(b, 0)
+                        .insert_unit_int((b * (size / BRANCHES) + k) as i64);
+                }
+            }
+            assert_eq!(dirty_work::take(), size as u64, "inserts at {size}");
+            assert_eq!(buffer_bytes(&dirty), size * INT_KEY_BYTES);
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(buffer_bytes(&dirty));
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "byte checks walked buffered keys at {size}"
+            );
+        }
     }
 
     // ---- the per-flush catalog re-check of the PostgreSQL source (PR S3d) ------------------------

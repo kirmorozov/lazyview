@@ -29,8 +29,9 @@ pub struct Shape {
     pub chained: Vec<ViewSpec>,
     /// Every view of the shape must be maintained incrementally, so `full_rebuilds` may not move
     /// (owner rule: an incremental view never falls back to a rebuild; a refresh is allowed).
-    /// False only for the set-operation shape, whose `UNION ALL` view is a full-mode view today
-    /// (`src/analyze/build.rs`) and whose whole refresh is the number that shape measures.
+    /// The set-operation shape is incremental too: its UNION ALL branches are maintained
+    /// separately, so a whole-view rebuild is a regression rather than the measurement being
+    /// requested.
     pub incremental: bool,
     /// The write plan deletes parents, so the server's FK cascade reaches the views.
     pub cascade_deletes: bool,
@@ -115,15 +116,15 @@ pub fn shapes(targets: Option<&str>) -> Vec<Shape> {
         },
         Shape {
             name: "setop",
-            what: "UNION ALL (a full-mode view: whole refresh per round)",
+            what: "UNION ALL (independent incremental branches)",
             base: vec![on(ViewSpec::new(
                 "b_union",
-                Kind::Full,
+                Kind::Incremental,
                 "SELECT id, cat, price FROM items WHERE cat IN ('c0','c1') \
                  UNION ALL SELECT id, cat, price FROM items WHERE cat IN ('c2','c3')",
             ))],
             chained: Vec::new(),
-            incremental: false,
+            incremental: true,
             cascade_deletes: false,
         },
     ]

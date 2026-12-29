@@ -280,9 +280,24 @@ pub(crate) fn transient_conn(e: &anyhow::Error) -> bool {
 /// lost arms — [`pg_backend_lost`] — and its retried lock conflicts — [`pg_lock_conflict`], #772,
 /// #1005 — are added at this caller site, so one statement-edge policy retries a lost or
 /// deadlocked write of either family the same way (owner: one retry policy); the same lost
-/// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]).
+/// backend is what the zombie fence of §4.3 runs on ([`lost_backend`]). A PostgreSQL source still
+/// in recovery ([`crate::pgsrc::stream::InRecovery`]) is the source edge's arm: a failover address
+/// that has not reached the primary yet, so the connect policy waits for it.
+///
+/// Cost on a failed retry/write-op try, never per event or per successful row: the five
+/// classifiers have a fixed upper bound of six chain passes—`timed_out` one,
+/// `binlog::is_transient` at most two, and `pg_backend_lost`, `pg_lock_conflict` and the new
+/// InRecovery arm one each—with `||` short-circuiting. The InRecovery arm is one bounded
+/// `chain().take(ERROR_LINKS)` pass, O(min(D, ERROR_LINKS)), with no allocation or SQL; D is the
+/// error's context depth, bounded by the fixed error construction described by `in_recovery`.
 pub fn is_overload(e: &anyhow::Error) -> bool {
-    timed_out(e) || crate::binlog::is_transient(e) || pg_backend_lost(e) || pg_lock_conflict(e)
+    timed_out(e)
+        || crate::binlog::is_transient(e)
+        || pg_backend_lost(e)
+        || pg_lock_conflict(e)
+        // One bounded chain pass: at most ERROR_LINKS links, O(min(D, ERROR_LINKS)), no
+        // allocation and no SQL; only a failed retry/write-op try reaches this arm.
+        || crate::pgsrc::stream::in_recovery(e).is_some()
 }
 
 /// A connection-class failure: the connection is unusable (and a transaction it began may or
@@ -991,6 +1006,11 @@ pub struct Job {
 pub struct Outcome {
     /// Targets whose writes failed (skipped for the rest of the run).
     pub failed: Vec<(String, anyhow::Error)>,
+    /// The failed chunk for each target needed by branch-scoped debt accounting. Targets that
+    /// failed the same chunk share its Arc; `None` marks a failure before a chunk was available.
+    pub failed_batches: BTreeMap<String, Arc<Option<UnitChunk>>>,
+    /// The first chunk of the run, shared with targets that failed before their first write.
+    pub first_batch: Option<Arc<Option<UnitChunk>>>,
     /// Ops started (chunks read).
     pub chunks: usize,
     /// The most view rows one op of this run held at once: the source rows of its biggest chunk
@@ -1013,6 +1033,15 @@ pub struct Outcome {
     pub lock_conflicts: u64,
 }
 
+/// One target's first failure in a run, including the exact chunk that failed it.
+struct FailedWrite {
+    error: anyhow::Error,
+    batch: Arc<Option<UnitChunk>>,
+}
+
+type FailedErrors = Vec<(String, anyhow::Error)>;
+type FailedBatches = BTreeMap<String, Arc<Option<UnitChunk>>>;
+
 /// State shared by the ops of one run.
 struct Run {
     job: Job,
@@ -1027,8 +1056,10 @@ struct Run {
     cpu: Arc<Semaphore>,
     budget: Arc<Budget>,
     metrics: Arc<Metrics>,
-    /// Targets whose writes failed in this run.
-    failed: Mutex<BTreeMap<String, anyhow::Error>>,
+    /// Targets whose writes failed in this run, with their failed batch.
+    failed: Mutex<BTreeMap<String, FailedWrite>>,
+    /// The first batch, so a target that failed before writing still has a bounded batch debt.
+    first_batch: Mutex<Option<Arc<Option<UnitChunk>>>>,
     /// One write op at a time per target (tables without a unit index).
     serial: Option<HashMap<String, Arc<Semaphore>>>,
     writes: AtomicUsize,
@@ -1054,6 +1085,34 @@ impl Run {
     fn note_chunk_rows(&self, n: usize) {
         self.chunk_rows.fetch_max(n as u64, Ordering::Relaxed);
     }
+
+    /// Keeps the first error for a target and the Arc of the batch that failed it. Later chunks
+    /// skip an already failed target, so one batch per target is sufficient.
+    fn fail(&self, name: String, error: anyhow::Error, batch: Arc<Option<UnitChunk>>) {
+        metrics::lock(&self.failed)
+            .entry(name)
+            .or_insert(FailedWrite { error, batch });
+    }
+
+    /// Remembers the first batch without copying its keys.
+    fn note_batch(&self, batch: Arc<Option<UnitChunk>>) {
+        let mut first = metrics::lock(&self.first_batch);
+        if first.is_none() {
+            *first = Some(batch);
+        }
+    }
+}
+
+/// Splits the run's failure map into the scheduling list and the shared batch list without
+/// cloning any keys.
+fn split_failed(failed: BTreeMap<String, FailedWrite>) -> (FailedErrors, FailedBatches) {
+    let mut errors = Vec::with_capacity(failed.len());
+    let mut batches = BTreeMap::new();
+    for (name, failure) in failed {
+        errors.push((name.clone(), failure.error));
+        batches.insert(name, failure.batch);
+    }
+    (errors, batches)
 }
 
 /// The pools and limits of the refresh supervisor.
@@ -1271,6 +1330,7 @@ impl Supervisor {
             budget: self.budget.clone(),
             metrics: self.metrics.clone(),
             failed: Mutex::new(BTreeMap::new()),
+            first_batch: Mutex::new(None),
             serial,
             writes: AtomicUsize::new(0),
             chunk_rows: AtomicU64::new(0),
@@ -1357,16 +1417,20 @@ impl Supervisor {
         if let Some(e) = read_err {
             return Err(e);
         }
-        let failed = std::mem::take(&mut *metrics::lock(&run.failed));
+        let (failed, failed_batches) =
+            split_failed(std::mem::take(&mut *metrics::lock(&run.failed)));
         debug!(
             view = %run.job.plan.name,
             chunks,
             chunk_size = size.unwrap_or(0),
             "refreshed concurrently"
         );
+        let first_batch = metrics::lock(&run.first_batch).clone();
         let rows = *metrics::lock(&run.rows);
         Ok(Outcome {
-            failed: failed.into_iter().collect(),
+            failed,
+            failed_batches,
+            first_batch,
             chunks,
             max_chunk_rows: run.chunk_rows.load(Ordering::Relaxed),
             swept: false,
@@ -1489,14 +1553,14 @@ impl Supervisor {
             let t_permit = target.endpoint.acquire().await;
             if !job.detached && target.endpoint.lost.load(Ordering::SeqCst) {
                 let e = target.endpoint.refusal();
-                metrics::lock(&run.failed).entry(name).or_insert(e);
+                run.fail(name, e, Arc::new(None));
                 continue;
             }
             let mut t_conn = match target.endpoint.conn().await {
                 Ok(c) => c,
                 Err(e) => {
                     drop(t_permit);
-                    metrics::lock(&run.failed).entry(name).or_insert(e);
+                    run.fail(name, e, Arc::new(None));
                     continue;
                 }
             };
@@ -1530,7 +1594,7 @@ impl Supervisor {
                 Ok(s) => s,
                 Err(e) => {
                     drop(t_permit);
-                    metrics::lock(&run.failed).entry(name).or_insert(e);
+                    run.fail(name, e, Arc::new(None));
                     continue;
                 }
             };
@@ -1564,7 +1628,8 @@ impl Supervisor {
         if let Some(e) = read_err {
             return Err(e);
         }
-        let failed = std::mem::take(&mut *metrics::lock(&run.failed));
+        let (failed, failed_batches) =
+            split_failed(std::mem::take(&mut *metrics::lock(&run.failed)));
         // The most rows one chunk of this run held, read once (`Outcome::max_chunk_rows`).
         let peak = run.chunk_rows.load(Ordering::Relaxed);
         // One INFO line per whole-view refresh (C2, #345 #319), the same shape as the unsupervised
@@ -1581,9 +1646,12 @@ impl Supervisor {
             source_units = s_units,
             "whole-view refresh: swept the view in chunks, nothing held",
         );
+        let first_batch = metrics::lock(&run.first_batch).clone();
         let rows = *metrics::lock(&run.rows);
         Ok(Outcome {
-            failed: failed.into_iter().collect(),
+            failed,
+            failed_batches,
+            first_batch,
             chunks,
             max_chunk_rows: peak,
             swept: true,
@@ -2189,6 +2257,7 @@ async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Valu
     };
     let prepared = Arc::new(prepared);
     let chunk = Arc::new(chunk);
+    run.note_batch(chunk.clone());
     let mut writes: JoinSet<()> = JoinSet::new();
     for t in 0..job.targets.len() {
         let (run, chunk, prepared) = (run.clone(), chunk.clone(), prepared.clone());
@@ -2200,7 +2269,7 @@ async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Valu
             match write_op(&run, t, &chunk, &prepared).await {
                 Ok(a) => metrics::lock(&run.rows).applied(&a),
                 Err(e) => {
-                    metrics::lock(&run.failed).entry(name).or_insert(e);
+                    run.fail(name, e, chunk.clone());
                 }
             }
         });
@@ -2290,7 +2359,7 @@ async fn vanished_op(
                     metrics::lock(&run.rows).applied(&a)
                 }
                 Err(e) => {
-                    metrics::lock(&run.failed).entry(name).or_insert(e);
+                    run.fail(name, e, Arc::new(chunk));
                 }
             }
             Ok(())
@@ -2400,6 +2469,8 @@ async fn write_once(
     slot: &mut Option<WriteConn>,
 ) -> Result<Applied> {
     let job = &run.job;
+    let scoped = UnitChunk::scoped(&job.plan, chunk.clone());
+    let chunk = &scoped;
     // The write gate (review A-06 condition 3, lv-super ruling 1): leadership first, then the
     // zombies of earlier writes. A refused op issues no statement at all, so a replaced instance
     // writes nothing to a target, and an older write of ours never overtakes a newer one.
@@ -2772,6 +2843,7 @@ mod tests {
                 UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
                 UnitChunk::Keys(v) => v.clone(),
                 UnitChunk::Partial(..) => unreachable!("no partial keys here"),
+                UnitChunk::Branch(..) => unreachable!("no branch chunks here"),
             }
         };
         for round in 0..300 {

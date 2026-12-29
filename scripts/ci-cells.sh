@@ -43,8 +43,8 @@
 #           lts, whose three flavors these cells cover with every test). ONLY groups replaces it: full
 #           keeps the latest-LTS cells, which is why the groups side asks has_unit and not has
 #   supoff  the supervisor-off cells A-D (mariadb1011, LAZYVIEW_SUPERVISOR=off) + its chaos cell
-#   chaos2  the chaos binary on mysql84 and mariadb1011 (one cell per family)
-#   chaos   the chaos binary on every blocking flavor (12 cells)
+#   chaos2  the chaos binary on mysql84 + mariadb1011 in one cell
+#   chaos   the chaos binary on every blocking flavor, in bounded cells of at most two flavors
 #   soak    the bounded 5-minute soak, mysql84 and mariadb1011 (the only soak a pull request runs)
 #   soak30  the 30-minute soak smoke, mysql84 and mariadb1011: NEVER a pull request's job and not a
 #           job of ci.yml at all -- since #327 it is `.github/workflows/soak.yml`'s `soak-smoke`, the
@@ -57,7 +57,7 @@
 #   multi   the multi-server job (mysql84 + percona97 + mariadb130)
 #   e2e     the image smoke + end-to-end + the image scan
 #   cluster the four contractual cluster lanes (async pair, Galera, PXC, group replication)
-#   full    everything above plus the advisory (pre-release) group and its chaos cells: the union of
+#   full    everything above plus the advisory (pre-release) group and its chaos cell: the union of
 #           every unit, so the latest-LTS cells A-E are in it too (lv-super 2026-12-06: main and the
 #           nightly run the latest-lts tier; self_test rule 10 keeps them there and keeps what a pull
 #           request runs exactly as it is)
@@ -376,9 +376,9 @@ tests/bench_throughput.rs                base lts slow pg
 # back to base lts slow: a change to the suite would then stop running the leg while the cells
 # stayed green. No apostrophe in this block: it sits inside the single-quoted MAP assignment.
 tests/exclusive.rs                       base lts slow pgall
-# the efficiency budgets (pg-parity inventory row 7, P4, 2026-12-14): each of the six cases now
+# the efficiency budgets (pg-parity inventory row 7, P4, 2026-12-14): each of the nine cases now
 # measures the same work over BOTH target families, so the route is the one tests/indexes.rs,
-# tests/xa.rs and tests/bench_throughput.rs above use. The LEGS line below keeps the six names in
+# tests/xa.rs and tests/bench_throughput.rs above use. The LEGS line below keeps the nine names in
 # the cells (their MySQL-family legs, exactly as before row 7 -- the row names cells, so the cells
 # never --skip them) and hands the same filter to integration-pg, whose step efficiency (postgres
 # target) runs them with the views materialized on a PostgreSQL server; where no such server
@@ -780,7 +780,7 @@ src/lib.rs                               base lts
 # (LAZYVIEW_TEST_REQUIRE_PG=1), skipping is what strict turns into a failure — the leg cannot pass
 # vacuously. The file's rule above gained `pgall` for the same reason rule 2 asks it of
 # tests/indexes.rs.
-# efficiency_* (pg-parity inventory row 7, P4, 2026-12-14): the six statement-count and work-budget
+# efficiency_* (pg-parity inventory row 7, P4, 2026-12-14): the nine statement-count and work-budget
 # cases of tests/efficiency.rs, measured over BOTH target families. Unlike every other row here the
 # SAME filter is a leg of two jobs, because each case body now runs twice: once with the views on the
 # MySQL-family source — what these budgets judged before row 7, and what the integration cells still
@@ -789,12 +789,12 @@ src/lib.rs                               base lts
 # PostgreSQL target, which is the ci.yml step "efficiency (postgres target)" of integration-pg:
 # mysql84 next to pg17 on the full tier and pg19 on the fast one, the pair the throughput leg above
 # uses, with LAZYVIEW_TEST_STRICT=efficiency_ plus REQUIRE_PG=1 so a lost server or a lost opt-in is
-# a FAILED test instead of a skip, the six names required BY NAME, and the PG-LEG count pin of the
+# a FAILED test instead of a skip, the nine names required BY NAME, and the PG-LEG count pin of the
 # indexes step above (tests/common/pg.rs leg_ran) refusing a run where no case ever reached a server
 # — the vacuous-green class row 1 found, which a budget test is exactly the tool to catch, since
 # mv_queries is bumped both by src/mv.rs and by src/target/postgres.rs and only this step sets the
 # second path running. A cell has no PostgreSQL target to point a view at, and there the leg must say
-# so WITHOUT a SKIP line: the cells hold these six names for their MySQL proof, and the skip guard of
+# so WITHOUT a SKIP line: the cells hold these nine names for their MySQL proof, and the skip guard of
 # #285 reads a SKIP in a job that holds the test as a red with no allowlist (run 47557707367), so
 # tests/efficiency.rs pg_target_or_note logs a note through Ctx::log — the shape of tests/indexes.rs
 # pg_target_or_note, whose own rule gained `pg` the same way.
@@ -1173,19 +1173,31 @@ cells_json() { # units...
       | map({group:$g, servers:$servers, shard:.[0], run:.[1], advisory:$adv, tier:$t}
             + (if $sup != "" then {supervisor:$sup} else {} end)
             + (if .[1] == "d" and ($withE | not) then {exclusive:true} else {} end));
-    def chaos($g; $flavor; $adv):
-      {group:$g, servers:$flavor, shard:("CHAOS-" + ($flavor | split(":")[0])), run:"chaos",
-       advisory:$adv, tier:"all", chaos_server:$flavor};
-    def flavors($s): $s | split(" ");
-    def fam($f): if ($mysql | split(" ") | index($f)) != null then "mysql" else "mariadb" end;
+    def chaos($g; $servers; $adv; $shard; $timeout):
+      {group:$g, servers:$servers, shard:$shard, run:"chaos",
+       advisory:$adv, tier:"all", chaos_server:($servers | split(" ") | .[0]),
+       chaos_timeout:$timeout};
+    def chaos_cells($g; $cells; $adv):
+      [$cells[] | chaos($g; .servers; $adv; .shard; .timeout)];
       (if $lts then cells("latest-lts"; $ltsf; false; ""; true; (if $slow then "all" else "fast" end)) else [] end)
     + (if $groups then cells("mysql"; $mysql; false; ""; true; "all") + cells("mariadb"; $maria; false; ""; true; "all") else [] end)
     + (if $full then cells("advisory"; $adv; true; ""; false; "all") else [] end)
     + (if $supoff then cells("supervisor-off"; $sup; false; "off"; false; "all") else [] end)
-    + (if $chaos then [flavors($mysql)[] | chaos("mysql"; .; false)] + [flavors($maria)[] | chaos("mariadb"; .; false)]
-       elif $chaos2 then [flavors($c2)[] | chaos(fam(.); .; false)] else [] end)
-    + (if $full then [flavors($adv)[] | chaos("advisory"; .; true)] else [] end)
-    + (if $supoff then [chaos("supervisor-off"; $sup; false) + {supervisor:"off"}] else [] end)'
+    + (if $chaos then
+         chaos_cells("mysql"; [
+           {servers:"mysql84:33084 percona84:33184", shard:"CHAOS-mysql-1", timeout:43},
+           {servers:"mysql97:33097 mysql2610:33261", shard:"CHAOS-mysql-2", timeout:43},
+           {servers:"percona97:33197 mysql80:33080", shard:"CHAOS-mysql-3", timeout:43}
+         ]; false)
+         + chaos_cells("mariadb"; [
+           {servers:"mariadb131:33131", shard:"CHAOS-mariadb-1", timeout:24},
+           {servers:"mariadb106:33106 mariadb118:33118", shard:"CHAOS-mariadb-2", timeout:41},
+           {servers:"mariadb123:33123 mariadb114:33114", shard:"CHAOS-mariadb-3", timeout:41},
+           {servers:"mariadb130:33130 mariadb1011:33111", shard:"CHAOS-mariadb-4", timeout:41}
+         ]; false)
+       elif $chaos2 then [chaos("chaos2"; $c2; false; "CHAOS-chaos2"; 43)] else [] end)
+    + (if $full then [chaos("advisory"; $adv; true; "CHAOS-advisory"; 24)] else [] end)
+    + (if $supoff then [chaos("supervisor-off"; $sup; false; "CHAOS-supervisor-off"; 24) + {supervisor:"off"}] else [] end)'
 }
 
 # the `name:` of a job (plain names; the matrix jobs are rendered below). The awks read to the
@@ -1437,11 +1449,12 @@ explain() {
   echo "- base: $(jobs_of base | paste -sd, - | sed 's/,/, /g'); binaries: lib, lazyview (lint builds every target; features: lib + bins per feature)"
   echo "- lts: 5 cells, flavors $(echo "$LTS" | sed "$strip"), fast tier (with slow: every test); binaries: a $(binaries a) | b $(binaries b) | c $(binaries c) | d $(binaries d) (+ $(binaries own) each in its own step) | E $(binaries excl) per flavor"
   echo "- groups: 10 cells, mysql group $(echo "$MYSQL" | sed "$strip"), mariadb group $(echo "$MARIA" | sed "$strip"); same shards as lts, every test"
-  echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + the chaos binary"
-  echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip")"
-  echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip"))"
+  echo "- supoff: 5 cells, $(echo "$SUPOFF" | sed "$strip") with LAZYVIEW_SUPERVISOR=off: shards A-D (D loops $(binaries excl)) + one chaos cell"
+  echo "- chaos2: chaos binary ($(legs | awk '$1=="chaos" && $3=="chaos" {printf "%s%s*", (n++ ? ", " : ""), $2}')) on $(echo "$CHAOS2" | sed "$strip") in one cell"
+  echo "- chaos: the same on every blocking flavor ($(echo "$MYSQL $MARIA" | sed "$strip")), in 3 mysql + 4 mariadb bounded cells (at most two flavors each)"
   echo "- soak: soak (soak_smoke_30m bounded to 5 min, then soak_source_pause, 2 min) on $SOAK_FLAVORS — the only soak a pull request runs (ci.yml's \`soak-pr\`)"
   echo "- soak30: soak (soak_smoke_30m, 30 min) on $SOAK_FLAVORS — job \`soak-smoke\` of .github/workflows/soak.yml, the graph nightly.yml calls (#327): never a check of ci.yml, never a pull request's (rule 6)"
+  echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the nine efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eight both-family legs of the supervisor's own suite (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pg: targets (targets_pg_) with source mysql84 and target pg19; indexes (the PostgreSQL legs of the #278 suite), the PostgreSQL-target leg of the XA rows bound (tests/xa.rs), the six efficiency_* budgets of tests/efficiency.rs (pg-parity row 7: the same cases the cells run over the MySQL family, run again with the views on the target), the eleven both-family legs of the supervisor's own suite (including the answered-lock-wait and overlapping-chunk cases) (tests/supervisor.rs: sup_hot_units_converge_without_reordering and sup_timed_out_writes_are_fenced, pg-parity row 9, the two dead-target cases of #789, the two late-row cases of #811, the changes a build for one target buffers and the missed version of #846 -- the same cases the cells run over the MySQL family, run again with the views on the target) and the target floor's own lib test on the same pair"
   echo "- pgall: targets (targets_pg_) on pg17-pg19, chaos (chaos_tgt_pg_) on pg17; targets (targets_pg_) for every MySQL-family source x pg17; indexes on pg17"
   echo "- pgsrc: lib (dialect::postgres::tests::, pgsrc::tests::, the floor's two pgsrc::transport::tests:: ones, H1's source::postgres::cursor::tests::) + $(bins_of_unit pgsrc) on pg17-pg19, the floor's own majors"
@@ -2252,7 +2265,7 @@ PINS
   norm() { tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd' ' -; }
   trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
   # a full run's cells BEFORE the fix: the four group tiers, and no latest-LTS cell (rule 10b)
-  FULL_PRE='advisory:A advisory:B advisory:C advisory:CHAOS-mariadb132-pre advisory:D mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D'
+  FULL_PRE='advisory:A advisory:B advisory:C advisory:CHAOS-advisory advisory:D mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb-1 mariadb:CHAOS-mariadb-2 mariadb:CHAOS-mariadb-3 mariadb:CHAOS-mariadb-4 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql-1 mysql:CHAOS-mysql-2 mysql:CHAOS-mysql-3 mysql:D mysql:E supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-supervisor-off supervisor-off:D'
   for lts_shard in A B C D E; do
     grep -qxF "integration (latest-lts group, shard $lts_shard)" <<<"$full_jobs" \
       || err "--jobs full does not name 'integration (latest-lts group, shard $lts_shard)': main, the nightly and a ci:full run would run no latest-LTS cell $lts_shard (lv-super's ruling of 2026-12-06)"
@@ -2289,9 +2302,9 @@ src/stats.rs                              | base lts slow                       
 src/otel/config.rs                        | base lts                                     | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 src/dedup/mod.rs src/intset.rs            | base lts slow pg                             | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 src/analyze/build.rs src/dialect/mysql.rs | base groups pg multi                         | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E
-tests/common/mod.rs                       | base groups chaos2 soak pg multi             | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql84 mysql:D mysql:E
-src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster pgsrc  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E mariadb:CHAOS-mariadb1011 mysql:CHAOS-mysql84 supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-mariadb1011 supervisor-off:D
-src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:CHAOS-mariadb1011 mariadb:CHAOS-mariadb106 mariadb:CHAOS-mariadb114 mariadb:CHAOS-mariadb118 mariadb:CHAOS-mariadb123 mariadb:CHAOS-mariadb130 mariadb:CHAOS-mariadb131 mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:CHAOS-mysql2610 mysql:CHAOS-mysql80 mysql:CHAOS-mysql84 mysql:CHAOS-mysql97 mysql:CHAOS-percona84 mysql:CHAOS-percona97 mysql:D mysql:E
+tests/common/mod.rs                       | base groups chaos2 soak pg multi             | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E chaos2:CHAOS-chaos2
+src/engine/stream.rs                      | base lts slow supoff chaos2 soak pg cluster pgsrc  | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E supervisor-off:A supervisor-off:B supervisor-off:C supervisor-off:CHAOS-supervisor-off supervisor-off:D chaos2:CHAOS-chaos2
+src/binlog.rs                             | base groups chaos soak pg cluster            | mariadb:A mariadb:B mariadb:C mariadb:D mariadb:E mysql:A mysql:B mysql:C mysql:D mysql:E mariadb:CHAOS-mariadb-1 mariadb:CHAOS-mariadb-2 mariadb:CHAOS-mariadb-3 mariadb:CHAOS-mariadb-4 mysql:CHAOS-mysql-1 mysql:CHAOS-mysql-2 mysql:CHAOS-mysql-3
 tests/soak.rs                             | base lts slow soak soak30                    | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 tests/pgsrc_slot.rs                       | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E
 tests/pgsrc_cursor.rs                     | base lts pgsrc                               | latest-lts:A latest-lts:B latest-lts:C latest-lts:D latest-lts:E

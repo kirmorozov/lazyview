@@ -124,7 +124,11 @@ impl Engine {
     /// plan-metadata bytes, W GTID entry/token/text work inspected on a dirty wait render, U
     /// rendered wait-text bytes (capped by `meta::MAX_CURSOR_BYTES`), E
     /// endpoint/DSN/config/schema/view/target/last-GTID/database-error text bytes, and P
-    /// plan/access entries (including aliases and cascades). V_old counts owned entries and nested
+    /// top-level plan/access entries (including aliases and cascades), N_union UNION branch
+    /// plans/buffers visited recursively, A_union their alias/image entries, P_union their
+    /// plan/access/cascade entries and name/text bytes, D_mode UNION mode-detail text bytes, and I
+    /// the per-IntSet len/bytes bound (at least one; default backend O(1), roaring partitions).
+    /// V_old counts owned entries and nested
     /// bytes in the taken Next (dirty/cache/recent/done/refused/carry/swapped/lock_wait/targets and
     /// any uniquely held plan), F_sweep the sweep's failed-target entries and error-text bytes, and
     /// Q_sweep keys, target entries and error-text bytes in its at-most-two queued sweep events.
@@ -162,11 +166,16 @@ impl Engine {
     /// destruction is proportional to its bytes. A non-routine build issues one
     /// `load_state_for_definition` query returning H rows (O(H) rows plus field bytes), then one
     /// `set_state` per T target. Each `set_state` computes `AccessPlan::of` and formats its access
-    /// text (O(P+Y) work and allocation/destruction), clones its row/key strings (O(R) text bytes),
+    /// text (O(P+P_union+Y) work and allocation/destruction, including branch-prefix Strings in Y),
+    /// clones its row/key strings (O(R) text
+    /// bytes),
     /// scans S slots in `write_row`, allocates any fixed parameter Vec, and may grow the shown map
-    /// and owed-row set (O(log(Owed+1)) set operations per target). It issues at most two metadata
-    /// statements; a leadership hold issues none and records an owed row. This part is
-    /// O(T*(P+Y+R+S+E+log(Owed+1))) plus O(H) row work and at most 2T metadata writes, not per
+    /// and owed-row set (O(log(Owed+1)) set operations per target). For a UNION plan, `mode_name`
+    /// also visits N_union branch modes and allocates a detail Vec/joined string in O(N_union+D_mode)
+    /// per `set_state`. It issues at most two metadata statements; a leadership hold issues none and
+    /// records an owed row. This part is
+    /// O(T*(P+P_union+N_union+D_mode+Y+R+S+E+log(Owed+1))) plus O(H) row work and at most 2T
+    /// metadata writes, not per
     /// event. The specs Vec is allocated in O(T), and construction walks T targets. For each it
     /// does a live-target contains scan of at most T targets, stopping at the first match, an O(log G) `Engine.targets` BTreeMap lookup plus target-name bytes, `decls_for` O(D*(F+1)) plus
     /// declaration/fingerprint bytes, clones and fingerprint String allocations, `pk_for_build`
@@ -177,13 +186,16 @@ impl Engine {
     /// owner/name String allocations. Target/failed-record `any` scans stop at the first match.
     /// State/owned hash lookups are average O(1) plus key hashing; the target map lookups are the
     /// O(log G) BTreeMap lookups above. These are slot/declaration/target walks, never row/event
-    /// walks. Logging/target joining and `AccessPlan::of` add O(T+E+P+Y) work and
-    /// target-name/access/text allocations. Reason labels and `built_with_reasons` walk only the
-    /// fixed reason bits (at most 64), with bounded label/counter allocations and expected-O(1) map
-    /// work per set reason. Next initialization allocates one dirty image per plan alias (bounded
-    /// by P), initializes a seeding log option (its Vec is empty until rows are logged), scans plan
-    /// cascades until a mapped one (also bounded by P), and clones one boundary Position file
-    /// String. The final `rebuild_routes` has its separate bound above; a subsequent panic halt or
+    /// walks. Logging/target joining and `AccessPlan::of` add O(T+E+P+P_union+Y) work and
+    /// target-name/access/text allocations, with branch-prefix Strings included in Y. Reason labels
+    /// and `built_with_reasons` walk only the fixed reason bits (at most 64), with bounded
+    /// label/counter allocations and expected-O(1) map work per set reason. Next initialization uses
+    /// `ViewDirty::for_plan`: top-level aliases are bounded by P; for a UNION plan it visits N_union
+    /// branch buffers and A_union alias/image entries in O((N_union+A_union)*I), allocating one dirty
+    /// buffer/images Vec per branch and linking totals, with no key walk. It initializes a seeding
+    /// log option (its Vec is empty until rows are logged); the cascade-seed check is skipped for
+    /// UNION by `plan.branches.is_none()`, otherwise it scans top-level plan cascades until a mapped
+    /// one (bounded by P). It clones one boundary Position file String. The final `rebuild_routes` has its separate bound above; a subsequent panic halt or
     /// caller-owned route rebuild may call it once more outside this function (those are separate
     /// per-call-site costs). The optional `update_blocked` tail starts at depth 0; its `depth > 16`
     /// guard permits 17 depth values. With one upstream per slot, that is at most 17S visits, each
@@ -460,16 +472,12 @@ impl Engine {
         // Building again: views waiting for this one no longer show its error.
         let unblocked =
             self.slots[idx].error.take().is_some() | self.slots[idx].blocked.take().is_some();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        if plan.branches.is_none() && plan.cascades.iter().any(|c| c.map.is_some()) {
+            dirty.cache = cascade::Cache::seeding();
+        }
         self.slots[idx].next = Some(Next {
-            dirty: ViewDirty {
-                images: vec![KeySet::default(); plan.aliases.len()],
-                cache: if plan.cascades.iter().any(|c| c.map.is_some()) {
-                    cascade::Cache::seeding()
-                } else {
-                    cascade::Cache::default()
-                },
-                ..Default::default()
-            },
+            dirty,
             plan,
             name,
             targets,
@@ -1360,7 +1368,7 @@ impl Engine {
         let catch_up = !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty();
         if catch_up {
             let pending: Vec<String> = n.targets.clone();
-            if self.sup.is_some() {
+            if self.sup.is_some() && n.plan.branches.is_none() {
                 // N-03 (review work list #9): the apply goes to a task of its own, the way the
                 // build and the swap already did. It owns the buffer, the lookback and the
                 // layout, dials its own source and target sessions, and reports on the build
@@ -2751,11 +2759,16 @@ pub(super) async fn prepare_target(
 /// cascade after this read is in the binlog this version replays, so none falls between the
 /// two reads. Plain reads, no transaction: the caller reads the binlog position AFTER the seed,
 /// so the gap window covers every change the seed may have seen (replay re-derives the rest).
-pub(super) async fn seed_cache(
+pub async fn seed_cache(
     conn: &mut Conn,
     plan: &ViewPlan,
     skipped: &mut Vec<bool>,
 ) -> Result<cascade::Cache> {
+    if plan.branches.is_some() {
+        // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+        // cache shared by differently shaped branch plans.
+        return Ok(cascade::Cache::default());
+    }
     let mut cache = cascade::Cache::default();
     // The byte budget (R-01, budget PR M4): the seed read keeps rows only while they fit it,
     // cumulatively over the routes, so a build of a view over a huge child table cannot fill
@@ -3126,13 +3139,19 @@ pub(super) async fn build_task(
             }
         }
         let mut seed_gap = Vec::new();
-        let cache = on_source(
-            &src_peer,
-            every,
-            m,
-            seed_cache(&mut src, &plan, &mut seed_gap),
-        )
-        .await?;
+        let cache = if plan.branches.is_some() {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+            // cache shared by differently shaped branch plans.
+            cascade::Cache::default()
+        } else {
+            on_source(
+                &src_peer,
+                every,
+                m,
+                seed_cache(&mut src, &plan, &mut seed_gap),
+            )
+            .await?
+        };
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -3173,18 +3192,34 @@ pub(super) async fn build_task(
                     kind: spec.kind,
                 });
             }
-            let filled = mv::fill(
-                &mut src,
-                &src_peer,
-                &layout,
-                &mut bt,
-                &name,
-                batch.0,
-                target_timeout,
-                &metrics,
-                &hold,
-            )
-            .await?;
+            let filled = if plan.branches.is_some() {
+                mv::fill_union(
+                    &mut src,
+                    &src_peer,
+                    &plan,
+                    &layout,
+                    &mut bt,
+                    &name,
+                    batch.0,
+                    target_timeout,
+                    &metrics,
+                    &hold,
+                )
+                .await?
+            } else {
+                mv::fill(
+                    &mut src,
+                    &src_peer,
+                    &layout,
+                    &mut bt,
+                    &name,
+                    batch.0,
+                    target_timeout,
+                    &metrics,
+                    &hold,
+                )
+                .await?
+            };
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
             // #278 (D6, owner 2026-12-01): the declared indexes are built on the filled shadow
@@ -3785,7 +3820,7 @@ pub(super) mod tests {
 
         let mut l = live(&p, false, Some(pos("binlog.000002", 7)));
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         l.take_back(owed, Some(at.clone()));
         assert_eq!(
             l.since,
@@ -3793,7 +3828,7 @@ pub(super) mod tests {
             "the version's older position stands: it is owed something even earlier"
         );
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         let mut l = live(&p, false, Some(at.clone()));
         l.take_back(owed, Some(pos("binlog.000001", 5)));
         assert_eq!(
@@ -3899,10 +3934,10 @@ pub(super) mod tests {
         // 5:500. The reader fed that change to BOTH versions — `rebuild_routes` gives a table's rows to
         // the live version and to the one in flight — which is the premise the abandonment leans on.
         let mut l = live(&p, false, Some(owed.clone()));
-        l.dirty.units.insert_int(7);
+        l.dirty.insert_unit_int(7);
         let mut n = next(&p, pos("binlog.000006", 600), Some(owed.clone()));
         n.generation = 41;
-        n.dirty.units.insert_int(7);
+        n.dirty.insert_unit_int(7);
         let mut slots = [slot(Some(l), Some(n))];
 
         // The source DDL's re-plan, as `replan_slot(freeze)` + `start_next` leave the slot: the live
