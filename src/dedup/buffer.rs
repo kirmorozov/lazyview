@@ -259,10 +259,6 @@ impl Facts {
             }
         }
     }
-
-    pub fn bytes(&self) -> usize {
-        self.first_insert.bytes() + self.last_delete.bytes() + self.cascaded.bytes()
-    }
 }
 
 /// A chunk taken from the generation in flight.

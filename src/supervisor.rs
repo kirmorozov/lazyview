@@ -975,7 +975,6 @@ impl Budget {
 /// One target of a [`Job`].
 pub struct TargetJob {
     pub name: String,
-    pub kind: crate::target::Kind,
     pub schema: String,
     pub write: WriteOpts,
     pub endpoint: Arc<Endpoint>,

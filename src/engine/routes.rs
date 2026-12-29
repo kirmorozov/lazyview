@@ -23,7 +23,7 @@ pub(super) fn agree<T: PartialEq>(acc: &mut Option<Option<T>>, v: T) {
 }
 
 /// The unit columns an incremental `Alias` feed reads straight from the images, in the order
-/// `accumulate::feed` takes its buckets (direct unit, partial set, literal image). `None` when
+/// `accumulate::feed_with_image` takes its buckets (direct unit, partial set, literal image). `None` when
 /// the set is empty or names a column the table does not have: then only the whole-view
 /// refresh is safe.
 pub(super) fn unit_cols(plan: &ViewPlan, ai: usize) -> Option<Box<[u16]>> {
