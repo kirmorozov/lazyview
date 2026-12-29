@@ -295,6 +295,41 @@ fn dump(
     }
 }
 
+/// The catalog as a source of `family` gives it to the planner. The corpus catalog is MySQL-written;
+/// a PostgreSQL source's columns carry no character set, collation, unsigned or fixed-length binary
+/// parameter (none has a PostgreSQL form, and a PostgreSQL plan refuses one by name), so the
+/// PostgreSQL dump plans over the nearest parameters a PostgreSQL plan can bind. Base-compatible on
+/// purpose: `scripts/golden-plans.sh` builds this file into the merge-base tree too, so it names
+/// only what the base has (`Param`'s variants since clean AST B1).
+fn in_family(
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    family: Family,
+) -> HashMap<TableRef, Arc<TableInfo>> {
+    use crate::catalog::Param;
+    if family == Family::Mysql {
+        return tables.clone();
+    }
+    let pg = |c: &Column| {
+        let mut c = c.clone();
+        c.param = match c.param {
+            Param::Text { .. } => Param::Plain,
+            Param::Unsigned => Param::Signed,
+            Param::Bytes(_) => Param::Bytes(None),
+            p => p,
+        };
+        c.hex = c.param.hex();
+        c
+    };
+    tables
+        .iter()
+        .map(|(k, t)| {
+            let mut t = TableInfo::clone(t);
+            t.columns = t.columns.iter().map(pg).collect();
+            (k.clone(), Arc::new(t))
+        })
+        .collect()
+}
+
 /// The whole dump for one family. Views the corpus itself defines are
 /// registered as catalog views (their static output names, no key) between
 /// passes so the chained definitions resolve, until no new view can be added.
@@ -303,7 +338,7 @@ fn render(
     base: &HashMap<TableRef, Arc<TableInfo>>,
     family: Family,
 ) -> String {
-    let mut cat = crate::catalog::test_catalog::in_family(base, family);
+    let mut cat = in_family(base, family);
     loop {
         let mut out = String::new();
         let mut added = false;

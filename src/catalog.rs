@@ -531,12 +531,16 @@ pub mod test_catalog {
         if family == Family::Mysql {
             return tables.clone();
         }
-        let pg = |c: &Column| Column {
-            param: match &c.param {
+        let pg = |c: &Column| {
+            let param = match &c.param {
                 Param::Bytes(_) => Param::Bytes(None),
                 _ => Param::Typed(c.column_type.clone()),
-            },
-            ..c.clone()
+            };
+            Column {
+                hex: param.hex(),
+                param,
+                ..c.clone()
+            }
         };
         tables
             .iter()
