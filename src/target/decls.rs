@@ -3501,8 +3501,14 @@ mod tests {
     fn the_key_of_the_table_covers_a_declaration_over_exactly_it() {
         // (d) The table's own PRIMARY KEY is every declared index over exactly its columns, in the
         // same order: never created, reported satisfied. A prefix of it, and a FULLTEXT, are still
-        // built: they forbid or search something the key does not.
-        let l = key_layout(&quartet(), &[0, 1], true);
+        // built: they forbid or search something the key does not. The query proves `id` unique on
+        // its own (R3 does so for a source key), so the prefix UNIQUE passes the proof gate and is
+        // judged here as the structure it is; without that proof the gate refuses it
+        // (`the_real_primary_key_proves_what_holds_it_whole`).
+        let l = Layout {
+            unique_proof: crate::analyze::QueryProof::new(vec![vec![0]]),
+            ..key_layout(&quartet(), &[0, 1], true)
+        };
         let (d, _) = plan_pk("orders", Some(&pk(None, &["id", "shop"])), &l);
         let l = Layout {
             decl_pk: d,
@@ -3556,7 +3562,10 @@ mod tests {
         );
         // Without a declared key the same declarations are all wanted: the coverage is the KEY's,
         // not a rule about column lists (a `_lv_unit` over two columns is not a primary key).
-        let l = key_layout(&quartet(), &[0, 1], false);
+        let l = Layout {
+            unique_proof: crate::analyze::QueryProof::new(vec![vec![0]]),
+            ..key_layout(&quartet(), &[0, 1], false)
+        };
         let (want, _) = desired(
             "orders",
             &[u, u_pre, ft_text, plain],
@@ -3565,6 +3574,159 @@ mod tests {
             &naming(),
         );
         assert_eq!(want.len(), 4, "no key, so nothing is covered by it");
+    }
+
+    fn unique_decl(name: &str, cols: &[&str]) -> IndexDecl {
+        IndexDecl {
+            unique: true,
+            stmt: format!("CREATE UNIQUE INDEX {name} ON orders ({})", cols.join(", ")),
+            ..decl(name, cols)
+        }
+    }
+
+    /// `(grp, note, n)` as a nullable GROUP BY view lays them out: no real PRIMARY KEY (the
+    /// rows are identified by `_lv_row`), so nothing here passes through the exact-key path, and the
+    /// query proves the written cover `(grp, note)`.
+    fn grouped_layout() -> Layout {
+        let mut cols = vec![
+            col("grp", "int(11)"),
+            col("note", "varchar(20)"),
+            col("n", "bigint(21)"),
+        ];
+        cols[0].nullable = true;
+        cols[1].nullable = true;
+        Layout {
+            unique_proof: crate::analyze::QueryProof::new(vec![vec![0, 1]]),
+            ..key_layout(&cols, &[0, 1], false)
+        }
+    }
+
+    /// The names `desired` wants and the names it refuses, for one target.
+    fn verdicts(decls: &[IndexDecl], layout: &Layout, dsn: &str) -> (Vec<String>, Vec<Refusal>) {
+        let (want, refused) = desired("v", decls, layout, &srv(dsn), &naming());
+        (want.into_iter().map(|w| w.declared).collect(), refused)
+    }
+
+    /// The gate (owner 2026-12-29): a declared UNIQUE is wanted when its columns hold one whole set
+    /// the SELECT proves — exactly, as a superset, in any order — and refused when they hold only part
+    /// of one, on every target family alike. Plain and FULLTEXT declarations over the same unproven
+    /// columns are not gated. RED before the gate: every UNIQUE below was wanted.
+    #[test]
+    fn a_unique_is_wanted_only_over_a_set_the_query_proves() {
+        let layout = grouped_layout();
+        for dsn in [MYSQL, MARIADB, POSTGRES] {
+            let (want, refused) = verdicts(
+                &[
+                    unique_decl("u_exact", &["grp", "note"]),
+                    unique_decl("u_reordered", &["note", "grp"]),
+                    unique_decl("u_superset", &["n", "grp", "note"]),
+                    unique_decl("u_part", &["grp"]),
+                    unique_decl("u_other", &["note", "n"]),
+                    decl("i_part", &["grp"]),
+                ],
+                &layout,
+                dsn,
+            );
+            assert_eq!(
+                want,
+                ["u_exact", "u_reordered", "u_superset", "i_part"],
+                "{dsn}: {refused:?}"
+            );
+            let names: Vec<&str> = refused.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, ["u_part", "u_other"], "{dsn}");
+            for r in &refused {
+                assert!(
+                    r.reason.contains("does not prove")
+                        && r.reason.contains("(`grp`, `note`)")
+                        && r.reason.contains(&format!("index `{}` of view `v`", r.name)),
+                    "{dsn}: the refusal names the index, the view and the set it lacks: {}",
+                    r.reason
+                );
+                assert_eq!(r.stmts.len(), 1, "{dsn}: keyed by its own statement");
+            }
+        }
+        // The MySQL family's FULLTEXT is no B-tree UNIQUE: not gated.
+        let mut text = vec![col("id", "int(11)"), col("note", "varchar(20)")];
+        text[1].nullable = true;
+        let (want, refused) = verdicts(
+            &[IndexDecl {
+                fulltext: true,
+                stmt: "CREATE FULLTEXT INDEX ft_note ON orders (note)".into(),
+                ..decl("ft_note", &["note"])
+            }],
+            &layout(&text),
+            MYSQL,
+        );
+        assert_eq!(want, ["ft_note"], "{refused:?}");
+    }
+
+    /// No proof at all: every UNIQUE is refused, the reason says the SELECT makes no set unique, and
+    /// a plain index over the same column is still wanted.
+    #[test]
+    fn a_unique_over_a_query_without_proof_is_refused() {
+        let cols = vec![col("status", "varchar(10)"), col("grp", "int(11)")];
+        let (want, refused) = verdicts(
+            &[
+                unique_decl("u_status_grp", &["status", "grp"]),
+                decl("i_status_grp", &["status", "grp"]),
+            ],
+            &layout(&cols),
+            MYSQL,
+        );
+        assert_eq!(want, ["i_status_grp"]);
+        assert_eq!(refused.len(), 1);
+        assert!(
+            refused[0].reason.contains("makes no set of its columns unique"),
+            "{}",
+            refused[0].reason
+        );
+    }
+
+    /// The table's real PRIMARY KEY is a proof of its own: a UNIQUE that holds all of it (in any
+    /// order, with more columns) is wanted without any query proof, while a part of it is not; and a
+    /// key column the view does not show (`_lv_u0`) can never be held by a declaration. The exact
+    /// key itself still never reaches the gate: it is covered ([`covered_by_pk`]).
+    #[test]
+    fn the_real_primary_key_proves_what_holds_it_whole() {
+        let keyed = key_layout(&trio(), &[0, 1], true);
+        let (want, refused) = verdicts(
+            &[
+                unique_decl("u_key", &["id", "shop"]),
+                unique_decl("u_turned", &["shop", "id"]),
+                unique_decl("u_more", &["total", "id", "shop"]),
+                unique_decl("u_prefix", &["id"]),
+            ],
+            &keyed,
+            MYSQL,
+        );
+        assert_eq!(want, ["u_turned", "u_more"], "{refused:?}");
+        assert_eq!(
+            refused.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["u_prefix"]
+        );
+        assert!(
+            refused[0].reason.contains("(`id`, `shop`)"),
+            "{}",
+            refused[0].reason
+        );
+
+        let mut cols = trio();
+        cols.push(col("_lv_u0", "bigint(20)"));
+        let hidden = Layout {
+            n_visible: 3,
+            ..key_layout(&cols, &[3], true)
+        };
+        let (want, refused) = verdicts(
+            &[unique_decl("u_all", &["id", "shop", "total"])],
+            &hidden,
+            MYSQL,
+        );
+        assert!(want.is_empty(), "{want:?}");
+        assert!(
+            refused[0].reason.contains("makes no set of its columns unique"),
+            "{}",
+            refused[0].reason
+        );
     }
 
     /// A carried index as the catalog's read returns it, before `why` is decided.

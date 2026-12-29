@@ -3421,7 +3421,9 @@ pub(super) mod tests {
     fn proof_only_replan_adopts_the_new_proof_without_rebuild() {
         let old = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
         let mut new = (*old).clone();
-        new.unique_proof = crate::analyze::QueryProof::new(vec![vec![0]]);
+        // The old plan proves `id` (R3: the key of the one table it reads); the new one differs in
+        // the proof alone.
+        new.unique_proof = crate::analyze::QueryProof::default();
         assert_ne!(old.unique_proof, new.unique_proof);
         let mut live = live(&old, false, None);
         live.layout.unique_proof = old.unique_proof.clone();

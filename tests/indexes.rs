@@ -4452,6 +4452,188 @@ async fn converged_beside(
     }
 }
 
+/// Opens a case like [`open`], with the MySQL family's binlog position taken after the corpus and
+/// before the engine starts: what [`unproven_refused`] reads to prove no `CREATE` of a refused
+/// declaration ever reached the target.
+async fn open_marked(
+    ctx: &Ctx,
+    tag: &str,
+    ddl: &[&str],
+    spec: &ViewSpec,
+    ov: &[(&str, &str)],
+) -> Result<(Db, Engine, Conn, (String, u64))> {
+    let db = ctx.new_db(tag).await?;
+    let mut c = db.conn().await?;
+    exec_all(&mut c, ddl).await?;
+    ensure_lazyview_table(&mut c).await?;
+    add_views(&mut c, std::slice::from_ref(spec)).await?;
+    let since = myf_binlog_pos(&mut c).await?;
+    let eng = ctx.start_engine(&db, ov)?;
+    Ok((db, eng, c, since))
+}
+
+/// The proof gate's refusal contract at the start of a case whose declared UNIQUEs the view's
+/// SELECT cannot prove — a join or a keyless view, which only the later join rung (R4) could prove
+/// and which stays refused (owner 2026-12-29): the view `ready` with no `last_error`, every
+/// declaration recorded with the gate's reason and said by ONE ERROR line, none of them on the
+/// table, and on the MySQL family (`since`) no `CREATE` of any of them in the binlog.
+async fn unproven_refused(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    case: &Case,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+    since: Option<&(String, u64)>,
+) -> Result<()> {
+    let names: Vec<&str> = case.declared.iter().map(|d| d.name).collect();
+    expect_recorded(
+        eng,
+        sc,
+        case.id,
+        case.view,
+        target,
+        &names,
+        &["does not prove"],
+    )
+    .await?;
+    unproven_absent(eng, sc, case, pg, "the build").await?;
+    if let Some(since) = since {
+        for d in case.declared {
+            let ddl = myf_index_ddl(sc, since, d.name).await?;
+            ensure!(
+                ddl.is_empty(),
+                "{} (c): `{}`, which the SELECT does not prove, reached the target: {ddl:?}",
+                case.id,
+                d.name,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// After `what`: none of the refused declarations is on the table, and each is still said by
+/// exactly ONE ERROR line of this engine's log.
+async fn unproven_absent(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    case: &Case,
+    pg: Option<(&Client, &str)>,
+    what: &str,
+) -> Result<()> {
+    let got = idx_names(sc, pg, case.view).await?;
+    for d in case.declared {
+        ensure!(
+            !got.iter().any(|n| n.ends_with(d.name)),
+            "{} (c) after {what}: `{}`, which the SELECT does not prove, is on the table: {got:?}",
+            case.id,
+            d.name,
+        );
+        let n = failed_error_lines(&eng.log_path, d.name)?;
+        ensure!(
+            n == 1,
+            "{} (c) after {what}: the refusal of `{}` must be ONE ERROR line, it is {n}: {:?}",
+            case.id,
+            d.name,
+            reported_lines(&eng.log_path, d.name)?,
+        );
+    }
+    Ok(())
+}
+
+/// The end of a refused case: a further recheck period (two more reads of the target are the
+/// period coming round, not time having passed) adds no ERROR and builds nothing, the record still
+/// names every declaration, and nothing was rebuilt since `snap`.
+async fn unproven_quiet(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    case: &Case,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+    snap: &lazyview::Snapshot,
+) -> Result<()> {
+    let reads = eng.snapshot().index_catalog_reads;
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        if eng.snapshot().index_catalog_reads >= reads + 2 {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{} (c): no recheck period ran, so the pass that must stay silent was never measured",
+            case.id,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    unproven_absent(eng, sc, case, pg, "a recheck period").await?;
+    let rec = failed_record(sc, case.view, target).await?;
+    for d in case.declared {
+        ensure!(
+            rec.iter().any(|f| f.index == d.name),
+            "{} (c): the record lost `{}`: {rec:?}",
+            case.id,
+            d.name,
+        );
+    }
+    let d = eng.snapshot().since(snap);
+    ensure!(
+        d.full_rebuilds == 0,
+        "{} (c): the refused declarations rebuilt the view ({})",
+        case.id,
+        d.full_rebuilds,
+    );
+    Ok(())
+}
+
+/// A restart of a refused case's MySQL-family leg: the record is read back, the start says each
+/// refusal once more (owner 2026-12-04: one line per recorded declaration per target per start),
+/// nothing is built, and the view is `ready` again. Returns the new engine.
+async fn unproven_restart(
+    ctx: &Ctx,
+    db: &Db,
+    eng: Engine,
+    sc: &mut Conn,
+    case: &Case,
+) -> Result<Engine> {
+    eng.stop().await?;
+    let mut eng = ctx.start_engine(db, &[])?;
+    let reads_at_start = eng.snapshot().index_catalog_reads;
+    settle(
+        &mut eng,
+        sc,
+        case.id,
+        case.view,
+        "source",
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    let deadline = std::time::Instant::now() + t_ready();
+    loop {
+        eng.check_alive()?;
+        if eng.snapshot().index_catalog_reads > reads_at_start {
+            break;
+        }
+        ensure!(
+            std::time::Instant::now() <= deadline,
+            "{} (c) restart: the restarted engine never asked the target for its indexes",
+            case.id,
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    unproven_absent(&mut eng, sc, case, None, "a restart").await?;
+    let rec = failed_record(sc, case.view, "source").await?;
+    for d in case.declared {
+        ensure!(
+            rec.iter().any(|f| f.index == d.name),
+            "{} (c) restart: the record of `{}` did not survive the restart: {rec:?}",
+            case.id,
+            d.name,
+        );
+    }
+    Ok(eng)
+}
+
 /// Waits (bounded, 50 ms) until the declared `u_status_grp` is on the view's table.
 async fn unique_built(
     eng: &mut Engine,
@@ -5335,35 +5517,40 @@ async fn rk_converged(
     }
 }
 
-/// #650 — the evidence (m2-cdc T24: one transient 1062 right after an order was created retired a
-/// UNIQUE the source table itself carries): the SAME source row written twice in one flush, as a
-/// new row value (keyless) or under a new row key (keyed), while its old row still holds the unique
-/// value. `edge · MYF · PG`
-/// (a) `u_code_part (code, part)` declared and built on two views over corpus `RK`:
-///     `CASE_REKEY_GRID`, the evidence's keyless grid, and `CASE_REKEY_KEYED`, a keyed one (the
-///     shape asserted: `_lv_row` on the keyed table only);
-/// (b) one source transaction per step. Grid: parent 3's LEFT JOIN finds a child; parent 1's child
-///     changes; parent 1 loses its child; parent 2's child is replaced; parent 4's own key changes
-///     (`id` 4 -> 40); parent 2 is deleted while a new parent 50 takes its `('c2', 1)`. Keyed:
-///     parent 3's LEFT JOIN finds an address (row key `(3, NULL)` -> `(3, 9)`), parent 1's loses
-///     it, parent 2's is replaced, then the same unit re-key and hand-over;
-/// (c) after every step the view is the source and the index is still on the table; nothing is
-///     recorded or logged as ERROR, nothing is rebuilt. RED before #650: the changed row's new value
-///     or key was INSERTed while its old row still held `(code, part)` (#399 keeps a unit's old rows
-///     until the new ones are in), the UNIQUE refused that transient duplicate twice (the flush and
-///     its retry), and the index was retired for good.
+/// #650's join shapes under the proof gate (owner 2026-12-29): a UNIQUE declared over a LEFT JOIN
+/// view is refused, because only the later join rung (R4) could prove it — and over the keyless
+/// grid it really is not unique (a parent with two children repeats its `(code, part)`). `edge · MYF
+/// · PG`
+/// (a) `u_code_part (code, part)` declared on two views over corpus `RK`: `CASE_REKEY_GRID`, the
+///     #650 evidence's keyless grid, and `CASE_REKEY_KEYED`, a keyed one (the shape still asserted:
+///     `_lv_row` on the keyed table only);
+/// (b) one source transaction per step, #650's own: grid — parent 3's LEFT JOIN finds a child;
+///     parent 1's child changes; parent 1 loses its child; parent 2's child is replaced; parent 4's
+///     own key changes (`id` 4 -> 40); parent 2 is deleted while a new parent 50 takes its
+///     `('c2', 1)`; keyed — parent 3's LEFT JOIN finds an address (row key `(3, NULL)` -> `(3, 9)`),
+///     parent 1's loses it, parent 2's is replaced, then the same unit re-key and hand-over;
+/// (c) the refusal contract: the view `ready`, the declaration recorded with the gate's reason and
+///     said by ONE ERROR line, no `CREATE` of it in the binlog (MySQL family), never on the table;
+///     after every step the view is the source; a recheck period adds no ERROR; nothing is rebuilt;
+///     and after a restart the start says it once more and builds nothing. RED before the gate: the
+///     index was built. #650's write order for a UNIQUE whose row changes key or value in one flush
+///     keeps its E2E proof on a key the SELECT proves —
+///     [`idx_unique_move_within_flush_keeps_the_index`] (a re-key and a hand-over) — and the join
+///     legs return with R4.
 #[test]
-fn idx_unique_rekey_within_flush_keeps_the_index() {
+fn idx_unique_over_a_join_is_refused_through_rekeys() {
     scenario(
-        "idx_unique_rekey_within_flush_keeps_the_index",
+        "idx_unique_over_a_join_is_refused_through_rekeys",
         |ctx| async move {
             for (case, steps, keyed) in [
                 (&CASE_REKEY_GRID, REKEY_GRID_STEPS, false),
                 (&CASE_REKEY_KEYED, REKEY_KEYED_STEPS, true),
             ] {
-                let (_db, mut eng, mut sc) =
-                    open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
-                rekey_kept(&mut eng, &mut sc, case, steps, keyed, "source", None).await?;
+                let (db, mut eng, mut sc, since) =
+                    open_marked(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+                rekey_refused(&mut eng, &mut sc, case, steps, keyed, "source", None, Some(&since))
+                    .await?;
+                let eng = unproven_restart(&ctx, &db, eng, &mut sc, case).await?;
                 eng.stop().await?;
                 with_pg(
                     &ctx,
@@ -5372,7 +5559,8 @@ fn idx_unique_rekey_within_flush_keeps_the_index() {
                     &[],
                     move |client, schema, mut eng, mut sc| async move {
                         let pg = Some((&client, schema.as_str()));
-                        rekey_kept(&mut eng, &mut sc, case, steps, keyed, "pg", pg).await?;
+                        rekey_refused(&mut eng, &mut sc, case, steps, keyed, "pg", pg, None)
+                            .await?;
                         eng.stop().await
                     },
                 )
@@ -5383,7 +5571,7 @@ fn idx_unique_rekey_within_flush_keeps_the_index() {
     );
 }
 
-/// The steps of [`idx_unique_rekey_within_flush_keeps_the_index`], each one source transaction.
+/// The steps of [`idx_unique_over_a_join_is_refused_through_rekeys`], each one source transaction.
 type Steps = &'static [(&'static str, &'static [&'static str])];
 
 /// The keyless grid's steps: the joined child found, changed, lost and replaced, then the unit's
@@ -5455,8 +5643,9 @@ const REKEY_KEYED_STEPS: Steps = &[
     ),
 ];
 
-/// [`idx_unique_rekey_within_flush_keeps_the_index`] for one view on one target.
-async fn rekey_kept(
+/// [`idx_unique_over_a_join_is_refused_through_rekeys`] for one view on one target.
+#[allow(clippy::too_many_arguments)]
+async fn rekey_refused(
     eng: &mut Engine,
     sc: &mut Conn,
     case: &Case,
@@ -5464,10 +5653,11 @@ async fn rekey_kept(
     keyed: bool,
     target: &str,
     pg: Option<(&Client, &str)>,
+    since: Option<&(String, u64)>,
 ) -> Result<()> {
     let (id, view) = (case.id, case.view);
     settle(eng, sc, id, view, target, "ready", t_ready()).await?;
-    idx_built(eng, sc, id, pg, view, "u_code_part").await?;
+    unproven_refused(eng, sc, case, target, pg, since).await?;
     let all = match pg {
         None => myf_idx(sc, view).await?,
         Some((client, schema)) => pg_idx(client, schema, view).await?,
@@ -5488,9 +5678,9 @@ async fn rekey_kept(
         rk_converged(eng, sc, case, pg)
             .await
             .with_context(|| format!("{id} (b) {what}"))?;
-        idx_kept(sc, id, pg, view, target, "u_code_part", what).await?;
+        unproven_absent(eng, sc, case, pg, what).await?;
     }
-    idx_kept_quietly(eng, sc, id, view, target, "u_code_part", &snap).await
+    unproven_quiet(eng, sc, case, target, pg, &snap).await
 }
 
 /// #650 — the case no write order applies without a transaction: two rows that SWAP their unique
@@ -6048,10 +6238,14 @@ async fn pg_index_oid(client: &Client, schema: &str, index: &str) -> Result<i64>
 // incremental view its epoch companion, so a keyless move of one compares it as an instant); that
 // arm is the unit case at mv.rs:4506 and its PostgreSQL twin.
 //
-// No source table carries a UNIQUE of its own: a person's own unique key would make the source
-// refuse the very exchange the case writes in its one transaction, while every FINAL state here
-// satisfies both of the view's declarations — which is what makes a retired index a lazyview bug
-// and not a data bug (owner 2026-12-01).
+// Corpus `TW` carries no UNIQUE of its own and its views are LEFT JOINs: since the proof gate (owner
+// 2026-12-29) their declarations are refused — only the later join rung (R4) could prove the keyed
+// one, and the keyless grid really is not unique — so those legs assert the refusal contract. The
+// two-declaration subjects of the keyed shape run on corpus `TWK`, whose source keys make a
+// single-table SELECT prove both declarations (R3): a source transaction there reaches each final
+// state through statements that keep its keys, and the flush, which writes only the final rows, owes
+// the same order as before — every FINAL state satisfies both declarations, so a retired index is a
+// lazyview bug and not a data bug (owner 2026-12-01).
 // ---------------------------------------------------------------------------------------------
 
 /// #652 r5's corpus: five parents, reached one row each by a keyed LEFT JOIN (`addr_id` -> `addrs`,
@@ -6075,15 +6269,26 @@ const TW: &[&str] = &[
     "INSERT INTO children VALUES (10,1,'n10'),(20,2,'n20')",
 ];
 
-/// The keyed shape: every changed parent is an upsert of its own row, so the writes the plan orders
-/// are the rows of one multi-row statement (which both families check row by row).
+/// #652 r5's corpus for a key the SELECT proves: `TW`'s parents without the joined tables, with
+/// `sku` NOT NULL (fresh values where `TW` holds NULL) and both declarations as the table's own NOT
+/// NULL UNIQUE keys, so `SELECT id, code, part, sku FROM parents` proves `u_code_part` and `u_sku`
+/// (R3).
+const TWK: &[&str] = &[
+    "CREATE TABLE parents (id INT PRIMARY KEY, code VARCHAR(16) NOT NULL, part INT NOT NULL, \
+     sku VARCHAR(16) NOT NULL, UNIQUE KEY u_cp (code, part), UNIQUE KEY u_s (sku))",
+    "INSERT INTO parents VALUES (1,'c1',1,'s1'),(2,'c2',2,'s2'),(3,'c3',3,'s3'),(4,'c4',4,'w4'), \
+     (5,'c5',5,'w5')",
+];
+
+/// The keyed shape: the view projects the source's primary key, so every changed parent is an
+/// upsert of its own row, and the writes the plan orders are the rows of one multi-row statement
+/// (which both families check row by row).
 const CASE_TWO_KEYED: Case = Case {
     id: "E12-two",
     tag: "idx_e12_two",
-    ddl: TW,
+    ddl: TWK,
     view: "parent_sku",
-    select: "SELECT p.id AS id, p.code AS code, p.part AS part, p.sku AS sku, a.city AS j \
-             FROM parents p LEFT JOIN addrs a ON a.id = p.addr_id",
+    select: "SELECT id, code, part, sku FROM parents",
     decls: &[
         "CREATE UNIQUE INDEX u_code_part ON parent_sku (code, part)",
         "CREATE UNIQUE INDEX u_sku ON parent_sku (sku)",
@@ -6149,7 +6354,7 @@ const CASE_TS_GRID: Case = Case {
 const CASE_TWO_CYCLE: Case = Case {
     id: "E12-twox",
     tag: "idx_e12_twox",
-    ddl: TW,
+    ddl: TWK,
     view: "parent_sku",
     select: CASE_TWO_KEYED.select,
     decls: CASE_TWO_KEYED.decls,
@@ -6171,14 +6376,13 @@ struct Read {
     cols: usize,
 }
 
-/// The keyed view's reads: `(id, code, part, sku, j)` with the address's city.
-const READ_KEYED: Read = Read {
-    src: "SELECT p.id, p.code, p.part, p.sku, a.city FROM parents p \
-          LEFT JOIN addrs a ON a.id = p.addr_id ORDER BY p.id",
-    mf: "SELECT id, code, part, sku, j FROM parent_sku ORDER BY id",
-    pg: "SELECT id::text, code::text, part::text, sku::text, j::text \
+/// The keyed view's reads: `(id, code, part, sku)` of the one table.
+const READ_ONE: Read = Read {
+    src: "SELECT id, code, part, sku FROM parents ORDER BY id",
+    mf: "SELECT id, code, part, sku FROM parent_sku ORDER BY id",
+    pg: "SELECT id::text, code::text, part::text, sku::text \
          FROM \"{schema}\".parent_sku ORDER BY id",
-    cols: 5,
+    cols: 4,
 };
 
 /// The keyless view's reads: the same columns, the child's `note` in place of the city.
@@ -6250,33 +6454,60 @@ async fn conv(
     }
 }
 
+/// The write shape an r5 case is written for, as the view table's engine keys show it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shape {
+    /// Keyed by the source's primary key: the table's own PRIMARY KEY, no `_lv_row`.
+    Primary,
+    /// Rows reached through the unit: neither a PRIMARY KEY nor `_lv_row`, a changed unit written
+    /// as a multiset (#399).
+    Keyless,
+}
+
+/// The table's engine keys prove `shape`.
+async fn two_shape(
+    sc: &mut Conn,
+    case: &Case,
+    pg: Option<(&Client, &str)>,
+    shape: Shape,
+) -> Result<()> {
+    let all = match pg {
+        None => myf_idx(sc, case.view).await?,
+        Some((client, schema)) => pg_idx(client, schema, case.view).await?,
+    };
+    let has_row_key = all.iter().any(|(n, ..)| n.ends_with("lv_row"));
+    let has_primary = all
+        .iter()
+        .any(|(n, ..)| n == "PRIMARY" || n.ends_with("_pkey"));
+    let got = match (has_primary, has_row_key) {
+        (true, false) => Some(Shape::Primary),
+        (false, false) => Some(Shape::Keyless),
+        _ => None,
+    };
+    ensure!(
+        got == Some(shape),
+        "{} (a): the view was meant to be {shape:?} and its table carries {:?}",
+        case.id,
+        all.iter().map(|(n, ..)| n).collect::<Vec<_>>(),
+    );
+    Ok(())
+}
+
 /// A case's start: `ready`, every declared UNIQUE of the case built, and the table's engine keys
-/// proving the shape the case is written for (`_lv_row` on the keyed view only).
+/// proving the shape the case is written for.
 async fn two_setup(
     eng: &mut Engine,
     sc: &mut Conn,
     case: &Case,
     target: &str,
     pg: Option<(&Client, &str)>,
-    keyed: bool,
+    shape: Shape,
 ) -> Result<()> {
     settle(eng, sc, case.id, case.view, target, "ready", t_ready()).await?;
     for d in case.declared {
         idx_built(eng, sc, case.id, pg, case.view, d.name).await?;
     }
-    let all = match pg {
-        None => myf_idx(sc, case.view).await?,
-        Some((client, schema)) => pg_idx(client, schema, case.view).await?,
-    };
-    let has_row_key = all.iter().any(|(n, ..)| n.ends_with("lv_row"));
-    ensure!(
-        has_row_key == keyed,
-        "{} (a): the view was meant to be {} and its table carries {:?}",
-        case.id,
-        if keyed { "keyed" } else { "keyless" },
-        all.iter().map(|(n, ..)| n).collect::<Vec<_>>(),
-    );
-    Ok(())
+    two_shape(sc, case, pg, shape).await
 }
 
 /// #652 r5 (c) after a step whose every state satisfies the declarations: EVERY declared UNIQUE of
@@ -6310,13 +6541,12 @@ async fn all_quiet(
     Ok(())
 }
 
-/// One r5 leg: the case, the shape its table must carry (`_lv_row` on it for the keyed view, not
-/// for the keyless one), and the three reads that compare its rows on the source and on both target
-/// families.
+/// One r5 leg: the case, the shape its table must carry, and the three reads that compare its rows
+/// on the source and on both target families.
 #[derive(Clone, Copy)]
 struct Leg {
     case: &'static Case,
-    keyed: bool,
+    shape: Shape,
     read: &'static Read,
 }
 
@@ -6332,7 +6562,7 @@ async fn steps_kept(
     pg: Option<(&Client, &str)>,
 ) -> Result<()> {
     let (case, read) = (leg.case, leg.read);
-    two_setup(eng, sc, case, target, pg, leg.keyed).await?;
+    two_setup(eng, sc, case, target, pg, leg.shape).await?;
     conv(eng, sc, case.id, "the corpus", pg, read).await?;
     let snap = eng.snapshot();
     for &(what, sqls) in steps {
@@ -6347,11 +6577,67 @@ async fn steps_kept(
     all_quiet(eng, sc, case, target, &snap).await
 }
 
+/// One keyless r5 leg under the proof gate: (a) the view `ready` in the shape the case is written
+/// for, its declarations refused ([`unproven_refused`]); (b) the case's own source transactions;
+/// (c) at every convergence the view is the source and none of the declarations is on the table,
+/// and in the end a recheck period adds nothing and nothing was rebuilt.
+async fn steps_refused(
+    eng: &mut Engine,
+    sc: &mut Conn,
+    leg: &Leg,
+    steps: Steps,
+    target: &str,
+    pg: Option<(&Client, &str)>,
+    since: Option<&(String, u64)>,
+) -> Result<()> {
+    let (case, read) = (leg.case, leg.read);
+    settle(eng, sc, case.id, case.view, target, "ready", t_ready()).await?;
+    unproven_refused(eng, sc, case, target, pg, since).await?;
+    two_shape(sc, case, pg, leg.shape).await?;
+    conv(eng, sc, case.id, "the corpus", pg, read).await?;
+    let snap = eng.snapshot();
+    for &(what, sqls) in steps {
+        for sql in sqls {
+            exec(sc, sql).await?;
+        }
+        conv(eng, sc, case.id, what, pg, read)
+            .await
+            .with_context(|| format!("{} (b) {what}", case.id))?;
+        unproven_absent(eng, sc, case, pg, what).await?;
+    }
+    unproven_quiet(eng, sc, case, target, pg, &snap).await
+}
+
+/// One keyless r5 case on both targets under the proof gate: the MySQL-family leg with its binlog
+/// read and a restart ([`unproven_restart`]), then the PostgreSQL leg.
+async fn refused_both(ctx: &Arc<Ctx>, leg: Leg, steps: Steps) -> Result<()> {
+    let case = leg.case;
+    let (db, mut eng, mut sc, since) =
+        open_marked(ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+    steps_refused(&mut eng, &mut sc, &leg, steps, "source", None, Some(&since)).await?;
+    let eng = unproven_restart(ctx, &db, eng, &mut sc, case).await?;
+    eng.stop().await?;
+    with_pg(
+        ctx,
+        case,
+        Some("pg"),
+        &[],
+        move |client, schema, mut eng, mut sc| async move {
+            let pg = Some((&client, schema.as_str()));
+            steps_refused(&mut eng, &mut sc, &leg, steps, "pg", pg, None).await?;
+            eng.stop().await
+        },
+    )
+    .await
+}
+
 /// #652 r5 (guard R4 finding 1) — a view that declares TWO UNIQUEs, keyed: the edges of both are
 /// satisfied by one order, and neither index alone needs the order the merged plan gives. `edge · MYF · PG`
-/// (a) `u_code_part (code, part)` and `u_sku (sku)` declared on `parent_sku` (the keyed shape:
-///     `_lv_row` on its table, every changed parent an upsert of its own row), corpus `TW`;
-/// (b) two steps, each ONE source transaction:
+/// (a) `u_code_part (code, part)` and `u_sku (sku)` declared on `parent_sku`, a single-table view
+///     over corpus `TWK` whose source keys make the SELECT prove both (R3); the keyed shape: the
+///     view's own PRIMARY KEY, every changed parent an upsert of its own row;
+/// (b) two steps, each ONE source transaction (its statements ordered so each keeps the source
+///     keys; the flush writes only the final rows, whose hand-offs are these):
 ///     - row 1 takes `('c3', 3)` from row 3 and row 2 takes `'s3'` from row 3 (row 3 gives both up
 ///       in the same transaction) while row 4 takes `'s1'` from row 1: `u_code_part` alone puts row
 ///       1 in a later group (3 hands to 1, after the statement's own row-key order), `u_sku` alone
@@ -6375,9 +6661,9 @@ fn idx_unique_two_declared_keyed_moves_keep_both() {
                     "one index orders a row in place, the second forces a later group",
                     &[
                         "START TRANSACTION",
+                        "UPDATE parents SET code = 'x3', part = 9, sku = 'z3' WHERE id = 3",
                         "UPDATE parents SET code = 'c3', part = 3, sku = 'n1' WHERE id = 1",
                         "UPDATE parents SET code = 'c2b', part = 2, sku = 's3' WHERE id = 2",
-                        "UPDATE parents SET code = 'x3', part = 9, sku = NULL WHERE id = 3",
                         "UPDATE parents SET sku = 's1' WHERE id = 4",
                         "COMMIT",
                     ],
@@ -6387,21 +6673,21 @@ fn idx_unique_two_declared_keyed_moves_keep_both() {
                     &[
                         "START TRANSACTION",
                         "UPDATE parents SET code = 'q1', part = 1 WHERE id = 1",
-                        "UPDATE parents SET code = 'c2c', part = 2, sku = 's1' WHERE id = 2",
                         "UPDATE parents SET code = 'c3', part = 3, sku = 'k4' WHERE id = 4",
+                        "UPDATE parents SET code = 'c2c', part = 2, sku = 's1' WHERE id = 2",
                         "COMMIT",
                     ],
                 ),
             ];
             let leg = Leg {
                 case: &CASE_TWO_KEYED,
-                keyed: true,
-                read: &READ_KEYED,
+                shape: Shape::Primary,
+                read: &READ_ONE,
             };
             let (_db, mut eng, mut sc) = open(
                 &ctx,
                 CASE_TWO_KEYED.tag,
-                TW,
+                TWK,
                 &spec_of(&CASE_TWO_KEYED, None),
                 &[],
             )
@@ -6425,8 +6711,11 @@ fn idx_unique_two_declared_keyed_moves_keep_both() {
 }
 
 /// #652 r5 (guard R4 finding 1) — the same two declarations over the KEYLESS view, where a row that
-/// goes and a new row of its unit that comes become ONE move in place (`pair_moves`), including the
-/// leftovers its value test does not pair. `edge · MYF · PG`
+/// goes and a new row of its unit that comes would become ONE move in place (`pair_moves`). Since
+/// the proof gate (owner 2026-12-29) both are REFUSED: the view LEFT JOINs a child that is not
+/// at most one per parent, so `code` and `sku` really can repeat; the case asserts the refusal
+/// contract through its own steps, and its write-order leg returns with the join rung (R4).
+/// `edge · MYF · PG`
 /// (a) `u_code (code)` and `u_sku (sku)` on `parent_notes` (no `_lv_row`: the children are reached
 ///     through the unit); (b) two steps, each ONE source transaction:
 ///     - parent 2's joined child changes AND parent 2 takes `'c4'` from parent 4 and `'s3'` from
@@ -6435,14 +6724,14 @@ fn idx_unique_two_declared_keyed_moves_keep_both() {
 ///     - parent 1 gives up `'s1'` and parent 2 takes it while both rows change: the plan keeps the
 ///       two moves in the one group, in the unit order, so the free precedes the take inside the one
 ///       statement (no later group: the order the plan needed is the one it already had);
-/// (c) as the keyed case: the view is the source at every convergence, both indexes are kept,
-///     nothing is recorded, logged or rebuilt. RED before #650: #399 writes a changed unit's new
-///     rows before its old ones go, so a new row carried a `code` or a `sku` another unit's old row
-///     still held, and the refusal retired the index it named.
+/// (c) the refusal contract ([`steps_refused`]): both declarations recorded with the gate's reason,
+///     ONE ERROR line each, no `CREATE` in the binlog, never on the table; the view is the source at
+///     every convergence; a recheck period adds nothing; nothing is rebuilt; a restart says each
+///     once more and builds neither. RED before the gate: both were built.
 #[test]
-fn idx_unique_two_declared_keyless_moves_keep_both() {
+fn idx_unique_two_declared_keyless_are_refused() {
     scenario(
-        "idx_unique_two_declared_keyless_moves_keep_both",
+        "idx_unique_two_declared_keyless_are_refused",
         |ctx| async move {
             let steps: Steps = &[
                 (
@@ -6469,39 +6758,20 @@ fn idx_unique_two_declared_keyless_moves_keep_both() {
             ];
             let leg = Leg {
                 case: &CASE_TWO_GRID,
-                keyed: false,
+                shape: Shape::Keyless,
                 read: &READ_GRID,
             };
-            let (_db, mut eng, mut sc) = open(
-                &ctx,
-                CASE_TWO_GRID.tag,
-                TW,
-                &spec_of(&CASE_TWO_GRID, None),
-                &[],
-            )
-            .await?;
-            steps_kept(&mut eng, &mut sc, &leg, steps, "source", None).await?;
-            eng.stop().await?;
-            with_pg(
-                &ctx,
-                &CASE_TWO_GRID,
-                Some("pg"),
-                &[],
-                move |client, schema, mut eng, mut sc| async move {
-                    let pg = Some((&client, schema.as_str()));
-                    steps_kept(&mut eng, &mut sc, &leg, steps, "pg", pg).await?;
-                    eng.stop().await
-                },
-            )
-            .await
+            refused_both(&ctx, leg, steps).await
         },
     );
 }
 
 /// #652 r5 (guard R4 finding 1) — the cross-index cycle: TWO UNIQUEs whose writes every SINGLE index
 /// orders in place, and which only their LIST puts in a cycle. `edge · MYF · PG`
-/// (a) `u_code_part (code, part)` and `u_sku (sku)` on `parent_sku`, corpus `TW`; (b) ONE source
-/// transaction: row 1 takes `('c3', 3)` from row 3 and row 3 takes `'s1'` from row 1. Over
+/// (a) `u_code_part (code, part)` and `u_sku (sku)` on `parent_sku`, the single-table view over
+/// corpus `TWK` whose source keys make the SELECT prove both (R3); (b) ONE source transaction: row 1
+/// takes `('c3', 3)` from row 3 and row 3 takes `'s1'` from row 1 (through a value neither keeps,
+/// as the source keys demand; the flush writes only the exchanged rows). Over
 /// `(code, part)` alone the two writes need one edge, 3 before 1; over `(sku)` alone they need the
 /// other, 1 before 3; no single declaration contains a cycle, and `u_sku`'s edge is what closes one
 /// in the union — so `describe` names both indexes for it;
@@ -6519,16 +6789,17 @@ fn idx_unique_two_declared_cycle_names_both_declarations() {
         |ctx| async move {
             let case = &CASE_TWO_CYCLE;
             let id = case.id;
-            let read: &'static Read = &READ_KEYED;
+            let read: &'static Read = &READ_ONE;
             let cycle: &[&str] = &[
                 "START TRANSACTION",
+                "UPDATE parents SET code = 'y3', part = 8, sku = 'cycle3' WHERE id = 3",
                 "UPDATE parents SET code = 'c3', part = 3, sku = 'k1' WHERE id = 1",
-                "UPDATE parents SET code = 'y3', part = 8, sku = 's1' WHERE id = 3",
+                "UPDATE parents SET sku = 's1' WHERE id = 3",
                 "COMMIT",
             ];
             let (_db, mut eng, mut sc) =
-                open(&ctx, case.tag, TW, &spec_of(case, None), &[]).await?;
-            two_setup(&mut eng, &mut sc, case, "source", None, true).await?;
+                open(&ctx, case.tag, TWK, &spec_of(case, None), &[]).await?;
+            two_setup(&mut eng, &mut sc, case, "source", None, Shape::Primary).await?;
             conv(&mut eng, &mut sc, id, "the corpus", None, read).await?;
             let snap = eng.snapshot();
             for sql in cycle {
@@ -6628,7 +6899,7 @@ fn idx_unique_two_declared_cycle_names_both_declarations() {
                 move |client, schema, mut eng, mut sc| async move {
                     let view = case.view;
                     let pg = Some((&client, schema.as_str()));
-                    two_setup(&mut eng, &mut sc, case, "pg", pg, true).await?;
+                    two_setup(&mut eng, &mut sc, case, "pg", pg, Shape::Primary).await?;
                     conv(&mut eng, &mut sc, id, "the corpus", pg, read).await?;
                     let snap = eng.snapshot();
                     for sql in cycle {
@@ -6697,8 +6968,11 @@ fn idx_unique_two_declared_cycle_names_both_declarations() {
     );
 }
 
-/// #652 r5 (guard R4 finding 2) — the UNIQUE over a NULLABLE column: the shapes the order plan does
-/// not order, reached through real keyless moves on a server. `edge · MYF · PG`
+/// #652 r5 (guard R4 finding 2) — the UNIQUE over a NULLABLE column of a keyless LEFT JOIN view.
+/// Since the proof gate (owner 2026-12-29) it is REFUSED: no rule proves a nullable column of a
+/// join unique (R3 takes only NOT NULL keys of one table, the join rung R4 is not enabled); the case
+/// asserts the refusal contract through its own NULL moves, whose write-order leg returns with R4.
+/// `edge · MYF · PG`
 /// (a) `u_sku (sku)` ALONE on `parent_notes`, with `sku` NULL in parents 4 and 5 of corpus `TW`;
 /// (b) two steps, each ONE source transaction:
 ///     - parent 1 takes `'s2'` from parent 2 while parent 4 holds NULL and changes another column
@@ -6709,12 +6983,14 @@ fn idx_unique_two_declared_cycle_names_both_declarations() {
 ///       `(sku) IS NULL` (`exact_conj`; PostgreSQL's `filter_bind` binds the same key as `IS NULL`),
 ///       the NULL is no value the plan moves, and parent 3's surplus new copy still waits behind its
 ///       unit's own move (#399);
-/// (c) at every convergence the view is the source, the index is kept, and nothing is recorded,
-///     logged or rebuilt; at the end `sku` is NULL exactly where it was and holds what each step
-///     handed it. RED before #650 in both steps: a new row took a value an old row still held.
+/// (c) the refusal contract ([`steps_refused`]): recorded with the gate's reason, ONE ERROR line, no
+///     `CREATE` in the binlog, never on the table, a recheck period adds nothing, nothing is
+///     rebuilt, a restart says it once more; at every convergence the view is the source; at the end
+///     `sku` is NULL exactly where it was and holds what each step handed it. RED before the gate:
+///     the index was built.
 #[test]
-fn idx_unique_nullable_move_ignores_the_null_rows() {
-    scenario("idx_unique_nullable_move_ignores_the_null_rows", |ctx| {
+fn idx_unique_nullable_over_a_join_is_refused() {
+    scenario("idx_unique_nullable_over_a_join_is_refused", |ctx| {
         async move {
             let steps: Steps = &[
                 (
@@ -6740,10 +7016,10 @@ fn idx_unique_nullable_move_ignores_the_null_rows() {
             ];
             let leg = Leg {
                 case: &CASE_NULL_GRID,
-                keyed: false,
+                shape: Shape::Keyless,
                 read: &READ_GRID,
             };
-            let (_db, mut eng, mut sc) = open(
+            let (db, mut eng, mut sc, since) = open_marked(
                 &ctx,
                 CASE_NULL_GRID.tag,
                 TW,
@@ -6751,7 +7027,7 @@ fn idx_unique_nullable_move_ignores_the_null_rows() {
                 &[],
             )
             .await?;
-            steps_kept(&mut eng, &mut sc, &leg, steps, "source", None).await?;
+            steps_refused(&mut eng, &mut sc, &leg, steps, "source", None, Some(&since)).await?;
             // The NULLs are still there and no row took one over: `sku` is NULL exactly for the row
             // that never held a value, and the moved ones hold what the step handed them.
             let skus = rows(&mut sc, "SELECT id, sku FROM parent_notes ORDER BY id").await?;
@@ -6766,6 +7042,7 @@ fn idx_unique_nullable_move_ignores_the_null_rows() {
                 "E12-null (c): a NULL is no value a move takes or gives, yet the column reads \
                  {skus:?}"
             );
+            let eng = unproven_restart(&ctx, &db, eng, &mut sc, &CASE_NULL_GRID).await?;
             eng.stop().await?;
             with_pg(
                 &ctx,
@@ -6774,7 +7051,7 @@ fn idx_unique_nullable_move_ignores_the_null_rows() {
                 &[],
                 move |client, schema, mut eng, mut sc| async move {
                     let pg = Some((&client, schema.as_str()));
-                    steps_kept(&mut eng, &mut sc, &leg, steps, "pg", pg).await?;
+                    steps_refused(&mut eng, &mut sc, &leg, steps, "pg", pg, None).await?;
                     eng.stop().await
                 },
             )
@@ -6783,8 +7060,11 @@ fn idx_unique_nullable_move_ignores_the_null_rows() {
     });
 }
 
-/// #652 r5 (guard R4 finding 2) — the UNIQUE over a non-text column: `u_ts` over
-/// `ts TIMESTAMP(6)`, with the JSON and the NULLable column in the same keyless rows. `edge · MYF · PG`
+/// #652 r5 (guard R4 finding 2) — the UNIQUE over a non-text column of a keyless LEFT JOIN view:
+/// `u_ts` over `ts TIMESTAMP(6)`, with the JSON and the NULLable column in the same keyless rows.
+/// Since the proof gate (owner 2026-12-29) it is REFUSED (a join, and a nullable column: no rule
+/// proves it); the case asserts the refusal contract through its own moves, whose write-order leg
+/// returns with the join rung (R4). `edge · MYF · PG`
 /// (a) `u_ts` on `parent_ts`, which projects `ts`, the NULLable `sku` and `doc JSON` (the JSON is a
 ///     WHERE component and not a key: MySQL refuses to index JSON, 3152, and PostgreSQL's `jsonb`
 ///     has no b-tree operator class); (b) two steps, each ONE source transaction:
@@ -6797,12 +7077,14 @@ fn idx_unique_nullable_move_ignores_the_null_rows() {
 ///       `filter_bind` on PostgreSQL — and with `(doc) <=> CAST(? AS JSON)` for the rows that hold
 ///       one;
 /// (c) at every convergence the view is the source, the `ts` and `doc` texts included, read the same
-///     way on both families; the index is kept, nothing is recorded, logged or rebuilt. RED before
-///     #650: the new row carried an instant another unit's old row still held.
+///     way on both families; the refusal contract ([`steps_refused`]): recorded with the gate's
+///     reason, ONE ERROR line, no `CREATE` in the binlog, never on the table, a recheck period adds
+///     nothing, nothing is rebuilt, a restart says it once more. RED before the gate: the index was
+///     built.
 #[test]
-fn idx_unique_timestamp_move_keeps_the_index() {
+fn idx_unique_timestamp_over_a_join_is_refused() {
     scenario(
-        "idx_unique_timestamp_move_keeps_the_index",
+        "idx_unique_timestamp_over_a_join_is_refused",
         |ctx| async move {
             let steps: Steps = &[
                 (
@@ -6827,31 +7109,10 @@ fn idx_unique_timestamp_move_keeps_the_index() {
             ];
             let leg = Leg {
                 case: &CASE_TS_GRID,
-                keyed: false,
+                shape: Shape::Keyless,
                 read: &READ_TS,
             };
-            let (_db, mut eng, mut sc) = open(
-                &ctx,
-                CASE_TS_GRID.tag,
-                TW,
-                &spec_of(&CASE_TS_GRID, None),
-                &[],
-            )
-            .await?;
-            steps_kept(&mut eng, &mut sc, &leg, steps, "source", None).await?;
-            eng.stop().await?;
-            with_pg(
-                &ctx,
-                &CASE_TS_GRID,
-                Some("pg"),
-                &[],
-                move |client, schema, mut eng, mut sc| async move {
-                    let pg = Some((&client, schema.as_str()));
-                    steps_kept(&mut eng, &mut sc, &leg, steps, "pg", pg).await?;
-                    eng.stop().await
-                },
-            )
-            .await
+            refused_both(&ctx, leg, steps).await
         },
     );
 }
@@ -9045,7 +9306,8 @@ async fn pg_open_snapshot_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
 ///   `src/target/decls.rs`) rather than pending or failed;
 /// * `u_owner_total` — a `UNIQUE` the key does **not** cover (two columns) and the rows satisfy, which
 ///   is the plain `CREATE UNIQUE INDEX` the build must actually send;
-/// * `u_dup` — a `UNIQUE` on `n` (the rows per owner), whose values corpus `B` repeats: 2, 2, 1.
+/// * `u_dup` — a `UNIQUE` on `n` (the rows per owner), whose values corpus `B` repeats: 2, 2, 1, and
+///   which the SELECT does not prove (`n` is an aggregate, not the `GROUP BY` cover).
 ///
 /// The table the view builds into is new and nobody has read it, yet `CREATE INDEX CONCURRENTLY`
 /// waits for every snapshot older than itself — that transaction's included, though it holds nothing
@@ -9062,10 +9324,13 @@ async fn pg_open_snapshot_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
 ///   The definition declares no `PRIMARY KEY` itself (the engine derived it from the group key), so
 ///   that key is read off the table (`pg_index.indisprimary`, `pg_pk` below) and `/stats` carries exactly
 ///   the declaration's own entry.
-/// * **(d) a UNIQUE the rows violate is refused once**: the view is `ready` without `u_dup`, the
-///   record names it with the server's own verdict on that build (`could not create unique index`,
-///   23505) in ONE ERROR line, and the plain build leaves nothing INVALID behind it — the same refusal
-///   rule as the online form, with no leftover to sweep.
+/// * **(d) a UNIQUE the SELECT does not prove is refused once**: since the proof gate (owner
+///   2026-12-29) the build never sends it — the view is `ready` without `u_dup`, the record names the
+///   gate's reason (`does not prove`) in ONE ERROR line, and nothing INVALID is left behind — the same
+///   refusal rule as the online form. (Before the gate the server refused it, `could not create unique
+///   index`; a declaration the SELECT proves cannot meet that on a first build, whose rows are the
+///   source's, so the server's own verdict is asserted on a live table by
+///   `idx_unique_proven_refused_by_the_rows_reports_and_survives`.)
 /// * **(e) the view serves all the while**: a row written on the source arrives, and the state row
 ///   stays `ready`.
 /// * **(f) nothing ever waited**: no `gave up after waiting` WARN in the log, the line a statement
@@ -9138,7 +9403,8 @@ async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
             // A UNIQUE the key does not cover (two columns) and the rows satisfy: the plain
             // `CREATE UNIQUE INDEX` the build must really send.
             "CREATE UNIQUE INDEX u_owner_total ON item_totals (owner_id, total)",
-            // `n` is the number of rows per owner: corpus `B` gives 2, 2, 1, so the rows refuse it.
+            // `n` is the number of rows per owner (2, 2, 1 in corpus `B`): no set the SELECT proves,
+            // so the proof gate refuses it.
             "CREATE UNIQUE INDEX u_dup ON item_totals (n)",
         ],
     );
@@ -9219,13 +9485,8 @@ async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
         st.covered_keys,
     );
 
-    // (d) the declaration the rows refuse: recorded once, the build goes on without it. The words are
-    // the server's own verdict on THIS build: a `CREATE UNIQUE INDEX` over duplicated rows answers
-    // `ERROR: could not create unique index "u_dup"` + `DETAIL: Key (n)=(2) is duplicated.` (23505),
-    // which is not the INSERT wording (`duplicate key value violates unique constraint`) — the reason
-    // the phrase pinned here is the errmsg, the one shape stable across the majors this case runs on.
-    // It reaches the record because `tokio_postgres::Error` carries the `DbError` as its cause, whose
-    // Display is `severity: message` plus DETAIL and HINT.
+    // (d) the declaration the SELECT does not prove: recorded once with the gate's reason, the build
+    // goes on without it and never sends it.
     let rec = expect_recorded(
         &mut eng,
         &mut sc,
@@ -9233,13 +9494,14 @@ async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
         VIEW,
         "pg",
         &["u_dup"],
-        &["could not create unique index"],
+        &["does not prove"],
     )
     .await?;
     ensure!(
         rec.iter()
             .all(|f| f.index != "i_total" && f.index != "u_owner" && f.index != "u_owner_total"),
-        "{CASE} (d) [{}]: the record refuses more than the UNIQUE the rows violate: {rec:?}",
+        "{CASE} (d) [{}]: the record refuses more than the UNIQUE the SELECT does not prove: \
+         {rec:?}",
         server.flavor,
     );
     let got = pg_idx(&cl, &schema, VIEW).await?;
@@ -9251,9 +9513,7 @@ async fn pg_first_build_leg(ctx: &Ctx, server: &pg::Server) -> Result<()> {
     let invalid = pg_invalid(&cl, &schema, VIEW).await?;
     ensure!(
         invalid.is_empty(),
-        "{CASE} (d) [{}]: a refused build left INVALID index(es) {invalid:?} on `{VIEW}`: a plain \
-         CREATE INDEX is one transaction, so nothing of a refused one stays on the table to be \
-         swept",
+        "{CASE} (d) [{}]: a refused declaration left INVALID index(es) {invalid:?} on `{VIEW}`",
         server.flavor,
     );
 
@@ -10330,9 +10590,10 @@ fn index_kind_supported_per_flavor() {
 
 /// Corpus `B` for the declared-`PRIMARY KEY` cases: the same two tables, but every `items` row has an
 /// `owner_id` of its own. Those cases declare a `UNIQUE` over the PREFIX of the key (`u_pre
-/// (owner_id)`) to prove rule (d) is about the exact column list and nothing else, and a prefix is
-/// only a structure the server will accept if the rows can satisfy it — with two groups of one owner
-/// the build dies with `1062 Duplicate entry` and the case is about the data, not about the key.
+/// (owner_id)`) to prove rule (d) is about the exact column list and nothing else: the key does not
+/// cover a prefix. Since the proof gate (owner 2026-12-29) the prefix is also REFUSED — a strict
+/// part of the `GROUP BY` cover the SELECT proves, whatever the rows hold — so the cases assert it as
+/// a recorded refusal, never covered and never built.
 /// `owner_id` is an ordinary column of `items` with no constraint on it, so the plan still derives the
 /// unit from the `GROUP BY` and minimizes nothing.
 const BP: &[&str] = &[
@@ -10463,10 +10724,12 @@ async fn replace_definition(c: &mut Conn, view: &str, text: &str) -> Result<()> 
 /// amount` + `ALTER TABLE v_pair ADD CONSTRAINT pk_pair PRIMARY KEY (owner_id, amount)` + a `UNIQUE` and
 /// a plain index over `(owner_id, amount)` + a `UNIQUE` over the prefix `(owner_id)`; (b) the view is
 /// built and fed; (c) the table ends with the ONE key it already had, in the order the operator wrote,
-/// plus `u_pre` and nothing else: rules (a) and (d) together say the key declares no structure and covers
-/// every declaration over exactly itself. `/stats` reports all three as satisfied (`covered_keys`),
-/// none of them pending or failed; and driving the reconciler over the same declarations again builds
-/// nothing (the table's CREATE TIME is the witness that no rebuild ran).
+/// and nothing else: rules (a) and (d) together say the key declares no structure and covers every
+/// declaration over exactly itself, while the prefix `u_pre` is not covered and the proof gate
+/// refuses it (a strict part of the `GROUP BY` cover: recorded failed with the gate's reason, never
+/// built). `/stats` reports the three as satisfied (`covered_keys`), none pending, `u_pre` alone
+/// failed; and driving the reconciler over the same declarations again builds nothing (the table's
+/// CREATE TIME is the witness that no rebuild ran). RED before the gate: `u_pre` was built.
 #[test]
 fn pk_declared_as_the_derived_key_needs_nothing() {
     scenario(
@@ -10484,7 +10747,8 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
                     "ALTER TABLE v_pair ADD INDEX i_key (owner_id, amount)",
                     "ALTER TABLE v_pair ADD UNIQUE KEY u_pre (owner_id)",
                 ],
-                declared: own_decls(vec![unique("u_pre", &["owner_id"])]),
+                // Nothing beyond the key is built: `u_pre` is refused by the proof gate.
+                declared: &[],
                 err: &[],
                 pg: false,
             };
@@ -10518,12 +10782,24 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
             );
             }
             ensure!(
-            got.iter().any(|(n, cols, u, _)| n == "u_pre"
-                && *cols == ["owner_id"]
-                && *u),
-            "PK-a (d): a UNIQUE over a PREFIX of the key forbids something the key does not, so it \
-             is its own structure and must be built: {got:?}"
-        );
+                !got.iter().any(|(n, ..)| n == "u_pre"),
+                "PK-a (d): a UNIQUE over a PREFIX of the `GROUP BY` cover is no set the SELECT \
+                 proves, so the gate refuses it and it is never built: {got:?}"
+            );
+            let rec = expect_recorded(
+                &mut eng,
+                &mut sc,
+                "PK-a",
+                "v_pair",
+                "source",
+                &["u_pre"],
+                &["does not prove"],
+            )
+            .await?;
+            ensure!(
+                rec.len() == 1,
+                "PK-a (d): the prefix is the one refusal: {rec:?}"
+            );
             // (c) `/stats`: satisfied, never pending, nothing failed. The record is derived from the
             // table by the reconcile pass and never persisted (so it cannot drift from the server),
             // which also means it arrives on that pass's own schedule: wait for the pass to have
@@ -10534,14 +10810,14 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
                 let st = eng.stats_of(&db, "v_pair")?;
                 if !st.covered_keys.is_empty()
                     && st.pending_indexes.is_empty()
-                    && st.failed_indexes.is_empty()
+                    && st.failed_indexes.len() == 1
                 {
                     break st;
                 }
                 ensure!(
                     std::time::Instant::now() < deadline,
-                    "PK-a (c): /stats never came to say the key is satisfied and nothing is owed or \
-                     refused: covered {:?}, pending {:?}, failed {:?}",
+                    "PK-a (c): /stats never came to say the key is satisfied, nothing is owed and \
+                     the prefix alone is refused: covered {:?}, pending {:?}, failed {:?}",
                     st.covered_keys,
                     st.pending_indexes,
                     st.failed_indexes
@@ -10572,7 +10848,7 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
             );
             ensure!(
                 !st.covered_keys.iter().any(|k| k.name == "u_pre"),
-                "PK-a (d): a built index is not covered by anything: {covered:?}"
+                "PK-a (d): a prefix of the key is not covered by it: {covered:?}"
             );
             ensure!(
             st.pending_indexes.is_empty(),
@@ -10581,8 +10857,8 @@ fn pk_declared_as_the_derived_key_needs_nothing() {
             st.pending_indexes
         );
             ensure!(
-                st.failed_indexes.is_empty(),
-                "PK-a: none of these declarations is a refusal: {:?}",
+                st.failed_indexes.len() == 1 && st.failed_indexes[0].index == "u_pre",
+                "PK-a: the prefix is the one refusal (the proof gate's): {:?}",
                 st.failed_indexes
             );
             // (c) the pass is idempotent, and silent: three more reconciles of the same declarations
@@ -10939,7 +11215,9 @@ fn pk_declared_over_another_set_is_refused() {
 ///
 /// (a) PK-a's view, key declared `(amount, owner_id)` from the start, plus a `UNIQUE` over the prefix
 /// `(owner_id)` and one over exactly the key (rule (d) on this family too); (c) the table's
-/// `indisprimary` reads `(amount, owner_id)`; then an UPDATE of an existing group (the upsert path), an
+/// `indisprimary` reads `(amount, owner_id)`, the prefix is refused by the proof gate (a strict part
+/// of the `GROUP BY` cover: recorded, never built; RED before the gate, which built it); then an
+/// UPDATE of an existing group (the upsert path), an
 /// INSERT of a new group and a DELETE, each of which the view must reach with the oracle.
 const CASE_PK_PG: Case = Case {
     id: "PK-pg",
@@ -10952,7 +11230,7 @@ const CASE_PK_PG: Case = Case {
         "ALTER TABLE v_pair ADD UNIQUE KEY u_key (amount, owner_id)",
         "ALTER TABLE v_pair ADD UNIQUE KEY u_pre (owner_id)",
     ],
-    declared: &[unique("u_pre", &["owner_id"])],
+    declared: &[],
     err: &[],
     pg: true,
 };
@@ -10983,9 +11261,20 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
             );
             let got = pg_idx(&client, &schema, "v_pair").await?;
             ensure!(
-                got.iter().any(|(n, ..)| n.ends_with("u_pre")),
-                "PK-pg (d): the prefix UNIQUE must be built: {got:?}"
+                !got.iter().any(|(n, ..)| n.ends_with("u_pre")),
+                "PK-pg (d): the prefix UNIQUE is no set the SELECT proves, so it is never built: \
+                 {got:?}"
             );
+            expect_recorded(
+                &mut eng,
+                &mut sc,
+                "PK-pg",
+                "v_pair",
+                "pg",
+                &["u_pre"],
+                &["does not prove"],
+            )
+            .await?;
             ensure!(
                 !got.iter().any(|(n, ..)| n.ends_with("u_key")),
                 "PK-pg (d): the table's own key covers `u_key`, so it must not exist: {got:?}"
@@ -10994,8 +11283,8 @@ fn pg_reordered_key_writes_on_the_key_it_has() {
                 got.iter()
                     .filter(|(n, _, u, _)| *u && !n.ends_with("_pkey"))
                     .count()
-                    == 1,
-                "PK-pg (b): the key plus the prefix UNIQUE are the only unique structures: {got:?}"
+                    == 0,
+                "PK-pg (b): the key is the only unique structure: {got:?}"
             );
             // (c) the writes: an UPDATE of an existing group is the upsert, and it must conflict on
             // the key the table has. Then a new group and a delete, and the whole row set as the
@@ -14265,17 +14554,20 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
 // where the statements are counted.
 
 /// The corpus of the three #661 legs: a table whose `code` column is compared under an
-/// accent-insensitive collation the leg probed ([`ai_collation`]) — `keyed` only decides whether the
+/// accent-insensitive collation the leg probed ([`ai_collation`]) — `keyed` decides whether the
 /// source has a primary key, which is what decides whether the view's rows have a row key at all
-/// (docs/internals.md: one without a primary key is written as a multiset, #399). No UNIQUE on the
-/// source: the index that can be broken is the one the view declares, and the equality that breaks it
-/// is the server's own, not one the write layer computes.
+/// (docs/internals.md: one without a primary key is written as a multiset, #399). The keyed source
+/// also carries `code` as its own NOT NULL UNIQUE key, so the view's `SELECT id, code, w` proves the
+/// declared `u_code` (R3, owner 2026-12-29); the keyless one has no key at all, so the proof gate
+/// refuses the declaration there. The equality a UNIQUE compares by is the server's own under that
+/// collation, never one the write layer computes.
 fn aic_corpus(coll: &str, keyed: bool) -> Vec<String> {
     vec![
         format!(
             "CREATE TABLE notes (id INT{}, code VARCHAR(16) CHARACTER SET utf8mb4 COLLATE {coll} \
-             NOT NULL, w INT NOT NULL) ENGINE=InnoDB",
+             NOT NULL, w INT NOT NULL{}) ENGINE=InnoDB",
             if keyed { " PRIMARY KEY" } else { "" },
+            if keyed { ", UNIQUE KEY u_src_code (code)" } else { "" },
         ),
         "INSERT INTO notes VALUES (1,'x',5),(2,'café',5)".to_string(),
     ]
@@ -14386,7 +14678,7 @@ async fn ai_collation(c: &mut Conn, want: Ai) -> Result<Option<String>> {
 /// The keyless shape over corpus `AIC` ([`aic_corpus`], whose collation is the server's own): the
 /// source has no primary key and the view projects no key either, so a unit is the multiset of its
 /// rows and a changed unit's new values are written before its old ones go (#399) — with `u_code`
-/// declared on the view.
+/// declared on the view, which the proof gate refuses (no key proves it, owner 2026-12-29).
 const CASE_AIC_GRID: Case = Case {
     id: "E12-aic",
     tag: "idx_e12_aic",
@@ -14436,13 +14728,15 @@ enum Deferred {
 /// #661, the case the plan can see: the target's collation says in its NAME that accents do not
 /// matter, so lazyview compares values that way too ([`crate::mv::is_accent_insensitive`]) and the
 /// order of #650 puts the free before the take. `edge · MYF`
-/// (a) both shapes ([`CASE_AIC_GRID`], [`CASE_AIC_KEYED`]) over corpus `AIC` with `u_code (code)`
-///     declared and built, the table's `code` column asserted to carry the probed collation (a leg
-///     that quietly got a byte comparison would prove nothing);
-/// (b) ONE source transaction that hands the accent-equal value across: row 1 takes `'cafe'` while
-///     row 2 still holds `'café'`, and row 2 gives that value up for `'tea'` in the same transaction
-///     — the state between the two statements is one the source never holds, so the chunk that writes
-///     it is the one that has to order it;
+/// (a) the keyed shape ([`CASE_AIC_KEYED`]) over corpus `AIC` with `u_code (code)` declared, proven
+///     by the source's own key on `code` and built, the table's `code` column asserted to carry the
+///     probed collation (a leg that quietly got a byte comparison would prove nothing); the keyless
+///     shape ([`CASE_AIC_GRID`]) has no key to prove it, so there the declaration is refused and the
+///     same traffic runs past the refusal contract ([`aic_refused`]);
+/// (b) ONE source transaction that hands the accent-equal value across: row 2 gives `'café'` up for
+///     `'tea'` and row 1 takes `'cafe'` — the source's key wants that statement order, but the flush
+///     writes only the final rows, and writing row 1 first takes a value row 2 still holds, so the
+///     chunk is the one that has to order it;
 /// (c) the view reaches the source's rows (`'cafe'` and `'tea'` both there), the index is STILL on
 ///     the table, nothing is recorded, no ERROR line names it, nothing is rebuilt — and the chunk
 ///     paid NOTHING for the hand-over: `mv_writes_deferred` does not move, because the plan ordered
@@ -14509,11 +14803,59 @@ async fn aic_handover(ctx: &Ctx, want: Ai, paid: Deferred) -> Result<()> {
         // unit is written as a multiset (docs/internals.md, #399).
         let corpus = aic_corpus(&coll, keyed);
         let ddl: Vec<&str> = corpus.iter().map(String::as_str).collect();
-        let (_db, mut eng, mut sc) = open(ctx, case.tag, &ddl, &spec_of(case, None), &[]).await?;
-        aic_kept(&mut eng, &mut sc, case, keyed, &coll, paid).await?;
+        let (db, mut eng, mut sc, since) =
+            open_marked(ctx, case.tag, &ddl, &spec_of(case, None), &[]).await?;
+        let eng = if keyed {
+            aic_kept(&mut eng, &mut sc, case, keyed, &coll, paid).await?;
+            eng
+        } else {
+            let writes = [
+                "START TRANSACTION",
+                "UPDATE notes SET code = 'cafe' WHERE id = 1",
+                "UPDATE notes SET code = 'tea' WHERE id = 2",
+                "COMMIT",
+            ];
+            aic_refused(ctx, &db, eng, &mut sc, case, &since, &writes).await?
+        };
         eng.stop().await?;
     }
     Ok(())
+}
+
+/// The keyless #661 shape under the proof gate: a source without any key gives the SELECT nothing
+/// to prove, so `u_code` is refused ([`unproven_refused`]: recorded with the gate's reason, ONE ERROR
+/// line, no `CREATE` in the binlog, never on the table), the case's own `writes` converge past it,
+/// a recheck period adds nothing, nothing is rebuilt, and a restart says it once more. Returns the
+/// engine the restart started.
+async fn aic_refused(
+    ctx: &Ctx,
+    db: &Db,
+    mut eng: Engine,
+    sc: &mut Conn,
+    case: &Case,
+    since: &(String, u64),
+    writes: &[&str],
+) -> Result<Engine> {
+    settle(
+        &mut eng,
+        sc,
+        case.id,
+        case.view,
+        "source",
+        "ready",
+        t_ready(),
+    )
+    .await?;
+    unproven_refused(&mut eng, sc, case, "source", None, Some(since)).await?;
+    aic_converged(&mut eng, sc, case, None).await?;
+    let snap = eng.snapshot();
+    for sql in writes {
+        exec(sc, sql).await?;
+    }
+    aic_converged(&mut eng, sc, case, None).await?;
+    unproven_absent(&mut eng, sc, case, None, "the case's writes").await?;
+    unproven_quiet(&mut eng, sc, case, "source", None, &snap).await?;
+    unproven_restart(ctx, db, eng, sc, case).await
 }
 
 /// One shape of the #661 hand-over, on the source target, `coll` the collation the corpus was built
@@ -14592,19 +14934,19 @@ async fn aic_kept(
          corpus's `{coll}`: the declared UNIQUE would then compare bytes and this leg would prove \
          nothing",
     );
-    aic_converged(eng, sc, case).await?;
+    aic_converged(eng, sc, case, None).await?;
     let snap = eng.snapshot();
-    // (b) the hand-over, in one source transaction.
+    // (b) the hand-over, in one source transaction (in the order the source's own key allows).
     for sql in [
         "START TRANSACTION",
-        "UPDATE notes SET code = 'cafe' WHERE id = 1",
         "UPDATE notes SET code = 'tea' WHERE id = 2",
+        "UPDATE notes SET code = 'cafe' WHERE id = 1",
         "COMMIT",
     ] {
         exec(sc, sql).await?;
     }
     // (c) the value moved, the index stayed, and the engine never said a word about it.
-    aic_converged(eng, sc, case)
+    aic_converged(eng, sc, case, None)
         .await
         .with_context(|| format!("{id} (c): the accent-equal hand-over never converged"))?;
     idx_kept(
@@ -14640,19 +14982,22 @@ async fn aic_kept(
 }
 
 /// #661's other half: a refusal that waiting cannot answer, because nothing in the chunk frees the
-/// value. The source's own rows come to hold two spellings of one value — `code` carries no UNIQUE,
-/// so `INSERT INTO notes VALUES (3,'cafe',5)` beside the row that holds `'café'` is legal there, and
-/// it is the VIEW's declared `u_code` that cannot hold both. The chunk's INSERT is refused, no
-/// statement of the chunk gives the value up, so the wait writes nothing more and ends; the target's
-/// own refusal is the answer, exactly as before #661, one round later. `edge · MYF`
-/// (a) both shapes over corpus `AIC` with `u_code (code)` declared and built;
-/// (b) that INSERT;
+/// value. The source's key on `code` keeps its own rows to one spelling of a value, so the second
+/// spelling is a row written into the view's table by hand — `'thé'`, an operator writing where
+/// lazyview writes, the one way a declaration the SELECT proves meets a duplicate — and the source
+/// then takes `'the'` for a new row. The chunk's INSERT is refused, no statement of the chunk gives
+/// the value up, so the wait writes nothing more and ends; the target's own refusal is the answer,
+/// exactly as before #661, one round later. `edge · MYF`
+/// (a) the keyed shape over corpus `AIC` with `u_code (code)` declared, proven by the source's key
+///     and built; (b) the hand-written row, then `INSERT INTO notes VALUES (3,'the',5)`;
 /// (c) the UNIQUE is dropped and recorded ONCE, the ONE ERROR line names the index, nothing is
-///     rebuilt, and the view still reaches the source's rows — both spellings and the `'x'` row, the
-///     chunk writing them once the index that could not hold them is gone. This is the answer #661
-///     did NOT change (docs/views.md: a UNIQUE the rows do not satisfy is recorded and forgotten);
-///     it is a guard against a wait that never ends, and against a wait that retires an index a chunk
-///     could have written.
+///     rebuilt, and the view still reaches the source's rows beside the hand-written one — the chunk
+///     writing them once the index that could not hold them is gone — and, that row deleted, the
+///     source's rows exactly. This is the answer #661 did NOT change (docs/views.md: a UNIQUE the
+///     rows do not satisfy is recorded and forgotten); it is a guard against a wait that never ends,
+///     and against a wait that retires an index a chunk could have written. The keyless shape has
+///     no key to prove `u_code`: it runs the source-side INSERT of a second spelling past the
+///     refusal contract ([`aic_refused`]).
 #[test]
 fn idx_unique_accent_insensitive_refused_no_frees() {
     scenario(
@@ -14677,9 +15022,15 @@ fn idx_unique_accent_insensitive_refused_no_frees() {
             for (case, keyed) in [(&CASE_AIC_GRID, false), (&CASE_AIC_KEYED, true)] {
                 let corpus = aic_corpus(&coll, keyed);
                 let ddl: Vec<&str> = corpus.iter().map(String::as_str).collect();
-                let (_db, mut eng, mut sc) =
-                    open(&ctx, case.tag, &ddl, &spec_of(case, None), &[]).await?;
-                aic_no_frees(&mut eng, &mut sc, case, keyed).await?;
+                let (db, mut eng, mut sc, since) =
+                    open_marked(&ctx, case.tag, &ddl, &spec_of(case, None), &[]).await?;
+                let eng = if keyed {
+                    aic_no_frees(&mut eng, &mut sc, case, keyed).await?;
+                    eng
+                } else {
+                    let writes = ["INSERT INTO notes VALUES (3,'cafe',5)"];
+                    aic_refused(&ctx, &db, eng, &mut sc, case, &since, &writes).await?
+                };
                 eng.stop().await?;
             }
             Ok(())
@@ -14713,12 +15064,13 @@ async fn aic_no_frees(eng: &mut Engine, sc: &mut Conn, case: &Case, keyed: bool)
             "keyless, with no row key at all"
         },
     );
-    aic_converged(eng, sc, case).await?;
+    aic_converged(eng, sc, case, None).await?;
     let snap = eng.snapshot();
-    // (b) the source holds both spellings of the value, which its own column allows (no UNIQUE
-    // there) and the view's declared UNIQUE does not: the chunk's INSERT is the one that meets the
-    // refusal, and no other statement of the chunk gives `'café'` up.
-    exec(sc, "INSERT INTO notes VALUES (3,'cafe',5)").await?;
+    // (b) the view's table holds a second spelling by hand, which the source's own key would never
+    // allow: the chunk's INSERT of `'the'` is the one that meets the refusal, and no other statement
+    // of the chunk gives `'thé'` up.
+    hand_row(sc, None, case.view, "id, code, w", "99, 'thé', 9").await?;
+    exec(sc, "INSERT INTO notes VALUES (3,'the',5)").await?;
     // (c) the index that cannot hold the view's rows is dropped and recorded once, with ONE ERROR
     // line naming it, and nothing is rebuilt.
     let until = std::time::Instant::now() + Duration::from_secs(60);
@@ -14760,16 +15112,18 @@ async fn aic_no_frees(eng: &mut Engine, sc: &mut Conn, case: &Case, keyed: bool)
          it is {lines:?}"
     );
     // (c) and the rows are all there: the chunk that could not finish its INSERT wrote every one of
-    // them once the index that could not hold them was gone.
-    aic_converged(eng, sc, case)
+    // them once the index that could not hold them was gone, beside the hand-written row.
+    aic_converged(eng, sc, case, Some(("thé", "9")))
         .await
         .with_context(|| format!("{id} (c): the view never reached the source's three rows"))?;
     let some = |a: &str, b: &str| vec![Some(a.to_string()), Some(b.to_string())];
     let want = rows(sc, "SELECT code, w FROM notes ORDER BY w, code").await?;
     ensure!(
-        want == vec![some("café", "5"), some("cafe", "5"), some("x", "5")],
-        "{id} (c): the source must hold both spellings and the `'x'` row, it holds {want:?}"
+        want == vec![some("café", "5"), some("the", "5"), some("x", "5")],
+        "{id} (c): the source must hold its three rows, one spelling each, it holds {want:?}"
     );
+    drop_hand_row(sc, None, case.view, "id = 99").await?;
+    aic_converged(eng, sc, case, None).await?;
     let d = eng.snapshot().since(&snap);
     ensure!(
         d.full_rebuilds == 0,
@@ -14779,15 +15133,26 @@ async fn aic_no_frees(eng: &mut Engine, sc: &mut Conn, case: &Case, keyed: bool)
     Ok(())
 }
 
-/// Waits (bounded, 50 ms polls) until the view holds exactly the source's `(code, w)` rows. Every
-/// caller writes the source and then asks, so the comparison happens only at convergence.
-async fn aic_converged(eng: &mut Engine, c: &mut Conn, case: &Case) -> Result<()> {
+/// Waits (bounded, 50 ms polls) until the view holds exactly the source's `(code, w)` rows, and
+/// `extra` beside them (a row written into the view's table by hand). Every caller writes the source
+/// and then asks, so the comparison happens only at convergence.
+async fn aic_converged(
+    eng: &mut Engine,
+    c: &mut Conn,
+    case: &Case,
+    extra: Option<(&str, &str)>,
+) -> Result<()> {
     let view = case.view;
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         eng.check_alive()?;
-        let want = rows(c, "SELECT code, w FROM notes ORDER BY code, w").await?;
-        let got = rows(c, &format!("SELECT code, w FROM {view} ORDER BY code, w")).await?;
+        let mut want = rows(c, "SELECT code, w FROM notes").await?;
+        if let Some((code, w)) = extra {
+            want.push(vec![Some(code.to_string()), Some(w.to_string())]);
+        }
+        want.sort();
+        let mut got = rows(c, &format!("SELECT code, w FROM {view}")).await?;
+        got.sort();
         if got == want {
             return Ok(());
         }
