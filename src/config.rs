@@ -614,7 +614,7 @@ impl TestPanic {
     }
 }
 
-/// Default for a single-target configuration: `min(4, max(1, cores / 4))`.
+/// Default for a single-target configuration: `min(4, max(1, cores))`.
 ///
 /// The engine uses [`default_cpu_workers_for_targets`] to account for per-target diff fan-out.
 pub fn default_cpu_workers() -> usize {
@@ -623,8 +623,9 @@ pub fn default_cpu_workers() -> usize {
 
 /// Default CPU workers for the configured target fan-out.
 ///
-/// The formula is `min(4, max(1, cores * targets / 4))`. With one target it is exactly the old
-/// cores-only default; ten targets select four workers on two or four visible CPUs.
+/// The formula is `min(4, max(1, cores * targets))`. One target selects up to one worker per
+/// visible CPU; ten targets select four workers on two or four visible CPUs. Zero targets is
+/// treated as one effective target.
 pub(crate) fn default_cpu_workers_for_targets(targets: usize) -> usize {
     default_cpu_workers_for(visible_cores(), targets)
 }
@@ -636,7 +637,7 @@ fn visible_cores() -> usize {
 }
 
 fn default_cpu_workers_for(cores: usize, targets: usize) -> usize {
-    (cores.max(1).saturating_mul(targets.max(1)) / 4).clamp(1, 4)
+    cores.max(1).saturating_mul(targets.max(1)).clamp(1, 4)
 }
 
 /// The engine's settings, all from the environment. The `test_*` fields are the test hooks
@@ -3106,18 +3107,16 @@ mod tests {
     }
 
     #[test]
-    fn cpu_worker_default_preserves_one_target_and_scales_fanout() {
-        for cores in 1..=64 {
-            assert_eq!(
-                default_cpu_workers_for(cores, 1),
-                (cores / 4).clamp(1, 4),
-                "one target keeps the previous cores-only default at {cores} CPUs"
-            );
-        }
+    fn cpu_worker_default_scales_with_cores_and_targets() {
+        assert_eq!(default_cpu_workers_for(1, 1), 1);
+        assert_eq!(default_cpu_workers_for(2, 1), 2);
+        assert_eq!(default_cpu_workers_for(4, 1), 4);
+        assert_eq!(default_cpu_workers_for(8, 1), 4);
         assert_eq!(default_cpu_workers_for(4, 10), 4);
         assert_eq!(default_cpu_workers_for(2, 10), 4);
-        assert_eq!(default_cpu_workers_for(1, 10), 2);
-        assert_eq!(default_cpu_workers_for(4, 0), 1);
+        assert_eq!(default_cpu_workers_for(1, 10), 4);
+        assert_eq!(default_cpu_workers_for(4, 0), 4);
+        assert_eq!(default_cpu_workers_for(usize::MAX, usize::MAX), 4);
     }
 
     /// The password of a DSN as the driver would read it.
