@@ -3750,6 +3750,49 @@ pub(super) mod tests {
         assert_eq!(g.since, pos("binlog.000002", 7));
     }
 
+    /// #1086's chaos red (`chaos_tgt_blackhole_mid_swap_incremental`) at the decision it came from:
+    /// a rebuild's swap fails on a maintained incremental target while the live buffer is empty
+    /// (the round before the swap wrote it), the rebuilt version replaces the live one without that
+    /// target, and the target answers again. Its seed is known units, none yet, not an `unknown`
+    /// debt: the replacement turns it into the whole view it is owed (`still_owed`, #846), and its
+    /// answer builds that as a lag catch-up. An `unknown` seed was retried by neither `lag_due` nor
+    /// `whole_view_owed`, so the target kept every key handed to it and never wrote one.
+    #[test]
+    fn a_target_down_at_a_swap_with_an_empty_buffer_is_caught_up() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let at = pos("binlog.000003", 42);
+        let mut l = live(&p, false, Some(at.clone()));
+        assert!(l.dirty.is_empty(), "the round before the swap wrote the buffer");
+        let now = Instant::now();
+        seed_down_target(&mut l, "t1", 1, now, now, &at);
+        let g = &l.lag["t1"];
+        assert!(
+            g.down && !g.unknown && !g.all,
+            "an empty buffer owes known units, none yet: unknown={} all={}",
+            g.unknown,
+            g.all
+        );
+        // The rebuilt version swapped in on t2 only; t1 keeps the table of the version before.
+        let targets = ["t1".to_string(), "t2".to_string()];
+        let owed = still_owed(std::mem::take(&mut l.lag), &targets[1..], &targets);
+        let g = &owed["t1"];
+        assert!(
+            g.all && !g.unknown,
+            "the replaced version's target owes the whole view: unknown={} all={}",
+            g.unknown,
+            g.all
+        );
+        let mut rebuilt = live(&p, false, None);
+        rebuilt.targets = vec!["t2".to_string()];
+        rebuilt.lag = owed;
+        let mut s = slot(Some(rebuilt), None);
+        s.targets = targets.to_vec();
+        assert!(
+            matches!(whole_view_owed(&s, "t1"), Some(BuildKind::LagCatchUp)),
+            "the target's answer builds what it is owed"
+        );
+    }
+
     /// A build whose task is over without its report is abandoned — but only once the report has
     /// had its chance: the round that first sees it arms, a second look inside the grace only
     /// watches, and any sign of life (the task running, the report applied) forgets the observation
