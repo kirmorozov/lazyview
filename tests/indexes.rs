@@ -4875,7 +4875,13 @@ async fn hand_row(
     values: &str,
 ) -> Result<()> {
     match pg {
-        None => exec(sc, &format!("INSERT INTO {view} ({cols}) VALUES ({values})")).await,
+        None => {
+            exec(
+                sc,
+                &format!("INSERT INTO {view} ({cols}) VALUES ({values})"),
+            )
+            .await
+        }
         Some((client, schema)) => {
             client
                 .execute(
@@ -4900,7 +4906,10 @@ async fn drop_hand_row(
         None => exec(sc, &format!("DELETE FROM {view} WHERE {cond}")).await,
         Some((client, schema)) => {
             client
-                .execute(&format!("DELETE FROM \"{schema}\".{view} WHERE {cond}"), &[])
+                .execute(
+                    &format!("DELETE FROM \"{schema}\".{view} WHERE {cond}"),
+                    &[],
+                )
                 .await
                 .with_context(|| format!("deleting the hand-written row of {view}"))?;
             Ok(())
@@ -5548,8 +5557,17 @@ fn idx_unique_over_a_join_is_refused_through_rekeys() {
             ] {
                 let (db, mut eng, mut sc, since) =
                     open_marked(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
-                rekey_refused(&mut eng, &mut sc, case, steps, keyed, "source", None, Some(&since))
-                    .await?;
+                rekey_refused(
+                    &mut eng,
+                    &mut sc,
+                    case,
+                    steps,
+                    keyed,
+                    "source",
+                    None,
+                    Some(&since),
+                )
+                .await?;
                 let eng = unproven_restart(&ctx, &db, eng, &mut sc, case).await?;
                 eng.stop().await?;
                 with_pg(
@@ -5877,7 +5895,14 @@ async fn case_rekey_kept(eng: &mut Engine, sc: &mut Conn) -> Result<()> {
     );
     // (b') a case change beside a real duplicate in the same write: the holder by hand, the taker
     // through the binlog.
-    hand_row(sc, None, "entity_status", "id, grp, status", "'h99', 6, 'h'").await?;
+    hand_row(
+        sc,
+        None,
+        "entity_status",
+        "id, grp, status",
+        "'h99', 6, 'h'",
+    )
+    .await?;
     for sql in [
         "START TRANSACTION",
         "UPDATE entities SET id = 'XYZ' WHERE id = 'xyz'",
@@ -14567,7 +14592,11 @@ fn aic_corpus(coll: &str, keyed: bool) -> Vec<String> {
             "CREATE TABLE notes (id INT{}, code VARCHAR(16) CHARACTER SET utf8mb4 COLLATE {coll} \
              NOT NULL, w INT NOT NULL{}) ENGINE=InnoDB",
             if keyed { " PRIMARY KEY" } else { "" },
-            if keyed { ", UNIQUE KEY u_src_code (code)" } else { "" },
+            if keyed {
+                ", UNIQUE KEY u_src_code (code)"
+            } else {
+                ""
+            },
         ),
         "INSERT INTO notes VALUES (1,'x',5),(2,'café',5)".to_string(),
     ]
