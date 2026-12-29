@@ -6502,7 +6502,11 @@ pub(super) mod tests {
             assert!(over.is_empty());
             let copied = crate::metrics::work::take_unit_copies();
             for t in &names {
-                assert_eq!(l.lag[t].owed_len(), size, "{t}: owed every key of the buffer");
+                assert_eq!(
+                    l.lag[t].owed_len(),
+                    size,
+                    "{t}: owed every key of the buffer"
+                );
             }
             println!(
                 "seed_down_target: {size} pending keys, {down} down targets: seed {seed_allocs} \
