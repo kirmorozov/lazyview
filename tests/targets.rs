@@ -1135,11 +1135,11 @@ fn targets_pg_unsupervised_refresh() {
 }
 
 /// P-01 on a PostgreSQL target: the panic boundary is the engine's, so the target family a view
-/// writes to must not change what a panic does. The view's refresh panics once (`LAZYVIEW_TEST_PANIC_VIEW`);
-/// the view's state rows go to `error` with the panic's text, the engine stays up, and the re-plan
-/// that follows brings the view back — the rows on the PostgreSQL target equal the oracle, with the
-/// change the panicking round never applied included. Nothing about the PostgreSQL writes is under
-/// test here beyond that they end correct: which is the point, the boundary sits above them.
+/// writes to must not change what a panic does. The view's refresh panics once
+/// (`LAZYVIEW_TEST_PANIC_VIEW`); its state rows go to `error` with the panic's text and the engine
+/// stays up. An explicit operator rebuild, after the one-shot hook has fired, brings the view back
+/// and the PostgreSQL rows equal the oracle. Nothing about the PostgreSQL writes is under test
+/// beyond that they end correct: the boundary sits above them.
 #[test]
 fn targets_pg_panic_recovery() {
     let Some(pgs) = pg::servers_or_skip("targets_pg_panic_recovery") else {
@@ -1183,7 +1183,7 @@ fn targets_pg_panic_recovery() {
             wait_ready(&mut c, &mut eng, &["links"], t_ready()).await?;
 
             // Changes until the armed round arrives: the error row is caught as it appears, not
-            // after the view has already recovered from it (a caught panic waits one backoff).
+            // after an automatic recovery (a caught panic halts instead).
             let mut ids = 100i64;
             let t = std::time::Instant::now();
             let row = 'watch: loop {
@@ -1220,8 +1220,8 @@ fn targets_pg_panic_recovery() {
             );
             eng.check_alive()?;
 
-            // The recovery is the same one a MySQL target gets, and the PostgreSQL table is the
-            // oracle's once it is over.
+            // The explicit operator rebuild is the recovery on every target family.
+            request_rebuild(&mut c, "links").await?;
             wait_ready_tolerant(&mut c, &mut eng, &["links"], t_catchup()).await?;
             eng.check_alive()?;
             let tmap: HashMap<String, Db> = HashMap::new();

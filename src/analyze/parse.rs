@@ -8,6 +8,9 @@ pub(crate) use crate::analyzer::object_table_ref;
 pub struct ParsedDef {
     /// The server family whose SQL this is.
     pub family: Family,
+    /// The family of `query_sql` and `item_sql`. Normally this is `family`; keeping it separate
+    /// lets source metadata stay with its tree when a planner is asked for another family.
+    pub text_family: Family,
     /// How the source server matches FROM names, case included (CTE names, table aliases): the
     /// default (exact, a `lower_case_table_names=0` server of the MySQL family) until the engine
     /// sets the rule it read from its source at connect.
@@ -64,8 +67,8 @@ impl ParsedDef {
 /// A definition script as the view's own statement and its follow-up statements (#278). A
 /// definition without a single statement (empty, blank, `;` alone, only comments) has neither:
 /// that is the error [`parse_definition`] gives it, never an empty list for a caller to index.
-fn script(def: &str) -> Result<(String, Vec<String>)> {
-    let mut statements = super::decls::split_statements(def)?.into_iter();
+fn script(family: Family, def: &str) -> Result<(String, Vec<String>)> {
+    let mut statements = super::decls::split_statements_in(family, def)?.into_iter();
     let body = statements
         .next()
         .ok_or_else(|| anyhow!("the definition is empty: {SINGLE_SELECT}"))?;
@@ -78,7 +81,12 @@ fn script(def: &str) -> Result<(String, Vec<String>)> {
 /// declares nothing keep the hash they had before the declarations existed. A definition without a
 /// statement is an error; the engine hashes it whole (`definition_hash`), as it always did.
 pub fn body_hash(def: &str) -> Result<String> {
-    let (body, decls) = script(def)?;
+    body_hash_in(Family::Mysql, def)
+}
+
+/// [`body_hash`] of a definition of `family`, split on that family's profile.
+pub fn body_hash_in(family: Family, def: &str) -> Result<String> {
+    let (body, decls) = script(family, def)?;
     Ok(definition_hash(if decls.is_empty() {
         def
     } else {
@@ -91,7 +99,12 @@ pub fn body_hash(def: &str) -> Result<String> {
 /// or of the `;` after a one-statement definition, is not a change of the view. A definition
 /// that does not split is never the same as another.
 pub fn same_body(a: &str, b: &str) -> bool {
-    matches!((script(a), script(b)), (Ok((x, _)), Ok((y, _))) if x == y)
+    same_body_in(Family::Mysql, a, b)
+}
+
+/// [`same_body`] for two definitions of `family`.
+pub fn same_body_in(family: Family, a: &str, b: &str) -> bool {
+    matches!((script(family, a), script(family, b)), (Ok((x, _)), Ok((y, _))) if x == y)
 }
 
 /// The hashes the own statement of `def` may have been saved under (#471), the hash it has now
@@ -102,9 +115,16 @@ pub fn same_body(a: &str, b: &str) -> bool {
 /// statement alone, and the text up to its `;` as written (the one-statement definition a
 /// declaration was appended to).
 pub fn body_hashes(def: &str) -> Vec<String> {
-    let mut out = vec![body_hash(def).unwrap_or_else(|_| definition_hash(def))];
-    let alone = script(def).ok().map(|(body, _)| definition_hash(&body));
-    let ended = super::decls::first_statement_terminated(def).map(|t| definition_hash(&t));
+    body_hashes_in(Family::Mysql, def)
+}
+
+/// [`body_hashes`] of a definition of `family`.
+pub fn body_hashes_in(family: Family, def: &str) -> Vec<String> {
+    let mut out = vec![body_hash_in(family, def).unwrap_or_else(|_| definition_hash(def))];
+    let alone = script(family, def)
+        .ok()
+        .map(|(body, _)| definition_hash(&body));
+    let ended = super::decls::first_statement_terminated(family, def).map(|t| definition_hash(&t));
     for h in alone.into_iter().chain(ended) {
         if !out.contains(&h) {
             out.push(h);
@@ -118,7 +138,12 @@ pub fn body_hashes(def: &str) -> Vec<String> {
 /// reconcile pass, which is not a rebuild. A definition without a statement is an error; the engine
 /// then keeps an empty hash, which no definition with a statement has, and declares nothing.
 pub fn decls_hash(def: &str) -> Result<String> {
-    let (_, decls) = script(def)?;
+    decls_hash_in(Family::Mysql, def)
+}
+
+/// [`decls_hash`] of a definition of `family`.
+pub fn decls_hash_in(family: Family, def: &str) -> Result<String> {
+    let (_, decls) = script(family, def)?;
     Ok(definition_hash(&decls.join("; ")))
 }
 
@@ -128,8 +153,13 @@ pub fn decls_hash(def: &str) -> Result<String> {
 /// view's own `_lazyview_state` row is a refusal nobody can find. `None` when the view statement
 /// itself is the problem — the case that has always fallen back to `_lazyview.name`.
 pub fn definition_name(def: &str) -> Option<String> {
-    let (first, _) = script(def).ok()?;
-    parse_definition(&first).ok().map(|p| p.name)
+    definition_name_in(Family::Mysql, def)
+}
+
+/// [`definition_name`] of a definition of `family`.
+pub fn definition_name_in(family: Family, def: &str) -> Option<String> {
+    let (first, _) = script(family, def).ok()?;
+    parse_definition_in(family, &first).ok().map(|p| p.name)
 }
 
 pub fn definition_hash(def: &str) -> String {
@@ -137,10 +167,17 @@ pub fn definition_hash(def: &str) -> String {
 }
 
 /// Parses `CREATE [OR REPLACE] [ALGORITHM=..] [DEFINER=..] [SQL SECURITY ..] VIEW name [(cols)] AS
-/// SELECT ... [WITH [CASCADED|LOCAL] CHECK OPTION]`.
+/// SELECT ... [WITH [CASCADED|LOCAL] CHECK OPTION]`, a definition of the MySQL family
+/// ([`parse_definition_in`]).
 pub fn parse_definition(def: &str) -> Result<ParsedDef> {
-    // A `postgres://` source is refused at connect, so every definition is the MySQL family's.
-    let family = Family::Mysql;
+    parse_definition_in(Family::Mysql, def)
+}
+
+/// [`parse_definition`] for a definition of `family`: tokenized, split and parsed on that
+/// family's profile ([`crate::dialect::tokenize_view`], [`crate::dialect::new_parser`]), the
+/// second parse of the SELECT's own text and of each select item included, so the tree, its
+/// names and its source spans are the family's. The plan made from it carries `family`.
+pub fn parse_definition_in(family: Family, def: &str) -> Result<ParsedDef> {
     let tokens = crate::dialect::tokenize_view(family, def)?;
     // Indexes of the non-whitespace tokens.
     let words: Vec<usize> = (0..tokens.len())
@@ -171,7 +208,11 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
     let mut parts = Vec::new();
     loop {
         match word(i) {
-            Some(Token::Word(w)) => parts.push(unquote(&w.value, w.quote_style)),
+            Some(Token::Word(w)) => parts.push(crate::dialect::fold_name(
+                family,
+                unquote(&w.value, w.quote_style),
+                w.quote_style.is_some(),
+            )),
             _ => bail!("expected view name after VIEW"),
         }
         i += 1;
@@ -186,7 +227,11 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         i += 1;
         loop {
             match word(i) {
-                Some(Token::Word(w)) => columns.push(unquote(&w.value, w.quote_style)),
+                Some(Token::Word(w)) => columns.push(crate::dialect::fold_name(
+                    family,
+                    unquote(&w.value, w.quote_style),
+                    w.quote_style.is_some(),
+                )),
                 Some(Token::Comma) => {}
                 Some(Token::RParen) => {
                     i += 1;
@@ -247,7 +292,8 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         bail!("the definition contains {statements} statements: {SINGLE_SELECT}");
     }
     let mut parser = crate::dialect::new_parser(family, rest.to_vec())?;
-    let query = parser.parse_query().context("parse SELECT")?;
+    let mut query = parser.parse_query().context("parse SELECT")?;
+    crate::dialect::fold_names(family, &mut query);
     // The servers refuse variables in a view (ERROR 1351) and their values change without a
     // source change.
     let mut variable = None;
@@ -299,7 +345,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
             t => bail!("unexpected `{t}` after the end of the SELECT statement"),
         }
     }
-    let text = crate::analyzer::Text::new(def, tokens.clone());
+    let text = crate::analyzer::Text::new_in(family, def, tokens.clone());
     // The SELECT as written: its first token up to the last one before the trailing clauses.
     let end = rest
         .iter()
@@ -314,7 +360,13 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         .zip(body.last())
         .and_then(|(a, b)| text.text(a, b))
         .filter(|sql| {
-            parse_sql(sql, |p| p.parse_query()).map(|q| q.to_string()) == Some(query.to_string())
+            parse_sql_in(family, sql, |p| {
+                let mut q = p.parse_query()?;
+                crate::dialect::fold_names(family, &mut q);
+                Ok(q)
+            })
+            .map(|q| q.to_string())
+                == Some(query.to_string())
         })
         .map(str::to_string)
         .unwrap_or_else(|| query.to_string());
@@ -331,7 +383,7 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
     // 2026-12-01), and a clause the grammar reads without acting on it is a WARN, not a failure
     // (owner 2026-12-03).
     let mut parsed: Vec<(String, Result<super::decls::ParsedStmt>)> = Vec::new();
-    for s in super::decls::split_statements(def)?
+    for s in super::decls::split_statements_in(family, def)?
         .into_iter()
         .skip(1)
         .filter(|s| !super::decls::is_empty_statement(s))
@@ -345,12 +397,13 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
         if !(up.starts_with("CREATE ") || up.starts_with("ALTER ")) {
             bail!("the definition contains {statements} statements: {SINGLE_SELECT}");
         }
-        let d = super::decls::parse_decl(&s);
+        let d = super::decls::parse_decl(family, &s);
         parsed.push((s, d));
     }
     let (decls, pk, refused, ignored) = super::decls::accept(&name, &columns, &query, parsed);
     Ok(ParsedDef {
         family,
+        text_family: family,
         names: crate::dialect::NameCase::default(),
         schema: parts.pop(),
         name,
@@ -377,8 +430,13 @@ const SINGLE_SELECT: &str =
 /// Whether `def` is a `CREATE …` statement: its first token that is not whitespace or a comment
 /// is CREATE, as [`parse_definition`] reads it (G2: `-- note` / `/* */` / `#` before it).
 pub fn is_create_statement(def: &str) -> bool {
-    match tokenize(def) {
-        Ok(tokens) => tokens
+    is_create_statement_in(Family::Mysql, def)
+}
+
+/// [`is_create_statement`] for a text of `family`.
+pub fn is_create_statement_in(family: Family, def: &str) -> bool {
+    match crate::dialect::tokenize(family, def) {
+        Some(tokens) => tokens
             .iter()
             .find(|t| !matches!(t.token, Token::Whitespace(_)))
             .is_some_and(|t| {
@@ -386,7 +444,7 @@ pub fn is_create_statement(def: &str) -> bool {
                     if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("CREATE"))
             }),
         // Unreadable text: the first word decides (parse_definition reports the error).
-        Err(_) => def
+        None => def
             .split_whitespace()
             .next()
             .is_some_and(|w| w.eq_ignore_ascii_case("CREATE")),
@@ -396,18 +454,18 @@ pub fn is_create_statement(def: &str) -> bool {
 /// A bare SELECT (an embedding program's query) parsed as the definition of view `name`: the same
 /// checks and the same plan as `CREATE VIEW name AS <sql>`; `hash` is the definition hash of `sql`.
 pub fn parse_select(sql: &str, name: &str) -> Result<ParsedDef> {
-    if is_create_statement(sql) {
-        bail!("expected a SELECT statement, found CREATE");
-    }
-    let mut def = parse_definition(&format!("CREATE VIEW {} AS {sql}", quote_ident(name)))?;
-    def.hash = definition_hash(sql);
-    Ok(def)
+    parse_select_in(Family::Mysql, sql, name)
 }
 
-/// Tokens of `sql` with locations, without unescaping (the analyzer's tokenizer, see
-/// [`crate::analyzer::source`]).
-pub(crate) fn tokenize(sql: &str) -> Result<Vec<TokenWithSpan>> {
-    crate::analyzer::tokenize(sql).ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))
+/// [`parse_select`] for a SELECT of `family`.
+pub fn parse_select_in(family: Family, sql: &str, name: &str) -> Result<ParsedDef> {
+    if is_create_statement_in(family, sql) {
+        bail!("expected a SELECT statement, found CREATE");
+    }
+    let view = crate::dialect::quote_ident(family, name);
+    let mut def = parse_definition_in(family, &format!("CREATE VIEW {view} AS {sql}"))?;
+    def.hash = definition_hash(sql);
+    Ok(def)
 }
 
 /// Every table a statement reads, including inside subqueries (used for full-refresh views and
@@ -466,7 +524,16 @@ pub(crate) fn cte_names(query: &Query) -> Vec<String> {
 
 /// Tables read by a stored SELECT (e.g. a SQL view's definition); empty if it does not parse.
 pub fn select_tables(select_sql: &str, default_schema: &str) -> Vec<TableRef> {
-    match parse_sql(select_sql, |p| p.parse_query()) {
+    select_tables_in(Family::Mysql, select_sql, default_schema)
+}
+
+/// [`select_tables`] on the parse profile of `family`.
+pub fn select_tables_in(family: Family, select_sql: &str, default_schema: &str) -> Vec<TableRef> {
+    match parse_sql_in(family, select_sql, |p| {
+        let mut q = p.parse_query()?;
+        crate::dialect::fold_names(family, &mut q);
+        Ok(q)
+    }) {
         Some(q) => referenced_tables(&q, default_schema),
         None => Vec::new(),
     }

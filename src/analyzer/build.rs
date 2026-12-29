@@ -14,7 +14,7 @@ use sqlparser::ast::{
 
 use super::ast::{factors, join_constraint, object_table_ref, qident};
 use super::ir::{Block, Item, Origin, Output, Pos, Rel, Source};
-use super::names::{ident_name, item_name, Name, NameKind};
+use super::names::{ident_name, item_name_for, Name, NameKind};
 use super::normalize;
 use super::scope::Scope;
 use super::source::Text;
@@ -120,7 +120,7 @@ impl<'a> Builder<'a> {
             });
         }
         let texts = self.text.items(s);
-        let outputs = outputs(s, &items, &texts, self.names)?;
+        let outputs = outputs(s, &items, &texts, self.family, self.names)?;
         let mut select = s.clone();
         if matches!(select.distinct, Some(Distinct::All)) {
             select.distinct = None;
@@ -315,6 +315,7 @@ fn outputs(
     s: &Select,
     items: &[Item],
     texts: &[Option<String>],
+    family: crate::dialect::Family,
     names: crate::dialect::NameCase,
 ) -> Result<Vec<Output>> {
     let mut out = Vec::new();
@@ -343,12 +344,12 @@ fn outputs(
         let text = texts.get(i).cloned().flatten();
         match item {
             SelectItem::UnnamedExpr(e) => out.push(Output {
-                name: item_name(e, None, text.as_deref()),
+                name: item_name_for(family, e, None, text.as_deref()),
                 expr: e.clone(),
                 original: Some((item.clone(), text)),
             }),
             SelectItem::ExprWithAlias { expr, alias } => out.push(Output {
-                name: item_name(expr, Some(alias), None),
+                name: item_name_for(family, expr, Some(alias), None),
                 expr: expr.clone(),
                 original: Some((item.clone(), None)),
             }),
@@ -379,6 +380,8 @@ pub(crate) struct Resolver {
     aliases: Vec<String>,
     /// The server's rule for matching a qualifier to an alias.
     names: crate::dialect::NameCase,
+    /// The source family's function argument vocabulary.
+    pub(crate) family: crate::dialect::Family,
     schemas: Vec<Option<String>>,
     /// Items joined with `USING (…)`: their coalesced column names.
     using: Vec<Vec<String>>,
@@ -417,6 +420,7 @@ impl Resolver {
             cols: b.items.iter().map(Item::columns).collect(),
             aliases: b.items.iter().map(|i| i.alias.clone()).collect(),
             names: b.names,
+            family: b.family,
             schemas: b
                 .items
                 .iter()

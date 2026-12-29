@@ -2075,6 +2075,7 @@ async fn src_blackhole_mid_build_read(
     view: &str,
     locked: &str,
     owed: Option<(&str, &str)>,
+    fence_gate: bool,
 ) -> Result<()> {
     let db = ctx.new_db(tag).await?;
     let _clean = toxi.for_schema(&db.name);
@@ -2097,6 +2098,9 @@ async fn src_blackhole_mid_build_read(
     // The liveness probe's period (#379): a silent source is found within one period plus the
     // engine's connect bound.
     ov.push(("LAZYVIEW_TARGET_TIMEOUT_MS".into(), "2000".into()));
+    if fence_gate {
+        ov.push(("LAZYVIEW_TEST_FENCE_PARK".into(), view.into()));
+    }
     let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&ov)).await?;
     let tmysql: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
     verify_targets(
@@ -2110,6 +2114,7 @@ async fn src_blackhole_mid_build_read(
     )
     .await?;
     let failed_before = log_lines_about(&eng.log_path, view, "build failed");
+    let fence_park_before = log_lines_about(&eng.log_path, "", "test fence park");
     let shadow = lazyview::target::shadow_name(view);
     let mut left = t1.conn().await?;
     exec(
@@ -2214,9 +2219,24 @@ async fn src_blackhole_mid_build_read(
         "{tag}: the build failed, but not on its silent source: {line}"
     );
     ctx.log(format!("the build gave up on its silent source: {line}"));
+    if fence_gate {
+        wait_until(
+            "the failed GTID fence to reach the test gate",
+            FAULT_BUDGET,
+            || {
+                let log = &log;
+                async move { Ok(log_lines_about(log, "", "test fence park") > fence_park_before) }
+            },
+        )
+        .await?;
+    }
     for name in ["hole_up", "hole_down"] {
         toxi.remove_toxic(&p, name).await?;
     }
+    if fence_gate {
+        eng.release_fence_park()?;
+    }
+    eng.check_alive()?;
     // The row says so from the round that takes the report in until the retry starts, no sooner than
     // the first re-plan backoff (1 s) later. The position is read before the view, so a change the
     // engine claims and the view does not show is one it really claimed too early.
@@ -2311,8 +2331,16 @@ fn chaos_src_blackhole_mid_build_read() {
         let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
             return Ok(());
         };
-        src_blackhole_mid_build_read(&ctx, &toxi, "chaos_bhbr", "w_items_direct", "items", None)
-            .await
+        src_blackhole_mid_build_read(
+            &ctx,
+            &toxi,
+            "chaos_bhbr",
+            "w_items_direct",
+            "items",
+            None,
+            false,
+        )
+        .await
     });
 }
 
@@ -2333,6 +2361,30 @@ fn chaos_src_blackhole_mid_full_rebuild() {
                 "INSERT INTO sets (id, name) VALUES (990001, 'owed')",
                 "SELECT COUNT(*) FROM w_union_kinds WHERE src = 's' AND id = 990001",
             )),
+            false,
+        )
+        .await
+    });
+}
+
+#[test]
+fn chaos_src_blackhole_mid_full_rebuild_fence_gate() {
+    let _one = toxi::exclusive();
+    scenario("chaos_bhfr_gate", |ctx| async move {
+        let Some(toxi) = toxi::open_if_enabled(&ctx).await? else {
+            return Ok(());
+        };
+        src_blackhole_mid_build_read(
+            &ctx,
+            &toxi,
+            "chaos_bhfr_gate",
+            "w_union_kinds",
+            "entities",
+            Some((
+                "INSERT INTO sets (id, name) VALUES (990001, 'owed')",
+                "SELECT COUNT(*) FROM w_union_kinds WHERE src = 's' AND id = 990001",
+            )),
+            true,
         )
         .await
     });
@@ -12469,10 +12521,21 @@ fn chaos_lock_frozen_old_instance_writes_nothing() {
 /// its writes land in the binlog a scenario holding a slow link reads at 500 B/s, which starved
 /// this test's own catch-up when the two ran side by side (mysql84, 2 test threads, seed
 /// 141592043213).
+///
+/// The budget and the `cascade` gauge are process-wide, not per engine. Flavors therefore run
+/// one at a time: side-by-side engines compete for one pot, and a flavor can see another flavor's
+/// keeps (or none of its own). The bounded empty-pot wait also covers the previous engine's
+/// asynchronous teardown before the next flavor starts.
 #[test]
 fn chaos_cascade_budget_bounds_and_repairs() {
     let _one = toxi::exclusive();
-    scenario("chaos_casc_budget", |ctx| async move {
+    scenario_one_at_a_time("chaos_casc_budget", |ctx| async move {
+        wait_until(
+            "the process-wide cascade pot to be empty before this flavor starts",
+            Duration::from_secs(30),
+            || async { Ok(lazyview::metrics::held_gauge("cascade").held() == 0) },
+        )
+        .await?;
         cascade_budget_bounds_and_repairs(&ctx).await
     });
 }

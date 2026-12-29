@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
+use lazyview::catalog::{Column, TableInfo};
 use lazyview::pgsrc::slot::{slot_name, Slot};
 use tokio_postgres::Client;
 
@@ -380,6 +381,144 @@ async fn read_map(
         }
     }
     Ok(out)
+}
+
+/// The `(data_type, column_type)` pair for a PostgreSQL `format_type` text. The test fixtures use
+/// the same map as the catalog loader; an unmapped type is a fixture error, not a guessed kind.
+pub fn catalog_types(pg_type: &str) -> Result<(String, String)> {
+    let t = pg_type.trim().to_ascii_lowercase();
+    let paren = match (t.find('('), t.rfind(')')) {
+        (Some(o), Some(c)) if c > o => t[o..=c].to_string(),
+        _ => String::new(),
+    };
+    let base = t.split('(').next().unwrap_or(t.as_str()).trim();
+    let plain = |my: &str| Ok((my.to_string(), format!("{my}{paren}")));
+    if base.starts_with("timestamp") {
+        return if t.ends_with("with time zone") {
+            plain("timestamp")
+        } else {
+            plain("datetime")
+        };
+    }
+    if base.starts_with("time") {
+        return plain("time");
+    }
+    match base {
+        "smallint" => plain("smallint"),
+        "integer" => plain("integer"),
+        "bigint" => plain("bigint"),
+        "boolean" => Ok(("tinyint".into(), "tinyint(1)".into())),
+        "numeric" | "decimal" => plain("decimal"),
+        "real" => Ok(("float".into(), "float".into())),
+        "double precision" => Ok(("double".into(), "double".into())),
+        "date" => plain("date"),
+        "bytea" => Ok(("varbinary".into(), "varbinary".into())),
+        "json" | "jsonb" => Ok(("json".into(), "json".into())),
+        "character varying" => plain("varchar"),
+        "character" => plain("char"),
+        "text" | "uuid" => Ok(("text".into(), "text".into())),
+        other => bail!("the suite's catalog map has no row for {other:?}"),
+    }
+}
+
+/// One table as the PostgreSQL catalog loader reads it: `pg_catalog.pg_attribute` supplies the
+/// columns and `pg_catalog.pg_index` supplies the primary key.
+pub async fn load_table(pg: &Client, schema: &str, name: &str) -> Result<TableInfo> {
+    let rows = pg
+        .query(
+            "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)::text, \
+                    a.attnotnull \
+               FROM pg_catalog.pg_attribute a \
+               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+              WHERE n.nspname::text = $1 AND c.relname::text = $2 \
+                AND a.attnum > 0 AND NOT a.attisdropped \
+              ORDER BY a.attnum",
+            &[&schema, &name],
+        )
+        .await
+        .with_context(|| format!("pg_attribute of {schema}.{name}"))?;
+    let mut columns = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let att: Option<String> = r.try_get(0)?;
+        let ty: Option<String> = r.try_get(1)?;
+        let not_null: Option<bool> = r.try_get(2)?;
+        let (att, ty, not_null) = match (att, ty, not_null) {
+            (Some(n), Some(t), Some(nn)) => (n, t, nn),
+            _ => bail!("{schema}.{name}: a pg_attribute row came back NULL"),
+        };
+        let (data_type, column_type) = catalog_types(&ty)?;
+        let mut col = Column::new(&att, &data_type, &column_type, None, None, None, false);
+        col.nullable = !not_null;
+        columns.push(col);
+    }
+    anyhow::ensure!(!columns.is_empty(), "{schema}.{name} has no columns");
+    let pk_rows = pg
+        .query(
+            "SELECT a.attname::text \
+               FROM pg_catalog.pg_index i \
+               JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid \
+               JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace \
+               JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid \
+                 AND a.attnum = ANY(i.indkey) \
+              WHERE n.nspname::text = $1 AND tc.relname::text = $2 AND i.indisprimary \
+              ORDER BY array_position(i.indkey, a.attnum)",
+            &[&schema, &name],
+        )
+        .await
+        .with_context(|| format!("pg_index of {schema}.{name}"))?;
+    let mut pk = Vec::with_capacity(pk_rows.len());
+    for r in &pk_rows {
+        let col: Option<String> = r.try_get(0)?;
+        pk.push(
+            columns
+                .iter()
+                .position(|c| Some(&c.name) == col.as_ref())
+                .with_context(|| {
+                    format!("{schema}.{name}: a primary key column outside pg_attribute")
+                })?,
+        );
+    }
+    Ok(TableInfo {
+        schema: schema.into(),
+        name: name.into(),
+        columns,
+        pk,
+        unique_keys: vec![],
+        cascades: vec![],
+        is_view: false,
+        view_bases: vec![],
+    })
+}
+
+/// `pg_lsn`'s text (`1/C298450`) as the number used by the transport and resume APIs.
+pub fn pg_lsn(text: &str) -> Result<u64> {
+    let (hi, lo) = text
+        .split_once('/')
+        .with_context(|| format!("not a pg_lsn: `{text}`"))?;
+    let hi = u64::from_str_radix(hi, 16).with_context(|| format!("bad pg_lsn: `{text}`"))?;
+    let lo = u64::from_str_radix(lo, 16).with_context(|| format!("bad pg_lsn: `{text}`"))?;
+    Ok((hi << 32) | lo)
+}
+
+/// Drops a slot, retrying while the server still calls it active. The caller supplies the same
+/// bounded server deadline as the suite using the helper.
+pub async fn drop_slot(admin: &Client, slot: &str, timeout: Duration) -> Result<()> {
+    wait_until(
+        &format!("the slot `{slot}` to be droppable"),
+        timeout,
+        || {
+            let admin = &admin;
+            let slot = slot.to_string();
+            async move {
+                Ok(admin
+                    .query("SELECT pg_catalog.pg_drop_replication_slot($1)", &[&slot])
+                    .await
+                    .is_ok())
+            }
+        },
+    )
+    .await
 }
 
 /// What `pg_catalog.pg_publication` says about one publication's `publish` list. `pubtruncate` is

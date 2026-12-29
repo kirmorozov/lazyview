@@ -263,27 +263,135 @@ impl Outcome {
     /// never a retry — the one policy is the supervisor's at the network edge, the way
     /// [`super::transport::is_transient`] is the walsender's list.
     pub fn transient(&self) -> bool {
-        self.error.as_ref().is_some_and(|e| {
-            e.chain().any(|c| {
-                let Some(pe) = c.downcast_ref::<tokio_postgres::Error>() else {
-                    return false;
-                };
-                pe.is_closed()
-                    || pe.as_db_error().is_some_and(|db| {
-                        db.code().code().starts_with("08")
-                            || [
-                                SqlState::ADMIN_SHUTDOWN,
-                                SqlState::CRASH_SHUTDOWN,
-                                SqlState::CANNOT_CONNECT_NOW,
-                                SqlState::T_R_SERIALIZATION_FAILURE,
-                                SqlState::T_R_DEADLOCK_DETECTED,
-                            ]
-                            .iter()
-                            .any(|s| db.code() == s)
-                    })
-            })
+        self.driver_errors().any(|pe| {
+            pe.is_closed()
+                || pe.as_db_error().is_some_and(|db| {
+                    db.code().code().starts_with("08")
+                        || [
+                            SqlState::ADMIN_SHUTDOWN,
+                            SqlState::CRASH_SHUTDOWN,
+                            SqlState::CANNOT_CONNECT_NOW,
+                            SqlState::T_R_SERIALIZATION_FAILURE,
+                            SqlState::T_R_DEADLOCK_DETECTED,
+                        ]
+                        .iter()
+                        .any(|s| db.code() == s)
+                })
         })
     }
+
+    /// Whether the failure behind an `Unknown` is the driver saying the session that asks the fence
+    /// is closed: its connection task has ended, so this client answers every later statement the
+    /// same way and no later flush on it can earn an `Exact`. A fact about the session, not a retry
+    /// policy — [`flush_step`] turns it into a re-open, which is the one way to a session that can
+    /// be asked again.
+    pub fn session_closed(&self) -> bool {
+        self.driver_errors().any(tokio_postgres::Error::is_closed)
+    }
+
+    /// Why the fence answered `Unknown`, for the operator's line: the first [`ERROR_LINKS`] links of
+    /// [`Self::error`] joined with `": "`, as `{:#}` joins them, and nothing past them. `None` on every
+    /// `Exact`/`NotYet`.
+    pub(crate) fn reason(&self) -> Option<Reason<'_>> {
+        self.error.as_ref().map(Reason)
+    }
+
+    /// The driver errors among the first [`ERROR_LINKS`] links of [`Self::error`]: what the two
+    /// classifiers read. At most [`ERROR_LINKS`] downcasts (a type-id compare each), no allocation.
+    fn driver_errors(&self) -> impl Iterator<Item = &tokio_postgres::Error> {
+        self.error
+            .iter()
+            .flat_map(|e| e.chain().take(ERROR_LINKS))
+            .filter_map(|c| c.downcast_ref::<tokio_postgres::Error>())
+    }
+}
+
+/// How many links of an [`Outcome::error`] this module ever reads ([`Outcome::transient`],
+/// [`Outcome::session_closed`], [`Outcome::reason`]): each reads `chain().take(ERROR_LINKS)`, so its
+/// cost is this constant, whatever the error says it was caused by. The bound comes from
+/// construction: every `Outcome::error` is made by [`unknown`] in this file, from one of the failures
+/// [`verdict_from`] meets, so its links are known —
+/// - link 0, on every error: the context [`unknown`] adds;
+/// - link 1: the driver's `tokio_postgres::Error` of a failed statement (the `?` on `query_one` in
+///   [`PgSession::snapshot`]); or the column context of its `try_get`; or the whole reason when no
+///   driver took part ([`Snapshot::parse`]'s refusal, the xid-0 refusal in [`verdict_from`]);
+/// - link 2: the driver's error under that column context, or the cause the driver keeps under a
+///   statement's error (`tokio_postgres::Error::source`: its `DbError`, `io::Error`, ...);
+/// - link 3: the cause the driver keeps under the `try_get` error.
+///
+/// So the driver's own error is never past link 2, and its cause, where tokio-postgres keeps the
+/// reason (its `Display` names the kind alone, 0.7.19 `src/error/mod.rs` 380-411), never past link 3.
+/// What lies deeper is that cause's own `source()` chain, built by the driver's dependencies.
+/// `a_closed_fence_session_and_an_xid_zero_reopen_the_stream` and
+/// `a_session_that_cannot_be_reached_is_unknown_not_a_dead_stream` find the real driver's closed flag
+/// inside this bound.
+pub(crate) const ERROR_LINKS: usize = 4;
+
+/// [`Outcome::reason`]: at most [`ERROR_LINKS`] links of the error, joined with `": "`.
+pub(crate) struct Reason<'a>(&'a Error);
+
+impl std::fmt::Display for Reason<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, link) in self.0.chain().take(ERROR_LINKS).enumerate() {
+            if i > 0 {
+                f.write_str(": ")?;
+            }
+            write!(f, "{link}")?;
+        }
+        Ok(())
+    }
+}
+
+/// What a flush does with one fence answer (#57, E3c): the PostgreSQL arm of the engine's flush asks
+/// this, BEFORE it reads the sources, and does exactly what it says. The order it guards is the
+/// module's: no source read, no save and no ack on a batch the server has not seen whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushStep {
+    /// `Exact`: every transaction the stream delivered is visible to a snapshot taken now. Read the
+    /// sources, save the cursor, and only then ack the saved position
+    /// ([`super::stream::PgReader::flush_and_ack`]).
+    Read,
+    /// `NotYet`, or an `Unknown` the same session can be asked again about (a statement timeout, a
+    /// lost serialization conflict, a snapshot text that did not parse): read nothing, save nothing,
+    /// ack nothing — everything stays buffered and owed, and the next flush asks again. What a hold
+    /// costs is a flush, never a view, and never a visibility delay.
+    Hold,
+    /// Re-open the stream at the saved cursor before the next flush, with nothing read, saved or
+    /// acked. Two causes, both permanent for the reader that has them: a `Begin` carried xid 0, which
+    /// no snapshot can answer for ([`Batch::is_unsure`]), or the session that asks the fence is closed
+    /// ([`Outcome::session_closed`]), so no later question on it is answered. Holding on either would
+    /// hold the slot's WAL for as long as the process runs; a re-open is a new reader with a new
+    /// session and an empty batch, admitted again by both saved-cursor gates.
+    Reopen,
+}
+
+/// The one mapping from a fence answer to a flush's step ([`FlushStep`]). `batch` is the batch the
+/// answer was given for, asked after the answer: it says whether xid 0 made it unanswerable.
+///
+/// Pure, and asked once per flush (never per event). Cost per call: one tag test on `Exact`; on any
+/// other verdict one `bool` read ([`Batch::is_unsure`]) and, when it is false and an error is
+/// carried, [`Outcome::session_closed`]: at most [`ERROR_LINKS`] links, one type-id compare and, on a
+/// driver error, one field compare each. No allocation, no query.
+pub fn flush_step(outcome: &Outcome, batch: &Batch) -> FlushStep {
+    match outcome.verdict {
+        FenceVerdict::Exact => FlushStep::Read,
+        _ if batch.is_unsure() || outcome.session_closed() => FlushStep::Reopen,
+        FenceVerdict::NotYet | FenceVerdict::Unknown => FlushStep::Hold,
+    }
+}
+
+/// Whether an own-read window (#811) may close on a PostgreSQL source (#57, E3c): `until` is the
+/// server's WAL end read once the target was back (`pg_current_wal_lsn()`, after its own read), and
+/// `read` how far this flush's stream has read. The window closes only when the fence of this flush
+/// answered `Exact` AND the stream has read up to `until`: reading past the WAL end proves every
+/// transaction committed before it was *delivered*, and only the `Exact` proves the reads of this
+/// flush *saw* them — a commit still waiting on a synchronous standby is in the WAL and invisible.
+/// So a `NotYet` or `Unknown` keeps the window open whatever the LSNs say, and the LSN order decides
+/// only within an `Exact`. `None` (the end was not read yet) keeps it open too.
+///
+/// Pure, one comparison per window per flush; nothing per event.
+pub fn own_read_over(verdict: FenceVerdict, until: Option<u64>, read: u64) -> bool {
+    verdict == FenceVerdict::Exact && until.is_some_and(|end| end <= read)
 }
 
 /// The one statement: the snapshot of this very statement, as text (the same all-`::text` rule
@@ -740,6 +848,77 @@ mod tests {
             "an idle stream costs the fence no query at all: {:?}",
             idle.error
         );
+    }
+
+    /// E3c's step table on the scripted server: `Exact` reads, `NotYet` holds, and an `Unknown` the
+    /// session can be asked again about holds too — including one whose TEXT says "closed": only the
+    /// driver's own flag says a session is closed, never a message somebody wrote.
+    #[tokio::test]
+    async fn the_flush_step_reads_only_on_exact_and_holds_on_an_answer_that_can_change() {
+        for (answer, want) in [
+            (Ok("100:103:"), FlushStep::Read),
+            (Ok("100:103:101"), FlushStep::Hold),
+            (Err("the connection is closed"), FlushStep::Hold),
+            (Ok("not a snapshot"), FlushStep::Hold),
+        ] {
+            let mut b = batch(&[101, 102]);
+            let out = verdict_from(&mut Scripted::says(&[answer]), &mut b).await;
+            assert!(!out.session_closed(), "{answer:?}: {:?}", out.error);
+            assert_eq!(flush_step(&out, &b), want, "{answer:?}");
+        }
+    }
+
+    /// The two answers no later flush can change re-open the stream instead of holding it: a `Begin`
+    /// with xid 0, and a fence session the driver reports closed (the real driver over the fake
+    /// server of the test above, its `Connection` dropped). On main the closed session was a hold,
+    /// every flush, for as long as the process ran — and the slot kept its WAL for all of it.
+    #[tokio::test]
+    async fn a_closed_fence_session_and_an_xid_zero_reopen_the_stream() {
+        let mut b = batch(&[5, 0]);
+        let out = verdict_from(&mut Scripted::says(&[]), &mut b).await;
+        assert_eq!(flush_step(&out, &b), FlushStep::Reopen, "xid 0: {out:?}");
+
+        let addr = handshake_then_park().await;
+        let (client, conn) = tokio_postgres::connect(
+            &format!(
+                "host=127.0.0.1 port={} user=nobody dbname=nobody",
+                addr.port()
+            ),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .expect("the canned handshake completes a real session");
+        drop(conn);
+        let mut b = batch(&[1234]);
+        let out = tokio::time::timeout(Duration::from_secs(30), visibility(&client, &mut b))
+            .await
+            .expect("a dead session fails, it does not hang the flush");
+        assert!(out.session_closed(), "the driver's closed flag: {out:?}");
+        assert_eq!(flush_step(&out, &b), FlushStep::Reopen, "{out:?}");
+        assert_eq!(b.as_slice(), &[1234], "a re-open proves nothing away");
+    }
+
+    /// #811's window on this family: the LSN order decides only inside an `Exact`. A `NotYet` or an
+    /// `Unknown` keeps the window open even when the stream has read far past the WAL end the target
+    /// came back at, and an end that was never read keeps it open under any verdict.
+    #[test]
+    fn an_own_read_window_closes_only_after_an_exact_fence() {
+        use FenceVerdict::{Exact, NotYet, Unknown};
+        for (verdict, until, read, over) in [
+            (Exact, Some(100), 100, true),
+            (Exact, Some(100), 150, true),
+            (Exact, Some(200), 150, false),
+            (Exact, None, 150, false),
+            (NotYet, Some(100), 150, false),
+            (Unknown, Some(100), 150, false),
+            (NotYet, None, 150, false),
+        ] {
+            assert_eq!(
+                own_read_over(verdict, until, read),
+                over,
+                "{verdict:?} until {until:?} read {read}"
+            );
+        }
     }
 
     /// The owner's no-hidden-cost rule, structural: the delay flag is a MySQL-family fallback and

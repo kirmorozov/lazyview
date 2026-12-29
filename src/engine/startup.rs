@@ -866,6 +866,7 @@ impl Engine {
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
         let catchup_hooks = crate::engine::catchup::CatchupHooks::from_cfg(&cfg);
+        let fence_park = cfg.fence_park.clone();
         // The recheck grid's anchor, published with the clock it is anchored on: the two clock
         // reads below happen one after the other, so `idx_epoch` and the gauge are the same
         // instant for every purpose the grid has (`idx_next_due` rounds to it, and anyone reading
@@ -876,6 +877,13 @@ impl Engine {
             &metrics.gauges.index_recheck_epoch_ms,
             crate::metrics::unix_millis(),
         );
+        // Failover finding E: a PostgreSQL metadata store on the source's own endpoint writes every
+        // status save into the source's WAL, so the slot's ack of a saved position waits until the
+        // stream has read that save back (`crate::pgsrc::ack`). The metadata role resolves to
+        // `LAZYVIEW_DSN` unless its own DSN is set, so the same text is the same endpoint; a store on
+        // another endpoint keeps acks following saves.
+        let pg_meta_on_source = family == crate::dialect::Family::Postgres
+            && matches!(&meta_opts, target::Opts::Postgres(d) if *d == cfg.dsn);
         let mut e = Engine {
             cfg,
             metrics,
@@ -979,6 +987,9 @@ impl Engine {
             stream_server: String::new(),
             pg_identity: None,
             pg_acked: 0,
+            pg_meta_on_source,
+            pg_ack_hold: Default::default(),
+            pg_ack_recheck: None,
             pg_reopen: false,
             replay_until: None,
             catchup_hooks,
@@ -995,6 +1006,7 @@ impl Engine {
             generation: 0,
             build_tx,
             build_rx: Some(build_rx),
+            fence_park,
             build_slots: Arc::new(tokio::sync::Semaphore::new(cfg_build_concurrency)),
             said: Default::default(),
             leader,
@@ -1019,6 +1031,7 @@ impl Engine {
             stats_tx,
             sup,
             lag_holders_logged: (0, 0, Instant::now()),
+            feed_blind: Vec::new(),
             lag_retries: Vec::new(),
             lag_claim_seq: 0,
             lag_tx,
@@ -2021,7 +2034,9 @@ impl Engine {
 
     pub(super) fn new_slot(&mut self, d: &meta::DefRow) -> usize {
         let def = d.effective_definition();
-        let parsed = analyze::parse_definition(&def).ok();
+        // SQL of the source's family: its name and hashes are read on that family's profile.
+        let family = self.cfg.source_family;
+        let parsed = analyze::parse_definition_in(family, &def).ok();
         // #278 (D1/D6): the declared index set rides with the slot, and the pass that converges
         // the view's tables to it is due at once — every live view is re-checked after a restart
         // (E5 (c), E6 (c)), and a view that declares nothing waits on nothing.
@@ -2039,7 +2054,7 @@ impl Engine {
         // reconcile pass decides what the view's tables do with it, exactly as it decides what to do
         // with the indexes the same script declares.
         let pk_decl = parsed.as_ref().and_then(|p| p.pk.clone());
-        let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
+        let decl_hash = analyze::decls_hash_in(family, &def).unwrap_or_default();
         // A definition that does not parse (any more) keeps the name it had — in its own row, or
         // in the state row the last run left — so its last good table stays (it is in error, not
         // deleted) and its error is visible under the name users know it by.
@@ -2052,7 +2067,7 @@ impl Engine {
         let name = parsed
             .as_ref()
             .map(|p| p.name.clone())
-            .or_else(|| analyze::definition_name(&def))
+            .or_else(|| analyze::definition_name_in(family, &def))
             .or_else(|| d.name.clone())
             .or_else(|| self.prior_names.get(&d.id).cloned())
             .unwrap_or_else(|| format!("#{}", d.id));
@@ -2063,7 +2078,8 @@ impl Engine {
             wanted: parsed
                 .map(|p| analyze::referenced_tables(&p.query, &self.schema))
                 .unwrap_or_default(),
-            hash: analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def)),
+            hash: analyze::body_hash_in(family, &def)
+                .unwrap_or_else(|_| analyze::definition_hash(&def)),
             definition: def,
             decls,
             decl_hash,
@@ -2104,6 +2120,7 @@ impl Engine {
             live: None,
             next: None,
             error: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,
@@ -2174,7 +2191,7 @@ impl Engine {
         // #471: the hashes this view's own statement may have been saved under (a one-statement
         // definition is saved whole, its `;` included; one with declarations, by the statement
         // alone), so a declaration appended or removed while the engine was stopped resumes.
-        let saved = analyze::body_hashes(&s.definition);
+        let saved = analyze::body_hashes_in(self.cfg.source_family, &s.definition);
         let state = self.meta.run(async |c| meta::load_state(c).await).await?;
         let candidates: Vec<String> = targets
             .iter()
@@ -2290,7 +2307,13 @@ impl Engine {
         // so under the read split the position is read on the writer connection.
         self.read_barrier().await?;
         let mut seed_gap = Vec::new();
-        let mut cache = self.src.seed_cache(plan, &mut seed_gap).await?;
+        let mut cache = if plan.branches.is_some() {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+            // cache shared by differently shaped branch plans.
+            cascade::Cache::default()
+        } else {
+            self.src.seed_cache(plan, &mut seed_gap).await?
+        };
         cache.gap_until = Some(self.stream_role().current_position().await?);
         let rest: Vec<String> = targets
             .iter()
@@ -2351,16 +2374,14 @@ impl Engine {
         }
         self.save_idx_records(idx).await;
         let catalog_head = self.plan_head(idx, plan);
+        let mut dirty = ViewDirty::for_plan(plan);
+        dirty.cache = cache;
         self.slots[idx].live = Some(Version {
             plan: plan.clone(),
             layout,
             name,
             targets: resumed,
-            dirty: ViewDirty {
-                images: vec![KeySet::default(); plan.aliases.len()],
-                cache,
-                ..Default::default()
-            },
+            dirty,
             frozen: false,
             since: None,
             lag: BTreeMap::new(),

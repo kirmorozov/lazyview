@@ -88,6 +88,8 @@ impl Engine {
         }
         let mut ids: Vec<u64> = enabled.keys().copied().collect();
         ids.sort();
+        // Every definition is SQL of the source's family.
+        let family = self.cfg.source_family;
         for id in ids {
             let d = &enabled[&id];
             let def = d.effective_definition();
@@ -95,8 +97,9 @@ impl Engine {
             // follow-up declarations changed and nothing else keeps its table, its rows and its
             // `ready` state, and is reconciled by the index pass below instead of being rebuilt
             // (H5 (c): the same table, no full_rebuilds movement).
-            let hash = analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def));
-            let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
+            let hash = analyze::body_hash_in(family, &def)
+                .unwrap_or_else(|_| analyze::definition_hash(&def));
+            let decl_hash = analyze::decls_hash_in(family, &def).unwrap_or_default();
             let idx = match self.slots.iter().position(|s| s.def_id == id) {
                 Some(idx) => {
                     // `plan`/`targets` are deliberately not taken here: the only consumer they had
@@ -110,7 +113,8 @@ impl Engine {
                         let s = &self.slots[idx];
                         (
                             s.targets == d.targets
-                                && (s.hash == hash || analyze::same_body(&s.definition, &def)),
+                                && (s.hash == hash
+                                    || analyze::same_body_in(family, &s.definition, &def)),
                             s.decl_hash != decl_hash,
                             s.name.clone(),
                         )
@@ -129,7 +133,7 @@ impl Engine {
                         // not — a reconcile, never a rebuild.
                         if declared {
                             info!(view = %name, "declared index statements changed; reconciling the view's indexes online (no rebuild)");
-                            let (decls, pk, refused, ignored) = index_decls(&def);
+                            let (decls, pk, refused, ignored) = index_decls(family, &def);
                             {
                                 let s = &mut self.slots[idx];
                                 s.definition = def.clone();
@@ -166,15 +170,23 @@ impl Engine {
                             self.note_ignored(idx, ignored);
                         }
                         if d.rebuild != self.slots[idx].rebuild_served
-                            && self.slots[idx].rebuild_asked.is_none()
+                            && (self.slots[idx].rebuild_asked.is_none()
+                                || (self.slots[idx].panic_halt
+                                    && self.slots[idx].rebuild_ack != Some(d.rebuild)))
                         {
+                            // A panic abandons the request without acknowledging it. The same
+                            // counter stays unserved but is not retried automatically; a newer
+                            // counter is a new operator request and starts a new panic episode.
                             info!(view = %name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                             self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                             self.slots[idx].rebuild_ack = Some(d.rebuild);
                             // Also plans a definition again whose planning timed out, and builds
                             // one again that its targets refused for want of a key (#570, #945).
+                            // An explicit operator rebuild is a new panic episode; automatic
+                            // non-retry re-plans do not clear a panic halt.
                             self.slots[idx].plan_timed_out = None;
                             self.slots[idx].key_refused = None;
+                            self.clear_panic_halt(id);
                             self.schedule_replan(
                                 id,
                                 false,
@@ -184,12 +196,15 @@ impl Engine {
                         }
                         continue;
                     }
+                    // A changed definition is a new episode, even though the slot id stays the
+                    // same; a halted old definition must not block its replacement.
+                    self.slots[idx].panic_halt = false;
                     idx
                 }
                 None => self.new_slot(d),
             };
             let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
-            let (decls, pk, refused, ignored) = index_decls(&def);
+            let (decls, pk, refused, ignored) = index_decls(family, &def);
             let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
             let s = &mut self.slots[idx];
             if rebuild_requested && s.rebuild_asked.is_none() {
@@ -220,7 +235,7 @@ impl Engine {
             s.last_plan = None;
             s.last_plan_head = None;
             s.down.clear();
-            if let Ok(p) = analyze::parse_definition(&d.effective_definition()) {
+            if let Ok(p) = analyze::parse_definition_in(family, &d.effective_definition()) {
                 s.wanted = analyze::referenced_tables(&p.query, &self.schema);
                 if s.live.is_none() {
                     s.name = p.name;
@@ -379,6 +394,7 @@ pub(super) mod tests {
             declared_unique: Vec::new(),
             unique_proof: Default::default(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -390,7 +406,7 @@ pub(super) mod tests {
             layout: layout(),
             name: plan.name.clone(),
             targets: vec!["t1".to_string()],
-            dirty: ViewDirty::for_aliases(plan.aliases.len()),
+            dirty: ViewDirty::for_plan(plan),
             frozen,
             since,
             lag: BTreeMap::new(),
@@ -413,7 +429,7 @@ pub(super) mod tests {
             plan: plan.clone(),
             name: plan.name.clone(),
             targets: vec!["t1".to_string()],
-            dirty: ViewDirty::for_aliases(plan.aliases.len()),
+            dirty: ViewDirty::for_plan(plan),
             generation: 1,
             task: idle_task().into(),
             done: None,
@@ -459,6 +475,7 @@ pub(super) mod tests {
             live,
             next,
             error: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,

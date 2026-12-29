@@ -13,9 +13,9 @@ use crate::analyze::quote_ident as q;
 use crate::mv::{Layout, MvCol, Upsert, WriteOpts, ROW_INDEX};
 use crate::supervisor::{Timeout, CONNECT_TIMEOUT, FENCE_WAIT};
 use crate::target::{
-    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, unit_index, ColumnInfo,
-    KeyPart, KeyPlan, KeyRefused, Kind, MvFilter, Product, RowIndex, ServerInfo, TableColumn,
-    HOW_TO_KEY, MARKER_PREFIX,
+    lineage_indexes, old_name, partial_indexes, row_index, shadow_name, union_unit_indexes,
+    unit_index, ColumnInfo, KeyPart, KeyPlan, KeyRefused, Kind, MvFilter, Product, RowIndex,
+    ServerInfo, TableColumn, HOW_TO_KEY, MARKER_PREFIX,
 };
 
 /// Row alias of upserts (`INSERT ... AS <alias> ON DUPLICATE KEY UPDATE`).
@@ -284,19 +284,35 @@ pub(crate) fn create_sql_marked(
             // The key columns are NOT NULL (a PRIMARY KEY cannot hold one): the same set the inline
             // `PRIMARY KEY` below writes, whichever order it writes them in.
             let in_pk = primary && layout.key_cols().contains(&i);
-            d.push_str(if in_pk { " NOT NULL" } else { " NULL" });
+            let branch = crate::mv::union_branch_col(layout) == Some(i);
+            d.push_str(if in_pk || branch {
+                " NOT NULL"
+            } else {
+                " NULL"
+            });
+            // MariaDB requires a default on every NOT NULL INVISIBLE column. The branch value is
+            // always written by UNION ALL, so zero is only a DDL fallback, never a row value.
+            if branch {
+                d.push_str(" DEFAULT 0");
+            }
             if i >= layout.n_visible {
                 d.push_str(" INVISIBLE");
             }
             d
         })
         .collect();
-    match (index, &row) {
-        (Some((true, parts)), _) => defs.push(format!("PRIMARY KEY ({parts})")),
-        // `_lv_row` starts with the unit columns: it serves unit filters too.
-        (Some((false, _)), Some(RowIndex::Unique(_))) => {}
-        (Some((false, parts)), _) => defs.push(format!("KEY `_lv_unit` ({parts})")),
-        (None, _) => {}
+    if crate::mv::union_branch_col(layout).is_some() {
+        for (name, parts) in union_unit_indexes(layout, &plan) {
+            defs.push(format!("KEY {} ({parts})", q(&name)));
+        }
+    } else {
+        match (index, &row) {
+            (Some((true, parts)), _) => defs.push(format!("PRIMARY KEY ({parts})")),
+            // `_lv_row` starts with the unit columns: it serves unit filters too.
+            (Some((false, _)), Some(RowIndex::Unique(_))) => {}
+            (Some((false, parts)), _) => defs.push(format!("KEY `_lv_unit` ({parts})")),
+            (None, _) => {}
+        }
     }
     if let Some(RowIndex::Unique(parts)) = &row {
         defs.push(format!("UNIQUE KEY `{ROW_INDEX}` ({parts})"));
@@ -1194,6 +1210,7 @@ mod tests {
             declared_unique: Vec::new(),
             unique_proof: Default::default(),
             decl_pk: None,
+            union: None,
         }
     }
 

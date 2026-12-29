@@ -6,7 +6,7 @@
 //!   the background into shadow tables. Changes arriving meanwhile are buffered for it, applied
 //!   once the build finishes, and then the shadow is swapped in atomically (`RENAME TABLE`).
 
-use crate::accumulate::{RebuildReason, RebuildReasons, UnitSet, ViewDirty};
+use crate::accumulate::{RebuildReason, RebuildReasons, UnitChunk, UnitSet, ViewDirty};
 use crate::analyze::{self, ViewPlan};
 use crate::binlog::{self, Flavor, Position};
 use crate::cascade;
@@ -37,6 +37,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 mod build;
+#[doc(hidden)]
+pub use build::seed_cache as seed_cache_for_test;
 mod catchup;
 pub(crate) mod connect;
 mod fence;
@@ -57,6 +59,7 @@ mod state;
 #[cfg(test)]
 mod statements;
 mod stream;
+mod union;
 // `pub(crate)` for two readers outside the engine, both of them about the same fact this file owns:
 // the supervisor asks its pool conjunct (`pool_permits`) and `crate::metrics` names its kinds.
 pub(crate) mod sweep;
@@ -81,6 +84,55 @@ pub use self::startup::run;
 #[inline(never)]
 fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
     Box::pin(make())
+}
+
+/// The error of a panic caught by [`refresh::view_op`]. Keeping the panic as a typed error, rather
+/// than only its formatted text, lets the build and catch-up report paths recognise the same
+/// failure after adding context and send it through the view's panic funnel.
+#[derive(Debug)]
+pub(super) struct ViewPanic {
+    op: &'static str,
+    message: String,
+    /// A planner thread panics outside `view_op`; keep its established operator-facing text while
+    /// still allowing the re-plan failure path to recognise the typed panic.
+    report: Option<String>,
+}
+
+impl std::fmt::Display for ViewPanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.report {
+            Some(report) => f.write_str(report),
+            None => write!(f, "{} panicked: {}", self.op, self.message),
+        }
+    }
+}
+
+impl std::error::Error for ViewPanic {}
+
+pub(super) fn panic_error(op: &'static str, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(ViewPanic {
+        op,
+        message: message.into(),
+        report: None,
+    })
+}
+
+/// The planner runs on its own thread, so its panic arrives as a channel error rather than through
+/// [`refresh::view_op`]. Keep the old message for initial planning, but mark it for the re-plan
+/// funnel when that planning was a retry.
+pub(super) fn planner_panic_error() -> anyhow::Error {
+    anyhow::Error::new(ViewPanic {
+        op: "re-plan",
+        message: "the planner panicked".to_string(),
+        report: Some("planning failed: the planner panicked".to_string()),
+    })
+}
+
+/// The operation and payload of a caught panic, including through anyhow context added by a build
+/// or catch-up report. `None` means an ordinary engine error, not a panic boundary result.
+pub(super) fn panic_parts(e: &anyhow::Error) -> Option<(&'static str, &str)> {
+    e.downcast_ref::<ViewPanic>()
+        .map(|p| (p.op, p.message.as_str()))
 }
 
 /// What one successful connect read from a target's server besides the connection itself: the
@@ -297,6 +349,12 @@ struct Lag {
     /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
     /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
     fed: lag::Unfolded,
+    /// UNION branch key debt for this target. Ordinary plans leave it empty; a branch-scoped
+    /// retry never turns it into an unscoped whole-view `all` debt.
+    branch_dirty: BTreeMap<usize, ViewDirty>,
+    /// Changes fed to a UNION target after its current claim started. These overlap `branch_dirty`
+    /// and are merged back only after the claim's keys are subtracted.
+    branch_posted: BTreeMap<usize, ViewDirty>,
 }
 
 /// What a round of the engine owed to a target it did not write to, handed over by
@@ -478,7 +536,18 @@ impl Next {
     /// in the new table before the table is swapped in, and from then on ([`Self::parked`]) the live
     /// version holds every change itself.
     fn images_floor(&self) -> Option<&Position> {
-        read::plain_lookups(&self.plan).nth(1)?;
+        // A synthetic UNION has no aliases of its own; its branches decide whether any lookup
+        // needs remembering. The ordinary path is unchanged.
+        let needs_lookback = read::plain_lookups(&self.plan).nth(1).is_some()
+            || self.plan.branches.as_ref().is_some_and(|union| {
+                union
+                    .plans
+                    .iter()
+                    .any(|p| read::plain_lookups(p).nth(1).is_some())
+            });
+        if !needs_lookback {
+            return None;
+        }
         let handed = self.catch.as_ref().and_then(|c| c.since.as_ref());
         let held = [self.since.as_ref(), handed, self.recent.floor()];
         held.into_iter().flatten().min()
@@ -559,6 +628,9 @@ struct Slot {
     /// owes this view a whole read. It is engine memory only — a restart sweeps from the start.
     sweep: Option<Box<sweep::Sweep>>,
     error: Option<String>,
+    /// A caught panic halted this view. Its routes and automatic work stay suppressed until an
+    /// explicit definition change or operator rebuild starts a new version.
+    panic_halt: bool,
     /// (name, target) tables to drop once `next` is swapped in.
     retired: Vec<(String, String)>,
     /// When the last full rebuild of this view started (LAZYVIEW_FULL_REFRESH_MS cadence).
@@ -781,6 +853,16 @@ enum RouteKind {
     Cascade(usize),
     /// Child of a cascade whose rows the cascade map keeps (plan cascade index).
     MapChild(usize),
+    /// One alias of UNION ALL branch `0`, alias `1`.
+    UnionAlias(usize, usize),
+    /// A Full branch `0`, reading table `1`: refresh just that branch.
+    UnionFull(usize, usize),
+    /// A Global branch `0`, alias `1`: recompute just that branch.
+    UnionGlobal(usize, usize),
+    /// Parent of cascade `1` in UNION ALL branch `0`: feed only that branch.
+    UnionCascade(usize, usize),
+    /// Child of cascade `1` in UNION ALL branch `0`: feed only that branch.
+    UnionMapChild(usize, usize),
 }
 
 /// A table's short-image guard (review C-02), built with its `RouteT`s and aligned with them.
@@ -1838,6 +1920,19 @@ struct Engine {
     pg_identity: Option<String>,
     /// The last position the PostgreSQL slot was told it may release WAL up to.
     pg_acked: u64,
+    /// The metadata store is the PostgreSQL source's own cluster (its DSN is `LAZYVIEW_DSN`): each
+    /// status save is then WAL of the source, and the slot's ack of a saved position waits until
+    /// the stream has read that save back ([`crate::pgsrc::ack`], failover finding E). `false` for a
+    /// MySQL-family source and for a metadata store on another endpoint, whose acks follow the
+    /// saves as before.
+    pg_meta_on_source: bool,
+    /// The saves whose ack waits for the stream to read them back (only when
+    /// [`Self::pg_meta_on_source`]).
+    pg_ack_hold: crate::pgsrc::ack::AckHold,
+    /// When the flush looks again at an ack [`Self::pg_ack_hold`] still holds: one persist interval
+    /// after the flush that held it, so a held ack goes out without waiting for the next change.
+    /// `None` while nothing is held.
+    pg_ack_recheck: Option<Instant>,
     /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
     pg_reopen: bool,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog
@@ -1893,6 +1988,8 @@ struct Engine {
     generation: u64,
     build_tx: mpsc::UnboundedSender<BuildReport>,
     build_rx: Option<mpsc::UnboundedReceiver<BuildReport>>,
+    /// One-shot test gate before a connection-class GTID fence error is handled.
+    fence_park: Option<Arc<tokio::sync::Semaphore>>,
     build_slots: Arc<tokio::sync::Semaphore>,
     /// The lines owed once per view, never once per build, this engine has said
     /// ([`build::Said`]: the no-key WARN, a target's key refusal).
@@ -1966,6 +2063,9 @@ struct Engine {
     /// attributed holder lines). A block is reprinted when what it names measurably changes (a holder
     /// appeared, vanished, or its bytes moved) or after a second, so `behind_for` keeps aging on screen.
     lag_holders_logged: (usize, usize, Instant),
+    /// [`Engine::feed_rows`]' per-route "blind" flags, reused from one rows event to the next so
+    /// the hot path allocates nothing once it has seen its longest route (guard R3).
+    feed_blind: Vec<bool>,
     /// Indexed by slot — one map per entry of [`Self::slots`], grown on the first claim of a
     /// slot — so a read on the scheduler path ([`Self::lag_schedules`]) takes `&str` and
     /// allocates nothing: the `(slot, String)` key it replaces had to hash an owned copy of the
@@ -2173,6 +2273,18 @@ struct Refreshed {
     looked_up: ViewDirty,
     /// A write of it may have reached a table ([`supervisor::Outcome::reached`]).
     reached: bool,
+    /// Resolved keys per UNION branch, before the ordinary aggregate result is folded. Shared so
+    /// several excluded targets do not each clone the branch's resolved set at this boundary.
+    branch_units: BTreeMap<usize, Arc<ViewDirty>>,
+    /// Exact key debt owed to a failed target, keyed by `(target, branch)`. A target failure never
+    /// turns this into a branch-wide delete; an allowed whole-branch cause stays in the branch buffer.
+    /// Incremental failures hold the failed batch only; the Arc is shared by targets that failed
+    /// the same batch.
+    branch_debt: BTreeMap<(String, usize), Arc<ViewDirty>>,
+    /// The failed unit chunk for each target, shared with the other targets of that chunk. `None`
+    /// means the target failed before a chunk was available (for example, its own rows did not
+    /// answer); whole-view results do not use this map.
+    failed_batches: BTreeMap<String, Arc<Option<UnitChunk>>>,
 }
 
 /// A live refresh between [`Engine::live_begin`] and [`Engine::live_end`].
@@ -2221,12 +2333,19 @@ struct LagRetry {
     plan: Arc<ViewPlan>,
     layout: Layout,
     dirty: ViewDirty,
-    /// The units the group owed when the retry claimed it (a snapshot of its `dirty`): the
-    /// retry writes exactly these, and a success clears only these from the group — a flush
-    /// may have added more to it while a detached retry ran (`note_refresh`, #214).
+    /// The units the group owed when the retry claimed it (a bounded snapshot of its `dirty`, at
+    /// most one `query_chunk`): the retry writes exactly these, and a success clears only these
+    /// from the group — a flush may have added more to it while a detached retry ran
+    /// (`note_refresh`, #214). There is no second full copy of the pending debt.
     claimed_units: UnitSet,
     claimed_partial: Vec<UnitSet>,
     claimed_all: bool,
+    /// Whether an ordinary claim left entries beyond this retry chunk. Such a claim must be
+    /// followed by another target-local retry; the unclaimed remainder is not handed to the live
+    /// buffer by the hot-source hand-back rule.
+    claim_capped: bool,
+    /// Branch-scoped claim snapshot for a UNION retry; empty for an ordinary plan.
+    claimed_branches: BTreeMap<usize, ViewDirty>,
     look: Lookback,
     kept: Option<Lag>,
     p: Option<Result<PendingRefresh>>,
@@ -2256,6 +2375,9 @@ struct PendingRefresh {
     rebuild_reasons: crate::accumulate::RebuildReasons,
     /// Targets that failed before the run.
     failed: Vec<(String, anyhow::Error)>,
+    /// Whether this is one UNION branch. A failed incremental branch keeps its original buffer so
+    /// later chunks skipped for a failed target remain owed by the next healthy round.
+    branch: bool,
     /// Lookups done so far (the run adds its reads and writes).
     work: crate::stats::Work,
 }

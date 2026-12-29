@@ -45,6 +45,9 @@ pub(super) fn columns_changed<'a, R: accumulate::FeedRow<'a>>(
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
 /// row.
 pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
+    if let Some(branches) = &plan.branches {
+        return d.pending_for_branches(&branches.plans);
+    }
     (d.units.len() + d.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
         + u64::from(d.all && matches!(plan.mode, Mode::Global))
 }
@@ -53,6 +56,20 @@ pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
 pub(super) const FULL_MODE: &str = "full";
 
 pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
+    if let Some(branches) = &plan.branches {
+        let detail = branches
+            .plans
+            .iter()
+            .map(|p| match &p.mode {
+                Mode::Spj => "spj".to_string(),
+                Mode::Grouped => "grouped".to_string(),
+                Mode::Global => "global".to_string(),
+                Mode::Full(reason) => format!("full({reason})"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return ("incremental", Some(format!("union all: {detail}")));
+    }
     match &plan.mode {
         Mode::Spj => ("incremental", Some("spj".into())),
         Mode::Grouped => ("incremental", Some("grouped".into())),
@@ -134,7 +151,9 @@ impl Engine {
         own_def: Option<u64>,
         pinned: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> Result<(ViewPlan, ReadCheck)> {
-        let mut parsed = analyze::parse_definition(definition)?;
+        // The definition is SQL of the source's family: parsed, named and planned as that
+        // family's server reads it.
+        let mut parsed = analyze::parse_definition_in(self.cfg.source_family, definition)?;
         // Names are matched as this source matches them (its `lower_case_table_names`, its CTE
         // rule): the tables loaded below are the ones the analyzer then resolves (#979, #980).
         parsed.names = self.names;
@@ -417,7 +436,7 @@ impl Engine {
                 if let Some(d) = delay {
                     std::thread::sleep(d);
                 }
-                let _ = tx.send(analyze::plan(&parsed, &schema, &infos));
+                let _ = tx.send(analyze::plan_engine(&parsed, &schema, &infos));
             })
             .context("starting the planner thread")?;
         self.metrics.beat();
@@ -429,7 +448,7 @@ impl Engine {
                 self.refuse_for_source(&plan)?;
                 Ok(plan)
             }
-            Ok(Err(_)) => Err(anyhow!("planning failed: the planner panicked")),
+            Ok(Err(_)) => Err(crate::engine::planner_panic_error()),
             Err(_) => {
                 Metrics::add(&self.metrics.plans_timed_out, 1);
                 Err(PlanTimedOut(self.cfg.plan_timeout).into())
@@ -447,6 +466,12 @@ impl Engine {
     /// #7): the reader maps an image of any logged width by name and the planner inlines the
     /// VIRTUAL column to its exact declared form, so such a plan is maintained like any other.
     pub(super) fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
+        if let Some(branches) = &plan.branches {
+            for branch in &branches.plans {
+                self.refuse_for_source(branch)?;
+            }
+            return Ok(());
+        }
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
         }
@@ -497,6 +522,17 @@ impl Engine {
         since: &Position,
         reason: RebuildReason,
     ) {
+        // A halted view has no automatic re-plan, including one requested by DDL, an incident,
+        // or reconciliation. An explicit operator rebuild and a changed definition clear the
+        // halt before reaching this function. The check is one slot walk per re-plan request,
+        // never per row event.
+        if self
+            .slots
+            .iter()
+            .any(|s| s.def_id == def_id && s.panic_halt)
+        {
+            return;
+        }
         let delay = if retry {
             let n = self.failures.entry(def_id).or_insert(0);
             *n += 1;
@@ -650,6 +686,31 @@ impl Engine {
             RouteKind::Cascade(c) => Some(plan.cascades[c].parent.columns.len()),
             RouteKind::MapChild(c) => Some(plan.cascades[c].child_table.columns.len()),
             RouteKind::All(ti) => plan.table_columns[ti].as_ref().map(Vec::len),
+            RouteKind::UnionAlias(b, a) | RouteKind::UnionGlobal(b, a) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.aliases.get(a))
+                .map(|a| a.table.columns.len()),
+            RouteKind::UnionFull(b, ti) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.table_columns.get(ti))
+                .and_then(|c| c.as_ref())
+                .map(Vec::len),
+            RouteKind::UnionCascade(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.parent.columns.len()),
+            RouteKind::UnionMapChild(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.child_table.columns.len()),
             RouteKind::Any => None,
         };
         let mismatch =
@@ -736,10 +797,16 @@ impl Engine {
         freeze: bool,
         reasons: RebuildReasons,
     ) -> Result<()> {
+        // A panic halt has no automatic re-plan left. Only an explicit operator rebuild (or a
+        // changed definition) clears the episode before scheduling this call; an automatic
+        // non-retry re-plan must not keep planning behind the error row.
+        if self.panic_halted(i) {
+            return Ok(());
+        }
         // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:replan` hook: the view's re-plan is the op that
         // retries it after a caught panic, so a panic inside the planner or the build it starts is
-        // the case that must not end the run — and must not leave the view without a next try
-        // either, which is what `view_panic`'s `schedule_replan` answers.
+        // the case that must not end the run. The panic funnel halts this view and leaves its
+        // recovery to the documented operator rebuild.
         self.test_panic(i, crate::config::TestPanicOp::Replan);
         let (def, targets, id) = {
             let s = &self.slots[i];
@@ -792,6 +859,12 @@ impl Engine {
                 }
                 self.start_next(i, plan, name, targets, BuildKind::Replace, reasons)
                     .await;
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // A planner-thread panic is the same untrusted view state as a panic caught by
+                // view_op. Route it through the halt funnel instead of the ordinary infinite
+                // re-plan retry; initial planning still uses plan_failed and keeps its old text.
+                self.view_panic(i, &e).await;
             }
             Err(e)
                 if e.downcast_ref::<WaitingFor>().is_some()
@@ -859,6 +932,67 @@ pub(super) mod tests {
             &base(1, 2),
             &[false, false, true, false]
         ));
+    }
+
+    #[test]
+    fn union_pending_counts_are_independent_at_two_sizes() {
+        use crate::accumulate::dirty_work;
+        use crate::catalog::test_catalog::linked_catalog;
+        use crate::datum::Datum;
+        use std::hint::black_box;
+
+        const BRANCHES: usize = 2;
+        for size in [1_000usize, 10_000] {
+            let sql = format!(
+                "CREATE VIEW v AS {}",
+                (0..BRANCHES)
+                    .map(|i| format!("SELECT id FROM items WHERE id > {i}"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            );
+            let def = crate::analyze::parse_definition(&sql).unwrap();
+            let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
+            assert!(plan.branches.is_some(), "{sql}");
+            let mut dirty = ViewDirty::for_plan(&plan);
+            dirty_work::take();
+            for b in 0..BRANCHES {
+                for k in 0..size / BRANCHES {
+                    dirty
+                        .branch_mut(b, 0)
+                        .mark(vec![Datum::Int(k as i64)].into());
+                }
+            }
+            assert_eq!(
+                dirty_work::take(),
+                size as u64,
+                "one visited key per inserted pending id at {size}"
+            );
+            assert_eq!(pending_ids(&dirty, &plan), size as u64);
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(pending_ids(&dirty, &plan));
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "pending checks walked keys at {size}"
+            );
+            dirty
+                .branch_mut(0, 0)
+                .mark(vec![Datum::Int(999_999)].into());
+            assert_eq!(pending_ids(&dirty, &plan), size as u64 + 1);
+        }
+
+        let def = crate::analyze::parse_definition(
+            "CREATE VIEW v AS SELECT id FROM items UNION ALL SELECT id FROM kinds",
+        )
+        .unwrap();
+        let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        for i in 0..10 {
+            dirty.branch_mut(0, 0).mark(vec![Datum::Int(i)].into());
+        }
+        assert_eq!(pending_ids(&dirty, &plan), 10);
     }
 
     /// A non-freezing re-plan that arrives during a build must not silently turn into an incremental

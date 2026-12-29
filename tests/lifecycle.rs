@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context, Result};
 use common::oracle::fingerprint;
+use common::units::plan_definition;
 use common::workload::{
     ecommerce_views, names, run_batches, run_concurrent, setup_ecommerce, views_of, Sizes, Workload,
 };
@@ -2036,35 +2037,6 @@ fn lifecycle_refuses_log_bin_compress() {
     });
 }
 
-/// The analyzer's plan of a spec's definition, against the live schema (unqualified names).
-async fn plan_of(db: &Db, s: &ViewSpec) -> Result<lazyview::analyze::ViewPlan> {
-    use lazyview::catalog::Catalog;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    let d = lazyview::analyze::parse_definition(&s.definition)?;
-    let mut c = db.conn().await?;
-    let mut cat = Catalog::default();
-    let mut tables: HashMap<lazyview::catalog::TableRef, Arc<lazyview::catalog::TableInfo>> =
-        HashMap::new();
-    let mut queue: Vec<(lazyview::catalog::TableRef, usize)> =
-        lazyview::analyzer::referenced_tables(&d.query, &db.name)
-            .into_iter()
-            .map(|t| (t, 0))
-            .collect();
-    let mariadb = db.flavor.contains("mariadb");
-    while let Some((t, depth)) = queue.pop() {
-        if tables.contains_key(&t) || depth > 8 {
-            continue;
-        }
-        if let Some(info) = cat.get(&mut c, &t.0, &t.1, mariadb).await? {
-            queue.extend(info.cascades.iter().map(|f| (f.parent.clone(), depth + 1)));
-            tables.insert(t, info);
-        }
-    }
-    c.disconnect().await.ok();
-    lazyview::analyzer::plan(&d, &db.name, &tables).context("analyzer plan")
-}
-
 /// `_lazyview_state.route` and `.access` hold the view's access plan (route + EXPLAIN text),
 /// and `LAZYVIEW_SYNC=false` compares the fresh plans against the stored ones.
 #[test]
@@ -2095,7 +2067,7 @@ fn lifecycle_state_carries_route_and_access() {
 
         // (1) the state rows hold the route and the EXPLAIN text the plan gives.
         for s in &specs {
-            let ap = lazyview::access::AccessPlan::of(&plan_of(&db, s).await?);
+            let ap = lazyview::access::AccessPlan::of(&plan_definition(&db, &s.definition).await?);
             let (route, access): (Option<String>, Option<String>) = c
                 .query_first(
                     format!(
@@ -2138,8 +2110,12 @@ fn lifecycle_state_carries_route_and_access() {
             None,
         )
         .await?;
-        let fp_old = lazyview::access::AccessPlan::of(&plan_of(&db, &old_a).await?).fingerprint;
-        let fp_new = lazyview::access::AccessPlan::of(&plan_of(&db, &new_a).await?).fingerprint;
+        let fp_old =
+            lazyview::access::AccessPlan::of(&plan_definition(&db, &old_a.definition).await?)
+                .fingerprint;
+        let fp_new =
+            lazyview::access::AccessPlan::of(&plan_definition(&db, &new_a.definition).await?)
+                .fingerprint;
         ensure!(
             fp_old != fp_new,
             "the definition change must move the fingerprint"

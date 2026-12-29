@@ -740,6 +740,28 @@ impl Engine {
             || self.commit_fence == Some(true)
     }
 
+    /// A lost fence session must not fall through to another mechanism on the dead connection.
+    /// The optional test gate holds that error before the existing bounded heal; production has
+    /// no gate and pays only the connection-loss check on this error path.
+    async fn heal_lost_fence(&mut self, e: &anyhow::Error, stream_role: bool) -> bool {
+        let lost = match (&self.read_role, stream_role) {
+            (Some(rr), true) => rr.ctrl.gone(e),
+            _ => self.src.gone(e),
+        };
+        if !lost {
+            return false;
+        }
+        if let Some(park) = self.fence_park.take() {
+            debug!("test fence park: failed source fence");
+            let _permit = park
+                .acquire()
+                .await
+                .expect("the fence park semaphore is never closed");
+        }
+        self.heal_src().await;
+        true
+    }
+
     /// `Ok(false)`: the last transaction read is not visible yet (a wait timed out), so nothing
     /// may be read from the sources now. `Err`: the source is not one this function can fence at
     /// all — see [`refuse_postgres_at_fence`], the PostgreSQL guard at its entry.
@@ -809,6 +831,9 @@ impl Engine {
                     Ok(_) => debug!("gtid fence returned NULL"),
                     Err(e) => {
                         debug!("gtid fence unavailable: {e}");
+                        if self.heal_lost_fence(&e, false).await {
+                            return Ok(false);
+                        }
                         if binlog::is_transient(&e) {
                             // #1005: an answered lock conflict is retried later on the same connection.
                             if supervisor::transient_conn(&e) {
@@ -854,6 +879,9 @@ impl Engine {
                     }
                     Err(e) => {
                         debug!("snapshot fence unavailable: {e:#}");
+                        if self.heal_lost_fence(&e, true).await {
+                            return Ok(false);
+                        }
                         if binlog::is_transient(&e) {
                             // #1005: an answered lock conflict is retried later on the same connection.
                             if supervisor::transient_conn(&e) {
@@ -882,7 +910,15 @@ impl Engine {
                 // Asked of the stream server: the reader is read-only by definition, and a
                 // read-only answer from it would rule this fence out for the whole connection
                 // ([`Engine::on_stream`]).
-                self.read_node = self.stream_role().read_node().await?;
+                match self.stream_role().read_node().await {
+                    Ok(read_node) => self.read_node = read_node,
+                    Err(e) => {
+                        if self.heal_lost_fence(&e, true).await {
+                            return Ok(false);
+                        }
+                        return Err(e);
+                    }
+                }
             }
             if self.read_node != Some(true) {
                 let mut state = FenceState {
@@ -921,6 +957,9 @@ impl Engine {
                     }
                     Err(e) => {
                         self.keep_fence_state(state);
+                        if self.heal_lost_fence(&e, true).await {
+                            return Ok(false);
+                        }
                         if supervisor::transient_conn(&e) {
                             self.heal_src().await;
                         }
