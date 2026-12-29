@@ -698,6 +698,12 @@ impl Engine {
         let hit = |x: &TableRef| hit_parts(&x.0, &x.1);
         let mut todo: Vec<(u64, bool)> = Vec::new();
         for s in self.slots.iter() {
+            // #1089: a resumed version still waiting for its own resume position holds this
+            // statement already: nothing of it is re-planned (its tables, `wanted` included, are
+            // history up to there). A build in flight beside it is judged as before.
+            if s.next.is_none() && s.live.as_ref().is_some_and(|l| l.resume_at.is_some()) {
+                continue;
+            }
             if (s.error.is_some() || s.waiting.is_some())
                 && s.next.is_none()
                 && s.wanted.iter().any(hit)
@@ -1040,8 +1046,13 @@ pub(super) mod tests {
             &ddl_end
         ));
         let mut slow = live(&p, false, None);
-        slow.behind.insert("t1".to_string(), std::time::Instant::now());
-        assert!(!holds_everything_before(&slot(Some(slow), None), |_| None, &ddl_end));
+        slow.behind
+            .insert("t1".to_string(), std::time::Instant::now());
+        assert!(!holds_everything_before(
+            &slot(Some(slow), None),
+            |_| None,
+            &ddl_end
+        ));
         let mut failed = slot(Some(live(&p, false, None)), None);
         failed.error = Some("down".to_string());
         assert!(!holds_everything_before(&failed, |_| None, &ddl_end));
