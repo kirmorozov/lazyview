@@ -25,16 +25,16 @@ wall time — is the measure the nightly's verdict reads
 | operation | what the code does | where it is verified |
 |---|---|---|
 | one binlog **item** of the read loop | route lookup plus the flush/bound check: `flush_due_within` asks `Core::over_bound`, which is a sum of per-buffer counters maintained as ids come and go — `O(1)` per core target, no walk of the pending ids, since PR #607 (`3106ccb`). Row decoding runs once per event, and only when something needs the rows — a view reads the table, or a prepared XA is keeping it | [`flush_due_within`](../src/engine/flush.rs), [`Core::over_bound`](../src/dedup/mod.rs), [`Buffer::bytes`](../src/dedup/buffer.rs); test `over_bound_walks_no_id` ([`src/dedup/mod.rs`](../src/dedup/mod.rs)); the commit's own measurement: `over_bound` at 50k pending tuple ids 61 µs → 7 ns, median of 3 (`git show 3106ccb`) |
-| one **unique id** of one flush window — **integer** key | counted work ≈ **1.00 allocations/id**, flat from 1k to 100k unique ids. The id is stored as an `u64` in an integer set (`Key::Int`, order-preserving map, `intset`), 16 estimated bytes pending per id | nightly run [48069821717](https://github.com/kirmorozov/lazyview/actions/runs/48069821717), `SCALE_CORE key=int` lines (the table below); [`Key::Int`](../src/dedup/key.rs), [`src/intset.rs`](../src/intset.rs) |
-| one **unique id** — **tuple** key | counted work ≈ **4.00 allocations/id** (2 feed + 2 flush), flat from 1k to 10k; the `flush` column steps to **3.80/id at 100k** — 1.89× its 1k value, under the nightly's 2× warning line but the column to watch: **not proven `O(1)` yet, cause under investigation (task hot-p5b)**. 72 estimated bytes pending per id | same run, `SCALE_CORE key=tuple` lines; [`Key::Tuple`](../src/dedup/key.rs) |
+| one **unique id** of one flush window — **integer** key | counted work ≈ **1.00 allocations/id**, flat from 1k to 100k unique ids. The id is stored as an `u64` in an integer set (`Key::Int`, order-preserving map, `intset`), 16 estimated bytes pending per id | nightly run [51923790941](https://github.com/kirmorozov/lazyview/actions/runs/51923790941), `SCALE_CORE key=int` lines (the table below); [`Key::Int`](../src/dedup/key.rs), [`src/intset.rs`](../src/intset.rs) |
+| one **unique id** — **tuple** key | counted work ≈ **4.00 allocations/id** (2 feed + 2 flush), flat from 1k through 100k in the cited run. 72 estimated bytes pending per id | same run, `SCALE_CORE key=tuple` lines; [`Key::Tuple`](../src/dedup/key.rs) |
 | one extra **target** a view is written to | counted work per id grows **linearly in the target count**: feed 2.00 → 20.01 → 200.13 allocations/id at 1 → 10 → 100 targets of the same table, i.e. **constant per (id, target)**. Each core target has its own buffer and lane; each write is that target's own chunk op | same run, `SCALE_CORE ... views=10 / views=100` lines; [`Target`](../src/dedup/mod.rs) |
 | one extra **live view** | per item: one `O(1)` counter read per live version in the key-count check ([`key_count`](../src/engine/state.rs)) and one `O(1)` byte sum in `over_bound`; per flush: one prepared refresh and one executor run's worth of chunk ops per version, paced by that view's own dirty set, not the fleet's ([`prepare_refresh`](../src/engine/refresh.rs), [`chunk_size`](../src/supervisor.rs)) | code above; `feed` counted work per id is unchanged between 1 and 100 targets apart from the per-(id, target) term |
-| one **flush** (a window's drain) | the window's ids leave the core in chunks (`LAZYVIEW_QUERY_CHUNK`-bounded): one read op per chunk of units on the source pool, one write op per chunk and target on its pool ([`chunk_size`](../src/supervisor.rs)). The diff of a big chunk — old + new rows ≥ 4096 (`OFFLOAD_ROWS`) or ≥ 65 536 values (`OFFLOAD_DATUMS`) — runs off the async threads in `spawn_blocking`, gated by the `LAZYVIEW_CPU_WORKERS` semaphore ([`OFFLOAD_ROWS`, `OFFLOAD_DATUMS`](../src/supervisor.rs)). At 100k ids the window drains in ten jobs per target (`flush_jobs=10` at `n=100000`, run 48069821717) | counted `flush` column, same run; offload constants in `src/supervisor.rs` |
+| one **flush** (a window's drain) | the window's ids leave the core in chunks (`LAZYVIEW_QUERY_CHUNK`-bounded): one read op per chunk of units on the source pool, one write op per chunk and target on its pool ([`chunk_size`](../src/supervisor.rs)). The diff of a big chunk — old + new rows ≥ 4096 (`OFFLOAD_ROWS`) or ≥ 65 536 values (`OFFLOAD_DATUMS`) — runs off the async threads in `spawn_blocking`, gated by the `LAZYVIEW_CPU_WORKERS` semaphore ([`OFFLOAD_ROWS`, `OFFLOAD_DATUMS`](../src/supervisor.rs)). At 100k ids the window drains in ten jobs per target (`flush_jobs=10` at `n=100000`, run 51923790941) | counted `flush` column, same run; offload constants in `src/supervisor.rs` |
 | **whole-view refresh** of a streamable view | the two unit cursors stream the units and the chunks are applied as they arrive: "its memory is a chunk's and not the view's" — started once per whole refresh, never per event, one chunk of keys allocated at a time; a restart re-runs the sweep, which is idempotent. A round applies at most 32 chunks / 250 ms, so the binlog reader is never starved | [`UnitStream`](../src/mv.rs), [`CHUNKS_PER_ROUND`, `ROUND_BUDGET`](../src/engine/sweep.rs) |
 | **whole read** of a view the sweep does not take — a plan with no unit, a non-incremental plan, a top-N, a window whose partitions are not the unit, a layout whose unit columns disagree with the plan (normally transient), or `WholeReason::PoolPermits`: pools too small to hold the sweep's two cursors beside its chunk ops | `read_source(chunk: None)` reads the view at once, so its peak is the view's own size; the `xa` pot bounds how many of these read at once, never the size of one. Every plan conjunct but one refuses a shape that is bounded by being what it is (a global aggregate is one row, a top-N its `LIMIT`, a `Mode::Full` plan rides the chunked fill instead of this read), and `PoolPermits` is one setting from a sweep (`LAZYVIEW_MAX_SOURCE_CONCURRENCY` and every target's `LAZYVIEW_MAX_TARGET_CONCURRENCY` at 2 or more). The one shape here that really is the size of the view: a window whose windows share no `PARTITION BY` — or whose window sits beside an aggregate — plans `Mode::Global`, which has no unit for a cursor to page, and the engine says so once per view per engine (`whole-view refresh: this view's windows share no PARTITION BY …`, with `rows` the whole view and `chunk` the batch the sweep would have used) — the fix is in the view: give the windows a `PARTITION BY` they share. A **PostgreSQL target** and a **grouped window plan** are not on this row (PR [#889](https://github.com/kirmorozov/lazyview/pull/889)): the target's units page by keyset statement, one bounded statement per chunk, and a window plan whose unit IS the shared `PARTITION BY` is swept on that unit | [`streamable`](../src/mv.rs), [`whole_read_reason`](../src/engine/sweep.rs), [`TargetUnitsPg`](../src/target/postgres.rs), [`note_whole_read_size`](../src/engine/sweep.rs), [`read_source`](../src/mv.rs) |
 | **build / rebuild** (the shadow-table fill) | one streaming, non-locking `SELECT` from the source, written out in chunks: the engine holds a chunk, not the table ([`fill`](../src/mv.rs)). Full-mode views ride this path on the `LAZYVIEW_FULL_REFRESH_MS` cadence | code above |
 | **declared-index reconcile** | never on the event path: four triggers — a declaration change, a rebuild/swap, every start, and a periodic `RECHECK` every **8 s** — and every round trip runs off the binlog loop on a task of its own; a target reads the catalog once per turn for all views queued for it | [`RECHECK`](../src/engine/indexes.rs), [`src/engine/reconcile.rs`](../src/engine/reconcile.rs) (module docs) |
-| **catch-up** after a build (the buffered set applied to the shadow before the swap) | the supervisor's chunked run on a task of its own with connections of its own: "the task holds one chunk at a time"; work is linear in the buffered changes at the per-id costs above; the loop keeps beating, so `/livez` needs nothing from it. How long a healthy stall of any kind may last (the retry-bound arithmetic, ≈ 393 s by the shipped defaults) is in [operations](operations.md#health-endpoints) | [`src/engine/catchup.rs`](../src/engine/catchup.rs) (module docs) |
+| **catch-up** after a build (the buffered set applied to the shadow before the swap) | the supervisor's chunked run on a task of its own with connections of its own: "the task holds one chunk at a time"; work is linear in the buffered changes at the per-id costs above; the loop keeps beating, so `/livez` needs nothing from it. The retry bounds for a healthy stall are in [operations](operations.md#health-endpoints) | [`src/engine/catchup.rs`](../src/engine/catchup.rs) (module docs) |
 | **lagging target** (keys kept while it is behind) | its keys are kept to its share of the lag hold and `LAZYVIEW_LAG_HOLD_MAX_MS`; past that the keys are shed and the target is owed the whole view, which a **streamed** catch-up build fills — that build's buffer is bounded (a quarter of the build hold) and dropped when it passes its budget, so a starved target never pauses the shared reader | [`LagPolicy`](../src/exec.rs), [`exec::Dedup::lag_overflow`](../src/exec.rs), [`src/mem.rs`](../src/mem.rs) (`lag_build_hold_bytes`) |
 | a prepared **XA transaction**, per rows event | everything the unresolved transactions keep is held to **one shared `xa` pot** (PR #588, [the hold below](#memory-what-is-bounded-and-by-what)): the rows of tables **no** view reads *and* the rows of tables a view **does** read. An event of such a transaction asks the gate **once**, on the arm its routing takes, and on the path that fits pays **one relaxed load of the pot plus one `fetch_add`**; at a full pot the same ask additionally looks at **one** prepared transaction — the oldest that still keeps rows — and compares its age with [`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes), never at every unresolved one, whatever the pot holds (the age order is maintained where its entries come and go, not recomputed per ask). Giving somebody up costs the pass over *that* transaction's rows, and that is the shed's cost, not the event's | [`on_item`](../src/engine/stream.rs) (the unrouted arm), [`on_item`](../src/engine/stream.rs) (the routed one), [`xa_holds_more`, `xa_keep_rows`](../src/engine/stream.rs), [`XaPending`](../src/engine/mod.rs) (and its age order), [`KeptBytes::add`](../src/accumulate.rs); the counted proof: `the_keep_gate_asks_one_prepared_transaction_whatever_the_prepared_set_holds` ([`src/engine/stream.rs`](../src/engine/stream.rs)) |
 
@@ -48,48 +48,43 @@ workflow's advisory `scale` job; its rule is one 2× warning per shape when the
 100k per-id count drifts past twice the 1k value of the same shape (how the job
 works and how to run it locally: [development](development.md#the-nightly-scale-report)).
 
-The table is the `SCALE_CORE` summary of the latest scheduled nightly of `main`,
-run [48069821717](https://github.com/kirmorozov/lazyview/actions/runs/48069821717)
-(2026-12-08; job "dedup core scale (per-unique-id, advisory)"). The counted columns
-are machine-independent; the ns columns are that runner's wall time, printed as
+The table is the `SCALE_CORE` summary of a scheduled nightly of `main`, run
+[51923790941](https://github.com/kirmorozov/lazyview/actions/runs/51923790941)
+(2026-12-26; job "dedup core scale (per-unique-id, advisory)"; head sha
+`90fbf857455348b24b4a2adbb76853674ad7fdb5`). The counted columns are the harness's
+machine-independent measure; the ns columns are that runner's wall time, printed as
 context and deciding nothing.
 
 | key | unique ids | targets | counted work / id | feed / id | flush / id | feed ns / id | flush ns / id | pending bytes / id |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| int | 1 000 | 1 | 1.02 | 1.01 | 0.01 | 76 | 3 | 16 |
-| int | 10 000 | 1 | 1.00 | 1.00 | 0.00 | 86 | 13 | 16 |
-| int | 100 000 | 1 | 1.00 | 1.00 | 0.00 | 87 | 59 | 16 |
-| tuple | 1 000 | 1 | 4.02 | 2.01 | 2.01 | 123 | 90 | 72 |
-| tuple | 10 000 | 1 | 4.00 | 2.00 | 2.00 | 125 | 140 | 72 |
-| tuple | 100 000 | 1 | 5.80 | 2.00 | 3.80 | 228 | 514 | 72 |
-| tuple | 10 000 | 10 | 40.02 | 20.01 | 20.00 | 1 335 | 1 854 | 720 |
-| tuple | 10 000 | 100 | 400.17 | 200.13 | 200.04 | 27 376 | 43 277 | 7 200 |
+| int | 1 000 | 1 | 1.02 | 1.01 | 0.01 | 64 | 5 | 16 |
+| int | 10 000 | 1 | 1.00 | 1.00 | 0.00 | 75 | 8 | 16 |
+| int | 100 000 | 1 | 1.00 | 1.00 | 0.00 | 97 | 55 | 16 |
+| tuple | 1 000 | 1 | 4.02 | 2.01 | 2.01 | 117 | 113 | 72 |
+| tuple | 10 000 | 1 | 4.00 | 2.00 | 2.00 | 120 | 151 | 72 |
+| tuple | 100 000 | 1 | 4.00 | 2.00 | 2.00 | 183 | 313 | 72 |
+| tuple | 10 000 | 10 | 40.02 | 20.01 | 20.00 | 1 431 | 2 084 | 720 |
+| tuple | 10 000 | 100 | 400.17 | 200.13 | 200.04 | 28 386 | 39 510 | 7 200 |
 
 The same run's report line: *"scale check: 8 shape(s), counted work per unique id at
 100k within 2x of the 1k value in every sweep"* — no shape crossed the warning
-bound. The counted columns here are identical to the values recorded when the check
-landed (PR #622, 2026-12-07); the wall columns differ from that first round runner
-to runner, which is exactly what the next bullet is about.
+bound. It also reports `flush_jobs=10` at 100k for both key types and
+`flush_jobs=100` for the 100-target tuple shape (the same run).
 
 Reading it:
 
 * **Integer keys are flat.** ~1.00 allocation per unique id from 1k to 100k —
   `O(1)` per id in counted work, across the whole sweep.
-* **Tuple keys cost four counted allocations per id, and are flat to 10k.** The
-  flush side is the open question: **2.01/id at 1k against 3.80/id at 100k**, 1.89×
-  — under the 2× bound, but the first thing the nightly will name if it keeps
-  growing. It is **not proven `O(1)` yet**; the cause is under investigation
-  (task hot-p5b).
+* **Tuple keys cost four counted allocations per id and are flat through 100k in
+  this run** (2.00 feed + 2.00 flush at 100k). That is a measured sweep, not a
+  proof of `O(1)` for every workload.
 * **Targets are linear, constant per (id, target):** 2.00 → 20.01 → 200.13 feed
   allocations/id at 1 → 10 → 100 targets.
-* **Why the ns column rises where the count is flat:** a 100k-id window keeps ~7.2
-  MB of pending tuple keys (72 B × 100k) plus the job structures, far past a core's
-  cache; accesses that fit in cache at 1k become memory traffic at 100k, and an
-  allocation count cannot see cache misses. That is why the count — not the wall —
-  is the machine-independent measure (the host and a GitHub runner agreed to the
-  allocation on every counted column while their wall columns differed —
-  [development](development.md#the-nightly-scale-report)); the int `flush` column
-  rising 3 → 13 → 59 ns/id at a counted 0.00 is exactly that effect.
+* **The ns columns are runner-specific context, not a second scaling verdict.** For
+  example, the int `flush` column rises 5 → 8 → 55 ns/id while its counted work
+  stays at 0.00; allocation counts cannot see cache or memory traffic. The count,
+  not the wall time, is the machine-independent measure described by the harness
+  ([development](development.md#the-nightly-scale-report)).
 
 ## Memory: what is bounded, and by what
 
@@ -224,13 +219,11 @@ no rate, so a rate going quietly slower is the job's other half:
 nights published, never a picked percentage, and a confirmed drop opens an owner issue
 ([development: the throughput guard](development.md#the-throughput-guard)).
 
-**No rate is quoted on this page.** The job landed with #676 on 2026-12-10, and no scheduled
-run of `main` had published a table before that date, so there is nothing here to cite yet. The
-first scheduled run after it that reports its legs gets its run id and its table put here, the way
-the scale table above names run 48069821717 — so check the nightly's runs for a job named
-`nightly throughput (advisory, <leg>)` before quoting a rate: if such a run exists while this page
-still says "no rate", this page is behind, and the fix is to copy that run's table with its run id,
-never to invent a number. The schedule is 02:17 UTC
+Scheduled run [51923790941](https://github.com/kirmorozov/lazyview/actions/runs/51923790941)
+(2026-12-26; head sha `90fbf857455348b24b4a2adbb76853674ad7fdb5`) published all three legs.
+Every value in the tables below comes from that run; the bracketed ranges are the min..max of its
+three rounds, and the other columns are the reporter's median or summed values. The schedule is
+02:17 UTC
 (the `schedule` trigger of [`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml)). The pre-#676 picture —
 the 2–4 % CPU / tens-of-µs-per-change figures of
 [design-supervisor.md](design-supervisor.md) §1 (*Evidence*) — came from local scripts
@@ -273,6 +266,46 @@ server — so a published rate is a rate the views were still exactly right at
 | flushes/s, rows/flush | flush windows per second and their mean size: the pace that produced the rate |
 | cpu cores, RSS med MiB, RSS peak MiB | what the engine's process cost during the windows, sampled by the harness from `/proc` so the engine pays nothing for it |
 | rebuilds, cascades | `full_rebuilds` and cascade rows summed over the shape's windows: for an incremental shape a rebuild is a defect, not a cost (the owner's rule, [`tests/bench_throughput.rs`](../tests/bench_throughput.rs) module docs) |
+
+**Published tables from that run.** The jobs ran on Linux x64, `ubuntu24` `20261129.29.1`, with
+4 cores and 16 GiB. The printed server versions were MySQL `9.7.4` (`mysql:9.7.4`),
+MariaDB `12.3.4-MariaDB-ubu2404-log` (`mariadb:12.3.4`), and PostgreSQL `19.0`
+(`postgres:19.0`). The reporter emitted high-spread warnings for several cells; those medians
+are rough, not precise benchmarks.
+
+**`mysql97`, source leg (`mysql:9.7.4`):**
+
+| shape | rounds | events/s | spread | rows/s | spread | flushes/s | rows/flush | cpu cores | RSS med MiB | RSS peak MiB | rebuilds | cascades |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| simple | 3 | 9863 [9854..10085] | 2% | 36066 [36040..37008] | 3% | 14.2 | 2532 | 0.27 | 92 | 106 | 0 | 0 |
+| join | 3 | 9857 [8259..10067] | 18% | 18973 [15945..19443] | 18% | 3.9 | 5000 | 0.28 | 92 | 110 | 0 | 0 |
+| aggregate | 3 | 11241 [10914..11284] | 3% | 149 [126..189] | 42% | 8.9 | 18 | 0.18 | 72 | 85 | 0 | 0 |
+| cascade | 3 | 9837 [9357..11787] | 25% | 30470 [29083..36603] | 25% | 8.2 | 3567 | 0.24 | 89 | 101 | 0 | 0 |
+| setop | 3 | 8922 [8262..9394] | 13% | 151357 [121676..157039] | 23% | 15.8 | 9587 | 0.19 | 29 | 29 | 26 | 0 |
+
+**`mariadb123`, source leg (`mariadb:12.3.4`):**
+
+| shape | rounds | events/s | spread | rows/s | spread | flushes/s | rows/flush | cpu cores | RSS med MiB | RSS peak MiB | rebuilds | cascades |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| simple | 3 | 13739 [13143..13789] | 5% | 63140 [60579..63186] | 4% | 15.8 | 4000 | 0.31 | 88 | 103 | 0 | 0 |
+| join | 3 | 12235 [11417..12710] | 11% | 29523 [27502..30613] | 11% | 7.7 | 4000 | 0.32 | 98 | 114 | 0 | 0 |
+| aggregate | 3 | 14644 [13979..14661] | 5% | 163 [125..179] | 33% | 9.1 | 18 | 0.24 | 72 | 85 | 0 | 0 |
+| cascade | 3 | 14264 [9651..14282] | 32% | 55191 [37518..55331] | 32% | 9.5 | 5320 | 0.34 | 86 | 98 | 0 | 0 |
+| setop | 3 | 12800 [12267..13126] | 7% | 221234 [203454..276530] | 33% | 15.4 | 14799 | 0.27 | 28 | 28 | 23 | 0 |
+
+**`mysql97-pg19`, PostgreSQL-target leg (`mysql:9.7.4` source, `postgres:19.0` target):**
+
+| shape | rounds | events/s | spread | rows/s | spread | flushes/s | rows/flush | cpu cores | RSS med MiB | RSS peak MiB | rebuilds | cascades |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| simple | 3 | 7596 [7189..8555] | 18% | 28578 [27025..32273] | 18% | 13.9 | 2053 | 0.24 | 69 | 80 | 0 | 0 |
+| join | 3 | 6251 [5572..6268] | 11% | 12451 [11069..12462] | 11% | 7.2 | 1667 | 0.21 | 77 | 82 | 0 | 0 |
+| aggregate | 3 | 7570 [7032..8517] | 20% | 120 [107..156] | 41% | 7.3 | 17 | 0.17 | 64 | 74 | 0 | 0 |
+| cascade | 3 | 6971 [6146..7755] | 23% | 43295 [38084..47992] | 23% | 7.1 | 5332 | 0.23 | 87 | 100 | 0 | 0 |
+| setop | 3 | 5409 [5074..5991] | 17% | 125707 [118087..129798] | 9% | 14.6 | 8586 | 0.27 | 26 | 26 | 31 | 0 |
+
+For this run, the guard reported **no confirmed regression**, but compared **0 cell-metrics**
+and reported **30 blind** because the runner type differed from the reference band. That is not
+a validated floor or a regression check for these numbers (run `51923790941`).
 
 **The job is advisory in every sense**, which is why its numbers are a report and never a
 budget: `continue-on-error: true`, `needs: []`, no scope output and no check
