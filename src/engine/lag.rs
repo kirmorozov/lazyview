@@ -945,7 +945,10 @@ pub(super) fn floor_pins_of<'a>(
         // plan may be one a restart resumes.
         if let Some(l) = s.live.as_ref() {
             if let Some(p) = l.since.as_ref() {
-                let engine = !engine_floor_skips(l);
+                // A routine full-mode rebuild has no separate `building_floor` pin. Keep its
+                // live buffer in the engine floor while `next` exists, or the reported position
+                // can pass the change before the shadow build and swap have finished.
+                let engine = !engine_floor_skips(l) || s.next.is_some();
                 visit(
                     FloorPin::LiveSince { def_id: s.def_id },
                     Cow::Borrowed(p),
@@ -4771,6 +4774,11 @@ pub(super) mod tests {
         // (`holds_at_read` is false): the view's own `since` stays its oldest deferred change.
         let mut s = slot(Some(maintained()), Some(next(&full, other.clone(), None)));
         assert_eq!(building_floor(&s), None, "a routine rebuild holds nothing");
+        assert_eq!(
+            pending_floor_of(&boundary, std::slice::from_ref(&s), |_| None, false),
+            deferred.clone(),
+            "a routine full-mode build keeps its live buffer in the engine floor"
+        );
         let n = s.next.take().expect("the routine build");
         assert!(!holds_at_read(s.live.as_ref(), &n));
         let mut incoming = n.dirty;
