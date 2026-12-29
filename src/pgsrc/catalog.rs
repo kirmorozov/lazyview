@@ -224,10 +224,18 @@ pub(crate) fn columns_from_pg_rows(rows: Vec<AttributeRow>) -> Vec<Column> {
                 }),
                 _ => None,
             };
+            let col = Column::new(&name, &data_type, &column_type, None, None, None, pg_caps());
+            // A parameter of the column is the column's own type (bytes stay hex text, decoded
+            // by the server): what a row of parameters compares with it as.
+            let param = match col.param {
+                p @ crate::catalog::Param::Bytes(_) => p,
+                _ => crate::catalog::Param::Typed(pg_type.trim().to_string()),
+            };
             Column {
                 nullable: !not_null,
                 generated: gen,
-                ..Column::new(&name, &data_type, &column_type, None, None, None, pg_caps())
+                param,
+                ..col
             }
         })
         .collect()

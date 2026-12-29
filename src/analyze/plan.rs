@@ -95,7 +95,7 @@ pub struct Presence {
     pub name: String,
     /// The SELECT expression computing it.
     pub expr: Expr,
-    /// The alias's FK column, as an expression of the view's FROM clause.
+    /// The alias's FK column, as an expression of the view's FROM clause, in the plan's family.
     pub fk: String,
     /// Grouped views: the FK value it counts.
     pub counts: Option<Datum>,
@@ -147,7 +147,7 @@ pub struct LineageKey {
     pub cols: Vec<String>,
     /// The primary-key columns as source expressions (`c`.`id`).
     pub keys: Vec<Expr>,
-    /// The text of `keys`.
+    /// The text of `keys` in the plan's family: the pieces a key filter over them is written of.
     pub exprs: Vec<String>,
 }
 
@@ -363,7 +363,8 @@ pub struct ViewPlan {
     pub full_select: Option<String>,
     /// Unit expressions over base tables (empty for Global / Full).
     pub units: Vec<Expr>,
-    /// The text of `units`.
+    /// The text of `units` in the plan's family, printed once when it was planned: the pieces a
+    /// key filter over the units is written of ([`crate::accumulate::UnitChunk::filter_in`]).
     pub unit_exprs: Vec<String>,
     /// Projection index that already yields each unit expression, if any.
     pub unit_in_projection: Vec<Option<usize>>,
@@ -479,25 +480,37 @@ impl ViewPlan {
     }
 
     /// SELECT producing materialized rows (projection, hidden unit columns, then the lineage
-    /// columns), optionally restricted by `filter` (a predicate over `unit_exprs`). Printed anew:
-    /// a refresh fills [`crate::mv::Layout`]'s.
+    /// columns), optionally restricted by `filter` (a predicate over `unit_exprs`), in the plan's
+    /// family. Printed anew: a refresh fills [`crate::mv::Layout`]'s.
     pub fn select_sql(&self, hidden_units: &[usize], filter: Option<&str>) -> String {
         self.rows_template(hidden_units, &[], filter.is_some())
+            .expect("the plan's rows were printed in its family when it was planned")
             .with_keys(filter.unwrap_or_default())
     }
 
     /// [`Self::select_sql`] with the epoch of each TIMESTAMP column of `epochs` in front, for a
-    /// key filter if `keyed`.
+    /// key filter if `keyed`. A full plan's is the operator's own statement: the definition's
+    /// text, of the plan's family.
     pub(crate) fn rows_template(
         &self,
         hidden: &[usize],
         epochs: &[usize],
         keyed: bool,
-    ) -> Template {
+    ) -> Result<Template, crate::dialect::rewrite::Unsupported> {
         match &self.full_select {
-            Some(sql) => Template::fixed(sql.clone()),
+            Some(sql) => Ok(Template::fixed(sql.clone())),
             None => follow::rows(self, hidden, epochs, keyed).template(&[]),
         }
+    }
+
+    /// `node`, a part of this plan's tree, as its family's text ([`crate::dialect::text::print`]).
+    /// The plan's statements were printed when it was planned, so a part of them prints too.
+    pub(crate) fn text<N>(&self, node: &N) -> String
+    where
+        N: sqlparser::ast::VisitMut + Clone + std::fmt::Display,
+    {
+        crate::dialect::text::print(self.family, node)
+            .expect("the plan's statements were printed in its family when it was planned")
     }
 
     /// How a changed row of each table maps to the materialized rows it affects, for logs:
@@ -632,18 +645,18 @@ impl ViewPlan {
         if self.full_select.is_some() {
             return Clauses::default();
         }
-        let text = |e: &Option<Expr>| e.as_ref().map(Expr::to_string);
+        let text = |e: &Option<Expr>| e.as_ref().map(|e| self.text(e));
         let s = self.select();
         let list = |es: Vec<String>| (!es.is_empty()).then(|| es.join(", "));
         Clauses {
-            projection: follow::items(self).map(|i| i.to_string()).collect(),
-            from_sql: list(s.from.iter().map(|t| t.to_string()).collect()).unwrap_or_default(),
+            projection: follow::items(self).map(|i| self.text(&i)).collect(),
+            from_sql: list(s.from.iter().map(|t| self.text(t)).collect()).unwrap_or_default(),
             where_sql: text(&s.selection),
-            group_sql: list(follow::group_by(s).iter().map(Expr::to_string).collect()),
+            group_sql: list(follow::group_by(s).iter().map(|e| self.text(e)).collect()),
             having_sql: text(&s.having),
-            window_sql: list(s.named_window.iter().map(|w| w.to_string()).collect())
+            window_sql: list(s.named_window.iter().map(|w| self.text(w)).collect())
                 .map(|w| format!("WINDOW {w}")),
-            lookup_where_sql: self.lookup_where.as_deref().map(Expr::to_string),
+            lookup_where_sql: self.lookup_where.as_deref().map(|e| self.text(e)),
         }
     }
 }

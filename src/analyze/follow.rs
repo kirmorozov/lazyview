@@ -10,8 +10,10 @@ use sqlparser::ast::{
 
 use super::*;
 use crate::analyzer::{binary, call, cast, exists, is_in, number, table_factor};
+use crate::dialect::rewrite::Unsupported;
 use crate::dialect::text::{
-    keys_place, nth_place, rows as changed_rows, select, template, Statement, Template,
+    keys_place, nth_place, print, rows as changed_rows, select, template, Cell, Statement,
+    Template,
 };
 
 /// The finished statements of a plan that do not depend on the types of its columns (those are
@@ -28,15 +30,17 @@ pub struct Statements {
 }
 
 impl Statements {
-    pub(crate) fn of(v: &ViewPlan) -> Statements {
+    /// The statements of `v`, printed in its family. `Err`: a form of the view the family's SQL
+    /// cannot say, named (the view is refused at planning).
+    pub(crate) fn of(v: &ViewPlan) -> Result<Statements, Unsupported> {
         // A synthetic UNION has no single flat SELECT for the ordinary lookup templates. Its
         // branch plans carry their own statements; the synthetic plan only probes the whole UNION.
         if v.branches.is_some() || !v.is_incremental() {
-            return Statements::default();
+            return Ok(Statements::default());
         }
-        Statements {
-            keys: keys(v).template(&[]),
-            lookup: Lookup::of(v),
+        Ok(Statements {
+            keys: keys(v).template(&[])?,
+            lookup: Lookup::of(v)?,
             derive: (0..v.aliases.len() + v.cascades.len())
                 .map(|site| {
                     let (t, cols) = v.site(site)?;
@@ -44,7 +48,7 @@ impl Statements {
                     generated.then(|| Derivation::of(t, cols, v.family))
                 })
                 .collect(),
-        }
+        })
     }
 }
 
@@ -95,13 +99,25 @@ pub(crate) fn column<'a>(v: &'a ViewPlan, hidden: &[usize], at: usize) -> Option
 }
 
 /// The epoch of a TIMESTAMP: the one form that tells the two instants of a fall-back hour apart.
-pub(crate) fn epoch(e: &Expr) -> Expr {
-    call("UNIX_TIMESTAMP", [e.clone()])
+/// The MySQL family's `UNIX_TIMESTAMP(e)`, PostgreSQL's `EXTRACT(EPOCH FROM e)`.
+pub(crate) fn epoch(family: Family, e: &Expr) -> Expr {
+    match family {
+        Family::Mysql => call("UNIX_TIMESTAMP", [e.clone()]),
+        Family::Postgres => Expr::Extract {
+            field: sqlparser::ast::DateTimeField::Epoch,
+            syntax: sqlparser::ast::ExtractSyntax::From,
+            expr: Box::new(e.clone()),
+        },
+    }
 }
 
-/// A JSON value as the text a plain read of it gives (`SELECT DISTINCT` cannot group JSON).
-pub(crate) fn json_text(e: &Expr) -> Expr {
-    cast(e.clone(), DataType::Char(None))
+/// A JSON value as the text a plain read of it gives (`SELECT DISTINCT` cannot group JSON): the
+/// MySQL family's `CAST(e AS CHAR)`, PostgreSQL's `CAST(e AS TEXT)`.
+pub(crate) fn json_text(family: Family, e: &Expr) -> Expr {
+    match family {
+        Family::Mysql => cast(e.clone(), DataType::Char(None)),
+        Family::Postgres => cast(e.clone(), DataType::Text),
+    }
 }
 
 /// The rows of the view, whole or (`keyed`) of some units: the epochs of the columns `epochs`,
@@ -117,7 +133,7 @@ pub(crate) fn rows(v: &ViewPlan, hidden: &[usize], epochs: &[usize], keyed: bool
         .iter()
         .filter_map(|&at| column(v, hidden, at))
         .enumerate()
-        .map(|(k, e)| named(epoch(e), &format!("_lv_ts{k}")))
+        .map(|(k, e)| named(epoch(v.family, e), &format!("_lv_ts{k}")))
         .collect();
     let written = vec![None; s.projection.len()];
     s.projection.extend(items);
@@ -137,6 +153,7 @@ pub(crate) fn rows(v: &ViewPlan, hidden: &[usize], epochs: &[usize], keyed: bool
     let mut query = Query::clone(&v.query);
     query.body = Box::new(SetExpr::Select(Box::new(s)));
     Statement {
+        family: v.family,
         query,
         written: written.into_iter().chain(v.written.clone()).collect(),
     }
@@ -146,7 +163,7 @@ pub(crate) fn rows(v: &ViewPlan, hidden: &[usize], epochs: &[usize], keyed: bool
 fn units_of(v: &ViewPlan, from: Vec<TableWithJoins>, selection: Option<Expr>) -> Statement {
     let mut s = select(unaliased(&v.units), from, selection);
     s.distinct = Some(Distinct::Distinct);
-    Statement::new(s)
+    Statement::new(v.family, s)
 }
 
 /// The units of the current rows that hold some keys.
@@ -175,7 +192,7 @@ pub(crate) fn units(v: &ViewPlan, units: &[Expr], keyed: bool) -> Statement {
     }
     s.group_by = own.group_by.clone();
     s.having = own.having.clone();
-    let mut st = Statement::new(s);
+    let mut st = Statement::new(v.family, s);
     st.written = written;
     let by = units.iter().map(|e| OrderByExpr {
         expr: e.clone(),
@@ -200,27 +217,18 @@ fn changed(v: &ViewPlan, a: usize) -> TableFactor {
 /// How each alias's image columns are bound. Without the column's collation when the definition has
 /// a COLLATE of its own: two explicit ones are an error ("Illegal mix of collations", 1267). Then
 /// the view's decides, and the charset's default, its coarsest, can name a unit too many but never
-/// miss one. Each parameter is the column's semantic leaf ([`crate::catalog::Param`]) written in
-/// the statements' family, once, here at planning ([`statement_param`]).
-fn params(v: &ViewPlan) -> Vec<Vec<String>> {
+/// miss one. Each parameter is the column's semantic leaf ([`crate::catalog::Param`]); the template
+/// spells it in the plan's family, once, at planning ([`template`]).
+fn params(v: &ViewPlan) -> Vec<Vec<Cell>> {
     let bound = |c: &crate::catalog::Column| match v.has_explicit_collate {
-        true => statement_param(&c.param_without_collate()),
-        false => statement_param(&c.param),
+        true => Cell::Param(c.param_without_collate().into_owned()),
+        false => Cell::Param(c.param.clone()),
     };
     let of = |a: &AliasPlan| {
         let cols = a.image_cols.iter();
         cols.map(|&c| bound(&a.table.columns[c])).collect()
     };
     v.aliases.iter().map(of).collect()
-}
-
-/// A column's parameter as the plan's statements hold it. The statements of a plan are the MySQL
-/// family's text today, the tree of each printed with that family's quoting: a PostgreSQL plan's
-/// statements are rewritten for its server ([`crate::dialect::rewrite`]) and numbered at fill by
-/// clean AST B2, and a PostgreSQL source refuses a build until then
-/// (`crate::engine::build`'s `refuse_postgres_at_build`).
-fn statement_param(p: &crate::catalog::Param) -> String {
-    p.mysql().into_owned()
 }
 
 /// The table of alias `a` under its name.
@@ -318,7 +326,7 @@ pub(crate) fn hop(
     let own = own.unwrap_or(Expr::value(Value::Boolean(true)));
     let mut s = select(unaliased(&items), from.collect(), Some(and(own, keys)));
     s.distinct = Some(Distinct::Distinct);
-    Statement::new(s)
+    Statement::new(v.family, s)
 }
 
 /// Column `c` of the table of `a`, under its name.
@@ -329,6 +337,7 @@ pub(crate) fn alias_column(a: &AliasPlan, c: usize) -> Expr {
 /// `SELECT <n> AS __lnk, t<n>.* FROM (<hop>) AS t<n>`: one branch of a statement that asks several
 /// hops at once, its rows labelled with the branch.
 pub(crate) fn labelled(hop: Statement) -> Statement {
+    let family = hop.family;
     let name = || qident(&format!("t{}", nth_place()));
     let all =
         SelectItemQualifiedWildcardKind::ObjectName(ObjectName(vec![ObjectNamePart::Identifier(
@@ -355,7 +364,7 @@ pub(crate) fn labelled(hop: Statement) -> Statement {
         },
         joins: vec![],
     };
-    Statement::new(select(items, vec![from], None))
+    Statement::new(family, select(items, vec![from], None))
 }
 
 /// The derived table's alias in a [`Derivation`].
@@ -429,26 +438,24 @@ impl Derivation {
             items.push(e);
         }
         let cols: Vec<usize> = derive_cols(t, targets).collect();
-        let (mut names, mut params): (Vec<Ident>, Vec<String>) = cols
+        let (mut names, mut params): (Vec<Ident>, Vec<Cell>) = cols
             .iter()
             .map(|&k| {
-                (
-                    qident(&t.columns[k].name),
-                    statement_param(&t.columns[k].param),
-                )
+                let c = &t.columns[k];
+                (qident(&c.name), Cell::Param(c.param.clone()))
             })
             .unzip();
         if cols.is_empty() {
             // A constant expression reads no column: one literal stands for each row.
-            (names, params) = (vec![qident("_lv_r")], vec!["1".into()]);
+            (names, params) = (vec![qident("_lv_r")], vec![Cell::Literal("1")]);
         }
         let from = TableWithJoins {
             relation: changed_rows(0, names, qident(DERIVE_ALIAS)),
             joins: vec![],
         };
-        let s = Statement::new(select(unaliased(&items), vec![from], None));
+        let s = Statement::new(family, select(unaliased(&items), vec![from], None));
         Ok(Derivation {
-            rows: s.template(&[params]),
+            rows: s.template(&[params]).map_err(|e| e.to_string())?,
             cols,
         })
     }
@@ -473,7 +480,8 @@ impl Derivation {
 pub(crate) fn lookup_text(v: &ViewPlan, set: &[(usize, usize)]) -> String {
     let aliases: Vec<usize> = set.iter().map(|(a, _)| *a).collect();
     let rows = |at| set.iter().find(|(a, _)| *a == at).map_or(1, |(_, n)| *n);
-    lookup(v, &aliases).template(&params(v)).fill("", rows)
+    let t = lookup(v, &aliases).template(&params(v)).unwrap();
+    t.fill("", rows)
 }
 
 /// A table of a lookup, as itself and as its changed rows.
@@ -499,8 +507,9 @@ pub(crate) struct Lookup {
 }
 
 impl Lookup {
-    fn of(v: &ViewPlan) -> Lookup {
-        let params = params(v);
+    fn of(v: &ViewPlan) -> Result<Lookup, Unsupported> {
+        let (family, params) = (v.family, params(v));
+        let text = |e: &Expr| print(family, e);
         let part = |alias: usize, before: &str, table: String, rows: Template| Part {
             alias,
             weak: v.aliases[alias].lookup_where,
@@ -519,37 +528,39 @@ impl Lookup {
             from.push(part(
                 a,
                 if t == 0 { "" } else { ", " },
-                twj.relation.to_string(),
-                template(&changed(v, a), &params),
+                print(family, &twj.relation)?,
+                template(family, &changed(v, a), &params)?,
             ));
             for (j, join) in twj.joins.iter().enumerate() {
                 let a = at((t, Some(j))).expect("every table of the FROM clause is an alias");
                 from.push(part(
                     a,
                     " ",
-                    join.to_string(),
-                    template(&joined(join, changed(v, a)), &params),
+                    print(family, join)?,
+                    template(family, &joined(join, changed(v, a)), &params)?,
                 ));
             }
         }
-        let semis = v.semis.iter().map(|s| {
-            let parts = s.aliases.clone().map(|a| {
+        let mut semis = Vec::with_capacity(v.semis.len());
+        for s in &v.semis {
+            let mut parts = Vec::with_capacity(s.aliases.len());
+            for a in s.aliases.clone() {
                 let before = if a == s.aliases.start { "" } else { ", " };
-                let rows = template(&changed(v, a), &params);
-                part(a, before, own_table(v, a).to_string(), rows)
-            });
+                let rows = template(family, &changed(v, a), &params)?;
+                parts.push(part(a, before, print(family, &own_table(v, a))?, rows));
+            }
             let place = Ident::new(keys_place().to_string());
             let tables = table_factor(ObjectName(vec![ObjectNamePart::Identifier(place)]), None);
-            let around = template(&semi(s.on.as_ref(), vec![tables]), &[]);
-            (parts.collect(), around)
-        });
-        Lookup {
-            head: format!("{} FROM ", units_of(v, vec![], None).query),
-            from,
-            own_where: own.selection.as_ref().map(Expr::to_string),
-            weak_where: v.lookup_where.as_deref().map(Expr::to_string),
-            semis: semis.collect(),
+            let around = template(family, &semi(s.on.as_ref(), vec![tables]), &[])?;
+            semis.push((parts, around));
         }
+        Ok(Lookup {
+            head: format!("{} FROM ", print(family, &units_of(v, vec![], None).query)?),
+            from,
+            own_where: own.selection.as_ref().map(text).transpose()?,
+            weak_where: v.lookup_where.as_deref().map(text).transpose()?,
+            semis,
+        })
     }
 
     /// The statement for `set`, (alias, number of changed rows) each, and the order in which
@@ -566,10 +577,13 @@ impl Lookup {
         let (mut sql, mut order) = (self.head.clone(), Vec::with_capacity(set.len()));
         let given = |p: &Part| set.iter().position(|(a, _)| *a == p.alias);
         let mut weak = false;
+        // The numbered parameters (PostgreSQL's `$n`) of the parts go on counting from part to
+        // part, in the order the parts stand: the order of `order`, which binds them.
+        let mut next = 1;
         let mut put = |sql: &mut String, p: &Part| match given(p) {
             Some(k) => {
                 let rows = set[k].1;
-                p.rows.write(sql, "", |_| rows);
+                p.rows.write_from(sql, &mut next, "", |_| rows);
                 weak |= p.weak;
                 order.push(k);
                 if rows == 1 {
@@ -614,7 +628,9 @@ impl ViewPlan {
         let set: Vec<(usize, usize)> = rows.iter().map(|(a, _)| (*a, 1)).collect();
         let (mut sql, order) = self.sql.lookup.fill(&set);
         for (a, text) in rows {
-            let table = template(&changed(self, *a), &params(self)).fill("", |_| 1);
+            let table = template(self.family, &changed(self, *a), &params(self))
+                .unwrap()
+                .fill("", |_| 1);
             // Test-only helper: callers pass an existing alias. `changed` calls
             // `dialect::text::rows`, which always sets `TableAlias.explicit = true`.
             let name = table.rsplit_once(" AS ").unwrap().1;
