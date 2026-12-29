@@ -376,6 +376,8 @@ impl Engine {
                             posted_all_bounded: bounded_all,
                             unknown,
                             fed: Default::default(),
+                            branch_dirty: BTreeMap::new(),
+                            branch_posted: BTreeMap::new(),
                         },
                     );
                 }
@@ -1026,6 +1028,8 @@ impl Engine {
                         posted: UnitSet::default(),
                         posted_partial: Vec::new(),
                         posted_all: false,
+                        posted_all_bounded: false,
+                        unknown: false,
                         fed: Default::default(),
                         branch_dirty: BTreeMap::new(),
                         branch_posted: BTreeMap::new(),
