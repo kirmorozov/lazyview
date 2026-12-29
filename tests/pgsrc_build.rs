@@ -31,11 +31,12 @@
 //! reads on *other* sessions while the export session sits idle (the protocol retires the
 //! snapshot at its next command), and only then drops it and tears the slot down.
 //!
-//! Where the read comes from: the plans are the analyzer's (`parse_definition` /
-//! `referenced_tables` / `plan` over a catalog read out of `pg_catalog`), the layout is
-//! `crate::mv::layout_from` over the columns as the source's own catalog names them, and the
-//! read text is `Layout::source_sql_family(Family::Postgres, …)` — the family branch S3b grows
-//! onto S3b1's seam, the same two calls `mv.rs` makes for the MySQL family. The cell codec is
+//! Where the read comes from: the plans are the analyzer's on the PostgreSQL profile
+//! (`parse_definition_in(Family::Postgres, …)` / `referenced_tables` / `plan` over a catalog read
+//! out of `pg_catalog`), the layout is `crate::mv::layout_from` over the columns as the source's own
+//! catalog names them, and the read text is `pgsrc::build::build_read_sql` — the plan's own
+//! whole-rows statement (B2's tree) cast to text by position (E3a), the call `BuildRead::start`
+//! makes. The cell codec is
 //! the target's `cell_value`, run by `BuildRead` itself: what these legs assert is the shipped
 //! path, not a copy of it.
 //!
@@ -53,7 +54,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use common::pg;
 use common::pgsrc::load_table;
-use lazyview::analyze::{parse_definition, ViewPlan};
+use lazyview::analyze::{parse_definition_in, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::TableInfo;
 use lazyview::mv::{layout_from, Layout, MvCol};
@@ -90,8 +91,11 @@ async fn case_of(
     table: &str,
     names: &[&str],
 ) -> Result<(ViewPlan, Layout)> {
-    let d = parse_definition(&format!("CREATE VIEW lv_build_probe AS {def}"))
-        .with_context(|| format!("parse {def}"))?;
+    let d = parse_definition_in(
+        lazyview::dialect::Family::Postgres,
+        &format!("CREATE VIEW lv_build_probe AS {def}"),
+    )
+    .with_context(|| format!("parse {def}"))?;
     for r in referenced_tables(&d.query, schema) {
         anyhow::ensure!(
             cat.contains_key(&r),
@@ -125,13 +129,10 @@ async fn case_of(
     Ok((plan, layout))
 }
 
-/// The read text the build will run, taken from the layout's own family branch — the same call
-/// `BuildRead::start` makes, exposed here so the leg can inspect the rendered SQL and let the
-/// server describe it next to running it.
+/// The read text the build will run — the same call `BuildRead::start` makes, exposed here so the
+/// leg can inspect the rendered SQL and let the server describe it next to running it.
 fn build_read_text(layout: &Layout, plan: &ViewPlan) -> Result<String> {
-    layout
-        .source_sql_family(lazyview::dialect::Family::Postgres, plan, None)
-        .context("the PostgreSQL build read")
+    lazyview::pgsrc::build::build_read_sql(layout, plan).context("the PostgreSQL build read")
 }
 
 /// Runs the build read by `exported` on a session of its own: `BuildRead` to exhaustion, plus
@@ -505,7 +506,7 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
     // One table, one column per shape — each column carries its own tagged value so a shifted
     // read cannot pass. `id` (folded), `Case`, `Weird Name`, `has"quote`, ``with`tick``,
     // `select` (a reserved word), `Ünïcodé` (non-ASCII). The names are written as PostgreSQL
-    // keeps them; the definitions reach the analyzer in the plan renderer's own backtick flavor.
+    // keeps them, and so is the definition: it is read on the PostgreSQL profile (E3a).
     let tbl = format!("lv_bld_shapes_{sfx}");
     let pg = db.client().await.unwrap();
     pg.batch_execute(&format!(
@@ -542,13 +543,11 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
 
     let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
     cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
-    // The definition in the flavor the plan's renderer writes: this family's odd names arrive
-    // from a MySQL-flavored text between backticks — exactly what the requote exists to carry.
-    // Only the name's OWN quote character doubles in that flavor: a double quote inside a
-    // backtick name is an ordinary character (`with``tick` is the name with one backtick in it,
-    // as [`unquoted_name`] unfolds it), which is why the two shapes are written differently here.
+    // The definition as this family's server reads it (E3a: the PostgreSQL profile): each odd
+    // name quoted, a double quote inside one doubled, a backtick an ordinary character.
     let def = format!(
-        "SELECT id, `Case`, `Weird Name`, `has\"quote`, `with``tick`, `select`, `Ünïcodé` FROM {tbl}"
+        "SELECT id, \"Case\", \"Weird Name\", \"has\"\"quote\", \"with`tick\", \"select\", \
+         \"Ünïcodé\" FROM {tbl}"
     );
     let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &want_cols)
         .await
@@ -638,7 +637,11 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
     // `Double X2` — the name a source probe with a column list gives it, in the case the view
     // was defined with.
     let def = format!("SELECT id, id * 2 FROM {tbl}");
-    let d = parse_definition(&format!("CREATE VIEW lv_build_probe AS {def}")).unwrap();
+    let d = parse_definition_in(
+        lazyview::dialect::Family::Postgres,
+        &format!("CREATE VIEW lv_build_probe AS {def}"),
+    )
+    .unwrap();
     let plan = plan(&d, &db.schema, &cat).unwrap();
     let id_col = src.columns.iter().find(|c| c.name == "id").unwrap();
     let cols = vec![

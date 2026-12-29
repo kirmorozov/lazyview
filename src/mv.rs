@@ -509,7 +509,9 @@ fn lineage_keys(cols: &[MvCol], from: usize) -> Option<Vec<Vec<usize>>> {
 /// The TIMESTAMP columns of a probed layout (see [`Layout::epoch`]), or none unless each is an
 /// expression of the plan.
 fn epoch_cols(plan: &ViewPlan, cols: &[MvCol], hidden: &[usize]) -> Vec<usize> {
-    if matches!(plan.mode, Mode::Full(_)) {
+    // A PostgreSQL source's TIMESTAMP is `timestamptz` read as text in a UTC session: exact, with
+    // no fall-back hour to tell apart, so its layout reads no epoch (D1 of the source plan).
+    if matches!(plan.mode, Mode::Full(_)) || plan.family == crate::dialect::Family::Postgres {
         return Vec::new();
     }
     let ts: Vec<usize> = (0..cols.len())
@@ -530,6 +532,90 @@ pub async fn probe(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<
         return probe_union(src, src_schema, plan).await;
     }
     let cols = probe_columns(src, src_schema, plan).await?;
+    layout_from(plan, cols)
+}
+
+/// The layout of `plan` on a PostgreSQL source (E3a): read-only, nothing created on the source.
+///
+/// The server describes the plan's own whole-rows statement (B2's tree, printed in the plan's family
+/// when it was planned, every hidden column included) without running it: `PREPARE` answers each
+/// column's name, type and type modifier. One `pg_catalog.format_type` read turns those pairs into
+/// the text the source's catalog loader reads for a table column, and the loader's own type map
+/// ([`crate::pgsrc::catalog::catalog_types`]) makes them a layout's types — one map for a table
+/// column and a view column alike. Nullability is not the server's to say (it answers NULL-able for
+/// every column of a statement): it is the plan's and the catalog's
+/// ([`crate::analyze::follow::not_null_at`]). Two columns of one name are refused by name, as
+/// PostgreSQL's own `CREATE VIEW` refuses them: a target table cannot hold both.
+///
+/// No probe view, no `information_schema`, and no definition read check: those are the MySQL
+/// family's reading of a view (`VIEW_DEFINITION`), which this server does not have. Cost: two
+/// statements per build or resume, never per event.
+pub async fn probe_pg(client: &tokio_postgres::Client, plan: &ViewPlan) -> Result<Layout> {
+    let hidden: Vec<usize> = (0..plan.unit_exprs.len())
+        .filter(|&u| plan.unit_in_projection[u].is_none())
+        .collect();
+    let select = plan
+        .rows_template(&hidden, &[], false)
+        .map_err(|e| anyhow::anyhow!("view `{}`: {e}", plan.name))?
+        .with_keys("");
+    let described = client
+        .prepare(&select)
+        .await
+        .with_context(|| format!("view SELECT is invalid: {select}"))?;
+    let columns = described.columns();
+    let mut seen = HashSet::new();
+    for c in columns {
+        if !seen.insert(c.name()) {
+            bail!(
+                "view `{}` has two columns named `{}`: a table cannot hold both, so give each its \
+                 own name with AS",
+                plan.name,
+                c.name()
+            );
+        }
+    }
+    let oids: Vec<u32> = columns.iter().map(|c| c.type_().oid()).collect();
+    let mods: Vec<i32> = columns.iter().map(|c| c.type_modifier()).collect();
+    let printed = client
+        .query(
+            "SELECT pg_catalog.format_type(t.oid, t.typmod) \
+             FROM pg_catalog.unnest($1::pg_catalog.oid[], $2::pg_catalog.int4[]) \
+             WITH ORDINALITY AS t(oid, typmod, n) ORDER BY t.n",
+            &[&oids, &mods],
+        )
+        .await
+        .with_context(|| format!("reading the column types of view `{}`", plan.name))?;
+    anyhow::ensure!(
+        printed.len() == columns.len(),
+        "view `{}`: {} column types read for {} columns",
+        plan.name,
+        printed.len(),
+        columns.len()
+    );
+    let mut cols = Vec::with_capacity(columns.len());
+    for (at, (c, row)) in columns.iter().zip(&printed).enumerate() {
+        let pg_type: Option<String> = row.try_get(0).with_context(|| {
+            format!("the type of column `{}` (format_type: text)", c.name())
+        })?;
+        let pg_type = pg_type.with_context(|| {
+            format!(
+                "view `{}`: the server names no type for column `{}` (oid {})",
+                plan.name,
+                c.name(),
+                c.type_().oid()
+            )
+        })?;
+        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(&pg_type);
+        cols.push(MvCol {
+            name: c.name().to_string(),
+            src_name: c.name().to_string(),
+            column_type,
+            data_type,
+            charset: None,
+            collation: None,
+            nullable: !follow::not_null_at(plan, &hidden, at),
+        });
+    }
     layout_from(plan, cols)
 }
 
@@ -4364,6 +4450,77 @@ mod tests {
             .into_iter()
             .collect();
         plan(&parse_definition(sql).unwrap(), "db", &tables).unwrap()
+    }
+
+    /// [`ev_plan`] on the PostgreSQL profile (E3a): the plan a PostgreSQL source makes.
+    fn ev_plan_pg(sql: &str) -> ViewPlan {
+        let t = TableInfo {
+            schema: "db".into(),
+            name: "ev".into(),
+            columns: vec![
+                Column::simple("id", "int"),
+                Column::simple("g", "int"),
+                Column::new("ts", "timestamp", "timestamp", None, None, None, false),
+            ],
+            pk: vec![0],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        };
+        let tables: HashMap<_, _> = [(("db".to_string(), "ev".to_string()), Arc::new(t))]
+            .into_iter()
+            .collect();
+        let def =
+            crate::analyze::parse_definition_in(crate::dialect::Family::Postgres, sql).unwrap();
+        plan(&def, "db", &tables).unwrap()
+    }
+
+    /// E3a: a PostgreSQL plan's layout reads no epoch (its `timestamptz` is exact text in a UTC
+    /// session), and its build read is the plan's own whole-rows statement, cast to text by
+    /// position under the layout's names — no epoch, no requote, nothing MySQL's.
+    #[test]
+    fn a_postgres_layout_reads_no_epoch_and_its_build_read_wraps_the_plan() {
+        let p = ev_plan_pg("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) FROM ev GROUP BY g");
+        let cols = vec![
+            col("g", "int", "int", None),
+            col("mx", "timestamp", "timestamp", None),
+            col("count", "bigint", "bigint", None),
+        ];
+        let l = layout_from(&p, cols).unwrap();
+        assert!(l.epoch.is_empty(), "no epoch on a PostgreSQL plan");
+        let rows = l.source_sql(None);
+        assert!(!rows.contains("EXTRACT") && !rows.contains('`'), "{rows}");
+        let read = crate::pgsrc::build::build_read_sql(&l, &p).unwrap();
+        assert_eq!(
+            read,
+            format!(
+                "SELECT _lv_read.c1::text AS \"g\", _lv_read.c2::text AS \"mx\", \
+                 _lv_read.c3::text AS \"count\" FROM ({rows}) AS _lv_read(c1, c2, c3)"
+            )
+        );
+        // A plan of the other family is not this source's to read.
+        let my = ev_plan("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM ev GROUP BY g");
+        let lm = layout_from(
+            &my,
+            vec![col("g", "int", "int", None), col("n", "bigint", "bigint", None)],
+        )
+        .unwrap();
+        let e = crate::pgsrc::build::build_read_sql(&lm, &my).unwrap_err();
+        assert!(e.to_string().contains("planned as Mysql SQL"), "{e:#}");
+    }
+
+    /// E3a: a fill over a PostgreSQL build read never asks its cursor for zero rows — the count is
+    /// the rows of one insert batch, which is at least one whatever the batch setting says.
+    #[test]
+    fn a_postgres_fill_never_asks_for_zero_rows() {
+        let l = layout(vec![col("id", "int", "int", None)], 1, vec![0], true);
+        for batch in [0, 1, 5000] {
+            let per = rows_per_insert(&l, batch);
+            assert!(per >= 1, "batch {batch}: {per}");
+            crate::pgsrc::build::ChunkRows::new(per).expect("a chunk");
+        }
+        assert!(crate::pgsrc::build::ChunkRows::new(0).is_err());
     }
 
     /// `l` with the reads of `p`.

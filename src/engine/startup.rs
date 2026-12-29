@@ -822,7 +822,25 @@ impl Engine {
         // (`SourceCaps::generated_in_image`) has the full-catalog layout only, whatever its
         // flavor measured, so the reader's image map and the refused-layout guard have nothing to
         // reconcile. Nothing else about a row event reads a flag, and none of this is per event.
-        let caps = info.flavor.detect();
+        // A PostgreSQL source's are its connect gate's (E3a): the server's half runs here, once,
+        // and refuses the run (settings, role, publication); the view's half runs when each view
+        // is planned (`Engine::plan_and_read`), so the caps hold of every view that runs.
+        let caps = if src.is_postgres() {
+            let report = src
+                .pg_preflight_server(&cfg.publication)
+                .await
+                .context("the PostgreSQL source's connect gate")?;
+            info!(
+                publication = %cfg.publication,
+                max_slot_wal_keep_size = ?report.max_slot_wal_keep_size,
+                max_replication_slots = ?report.max_replication_slots,
+                max_wal_senders = ?report.max_wal_senders,
+                "the PostgreSQL source passed its connect gate"
+            );
+            report.caps
+        } else {
+            info.flavor.detect()
+        };
         let image_layouts: &'static [source::Skip] = if caps.generated_in_image {
             &[source::Skip::None]
         } else {
@@ -991,6 +1009,7 @@ impl Engine {
             pg_ack_hold: Default::default(),
             pg_ack_recheck: None,
             pg_reopen: false,
+            pg_first_build: None,
             replay_until: None,
             catchup_hooks,
             unread: Vec::new(),
@@ -1142,13 +1161,36 @@ impl Engine {
         // saved one is still served in one admission by the stream's own gates. With nothing to
         // resume from it makes the slot (or takes the one there), and the run starts at the slot's
         // own point, saved below before the stream opens.
+        //
+        // E3a: what this start is decides how: [`crate::pgsrc::resume::start_admission`] over the
+        // saved cursor, the definitions and the state rows, all read here, before the slot is
+        // touched. A first build (or the operator's rebuild) creates the slot WITH its exported
+        // snapshot, the one moment every build of the wave reads at, and the stream is admitted on
+        // that snapshot's own position; only an instance with no view ever takes E2's plain slot.
         let mut pg_stop = None;
         let mut pg_identity = String::new();
+        let mut pg_defs = None;
         if e.stream_is_postgres() {
-            let claim = stored.as_ref().filter(|_| !rebuild_all);
-            match e.pg_admit(claim).await {
+            use crate::pgsrc::resume::StartAdmission;
+            let (defs, admission) = e.pg_start_admission(stored.as_ref()).await?;
+            let slot = crate::pgsrc::slot::slot_name(&e.cfg.instance_id);
+            if let Some(line) = admission.stop_line(&slot) {
+                bail!(line);
+            }
+            let claim = match &admission {
+                StartAdmission::Resume(_) => stored.clone(),
+                StartAdmission::FirstBuild | StartAdmission::Rebuild => {
+                    let first = e.pg_export().await?;
+                    let claim = first.claim();
+                    e.pg_first_build = Some(Arc::new(first));
+                    Some(claim)
+                }
+                // Nothing defined, nothing applied: E2's zero-view stream.
+                StartAdmission::FirstStream | StartAdmission::MissingCursor => None,
+            };
+            match e.pg_admit(claim.as_ref()).await {
                 Ok((at, id)) => {
-                    if claim.is_none() {
+                    if !matches!(admission, StartAdmission::Resume(_)) {
                         start = at;
                     }
                     pg_identity = id;
@@ -1158,6 +1200,12 @@ impl Engine {
                     None => return Err(err).context("cannot open the PostgreSQL source's slot"),
                 },
             }
+            // The stream starts at or above the snapshot's point, never below it: below, it would
+            // replay what the read already holds (`crate::pgsrc::build::resume_from`).
+            if let (Some(first), None) = (&e.pg_first_build, &pg_stop) {
+                crate::pgsrc::build::resume_from(&first.snapshot, Some(start.to_position().pos))?;
+            }
+            pg_defs = Some(defs);
         }
         // A position saved on another server (failover, restore, RESET MASTER) may name a file
         // that exists here too, with other contents.
@@ -1403,11 +1451,21 @@ impl Engine {
         // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
         // definition is a no-op). Read before the position, a commit in between was in neither and its
         // view was never built.
-        let defs = e
-            .meta
-            .run(async |c| meta::load_definitions(c, &e.defs_schema).await)
-            .await?;
+        // A PostgreSQL source's definitions were read for its admission, above: definitions reach a
+        // PostgreSQL run by the definitions poll, never by the stream, so the one read misses nothing
+        // a second one would catch, and the builds it starts are the wave the snapshot was taken for.
+        let defs = match pg_defs {
+            Some(defs) => defs,
+            None => {
+                e.meta
+                    .run(async |c| meta::load_definitions(c, &e.defs_schema).await)
+                    .await?
+            }
+        };
         e.load_slots(defs, !rebuild_all, rebuild_all_reason).await?;
+        // The wave's builds hold their own clones; the engine keeps none (the export session closes
+        // with the last read that took the snapshot).
+        e.pg_first_build = None;
         e.rebuild_routes();
 
         if e.slots.is_empty() {
@@ -2277,14 +2335,20 @@ impl Engine {
         // so under the read split the position is read on the writer connection.
         self.read_barrier().await?;
         let mut seed_gap = Vec::new();
-        let mut cache = if plan.branches.is_some() {
+        let mut cache = if plan.branches.is_some() || self.caps.cascades_logged {
             // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
-            // cache shared by differently shaped branch plans.
+            // cache shared by differently shaped branch plans. A source that logs the child rows
+            // a cascade takes (`SourceCaps::cascades_logged`, a PostgreSQL source) has nothing to
+            // seed: the stream carries every child row that moves (E3a).
             cascade::Cache::default()
         } else {
             self.src.seed_cache(plan, &mut seed_gap).await?
         };
-        cache.gap_until = Some(self.stream_role().current_position().await?);
+        // The gap window closes at the position read after the seed, so a source with no seed has
+        // no window to close.
+        if !self.caps.cascades_logged {
+            cache.gap_until = Some(self.stream_role().current_position().await?);
+        }
         let rest: Vec<String> = targets
             .iter()
             .filter(|t| !resumed.contains(t))

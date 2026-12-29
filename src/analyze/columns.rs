@@ -151,6 +151,12 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
             // The name groups are the dialect's answer; what a group means for a column's type
             // is this module's (`ValueKind`), and the order of the groups below is its rule.
             match function_name(f).as_str() {
+                // PostgreSQL's `string_agg` has two overloads, `(text, text) → text` and
+                // `(bytea, bytea) → bytea`: its value is text only when its first argument is.
+                "STRING_AGG" if family == Family::Postgres => match a.first() {
+                    Some(x) if value_kind(x, t, family) == Str => Str,
+                    _ => Unknown,
+                },
                 n if crate::dialect::str_functions(family).contains(&n) => Str,
                 n if crate::dialect::numeric_functions(family).contains(&n) => a
                     .first()
@@ -773,4 +779,43 @@ pub(crate) fn expand_views(
         }
     }
     out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Column;
+
+    /// PostgreSQL's `string_agg` is text over text and bytea over bytea (E3a): the kind follows the
+    /// first argument, and the bytea overload is never read as text.
+    #[test]
+    fn string_agg_is_text_only_over_text() {
+        let t = TableInfo {
+            schema: "s".into(),
+            name: "t".into(),
+            columns: vec![
+                Column::simple("label", "text"),
+                Column::simple("blob", "varbinary"),
+            ],
+            pk: vec![],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        };
+        let kind = |sql: &str, family| {
+            let e = sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut p| p.parse_expr())
+                .expect("an expression");
+            value_kind(&e, &t, family)
+        };
+        assert_eq!(kind("string_agg(label, ',')", Family::Postgres), ValueKind::Str);
+        assert_eq!(
+            kind("string_agg(blob, '\\x2c'::bytea)", Family::Postgres),
+            ValueKind::Unknown,
+            "the bytea overload is bytea, not text"
+        );
+        assert_eq!(kind("to_char(label, 'x')", Family::Postgres), ValueKind::Str);
+    }
 }

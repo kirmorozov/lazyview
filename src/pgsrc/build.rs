@@ -678,6 +678,23 @@ mod tests {
         [Some(name), Some(at), snap, Some(plugin)]
     }
 
+    /// The build read's composition (E3a): the rows statement untouched inside, its columns renamed
+    /// by position (so two items may share a label, or carry none of their own), each cast to text
+    /// under its label quoted the PostgreSQL way — a mixed-case label survives the fold.
+    #[test]
+    fn the_build_read_casts_the_plans_columns_by_position() {
+        assert_eq!(
+            text_read(
+                "SELECT \"Id\", count(*), count(*) FROM t GROUP BY \"Id\"",
+                &["Id".into(), "count".into(), "count_2".into()],
+            ),
+            "SELECT _lv_read.c1::text AS \"Id\", _lv_read.c2::text AS \"count\", \
+             _lv_read.c3::text AS \"count_2\" \
+             FROM (SELECT \"Id\", count(*), count(*) FROM t GROUP BY \"Id\") \
+             AS _lv_read(c1, c2, c3)"
+        );
+    }
+
     /// A chunk of `0` is refused where the count becomes a request, not where the cursor is asked.
     /// The two answers a read gives — "nothing this time" and "there is nothing left" — are the same
     /// bytes, so a caller that asked for 0 rows would have no way to tell that its build read

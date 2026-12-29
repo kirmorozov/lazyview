@@ -1578,6 +1578,49 @@ impl Engine {
         }
     }
 
+    /// What a PostgreSQL start is (E3a), from this instance's own metadata store: the saved cursor
+    /// `stored`, whether a definition waits, and whether a view applied changes (a state row reads
+    /// `ready`) — [`crate::pgsrc::resume::start_admission`]'s three facts. Answers the definitions it
+    /// read too, which the start then builds from. Once per start: two reads of the store.
+    pub(super) async fn pg_start_admission(
+        &mut self,
+        stored: Option<&Cursor>,
+    ) -> Result<(Vec<meta::DefRow>, crate::pgsrc::resume::StartAdmission)> {
+        let defs = self
+            .meta
+            .run(async |c| meta::load_definitions(c, &self.defs_schema).await)
+            .await?;
+        let states = self.meta.run(async |c| meta::load_state(c).await).await?;
+        let prior = crate::pgsrc::resume::Prior {
+            cursor: stored,
+            defined: defs.iter().any(|d| d.enabled),
+            applied: states.values().any(|r| r.state == "ready"),
+        };
+        let admission = crate::pgsrc::resume::start_admission(self.cfg.start_mode, &prior);
+        info!(?admission, "PostgreSQL start");
+        Ok((defs, admission))
+    }
+
+    /// The first build wave's slot and snapshot (E3a): [`super::build::FirstBuild::export`] on the
+    /// stream role's endpoint, with this instance's slot and publication and the stream's own connect
+    /// bound — the session is configured exactly as the stream's.
+    pub(super) async fn pg_export(&self) -> Result<super::build::FirstBuild> {
+        let cfg = self.pg_stream_config(crate::pgsrc::stream::ResumeFrom::FirstStream);
+        let slot = crate::pgsrc::slot::slot_name(cfg.instance_id);
+        let options = crate::pgsrc::transport::Options {
+            connect_timeout: cfg.connect_timeout,
+            status_interval: cfg.status_interval,
+        };
+        let first = super::build::FirstBuild::export(cfg.dsn, &slot, cfg.publication, &options).await?;
+        info!(
+            slot = %slot,
+            consistent_point = %crate::pgsrc::slot::cursor_text(first.snapshot.consistent_point),
+            "the first build's slot is created with its snapshot: every view of this start is built \
+             from it, and the stream starts at its point"
+        );
+        Ok(first)
+    }
+
     /// The start's admission of a PostgreSQL stream: the reader's own gates on a walsender session
     /// that is never started. `claim` is the saved cursor; `None` makes the slot when the server
     /// has none and takes the one there otherwise. Answers the cursor the stream starts from, with
@@ -5831,7 +5874,8 @@ pub(super) mod tests {
 #[cfg(all(test, feature = "service"))]
 mod live {
     use super::*;
-    use crate::analyze::parse_definition;
+    use crate::analyze::parse_definition_in;
+    use crate::dialect::Family;
     use crate::catalog::TableInfo;
     use crate::engine::slots::tests::{next, pos, slot};
     use crate::engine::*;
@@ -5903,7 +5947,10 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"))
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"),
+        )
             .expect("the leg's view definition");
         let plan = Arc::new(crate::analyzer::plan(&def, &s, &cat).expect("the leg's plan"));
         assert_eq!(
@@ -6081,8 +6128,7 @@ mod live {
         // current state — the statement the flush's sweep runs for a whole-view ask — is the
         // source's content. The build's rows came from the snapshot; this is what the mark buys.
         // Read here, before the teardown drops the leg's schema out from under it.
-        let sweep_sql = layout
-            .source_sql_family(crate::dialect::Family::Postgres, &plan, None)
+        let sweep_sql = crate::pgsrc::build::build_read_sql(&layout, &plan)
             .expect("the plan's PostgreSQL read");
         let sweep_client = session(server, &s).await;
         let swept: Vec<String> = sweep_client
@@ -6230,7 +6276,10 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"))
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"),
+        )
             .expect("the leg's second definition");
         let plan = crate::analyzer::plan(&def, &s, &cat).expect("the leg's second plan");
         assert_eq!(plan.tables, vec![(s, tbl.to_string())]);

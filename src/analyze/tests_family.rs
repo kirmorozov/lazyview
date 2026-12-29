@@ -3,6 +3,7 @@
 //! what it was.
 
 use super::*;
+use crate::catalog::Column;
 use crate::dialect::Family;
 
 /// The names of a parsed tree as `(value, quoted)`, in tree order.
@@ -129,4 +130,68 @@ fn a_postgres_select_keeps_the_callers_name() {
     assert_eq!(p.name, "Sel");
     assert_eq!(p.query.to_string(), "SELECT id FROM t");
     assert!(parse_select_in(Family::Postgres, "CREATE VIEW v AS SELECT 1", "x").is_err());
+}
+
+/// E3a: a PostgreSQL layout reads NOT NULL off the plan and its catalog (the server describes a
+/// statement's types, never its nullability). A column of the FROM table declared NOT NULL stays
+/// NOT NULL; the same declaration on a LEFT-joined table does not survive the join; a nullable
+/// column and an expression are nullable; an INNER join keeps its table's NOT NULL.
+#[test]
+fn a_postgres_layout_reads_not_null_off_the_plan() {
+    let col = |name: &str, data_type: &str, nullable: bool| {
+        let mut c = Column::simple(name, data_type);
+        c.nullable = nullable;
+        c
+    };
+    let table = |name: &str, columns: Vec<Column>| {
+        Arc::new(TableInfo {
+            schema: "s".into(),
+            name: name.into(),
+            columns,
+            pk: vec![0],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        })
+    };
+    let cat: HashMap<TableRef, Arc<TableInfo>> = [
+        (
+            ("s".to_string(), "orders".to_string()),
+            table(
+                "orders",
+                vec![
+                    col("id", "bigint", false),
+                    col("cid", "bigint", false),
+                    col("qty", "int", true),
+                ],
+            ),
+        ),
+        (
+            ("s".to_string(), "customers".to_string()),
+            table(
+                "customers",
+                vec![col("id", "bigint", false), col("name", "varchar", false)],
+            ),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let not_null = |join: &str| {
+        let sql = format!(
+            "CREATE VIEW v AS SELECT o.id, c.name, o.qty, o.cid + 1 AS next_id \
+             FROM orders o {join} JOIN customers c ON c.id = o.cid"
+        );
+        let def = parse_definition_in(Family::Postgres, &sql).unwrap();
+        let p = plan(&def, "s", &cat).unwrap();
+        assert!(p.is_incremental(), "{join}: {:?}", p.mode);
+        let hidden: Vec<usize> = (0..p.unit_exprs.len())
+            .filter(|&u| p.unit_in_projection[u].is_none())
+            .collect();
+        (0..4)
+            .map(|at| follow::not_null_at(&p, &hidden, at))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(not_null("LEFT"), [true, false, false, false]);
+    assert_eq!(not_null("INNER"), [true, true, false, false]);
 }

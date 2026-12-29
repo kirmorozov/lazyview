@@ -97,6 +97,94 @@ pub(crate) fn column<'a>(v: &'a ViewPlan, hidden: &[usize], at: usize) -> Option
     }
 }
 
+/// Whether column `at` of the rows ([`rows`]: the select items, the `hidden` units, then the lineage
+/// keys and the presence columns) is NOT NULL on every row, from the plan and its catalog alone —
+/// the layout of a PostgreSQL source, whose shape probe reads types from the server but never
+/// nullability (a server answers NULL-able for every column of a statement it describes; E3a).
+///
+/// `true` only for a reference to one column of one FROM alias that no LEFT JOIN null-extends, a
+/// column its catalog declares NOT NULL. Anything else answers `false` — an expression or an
+/// aggregate, a column of a null-extended alias, a name that resolves to no column or to more than
+/// one, a presence column, a full plan (its statement is the operator's own): the reading that never
+/// claims a NOT NULL a row could break. Names are compared exactly, as the plan holds them (a
+/// PostgreSQL plan's names were folded at parse). Once per column per layout, never per event.
+pub(crate) fn not_null_at(v: &ViewPlan, hidden: &[usize], at: usize) -> bool {
+    if !matches!(v.mode, Mode::Spj | Mode::Grouped | Mode::Global) || v.branches.is_some() {
+        return false;
+    }
+    let before_lineage = v.select().projection.len() + hidden.len();
+    let expr = if at < before_lineage {
+        column(v, hidden, at)
+    } else {
+        v.lineage
+            .iter()
+            .flat_map(|key| key.keys.iter())
+            .nth(at - before_lineage)
+    };
+    let Some((alias, col)) = expr.and_then(|e| column_ref(v, e)) else {
+        return false;
+    };
+    !null_extended(v, alias) && !v.aliases[alias].table.columns[col].nullable
+}
+
+/// The one FROM alias column `e` names (`alias.col`, `schema.alias.col`, or a bare `col` exactly one
+/// alias has), as (alias, column) positions. Semi-join tables are not FROM aliases.
+fn column_ref(v: &ViewPlan, e: &Expr) -> Option<(usize, usize)> {
+    let from = || v.aliases.iter().enumerate().filter(|(_, a)| a.semi.is_none());
+    let mut found = match e {
+        Expr::Nested(inner) => return column_ref(v, inner),
+        Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            let col = ident_name(parts.last()?);
+            let qualifier = ident_name(&parts[parts.len() - 2]);
+            from()
+                .filter(|(_, a)| a.name == qualifier)
+                .filter_map(|(i, a)| Some((i, a.table.col_index(&col)?)))
+                .collect::<Vec<_>>()
+        }
+        Expr::Identifier(id) => {
+            let col = ident_name(id);
+            from()
+                .filter_map(|(i, a)| Some((i, a.table.col_index(&col)?)))
+                .collect::<Vec<_>>()
+        }
+        _ => return None,
+    };
+    match found.len() {
+        1 => found.pop(),
+        _ => None,
+    }
+}
+
+/// Whether a row of the view may hold NULLs for every column of `alias`: it is LEFT-joined, it is
+/// not a FROM alias at all, or its FROM item carries a join this reading does not know (the analyzer
+/// keeps a RIGHT or FULL join off maintained plans; answering `true` for one keeps this safe anyway).
+fn null_extended(v: &ViewPlan, alias: usize) -> bool {
+    use sqlparser::ast::JoinOperator as J;
+    let Some(a) = v.aliases.get(alias).filter(|a| a.semi.is_none()) else {
+        return true;
+    };
+    let (ti, ji) = a.pos;
+    let Some(item) = v.select().from.get(ti) else {
+        return true;
+    };
+    let known = |op: &J| {
+        matches!(
+            op,
+            J::Join(_) | J::Inner(_) | J::CrossJoin(_) | J::Left(_) | J::LeftOuter(_)
+        )
+    };
+    if !item.joins.iter().all(|j| known(&j.join_operator)) {
+        return true;
+    }
+    match ji {
+        None => false,
+        Some(j) => item
+            .joins
+            .get(j)
+            .is_none_or(|j| matches!(j.join_operator, J::Left(_) | J::LeftOuter(_))),
+    }
+}
+
 /// The epoch of a TIMESTAMP: the one form that tells the two instants of a fall-back hour apart.
 /// The MySQL family's `UNIX_TIMESTAMP(e)`, PostgreSQL's `EXTRACT(EPOCH FROM e)`.
 pub(crate) fn epoch(family: Family, e: &Expr) -> Expr {

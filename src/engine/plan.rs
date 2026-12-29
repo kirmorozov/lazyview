@@ -376,6 +376,24 @@ impl Engine {
         }
         let tables = infos.clone();
         let plan = self.plan_bounded(definition, &parsed, infos).await?;
+        // A PostgreSQL source's connect gate, the view's half (E3a; owner ruling 2026-12-04 #3): the
+        // publication covers every table the plan streams, whole, and each logs its whole old row.
+        // A refusal is this view's planning error, with the statement the DBA runs; the other views
+        // plan and run. The server's half ran once at connect. Per plan, never per event: the
+        // tables are the ones the plan was made over (no I/O for them), then three statements.
+        if self.src.is_postgres() {
+            let planned = crate::pgsrc::preflight::Planned::from_view(&plan, &tables)?;
+            let publication = self.cfg.publication.clone();
+            self.src
+                .pg_preflight_view(&publication, &planned)
+                .await
+                .with_context(|| {
+                    format!(
+                        "view `{}` cannot stream from the PostgreSQL source",
+                        plan.name
+                    )
+                })?;
+        }
         // Why each cascade the view rebuilds on cannot be traced (the analyzer's reason).
         let mut reasons: Vec<String> = plan
             .cascades

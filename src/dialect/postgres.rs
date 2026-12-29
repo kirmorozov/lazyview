@@ -392,9 +392,11 @@ pub(crate) const NULL_STRICT: &[&str] = &[
     "JUSTIFY_INTERVAL",
 ];
 
-/// The builtins whose value is text whatever their arguments are, including this family's ordered
-/// string aggregate (`string_agg`, MySQL's is `GROUP_CONCAT`) and `to_char`. The `->>` operator is
-/// text too, but it is a binary operator, not a call, so its kind is the operator path's answer.
+/// The builtins whose value is text, including this family's ordered string aggregate (`string_agg`,
+/// MySQL's is `GROUP_CONCAT`) and `to_char`. `string_agg` is text only over text: its
+/// `(bytea, bytea)` overload is bytea, which the kind reading answers by its first argument (E3a),
+/// and a layout reads either overload's type from the server. The `->>` operator is text too, but it
+/// is a binary operator, not a call, so its kind is the operator path's answer.
 pub(crate) const STR_FUNCTIONS: &[&str] = &[
     "STRING_AGG",
     "TO_CHAR",
