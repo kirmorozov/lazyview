@@ -1,7 +1,7 @@
 //! The shared dedup core (roadmap step 6; keymap-design.md §4; lazywf's proposal §0-§9): a synchronous,
 //! sans-IO state machine between the binlog reader and a target's action. The caller feeds it row changes
 //! and transaction boundaries, asks which jobs are due, runs them on its own runtime and connections
-//! (after its own fence on `Chunk::high`), and hands the results back. The core opens no connection,
+//! (after its own fence), and hands the results back. The core opens no connection,
 //! spawns nothing, holds no lock across a job and logs nothing: what the caller must know comes back as
 //! [`CoreEvent`]s.
 //!
@@ -39,7 +39,7 @@ use crate::cascade::Cache;
 use crate::catalog::TableRef;
 use crate::datum::{Key as Tuple, RowImage};
 
-pub use buffer::{Fact, Facts, IdSet};
+pub use buffer::{Fact, IdSet};
 pub use consumer::{Note, Sink, Source};
 pub use key::{HopId, Item, Key, NoItem, NoJob, Op, SpaceId, Spaces};
 pub use lane::{JobId, Schedule};
@@ -418,15 +418,6 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         }
     }
 
-    /// Paused: fed as usual, no job started.
-    pub fn pause(&mut self, t: TargetId, on: bool) {
-        if let Some(s) = self.slot(t) {
-            if let Some(tg) = self.targets[s].as_mut() {
-                tg.lane.pause(on);
-            }
-        }
-    }
-
     /// Replaces `t`'s cascade cache of plan `pi` by a ready one (lazyview: the build's).
     pub fn set_cache(&mut self, t: TargetId, pi: usize, cache: Cache) {
         if let Some(c) = self.cache_mut(t, pi) {
@@ -478,8 +469,6 @@ pub struct Chunk<P, U> {
     pub facts: Option<Vec<(SpaceId, Key, Fact)>>,
     /// The generation's oldest release (lazyview pins lagging target databases there).
     pub origin: P,
-    /// The generation's newest release: the caller's fence covers it before reading.
-    pub high: P,
 }
 
 #[derive(Debug)]
@@ -930,7 +919,6 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                         items: t.items,
                         facts: t.facts,
                         origin: t.origin,
-                        high: t.high,
                     })
                 }
                 None => continue,
@@ -946,19 +934,6 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
             });
         }
         out
-    }
-
-    /// When `due` may first return a job without a new event.
-    pub fn next_wake(&self) -> Option<Instant> {
-        self.targets
-            .iter()
-            .flatten()
-            .filter(|tg| !tg.held)
-            .filter_map(|tg| {
-                tg.lane
-                    .next_wake(&tg.spec.schedule, tg.buffer.pending_len() > 0)
-            })
-            .min()
     }
 
     /// The earliest retry hold of a target with work (lazyview's flush deadline wakes for it; its own

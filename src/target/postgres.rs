@@ -1734,18 +1734,10 @@ fn create_index(table: &str, table_ref: &str, suffix: &str, parts: &str, unique:
 }
 
 /// A PostgreSQL identifier: double quotes (the case of an identifier is preserved, unlike an
-/// unquoted MySQL one), a doubled `"` inside.
+/// unquoted MySQL one), a doubled `"` inside. The rule is the dialect's
+/// ([`crate::dialect::postgres::quote_ident`]), so target DDL and AST rendering quote alike.
 pub(crate) fn quote_ident(id: &str) -> String {
-    let mut s = String::with_capacity(id.len() + 2);
-    s.push('"');
-    for c in id.chars() {
-        if c == '"' {
-            s.push('"');
-        }
-        s.push(c);
-    }
-    s.push('"');
-    s
+    crate::dialect::postgres::quote_ident(id)
 }
 
 /// Characters of an unsized `text` / `bytea` column the planner may consider: no key is longer
@@ -5595,7 +5587,6 @@ mod live {
                     vec![Value::Int(2), Value::Bytes(b"tea".to_vec())],
                 ],
                 inserts_new: vec![],
-                compared: 2,
                 ..Default::default()
             };
 
@@ -5688,7 +5679,6 @@ mod live {
             let takes_only = Diff {
                 inserts: vec![vec![Value::Int(1), Value::Bytes(b"cafe".to_vec())]],
                 changed: vec![k([Datum::Int(1)])],
-                compared: 1,
                 ..Default::default()
             };
             let e = c
@@ -6034,7 +6024,6 @@ mod live {
                 unchanged_rows: 0,
                 inserts: vec![vec![Value::Int(7), Value::Bytes(b"new".to_vec())]],
                 inserts_new: vec![],
-                compared: 2,
                 // No declared UNIQUE on `keyed`: the #650 order fields (`moves`, `later`,
                 // `cycle`) are empty, the path `write_tx` takes for such a layout.
                 ..Default::default()
@@ -6114,7 +6103,6 @@ mod live {
                 unchanged_rows: 0,
                 inserts: vec![vec![Value::Int(5), Value::Bytes(b"x".to_vec())]],
                 inserts_new: vec![],
-                compared: 5,
                 // Keyless and no declared UNIQUE: the #650 order fields (`moves`, `later`,
                 // `cycle`) are empty, as `diff` leaves them for such a layout.
                 ..Default::default()
