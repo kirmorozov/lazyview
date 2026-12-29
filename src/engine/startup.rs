@@ -866,6 +866,7 @@ impl Engine {
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
         let catchup_hooks = crate::engine::catchup::CatchupHooks::from_cfg(&cfg);
+        let fence_park = cfg.fence_park.clone();
         // The recheck grid's anchor, published with the clock it is anchored on: the two clock
         // reads below happen one after the other, so `idx_epoch` and the gauge are the same
         // instant for every purpose the grid has (`idx_next_due` rounds to it, and anyone reading
@@ -995,6 +996,7 @@ impl Engine {
             generation: 0,
             build_tx,
             build_rx: Some(build_rx),
+            fence_park,
             build_slots: Arc::new(tokio::sync::Semaphore::new(cfg_build_concurrency)),
             said: Default::default(),
             leader,
@@ -2081,6 +2083,7 @@ impl Engine {
             live: None,
             next: None,
             error: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,

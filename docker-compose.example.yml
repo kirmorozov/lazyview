@@ -19,8 +19,8 @@
 #     mysql -ulazyview -plazyview app -e "SELECT * FROM _lazyview_state; SELECT * FROM customer_totals;"
 #
 # The lazyview image is built from this checkout (Dockerfile target `runtime`). To use a
-# published image instead (`edge` = latest build of main; a version tag such as 0.1.0, or
-# `latest`, once a v* release exists):
+# published image instead (`edge` = latest build of main; a version tag such as 0.2.0, or
+# `latest`):
 #   export LAZYVIEW_IMAGE=ghcr.io/kirmorozov/lazyview:edge
 #   docker compose -f docker-compose.example.yml pull && docker compose -f docker-compose.example.yml up -d --no-build
 #

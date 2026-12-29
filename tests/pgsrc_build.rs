@@ -50,18 +50,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use common::pg;
+use common::pgsrc::load_table;
 use lazyview::analyze::{parse_definition, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
-use lazyview::catalog::{Column, TableInfo};
+use lazyview::catalog::TableInfo;
 use lazyview::mv::{layout_from, Layout, MvCol};
 use lazyview::pgsrc::build::{resume_from, BuildRead, ChunkRows, ExportSession, ExportedSnapshot};
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot};
 use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport::Options;
 use mysql_async::Value;
-use tokio_postgres::Client;
 
 /// How long one `next_item` may take before the leg calls the stream dead (the same bound
 /// `tests/pgsrc_items.rs` uses — keepalives keep the session alive well inside it).
@@ -76,119 +76,6 @@ fn opts() -> Options {
         connect_timeout: Duration::from_secs(10),
         status_interval: Duration::from_millis(500),
     }
-}
-
-/// The `(data_type, column_type)` pair `crate::pgsrc::catalog`'s `catalog_types` answers for a
-/// `format_type` text — the target's type map read backwards, in the rows these fixtures use.
-/// Copied from `tests/pgsrc_source_select.rs` (the same map, so a cell that decodes there
-/// decodes here): an unmapped type is a fixture this suite does not know, so it fails rather
-/// than planning a column on a guessed kind.
-fn catalog_types(pg_type: &str) -> Result<(String, String)> {
-    let t = pg_type.trim().to_ascii_lowercase();
-    let paren = match (t.find('('), t.rfind(')')) {
-        (Some(o), Some(c)) if c > o => t[o..=c].to_string(),
-        _ => String::new(),
-    };
-    let base = t.split('(').next().unwrap_or(t.as_str()).trim();
-    let plain = |my: &str| Ok((my.to_string(), format!("{my}{paren}")));
-    if base.starts_with("timestamp") {
-        return if t.ends_with("with time zone") {
-            plain("timestamp")
-        } else {
-            plain("datetime")
-        };
-    }
-    if base.starts_with("time") {
-        return plain("time");
-    }
-    match base {
-        "smallint" => plain("smallint"),
-        "integer" => plain("integer"),
-        "bigint" => plain("bigint"),
-        "boolean" => Ok(("tinyint".into(), "tinyint(1)".into())),
-        "numeric" | "decimal" => plain("decimal"),
-        "real" => Ok(("float".into(), "float".into())),
-        "double precision" => Ok(("double".into(), "double".into())),
-        "date" => plain("date"),
-        "bytea" => Ok(("varbinary".into(), "varbinary".into())),
-        "json" | "jsonb" => Ok(("json".into(), "json".into())),
-        "character varying" => plain("varchar"),
-        "character" => plain("char"),
-        "text" | "uuid" => Ok(("text".into(), "text".into())),
-        other => bail!("the suite's catalog map has no row for {other:?}"),
-    }
-}
-
-/// One table as the loader reads it: `pg_catalog.pg_attribute` (name, `format_type`, NOT NULL)
-/// and `pg_catalog.pg_index` (primary key), every cell asked for as the catalog column's own
-/// type — the same loader `tests/pgsrc_source_select.rs` proves, so the layout here is built
-/// from what `pg_catalog` says, not from what the DDL asked for.
-async fn load_table(pg: &Client, schema: &str, name: &str) -> Result<TableInfo> {
-    let rows = pg
-        .query(
-            "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)::text, \
-                    a.attnotnull \
-               FROM pg_catalog.pg_attribute a \
-               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-              WHERE n.nspname::text = $1 AND c.relname::text = $2 \
-                AND a.attnum > 0 AND NOT a.attisdropped \
-              ORDER BY a.attnum",
-            &[&schema, &name],
-        )
-        .await
-        .with_context(|| format!("pg_attribute of {schema}.{name}"))?;
-    let mut columns = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let att: Option<String> = r.try_get(0)?;
-        let ty: Option<String> = r.try_get(1)?;
-        let not_null: Option<bool> = r.try_get(2)?;
-        let (att, ty, not_null) = match (att, ty, not_null) {
-            (Some(n), Some(t), Some(nn)) => (n, t, nn),
-            _ => bail!("{schema}.{name}: a pg_attribute row came back NULL"),
-        };
-        let (data_type, column_type) = catalog_types(&ty)?;
-        let mut col = Column::new(&att, &data_type, &column_type, None, None, None, false);
-        col.nullable = !not_null;
-        columns.push(col);
-    }
-    anyhow::ensure!(!columns.is_empty(), "{schema}.{name} has no columns");
-    let pk_rows = pg
-        .query(
-            "SELECT a.attname::text \
-               FROM pg_catalog.pg_index i \
-               JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid \
-               JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace \
-               JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid \
-                 AND a.attnum = ANY(i.indkey) \
-              WHERE n.nspname::text = $1 AND tc.relname::text = $2 AND i.indisprimary \
-              ORDER BY array_position(i.indkey, a.attnum)",
-            &[&schema, &name],
-        )
-        .await
-        .with_context(|| format!("pg_index of {schema}.{name}"))?;
-    let mut pk = Vec::with_capacity(pk_rows.len());
-    for r in &pk_rows {
-        let col: Option<String> = r.try_get(0)?;
-        pk.push(
-            columns
-                .iter()
-                .position(|c| Some(&c.name) == col.as_ref())
-                .with_context(|| {
-                    format!("{schema}.{name}: a primary key column outside pg_attribute")
-                })?,
-        );
-    }
-    Ok(TableInfo {
-        schema: schema.into(),
-        name: name.into(),
-        columns,
-        pk,
-        unique_keys: vec![],
-        cascades: vec![],
-        is_view: false,
-        view_bases: vec![],
-    })
 }
 
 /// The plan of `def` over the catalog `cat` — the analyzer's, not a hand-written text — and the

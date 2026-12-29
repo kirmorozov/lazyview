@@ -3,12 +3,12 @@
 lazyview's Kubernetes deployment path of record is the Helm chart
 [`deploy/helm/lazyview`](../deploy/helm/lazyview): [`values.yaml`](../deploy/helm/lazyview/values.yaml)
 lists every knob and the [chart README](../deploy/helm/lazyview/README.md) walks through the install.
-It always renders the Deployment (with the `setup` initContainer), the ConfigMap `lazyview-config`
-and the metrics Service `lazyview-metrics`; the other four objects are values: the
-PodDisruptionBudget (`pdb`), the token-less ServiceAccount (`serviceAccount`), the NetworkPolicy
-that lets only Prometheus connect to port 8080 (`networkPolicy.enabled`, off by default; kubelet
-probes come from the pod's own node, which NetworkPolicy always allows) and the ServiceMonitor and
-PrometheusRule for the Prometheus Operator (`prometheus.enabled`, off; needs its CRDs). Credentials
+By default it renders the Deployment (including the `setup` initContainer), the ConfigMap
+`lazyview-config`, the metrics Service `lazyview-metrics`, the token-less ServiceAccount and the
+PodDisruptionBudget. The NetworkPolicy that restricts ingress to the configured namespaces/pods
+(normally Prometheus) on port 8080 (`networkPolicy.enabled`, off by default; kubelet probes come from
+the pod's own node and must be allowed by the cluster), the ServiceMonitor and the PrometheusRule for
+the Prometheus Operator (`prometheus.enabled`, off; needs its CRDs) are optional values. Credentials
 come from a Secret `lazyview-db` that you create: the chart takes its name and never a value.
 
 Sizing: the service container's `limits.memory` **is** the engine's memory total — unset
@@ -28,7 +28,7 @@ seconds of it stopping, instead of waiting for a restart (after a node failure i
 see [below](#rollouts-drains-and-standby)):
 
 ```sh
-helm install lazyview deploy/helm/lazyview -n lazyview --set replicas=2 --set image.tag=edge
+helm install lazyview deploy/helm/lazyview -n lazyview --set replicas=2 --set image.tag=0.2.0
 ```
 
 `instanceId` is a value on purpose: the pair shares it, because it names the MySQL named lock that
@@ -47,8 +47,7 @@ kubectl -n lazyview create secret generic lazyview-db \
   --from-literal=LAZYVIEW_HOST=db.example.com --from-literal=LAZYVIEW_PORT=3306 \
   --from-literal=LAZYVIEW_USER=lazyview --from-literal=LAZYVIEW_PASSWORD='change-me' \
   --from-literal=LAZYVIEW_DATABASE=app
-helm install lazyview deploy/helm/lazyview -n lazyview --set image.tag=edge   # edge until v0.2.0
-                                                                               # is tagged (below)
+helm install lazyview deploy/helm/lazyview -n lazyview --set image.tag=0.2.0
 kubectl -n lazyview get pods        # with 2 replicas, both READY 1/1: one active, one hot standby
 kubectl -n lazyview logs -l app.kubernetes.io/name=lazyview --prefix | grep -E 'standing by|took over|streaming'
 ```
@@ -72,11 +71,11 @@ namespace once, as above.
   install is the one `helm install` above. Advanced setup (three accounts): give it a Secret of its
   own with the setup account — `secret.setupSecret`
   ([server setup](server-setup.md#advanced-setup-recommended-for-production)).
-* `image` follows the chart's `appVersion` (`ghcr.io/kirmorozov/lazyview:0.1.0`); **until v0.2.0 is
-  published, install with `--set image.tag=edge`**: the 0.1.0 image has no `setup` command and the
-  `setup` initContainer runs the same image as the service. `edge` is built from every push to
-  `main` and may be unstable, so for production pin a release tag (`image.tag`),
-  an exact build (`sha-<commit>`) or a digest, and use `image.repository` for your own registry.
+* `image` follows the chart's `appVersion` unless `image.tag` is set. For the published 0.2.0 image,
+  install with `--set image.tag=0.2.0`; this makes the `setup` initContainer and the service use the
+  same release image. `edge` is built from every push to `main` and may be unstable, so for production
+  pin a release tag (`image.tag`), an exact build (`sha-<commit>`) or a digest, and use
+  `image.repository` for your own registry.
 * With `networkPolicy.enabled`, point `networkPolicy.allowFromNamespaces` at the namespace your
   Prometheus runs in (the default is the namespace labelled
   `kubernetes.io/metadata.name: monitoring`), or scraping stops.
@@ -125,7 +124,7 @@ extraVolumeMounts:
 kubectl -n lazyview create secret generic lazyview-files \
   --from-file=lazyview_password=./password.txt \
   --from-literal=lazyview_health_token="$(openssl rand -hex 24)"
-helm install lazyview deploy/helm/lazyview -n lazyview -f values-prod.yaml
+helm install lazyview deploy/helm/lazyview -n lazyview -f values-prod.yaml --set image.tag=0.2.0
 ```
 
 The kubelet itself writes Secret volume files, as uid 0 with group `fsGroup`; the container user
@@ -153,17 +152,17 @@ read at container start: after
   `Accept: application/json` returns JSON. `?require_all=1` applies the strict view check for a
   single request. `HEAD` works everywhere.
 * Booting means: connecting to the source (a connect to an unreachable host can take about 130 s),
-  checking lazyview's own tables (the `setup` initContainer has created them; the service's only DDL
-  there is the commit fence's `CREATE TABLE IF NOT EXISTS`, which it sends when commits are ordered
-  and that table is absent — a no-op once `setup` has run (`probe`, [`src/fence.rs`](../src/fence.rs))), and after taking
-  the lock loading definitions, resuming views and opening
+  checking lazyview's own tables (the `setup` initContainer has created them; the service may create
+  the commit fence when commits are ordered and it is absent, including when healing a dropped fence,
+  and uses temporary `_lv_probe_*` views for layout probes), and after taking the lock loading
+  definitions, resuming views and opening
   the first binlog stream. A standby boots again when it takes over, long after the startupProbe
   passed, so this budget lives in liveness rather than in the startupProbe. A startupProbe that
   waited for the database would restart pods during a database outage, which does not help.
 * `LAZYVIEW_LIVENESS_STALL_SECS` must be at least 30, and at least 2 × the heartbeat
   (`LAZYVIEW_HEARTBEAT_MS`) in seconds + 10 (an idle source only wakes the engine with binlog
-  heartbeats). An invalid probe setting is
-  logged as a warning naming the variable, and only that variable falls back to its default.
+  heartbeats). An invalid probe setting is logged as a warning naming the variable; that setting
+  falls back to its default or the required minimum, without changing the other settings.
 * Views in error do not affect readiness by default. A broken definition is not a fault of the
   pod, and an unready pod would only block rollouts and node drains. The error shows up in the
   `/readyz` body, in `lazyview_views_error` (alert on it) and in `_lazyview_state`.
@@ -218,12 +217,12 @@ read at container start: after
 * Strategy `RollingUpdate` with `maxSurge: 1, maxUnavailable: 0`. The new pod becomes Ready as a
   standby, then an old pod is terminated. If that pod was the active one, a standby takes over.
   Standby readiness proves that the image starts, the configuration parses, the source accepts the
-  credentials and the `setup` initContainer passed, so lazyview's own tables are there. Target DSNs
-  and connections, the `REPLICATION SLAVE` / `REPLICATION CLIENT` grants and the view definitions
-  are only checked after
-  a pod takes the lock. A release that breaks those still rolls out and fails on takeover; undo it
-  with `kubectl -n lazyview rollout undo deployment/lazyview`. `Recreate` also works, but it stops
-  everything first.
+  credentials and the `setup` initContainer passed, so lazyview's own tables are there. The setup
+  initContainer has already validated the definitions with its own account. Target connections, the
+  `REPLICATION SLAVE` / `REPLICATION CLIENT` grants and the service's view reads are only checked
+  after a pod takes the lock. A release that breaks those still rolls out and fails
+  on takeover; undo it with `kubectl -n lazyview rollout undo deployment/lazyview`. `Recreate` also
+  works, but it stops everything first.
 * A rollout replaces the active pod, and so does draining its node. A view build in progress (a
   first version, or a new version behind a live table) then starts over on the new active pod.
   Avoid rollouts and drains during long builds.
@@ -246,8 +245,9 @@ read at container start: after
 ## AWS Secrets Manager (opt-in)
 
 `LAZYVIEW_PASSWORD=aws-secret://prod/lazyview#password` reads the password from Secrets Manager
-with the default credential chain, so it is in neither the Secret nor the ConfigMap nor the
-environment. Two things are needed, both deliberate:
+with the default credential chain. The secret value is in neither the Secret nor the ConfigMap nor
+the environment; only the `aws-secret://` reference is stored there. Two things are needed, both
+deliberate:
 
 * an image built with the cargo feature: `cargo build --release --features aws-secrets` (the
   published image does not have it, and without it the reference fails at startup instead of being
@@ -267,9 +267,9 @@ environment. Two things are needed, both deliberate:
   The role needs `secretsmanager:GetSecretValue` on that one secret ARN and nothing else.
 
 The secret is fetched at startup, once per password reference; a rotation therefore needs
-`kubectl -n lazyview rollout restart deployment/lazyview`. No lazyview variable selects AWS
-credentials, so no `AWS_*` variable in the ConfigMap can point the pod at someone else's account
-beyond what the node identity already allows.
+`kubectl -n lazyview rollout restart deployment/lazyview`. No lazyview-specific variable selects AWS
+credentials; the SDK's default chain uses the standard AWS environment, EKS pod identity or instance
+profile, so those identity settings determine the account.
 
 ## OpenTelemetry
 
@@ -290,6 +290,7 @@ file CI checks. Turn it on with:
 
 ```sh
 helm install lazyview deploy/helm/lazyview \
+  --set image.tag=0.2.0 \
   --set otel.enabled=true \
   --set-file otel.config=deploy/helm/lazyview/files/otel-config.example.json
 ```
@@ -324,10 +325,13 @@ is consulted directly.
   row value: [configuration → OpenTelemetry](configuration.md#opentelemetry). Off (the default) costs
   nothing: no provider and no exporter exist in the process at all.
 * **OTLP/gRPC only** (4317 by default), and **in the clear**. A file that asks for `otlp_http` or
-  `otlp_http/json` is refused with one `WARN` and telemetry stays off rather than exporting over a
-  second HTTP stack; the file's TLS keys and its `compression` are refused the same way, and so is an
-  `https://` endpoint (no TLS is compiled into the exporter). So the pod dials a plaintext endpoint:
-  run a collector on the node or in the cluster and terminate TLS there.
+  `otlp_http/json`, a non-gRPC protocol, or the `certificate`, `client_key` or `client_certificate`
+  options is refused with one `WARN` and telemetry stays off rather than exporting over a second HTTP
+  stack. The published service build enables gRPC but not the exporter's TLS, `gzip-tonic` or
+  `zstd-tonic` features: an `https://` endpoint or `compression: gzip`/`zstd` fails exporter
+  construction, so telemetry stays off with a `WARN`. An unknown compression name is warned about
+  and exports uncompressed. Use a plaintext `http://` endpoint (or `insecure: true`) and terminate
+  TLS at the collector.
 * `service.instance.id` comes from the file — normally `attributes_list: ${OTEL_RESOURCE_ATTRIBUTES}`,
   which is where the operator puts the pod's own identity. lazyview does not put its
   `LAZYVIEW_INSTANCE_ID` on any span or resource: that variable names the saved position row, the
@@ -374,8 +378,10 @@ deployments are told apart. They fire when:
 * binlog reading keeps getting held by a building view's byte budget (`LazyviewBinlogReadingPaused`
   across two 30-minute windows; `LazyviewBinlogReadingStuck` at 2 h: a build that never gets
   applied holds the reader while `/livez` stays green);
-* a target stays past its lag budget for 30 minutes (`lazyview_lag_over_budget_total`;
-  `LazyviewTargetBehind`);
+* target lag-budget crossings are seen in a 30-minute window for 30 minutes
+  (`increase(lazyview_lag_over_budget_total[30m]) > 0`, `for: 30m`; `LazyviewTargetBehind`);
+* the applied position is more than 1,800 s old for 15 minutes while the stream is running and
+  `increase(lazyview_rows_seen_total[30m]) > 0` (`LazyviewPositionStandsStill`);
 * views exist but the per-view freshness series is gone for 15 minutes, which blinds every rule
   above (`LazyviewViewMetricAbsent`); an instance with no definitions at all publishes no per-view
   series and stays quiet;
@@ -390,7 +396,7 @@ default. Add the label, or set `serviceMonitorSelectorNilUsesHelmValues=false`.
 To render the objects (the Prometheus Operator CRDs must exist, or the install fails):
 
 ```sh
-helm install lazyview deploy/helm/lazyview -n lazyview --set prometheus.enabled=true
+helm install lazyview deploy/helm/lazyview -n lazyview --set image.tag=0.2.0 --set prometheus.enabled=true
 ```
 
 Validate changed manifests offline (`scripts/helm-render-check.sh` is the CI gate: `helm lint
