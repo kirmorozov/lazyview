@@ -749,6 +749,8 @@ impl Engine {
         // is the same loop as #853 seen through DDL instead of rows.
         if !todo.is_empty() {
             self.txn_view_seen = true;
+            // #1091: the save that first passes this DDL carries a set past it.
+            self.mark_past_ddl();
         }
         let mut swapped = Vec::new();
         for (id, freeze) in todo {

@@ -462,6 +462,131 @@ fn reg_same_reads_ddl_resumes_after_crash_during_another_views_rebuild() {
     });
 }
 
+/// #1091, case A: the saved position passes a same-reads DDL while the GTID set saved with it is
+/// older than the DDL. A restart's dump is anchored on that set, so it re-reads the DDL, into a plan
+/// read from the catalog after it, and the incremental view got a new version. The shape is the
+/// nightly soak's: a full-mode view that reads the same table is rebuilt by the DDL (by design), its
+/// stale table holds the save at that DDL, and the save that later passes it is held below the
+/// boundary by the same view's deferred change, so it carries a mark of the consumed set taken
+/// before the second DDL. The two DDLs leave `r_entities`' reads alone (an added index each); the
+/// full-mode view's swap waits behind a transaction that read its table (a metadata lock, the
+/// gate) until both are handled and the deferred row is written. Everything is waited for on the
+/// engine's own log, the saved position and the gate, never on a clock.
+#[test]
+fn reg_same_reads_ddl_resumes_after_crash_when_the_save_passed_it_on_an_older_set() {
+    scenario("reg_ddl_mark", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "r_entities",
+                Kind::Incremental,
+                "SELECT e.id, e.status, l.tag FROM entities e JOIN links l ON l.ref_id = e.id",
+            ),
+            ViewSpec::new(
+                "r_statuses",
+                Kind::Full,
+                // NOW() keeps it a full-mode view (DISTINCT alone is maintained incrementally).
+                "SELECT DISTINCT status FROM entities WHERE NOW() > '2000-01-01'",
+            ),
+        ];
+        let mut ddl: Vec<&str> = ENTITIES.to_vec();
+        ddl.extend([
+            "CREATE TABLE links (id INT PRIMARY KEY, ref_id INT NOT NULL, tag VARCHAR(10) NOT NULL)",
+            "INSERT INTO links VALUES (1, 10, 'a'), (2, 11, 'b'), (3, 12, 'a')",
+        ]);
+        // The refresh slot is far away, the position is saved as often as it moves, and the gated
+        // swap waits for the gate instead of giving up.
+        let ov = [
+            ("LAZYVIEW_FULL_REFRESH_MS", "600000"),
+            ("LAZYVIEW_POSITION_PERSIST_MS", "50"),
+            ("LAZYVIEW_SWAP_LOCK_WAIT_S", "600"),
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_ddl_mark", &ddl, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("ready: 2 view(s) live", t_ready())
+            .await?;
+        let log = eng.log_path.clone();
+        let said = |needle: &'static str, view: &'static str, n: usize| {
+            let log = log.clone();
+            move || {
+                let log = log.clone();
+                async move {
+                    let text = std::fs::read_to_string(&log).unwrap_or_default();
+                    let got = text
+                        .lines()
+                        .filter(|l| l.contains(needle) && l.contains(view))
+                        .count();
+                    Ok(got >= n)
+                }
+            }
+        };
+        let mut gate = db.conn().await?;
+        exec(&mut gate, "START TRANSACTION").await?;
+        exec(&mut gate, "SELECT COUNT(*) FROM r_statuses").await?;
+        let before = eng.snapshot();
+        exec(&mut c, "ALTER TABLE entities ADD INDEX x_grp (grp)").await?;
+        wait_until(
+            "the first DDL's same-reads decision",
+            t_ready(),
+            said("source schema changed; the ", "view=r_entities", 1),
+        )
+        .await?;
+        exec(&mut c, "ALTER TABLE links ADD INDEX x_tag (tag)").await?;
+        wait_until(
+            "the second DDL's same-reads decision",
+            t_ready(),
+            said("source schema changed; the ", "view=r_entities", 2),
+        )
+        .await?;
+        let past_ddl = server_position(&mut c).await?;
+        // Written while the gate holds the rebuild's swap: the rebuilt full-mode view owes this row
+        // to its refresh slot from the moment it is swapped in, so the first save that passes the
+        // DDLs is held below the boundary here (and not a save at the boundary itself).
+        exec(
+            &mut c,
+            "INSERT INTO entities (id, grp, status) VALUES (14, 4, 'held')",
+        )
+        .await?;
+        exec(&mut gate, "COMMIT").await?;
+        wait_until("a save past the second DDL", t_ready(), || {
+            let dsn = db.dsn.clone();
+            let past = past_ddl.clone();
+            async move {
+                let mut pc = connect(&dsn).await?;
+                Ok(recovery::saved_position_on(&mut pc)
+                    .await?
+                    .is_some_and(|saved| saved > past))
+            }
+        })
+        .await?;
+        let s = eng.stats_of(&db, "r_entities")?;
+        ensure!(
+            s.whole_view_refreshes == 0,
+            "the live DDLs rebuilt the view whose reads they left alone: {s:?}; {}",
+            fmt_snapshot(&eng.snapshot().since(&before))
+        );
+        eng.crash().await?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        eng.wait_log_line("ready: 2 view(s) live", t_ready())
+            .await?;
+        exec(
+            &mut c,
+            "INSERT INTO links (id, ref_id, tag) VALUES (4, 13, 'c')",
+        )
+        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the crash restart").await?;
+        let s = eng.stats_of(&db, "r_entities")?;
+        ensure!(
+            s.whole_view_refreshes == 0,
+            "the restart re-read a same-reads DDL the saved position had passed and gave the view \
+             a new version: {s:?}; {}",
+            fmt_snapshot(&eng.snapshot())
+        );
+        eng.stop().await
+    });
+}
+
 /// A source DDL that keeps every row and leaves what a view reads alone (an added index, an added
 /// column, columns moved) must not rebuild the views that read the table. The re-planned view
 /// reads the same columns, keys and SQL, so its plan is put in place with the new column
