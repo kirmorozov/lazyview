@@ -870,6 +870,83 @@ pub(super) fn owe_excluded_target(
     true
 }
 
+/// The lag entry of a maintained incremental target `t` that went down before it had one (#1051):
+/// without it the target would fall through to a whole-view Rejoin. Nothing when it has one.
+///
+/// The entry holds NO key set of its own (guard R3 on #1086). The live buffer it is owed has not
+/// been written to any target yet, and from now on the entry keeps `t` out of the live rounds
+/// (`live_begin`'s `hard` list), so the round that writes that buffer hands its sets to this entry
+/// by reference: one shared [`Fed`] for every target that is down ([`hand_kept_keys`], #910). A
+/// whole-view seed (`all`) holds no key set either ([`Lag::owe_whole_view`]'s rule), and a version
+/// that replaces this one turns the entry into a whole-view debt (`build::still_owed`).
+/// A retry that comes due before that round carries nothing, and `lag_end`'s #214 rule keeps a
+/// target with `failures` above zero behind instead of readmitting it on an empty claim.
+///
+/// The buffer is read only for what kind of debt it is: owed nothing, known units, a whole view a
+/// cursor can sweep (`bounded_all`), or a debt that is neither (`unknown`), which waits for an
+/// explicit definition/schema change or operator rebuild with its floor (`since`) held.
+///
+/// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
+/// one target, or the lag retry that reports it down), never per binlog event and never per
+/// refresh: one lookup and one insert in `lag` (keyed by the view's targets), the O(1) plan and
+/// layout checks of [`crate::engine::sweep::whole_read_reason`], and one O(1) `is_empty` per entry
+/// of the buffer's plan-sized vectors: `images` (one per alias), `derive` (one per derivation
+/// site) and `partial` (one per partial set). No key of the buffer is read or copied; what is
+/// allocated is the target's name and the floor's copy, whatever the buffer holds.
+pub(super) fn seed_down_target(
+    l: &mut Version,
+    t: &str,
+    failures: u32,
+    retry_at: Instant,
+    now: Instant,
+    boundary: &Position,
+) {
+    if l.lag.contains_key(t) {
+        return;
+    }
+    let sweepable = crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
+    let d = &l.dirty;
+    // Changes the buffer holds that are not yet unit keys: images to look up, rows to derive,
+    // cascade marks and holds, names still pending.
+    let unresolved = !(d.images.iter().all(KeySet::is_empty)
+        && d.derive.iter().all(KeySet::is_empty)
+        && d.marks.is_empty()
+        && d.holds.is_empty()
+        && d.name_pending.is_empty());
+    let units = !(d.units.is_empty() && d.partial.iter().all(UnitSet::is_empty));
+    let empty = !units && !unresolved && !d.all && !d.rebuild;
+    let traceable = !empty && !unresolved && !d.all && !d.rebuild;
+    let bounded_all = d.all && !d.rebuild && sweepable;
+    let unknown = d.rebuild || (!traceable && !bounded_all);
+    let whole = !empty && (d.rebuild || d.all || !traceable);
+    let since = l.since.clone().unwrap_or_else(|| boundary.clone());
+    l.lag.insert(
+        t.to_string(),
+        Lag {
+            units: UnitSet::default(),
+            partial: Vec::new(),
+            all: whole,
+            since,
+            failures,
+            lock_waits: 0,
+            retry_at,
+            down: true,
+            held_since: now,
+            last_try: false,
+            shed: false,
+            keys_shed: false,
+            posted: UnitSet::default(),
+            posted_partial: Vec::new(),
+            posted_all: whole,
+            posted_all_bounded: bounded_all,
+            unknown,
+            fed: Default::default(),
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
+        },
+    );
+}
+
 /// A UNION retry's claim ([`Engine::lag_due`]): at most `chunk` keyed entries of each owed branch
 /// go into `root` (the refresh's buffer), and a copy of each is returned as the snapshot the fold
 /// subtracts ([`Engine::lag_subtract_branches`]). The original debt stays in `g`, so later keys
@@ -6375,6 +6452,83 @@ pub(super) mod tests {
                 "{size} units"
             );
         }
+    }
+
+    /// #1051, guard R3 on #1086: a maintained incremental target that goes down before it has a lag
+    /// entry is seeded with NO copy of the live buffer ([`seed_down_target`]), and the round that
+    /// writes the buffer hands it to every down target by reference ([`hand_kept_keys`], #910). One
+    /// and three down targets at 1 000 and 100 000 pending unit keys, counted with the allocator and
+    /// the unit-copy counter:
+    ///
+    /// * the seed allocates the same at both buffer sizes, and the two extra down targets add the
+    ///   same constant (their names and floors) at both sizes, far below one copy of the buffer;
+    /// * the hand-off copies no key and allocates the same at both sizes: the buffer's sets move
+    ///   into one shared `Fed`, and each down target takes a reference;
+    /// * every down target is owed every key of the buffer, as known units and not the whole view.
+    #[test]
+    pub(crate) fn a_down_target_is_seeded_without_a_copy_of_the_live_buffer() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let at = pos("binlog.000003", 42);
+        // ((seed allocations, seed bytes), (hand-off allocations, hand-off bytes), keys copied).
+        let run = |size: usize, down: usize| {
+            let mut l = live(&p, false, Some(at.clone()));
+            for i in 0..size as i64 {
+                l.dirty.insert_unit_int(i);
+            }
+            let names: Vec<String> = (0..down).map(|d| format!("t{d}")).collect();
+            let now = Instant::now();
+            let ((), seed_allocs, seed_bytes) = crate::alloc_measure::count_bytes(|| {
+                for t in &names {
+                    seed_down_target(&mut l, t, 1, now, now, &at);
+                }
+            });
+            for t in &names {
+                let g = &l.lag[t];
+                assert!(g.down && !g.all && !g.unknown, "{t}: owed known units");
+                assert_eq!((g.failures, &g.since), (1, &at), "{t}");
+                assert_eq!(g.owed_len(), 0, "{t}: the seed holds no key");
+            }
+            // The round that writes the buffer, with the down targets left out of it.
+            let mut dirty = l.dirty.take();
+            let mut r = Refreshed {
+                units: std::mem::take(&mut dirty.units),
+                partial: std::mem::take(&mut dirty.partial),
+                ..Default::default()
+            };
+            crate::metrics::work::take_unit_copies();
+            let (over, hand_allocs, hand_bytes) = crate::alloc_measure::count_bytes(|| {
+                hand_kept_keys(&mut l, &mut r, &names, usize::MAX)
+            });
+            assert!(over.is_empty());
+            let copied = crate::metrics::work::take_unit_copies();
+            for t in &names {
+                assert_eq!(l.lag[t].owed_len(), size, "{t}: owed every key of the buffer");
+            }
+            println!(
+                "seed_down_target: {size} pending keys, {down} down targets: seed {seed_allocs} \
+                 allocations / {seed_bytes} B, hand-off {hand_allocs} allocations / \
+                 {hand_bytes} B, {copied} keys copied"
+            );
+            ((seed_allocs, seed_bytes), (hand_allocs, hand_bytes), copied)
+        };
+        let small = [run(1_000, 1), run(1_000, 3)];
+        let large = [run(100_000, 1), run(100_000, 3)];
+        assert_eq!(small, large, "nothing grows with the pending keys");
+        let [(seed_one, hand_one, _), (seed_three, hand_three, _)] = large;
+        assert_eq!(large.map(|(_, _, copied)| copied), [0, 0], "no key copied");
+        // One copy of the large buffer's keys, the least a per-target copy would have cost.
+        let copy = 100_000 * INT_KEY_BYTES;
+        let per_target = (seed_three.1 - seed_one.1) / 2;
+        assert!(
+            per_target * 1_000 < copy && seed_three.1 * 10 < copy,
+            "a down target's seed is its name and floor, not the buffer: {per_target} B each, \
+             {} B for three",
+            seed_three.1
+        );
+        assert!(
+            (hand_three.1 - hand_one.1) * 1_000 < copy,
+            "a down target takes a reference to the round's sets: {hand_one:?} -> {hand_three:?}"
+        );
     }
 
     /// #910, guard R3: what a behind target holds of refreshes it was handed by reference is counted

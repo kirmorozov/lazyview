@@ -6,7 +6,8 @@ use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
-    kept_after_no_target_round, lower_since, owe_excluded_target, since_after_round, stale_from,
+    kept_after_no_target_round, lower_since, owe_excluded_target, seed_down_target,
+    since_after_round, stale_from,
 };
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::{self, SweepRound};
@@ -295,6 +296,12 @@ impl Engine {
 
     /// The view could not be built or kept on target `t`: state `error` there, retried with
     /// backoff by a partial build while the other targets stay maintained.
+    ///
+    /// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
+    /// `t`, or the lag retry that reports it down), never per binlog event and never per refresh:
+    /// one scan of the live version's `targets` (O(targets of the view), fixed by its definition),
+    /// lookups in the `down` and `lag` maps (keyed by those targets), [`seed_down_target`]'s
+    /// plan-sized checks with no key read or copied, and the state row's write.
     pub(super) async fn target_down(
         &mut self,
         i: usize,
@@ -322,65 +329,11 @@ impl Engine {
         let (failures, retry_at) = (d.failures, d.retry_at);
 
         // A previously maintained incremental target must not fall through to Rejoin when its
-        // build failed before a Lag entry existed. Seed that entry from the live buffer. Known
-        // units use the ordinary retry path. A whole-view debt is bounded when the plan has unit
-        // cursors; an empty, non-traceable or unbounded buffer is an explicit unknown-lag wait,
-        // with its floor retained rather than a silent whole-view rebuild.
+        // build failed before a Lag entry existed: it gets one, with no copy of the live buffer
+        // (`seed_down_target`, which says how the buffer still reaches it and what it costs).
         if maintained && plan.is_some_and(|p| p.is_incremental()) {
             if let Some(l) = s.live.as_mut() {
-                if !l.lag.contains_key(t) {
-                    let sweepable =
-                        crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
-                    let dirty = &l.dirty;
-                    let empty = dirty.units.is_empty()
-                        && dirty.partial.iter().all(UnitSet::is_empty)
-                        && dirty.images.iter().all(|keys| keys.is_empty())
-                        && dirty.derive.iter().all(|keys| keys.is_empty())
-                        && dirty.marks.is_empty()
-                        && dirty.holds.is_empty()
-                        && dirty.name_pending.is_empty()
-                        && !dirty.all
-                        && !dirty.rebuild;
-                    let traceable = !empty
-                        && !dirty.rebuild
-                        && !dirty.all
-                        && dirty.images.iter().all(|keys| keys.is_empty())
-                        && dirty.derive.iter().all(|keys| keys.is_empty())
-                        && dirty.marks.is_empty()
-                        && dirty.holds.is_empty()
-                        && dirty.name_pending.is_empty();
-                    let bounded_all = dirty.all && !dirty.rebuild && sweepable;
-                    let unknown = dirty.rebuild || (!traceable && !bounded_all);
-                    let whole = !empty && (dirty.rebuild || dirty.all || !traceable);
-                    let since = l.since.clone().unwrap_or_else(|| boundary.clone());
-                    let units = dirty.units.clone();
-                    let partial = dirty.partial.clone();
-                    l.lag.insert(
-                        t.to_string(),
-                        Lag {
-                            units,
-                            partial,
-                            all: whole,
-                            since,
-                            failures,
-                            lock_waits: 0,
-                            retry_at,
-                            down: true,
-                            held_since: now,
-                            last_try: false,
-                            shed: false,
-                            keys_shed: false,
-                            posted: UnitSet::default(),
-                            posted_partial: Vec::new(),
-                            posted_all: whole,
-                            posted_all_bounded: bounded_all,
-                            unknown,
-                            fed: Default::default(),
-                            branch_dirty: BTreeMap::new(),
-                            branch_posted: BTreeMap::new(),
-                        },
-                    );
-                }
+                seed_down_target(l, t, failures, retry_at, now, &boundary);
             }
         }
         let unknown_lag = s
@@ -1317,7 +1270,9 @@ impl Engine {
                     l.dirty.merge_branch_buffers(&mut dirty);
                 }
                 self.note_refresh(i, &name, r, &lagging, floor, &targets);
-                let unknown_lag = self.slots[i].has_unknown_lag();
+                // Asked only by a round that carries a rebuild: O(targets of the view), see
+                // `Slot::has_unknown_lag`.
+                let unknown_lag = dirty.rebuild && self.slots[i].has_unknown_lag();
                 let s = &mut self.slots[i];
                 let Some(l) = s.live.as_mut() else {
                     return;

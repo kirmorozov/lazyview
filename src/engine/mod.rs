@@ -2387,6 +2387,13 @@ struct PendingRefresh {
 impl Slot {
     /// Whether an incremental target is waiting for an explicit definition, schema or operator
     /// path because its whole-view lag debt is unknown. The lag entry keeps the replay floor.
+    ///
+    /// Cost (guard R3): one flag read per lag entry. The lag map is keyed by targets of the view
+    /// (every entry is made for a target a round, build or retry of the view wrote or left out,
+    /// and `build::still_owed` keeps only those the definition still lists), so this is
+    /// O(targets of the view), fixed by its definition, never by rows or pending keys. Its one
+    /// caller, `live_end` (src/engine/refresh.rs), asks it only after a successful round that
+    /// carries a rebuild: never per binlog event, and not on the rounds that carry none.
     fn has_unknown_lag(&self) -> bool {
         self.live
             .as_ref()
