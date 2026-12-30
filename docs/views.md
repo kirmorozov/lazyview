@@ -577,8 +577,9 @@ plan's cascade route. The derivation needs a traceable
 route — directly through the view's unit or join, through a traced/derived route, or through the
 cascade cache when the child has a primary or `NOT NULL` unique key and the foreign key is compared
 by equality — and the parent image must be `FULL` with every column that route reads. An untraced
-route is rebuilt; a cache-budget gap instead uses the bounded name read or whole-view refresh
-described below. An `EXISTS` child not correlated on the foreign key can make the view full. Thus
+route uses the cascade cache when it can keep the child; a cache-budget gap instead uses the
+bounded name read or the in-place refresh described below. An `EXISTS`
+child not correlated on the foreign key can make the view full. Thus
 the view rows are maintained without waiting for a child row event,
 only under those route and image conditions.
 
