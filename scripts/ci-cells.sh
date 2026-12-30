@@ -929,7 +929,7 @@ pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
 pgsrc_meta_twin     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence pg
 pgsrc_meta_twin     pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres pg
 binlog_stream       *                                               cells cluster
-failover_source     failover_purged_past_stops                    none
+failover_source     failover_purged_past_stops                    own
 failover_source     failover_async_                    cluster
 failover_source     failover_endpoint_                    cluster
 failover_source     failover_galera_                    cluster
@@ -993,14 +993,14 @@ LTS="mysql97:33097 percona97:33197 mariadb123:33123"
 SUPOFF="mariadb1011:33111"
 CHAOS2="mysql84:33084 mariadb1011:33111"
 SOAK_FLAVORS="mysql84 mariadb1011"   # soak-pr and soak-smoke matrices (checked against ci.yml)
-UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc multi e2e cluster full"
+UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc multi e2e cluster full own"
 
 # ci.yml job ids per unit: the jobs that run a leg's tests (checked against ci.yml's invocations).
 # `lint` is one of base's jobs because it runs a filtered lib test of its own (the copy-set guard
 # under the embedder's serde_json features, #315); unit tests and the feature builds are the others.
 unit_job_ids() {
   case $1 in
-    base) echo "unit features nodefault lint golden-plans";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
+    base) echo "unit features nodefault lint golden-plans";; cells|chaos|chaos2|lts|groups|supoff|own) echo integration;;
     multi) echo integration-multi;; pg) echo integration-pg;; pgall) echo "integration-pg integration-pg-multi";;
     pgsrc) echo integration-pgsrc;; soak) echo soak-pr;; soak30) echo soak-smoke;;
     cluster) echo "failover-async galera114 pxc84 gr84 gr84-mp galera114-rsu";; *) echo "";;
@@ -1730,7 +1730,7 @@ self_test() {
       case $own in *" full "*) hit=true;; esac
       for x in $lu; do case $own in *" $x "*) hit=true;; esac; [ "$x" = pg ] && case $own in *" pgall "*) hit=true;; esac; done
       [ "$hit" = true ] || err "tests/$s.rs runs in [$lu] (its legs) but its own rule selects [$own]: a change to the suite would not run it there"
-    done < <( { legs | awk -v b="$s" '$1 == b && $2 != "*" && $3 != "none" && $3 != "child" { $1 = ""; $2 = ""; sub(/^  /, ""); print }'; star_units "$s"; } )
+    done < <( { legs | awk -v b="$s" '$1 == b && $2 != "*" && $3 != "none" && $3 != "child" && $3 != "own" { $1 = ""; $2 = ""; sub(/^  /, ""); print }'; star_units "$s"; } )
   done
   # 3. the two workflow files run exactly the binaries the legs say, in the jobs of their units
   local inv; inv=$(invocations | awk -F'\t' '{ print $1, $2 }' | sort -u)
@@ -1740,6 +1740,8 @@ self_test() {
     done < <(legs | awk -v b="$b" '$1 == b && $2 != "*" { $1 = ""; $2 = ""; print }'; star_units "$b")
     [ "$ok" = true ] || err "the workflow job '$j' runs binary '$b', but no leg of '$b' names a unit of that job: add it to LEGS (and the suite's path rule)"
   done <<<"$inv"
+  legs | awk '$1 == "failover_source" && $2 == "failover_purged_past_stops" && $3 == "own" { ok=1 } END { exit ok ? 0 : 1 }' \
+    || err "failover_purged_past_stops must be the integration own leg; none hides the shard-D purge run from the manifest audit"
   # 3a. a step whose commands live in a SCRIPT is still read as that step. A run: block that contains
   #     an interpolation is one GitHub expression with a length cap, so the big step bodies moved out
   #     to scripts/ and the workflow kept a short run: line -- scripts/ci-shard-d.sh is the integration

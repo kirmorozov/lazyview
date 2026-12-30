@@ -2800,10 +2800,10 @@ jobs:
         # scope from that file.
         run: scripts/ci-shard-d.sh
       # Its own step, one flavor at a time: a live GTID dump connection pins the binlogs of a
-      # MariaDB server, so that server must hold no other engine while the scenario purges. The
-      # cells' catch-all skips the test (the `none` leg of failover_source in scripts/ci-cells.sh).
+      # MariaDB server, so that server must hold no other engine while the scenario purges.
+      # Shard D only, from the artifact; the catch-all skips the test (the `own` leg).
       - name: failover suite, the purge leg (binlogs purged while the engine was down)
-        if: steps.servers-up.outcome == 'success' && matrix.run != 'chaos' && matrix.run != 'excl'
+        if: steps.servers-up.outcome == 'success' && matrix.run == 'd'
         timeout-minutes: 15
         env:
           LAZYVIEW_TEST_PURGE_BINLOGS: "1"
@@ -2815,8 +2815,7 @@ jobs:
           for s in $SERVERS; do
             f=${s%%:*}; p=${s##*:}
             LAZYVIEW_TEST_DSNS="$f=mysql://lv:lv@127.0.0.1:$p/lvtest" \
-              cargo test --locked --test failover_source -- --test-threads=1 --color never \
-              failover_purged_past_stops 2>&1 | tee "failover-purged-$f.log" "$LV_TEST_LOGS/failover-purged-$f.log"
+              scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv failover_source -- --test-threads=1 --color never --exact failover_purged_past_stops 2>&1 | tee "failover-purged-$f.log" "$LV_TEST_LOGS/failover-purged-$f.log"
             grep -q "^test failover_purged_past_stops \.\.\. ok$" "failover-purged-$f.log" \
               || { echo "::error::failover_purged_past_stops did not run and pass on $f"; exit 1; }
           done
