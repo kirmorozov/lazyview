@@ -1257,7 +1257,7 @@ async fn hop_chunk<R: Reads + ?Sized>(
     chunk: &[Key],
     units: &mut UnitSet,
 ) -> Result<()> {
-    let (sql, params) = crate::exec::Dedup::hop_sql(hop, chunk);
+    let (sql, params) = crate::exec::Dedup::hop_sql(hop, chunk)?;
     let parser = crate::exec::HopStatement::row_parser(chunk, hop.partner.len());
     let mut fill = answers.fill(alias, chunk);
     let result = r
