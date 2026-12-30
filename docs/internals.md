@@ -1,32 +1,32 @@
 # How it works
 
-* **Units.** Each definition is parsed (MySQL dialect) into its source tables, joins, filters and
-  grouping. It gets a *unit*: the key of a group of materialized rows. That is the first table's
-  primary key (or a key reduced from it) for select/join views, the GROUP BY key for aggregates,
-  the PARTITION BY key for window functions, and a single unit for aggregates without GROUP BY
-  and top-N views (see
+* **Units.** Each definition is parsed on the source family's profile
+  (`analyze::parse_definition_in`) into its source tables, joins, filters and grouping. The ordinary
+  source is MySQL; the development PostgreSQL-source path uses its own profile. It gets a *unit*:
+  the key of a group of materialized rows. That is the first table's primary key (or a key reduced
+  from it) for select/join views, the GROUP BY key for aggregates, the PARTITION BY key for window
+  functions, and a single unit for aggregates without GROUP BY and top-N views (see
   [incremental or full](views.md#incremental-or-full)).
-  The `SELECT` the plan renders is MySQL text today: `analyze::parse` reads definitions on the
-  MySQL profile, and `analyze::vocab::quote_ident` quotes with backticks the names the analyzer
-  synthesizes itself — the hidden `_lv_u<i>` unit columns of every incremental view, a join plan's
-  lineage columns. A dialect that has to *run* that text therefore converts the quoting it is
-  handed: `dialect::postgres::source_select` (the build read of a PostgreSQL source, #57) scans
-  the plan on the MySQL tokenizer and answers a backtick-quoted name with this family's double
-  quotes, so the read the build runs is PostgreSQL text end to end — and since to that tokenizer a
-  double-quoted token is a string, the read keeps its own rule for what counts as a name: it
-  copies each expression as the plan wrote it and takes only the label from the token. An alias
-  the plan wrote unquoted is folded by the server like any unquoted name (`AS Next` labels the
-  column `next`), which is what makes a read's labels the layout's labels rather than the
-  definition's spelling. What the read cannot render it refuses, with the reason, rather than
-  answering the plan's own text: that text is the other family's quoting, and a read that quietly
-  shipped it would die on the server with a syntax error far from the plan that caused it
-  (`tests/pgsrc_source_select.rs` runs both texts and proves both answers). The engine's own call
-  site, `crate::mv`'s `Layout::source_sql`, returns the layout's finished statement; the family
-  branch is `Layout::source_sql_family`, used by the pgsrc build read.
+  The plan renderer still synthesizes MySQL-style quoted names: `analyze::vocab::quote_ident`
+  quotes with backticks the names the analyzer synthesizes itself — the hidden `_lv_u<i>` unit
+  columns of every incremental view, a join plan's lineage columns. A dialect that has to *run* that
+  text therefore converts the quoting it is handed: `dialect::postgres::source_select` and its
+  labeled build-read form `source_select_labeled` (#57) scan the plan on the MySQL tokenizer and
+  answer a backtick-quoted name with this family's double quotes, so the read the build runs is
+  PostgreSQL text end to end. They copy each expression as the plan wrote it and refuse what they
+  cannot render, rather than answering the plan's own text: that text is the other family's quoting,
+  and a read that quietly shipped it would die on the server with a syntax error far from the plan
+  that caused it (`tests/pgsrc_source_select.rs` runs both texts and proves both answers). The
+  labeled form takes output labels from the layout and quotes them, and the read maps cells by
+  position; an unquoted alias folded by the server therefore cannot change the layout's labels. The
+  engine's own call site, `crate::mv`'s `Layout::source_sql`, returns the layout's finished
+  statement; the family branch is `Layout::source_sql_family`, which calls the labeled form for the
+  pgsrc build read.
 * **One binlog read, fanned out.** Each binlog row is decoded once and routed to every view that
   reads the table. Updates that touch no column a view uses are dropped. A row maps to its units
   straight from the row image when the unit is reachable through equalities
-  (`i.order_id = o.id`). Otherwise one `SELECT DISTINCT` lookup per batch finds them.
+  (`left_table.parent_id = right_table.id`). Otherwise one `SELECT DISTINCT` lookup per batch finds
+  them.
 * **One pair of row images, both families.** A pgoutput `Insert`, `Update` or `Delete` decodes to the
   same pair of `datum::RowImage` values (`before`, `after`) that a MySQL-family rows event is read as,
   and the engine feeds a view through one code path for both (`FeedRow`,
@@ -34,8 +34,9 @@
   `TABLE_MAP`'s table id does, and the layout the images are read by comes from the relation's owner —
   the counterpart of the map a rows event resolves through `Engine::rows_image`
   ([`src/pgsrc/stream.rs`](../src/pgsrc/stream.rs),
-  [`src/engine/stream.rs`](../src/engine/stream.rs), PR #750 of #57). None of it runs for an operator
-  yet: a `postgres://` source DSN is refused at startup until #57 lands the rest
+  [`src/engine/stream.rs`](../src/engine/stream.rs), PR #750 of #57). The row-image path is
+  implemented, but the PostgreSQL source itself is in development: a normal `postgres://` source
+  DSN is refused at startup. PostgreSQL targets are supported separately
   ([server setup](server-setup.md#supported-servers)).
 * **Short row images are never applied.** Row values carry no column ids: only the event's
   present-column bitmap says which columns are there, so a column left out *below* a column a feed
@@ -56,8 +57,10 @@
   version whose rows go to the de-duplication core's consumer always takes the whole-view refresh,
   because that consumer is host-neutral shared code (`src/dedup/**`, reached only through its
   target-action hooks) that sees rows as `RowImage` values and cannot tell a compacted image from a
-  full one. Columns
-  above the prefix are don't-care, which is what keeps an image that leaves a trailing VIRTUAL
+  full one. UNION routes use their branch-local safe answer rather than guessing a unit, and an
+  image side that exactly matches a layout this release does not write is refused separately by
+  `event_refused` (`src/engine/stream.rs`). Columns above the prefix are don't-care, which is what
+  keeps an image that leaves a trailing VIRTUAL
   generated column out legal rather than short (the VIRTUAL-column row images of
   [server setup](server-setup.md#caveats-per-line), issue #7).
 * **Lineage, not the current state, for old rows.** The current state of the sources can be
@@ -70,17 +73,20 @@
   combination of them is looked up with their images, and each flush's images are remembered
   until the binlog has been read past the server position taken right after its lookups: every
   change those lookups could see is combined with them before they are dropped
-  (`src/lookback.rs` has the argument). Too many remembered images rebuild that view online.
+  (`src/lookback.rs` has the argument). The lookups run one after another; however many images are
+  remembered, they pin the saved position until their window closes rather than causing a rebuild.
 * **Visibility fence.** Binlog events arrive before their transaction is visible. Before reading
-  the sources lazyview waits for it: `WAIT_FOR_EXECUTED_GTID_SET` (MySQL / Percona with GTIDs),
-  or the binlog position of a consistent snapshot (MariaDB, Percona), or else (Oracle MySQL
-  without GTIDs) one commit of its own to `_lazyview_fence`: with `binlog_order_commits=ON` the
-  server commits in binlog order, so when it returns every transaction read is visible. Only
-  with `binlog_order_commits=OFF` (warned) `LAZYVIEW_VISIBILITY_DELAY_MS`.
+  the sources lazyview waits for it: `WAIT_FOR_EXECUTED_GTID_SET` on MySQL / Percona with GTIDs,
+  or, where the flavor reports a committed consistent-snapshot watermark (MariaDB), that position.
+  Otherwise it uses one commit of its own to `_lazyview_fence`: with `binlog_order_commits=ON` the
+  server commits in binlog order, so when it returns every transaction read is visible. If that
+  cannot prove visibility, `LAZYVIEW_VISIBILITY_DELAY_MS` is the fallback; `OFF` is warned. The
+  development PostgreSQL-source path instead checks `pg_current_snapshot()` in
+  `src/pgsrc/fence.rs` and does not use the MySQL delay fallback.
 * **De-duplication.** Unit keys are buffered for `LAZYVIEW_BATCH_WINDOW_MS` (200 ms), single-column
   integer keys in an IntSet (a foldhash hash set of ids; the Cargo feature `roaring` switches it
-  to a roaring bitmap for dense id ranges) and others in foldhash hash sets. 30 writes to order 42
-  across `orders`, `order_items` and `payments` become one refresh of unit 42.
+  to a roaring bitmap for dense id ranges) and others in foldhash hash sets. Thirty writes to one
+  key across three tables become one refresh of that key.
 * **Non-blocking reads, diff writes.** Sources are read only with plain, non-locking `SELECT`s
   (READ COMMITTED), never with `INSERT … SELECT`. Fresh rows are compared with the materialized
   rows of each unit, and only the units that changed are written, per chunk of units and target:
@@ -105,35 +111,39 @@
   lazyview does not have the index's order — text beyond Latin-1, which it weighs by its folded
   code point after all ASCII; a case-sensitive collation outside the UCA, which it weighs by code
   point; a PostgreSQL target's text, whose collation is the database's and unknown to lazyview —
-  two keys can still cross there; the statement retry absorbs the crossing on either family — 1213
-  on a MySQL target, and on a PostgreSQL target the server's own deadlock (40P01) or serialization
-  failure (40001), the two codes `pg_transient` ([`src/supervisor.rs`](../src/supervisor.rs)) adds
-  beside the lost backends of the same family (#772) — so the write converges one retry later either
-  way (the lock-conflict `WARN` of [operations](operations.md)). A `lock_not_available` (55P03) is
-  not one of them: the server chose no victim there, it refused the write at its lock bound, and
-  #763 keeps that as contention — the lag's `lock_waits`, with the state row left at `building`, not
-  the statement retry. What repeats it is pinned twice:
+  two keys can still cross there; those answered conflicts are eligible for the statement retry on
+  either family. MySQL 1205/1213 and PostgreSQL 40P01/40001/55P03 are answered lock conflicts
+  (`lock_conflict`, [`src/supervisor.rs`](../src/supervisor.rs)). The retry keeps the same connection
+  and its permit rather than taking the zombie fence; a retry that wins logs the INFO line and
+  increments `lock_conflicts_retried`, while a write that exhausts its retries uses the failed-write
+  WARN. A `lock_not_available` (55P03) rides the same retry: it is a lock-wait answer at the write
+  session's bound, not a lost connection. If the retry cannot clear it, #763 keeps that as
+  contention — the lag's `lock_waits`, rather than a target-down failure. The PostgreSQL
+  deadlock/serialization cases are pinned twice:
   `a_pg_write_answered_40p01_or_40001_is_retried_like_mysql_1213`, in the module's own tests (a real
-  driver error per SQLSTATE, the classification and one spent try of `Policy::STATEMENTS`), and
-  `targets_pg_write_deadlock_is_retried` ([`tests/targets.rs`](../tests/targets.rs)), which arranges a
-  deadlock between its own session and the engine's write backend on a PostgreSQL target, judges it by
-  `supervisor_retries` — the counter only `next_try` moves — and then compares the whole view with the
-  source. The resume position
+  driver error per SQLSTATE, including 55P03, the classification and one spent try of
+  `Policy::STATEMENTS`), and `targets_pg_write_deadlock_is_retried`
+  ([`tests/targets.rs`](../tests/targets.rs)), which arranges a deadlock between its own session and
+  the engine's write backend on a PostgreSQL target, judges it by `supervisor_retries` — the counter
+  only `next_try` moves — and then compares the whole view with the source. The resume position
   is saved only after a whole chunk succeeded, so a chunk cut in half by a crash is safe: the
   replay re-reads the table and writes exactly what is still missing.
 * **Upserts by row key.** Most view tables have a unique row key: the unit (the PRIMARY KEY, or
   the unique index `_lv_row` when the unit can be NULL or is hidden) for grouped and single-table
   views, the unit plus the lineage columns (`_lv_row`) for select/join views whose other tables
   all carry their primary key as lineage. In a changed unit only the rows that differ are
-  written: changed and new rows go in as multi-row `INSERT … ON DUPLICATE KEY UPDATE` (with a row
-  alias on MySQL and Percona, `VALUES()` on MariaDB), and only then are the rows that vanished
+  written: changed and new rows go in as multi-row upserts — `INSERT … ON DUPLICATE KEY UPDATE` on
+  MySQL-family targets (row alias on MySQL and Percona, `VALUES()` on MariaDB) and
+  `INSERT … ON CONFLICT (<row key>) DO UPDATE` on PostgreSQL (`PgConn::write_tx`,
+  [`src/target/postgres.rs`](../src/target/postgres.rs)) — and only then are the rows that vanished
   deleted by key (batched `IN` lists and `BETWEEN` ranges), so a unit never stands empty mid-write
   and a replay from the saved position still finds it. A key the server deems equal but that
   differs in bytes (case, trailing spaces) is handled by that upsert, which fires on the row the
   table holds and rewrites its stored key to the new spelling. A key with a NULL never conflicts in
   a unique index, so such rows are deleted and inserted again. Views without a row key (a table
-  joined straight on the unit, such as `orders JOIN order_items ON i.order_id = o.id`, one
-  without a primary key, unit columns that can only be indexed by a prefix) are written as a
+  joined straight on the unit, such as `left_table JOIN right_table ON left_table.parent_id =
+  right_table.id`, one without a primary key, unit columns that can only be indexed by a prefix) are
+  written as a
   multiset: the new copies of each row value go in first, then the surplus old copies are deleted
   one per copy by their exact values — again, a unit is never absent in between. Statements are
   bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
@@ -171,7 +181,8 @@
   while a build seeds, the changes are logged and replayed in binlog order when the seed is
   installed. A parent delete or key update takes the rows kept under the old key and replays
   them as the deletes, or foreign-key updates, the storage engine made, through every route of
-  the child table; routes that cannot be mapped keep the online rebuild. After a restart, a
+  the child table; routes that cannot be mapped at all keep the online rebuild, while a mapped
+  route refused only by the byte budget uses the bounded repair described below. After a restart, a
   parent change whose event was logged before the seed may miss the child changes in between:
   it is counted (`cascade_gaps`) and warned about at most once a minute, with no recovery — the
   rows heal on their next change. Cost: per binlog event, one check of the cascade routes plus,
@@ -200,8 +211,9 @@
   since the previous rebuild started, so a change shows up after at most about one interval plus
   one build.
 * **Online changes.** New or changed definitions, renames, and an `ALTER`, `TRUNCATE` or `RENAME`
-  of a source table all build a new table next to the live one. The new table then replaces the
-  old one with an atomic `RENAME TABLE`. Readers never see a missing or half-built table.
+  of a source table all build a new table next to the live one. The new table then replaces the old
+  one with an atomic swap (`RENAME TABLE` on MySQL-family targets and the transactional rename on
+  PostgreSQL). Readers never see a missing or half-built table.
 * **The catch-up after a build.** Between a build and its swap sit the changes the version's buffer
   collected while the build read the source; they are applied to the shadow table before that table
   goes live, and the apply is a task of its own (`catchup::buffered_task`, `src/engine/catchup.rs`)
@@ -217,9 +229,10 @@
   `BufferedCtx::current_position`, `src/engine/catchup.rs`) — runs under the one liveness rule:
   while the source answers a connect of its own every `LAZYVIEW_TARGET_TIMEOUT_MS`. A silence ends
   the run with a timeout, and its report takes the existing arm of a failed catch-up
-  (`finish_next`, `src/engine/build.rs`): a timeout is not `is_transient`, so it heals none of the
-  engine's own connections, the buffer is merged back and the version rebuilds on the replan
-  backoff — no second retry policy (#639). The engine's own read dials on demand the same way
+  (`finish_next`, `src/engine/build.rs`): the supervisor's own `Timeout` is not by itself a
+  connection-healing signal, so it heals none of the engine's own connections, the buffer is merged
+  back and the version rebuilds on the replan backoff — no second retry policy (#639). The engine's
+  own read dials on demand the same way
   (`Engine::read_materialized`, [`src/engine/read.rs`](../src/engine/read.rs)). A target that does not answer one of
   the run's reads is not asked again by that run's lookups — the next target holds the same rows of
   the shadow — but the job dials it too, and a target that does not answer there either is one the
@@ -227,11 +240,12 @@
   reason and arms the retry, and the other targets keep their changes (`finish_next`, [`src/engine/build.rs`](../src/engine/build.rs)).
   Two rules hold because the apply is a task and not the loop, and both are written where the two
   paths of a lookup meet — the `Reads` trait, whose two implementations are the loop's `Engine` and
-  the run's `BufferedCtx`: a run never calls `Metrics::beat`, which is the binlog loop's liveness and
-  what `/livez` judges ([health endpoints](operations.md#health-endpoints)) — the loop beats once per
-  statement of its own lookups, source and materialized reads each, so a long catch-up cannot keep
-  `/livez` green over a loop that stopped — and a run counts its own statements instead of reading
-  the engine-wide counter the loop and the other runs add to at the same time.
+  the run's `BufferedCtx`: the catch-up's own lookup statements do not call `Metrics::beat`, which
+  is the binlog loop's liveness and what `/livez` judges
+  ([health endpoints](operations.md#health-endpoints)). The loop beats once per statement of its own
+  lookups, source and materialized reads each; retry helpers beat on their failed tries as their own
+  liveness rule, not as a substitute for the loop's beats. A run counts its own statements instead
+  of reading the engine-wide counter the loop and the other runs add to at the same time.
 * **What a catch-up holds, and what it gives back.** A version whose catch-up is in flight holds two
   buffers, each with the replay position of its oldest change: the one handed to the run, whose
   position travels with it and comes back only with the part the run did not apply (`Catch::since`,
@@ -277,4 +291,5 @@
   changes since then, which is safe to do twice. Each `_lazyview_state` row also carries `route`
   (the access plan's route: `dedup`, `viewplan`, `recompute`, `full`) and `access` (the plan's
   EXPLAIN text, its fingerprint in the header), written at every state change;
-  `LAZYVIEW_SYNC=false` compares the fresh plans' fingerprints against the stored ones.
+  `LAZYVIEW_SYNC=false` is deprecated and now runs the setup/validation path (`lazyview setup`);
+  that path compares stored access-plan fingerprints and reports changes instead of streaming.
