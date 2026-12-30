@@ -410,6 +410,19 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildRepo
 
 impl BufferedCtx {
     async fn run(&mut self) -> Result<Buffered> {
+        // E3a: on a PostgreSQL source the catch-up's reads are E3b's, and a build whose buffer
+        // holds nothing — no key, no whole-view debt — has nothing to read: it answers what a run
+        // over an empty buffer answers, with no session opened. A buffer with something in it
+        // still reaches the MySQL-family session below and its named refusal.
+        if matches!(self.src_opts, target::Opts::Postgres(_)) && self.dirty.is_empty() {
+            return Ok(Buffered {
+                failed: Vec::new(),
+                rest: std::mem::take(&mut self.dirty),
+                recent: std::mem::take(&mut self.recent),
+                work: std::mem::take(&mut self.work),
+                err: None,
+            });
+        }
         // The source session first: every lookup read runs on it, as the build's one big
         // SELECT runs on its own.
         let metrics = self.metrics.clone();

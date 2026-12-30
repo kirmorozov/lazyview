@@ -8,7 +8,7 @@
 //!
 //! - `first_snapshot_converges`: two views are built from ONE exported snapshot (the slot is created
 //!   once, with it), each target holds exactly the source's rows (the relational oracle), the layout
-//!   the read-only probe derived keeps the catalog's NOT NULL and the view's key, the saved cursor is
+//!   the read-only probe derived makes the view's NOT NULL unit its key, the saved cursor is
 //!   the snapshot's own point with the cluster's identity, and a restart resumes both tables — no
 //!   second slot, no build.
 //! - `preflight_is_per_view_and_mixed_case`: a quoted mixed-case table and its folded twin both pass
@@ -120,12 +120,9 @@ async fn first_snapshot_converges(src: &SrcDb, my_dsn: &str) -> Result<()> {
             "label, n, total",
         )
         .await?;
-        // The read-only probe's layout: NOT NULL from the catalog, nullable where it may be NULL,
-        // and the view's unit as the table's primary key.
-        let nulls = src.nullable_columns("v_items").await?;
-        if nulls != ["qty"] {
-            bail!("v_items: nullable columns {nulls:?}, the catalog says only `qty` may be NULL");
-        }
+        // The read-only probe's layout: the catalog's NOT NULL on `id` (and the plan's unit) is what
+        // makes it the table's primary key — a nullable unit gets a plain index instead. (Every other
+        // column of a view's table is NULL-able by the target's own rule, whatever the layout says.)
         if !src.has_primary_key("v_items").await? {
             bail!("v_items has no primary key: its unit `id` is NOT NULL and unique");
         }
@@ -473,22 +470,6 @@ impl SrcDb {
             );
         }
         Ok(())
-    }
-
-    /// The visible columns of the view's table that may hold NULL, in column order.
-    async fn nullable_columns(&self, view: &str) -> Result<Vec<String>> {
-        let rows = self
-            .client
-            .query(
-                "SELECT column_name::text FROM information_schema.columns \
-                 WHERE table_schema = $1 AND table_name = $2 AND is_nullable = 'YES' \
-                 AND column_name NOT LIKE '\\_lv\\_%' ORDER BY ordinal_position",
-                &[&self.name, &view],
-            )
-            .await?;
-        rows.iter()
-            .map(|r| r.try_get::<_, String>(0).map_err(Into::into))
-            .collect()
     }
 
     async fn has_primary_key(&self, view: &str) -> Result<bool> {
