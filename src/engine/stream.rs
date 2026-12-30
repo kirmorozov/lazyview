@@ -854,6 +854,18 @@ impl Engine {
                     continue 'reconnect;
                 }
             };
+            // The failover verdict of the node this stream reached: one line per stream start,
+            // never a stop or a retry. A promoted node that still names its old standby holds the
+            // stream, and this line is where an operator reads that and its fix.
+            if let Reader::Postgres(p) = &reader {
+                let verdict = tokio::time::timeout(
+                    BINLOG_CONNECT_TIMEOUT,
+                    p.failover_readiness(&self.cfg.publication),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {BINLOG_CONNECT_TIMEOUT:?}")));
+                crate::pgsrc::ha::log_at_connect(&verdict, p.slot_name());
+            }
             // The gauge is published BEFORE the line, as its twin at the round end is (#437): this
             // line is what a scenario or an operator waits for to learn the dump is open, and the
             // `SELECT UNIX_TIMESTAMP()` below is a whole round trip to the source — long enough on
