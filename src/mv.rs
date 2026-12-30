@@ -576,39 +576,12 @@ pub async fn probe_pg(client: &tokio_postgres::Client, plan: &ViewPlan) -> Resul
     }
     let oids: Vec<u32> = columns.iter().map(|c| c.type_().oid()).collect();
     let mods: Vec<i32> = columns.iter().map(|c| c.type_modifier()).collect();
-    let printed = client
-        .query(
-            // `ROWS FROM` of two one-array calls, each `pg_catalog`-qualified: the multi-array
-            // `unnest(a, b)` is FROM-clause syntax the parser expands only unqualified.
-            "SELECT pg_catalog.format_type(t.oid, t.typmod) \
-             FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), \
-                             pg_catalog.unnest($2::pg_catalog.int4[])) \
-             WITH ORDINALITY AS t(oid, typmod, n) ORDER BY t.n",
-            &[&oids, &mods],
-        )
+    let printed = crate::pgsrc::read::type_names(client, &oids, &mods)
         .await
         .with_context(|| format!("reading the column types of view `{}`", plan.name))?;
-    anyhow::ensure!(
-        printed.len() == columns.len(),
-        "view `{}`: {} column types read for {} columns",
-        plan.name,
-        printed.len(),
-        columns.len()
-    );
     let mut cols = Vec::with_capacity(columns.len());
-    for (at, (c, row)) in columns.iter().zip(&printed).enumerate() {
-        let pg_type: Option<String> = row
-            .try_get(0)
-            .with_context(|| format!("the type of column `{}` (format_type: text)", c.name()))?;
-        let pg_type = pg_type.with_context(|| {
-            format!(
-                "view `{}`: the server names no type for column `{}` (oid {})",
-                plan.name,
-                c.name(),
-                c.type_().oid()
-            )
-        })?;
-        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(&pg_type);
+    for (at, (c, pg_type)) in columns.iter().zip(&printed).enumerate() {
+        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(pg_type);
         cols.push(MvCol {
             name: c.name().to_string(),
             src_name: c.name().to_string(),
@@ -2486,6 +2459,40 @@ pub async fn read_source(
     }
 }
 
+/// The statement of [`read_source`] on a PostgreSQL source (E3b): the plan's own family template
+/// ([`Layout::source_sql`], B2) with the chunk's key filter in that family, numbered from `$1`, and
+/// the values it binds. `None` reads the whole view, as [`read_source`] does for a plan the caller
+/// reads whole. A borrowed UNION branch is refused by name, as the build read refuses it
+/// ([`Layout::source_sql_family`]): no MySQL renderer stands in for it.
+pub(crate) fn read_source_pg(
+    plan: &ViewPlan,
+    layout: &Layout,
+    chunk: Option<&UnitChunk>,
+) -> Result<(String, Vec<Value>)> {
+    anyhow::ensure!(
+        plan.family == crate::dialect::Family::Postgres,
+        "view `{}` was planned as {:?} SQL: a PostgreSQL source reads only a plan of its own family",
+        plan.name,
+        plan.family
+    );
+    if plan.branch.is_some() || plan.branches.is_some() {
+        bail!(
+            "view `{}`: a UNION ALL read on a PostgreSQL source is not supported",
+            plan.name
+        );
+    }
+    let scoped = UnitChunk::scoped(plan, chunk.cloned());
+    match scoped.as_ref() {
+        Some(c) => {
+            let (f, p) = c
+                .filter_in(plan.family, &plan.unit_exprs, &layout.unit_kinds(), 1)
+                .map_err(|e| anyhow::anyhow!("view `{}`: {e}", plan.name))?;
+            Ok((layout.source_sql(Some(&f)), p))
+        }
+        None => Ok((layout.source_sql(None), Vec::new())),
+    }
+}
+
 /// Runs a read of the sources. `fresh` (MariaDB): the statement is prepared for this execution
 /// only and closed after it. MariaDB returns a stale result for a re-executed prepared statement
 /// with `NOT IN (subquery)` once the subquery's result changes between empty and non-empty (it
@@ -2971,6 +2978,25 @@ pub async fn vanished(
     metrics: &Metrics,
     fresh: bool,
 ) -> Result<Vanished> {
+    let (sql, params, keys) = vanished_statement(plan, layout, chunk)?;
+    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    Metrics::add(&metrics.source_queries, 1);
+    let types = unit_types(layout);
+    let answers: HashSet<Key> = rows
+        .into_iter()
+        .map(|r| unit_datums(&layout.reads.unit, &types, r.unwrap()))
+        .collect();
+    Ok(vanished_of(keys, &answers))
+}
+
+/// The checks and the statement of [`vanished`], in the plan's family, with the chunk's keys the
+/// answer is compared with ([`vanished_of`]). A PostgreSQL source runs the same statement on its
+/// own session (`crate::pgsrc::read`, E3b) and keys its answers with the stream's decoder.
+pub(crate) fn vanished_statement(
+    plan: &ViewPlan,
+    layout: &Layout,
+    chunk: &UnitChunk,
+) -> Result<(String, Vec<Value>, Vec<Key>)> {
     streamable(plan, layout)?;
     let n_units = plan.unit_exprs.len();
     // (The chunk filter binds a parameter per key column, as `read_source` does. A chunk of its own
@@ -2991,23 +3017,21 @@ pub async fn vanished(
         )
     };
     let (sql, params) = chunk_units_sql(plan, layout, chunk)?;
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
-    Metrics::add(&metrics.source_queries, 1);
-    let types = unit_types(layout);
-    let answers: HashSet<Key> = rows
-        .into_iter()
-        .map(|r| unit_datums(&layout.reads.unit, &types, r.unwrap()))
-        .collect();
+    Ok((sql, params, keys))
+}
+
+/// What [`vanished`] answers for the chunk `keys` given the unit keys the source `answers` with.
+pub(crate) fn vanished_of(keys: Vec<Key>, answers: &HashSet<Key>) -> Vanished {
     // (Every answer that is one of the chunk's own keys settles that key: it has rows. An answer
     // that is none of them is a key the server matched to a chunk key without spelling it the same
     // way — a collation variant — and no key of this chunk can be trusted to be absent then.)
     let asked: HashSet<&Key> = keys.iter().collect();
     if answers.iter().any(|a| !asked.contains(a)) {
-        return Ok(Vanished::Ambiguous);
+        return Vanished::Ambiguous;
     }
-    Ok(Vanished::Keys(
+    Vanished::Keys(
         keys.into_iter().filter(|k| !answers.contains(k)).collect(),
-    ))
+    )
 }
 
 /// The datums a row is compared and grouped by in [`diff`]: JSON values (MySQL/Percona `json`

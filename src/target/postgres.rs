@@ -641,7 +641,7 @@ impl<'a> TargetUnitsPg<'a> {
 /// runs that type's own input function on the bytes, which is how a value crosses both engines as
 /// text (T2, and why no `with-*` type feature is needed). `None` is a SQL NULL.
 #[derive(Debug)]
-struct Param(Option<String>);
+pub(crate) struct Param(pub(crate) Option<String>);
 
 impl ToSql for Param {
     fn to_sql(
@@ -677,7 +677,7 @@ impl ToSql for Param {
 }
 
 /// The driver's parameter slice of a statement: one [`Param`] per `$n`, in statement order.
-fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
+pub(crate) fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
 }
 
@@ -3200,19 +3200,26 @@ async fn delete_rows_exact<C: GenericClient>(
 /// for `text`/`numeric`/`jsonb` and as `\x`+hex for `bytea` (the session's `bytea_output`), and
 /// the zero date is written NULL (D5, see [`cell_value`]).
 pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> {
+    let ty = pg_type(col);
+    value_text(v, ty == "bytea", ty == "date")
+}
+
+/// [`param_text`] with the two facts of the parameter's type it depends on given directly: `bytea`
+/// (bytes go as `\x`+hex) and `date` (a date carries no time). The column-typed writer above asks
+/// them of the target column; a PostgreSQL source's read ([`crate::pgsrc::read`], E3b) asks them of
+/// the type the server inferred for the statement's parameter. One codec, two ways to know the type.
+pub(crate) fn value_text(v: &Value, bytea: bool, date: bool) -> Option<Cow<'_, str>> {
     match v {
         Value::NULL => None,
         Value::Int(i) => Some(Cow::Owned(i.to_string())),
         Value::UInt(u) => Some(Cow::Owned(u.to_string())),
         Value::Float(f) => Some(Cow::Owned(f.to_string())),
         Value::Double(f) => Some(Cow::Owned(f.to_string())),
-        Value::Bytes(b) => match pg_type(col).as_str() {
-            "bytea" => Some(Cow::Owned(format!("\\x{}", hex::encode(b)))),
-            // A text column's bytes are UTF-8 already (its source column is a character type);
-            // a stray non-UTF-8 byte, which MySQL tolerates in TEXT, goes through lossily and
-            // PostgreSQL rejects it - the failure strict mode gives on the source.
-            _ => Some(String::from_utf8_lossy(b)),
-        },
+        Value::Bytes(b) if bytea => Some(Cow::Owned(format!("\\x{}", hex::encode(b)))),
+        // A text column's bytes are UTF-8 already (its source column is a character type); a stray
+        // non-UTF-8 byte, which MySQL tolerates in TEXT, goes through lossily and PostgreSQL
+        // rejects it - the failure strict mode gives on the source.
+        Value::Bytes(b) => Some(String::from_utf8_lossy(b)),
         Value::Date(y, m, d, h, i, s, us) => {
             // D5: a target has no zero date, so it is written NULL and read back as one only in
             // a column the layout marks NOT NULL (see [`cell_value`]).
@@ -3220,7 +3227,7 @@ pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> 
                 return None;
             }
             // A MySQL DATE column carries no time, so the target's `date` reads the same text.
-            if pg_type(col) == "date" {
+            if date {
                 return Some(Cow::Owned(format!("{y:04}-{m:02}-{d:02}")));
             }
             // A zero fraction is omitted, as both servers print it for a column without one.

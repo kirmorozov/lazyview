@@ -78,6 +78,18 @@ impl Datum {
         }
     }
 
+    /// The exact inverse of [`Self::from_value`], taking the datum: `from_value(d.into_value()) ==
+    /// d` for every datum, and the bytes of a `Bytes` move instead of being copied. Unlike
+    /// [`Self::to_value`] (a parameter's form) it keeps a TIME a `Time` whatever its range: a
+    /// decoded row cell is a value, not a parameter (a PostgreSQL source's read, E3b).
+    pub fn into_value(self) -> Value {
+        match self {
+            Datum::Bytes(b) => Value::Bytes(b),
+            Datum::Time(neg, d, h, i, s, us) => Value::Time(neg, d, h, i, s, us),
+            d => d.to_value(),
+        }
+    }
+
     /// Converts a value read with a regular query.
     pub fn from_value(v: Value) -> Datum {
         match v {
