@@ -26,6 +26,8 @@ mod pinned;
 mod short_image;
 #[path = "regressions/state.rs"]
 mod state;
+#[path = "regressions/stmt_memory.rs"]
+mod stmt_memory;
 
 use std::time::Duration;
 
