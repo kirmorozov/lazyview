@@ -1920,6 +1920,11 @@ struct Engine {
     pg_ack_recheck: Option<Instant>,
     /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
     pg_reopen: bool,
+    /// The visibility answer of the PostgreSQL flush running now (E3b, lv-super's ruling: the
+    /// minimal flush fence): what `flush_draining` asked the stream's [`crate::pgsrc::fence`] once
+    /// before the flush, mapped by `pgsrc::fence::flush_step`, and what [`Engine::fence`] answers for
+    /// the whole of that flush. `None` outside it (and always on the MySQL family).
+    pg_fence: Option<crate::pgsrc::fence::FlushStep>,
     /// A PostgreSQL source's first build wave (E3a): the ONE exported snapshot every build the
     /// start begins reads at, `Some` only while the start begins those builds
     /// (`Engine::load_slots`). Each build holds its own clone until its read has taken the snapshot;

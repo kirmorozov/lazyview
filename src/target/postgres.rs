@@ -71,9 +71,22 @@ pub struct PgConn {
     /// autocommit since #331), so the flag is set by the ONE statement family that does
     /// ([`PgConn::tx_block`]) and by whatever COPY a future path adds.
     pub(crate) session_open: AtomicBool,
+    /// The reads this session has prepared when it serves a PostgreSQL SOURCE (#57, E3b): the
+    /// statements of [`crate::pgsrc::read`], kept with the backend they were prepared on (a pooled
+    /// one keeps them across checkouts) and gone with it. `None`, allocating nothing, until the
+    /// session's first source read — so on every session that only writes.
+    pub(crate) reads: Option<Box<crate::pgsrc::read::Statements>>,
 }
 
 impl PgConn {
+    /// The session and its prepared reads, borrowed together: a source read runs on the one and
+    /// keeps its statement in the other ([`crate::pgsrc::read::query`]).
+    pub(crate) fn reader(
+        &mut self,
+    ) -> (&tokio_postgres::Client, &mut crate::pgsrc::read::Statements) {
+        (&self.client, self.reads.get_or_insert_with(Box::default))
+    }
+
     /// [`WriteOpts`] for a PostgreSQL target (T1.5): no packet limit, so batching is bounded by
     /// rows and bytes only (the MySQL `max_packet/2` cap is skipped — PostgreSQL has no such cap to
     /// honour) and upserts are `ON CONFLICT (row key) DO UPDATE` (rendered by T4).
@@ -1186,6 +1199,11 @@ impl Drop for Pooled {
 ///   for what is watched anyway).
 pub(crate) struct PgPool {
     dsn: String,
+    /// A pool of SOURCE sessions (#57, E3b: the supervisor's pooled chunk reads of a PostgreSQL
+    /// source): each backend connects as the engine's source session does
+    /// ([`crate::pgsrc::read::connect_source`] — in the DSN's schema, no target floor) instead of as
+    /// a target. Everything else about the pool is the same.
+    source: bool,
     lock_wait_s: u64,
     /// The #416 row-lock bound this pool's backends carry (see
     /// [`session_setup`](super::session_setup)); the write pool of a target always has one.
@@ -1226,6 +1244,7 @@ impl PgPool {
         let max = max.max(1);
         Arc::new(PgPool {
             dsn,
+            source: false,
             lock_wait_s,
             row_lock_wait,
             slots: Arc::new(Semaphore::new(max)),
@@ -1237,6 +1256,24 @@ impl PgPool {
             metrics,
             gauges,
         })
+    }
+
+    /// [`PgPool::new`] for a PostgreSQL SOURCE (#57, E3b): the supervisor's pool of chunk reads,
+    /// whose backends connect as source sessions (the `source` field's doc). No row-lock
+    /// bound: a read session takes no row locks of its own.
+    pub(crate) fn new_source(
+        dsn: String,
+        lock_wait_s: u64,
+        max: usize,
+        idle_ttl: std::time::Duration,
+        metrics: Arc<Metrics>,
+        gauges: Arc<PoolGauges>,
+    ) -> Arc<PgPool> {
+        let mut pool = Self::new(dsn, lock_wait_s, None, max, idle_ttl, metrics, gauges);
+        Arc::get_mut(&mut pool)
+            .expect("a pool no one else holds yet")
+            .source = true;
+        pool
     }
 
     /// One backend for a write op: a parked one when the pool has a healthy one, a fresh connect
@@ -1292,13 +1329,17 @@ impl PgPool {
             .acquire_owned()
             .await
             .expect("the pool's slots are never closed");
-        let conn = PgConn::connect_target(
-            &self.dsn,
-            self.lock_wait_s,
-            self.row_lock_wait,
-            crate::supervisor::CONNECT_TIMEOUT,
-        )
-        .await?;
+        let conn = if self.source {
+            crate::pgsrc::read::connect_source(&self.dsn, self.lock_wait_s).await?
+        } else {
+            PgConn::connect_target(
+                &self.dsn,
+                self.lock_wait_s,
+                self.row_lock_wait,
+                crate::supervisor::CONNECT_TIMEOUT,
+            )
+            .await?
+        };
         self.publish();
         Ok(Pooled {
             conn: Some(conn),

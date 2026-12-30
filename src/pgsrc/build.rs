@@ -68,9 +68,9 @@ use anyhow::{Context, Result};
 use mysql_async::Value;
 
 use crate::analyze::ViewPlan;
+use crate::catalog::Column;
 use crate::dialect::Family;
 use crate::mv::Layout;
-use crate::catalog::Column;
 
 use super::slot::parse_cursor;
 use super::transport::{check_slot_name, Options};

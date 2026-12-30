@@ -137,7 +137,11 @@ impl HopStatement {
     /// The (link, id) pairs of the rows one statement answered, in the statement's own order: the
     /// chunk's links and the partner's column count, which is what the statement's shape was built
     /// from. A row that does not have that shape is not an answer to the statement: it is dropped.
-    pub(crate) fn rows(c: &[Tuple], n: usize, rows: Vec<mysql_async::Row>) -> Vec<(Tuple, Key)> {
+    pub(crate) fn rows(
+        c: &[Tuple],
+        n: usize,
+        rows: Vec<Vec<mysql_async::Value>>,
+    ) -> Vec<(Tuple, Key)> {
         // A labeled statement (any non-integer link in the chunk) puts the link's index in the chunk
         // first: the pair carries the item's own link bytes (`complete` groups by those).
         let labeled = c
@@ -145,7 +149,7 @@ impl HopStatement {
             .any(|l| !l.iter().all(|d| matches!(d, Datum::Int(_))));
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let vals: Vec<Datum> = row.unwrap().into_iter().map(Datum::from_value).collect();
+            let vals: Vec<Datum> = row.into_iter().map(Datum::from_value).collect();
             let (link, rest): (Tuple, &[Datum]) = if labeled {
                 let i = match vals.first() {
                     Some(Datum::Int(i)) if (0..c.len()).contains(&(*i as usize)) => *i as usize,

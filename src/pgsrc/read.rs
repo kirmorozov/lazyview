@@ -41,7 +41,7 @@ use tokio_postgres::{Client, Statement};
 
 use crate::catalog::Column;
 use crate::datum::{Datum, Key};
-use crate::target::postgres::{refs, value_text, Param};
+use crate::target::postgres::{refs, value_text, Param, PgConn};
 
 /// The derived table every read wraps its statement in.
 const ALIAS: &str = "_lv_read";
@@ -54,12 +54,41 @@ pub(crate) const CACHED: usize = 256;
 /// `format_type` answers one session keeps. Past it the map starts over, as [`CACHED`] does.
 pub(crate) const TYPES: usize = 1024;
 
+/// A PostgreSQL source session: the bare session (no target floor; the source's own floor is asked
+/// once per start, by the engine's `server_info`) under the engine's connect bound, reading in the
+/// schema its DSN names (E3a). That is the place a MySQL session reads in, its default database: a
+/// plan keeps the operator's own unqualified table names (B2), so the session's `search_path` is what
+/// resolves them to the tables the planner loaded from that schema. `pg_catalog` stays first on the
+/// path (the server searches it before any schema it is not listed in), and every catalog read of
+/// `crate::pgsrc` qualifies its names anyway. The engine's source role and the supervisor's pooled
+/// source reads (E3b) both connect here.
+pub(crate) async fn connect_source(dsn: &str, lock_wait_s: u64) -> Result<PgConn> {
+    let schema = crate::target::schema_of(
+        &crate::target::Opts::Postgres(dsn.to_string()),
+        "LAZYVIEW_DSN",
+    )?;
+    let conn = PgConn::connect(dsn, lock_wait_s, None, crate::supervisor::CONNECT_TIMEOUT)
+        .await
+        .context("connecting to the PostgreSQL source")?;
+    conn.client
+        .batch_execute(&search_path(&schema))
+        .await
+        .with_context(|| format!("reading the PostgreSQL source in schema `{schema}`"))?;
+    Ok(conn)
+}
+
+/// The statement that puts a PostgreSQL source session in `schema`.
+pub(crate) fn search_path(schema: &str) -> String {
+    format!(
+        "SET search_path TO {}",
+        crate::target::postgres::quote_ident(schema)
+    )
+}
+
 /// One output item of [`text_read`]: column `c` of the wrapper's derived table as its type's output
 /// text, NULL kept NULL (see the module doc for why not a cast).
 fn text_item(c: &str) -> String {
-    format!(
-        "CASE WHEN {ALIAS}.{c} IS NULL THEN NULL ELSE pg_catalog.format('%s', {ALIAS}.{c}) END"
-    )
+    format!("CASE WHEN {ALIAS}.{c} IS NULL THEN NULL ELSE pg_catalog.format('%s', {ALIAS}.{c}) END")
 }
 
 /// The wrapper of a read: `rows` as the derived table `_lv_read`, its columns renamed `c1..cn` by
@@ -170,13 +199,6 @@ pub(crate) struct Prepared {
     cols: Vec<Column>,
 }
 
-impl Prepared {
-    /// The decoders, one per column of the statement (in statement order).
-    pub(crate) fn cols(&self) -> &[Column] {
-        &self.cols
-    }
-}
-
 /// One source session's prepared reads and type names ([`CACHED`], [`TYPES`]).
 #[derive(Default)]
 pub(crate) struct Statements {
@@ -216,7 +238,13 @@ impl Statements {
         }
         let cols: Vec<Column> = columns
             .iter()
-            .map(|c| decoder(c.name(), &self.types[&(c.type_().oid(), c.type_modifier())], true))
+            .map(|c| {
+                decoder(
+                    c.name(),
+                    &self.types[&(c.type_().oid(), c.type_modifier())],
+                    true,
+                )
+            })
             .collect();
         let labels: Vec<String> = (1..=cols.len()).map(|i| format!("c{i}")).collect();
         let params = described.params().to_vec();
@@ -283,6 +311,46 @@ pub(crate) async fn query(
     r
 }
 
+/// [`crate::mv::read_source`] on a PostgreSQL source session: the plan's own template and key filter
+/// ([`crate::mv::read_source_pg`]) through this session's prepared reads. Its cells are already the
+/// values a built row holds, so no normalization follows. The engine's source role and the
+/// supervisor's pooled chunk reads both read here.
+pub(crate) async fn source_rows(
+    c: &mut PgConn,
+    plan: &crate::analyze::ViewPlan,
+    layout: &crate::mv::Layout,
+    chunk: Option<&crate::accumulate::UnitChunk>,
+    metrics: &crate::metrics::Metrics,
+) -> Result<Vec<Vec<Value>>> {
+    let (sql, params) = crate::mv::read_source_pg(plan, layout, chunk)?;
+    let (client, reads) = c.reader();
+    let rows = query(client, reads, &sql, &params).await?;
+    crate::metrics::Metrics::add(&metrics.source_queries, 1);
+    Ok(rows)
+}
+
+/// [`crate::mv::vanished`] on a PostgreSQL source session: the same statement
+/// ([`crate::mv::vanished_statement`]), its answers keyed by the stream's decoder (the unit columns
+/// lead each row) and compared as [`crate::mv::vanished_of`] compares them.
+pub(crate) async fn vanished(
+    c: &mut PgConn,
+    plan: &crate::analyze::ViewPlan,
+    layout: &crate::mv::Layout,
+    chunk: &crate::accumulate::UnitChunk,
+    metrics: &crate::metrics::Metrics,
+) -> Result<crate::mv::Vanished> {
+    let (sql, params, keys) = crate::mv::vanished_statement(plan, layout, chunk)?;
+    let units = plan.unit_exprs.len();
+    let (client, reads) = c.reader();
+    let rows = query(client, reads, &sql, &params).await?;
+    crate::metrics::Metrics::add(&metrics.source_queries, 1);
+    let answers: std::collections::HashSet<Key> = rows
+        .into_iter()
+        .map(|r| r.into_iter().take(units).map(Datum::from_value).collect())
+        .collect();
+    Ok(crate::mv::vanished_of(keys, &answers))
+}
+
 /// The cursor of a sweep's units on a PostgreSQL source (pass S, [`crate::mv::source_units`]'s twin):
 /// the plan's units statement read in one transaction through a server-side cursor, `chunk` keys a
 /// `FETCH`. The session is the sweep's own (the cursor holds its transaction, as the MySQL family's
@@ -296,6 +364,26 @@ pub(crate) struct UnitCursor<'c> {
     fetch: String,
     read: String,
     done: bool,
+    /// Keys handed out so far.
+    seen: usize,
+}
+
+/// The units of `plan`'s source as a [`UnitCursor`] ([`crate::mv::source_units`]'s twin): the plan's
+/// units statement ([`crate::mv::units_sql`], B2's template in the plan's family), `chunk` clamped
+/// as the MySQL cursor clamps it ([`crate::mv::chunk_limit`]). `Err` for a plan the cursor cannot
+/// stream, which keeps the whole read it has today.
+pub(crate) async fn source_units<'c>(
+    client: &'c Client,
+    plan: &crate::analyze::ViewPlan,
+    layout: &crate::mv::Layout,
+    chunk: usize,
+    metrics: &crate::metrics::Metrics,
+) -> Result<UnitCursor<'c>> {
+    let (sql, _) = crate::mv::units_sql(plan, layout)?;
+    let units = plan.unit_exprs.len();
+    let cur = UnitCursor::open(client, &sql, units, crate::mv::chunk_limit(units, chunk)).await?;
+    crate::metrics::Metrics::add(&metrics.source_queries, 1);
+    Ok(cur)
 }
 
 /// The cursor's name: one per session, and the session is the sweep's own.
@@ -336,7 +424,19 @@ impl<'c> UnitCursor<'c> {
             fetch: format!("FETCH FORWARD {} FROM {UNITS_CURSOR}", chunk.max(1)),
             read,
             done: false,
+            seen: 0,
         })
+    }
+
+    /// The next chunk of units as a [`crate::accumulate::UnitChunk`] (a single integer unit as the
+    /// integer fast path, [`crate::mv::keys_chunk`]), `None` once the cursor has none left.
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<crate::accumulate::UnitChunk>> {
+        Ok(self.next_keys().await?.map(|k| crate::mv::keys_chunk(&k)))
+    }
+
+    /// Keys handed out so far.
+    pub(crate) fn units(&self) -> usize {
+        self.seen
     }
 
     /// The next chunk of unit keys, `None` once the cursor has none left.
@@ -358,6 +458,7 @@ impl<'c> UnitCursor<'c> {
             let vals = decode_row(row, &self.cols, "the units cursor")?;
             keys.push(vals.into_iter().map(Datum::from_value).collect::<Key>());
         }
+        self.seen += keys.len();
         Ok(Some(keys))
     }
 
@@ -437,7 +538,10 @@ mod tests {
             Datum::UInt(u64::MAX)
         );
         assert_eq!(cell("bytea", Some("\\x00ff")), Datum::Bytes(vec![0, 255]));
-        assert_eq!(cell("character(4)", Some("ab  ")), Datum::Bytes(b"ab  ".to_vec()));
+        assert_eq!(
+            cell("character(4)", Some("ab  ")),
+            Datum::Bytes(b"ab  ".to_vec())
+        );
         assert_eq!(cell("integer", None), Datum::Null);
         assert_eq!(
             cell("time without time zone", Some("12:34:56.5")),

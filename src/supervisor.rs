@@ -622,6 +622,62 @@ impl Endpoint {
         row_lock_wait: Option<Duration>,
         metrics: &Arc<Metrics>,
     ) -> Arc<Endpoint> {
+        Self::build(
+            metric_kind,
+            name,
+            kind,
+            opts,
+            max,
+            sql_mode,
+            lock_wait_s,
+            row_lock_wait,
+            metrics,
+            false,
+        )
+    }
+
+    /// The SOURCE's read pool ([`Supervisor::new`]): [`Endpoint::new`] whose PostgreSQL backends
+    /// connect as source sessions (#57, E3b — `crate::pgsrc::read::connect_source`, in the DSN's
+    /// schema, no target floor) rather than as targets. A MySQL-family source's pool is exactly
+    /// [`Endpoint::new`]'s.
+    #[allow(clippy::too_many_arguments)] // new_source: the same call-site contract as `new`.
+    fn new_source(
+        metric_kind: &str,
+        name: &str,
+        kind: crate::target::Kind,
+        opts: &crate::target::Opts,
+        max: usize,
+        sql_mode: &str,
+        lock_wait_s: u64,
+        metrics: &Arc<Metrics>,
+    ) -> Arc<Endpoint> {
+        Self::build(
+            metric_kind,
+            name,
+            kind,
+            opts,
+            max,
+            sql_mode,
+            lock_wait_s,
+            None,
+            metrics,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // build: `new`'s inputs plus the source flag.
+    fn build(
+        metric_kind: &str,
+        name: &str,
+        kind: crate::target::Kind,
+        opts: &crate::target::Opts,
+        max: usize,
+        sql_mode: &str,
+        lock_wait_s: u64,
+        row_lock_wait: Option<Duration>,
+        metrics: &Arc<Metrics>,
+        source: bool,
+    ) -> Arc<Endpoint> {
         let max = max.max(1);
         let pool_opts = PoolOpts::default()
             .with_constraints(PoolConstraints::new(0, max).expect("0 <= max, max > 0"))
@@ -650,16 +706,28 @@ impl Endpoint {
             (crate::target::Kind::Postgres, crate::target::Opts::Postgres(dsn)) => {
                 // The write pool of #786: `max` backends in total, a healthy one reused by the
                 // next write, an idle one closed after the same TTL the MySQL pool uses. The
-                // session setup runs at connect (T1.4), the analogue of `.setup(..)` above.
-                Pool::Postgres(crate::target::postgres::PgPool::new(
-                    dsn.clone(),
-                    lock_wait_s,
-                    row_lock_wait,
-                    max,
-                    INACTIVE_TTL,
-                    metrics.clone(),
-                    gauges.clone(),
-                ))
+                // session setup runs at connect (T1.4), the analogue of `.setup(..)` above. A
+                // source's read pool is the same pool over source sessions (E3b).
+                Pool::Postgres(if source {
+                    crate::target::postgres::PgPool::new_source(
+                        dsn.clone(),
+                        lock_wait_s,
+                        max,
+                        INACTIVE_TTL,
+                        metrics.clone(),
+                        gauges.clone(),
+                    )
+                } else {
+                    crate::target::postgres::PgPool::new(
+                        dsn.clone(),
+                        lock_wait_s,
+                        row_lock_wait,
+                        max,
+                        INACTIVE_TTL,
+                        metrics.clone(),
+                        gauges.clone(),
+                    )
+                })
             }
             _ => unreachable!("internal: target family and parsed DSN disagree"),
         };
@@ -1162,7 +1230,9 @@ impl Supervisor {
         if cfg.mode == SupervisorMode::Off {
             return None;
         }
-        let read = Endpoint::new(
+        // A read session takes no row locks of its own: the #416 bound belongs to the write pools
+        // alone (it narrows `lock_timeout` on PG, which the reads still want wide).
+        let read = Endpoint::new_source(
             "read",
             "source",
             src_opts.kind(),
@@ -1170,9 +1240,6 @@ impl Supervisor {
             cfg.max_source,
             src_sql_mode,
             lock_wait_s,
-            // A read session takes no row locks of its own: the #416 bound belongs to the write
-            // pools alone (it narrows `lock_timeout` on PG, which the reads still want wide).
-            None,
             &metrics,
         );
         Some(Supervisor {
@@ -1492,23 +1559,38 @@ impl Supervisor {
         // and never per binlog event.
         let s_permit = self.read.acquire().await;
         let mut s_conn = match self.read.conn().await {
-            Ok(WriteConn::Mysql(c)) => c,
-            Ok(_) => unreachable!("internal: a read pool built for another family"),
+            Ok(c) => c,
             Err(e) => {
                 drop(s_permit);
                 return Err(e);
             }
         };
-        let mut s_cur =
-            match mv::source_units(&mut s_conn, &job.plan, &job.layout, chunk, &self.metrics).await
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    drop(s_conn);
-                    drop(s_permit);
-                    return Err(e);
-                }
-            };
+        // A PostgreSQL source's cursor (E3b) is the same pass on a backend of its own read pool:
+        // a server-side cursor in a read-only transaction ([`crate::pgsrc::read::source_units`]).
+        let opened = match &mut s_conn {
+            WriteConn::Mysql(c) => {
+                mv::source_units(c, &job.plan, &job.layout, chunk, &self.metrics)
+                    .await
+                    .map(SourceCursor::Mysql)
+            }
+            WriteConn::Postgres(c) => crate::pgsrc::read::source_units(
+                &c.client,
+                &job.plan,
+                &job.layout,
+                chunk,
+                &self.metrics,
+            )
+            .await
+            .map(SourceCursor::Postgres),
+        };
+        let mut s_cur = match opened {
+            Ok(s) => s,
+            Err(e) => {
+                release_read(&run, s_conn, false);
+                drop(s_permit);
+                return Err(e);
+            }
+        };
         loop {
             while let Some(r) = ops.try_join_next() {
                 reap_op(r, &mut read_err);
@@ -1532,8 +1614,8 @@ impl Supervisor {
             ops.spawn(chunk_op(run.clone(), Some(ch), permit));
         }
         let s_units = s_cur.units();
-        let _ = s_cur.finish().await;
-        drop(s_conn);
+        let finished = s_cur.finish().await.is_ok();
+        release_read(&run, s_conn, finished && read_err.is_none());
         drop(s_permit);
         // Pass T: each target's own units, so the units that vanished from the source while the
         // view was behind (#167's gap windows) are seen too. One target cursor at a time; its
@@ -2156,14 +2238,50 @@ async fn read_on_borrowed<T>(
 /// `conn`: a connection already in hand, reused for this read (the vanished op asks the source
 /// on the connection its existence read used); `None`: a pooled one per try, as every chunk
 /// read of the unit path does (a retry that lost its connection dials a fresh one).
+///
+/// A PostgreSQL source (#57, E3b) reads through its own session kind
+/// ([`crate::pgsrc::read::source_rows`]) under the same retry and statement timeout. It has no read
+/// endpoint (that setting is refused for the family), so no bound applies. A pooled backend goes
+/// back to the pool after a read that finished and is closed after anything else
+/// ([`Endpoint::recycle_pg`]), as a write's does.
 async fn read_chunk(
     run: &Run,
     chunk: Option<&UnitChunk>,
-    conn: Option<&mut Conn>,
+    conn: Option<&mut WriteConn>,
 ) -> Result<Vec<Vec<Value>>> {
     let job = &run.job;
     match conn {
-        Some(c) => {
+        Some(WriteConn::Postgres(c)) => {
+            let (plan, layout, metrics) =
+                (job.plan.clone(), job.layout.clone(), run.metrics.clone());
+            let timeout = job.timeout;
+            let chunk = chunk.cloned();
+            retrying_mut(
+                &run.metrics,
+                "reading the sources",
+                Policy::STATEMENTS,
+                c,
+                |c| {
+                    let (plan, layout, metrics, chunk) =
+                        (plan.clone(), layout.clone(), metrics.clone(), chunk.clone());
+                    Box::pin(async move {
+                        within(
+                            timeout,
+                            crate::pgsrc::read::source_rows(
+                                c,
+                                &plan,
+                                &layout,
+                                chunk.as_ref(),
+                                &metrics,
+                            ),
+                        )
+                        .await
+                    })
+                },
+            )
+            .await
+        }
+        Some(WriteConn::Mysql(c)) => {
             // The retry's future owns what it reads (see `retrying_mut`): cheap `Arc` clones
             // per try, so it borrows only the connection it is handed.
             let (plan, layout, metrics) =
@@ -2203,9 +2321,23 @@ async fn read_chunk(
                 "reading the sources",
                 Policy::STATEMENTS,
                 || async {
-                    // The read pool is a source, and a source is always the MySQL family (§0.2).
-                    let WriteConn::Mysql(c) = run.read.conn().await? else {
-                        unreachable!("internal: a read pool built for another family")
+                    let c = match run.read.conn().await? {
+                        WriteConn::Mysql(c) => c,
+                        WriteConn::Postgres(mut c) => {
+                            let r = within(
+                                job.timeout,
+                                crate::pgsrc::read::source_rows(
+                                    &mut c,
+                                    &job.plan,
+                                    &job.layout,
+                                    chunk,
+                                    &run.metrics,
+                                ),
+                            )
+                            .await;
+                            run.read.recycle_pg(c, r.is_ok());
+                            return r;
+                        }
                     };
                     // The statement rides the read endpoint's one bounded, cancelled path when
                     // this pool dials one (#589, ruling on PR #556 round 3; see [`read_on`] —
@@ -2295,53 +2427,83 @@ async fn vanished_op(
     empty: Arc<Prepared>,
 ) -> Result<()> {
     let job = &run.job;
-    let mut c = match run.read.conn().await {
-        Ok(WriteConn::Mysql(c)) => c,
-        Ok(_) => unreachable!("internal: a read pool built for another family"),
-        Err(e) => return Err(e),
-    };
+    let mut c = run.read.conn().await?;
     let (plan, layout, metrics) = (job.plan.clone(), job.layout.clone(), run.metrics.clone());
     let (fresh, timeout, bound) = (job.fresh, job.timeout, run.read_bound.clone());
     let chunk = Arc::new(chunk);
-    let v = retrying_mut(
-        &run.metrics,
-        "reading which units of a chunk the source still has",
-        Policy::STATEMENTS,
-        &mut c,
-        |c| {
-            // The retry's future owns what it reads (see `retrying_mut`): cheap `Arc` clones
-            // per try, so it borrows only the connection it is handed.
-            let (plan, layout, metrics, chunk, bound) = (
-                plan.clone(),
-                layout.clone(),
-                metrics.clone(),
-                chunk.clone(),
-                bound.clone(),
-            );
-            Box::pin(async move {
-                within(
-                    timeout,
-                    read_on_borrowed(bound.as_deref(), &metrics, c, async |c| {
-                        mv::vanished(c, &plan, &layout, &chunk, &metrics, fresh).await
-                    }),
-                )
-                .await
-            })
-        },
-    )
-    .await;
-    match v? {
+    let v = match &mut c {
+        WriteConn::Mysql(c) => {
+            retrying_mut(
+                &run.metrics,
+                "reading which units of a chunk the source still has",
+                Policy::STATEMENTS,
+                c,
+                |c| {
+                    // The retry's future owns what it reads (see `retrying_mut`): cheap `Arc`
+                    // clones per try, so it borrows only the connection it is handed.
+                    let (plan, layout, metrics, chunk, bound) = (
+                        plan.clone(),
+                        layout.clone(),
+                        metrics.clone(),
+                        chunk.clone(),
+                        bound.clone(),
+                    );
+                    Box::pin(async move {
+                        within(
+                            timeout,
+                            read_on_borrowed(bound.as_deref(), &metrics, c, async |c| {
+                                mv::vanished(c, &plan, &layout, &chunk, &metrics, fresh).await
+                            }),
+                        )
+                        .await
+                    })
+                },
+            )
+            .await
+        }
+        // E3b: the same existence read on a PostgreSQL source's session
+        // ([`crate::pgsrc::read::vanished`]), under the same retry and statement timeout.
+        WriteConn::Postgres(c) => {
+            retrying_mut(
+                &run.metrics,
+                "reading which units of a chunk the source still has",
+                Policy::STATEMENTS,
+                c,
+                |c| {
+                    let (plan, layout, metrics, chunk) =
+                        (plan.clone(), layout.clone(), metrics.clone(), chunk.clone());
+                    Box::pin(async move {
+                        within(
+                            timeout,
+                            crate::pgsrc::read::vanished(c, &plan, &layout, &chunk, &metrics),
+                        )
+                        .await
+                    })
+                },
+            )
+            .await
+        }
+    };
+    let v = match v {
+        Ok(v) => v,
+        Err(e) => {
+            release_read(&run, c, false);
+            return Err(e);
+        }
+    };
+    match v {
         mv::Vanished::Ambiguous => {
             // Continue on the same connection: the existence read and the chunk read are one
             // op, and the permit is dropped only once both statements are done.
             let rows = read_chunk(&run, Some(chunk.as_ref()), Some(&mut c)).await;
+            release_read(&run, c, rows.is_ok());
             drop(permit);
             let rows = rows?;
             write_chunk(run, Some(Arc::unwrap_or_clone(chunk)), rows).await
         }
         mv::Vanished::Keys(keys) => {
             drop(permit);
-            drop(c);
+            release_read(&run, c, true);
             if keys.is_empty() {
                 return Ok(());
             }
@@ -2363,6 +2525,46 @@ async fn vanished_op(
             }
             Ok(())
         }
+    }
+}
+
+/// Pass S's cursor of a sweep, in the source's family: the MySQL family's open result set, or a
+/// PostgreSQL source's server-side cursor (E3b).
+enum SourceCursor<'a> {
+    Mysql(mv::UnitStream<'a>),
+    Postgres(crate::pgsrc::read::UnitCursor<'a>),
+}
+
+impl SourceCursor<'_> {
+    async fn next_chunk(&mut self) -> Result<Option<UnitChunk>> {
+        match self {
+            SourceCursor::Mysql(c) => c.next_chunk().await,
+            SourceCursor::Postgres(c) => c.next_chunk().await,
+        }
+    }
+
+    fn units(&self) -> usize {
+        match self {
+            SourceCursor::Mysql(c) => c.units(),
+            SourceCursor::Postgres(c) => c.units(),
+        }
+    }
+
+    async fn finish(self) -> Result<()> {
+        match self {
+            SourceCursor::Mysql(c) => c.finish().await,
+            SourceCursor::Postgres(c) => c.finish().await,
+        }
+    }
+}
+
+/// The end of a read op's connection: a MySQL one returns to its pool when dropped, a PostgreSQL
+/// source backend goes back through [`Endpoint::recycle_pg`] when its reads finished (`clean`) and
+/// is closed otherwise (E3b).
+fn release_read(run: &Run, c: WriteConn, clean: bool) {
+    match c {
+        WriteConn::Mysql(c) => drop(c),
+        WriteConn::Postgres(c) => run.read.recycle_pg(c, clean),
     }
 }
 

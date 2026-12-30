@@ -55,7 +55,7 @@
 use crate::accumulate::{UnitSet, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Position};
-use crate::engine::connect::{connect_source, connect_target, no_answer, SourceConn};
+use crate::engine::connect::{connect_source_role, connect_target, no_answer, SourceConn};
 use crate::engine::read::{
     derive_pending, lookups, name_lookups, presence_lookups, MvFut, PosFut, Reads, RowsFut,
 };
@@ -72,7 +72,7 @@ use crate::source::SourceCaps;
 use crate::supervisor::{self, Supervisor};
 use crate::target::{self, MvFilter};
 use anyhow::{anyhow, bail, Result};
-use mysql_async::{Row, Value};
+use mysql_async::Value;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -410,29 +410,15 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildRepo
 
 impl BufferedCtx {
     async fn run(&mut self) -> Result<Buffered> {
-        // E3a: on a PostgreSQL source the catch-up's reads are E3b's, and a build whose buffer
-        // holds nothing — no key, no whole-view debt — has nothing to read: it answers what a run
-        // over an empty buffer answers, with no session opened. A buffer with something in it
-        // still reaches the MySQL-family session below and its named refusal.
-        if matches!(self.src_opts, target::Opts::Postgres(_)) && self.dirty.is_empty() {
-            return Ok(Buffered {
-                failed: Vec::new(),
-                rest: std::mem::take(&mut self.dirty),
-                recent: std::mem::take(&mut self.recent),
-                work: std::mem::take(&mut self.work),
-                err: None,
-            });
-        }
         // The source session first: every lookup read runs on it, as the build's one big
-        // SELECT runs on its own.
+        // SELECT runs on its own. In the source's family (E3b): a PostgreSQL source's lookups run
+        // on a session of its own kind ([`crate::pgsrc::read`]).
         let metrics = self.metrics.clone();
         let wait = self.lock_wait_s;
-        let opts = super::connect::mysql_opts(&self.src_opts, "the catch-up read")?.clone();
-        let conn = connect_source(&opts, wait, &metrics).await?;
-        let peer = target::Opts::Mysql(opts);
-        self.src = Some(SourceConn::from_mysql(
+        let conn = connect_source_role(&self.src_opts, wait, &metrics).await?;
+        self.src = Some(SourceConn::new(
             conn,
-            peer,
+            self.src_opts.clone(),
             self.target_timeout,
             &metrics,
         ));
@@ -461,7 +447,7 @@ impl BufferedCtx {
 
     /// One statement on the task's source session, through [`SourceConn::run`] as the engine's
     /// `Reads::source` runs it.
-    async fn sq(&mut self, sql: String, params: Vec<Value>) -> Result<Vec<Row>> {
+    async fn sq(&mut self, sql: String, params: Vec<Value>) -> Result<Vec<Vec<Value>>> {
         let fresh = self.caps.fresh_snapshot;
         let src = self
             .src

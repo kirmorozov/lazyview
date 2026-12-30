@@ -153,6 +153,7 @@ PGSRC_LEGS_PINNED=(
   cursor
   ddl-check
   engine-build
+  engine-reads
   engine-stream
   export-snapshot
   failover-engine-branch-stop

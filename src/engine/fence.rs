@@ -783,18 +783,37 @@ impl Engine {
         // degradation the owner rule forbids. A PostgreSQL source's fence is its own server's
         // snapshot (`crate::pgsrc::fence`, run by the flush at the slot's boundary), never a wait.
         //
-        // E3a's one exact answer before E3c wires that fence into the flush: while the stream has
-        // delivered no change of a table the views read since this run began (`pg_delivered`, and
-        // the transaction open now), there is no delivered transaction a read could miss — every
-        // read sees at least the state the run started from (the first wave's exported snapshot,
-        // or the saved position a resumed run's views were applied to), and whatever commits later
-        // is delivered later and answered then. That is what lets a first build swap in. From the
-        // first delivered change on, the refusal below stands, unchanged.
-        if self.cfg.source_family == crate::dialect::Family::Postgres
-            && !self.pg_delivered
-            && !self.txn_view_seen
-        {
-            return Ok(true);
+        //
+        // E3b (lv-super's ruling of 2026-12-29, the minimal flush fence): inside a stream flush the
+        // answer is that flush's server snapshot, asked once by `flush_draining` before the flush
+        // and mapped by #1071's `pgsrc::fence::flush_step` — no verdict logic here. `Read`: every
+        // delivered transaction is visible, read. `Hold`: not yet (or the question was lost on a
+        // session that can be asked again) — everything stays buffered for the next flush, within
+        // the buffers' existing bounds, and no visibility delay stands in. `Reopen`: the stream is
+        // re-opened at the saved cursor after this flush (an xid-0 batch, or a closed fence
+        // session), with nothing read now.
+        if self.cfg.source_family == crate::dialect::Family::Postgres {
+            use crate::pgsrc::fence::FlushStep;
+            match self.pg_fence {
+                Some(FlushStep::Read) => return Ok(true),
+                Some(FlushStep::Hold) => return Ok(false),
+                Some(FlushStep::Reopen) => {
+                    self.pg_reopen = true;
+                    return Ok(false);
+                }
+                None => {}
+            }
+            // Outside a stream flush (the DDL drain and the shutdown flush, which E3c threads the
+            // reader into): E3a's one exact answer. While the stream has delivered no change of a
+            // table the views read since this run began (`pg_delivered`, and the transaction open
+            // now), there is no delivered transaction a read could miss — every read sees at least
+            // the state the run started from (the first wave's exported snapshot, or the saved
+            // position a resumed run's views were applied to), and whatever commits later is
+            // delivered later and answered then. From the first delivered change on, the refusal
+            // below stands, unchanged.
+            if !self.pg_delivered && !self.txn_view_seen {
+                return Ok(true);
+            }
         }
         refuse_postgres_at_fence(self.cfg.source_family)?;
         // Read endpoint (PR G §3.1): the one wait of the flush is the executed **set** at the

@@ -200,6 +200,24 @@ impl Engine {
             None
         };
         self.otel_batch = otel_flush.as_ref().and_then(otel::Span::trace_parent);
+        // The minimal PostgreSQL flush fence (#57, E3b; lv-super's ruling of 2026-12-29): before
+        // this flush reads anything, the stream asks its server once whether every transaction it
+        // delivered is visible now, and the existing verdict mapping (`pgsrc::fence::flush_step`,
+        // #1071) says what the flush does — `Engine::fence` answers that one step for the whole
+        // flush. A MySQL stream pays the one match below and nothing else. Cost: one snapshot
+        // statement per flush when the stream delivered a transaction no snapshot has proven yet,
+        // none otherwise; never per event (`PgReader::flush_step`).
+        #[cfg(feature = "service")]
+        if let Reader::Postgres(r) = reader {
+            let (step, outcome) = r.flush_step().await;
+            if let Some(why) = outcome.reason() {
+                debug!(
+                    ?step,
+                    "the PostgreSQL visibility fence could not answer: {why}"
+                );
+            }
+            self.pg_fence = Some(step);
+        }
         let r = {
             let mut flush = on_heap(|| self.flush());
             loop {
@@ -249,6 +267,8 @@ impl Engine {
                 }
             }
         };
+        // The answer was this flush's; the next one asks again.
+        self.pg_fence = None;
         // A flush that outran its writes: while it ran the stream moved past what it applied by
         // more than the budget of the changes kept for targets that are behind — the targets
         // answered every write, yet demonstrably fall behind (a starved link; #215). Reported

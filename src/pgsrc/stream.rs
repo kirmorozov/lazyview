@@ -1273,6 +1273,18 @@ impl PgReader {
         super::fence::visibility(self.slot.client(), &mut self.unproven).await
     }
 
+    /// The flush's question before it reads the sources (#57, E3b — lv-super's ruling of 2026-12-29:
+    /// the minimal flush fence): [`PgReader::fence`], and the one mapping of its answer to what the
+    /// flush does ([`super::fence::flush_step`], asked of the batch the answer was given for). No
+    /// verdict logic of its own. One statement on the slot's ordinary session when the stream
+    /// delivered a transaction no snapshot has proven yet, none otherwise; never per event. What the
+    /// answer proved leaves the batch, so [`PgReader::flush_and_ack`] later in the same flush asks
+    /// nothing about it again.
+    pub async fn flush_step(&mut self) -> (super::fence::FlushStep, super::fence::Outcome) {
+        let outcome = self.fence().await;
+        (super::fence::flush_step(&outcome, &self.unproven), outcome)
+    }
+
     /// What [`PgReader::fence`] still owes a verdict for: the ids of the `Begin`s no snapshot was seen
     /// to contain yet, oldest first, [`super::fence::MAX_UNPROVEN`] at most. A flush reads nothing from
     /// this; the live legs assert it against the transactions they streamed.

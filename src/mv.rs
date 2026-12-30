@@ -3029,9 +3029,7 @@ pub(crate) fn vanished_of(keys: Vec<Key>, answers: &HashSet<Key>) -> Vanished {
     if answers.iter().any(|a| !asked.contains(a)) {
         return Vanished::Ambiguous;
     }
-    Vanished::Keys(
-        keys.into_iter().filter(|k| !answers.contains(k)).collect(),
-    )
+    Vanished::Keys(keys.into_iter().filter(|k| !answers.contains(k)).collect())
 }
 
 /// The datums a row is compared and grouped by in [`diff`]: JSON values (MySQL/Percona `json`
