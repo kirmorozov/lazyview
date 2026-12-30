@@ -5952,6 +5952,8 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
+        // The view is written in its source's family: a PostgreSQL catalog plans only a
+        // PostgreSQL-family definition.
         let def = parse_definition_in(
             Family::Postgres,
             &format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"),
