@@ -629,7 +629,10 @@ async fn wait_far_same(
             .map(|i| format!("o.c{i}::text"))
             .collect::<Vec<_>>()
             .join(", "),
-        (1..=n).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ")
+        (1..=n)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     let got_sql = format!(
         "SELECT {} FROM {}.{}",
@@ -642,28 +645,32 @@ async fn wait_far_same(
     );
     let client = far.client().await?;
     let client = &client;
-    common::wait_until(&format!("far's {view} to hold the source's rows"), BOUND, || {
-        let alive = eng.check_alive();
-        let (want_sql, got_sql) = (&want_sql, &got_sql);
-        async move {
-            alive?;
-            let mut want = src.text_rows(want_sql).await?;
-            // The table is not there before the first build swaps it in.
-            let Ok(rows) = client.query(got_sql.as_str(), &[]).await else {
-                return Ok(false);
-            };
-            let mut got = Vec::with_capacity(rows.len());
-            for r in &rows {
-                let mut cells = Vec::with_capacity(r.len());
-                for i in 0..r.len() {
-                    cells.push(r.try_get::<_, Option<String>>(i)?);
+    common::wait_until(
+        &format!("far's {view} to hold the source's rows"),
+        BOUND,
+        || {
+            let alive = eng.check_alive();
+            let (want_sql, got_sql) = (&want_sql, &got_sql);
+            async move {
+                alive?;
+                let mut want = src.text_rows(want_sql).await?;
+                // The table is not there before the first build swaps it in.
+                let Ok(rows) = client.query(got_sql.as_str(), &[]).await else {
+                    return Ok(false);
+                };
+                let mut got = Vec::with_capacity(rows.len());
+                for r in &rows {
+                    let mut cells = Vec::with_capacity(r.len());
+                    for i in 0..r.len() {
+                        cells.push(r.try_get::<_, Option<String>>(i)?);
+                    }
+                    got.push(cells);
                 }
-                got.push(cells);
+                want.sort();
+                got.sort();
+                Ok(want == got)
             }
-            want.sort();
-            got.sort();
-            Ok(want == got)
-        }
-    })
+        },
+    )
     .await
 }
