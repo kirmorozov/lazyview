@@ -50,10 +50,31 @@ const BURST_TXN: usize = 250;
 
 /// The most bytes of prepared statements one engine session may still hold once a burst is
 /// applied: the driver cache's 32 statements, now only those of at most `PREPARED_PARAMS_KEPT`
-/// (64) parameters (src/mv.rs). With these views the fixed sessions hold at most 2.1 MB on every
-/// flavor of the matrix at either burst; main (f4e4bbef), which keeps the large lookups too, held
-/// 12.8 MB (MariaDB) to 337 MB (MySQL) at the larger burst, so the bound fails it on every flavor.
-const RETAINED_MAX: u64 = 6 << 20;
+/// (64) parameters (src/mv.rs). What the busiest session kept, in MB at 250 / 1,000 rows, on
+/// every flavor of the matrix (fixed = this change, measured at 94aca802; main = f4e4bbef's code
+/// with this test):
+///
+/// | flavor         | fixed       | main          |
+/// |----------------|-------------|---------------|
+/// | mysql80        | 1.95 / 1.95 | 111.8 / 336.6 |
+/// | mysql84        | 1.87 / 1.87 | 111.5 / 336.3 |
+/// | mysql97        | 1.98 / 2.05 | 111.5 / 336.3 |
+/// | mysql2610      | 1.98 / 2.05 | 111.5 / 336.3 |
+/// | percona84      | 1.73 / 1.78 | 75.1 / 264.9  |
+/// | percona97      | 1.73 / 2.08 | 74.7 / 241.2  |
+/// | mariadb106     | 0.52 / 0.75 | 6.06 / 14.4   |
+/// | mariadb1011    | 0.56 / 0.82 | 7.04 / 12.8   |
+/// | mariadb114     | 0.52 / 0.72 | 8.84 / 13.2   |
+/// | mariadb118     | 0.56 / 0.72 | 8.09 / 13.9   |
+/// | mariadb123     | 0.52 / 0.65 | 5.90 / 13.7   |
+/// | mariadb130     | 0.52 / 0.62 | 8.55 / 12.9   |
+/// | mariadb131     | 0.56 / 0.62 | 7.50 / 14.1   |
+/// | mariadb132-pre | 0.56 / 0.69 | 8.65 / 14.3   |
+///
+/// The bound sits in the gap with margin on both sides: twice the most a fixed session keeps
+/// (2.08 MB), 1.4 times under the least main keeps at the smaller burst (5.90 MB) and three times
+/// under it at the larger one (12.8 MB), so each burst alone fails main on every flavor.
+const RETAINED_MAX: u64 = 4 << 20;
 
 /// The most bytes of prepared statements one engine session may hold at any moment of a burst:
 /// [`RETAINED_MAX`] and the one large statement in flight, a lookup of at most a chunk of rows per
