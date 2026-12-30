@@ -506,8 +506,9 @@ fn lifecycle_start_modes() {
 }
 
 /// The views of the full-mode proofs: one kept incrementally, one in full mode with a row key
-/// (`UNION`), and one in full mode with no key at all (`UNION ALL` of bare values: duplicates are
-/// rows of their own, so the table has no unique index to upsert by).
+/// (`UNION`), and one in full mode with no key at all (`UNION` of bare values: no source key is
+/// selected, so the table has no unique index to upsert by. Main's UNION ALL branch planner is
+/// intentionally left to cover that separate incremental shape).
 fn full_mode_proof_views() -> Vec<ViewSpec> {
     vec![
         ViewSpec::new(
@@ -523,7 +524,7 @@ fn full_mode_proof_views() -> Vec<ViewSpec> {
         ViewSpec::new(
             "v_kind_list",
             Kind::Full,
-            "SELECT kind FROM t1 WHERE kind = 'a' UNION ALL SELECT kind FROM t2 WHERE active = 1",
+            "SELECT kind FROM t1 WHERE kind = 'a' UNION SELECT kind FROM t2 WHERE active = 1",
         ),
     ]
 }
