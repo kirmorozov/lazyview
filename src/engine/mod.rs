@@ -52,6 +52,8 @@ mod read;
 mod reconcile;
 mod refresh;
 mod routes;
+#[doc(hidden)]
+pub mod samples;
 mod slots;
 mod source_session;
 mod startup;

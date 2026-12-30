@@ -239,7 +239,7 @@ fn attach_semis(
         s.selection = Some(where_);
     }
     plan.lookup_where = Some(Box::new(lookup_where));
-    plan.sql = Statements::of(plan);
+    plan.sql = Statements::of(plan).map_err(|e| Refused::Reason(e.to_string()))?;
     Ok(())
 }
 

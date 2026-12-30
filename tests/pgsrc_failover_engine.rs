@@ -1,5 +1,13 @@
-//! The ENGINE across a real PostgreSQL promotion: a stop that a running engine's reconnect gets from
-//! the resume gate holds after a restart.
+//! The ENGINE across a real PostgreSQL promotion: it follows a promote on the name it streams from,
+//! it restarts on the promoted node, and a stop that a running engine's reconnect gets from the
+//! resume gate holds after a restart.
+//!
+//! Following a promote: every stream connect logs one failover line for the node it reached. On the
+//! guarded old primary that line is `failover: ready`, and the guard holds back every change the
+//! standby did not have, so nothing past the promoted node's branch point is read, saved or acked.
+//! On the promoted node, which still names the standby it used to be, the line is one ERROR naming
+//! the absent physical slot and its fix, and the stream waits there until the operator clears the
+//! entry, then carries on without a restart.
 //!
 //! `tests/pgsrc_failover.rs` proves the reader's half: `PgReader::connect` stops a position past a
 //! promoted node's branch point. This file proves what the engine does with that stop. A running
@@ -12,12 +20,15 @@
 //! The pieces: the `pg<major>-ha` pair of `docker-compose.test.yml` (`common::pg_ha`), an in-process
 //! TCP relay standing in for the VIP or DNS name that follows the primary (`common::endpoint`), and an
 //! engine with no views whose own tables live on a MySQL-family server (`LAZYVIEW_TEST_DSNS`), as in
-//! `tests/pgsrc_engine_stream.rs`. The persist interval is an hour, so no periodic save can be what
-//! moves the row past the branch point: the start's save and the stop's save are the only two.
+//! `tests/pgsrc_engine_stream.rs`. In the branch stop the persist interval is an hour, so no periodic
+//! save can be what moves the row past the branch point: the start's save and the stop's save are
+//! the only two.
 //!
-//! `LAZYVIEW_TEST_REQUIRE_PG_HA=1` makes a missing pair a failure; the leg that runs this test
-//! (`scripts/pgsrc-legs.d/23f-failover-engine-branch-stop.sh`) sets it, resets the pair first (a
-//! standby is promotable once) and supplies the MySQL server. Every wait is a bounded condition wait.
+//! `LAZYVIEW_TEST_REQUIRE_PG_HA=1` makes a missing pair a failure; the legs that run these tests
+//! (`scripts/pgsrc-legs.d/23f-failover-engine-branch-stop.sh`, `23g-failover-engine-follow.sh`,
+//! `23h-failover-engine-restart.sh`) set it, reset the pair first (a standby is promotable once, so
+//! each test promotes on a pair of its own) and supply the MySQL server. Every wait is a bounded
+//! condition wait.
 
 mod common;
 
@@ -32,29 +43,62 @@ use lazyview::pgsrc::resume;
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name};
 use lazyview::pgsrc::transport;
 use mysql_async::prelude::*;
+use tokio_postgres::Client;
 
 /// Each bounded wait of this leg: a reconnect, a stop or a start is seconds; this only ends a run that
 /// is not moving at all.
 const BOUND: Duration = Duration::from_secs(120);
 
-/// No periodic save inside the leg (its idle backstop is twelve times this).
+/// No periodic save inside the branch stop (its idle backstop is twelve times this).
 const PERSIST_MS: &str = "3600000";
+
+/// The follow and restart legs save as a running engine does, so the row moves with the stream.
+const FOLLOW_PERSIST_MS: &str = "200";
+
+/// The three engine legs; each promotes its pair once.
+#[derive(Clone, Copy)]
+enum Scenario {
+    BranchStop,
+    Follow,
+    Restart,
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pgsrc_failover_engine_a_branch_stop_survives_a_restart() {
-    const TEST: &str = "pgsrc_failover_engine_a_branch_stop_survives_a_restart";
-    let Some(pair) = pg_ha::pair_or_skip(TEST) else {
+    scenario(
+        "pgsrc_failover_engine_a_branch_stop_survives_a_restart",
+        Scenario::BranchStop,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgsrc_failover_engine_follows_a_promote() {
+    scenario("pgsrc_failover_engine_follows_a_promote", Scenario::Follow).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pgsrc_failover_engine_restarts_across_a_promote() {
+    scenario(
+        "pgsrc_failover_engine_restarts_across_a_promote",
+        Scenario::Restart,
+    )
+    .await;
+}
+
+async fn scenario(test: &str, which: Scenario) {
+    let Some(pair) = pg_ha::pair_or_skip(test) else {
         return;
     };
     let Some(meta) = common::servers().and_then(|s| s.into_iter().next()) else {
         common::skip_scenario(
-            TEST,
+            test,
             "no MySQL-family server in LAZYVIEW_TEST_DSNS for lazyview's own tables",
         );
         return;
     };
-    if let Err(e) = leg(&pair, &meta.base_dsn).await {
-        panic!("{TEST} [{}]: {e:#}", meta.flavor);
+    if let Err(e) = leg(&pair, &meta.base_dsn, which).await {
+        panic!("{test} [{}]: {e:#}", meta.flavor);
     }
 }
 
@@ -69,9 +113,13 @@ struct Names {
     defs: String,
 }
 
-async fn leg(pair: &pg_ha::HaPair, mysql_dsn: &str) -> Result<()> {
+async fn leg(pair: &pg_ha::HaPair, mysql_dsn: &str, which: Scenario) -> Result<()> {
     let sfx = rand::random::<u32>();
-    let instance = format!("habranch{sfx}");
+    let instance = match which {
+        Scenario::BranchStop => format!("habranch{sfx}"),
+        Scenario::Follow => format!("hafollow{sfx}"),
+        Scenario::Restart => format!("harestart{sfx}"),
+    };
     let n = Names {
         slot: slot_name(&instance),
         instance,
@@ -87,7 +135,11 @@ async fn leg(pair: &pg_ha::HaPair, mysql_dsn: &str) -> Result<()> {
     my.query_drop(format!("CREATE DATABASE `{}`", n.defs))
         .await?;
     lazyview::meta::ensure(&mut my, &n.schema, &n.defs).await?;
-    let r = run(pair, mysql_dsn, &n, &mut my).await;
+    let r = match which {
+        Scenario::BranchStop => run(pair, mysql_dsn, &n, &mut my).await,
+        Scenario::Follow => follow(pair, mysql_dsn, &n, &mut my).await,
+        Scenario::Restart => restart(pair, mysql_dsn, &n, &mut my).await,
+    };
     // Best effort: the run's own objects go with it (the leg resets the pair anyway).
     let _ = my.query_drop(format!("DROP DATABASE `{}`", n.defs)).await;
     let _ = my
@@ -116,14 +168,9 @@ async fn leg(pair: &pg_ha::HaPair, mysql_dsn: &str) -> Result<()> {
     r
 }
 
-async fn run(
-    pair: &pg_ha::HaPair,
-    mysql_dsn: &str,
-    n: &Names,
-    my: &mut mysql_async::Conn,
-) -> Result<()> {
-    // 1. The instance's failover slot on the primary, and a copy the standby can use: the engine
-    //    takes the slot it finds (it is the instance's by name), so the copy is ready before it starts.
+/// The instance's failover slot on the primary, and a copy the standby can use: the engine takes
+/// the slot it finds (it is the instance's by name), so the copy is ready before it starts.
+async fn prepare(pair: &pg_ha::HaPair, n: &Names) -> Result<()> {
     let setup = pair.primary().await?;
     setup
         .query(
@@ -145,10 +192,21 @@ async fn run(
         .advance_until_synchronized(&n.slot, &n.publication, &n.scratch)
         .await?;
     eprintln!("[pgsrc_failover_engine] usable standby copy after {rounds} advance round(s)");
+    Ok(())
+}
+
+async fn run(
+    pair: &pg_ha::HaPair,
+    mysql_dsn: &str,
+    n: &Names,
+    my: &mut mysql_async::Conn,
+) -> Result<()> {
+    // 1. The slot and its usable copy on the standby.
+    prepare(pair, n).await?;
 
     // 2. The engine, on the name that points at the primary.
     let ep = Endpoint::bind(&host_port(&pair.primary_dsn)?)?;
-    let env = engine_env(&ep.dsn(&pair.primary_dsn)?, mysql_dsn, n);
+    let env = engine_env(&ep.dsn(&pair.primary_dsn)?, mysql_dsn, n, PERSIST_MS);
     let logs = common::logs_root().join(format!("pgsrc_failover_engine-{}", n.instance));
     std::fs::create_dir_all(&logs)?;
     let mut eng = spawn(&env, &logs, 0)?;
@@ -261,9 +319,371 @@ async fn run(
     Ok(())
 }
 
+/// The engine follows a promote on the name it streams from, without a restart.
+async fn follow(
+    pair: &pg_ha::HaPair,
+    mysql_dsn: &str,
+    n: &Names,
+    my: &mut mysql_async::Conn,
+) -> Result<()> {
+    prepare(pair, n).await?;
+    let ep = Endpoint::bind(&host_port(&pair.primary_dsn)?)?;
+    let env = engine_env(&ep.dsn(&pair.primary_dsn)?, mysql_dsn, n, FOLLOW_PERSIST_MS);
+    let logs = common::logs_root().join(format!("pgsrc_failover_engine-{}", n.instance));
+    std::fs::create_dir_all(&logs)?;
+    let mut eng = spawn(&env, &logs, 0)?;
+
+    // 1. The guarded pair: the first connect's line says a promote now continues.
+    eng.wait_log_line("streaming binlog", BOUND).await?;
+    let first = verdict_lines(&eng.log_path)?;
+    ensure!(
+        first.len() == 1 && first[0].contains("failover: ready"),
+        "the first connect to the guarded primary logged {first:?}"
+    );
+    let rebuilds = eng.snapshot().full_rebuilds;
+    let old_primary = pair.primary().await?;
+    let old_facts = facts(&pair.primary_dsn, n).await?;
+
+    // 2. Batch A: read, saved and acked on the primary.
+    let a = write_row(&old_primary, n, 1, "a").await?;
+    let a_at = wait_begun(&mut eng, a, "batch A").await?;
+    wait_acked_and_saved(&mut eng, my, &old_primary, n, a_at).await?;
+
+    // 3. The promote. Batch B on the old primary is past the branch point, and the old primary's
+    //    guard holds it back: the standby it waits for is the node that was just promoted.
+    pair.promote().await?;
+    let new_facts = facts(&pair.standby_dsn, n).await?;
+    let fork = branch_point(&old_facts, &new_facts)?;
+    let b = write_row(&old_primary, n, 2, "b").await?;
+    wait_held(&old_primary, n, "the old primary").await?;
+    let read_to = eng.applied().map_or(0, |p| p.pos);
+    let saved = lsn_of(&saved_cursor(my, n).await?)?;
+    let acked = confirmed(&old_primary, n).await?.unwrap_or(0);
+    ensure!(
+        read_to <= fork && saved <= fork && acked <= fork,
+        "past the branch point {} while the guard held batch B: read {}, saved {}, acked {}",
+        cursor_text(fork),
+        cursor_text(read_to),
+        cursor_text(saved),
+        cursor_text(acked)
+    );
+    ensure!(
+        begun_at(&eng.log_path, b)?.is_none(),
+        "the engine read batch B (xid {b}) from the old primary past its guard"
+    );
+
+    // 4. The name moves to the promoted node. The reconnect is admitted there, and its line is one
+    //    ERROR naming the standby that node still waits for, with the fix.
+    ep.switch(&host_port(&pair.standby_dsn)?);
+    let stale = eng
+        .wait_log_line("named by synchronized_standby_slots is absent", BOUND)
+        .await?;
+    ensure!(
+        stale.contains("ERROR")
+            && stale.contains("failover: degraded (")
+            && stale.contains("; fixes: "),
+        "the promoted node's line: {stale}"
+    );
+
+    // 5. Batch C on the promoted node waits behind that entry: not read, not acked.
+    let new_primary = pair.standby().await?;
+    let c = write_row(&new_primary, n, 3, "c").await?;
+    wait_held(&new_primary, n, "the promoted node").await?;
+    ensure!(
+        begun_at(&eng.log_path, c)?.is_none(),
+        "the engine read batch C (xid {c}) past the promoted node's stale guard"
+    );
+    let held = confirmed(&new_primary, n).await?.unwrap_or(0);
+    ensure!(
+        held <= fork,
+        "the promoted node's slot confirmed {} past the branch point {} while it was held",
+        cursor_text(held),
+        cursor_text(fork)
+    );
+
+    // 6. The operator's fix, on the running stream: C arrives, and it is saved on the new timeline
+    //    and acked on the promoted node, with no restart and no rebuild.
+    pair.clear_synchronized_standby_slots().await?;
+    let c_at = wait_begun(&mut eng, c, "batch C").await?;
+    let saved = wait_acked_and_saved(&mut eng, my, &new_primary, n, c_at).await?;
+    ensure!(
+        saved.ends_with(&format!(":timeline={}]", new_facts.timeline)),
+        "the saved cursor {saved} is not on the promoted node's timeline {}",
+        new_facts.timeline
+    );
+    eng.check_alive()?;
+    let now = eng.snapshot().full_rebuilds;
+    ensure!(
+        now == rebuilds,
+        "full_rebuilds moved from {rebuilds} to {now} across the promote"
+    );
+    let (connects, verdicts) = (
+        count_in(&eng.log_path, "streaming binlog")?,
+        verdict_lines(&eng.log_path)?,
+    );
+    ensure!(
+        connects >= 2 && verdicts.len() == connects,
+        "{connects} stream connect(s) logged {} failover line(s): {verdicts:?}",
+        verdicts.len()
+    );
+    eng.stop().await
+}
+
+/// A clean stop, a promote, and a start on the promoted node: admitted on the new timeline from the
+/// saved position, and the change written there arrives.
+async fn restart(
+    pair: &pg_ha::HaPair,
+    mysql_dsn: &str,
+    n: &Names,
+    my: &mut mysql_async::Conn,
+) -> Result<()> {
+    prepare(pair, n).await?;
+    let ep = Endpoint::bind(&host_port(&pair.primary_dsn)?)?;
+    let env = engine_env(&ep.dsn(&pair.primary_dsn)?, mysql_dsn, n, FOLLOW_PERSIST_MS);
+    let logs = common::logs_root().join(format!("pgsrc_failover_engine-{}", n.instance));
+    std::fs::create_dir_all(&logs)?;
+
+    // 1. A run on the primary that reads batch A, then a clean stop.
+    let mut eng = spawn(&env, &logs, 0)?;
+    eng.wait_log_line("streaming binlog", BOUND).await?;
+    let old_primary = pair.primary().await?;
+    let a = write_row(&old_primary, n, 1, "a").await?;
+    let a_at = wait_begun(&mut eng, a, "batch A").await?;
+    wait_acked_and_saved(&mut eng, my, &old_primary, n, a_at).await?;
+    eng.stop().await?;
+    let stopped = lsn_of(&saved_cursor(my, n).await?)?;
+    let old_facts = facts(&pair.primary_dsn, n).await?;
+
+    // 2. The promote and the operator's fix on the promoted node; batch C is written there and the
+    //    name follows the promoted node.
+    pair.promote().await?;
+    pair.clear_synchronized_standby_slots().await?;
+    let new_facts = facts(&pair.standby_dsn, n).await?;
+    let fork = branch_point(&old_facts, &new_facts)?;
+    ensure!(
+        stopped <= fork,
+        "the stop saved {} past the branch point {}",
+        cursor_text(stopped),
+        cursor_text(fork)
+    );
+    let new_primary = pair.standby().await?;
+    let c = write_row(&new_primary, n, 3, "c").await?;
+    ep.switch(&host_port(&pair.standby_dsn)?);
+
+    // 3. The restart: admitted with the promoted node's timeline, streaming from the saved position,
+    //    and C arrives, saved and acked there.
+    let mut again = spawn(&env, &logs, 1)?;
+    let admitted = again
+        .wait_log_line("PostgreSQL stream admitted", BOUND)
+        .await?;
+    ensure!(
+        admitted.contains(&format!("timeline={}", new_facts.timeline)),
+        "the restart was not admitted on timeline {}: {admitted}",
+        new_facts.timeline
+    );
+    let streaming = again.wait_log_line("streaming binlog", BOUND).await?;
+    let resumed = format!("{}:{stopped}", cursor_text(stopped));
+    ensure!(
+        streaming.contains(&resumed),
+        "the restart streams from `{streaming}`, the saved position is {resumed}"
+    );
+    let c_at = wait_begun(&mut again, c, "batch C").await?;
+    let saved = wait_acked_and_saved(&mut again, my, &new_primary, n, c_at).await?;
+    ensure!(
+        saved.ends_with(&format!(":timeline={}]", new_facts.timeline)),
+        "the saved cursor {saved} is not on the promoted node's timeline {}",
+        new_facts.timeline
+    );
+    let rebuilds = again.snapshot().full_rebuilds;
+    ensure!(rebuilds == 0, "the restart rebuilt {rebuilds} time(s)");
+    // The promoted node has no standby now: its one line says so.
+    let verdicts = verdict_lines(&again.log_path)?;
+    let connects = count_in(&again.log_path, "streaming binlog")?;
+    ensure!(
+        !verdicts.is_empty()
+            && verdicts.len() == connects
+            && verdicts[0].contains("failover: degraded (")
+            && verdicts[0].contains("synchronized_standby_slots is empty"),
+        "{connects} stream connect(s) of the restart logged {verdicts:?}"
+    );
+    again.stop().await
+}
+
+/// The LSN where the promoted node's history left the old primary's timeline.
+fn branch_point(old: &resume::ServerFacts, new: &resume::ServerFacts) -> Result<u64> {
+    ensure!(
+        new.timeline > old.timeline,
+        "the promoted node answers timeline {}, the old primary {}: no branch to judge",
+        new.timeline,
+        old.timeline
+    );
+    new.history
+        .iter()
+        .find(|h| h.from == old.timeline)
+        .map(|h| h.at)
+        .with_context(|| {
+            format!(
+                "the promoted node's history does not name timeline {}",
+                old.timeline
+            )
+        })
+}
+
+/// One committed row in the run's table on the node `c` reaches; answers its transaction id.
+async fn write_row(c: &Client, n: &Names, id: i64, v: &str) -> Result<u32> {
+    let xid: String = c
+        .query_one(
+            &format!(
+                "INSERT INTO {}(id, v) VALUES ($1, $2) RETURNING xmin::text",
+                n.tbl
+            ),
+            &[&id, &v],
+        )
+        .await
+        .with_context(|| format!("write row {id}"))?
+        .try_get(0)?;
+    xid.parse()
+        .with_context(|| format!("the transaction id `{xid}`"))
+}
+
+/// The `final_lsn` the engine logged when transaction `xid` began to arrive, if it did.
+fn begun_at(log: &std::path::Path, xid: u32) -> Result<Option<u64>> {
+    let want = format!("xid={xid}");
+    let text = std::fs::read_to_string(log)?;
+    for line in text
+        .lines()
+        .filter(|l| l.contains("a transaction's changes begin to arrive"))
+    {
+        if line.split_whitespace().any(|f| f == want) {
+            let lsn = line
+                .split_whitespace()
+                .find_map(|f| f.strip_prefix("final_lsn="))
+                .with_context(|| format!("no final_lsn in: {line}"))?;
+            return Ok(Some(lsn.parse()?));
+        }
+    }
+    Ok(None)
+}
+
+/// Waits until the engine has begun to read transaction `xid`; answers its `final_lsn`.
+async fn wait_begun(eng: &mut common::Engine, xid: u32, what: &str) -> Result<u64> {
+    let mut at = None;
+    wait_until(
+        &format!("the engine to read {what} (xid {xid})"),
+        BOUND,
+        || {
+            let alive = eng.check_alive();
+            let seen = begun_at(&eng.log_path, xid);
+            if let Ok(Some(lsn)) = &seen {
+                at = Some(*lsn);
+            }
+            async move {
+                alive?;
+                Ok(seen?.is_some())
+            }
+        },
+    )
+    .await?;
+    at.context("the wait ended without the transaction")
+}
+
+/// Waits until the slot on the node `c` reaches confirms past `at`, then reads the saved cursor:
+/// the ack follows the save, so the save is at or past the ack. Answers the saved cursor.
+async fn wait_acked_and_saved(
+    eng: &mut common::Engine,
+    my: &mut mysql_async::Conn,
+    c: &Client,
+    n: &Names,
+    at: u64,
+) -> Result<String> {
+    wait_until(
+        &format!("the slot to confirm past {}", cursor_text(at)),
+        BOUND,
+        || {
+            let alive = eng.check_alive();
+            async move {
+                alive?;
+                Ok(confirmed(c, n).await?.is_some_and(|x| x > at))
+            }
+        },
+    )
+    .await?;
+    let acked = confirmed(c, n).await?.unwrap_or(0);
+    let saved = saved_cursor(my, n).await?;
+    ensure!(
+        lsn_of(&saved)? >= acked,
+        "the slot confirmed {} past the saved {saved}",
+        cursor_text(acked)
+    );
+    Ok(saved)
+}
+
+/// The slot's `confirmed_flush_lsn` on the node `c` reaches.
+async fn confirmed(c: &Client, n: &Names) -> Result<Option<u64>> {
+    let row = c
+        .query_opt(
+            "SELECT confirmed_flush_lsn::text FROM pg_catalog.pg_replication_slots \
+             WHERE slot_name = $1",
+            &[&n.slot],
+        )
+        .await?
+        .with_context(|| format!("no slot `{}` on this node", n.slot))?;
+    let lsn: Option<String> = row.try_get(0)?;
+    lsn.as_deref().map(parse_cursor).transpose()
+}
+
+/// Waits until the walsender of the slot on the node `c` reaches waits for a standby's
+/// confirmation: the guard holds back what that standby does not have.
+async fn wait_held(c: &Client, n: &Names, node: &str) -> Result<()> {
+    wait_until(
+        &format!("{node} to hold the stream for its standby"),
+        BOUND,
+        || async {
+            let row = c
+                .query_opt(
+                    "SELECT a.wait_event::text FROM pg_catalog.pg_replication_slots s \
+                     JOIN pg_catalog.pg_stat_activity a ON a.pid = s.active_pid \
+                     WHERE s.slot_name = $1",
+                    &[&n.slot],
+                )
+                .await?;
+            let event: Option<String> = match row {
+                Some(r) => r.try_get(0)?,
+                None => None,
+            };
+            Ok(event.as_deref() == Some("WaitForStandbyConfirmation"))
+        },
+    )
+    .await
+}
+
+/// The failover lines an engine logged: one per stream connect.
+fn verdict_lines(log: &std::path::Path) -> Result<Vec<String>> {
+    const MARKS: [&str; 4] = [
+        "failover: ready",
+        "failover: degraded (",
+        "failover: unsupported (",
+        "failover: not judged (",
+    ];
+    Ok(std::fs::read_to_string(log)?
+        .lines()
+        .filter(|l| MARKS.iter().any(|m| l.contains(m)))
+        .map(str::to_string)
+        .collect())
+}
+
+fn count_in(log: &std::path::Path, needle: &str) -> Result<usize> {
+    Ok(std::fs::read_to_string(log)?.matches(needle).count())
+}
+
 /// The engine's settings: the source behind the test hook on the relay's DSN, lazyview's tables on
-/// the MySQL server, short cadences except the persist interval.
-fn engine_env(source_dsn: &str, mysql_dsn: &str, n: &Names) -> BTreeMap<String, String> {
+/// the MySQL server, short cadences and the leg's persist interval.
+fn engine_env(
+    source_dsn: &str,
+    mysql_dsn: &str,
+    n: &Names,
+    persist_ms: &str,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for (k, v) in [
         ("LAZYVIEW_DSN", source_dsn),
@@ -273,7 +693,7 @@ fn engine_env(source_dsn: &str, mysql_dsn: &str, n: &Names) -> BTreeMap<String, 
         ("LAZYVIEW_INSTANCE_ID", n.instance.as_str()),
         ("LAZYVIEW_DEFINITIONS_DATABASE", n.defs.as_str()),
         ("LAZYVIEW_HEARTBEAT_MS", "200"),
-        ("LAZYVIEW_POSITION_PERSIST_MS", PERSIST_MS),
+        ("LAZYVIEW_POSITION_PERSIST_MS", persist_ms),
         ("LAZYVIEW_BATCH_WINDOW_MS", "50"),
         ("LAZYVIEW_HEALTH_ADDR", "off"),
     ] {

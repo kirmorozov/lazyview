@@ -46,6 +46,11 @@ pub enum Param {
         charset: String,
         collation: Option<String>,
     },
+    /// A value of a PostgreSQL column, cast to the column's own type as the server names it
+    /// (`format_type`): a row of parameters then has the column's type, whatever it is (`boolean`,
+    /// `uuid`, an enum), and compares with the column without an implicit cast the server lacks.
+    /// The MySQL family has no such column.
+    Typed(String),
 }
 
 /// The MySQL family's text of [`Param::Bytes`] without a length (`crate::catalog::HEX_PARAM`).
@@ -76,7 +81,8 @@ impl Param {
         }
     }
 
-    /// The MySQL family's text, `?` the placeholder: what a statement of that family holds.
+    /// The MySQL family's text, `?` the placeholder: what a statement of that family holds. Only
+    /// for a MySQL-family column ([`Param::Typed`] is none).
     pub fn mysql(&self) -> Cow<'static, str> {
         let mut out = String::new();
         match self.write(Family::Mysql, 0, &mut out) {
@@ -132,6 +138,11 @@ impl Param {
                     };
                     Ok(("CAST(UNHEX(", Cow::Owned(after)))
                 }
+                Param::Typed(ty) => Err(Unsupported {
+                    form: format!("a parameter of the PostgreSQL type `{ty}`"),
+                    from: Family::Postgres,
+                    to: family,
+                }),
             },
             Family::Postgres => match self {
                 Param::Plain => plain("", ""),
@@ -143,6 +154,7 @@ impl Param {
                 Param::Epoch => plain("to_timestamp(", ")"),
                 Param::Bytes(None) => plain("decode(", ", 'hex')"),
                 Param::Json { .. } => plain("CAST(", " AS JSONB)"),
+                Param::Typed(ty) => Ok(("CAST(", Cow::Owned(format!(" AS {ty})")))),
                 Param::Unsigned => Err(refuse("an UNSIGNED parameter".into())),
                 Param::Bytes(Some(n)) => Err(refuse(format!("a BINARY({n}) parameter"))),
                 Param::Text { charset, .. } => Err(refuse(format!(
@@ -209,7 +221,10 @@ pub fn local_time_window(family: Family) -> Result<(), Unsupported> {
 /// The MySQL family's text, as plan dumps have always shown a column's parameter.
 impl fmt::Debug for Param {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.mysql(), f)
+        match self {
+            Param::Typed(ty) => write!(f, "{:?}", format!("CAST($ AS {ty})")),
+            p => fmt::Debug::fmt(&p.mysql(), f),
+        }
     }
 }
 
