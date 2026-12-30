@@ -121,7 +121,10 @@ async fn write_behind_the_snapshot(src: &SrcDb, my_dsn: &str) -> Result<()> {
         .await?;
         // Once: each view was built once, and the stream handed it each change once.
         for v in ["v_items", "v_groups"] {
-            let st = stats(&eng, src, v)?;
+            // The changes buffered during the build reach `/stats` with the next publish (a flush
+            // or the housekeeping tick), which can come just after the swap the state row reports:
+            // wait for the count, bounded, then hold it to exactly once.
+            let st = wait_stats(&mut eng, src, v, |st| st.source_rows >= ROW_CHANGES).await?;
             if st.builds != 1 {
                 bail!(
                     "{v} was built {} times; the first build is its only one",
@@ -209,8 +212,9 @@ async fn join_derivation_and_hop(src: &SrcDb, my_dsn: &str) -> Result<()> {
         "CREATE TABLE customers (id integer PRIMARY KEY, name text, region_id integer)",
         "CREATE TABLE orders (id bigint PRIMARY KEY, customer_id integer, status text NOT NULL, \
          total numeric(10,2))",
-        // A unit of a generated column: the stream of the floor's majors does not carry its value,
-        // so the engine derives it from the source.
+        // A unit of a generated column: the plan never takes one from an image (17's stream leaves
+        // it out; 18's carries it only because the publication must publish it, see
+        // `SrcDb::publish`), so the engine derives it from the source on every major.
         "CREATE TABLE gen_t (id integer PRIMARY KEY, a integer NOT NULL, \
          st integer GENERATED ALWAYS AS (a % 10) STORED)",
         "INSERT INTO regions VALUES (1, 'north'), (2, 'south')",

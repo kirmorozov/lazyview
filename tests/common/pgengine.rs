@@ -86,8 +86,29 @@ impl SrcDb {
                     .await?;
             }
         }
+        // PostgreSQL 18 refuses an UPDATE or DELETE of a table whose replica identity holds a
+        // generated column the publication does not publish ("Replica identity must not contain
+        // unpublished generated columns"), and REPLICA IDENTITY FULL holds every column. So on a
+        // server whose publications can publish stored generated columns (`pubgencols`), the leg's
+        // publication does, as a DBA's has to. A server without the option (17) never publishes
+        // them and never refuses for them. Asked of the catalog: a capability, not a version.
+        let gencols: bool = self
+            .client
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute \
+                 WHERE attrelid = 'pg_catalog.pg_publication'::pg_catalog.regclass \
+                 AND attname = 'pubgencols' AND NOT attisdropped)",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        let with = if gencols {
+            "publish = 'insert,update,delete,truncate', publish_generated_columns = stored"
+        } else {
+            "publish = 'insert,update,delete,truncate'"
+        };
         self.exec(&[&format!(
-            "CREATE PUBLICATION {} FOR TABLE {} WITH (publish = 'insert,update,delete,truncate')",
+            "CREATE PUBLICATION {} FOR TABLE {} WITH ({with})",
             qid(&self.publication),
             tables.join(", ")
         )])
