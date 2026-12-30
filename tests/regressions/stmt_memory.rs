@@ -49,9 +49,11 @@ const SMALL_BURST: usize = 250;
 const BURST_TXN: usize = 250;
 
 /// The most bytes of prepared statements one engine session may still hold once a burst is
-/// applied: the driver cache's 32 statements, each of a view's own size plus at most
-/// `PREPARED_PARAMS_KEPT` (64) parameters (src/mv.rs), a few hundred KB apiece for these views.
-const RETAINED_MAX: u64 = 16 << 20;
+/// applied: the driver cache's 32 statements, now only those of at most `PREPARED_PARAMS_KEPT`
+/// (64) parameters (src/mv.rs). With these views the fixed sessions hold at most 2.1 MB on every
+/// flavor of the matrix at either burst; main (f4e4bbef), which keeps the large lookups too, held
+/// 12.8 MB (MariaDB) to 337 MB (MySQL) at the larger burst, so the bound fails it on every flavor.
+const RETAINED_MAX: u64 = 6 << 20;
 
 /// The most bytes of prepared statements one engine session may hold at any moment of a burst:
 /// [`RETAINED_MAX`] and the one large statement in flight, a lookup of at most a chunk of rows per
