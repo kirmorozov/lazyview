@@ -598,7 +598,11 @@ pub async fn server<C: GenericClient>(client: &C, publication: &str) -> Result<R
 /// it and runs (a definition is then noticed at the next start), as a binlog filter that drops the
 /// definitions schema is warned on a MySQL-family source. No old row is asked of it: its rows only
 /// say that the definitions changed. Once per start, two statements.
-pub async fn defs<C: GenericClient>(client: &C, publication: &str, defs_schema: &str) -> Result<()> {
+pub async fn defs<C: GenericClient>(
+    client: &C,
+    publication: &str,
+    defs_schema: &str,
+) -> Result<()> {
     let info = read_publication(client, publication).await?;
     let covered = read_covered(client, publication).await?;
     let table = Planned::new(defs_schema, crate::meta::DEFS, None, false);
