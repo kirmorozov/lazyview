@@ -1455,6 +1455,15 @@ jobs:
         # through the same script (scripts/chaos-gate.sh --self-test) so the gate cannot regress to
         # hiding a red again. No cargo, no servers: it is the gate checking its own eyes.
         run: scripts/chaos-gate.sh --self-test
+      - name: golden-plans compare self-test
+        # The `golden plans` job judges plan CONTENT over ONE corpus (#1086: a cached base dump of an
+        # earlier head's corpus, 627 definitions, was diffed against the head's 632, and the shifted
+        # file:line labels read as "the plans moved"). The fixtures pin each verdict of
+        # scripts/golden-plans.sh compare and key on synthetic dumps: identical and pure relabels
+        # pass, a moved plan line is red under relabels too (green only with `plans-change`), two
+        # dumps of different corpora are never compared (label or not), and the cache key moves
+        # with the definitions and the catalog but not with the labels. No cargo, no servers.
+        run: scripts/golden-plans.sh --self-test
       - name: compose gate self-tests (#489)
         # The two scripts every server job of this workflow runs before its first test step:
         # scripts/ci-compose-pull.sh (the images, with ONE bounded retry) and
@@ -1824,11 +1833,14 @@ jobs:
     # (the choice, since a push has no base to compare with): the pushed commit IS the base the
     # next PR compares against, so the push generates its plans and writes them to the plans
     # cache. Caching (owner 2026-12-20: "ci can keep caching"): the base's generated plans live
-    # in actions/cache under `golden-plans-<base sha>-<hash of the generator>`
-    # (gp/tool/scripts/golden-plans.sh key), so a pull request normally generates ONLY its own side — the
-    # head's binary is this run's `test-bins` artifact and the base's plans are a cache hit, no
-    # compile in the job at all; a cache miss builds the base tree's lib test binary, the one
-    # compile this job may ever do. The head-side generation prints its seconds per family (the
+    # in actions/cache under `golden-plans-<base sha>-<hash of the generator and the corpus>`
+    # (gp/tool/scripts/golden-plans.sh key; the corpus part is the definitions and the catalog, not
+    # the file:line labels), so a pull request that renders its base's corpus generates ONLY its
+    # own side — the head's binary is this run's `test-bins` artifact and the base's plans are a
+    # cache hit, no compile in the job at all; a cache miss (also: a PR that adds or edits a
+    # definition or a suite table) builds the base tree's lib test binary, the one compile this
+    # job may ever do. The comparison judges plan content: a pure relabel (a line shift above a
+    # definition) is reported and passes, and two dumps of different corpora are never compared. The head-side generation prints its seconds per family (the
     # owner asked for the cost to be measurable: it goes to the job log and the summary). Locally,
     # scripts/golden-plans-local-diff.sh does the same against origin/main before a push.
     name: golden plans
@@ -1902,7 +1914,10 @@ jobs:
             # Keep the existing workflow_dispatch behaviour.
             base=$(git merge-base origin/main HEAD)
           fi
-          key=$(gp/tool/scripts/golden-plans.sh key "$base")
+          # the key names the corpus fingerprint too (golden-plans.sh key): a cached base dump
+          # rendered over another corpus (an earlier head of this PR, or main's corpus when this PR
+          # adds a definition) is never paired with this head's dump
+          key=$(gp/tool/scripts/golden-plans.sh key "$base" gp/corpus)
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "base commit \`$base\`, plans-cache key \`$key\`" >> "$GITHUB_STEP_SUMMARY"
