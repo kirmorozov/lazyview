@@ -180,31 +180,85 @@ impl Engine {
     /// first build of the plan compares with the server's ([`ReadCheck`], the planning of a slot
     /// and its re-plans).
     ///
-    /// Cost (guard R3): one call per non-deferred re-plan (`replan_slot`, plan.rs:1003) and per
-    /// initial plan (`plan_slot`, plan.rs:727); never per row or event. Sizes: S slots, T targets
-    /// of the view, G configured targets, P entries of one plan (aliases, tables, cascades,
-    /// columns, UNION branches), B tables the view reads (plus view bases, depth cap 16, and
-    /// cascade parents, depth cap 8), Z distinct dependency names, A AST nodes, C distinct function
-    /// calls, Rt stored routines, L definition bytes. One line per callee, file:line checked:
-    /// `parse_definition_in` (plan.rs:233; analyze/parse.rs:180): O(A) parse and AST, no SQL.
-    /// Target check (plan.rs:245): O(T log G) BTreeMap lookups; stops at the first unknown target.
+    /// Cost (guard R3): one call per non-deferred re-plan (`replan_slot`, plan.rs:1044), per initial
+    /// plan (`plan_slot`, plan.rs:767), and per start or swap-in through `parse_and_plan`
+    /// (plan.rs:174, called from `start` at startup.rs:1062 and from `swap_in_place` at
+    /// build.rs:636): never per row or event. Sizes, all fixed by the definition, the catalog or
+    /// the slot set: S slots; T targets of the view; G configured targets; P entries of one plan
+    /// (aliases, tables, cascades, columns, UNION branches); Al aliases of a plan; L lineage keys
+    /// (L <= Al); B tables the view reads (view bases, depth cap 16, and cascade parents, depth cap
+    /// 8); E_v view-base edges and E_c cascade edges of the loaded tables; Z distinct dependency
+    /// names; A AST nodes; L_def definition bytes; F call nodes (F <= A); C distinct function
+    /// calls; Rt stored routines; R_o retired generations of a slot; W catalog columns of a table;
+    /// Cc cascades of a plan; K_c key and FK columns of a cascade; M_c stored columns of its map
+    /// (at most the child's W); D dependency entries of a generated column; Lay layouts of the
+    /// server (1 to 3). One line per callee; each file:line is checked against this head:
+    /// `parse_definition_in` (plan.rs:273; analyze/parse.rs:180): O(L_def) to tokenize, then the
+    /// SELECT text and each select item are re-parsed from their own tokens (together at most
+    /// L_def); the AST is O(A). No SQL.
+    /// Target check (plan.rs:286): O(T log G) BTreeMap lookups; stops at the first unknown target.
     /// `table_info` (plan.rs:152-161): a cache hit is no query; a miss runs the catalog loader
     /// (`catalog_get`) for that table.
-    /// Table loop (plan.rs:252-311): O(B*(S+T)) slot and target scans; infos holds at most B.
-    /// View-base queue (plan.rs:313-326): O(B), depth cap 16, `table_info` on a miss.
-    /// `function_calls` (plan.rs:338; analyze/parse.rs:544): O(A) walk; a Vec of at most C.
-    /// `routines` (plan.rs:351-371; source_session.rs:286): MySQL family with C > 0 only: one
-    /// information_schema.ROUTINES query and a set of at most Rt; PostgreSQL never queries it.
-    /// Call lookups (plan.rs:373-394): O(C) set lookups, at most two lowercase Strings per call.
-    /// Dependency walk (plan.rs:398-433): O(Z*S + S*P); seen and stack hold at most Z+P; no SQL.
-    /// Cascade-parent queue (plan.rs:439-455): O(B), depth cap 8, `table_info` on a miss.
-    /// `infos.clone` (plan.rs:457): O(B) Arc refcounts and keys.
-    /// `plan_bounded` (plan.rs:493-534): O(A) AST clone; one new planner thread, 8 MiB stack.
-    /// `analyze::plan_engine` (analyze/build.rs:33) takes no connection, so it issues no SQL: its
-    /// work is O(A + B + P) plus allocations in proportion, capped in wall time by `plan_timeout`
-    /// (plan.rs:520).
-    /// `refuse_for_source` (plan.rs:545-571): O(P) per plan, recursing into UNION branches (547).
-    /// Cascade reasons (plan.rs:460-480): O(P log P) sort and dedup; at most P Strings.
+    /// Table loop (plan.rs:292-352): per table, one O(S) slot `find` (plan.rs:324-327) and, for an
+    /// upstream view, an O(T) target `any`; one `table_info` per table not pinned (a miss is a
+    /// catalog query); `infos` holds at most B. The self-named branch (plan.rs:293-322) always
+    /// bails: at most two catalog queries (`table_marker`, `table_kind`), on the error path only.
+    /// Total O(B*(S+T)).
+    /// View-base queue (plan.rs:354-366): each loaded base pushes its view bases once, so the pops
+    /// are O(B + E_v); a pop of a table not yet loaded is one `table_info`; depth cap 16.
+    /// `function_calls` (plan.rs:378; analyze/parse.rs:544): one O(A) walk; per call node one
+    /// BTreeSet insert (O(log C)) and two name Strings; the result Vec holds at most C entries.
+    /// Total O(A + F*log C).
+    /// `routines` (plan.rs:391-411; source_session.rs:286): MySQL family with C > 0 only: one
+    /// information_schema.ROUTINES query returns the server's Rt function rows, folded into a set
+    /// (lowercase Strings per row, O(Rt) expected). PostgreSQL and C = 0 make no query.
+    /// Call lookups (plan.rs:413-435): O(C) set lookups; at most two lowercase Strings per call.
+    /// Dependency walk (plan.rs:437-474): per unique popped name (at most Z; `seen`), a scan of all
+    /// S slots with `slot_uses` (startup.rs:2161: O(1 + R_o) name compares per slot), and each
+    /// matching slot pushes the tables of its live and next plans (at most 2P). Total
+    /// O(Z*S*(1+R)) compares; `stack` holds at most 2*P*S*(3+R) pushes, so it can exceed Z+P.
+    /// No SQL.
+    /// Cascade-parent queue (plan.rs:475-496): each loaded table pushes its cascade edges once, so
+    /// the pops are O(B + E_c); depth cap 8; one `table_info` per pop not yet loaded.
+    /// `infos.clone` (plan.rs:497): O(B) Arc refcounts and TableRef keys.
+    /// `plan_bounded` (plan.rs:533-574): `parsed.clone()` (plan.rs:539) is O(A); one new planner
+    /// thread with an 8 MiB stack (plan.rs:551); wall time is capped by `plan_timeout` (plan.rs:560).
+    /// `analyze::plan_engine` (analyze/build.rs:33-72): no connection, so no SQL. Its work is the
+    /// planner's, bounded by its own documented costs: projection matching O(E*n*R)
+    /// (analyze/build.rs:127), distinct outputs O(S+P+J+J*C^2+P*C^2) (analyze/build.rs:169), star
+    /// expansion over USING O(S+P+J+J*C^2+P*C) (analyze/build.rs:1578), and determinism
+    /// classification O(A^2) worst case (analyze/expr.rs:778). A set-operation definition that
+    /// `analyze` accepts is planned twice: `analyze` with branch plans (analyze/build.rs:41), then
+    /// `plan_legacy` (analyze/build.rs:57 or :69). So the total is not O(A+B+P).
+    /// `refuse_for_source` (plan.rs:585-611): a UNION plan recurses into each branch (plan.rs:588),
+    /// so the cost is the sum over the leaf plans. Per non-Full leaf: `Dedup::map_refusal` (below),
+    /// then one `format!` String for the server name (plan.rs:606), allocated even when
+    /// `derive_refusal` returns at once, then `derive_refusal` (below). No SQL: no connection.
+    /// `Dedup::map_refusal` (exec.rs:540-573): O(1) when every layout is `Skip::None`
+    /// (exec.rs:541-546: the MySQL family, and a MariaDB release not measured base-only). Otherwise,
+    /// per cascade c with a map (exec.rs:547-550), the key scan over `child_cols` and `map.key`
+    /// (exec.rs:558; K_c columns) and the kept-column scan over `map.cols` (exec.rs:560; M_c
+    /// columns); each column test scans the layouts (exec.rs:555). The layout scan nests inside the
+    /// key/column scan: O(sum over c of (K_c + M_c) * Lay). `Skip::omits` is O(1)
+    /// (source/mod.rs:942-948). It allocates only on refusal (exec.rs:565).
+    /// `derive_refusal` (accumulate.rs:2446-2536): O(1) unless a stored generated column is omitted
+    /// (`stored_omitted`, plan.rs:602: the layouts include `Skip::Base`, which is a MariaDB release
+    /// measured base-only and PostgreSQL) and the mode is Spj or Grouped (accumulate.rs:2451). Then
+    /// `measured_base_only_releases` (accumulate.rs:2461; source/mod.rs:998-1004) builds one Vec and
+    /// one joined String over the fixed 7-row `MEASURED_BASE_ONLY` (source/mod.rs:966): O(1).
+    /// Per alias (accumulate.rs:2471-2500): `lineage_of` (accumulate.rs:2472; analyze/plan.rs:554-556)
+    /// is O(L); the stored-column scan of `image_cols` (accumulate.rs:2473), or of `direct_unit` or
+    /// `image_cols` (accumulate.rs:2484-2489), is O(W); `partial_of` (analyze/plan.rs:619-622) is O(1).
+    /// Per stored target, `Derivation::of` (accumulate.rs:2490; analyze/follow.rs:405-454) parses and
+    /// expands its generation expression (`virtual_expansion`, analyze/columns.rs:382-517; nested
+    /// VIRTUAL expansion capped at `VIRTUAL_BUDGET` = 256 references, columns.rs:377), then runs
+    /// `derive_cols` (analyze/follow.rs:376) over the table's W columns with D dependency probes:
+    /// O(W*D). It allocates its item, identifier and parameter Vecs and one template; no query.
+    /// Cascades (accumulate.rs:2501-2534): one `find` over `parent_cols`, then `Derivation::of` per
+    /// stored parent column of a unit taken from the parent. Total O(Al*L + sum of W +
+    /// N_s*(W*D + expansion)), N_s = stored target columns.
+    /// Cascade reasons (plan.rs:499-513) and `mapped` (plan.rs:515-520): O(P log P) sort and dedup
+    /// (plan.rs:513-514); at most P Strings each. `mapped` is built even when no log line follows.
     /// Early exits (parse, schema, target, self-name, catalog, `WaitingFor`, reserved or stored
     /// calls, cycles, source refusal) return first; queued or over-depth entries are skipped.
     pub(super) async fn plan_and_read(
@@ -898,8 +952,8 @@ impl Engine {
 
     /// Cost (guard R3): once per DUE entry of the flush's ready snapshot (flush.rs:930), so once
     /// per queued re-plan, never per row or event. A due entry comes only from the 13
-    /// `schedule_replan`/`schedule_replan_at` call sites (build.rs:705, 772, 1715; plan.rs:864,
-    /// 1041; reconcile.rs:1157; refresh.rs:493; routes.rs:827; slots.rs:86, 194; state.rs:495;
+    /// `schedule_replan`/`schedule_replan_at` call sites (build.rs:705, 772, 1715; plan.rs:904,
+    /// 1082; reconcile.rs:1157; refresh.rs:493; routes.rs:827; slots.rs:86, 194; state.rs:495;
     /// stream.rs:1513, 2214) or from the deferred request (`schedule_pending_replan`,
     /// build.rs:2076). Sizes: S slots, D due entries, R queued entries (one per definition,
     /// R <= S).
@@ -910,27 +964,27 @@ impl Engine {
     /// O(file-name bytes); a deferral returns before the calls below.
     /// `rebuild_routes` (routes.rs:210-539): O(S*P) walk of live plans, routes and needs;
     /// `Dedup::sync` (exec.rs:578) is O(S*P^2) worst case over plan entries; plan-sized maps; no
-    /// SQL. At most three times per due entry: plan.rs:1001, build.rs:531, and refresh.rs:211 after
-    /// a panic halt.
+    /// SQL. At most three times in this chain per due entry: plan.rs:1042, build.rs:531
+    /// (`start_next`), and refresh.rs:211 after a panic halt.
     /// `restore_lost_caches` (routes.rs:553) and `move_core_caches` (routes.rs:572): O(K*S) and
     /// O((W+N)*S + routes), all within S and plan routes. `cache_bytes` (accumulate.rs:3491) and
     /// `Core::remove_target` (dedup/mod.rs:391) free or re-price memory that the configured
     /// budgets bound.
-    /// `plan_and_read` (plan.rs:224-488): see its cost comment above; SQL only on catalog misses.
-    /// `catalog_head` (plan.rs:678-689): `RoleConn::current_position` (source_session.rs:426, via
+    /// `plan_and_read` (plan.rs:264-528): see its cost comment above; SQL only on catalog misses.
+    /// `catalog_head` (plan.rs:718-729): `RoleConn::current_position` (source_session.rs:426, via
     /// `role_operation!`) -> `SourceConnection::current_position` (source_session.rs:151) ->
     /// `binlog::current_position` (binlog/probe.rs:15). MySQL: at most two status statements
     /// (source/mysql.rs:380), the second only after a parse error. PostgreSQL: one
     /// `pg_current_wal_lsn()` query. One Position String; once per successful plan.
     /// `start_next` (build.rs:229-536): O(T*(S*N + N^2 + T)) build specs (N index declarations);
     /// at most T `DROP TABLE` shadows; at most two metadata statements per target (`set_state`,
-    /// state.rs:126); one state-row load (meta.rs:1383, not for a routine build); one tokio spawn.
-    /// No row walk.
+    /// state.rs:126); one state-row load (src/meta.rs:1383, not for a routine build); one tokio
+    /// spawn. No row walk.
     /// Failure exits: `view_panic` (refresh.rs:268) once per caught panic; `plan_failed`
-    /// (plan.rs:705); `slot_error` and `slot_building` (state.rs:308, 364) with `update_blocked`
-    /// (state.rs:443, at most 17 passes of O(S)); `schedule_replan` (plan.rs:576-632): one O(S)
-    /// slot walk and one O(log R) queue update. A retry backs off from 1 s to 300 s
-    /// (plan.rs:613-618).
+    /// (plan.rs:745); `slot_error` and `slot_building` (state.rs:308, 364) with `update_blocked`
+    /// (state.rs:443, at most 17 passes of O(S)); `schedule_replan_at` (plan.rs:634-672): two O(S)
+    /// slot walks (plan.rs:647, 665) and one O(log R) queue update. A retry backs off from 1 s to
+    /// 300 s (plan.rs:653-659).
     pub(super) async fn replan_slot(
         &mut self,
         i: usize,
