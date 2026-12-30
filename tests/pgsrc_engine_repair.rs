@@ -462,10 +462,7 @@ async fn later_build_converges(src: &SrcDb, my_dsn: &str) -> Result<()> {
             meta.define(&format!("CREATE VIEW {name} AS {def}")).await?;
         }
         let mut env = engine_env(src, &meta.env_meta_dsn(), &meta.defs);
-        env.insert(
-            "LAZYVIEW_TEST_BUILD_DELAY".into(),
-            format!("{HELD}:4000"),
-        );
+        env.insert("LAZYVIEW_TEST_BUILD_DELAY".into(), format!("{HELD}:4000"));
         let logs = logs_dir(src)?;
         let mut eng = start_ready(&meta, &env, &logs, 0).await?;
         src.exec(&["UPDATE t SET n = n + 1 WHERE g = 1"]).await?;

@@ -617,4 +617,3 @@ fn reads_env(src: &SrcDb, meta: &MyMeta, extra: &[(&str, &str)]) -> BTreeMap<Str
     }
     env
 }
-
