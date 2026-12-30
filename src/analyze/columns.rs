@@ -10,6 +10,8 @@ enum ValueKind {
     Num,
     Dbl,
     Str,
+    /// Binary bytes, such as PostgreSQL `bytea`.
+    Binary,
     Date,
     DateTime,
     Time,
@@ -23,6 +25,7 @@ impl std::fmt::Display for ValueKind {
             ValueKind::Num => "an exact number",
             ValueKind::Dbl => "a floating-point number",
             ValueKind::Str => "a string",
+            ValueKind::Binary => "bytes",
             ValueKind::Date => "a date",
             ValueKind::DateTime => "a datetime",
             ValueKind::Time => "a time",
@@ -38,6 +41,9 @@ fn column_value_kind(c: &crate::catalog::Column) -> ValueKind {
         | "numeric" => ValueKind::Num,
         "float" | "double" | "real" => ValueKind::Dbl,
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => ValueKind::Str,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+            ValueKind::Binary
+        }
         "date" => ValueKind::Date,
         "datetime" => ValueKind::DateTime,
         "time" => ValueKind::Time,
@@ -151,6 +157,15 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
             // The name groups are the dialect's answer; what a group means for a column's type
             // is this module's (`ValueKind`), and the order of the groups below is its rule.
             match function_name(f).as_str() {
+                n if n == "STRING_AGG" && family == Family::Postgres => {
+                    let first = a.first().map(|x| value_kind(x, t, family));
+                    let second = a.get(1).map(|x| value_kind(x, t, family));
+                    match (first, second) {
+                        (Some(Str), Some(Str)) => Str,
+                        (Some(Binary), Some(Binary)) => Binary,
+                        _ => Unknown,
+                    }
+                }
                 n if crate::dialect::str_functions(family).contains(&n) => Str,
                 n if crate::dialect::numeric_functions(family).contains(&n) => a
                     .first()
@@ -192,6 +207,12 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
                 Dbl
             } else if ty.starts_with("CHAR") || ty.starts_with("VARCHAR") {
                 Str
+            } else if ty.starts_with("BYTEA")
+                || ty.starts_with("VARBINARY")
+                || ty.starts_with("BINARY")
+                || ty.starts_with("BLOB")
+            {
+                Binary
             } else if ty.starts_with("DATETIME") {
                 DateTime
             } else if ty.starts_with("DATE") {

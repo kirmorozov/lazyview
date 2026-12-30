@@ -186,6 +186,34 @@ fn each_call_resolves_in_its_own_lexical_scope() {
 }
 
 #[test]
+fn string_agg_result_is_decided_per_overload() {
+    assert_eq!(
+        reason("SELECT string_agg(label, ',') FROM sample", Family::Postgres),
+        None
+    );
+    assert_eq!(
+        reason(
+            "SELECT string_agg(CAST(label AS TEXT), CAST(',' AS TEXT)) FROM sample",
+            Family::Postgres
+        ),
+        None
+    );
+    let bytea = reason("SELECT string_agg(raw, raw) FROM sample", Family::Postgres);
+    assert!(
+        bytea.as_deref().is_some_and(|r| r
+            .contains("string_agg(bytea, bytea) is refused by name")),
+        "{bytea:?}"
+    );
+    let unknown = reason("SELECT string_agg(id, id) FROM sample", Family::Postgres);
+    assert!(
+        unknown
+            .as_deref()
+            .is_some_and(|r| r.starts_with("unknown function STRING_AGG")),
+        "{unknown:?}"
+    );
+}
+
+#[test]
 fn name_level_answers_stay_where_no_overload_resolves() {
     // The MySQL family never consults the PostgreSQL table: the argument type changes nothing.
     assert_eq!(

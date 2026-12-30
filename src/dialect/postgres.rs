@@ -390,11 +390,10 @@ pub(crate) const NULL_STRICT: &[&str] = &[
     "JUSTIFY_INTERVAL",
 ];
 
-/// The builtins whose value is text whatever their arguments are, including this family's ordered
-/// string aggregate (`string_agg`, MySQL's is `GROUP_CONCAT`) and `to_char`. The `->>` operator is
-/// text too, but it is a binary operator, not a call, so its kind is the operator path's answer.
+/// The builtins whose value is text whatever their arguments are. `string_agg` is deliberately
+/// absent: its result is text for the text overload and bytea for the bytea overload, so the
+/// analyzer decides that call per overload instead of putting it in this name-level list.
 pub(crate) const STR_FUNCTIONS: &[&str] = &[
-    "STRING_AGG",
     "TO_CHAR",
     "LOWER",
     "UPPER",
@@ -764,12 +763,11 @@ mod tests {
         );
     }
 
-    /// The function→kind table names this family's functions: the ordered string aggregate and
-    /// `to_char` are text, the `jsonb_*` family is the JSON-producing set, the choice builtins carry
-    /// the common kind.
+    /// The function→kind table names this family's functions. `string_agg` is not in the
+    /// name-level text list because its bytea overload returns bytea.
     #[test]
     fn the_kind_table_names_the_family_functions() {
-        assert!(STR_FUNCTIONS.contains(&"STRING_AGG") && STR_FUNCTIONS.contains(&"TO_CHAR"));
+        assert!(!STR_FUNCTIONS.contains(&"STRING_AGG") && STR_FUNCTIONS.contains(&"TO_CHAR"));
         assert!(
             JSON_PRODUCING.contains(&"JSONB_BUILD_OBJECT")
                 && JSON_PRODUCING.contains(&"JSONB_SET")

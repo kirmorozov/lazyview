@@ -322,8 +322,25 @@ impl Layout {
         match family {
             crate::dialect::Family::Mysql => Ok(self.source_sql(filter)),
             crate::dialect::Family::Postgres => {
+                if plan.family != family && filter.is_some() {
+                    bail!("a key filter written in another family cannot be used in a PostgreSQL build read")
+                }
                 let keyed = filter.is_some() && plan.full_select.is_none();
                 let read = follow::build_read(plan, &self.hidden, keyed, &self.column_labels())?;
+                let read = if plan.family == family {
+                    read
+                } else {
+                    let query = crate::dialect::rewrite::rewrite(
+                        read.query,
+                        plan.family,
+                        family,
+                    )?;
+                    crate::dialect::text::Statement {
+                        family,
+                        query,
+                        written: Vec::new(),
+                    }
+                };
                 Ok(read.template(&[])?.with_keys(filter.unwrap_or_default()))
             }
         }
@@ -4359,8 +4376,14 @@ mod tests {
                 .unwrap(),
             l.source_sql(Some("(g) IN (1)"))
         );
+        assert!(
+            l.source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
+                .unwrap_err()
+                .to_string()
+                .contains("another family")
+        );
         let pg = l
-            .source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
         assert!(
             !pg.contains("UNIX_TIMESTAMP"),

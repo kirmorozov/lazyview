@@ -285,10 +285,10 @@ fi
 #                                            PostgreSQL SOURCE whose pg_lsn output and
 #                                            operators to read, so each would only print
 #                                            a SKIP (H1, #57, the failover plan)
-#   pgsrc_source_select_* (seven cases)     -> runs for real: integration-pgsrc, the step
+#   pgsrc_source_select_* (build-read cases) -> runs for real: integration-pgsrc, the step
 #                                            "build read of a PostgreSQL source (pg17 +
 #                                            pg18 + pg19, blocking)": that binary, --exact
-#                                            on these seven, the same gate; a cell has no
+#                                            on these cases, the same gate; a cell has no
 #                                            PostgreSQL SOURCE to run a plan read against,
 #                                            so each would only print a SKIP (S3b, #57)
 #   pgsrc_decoded_row_reads_every_type_fam..-> runs for real: integration-pgsrc, the step

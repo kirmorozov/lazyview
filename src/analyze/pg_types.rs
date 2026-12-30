@@ -56,7 +56,9 @@ impl CallTypes for Scope<'_> {
     }
 
     fn string_agg_result(&self, f: &Function) -> Option<&'static str> {
-        string_agg_result(f, &|e| resolved_column_type(self.aliases, self.names, e))
+        string_agg_result(f, &|e| {
+            resolved_string_agg_column_type(self.aliases, self.names, e)
+        })
     }
 }
 
@@ -231,27 +233,39 @@ fn column_type(c: &Column) -> Option<&'static str> {
     }
 }
 
+/// The folded catalog types that still identify a `string_agg` overload. This is deliberately
+/// separate from `column_type`: volatility resolution keeps its lossless-only rule.
+fn string_agg_column_type(c: &Column) -> Option<&'static str> {
+    match c.data_type.as_str() {
+        "text" | "varchar" | "char" => Some("text"),
+        "varbinary" => Some("bytea"),
+        _ => None,
+    }
+}
+
 /// Resolve a column only when the reference names one base-table column. In particular, an
 /// unqualified name present in two FROM items is ambiguous and stays Unknown rather than picking
 /// the first table as the existing flat planner does for its own planning purposes.
-fn resolved_column_type(
+fn resolved_column_type_using(
     aliases: &[(String, Arc<TableInfo>)],
     names: NameCase,
     e: &Expr,
+    type_of: fn(&Column) -> Option<&'static str>,
 ) -> Option<&'static str> {
     fn unique(
         aliases: &[(String, Arc<TableInfo>)],
         mut matches: impl Iterator<Item = (usize, usize)>,
+        type_of: fn(&Column) -> Option<&'static str>,
     ) -> Option<&'static str> {
         let (alias, column) = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        column_type(&aliases[alias].1.columns[column])
+        type_of(&aliases[alias].1.columns[column])
     }
 
     match e {
-        Expr::Nested(inner) => resolved_column_type(aliases, names, inner),
+        Expr::Nested(inner) => resolved_column_type_using(aliases, names, inner, type_of),
         Expr::Identifier(id) => {
             let name = ident_name(id);
             unique(
@@ -260,6 +274,7 @@ fn resolved_column_type(
                     .iter()
                     .enumerate()
                     .filter_map(|(i, (_, table))| table.col_index(&name).map(|column| (i, column))),
+                type_of,
             )
         }
         Expr::CompoundIdentifier(parts) => {
@@ -282,10 +297,27 @@ fn resolved_column_type(
                     }
                     info.col_index(&column).map(|column| (i, column))
                 }),
+                type_of,
             )
         }
         _ => None,
     }
+}
+
+fn resolved_column_type(
+    aliases: &[(String, Arc<TableInfo>)],
+    names: NameCase,
+    e: &Expr,
+) -> Option<&'static str> {
+    resolved_column_type_using(aliases, names, e, column_type)
+}
+
+fn resolved_string_agg_column_type(
+    aliases: &[(String, Arc<TableInfo>)],
+    names: NameCase,
+    e: &Expr,
+) -> Option<&'static str> {
+    resolved_column_type_using(aliases, names, e, string_agg_column_type)
 }
 
 /// The type an explicit cast or typed literal names, spelled as `format_type` answers it, for the
@@ -333,6 +365,14 @@ impl FromScope {
             // A qualified reference resolves against the base aliases only: an opaque item's name
             // (a CTE's included) matches none of them.
             _ => resolved_column_type(&self.aliases, self.names, e),
+        }
+    }
+
+    fn string_agg_column_type(&self, e: &Expr) -> Option<&'static str> {
+        match e {
+            Expr::Nested(inner) => self.string_agg_column_type(inner),
+            Expr::Identifier(_) if self.opaque => None,
+            _ => resolved_string_agg_column_type(&self.aliases, self.names, e),
         }
     }
 }
@@ -407,10 +447,11 @@ impl Visitor for Walk<'_> {
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         if let Expr::Function(f) = expr {
             if let Some(from) = self.scope() {
-                let column = |e| from.column_type(e);
+                let volatility_column = |e| from.column_type(e);
+                let string_agg_column = |e| from.string_agg_column_type(e);
                 let info = CallInfo {
-                    volatility: call_volatility(f, &column),
-                    string_agg_result: string_agg_result(f, &column),
+                    volatility: call_volatility(f, &volatility_column),
+                    string_agg_result: string_agg_result(f, &string_agg_column),
                 };
                 if info.volatility.is_some() || info.string_agg_result.is_some() {
                     self.calls.insert(f as *const Function, info);

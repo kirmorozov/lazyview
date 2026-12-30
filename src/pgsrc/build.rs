@@ -33,9 +33,9 @@
 //!   would read tables at a state the slot's position says nothing about — the silent wrong build
 //!   the owner rule forbids).
 //! - **No per-event cost anywhere.** The read's statement is rendered exactly once per build
-//!   ([`BuildRead::start`] — one `Layout::source_sql_family` requote, one `DECLARE CURSOR`), and
+//!   ([`BuildRead::start`] — one `Layout::source_sql_family` tree render, one `DECLARE CURSOR`), and
 //!   every chunk afterwards is the same fixed `FETCH FORWARD <n>` over the server-side cursor;
-//!   the requote's per-token byte scan is therefore paid once per build, never per chunk, per
+//!   the tree render's AST walk is therefore paid once per build, never per chunk, per
 //!   refresh statement, and never per event (the stream itself is [`super::stream`], and this
 //!   module adds nothing to what it does per message).
 //! - **Every cell is read with `try_get`** (lv-super's rule for the PostgreSQL source): the read
@@ -415,7 +415,7 @@ fn cursor_name(plan: &ViewPlan) -> String {
 
 /// The `DECLARE` that binds the rendered read to the cursor — the read's statement, rendered by
 /// [`Layout::source_sql_family`] exactly once per build and then never re-read: every chunk
-/// afterwards is [`fetch_sql`]. `read` is the output of the requote, which has already refused
+/// afterwards is [`fetch_sql`]. `read` is the output of the tree render, which has already refused
 /// what it could not render; this function adds no SQL of its own around it beyond the cursor.
 fn declare_sql(cursor: &str, read: &str) -> String {
     format!("DECLARE {cursor} CURSOR FOR {read}")
@@ -466,7 +466,7 @@ impl ChunkRows {
 }
 
 /// The build's read itself: the snapshot transaction, the rendered plan as its server-side
-/// cursor, and rows in chunks — each cell arriving as the `text` the requote cast it to, read
+/// cursor, and rows in chunks — each cell arriving as the `text` the tree render cast it to, read
 /// with `try_get` and turned into a row value by the target's own [`cell_value`].
 ///
 /// The read lives on the session it opened its transaction on, and the transaction is the
@@ -544,11 +544,11 @@ impl<'c> BuildRead<'c> {
         })
     }
 
-    /// The next `rows` rows of the read, in layout order: every cell is the `text` the requote
+    /// The next `rows` rows of the read, in layout order: every cell is the `text` the tree render
     /// cast (asked for as `Option<&str>`, the exact type and nullability — never `Row::get`),
     /// and every cell becomes its row value through the target's own [`cell_value`], which the
     /// PostgreSQL target's diff read already proves against the same forms. The row's cells are
-    /// taken **by position**, the rule the read was built on: the labels the requote wrote are
+    /// taken **by position**, the rule the read was built on: the labels the tree render wrote are
     /// the layout's names for the operator's benefit, never the key anything is looked up by
     /// (two projection items may share a label).
     ///
@@ -588,7 +588,7 @@ impl<'c> BuildRead<'c> {
             for (i, col) in cols.iter().enumerate() {
                 let cell: Option<&str> = row.try_get(i).with_context(|| {
                     format!(
-                        "the build read's column {i} (`{}`, text from the requote's `::text`, \
+                        "the build read's column {i} (`{}`, text from the tree render's `::text`, \
                          NULL-able: {})",
                         col.name, col.nullable,
                     )

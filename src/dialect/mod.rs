@@ -298,8 +298,9 @@ pub(crate) fn null_strict(family: Family) -> &'static [&'static str] {
     }
 }
 
-/// The builtins whose value is text whatever their arguments are (`string_agg`/`GROUP_CONCAT`,
-/// `to_char`/`DATE_FORMAT`, the plain string builtins).
+/// The builtins whose value is text whatever their arguments are (`GROUP_CONCAT`,
+/// `to_char`/`DATE_FORMAT`, the plain string builtins). Overloads with different result types,
+/// such as PostgreSQL's `string_agg`, are answered by the analyzer instead.
 pub(crate) fn str_functions(family: Family) -> &'static [&'static str] {
     match family {
         Family::Mysql => mysql::STR_FUNCTIONS,

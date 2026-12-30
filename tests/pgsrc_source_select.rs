@@ -1,24 +1,8 @@
-//! PostgreSQL as a SOURCE, the build read (issue #57, PR S3b's SQL seam): the `SELECT`
-//! [`lazyview::dialect::source_select`] renders for a plan, run against a live server.
-//!
-//! Why the server and not only the lib tests: `dialect::postgres::source_select` rewrites *text* —
-//! it takes the plan's own `SELECT` and answers the same statement with every projection item cast
-//! to `text` and named — and only a server says whether the text it wrote is what the plan meant.
-//! A lib test pins the rendering; this suite pins that the rendering runs on every major the
-//! source floor keeps (pg17, pg18, pg19), returns the plan's rows, returns every one of them as
-//! `text` (which is what lets S3b's read ask the driver for a `String` of every column, D5), and
-//! returns them under the names the plan gives the columns.
-//!
-//! A refusal is proven here too, and it is the reason the read is a `Result`: what the read cannot
-//! render as text it refuses with the reason, and never answers with the plan's own `SELECT` —
-//! `pgsrc_source_select_refuses_an_unnamed_item` shows that text is not even SQL this server runs.
-//!
-//! Where the read comes from: the plans are the analyzer's, not a hand-written string —
-//! `parse_definition` / `referenced_tables` / `plan` over a catalog read out of `pg_catalog` here,
-//! then `ViewPlan::select_sql`, then `dialect::source_select`. Those are the two calls
-//! `crate::mv`'s `Layout::source_sql` makes for the MySQL family (`src/mv.rs:230`), with the family
-//! branch S3b adds applied by hand: `mv.rs` still names the MySQL answer, so until that branch
-//! lands this suite is where the PostgreSQL answer is proven.
+//! PostgreSQL as a SOURCE: the build read rendered from the analyzer's plan tree, run against a
+//! live server. The plans use `parse_definition_in(Family::Postgres, ..)` and the product catalog
+//! loader, then `Layout::source_sql_family`; no SQL text is scanned or translated into another
+//! family. The suite pins the rows, text result types and layout labels on pg17, pg18 and pg19,
+//! including the per-overload `string_agg` answer and its named bytea refusal.
 //!
 //! The session runs the GUCs `crate::target::postgres::session_setup` asks a PostgreSQL session
 //! for (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`, `extra_float_digits=1`) and
@@ -40,7 +24,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use common::pg;
-use lazyview::analyze::{parse_definition_in, ViewPlan};
+use lazyview::analyze::{parse_definition_in, Mode, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::TableInfo;
 use lazyview::dialect::{self, Family};
@@ -54,8 +38,6 @@ struct Case {
     def: &'static str,
     /// The analyzer's plan: its `mode` names the maintenance, and a failed assert quotes it.
     plan: ViewPlan,
-    /// The layout whose labels the build read uses.
-    layout: Layout,
     /// The tree-rendered PostgreSQL build read.
     read: String,
 }
@@ -126,12 +108,7 @@ fn case_of(
     let read = layout
         .source_sql_family(Family::Postgres, &plan, None)
         .with_context(|| format!("the build read of {def}"))?;
-    Ok(Case {
-        def,
-        plan,
-        layout,
-        read,
-    })
+    Ok(Case { def, plan, read })
 }
 
 /// One run of a read: the column names from the prepared statement (so they are the server's
@@ -236,8 +213,8 @@ async fn prepared_schema(
 }
 
 /// Sets one schema up (DDL and its rows), plans `def` against the catalog the server answers for
-/// that schema, runs the read `dialect::source_select` wrote, and hands back the case with the
-/// labels and rows the server returned — everything a failed assert has to quote.
+/// that schema, runs the tree-rendered read, and hands back the case with the labels and rows the
+/// server returned — everything a failed assert has to quote.
 async fn read_of(
     test: &str,
     db: &pg::PgDb,
@@ -558,6 +535,50 @@ async fn pgsrc_source_select_reads_every_type_as_its_server_text() {
     .collect::<Vec<_>>();
     assert_eq!(got, vec![nulls, filled], "{}", c.shown());
     pg::drop_dbs(std::slice::from_ref(&db)).await.unwrap();
+}
+
+/// The text aggregate runs through the product plan and build read. The bytea overload is a
+/// named planning refusal, while the server itself confirms that its result is bytea.
+#[tokio::test]
+async fn pgsrc_source_select_string_agg_overloads() {
+    const TEST: &str = "pgsrc_source_select_string_agg_overloads";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let db = pg::new_pg_db(&servers[0], "srcselaggoverload").await.unwrap();
+    let text_def = "SELECT string_agg(label, ',' ORDER BY label) AS labels FROM types";
+    let (c, names, got) = read_of(TEST, &db, &[("types", TYPES_DDL)], text_def).await;
+    assert_eq!(names, vec!["labels"], "in {}", c.read);
+    assert_eq!(got, vec![vec!["Ünïcode \"q\""]], "{}", c.shown());
+
+    let bytea_db = pg::new_pg_db(&servers[0], "srcselaggbytea").await.unwrap();
+    let (pg, cat) = prepared_schema(TEST, &bytea_db, &[("types", TYPES_DDL)]).await;
+    let bytea_def = "SELECT string_agg(raw, raw ORDER BY raw) AS bytes FROM types";
+    let d = parse_definition_in(
+        Family::Postgres,
+        &format!("CREATE VIEW lv_src_probe AS {bytea_def}"),
+    )
+    .unwrap();
+    let p = plan(&d, &bytea_db.schema, &cat).unwrap();
+    match p.mode {
+        Mode::Full(reason) => assert!(
+            reason.contains("string_agg(bytea, bytea) is refused by name"),
+            "{reason}"
+        ),
+        other => panic!("the bytea overload was not refused: {other:?}"),
+    }
+    let st = pg.prepare("SELECT string_agg(raw, raw ORDER BY raw) FROM types").await.unwrap();
+    assert_eq!(st.columns()[0].type_(), &tokio_postgres::types::Type::BYTEA);
+    let value: Option<Vec<u8>> = pg
+        .query_one(&st, &[])
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+    assert_eq!(value, Some(vec![0, 255, 1]));
+    drop(pg);
+    pg::drop_dbs(std::slice::from_ref(&db)).await.unwrap();
+    pg::drop_dbs(std::slice::from_ref(&bytea_db)).await.unwrap();
 }
 
 /// An item without its own alias takes the layout's label by position; the read is still made

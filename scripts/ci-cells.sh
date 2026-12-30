@@ -273,7 +273,7 @@ tests/read_endpoint.rs                     base cluster
 # rule 7 pins both sides from the map. (No apostrophe: this block sits inside a single-quoted
 # assignment.)
 # the build read of a PostgreSQL source (PR S3b, #57): its tests plan a view over tables read from
-# pg_catalog, render the plan and run the SELECT dialect::postgres::source_select wrote for it, on
+# pg_catalog, render the build read from the plan tree and run it, on
 # each of the three majors the source floor keeps (pg17, pg18, pg19), so the path of this suite
 # names the pgsrc job as the smoke and the slot legs do -- rule 2 of the self-test fails when the
 # legs run where this rule does not route, and rule 7 pins both sides from the map. A group cell has
