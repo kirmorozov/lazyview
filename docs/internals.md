@@ -54,7 +54,7 @@
   event needed anyway. A short one applies nothing: it is counted (`lazyview_short_row_images_total`),
   warned about at most once a minute, and each version reading the table takes the cheapest safe
   answer — the units the event touched, where the images still name the unit columns of all that
-  version's routes on the table, and `accumulate::mark_all`, one whole-view refresh, otherwise; a
+  version's routes on the table, and `ViewDirty::mark_all`, one whole-view refresh, otherwise; a
   version whose rows go to the de-duplication core's consumer always takes the whole-view refresh,
   because that consumer is host-neutral shared code (`src/dedup/**`, reached only through its
   target-action hooks) that sees rows as `RowImage` values and cannot tell a compacted image from a
@@ -108,11 +108,11 @@
   punctuation), `general` and the other case-insensitive collations by their upper-case fold,
   `_bin` and any case-sensitive collation outside the UCA by code point, a Latin-1 letter with an
   accent as its base letter, and the PAD SPACE collations (every one but the `_0900_` and
-  `_nopad_` ones) padding the shorter value with spaces — and floats, DECIMALs and TIMEs by
-  value, an ENUM by its position in the column's type and a SET by its bit mask. What is left to
+  `_nopad_` ones) padding the shorter value with spaces — and DECIMALs and TIMEs by value, an ENUM
+  by its position in the column's type and a SET by its bit mask. Floats use `f64::total_cmp`,
+  including the signed-zero distinction, so `-0.0` and `0.0` remain distinct. What is left to
   `Datum`'s own order (NULLs first, integers, dates, binary strings) is already the index's, and
-  two values the index holds as one entry (collation-equal text, `-0.0` and `0.0`) are split by
-  it too, so the order stays total. Concurrent chunks then queue instead of deadlocking. Where
+  collation-equal text is split by that fallback too, so the order stays total. Concurrent chunks then queue instead of deadlocking. Where
   lazyview does not have the index's order — text beyond Latin-1, which it weighs by its folded
   code point after all ASCII; a case-sensitive collation outside the UCA, which it weighs by code
   point; a PostgreSQL target's text, whose collation is the database's and unknown to lazyview —
@@ -134,23 +134,28 @@
   is saved only after a whole chunk succeeded, so a chunk cut in half by a crash is safe: the
   replay re-reads the table and writes exactly what is still missing.
 * **Upserts by row key.** Most view tables have a unique row key: the unit (the PRIMARY KEY, or
-  the family's row index — `_lv_row` on MySQL-family targets and `<table>_lv_row` on PostgreSQL —
-  when the unit can be NULL or is hidden) for grouped and single-table views, the unit plus the
+  the family's row index — `_lv_row` on MySQL-family targets and `<table>_lv_row` on PostgreSQL,
+  or `_lv_<definition_hash>_lv_row` when that formatted name exceeds 63 bytes — when the unit can
+  be NULL or is hidden) for grouped and single-table views, the unit plus the
   lineage columns (the family's row index) for select/join views whose other tables all carry their
   primary key as lineage. In a changed unit only the rows that differ are written: changed and new
   rows go in as multi-row upserts — `INSERT … ON DUPLICATE KEY UPDATE` on
-  MySQL-family targets (row alias on MySQL and Percona, `VALUES()` on MariaDB) and
+  MySQL-family targets (row-alias syntax only for non-MariaDB servers reporting 8.0.19 or later;
+  `VALUES()` on MariaDB and older MySQL/Percona) and
   `INSERT … ON CONFLICT (<row key>) DO UPDATE` on PostgreSQL (`PgConn::write_tx`,
   [`src/target/postgres.rs`](../src/target/postgres.rs)) — and only then are the rows that vanished
-  deleted by key (batched `IN` lists and `BETWEEN` ranges), so a unit never stands empty mid-write
-  and a replay from the saved position still finds it. A key the server deems equal but that
-  differs in bytes (case, trailing spaces) is handled by that upsert, which fires on the row the
-  table holds and rewrites its stored key to the new spelling. A key with a NULL never conflicts in
-  a unique index, so such rows are deleted and inserted again. Views without a row key (a table
+  deleted by key (batched `IN` lists and `BETWEEN` ranges). The vanished-key delete is last; keyed
+  `delete_keys` replacements (notably NULL or duplicate keys) can delete before the upsert, so a unit
+  can briefly be empty between autocommit statements. A replay from the saved position still finds
+  it because the position is saved only after the whole chunk succeeds. A key the server deems equal
+  but that differs in bytes (case, trailing spaces) is handled by that upsert, which fires on the row
+  the table holds and rewrites its stored key to the new spelling. A key with a NULL never conflicts
+  in a unique index, so such rows are deleted and inserted again. Views without a row key (a table
   joined straight on the unit, such as `left_table JOIN right_table ON left_table.parent_id =
   right_table.id`, one without a primary key, unit columns that can only be indexed by a prefix) are
   written as a multiset: the new copies of each row value go in first, then the surplus old copies are
-  deleted one per copy by their exact values — again, a unit is never absent in between. Statements
+  deleted one per copy by their exact values — for this keyless form, a unit is never absent in
+  between. Statements
   are bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
   table built by a version without upserts lacks the family's row index and is rebuilt once on
   resume. On a table with a declared UNIQUE the writes of a chunk are ordered so that no statement
@@ -231,18 +236,21 @@
   (`src/engine/flush.rs`).
 * **The catch-up after a build.** For an incremental version, between a build and its swap sit the
   changes the version's buffer collected while the build read the source; they are applied to the
-  shadow table before that table goes live, and the apply is a task of its own
-  (`catchup::buffered_task`, `src/engine/catchup.rs`). A full-mode rebuild reads the source as the new
-  version instead. The build and swap are separate tasks too (`build_task`, `swap_task`,
-  `src/engine/build.rs`) — so how long one view's backlog takes to apply delays no other view's
-  refresh. The run dials its own source
-  session and its own session per pending target, each of them dialled by the first statement that
+  shadow table before that table goes live. On the supervised, non-UNION, MySQL-family path, the
+  apply is a task of its own (`catchup::buffered_task`, `src/engine/catchup.rs`); with the supervisor
+  off or for UNION branches, the engine awaits `refresh` inline instead (`src/engine/build.rs:1299-1354`).
+  A full-mode rebuild reads the source as the new version instead; full-mode builds can also perform
+  the swap inside `build_task` (`src/engine/build.rs:262-267,3281-3337`). On the task path, how long
+  one view's backlog takes to apply delays no other view's refresh; the inline fallback does not provide
+  that isolation. The task dials its own MySQL source session and its own session per pending target,
+  each of them dialled by the first statement that
   needs it: the first materialized read of a lookup that asks that target — the lineage, presence and
   cascade-name reads, the ones that resolve units from the view's own rows (`presence_lookups`,
   `name_lookups` and `lineage_lookup`, [`src/engine/read.rs`](../src/engine/read.rs)) — or the job's own dial, when no
-  read asked it (`dial`, [`src/engine/catchup.rs`](../src/engine/catchup.rs)). Its source session is a `SourceConn`, the
-  type of the engine's own query and metadata connections (`src/engine/connect.rs`), so each of its
-  round trips — the lookups' statements and the position read (`BufferedCtx::sq`,
+  read asked it (`dial`, [`src/engine/catchup.rs`](../src/engine/catchup.rs)). Its source session is a
+  `SourceConn` (`RoleConn<SourceConnection>`), the engine's query connection type; metadata uses
+  `RoleConn<MetaStore>` instead (`src/engine/connect.rs:868-902`, `src/engine/mod.rs:1647-1657`). Each
+  of its round trips — the lookups' statements and the position read (`BufferedCtx::sq`,
   `BufferedCtx::current_position`, `src/engine/catchup.rs`) — runs under the one liveness rule:
   while the source answers a connect of its own every `LAZYVIEW_TARGET_TIMEOUT_MS`. A silence ends
   the run with a timeout, and its report takes the existing arm of a failed catch-up
@@ -255,16 +263,16 @@
   the shadow — but the job dials it too, and a target that does not answer there either is one the
   run failed on: the round that reads the report takes that target down, its state row carries the
   reason and arms the retry, and the other targets keep their changes (`finish_next`, [`src/engine/build.rs`](../src/engine/build.rs)).
-  Two rules hold because the apply is a task and not the loop, and both are written where the two
-  paths of a lookup meet — the `Reads` trait, whose two implementations are the loop's `Engine` and
+  On the task path, two rules hold because the apply is a task and not the loop; both are written
+  where the two paths of a lookup meet — the `Reads` trait, whose two implementations are the loop's `Engine` and
   the run's `BufferedCtx`: the catch-up's own lookup statements do not call `Metrics::beat`, which
   is the binlog loop's liveness and what `/livez` judges
   ([health endpoints](operations.md#health-endpoints)). The loop beats once per statement of its own
   lookups, source and materialized reads each; retry helpers beat on their failed tries as their own
   liveness rule, not as a substitute for the loop's beats. A run counts its own statements instead
   of reading the engine-wide counter the loop and the other runs add to at the same time.
-* **What a catch-up holds, and what it gives back.** A version whose catch-up is in flight holds two
-  buffers, each with the replay position of its oldest change: the one handed to the run, whose
+* **What a catch-up holds, and what it gives back.** On the task-based path, a version whose catch-up
+  is in flight holds two buffers, each with the replay position of its oldest change: the one handed to the run, whose
   position travels with it and comes back only with the part the run did not apply (`Catch::since`,
   [`src/engine/mod.rs`](../src/engine/mod.rs)), and what arrives for the version while the run lasts, whose position is
   the version's own (`Next::since`, [`src/engine/mod.rs`](../src/engine/mod.rs)). The two are only ever lowered into one
@@ -275,8 +283,8 @@
   view with two or more tables whose changed rows are looked up by their images alone,
   [`read::plain_lookups`](../src/engine/read.rs)) stay with the version until the swap is done, and
   the live version takes them over together with the buffer, so a change that arrives during the
-  swap is looked up alongside them (`BuildDone`'s `recent`,
-  [`src/engine/build.rs`](../src/engine/build.rs)). Only such a view holds the saved position while
+  swap is looked up alongside them (`Buffered::recent`, transferred to `Next::recent`
+  (`src/engine/mod.rs:1376-1388`, `src/engine/build.rs:1171`)). Only such a view holds the saved position while
   a build runs beside its live version (`Next::images_floor`,
   [`src/engine/mod.rs`](../src/engine/mod.rs)): at the oldest change buffered for the build, from
   the first one until the live version has the images. The live version has read past those changes
