@@ -33,7 +33,7 @@ use crate::analyzer::{binary, cast, is_in, number, table_factor};
 use crate::binlog::{ImageMap, Position};
 use crate::catalog::{ColKind, Column, TableInfo};
 use crate::datum::{Datum, Key, RowImage};
-use crate::dialect::text;
+use crate::dialect::{text, Family};
 use crate::source::Skip;
 
 /// A child row as a cascade map keeps it: its FK value and, per stored column (`MapPlan::cols`),
@@ -219,11 +219,12 @@ pub fn kept_image(c: &CascadeRoute, row: &KeptRow, fk: Option<&Key>) -> BinlogRo
 
 /// A select expression for stored column `col` whose value [`seed_datum`] turns into the datum
 /// a binlog image of it gives (`Datum::from_binlog`): TIMESTAMP as epoch seconds, BIT as an
-/// unsigned integer; ENUM / SET labels, JSON text and the rest as read.
-fn seed_expr(col: &Column) -> Expr {
+/// unsigned integer; ENUM / SET labels, JSON text and the rest as read. The expression is
+/// `family`'s (the epoch's spelling is the family's: [`follow::epoch`]).
+fn seed_expr(family: Family, col: &Column) -> Expr {
     let e = Expr::Identifier(qident(&col.name));
     match col.kind {
-        ColKind::Timestamp => follow::epoch(&e),
+        ColKind::Timestamp => follow::epoch(family, &e),
         ColKind::Bit(_) => cast(e, DataType::Unsigned),
         _ => e,
     }
@@ -239,13 +240,25 @@ fn seed_datum(v: Value, col: &Column) -> Datum {
 }
 
 /// The seed query for `c`'s map: the child key, the FK columns and the stored columns
-/// (`seed_expr` form), restricted to the rows the filters keep. `None`: no map.
+/// (`seed_expr` form), restricted to the rows the filters keep. `None`: no map. The MySQL
+/// family's short form of [`seed_sql_in`].
 pub fn seed_sql(c: &CascadeRoute) -> Option<String> {
-    let m = c.map.as_ref()?;
+    seed_sql_in(Family::Mysql, c).expect("the MySQL family says every seed")
+}
+
+/// [`seed_sql`] for a source of `family`, printed once when the build that seeds the map starts.
+/// `Err`: a form of the seed the family cannot say, named (a BIT wrapper on PostgreSQL).
+pub fn seed_sql_in(
+    family: Family,
+    c: &CascadeRoute,
+) -> Result<Option<String>, crate::dialect::rewrite::Unsupported> {
+    let Some(m) = c.map.as_ref() else {
+        return Ok(None);
+    };
     let t = &c.child_table;
     let col = |&k: &usize| Expr::Identifier(qident(&t.columns[k].name));
     let names = m.key.iter().chain(&c.child_cols).map(col);
-    let items = names.chain(m.cols.iter().map(|&k| seed_expr(&t.columns[k])));
+    let items = names.chain(m.cols.iter().map(|&k| seed_expr(family, &t.columns[k])));
     let held = c
         .child_cols
         .iter()
@@ -276,7 +289,8 @@ pub fn seed_sql(c: &CascadeRoute) -> Option<String> {
         held.chain(kept.map(paren))
             .reduce(join(BinaryOperator::And)),
     );
-    Some(text::Statement::new(s).template(&[]).with_keys(""))
+    let t = text::Statement::new(family, s).template(&[])?;
+    Ok(Some(t.with_keys("")))
 }
 
 /// One seed row: `vals` in the `seed_sql` order (child key, FK columns, stored columns)
@@ -711,18 +725,22 @@ mod tests {
     fn seed_expr_pins_the_type_wrappers() {
         // TIMESTAMP and BIT carry different binlog representations; the seed must wrap them.
         assert_eq!(
-            seed_expr(&Column::simple("ts", "timestamp")).to_string(),
+            seed_expr(Family::Mysql, &Column::simple("ts", "timestamp")).to_string(),
             "UNIX_TIMESTAMP(`ts`)"
         );
         assert_eq!(
-            seed_expr(&Column::new(
-                "flag", "bit", "bit(4)", None, None, None, false
-            ))
+            seed_expr(
+                Family::Mysql,
+                &Column::new("flag", "bit", "bit(4)", None, None, None, false)
+            )
             .to_string(),
             "CAST(`flag` AS UNSIGNED)"
         );
         // Every other kind is selected as is.
-        assert_eq!(seed_expr(&Column::simple("p1", "int")).to_string(), "`p1`");
+        assert_eq!(
+            seed_expr(Family::Mysql, &Column::simple("p1", "int")).to_string(),
+            "`p1`"
+        );
     }
 
     #[test]

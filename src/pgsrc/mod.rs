@@ -22,6 +22,20 @@ pub mod ack;
 /// kept to.
 pub mod build;
 pub(crate) mod catalog;
+
+/// One source table as the catalog loader reads it from `pg_catalog` ([`catalog`] itself stays
+/// `pub(crate)`): the one seam the gated statement legs (`tests/pgsrc_source_select.rs`) need to
+/// plan a view over the catalog a PostgreSQL source really gives, every column with its parameter
+/// and generated-column facts. Test support (`#[doc(hidden)]`); E3a loads the same tables through
+/// the engine's catalog.
+#[doc(hidden)]
+pub async fn load_table<C: tokio_postgres::GenericClient>(
+    client: &C,
+    schema: &str,
+    name: &str,
+) -> anyhow::Result<crate::catalog::TableInfo> {
+    catalog::load_table_pg(client, schema, name).await
+}
 /// The catalog re-check per flush (PR S3d): the one `pg_catalog.pg_attribute` query that notices a
 /// DDL the stream never carried, what its answer means per table, and what the caller has to drop
 /// because of it. Public, not `pub(crate)`: like [`stream`], it is the surface the gated live leg

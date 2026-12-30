@@ -13,7 +13,9 @@ use std::sync::Arc;
 #[path = "rename.rs"]
 mod monkey;
 
-use monkey::{ident_sql, map_words, name_idents, needs_quote, Names, Quote, Role};
+use monkey::{
+    ident_sql, map_words, name_idents, name_idents_in, needs_quote, Family, Names, Quote, Role,
+};
 
 use crate::analyze::{parse_definition, Mode, ViewPlan};
 use crate::analyzer::plan as analyzer_plan;
@@ -1068,4 +1070,73 @@ fn name_positions_are_the_ones_a_renaming_rewrites() {
         assert_eq!(words(sql), Vec::<String>::new(), "{sql} asks a name");
     }
     assert_eq!(words("SELECT x::pg_catalog.text"), ["x"]);
+}
+
+/// On PostgreSQL the letter case of a double-quoted name is part of it and an unquoted name folds
+/// to lower case: `"MixedCase"` and `mixedcase` are two tables, `"Id"` and `id` two columns, and
+/// `ID`, `Id` and `id` one. A renaming of PostgreSQL statements keeps the two names two (each new
+/// spelling quoted the PostgreSQL way where the server would fold it), reads every unquoted
+/// spelling as the one name the server folds it to, and maps each back to the name it was — the
+/// statements of `tests/pgsrc_source_select.rs` and `tests/pgsrc_preflight.rs` whose renaming on
+/// the MySQL family's profile made PR #1098 red (there `"Id"` is a string and `"MixedCase"` the
+/// same table as `mixedcase`).
+#[test]
+fn postgres_names_keep_the_case_the_server_keeps() {
+    let pg = Family::Postgres;
+    // The names a statement reads, as the server reads them.
+    let read = |sql: &str| -> Vec<String> {
+        name_idents_in(pg, sql)
+            .into_iter()
+            .map(|i| match i.quote_style {
+                Some(_) => i.value,
+                None => i.value.to_lowercase(),
+            })
+            .collect()
+    };
+    let quoted = "SELECT \"Id\", \"Label\" FROM \"MixedCase\" WHERE \"Id\" > 0";
+    let folded = "SELECT ID, Label FROM MixedCase WHERE Id > 0";
+    let lower = "SELECT id, label FROM mixedcase WHERE id > 0";
+    assert_eq!(read(quoted), ["Id", "Label", "MixedCase", "Id"]);
+    assert_eq!(read(folded), read(lower));
+    for seed in [1, 2, 3, 4, 7, 8] {
+        let mut names = Names::new(seed);
+        for ddl in [
+            "CREATE TABLE \"MixedCase\" (\"Id\" integer PRIMARY KEY, \"Label\" text)",
+            "CREATE TABLE mixedcase (id integer PRIMARY KEY, label text)",
+        ] {
+            names.rename_sql_in(pg, ddl).unwrap();
+        }
+        let renamed: Vec<String> = [quoted, folded, lower]
+            .iter()
+            .map(|sql| {
+                let r = names.rename_sql_in(pg, sql).unwrap();
+                assert!(
+                    sqlparser::parser::Parser::parse_sql(pg.dialect(), &r.sql).is_ok(),
+                    "seed {seed}: {}",
+                    r.sql
+                );
+                assert_eq!(
+                    names.canonical_in(pg, &names.unrename_text_in(pg, &r.sql)),
+                    names.canonical_in(pg, sql),
+                    "seed {seed}: {} does not map back to {sql}",
+                    r.sql
+                );
+                r.sql
+            })
+            .collect();
+        let (q, f, l) = (read(&renamed[0]), read(&renamed[1]), read(&renamed[2]));
+        assert!(
+            q.iter().all(|n| !f.contains(n)),
+            "seed {seed}: the quoted and the folded names met: {} / {}",
+            renamed[0],
+            renamed[1]
+        );
+        assert_eq!(f, l, "seed {seed}: {} / {}", renamed[1], renamed[2]);
+        for n in q.iter().chain(&f) {
+            assert!(
+                names.original(n).is_some(),
+                "seed {seed}: {n} is not a new name"
+            );
+        }
+    }
 }

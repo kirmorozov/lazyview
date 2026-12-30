@@ -514,9 +514,43 @@ mod tests;
 /// routes over, and `VIEW_CORPUS` holds the view statements both planners are checked against.
 #[cfg(any(test, feature = "testkit"))]
 pub mod test_catalog {
-    use super::{Column, TableInfo, TableRef};
+    use super::{Column, Param, TableInfo, TableRef};
+    use crate::dialect::Family;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// `tables` as a source of `family` describes them: the MySQL family's as they are. A
+    /// PostgreSQL source's catalog gives every column the parameter of its own type
+    /// ([`Param::Typed`]; bytes stay hex text, `crate::pgsrc::catalog::columns_from_pg_rows`), so a
+    /// planner test that asks the PostgreSQL family of a MySQL-written catalog meets the parameters
+    /// a PostgreSQL plan meets, never a MySQL character set it has no counterpart for.
+    pub fn in_family(
+        tables: &HashMap<TableRef, Arc<TableInfo>>,
+        family: Family,
+    ) -> HashMap<TableRef, Arc<TableInfo>> {
+        if family == Family::Mysql {
+            return tables.clone();
+        }
+        let pg = |c: &Column| {
+            let param = match &c.param {
+                Param::Bytes(_) => Param::Bytes(None),
+                _ => Param::Typed(c.column_type.clone()),
+            };
+            Column {
+                hex: param.hex(),
+                param,
+                ..c.clone()
+            }
+        };
+        tables
+            .iter()
+            .map(|(k, t)| {
+                let mut t = TableInfo::clone(t);
+                t.columns = t.columns.iter().map(pg).collect();
+                (k.clone(), Arc::new(t))
+            })
+            .collect()
+    }
 
     /// A table of hand-built columns, keyed by its `(schema, name)` reference.
     pub fn typed(name: &str, cols: Vec<Column>, pk: &[usize]) -> (TableRef, Arc<TableInfo>) {
