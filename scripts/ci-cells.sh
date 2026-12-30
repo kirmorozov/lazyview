@@ -889,9 +889,10 @@ src/lib.rs                               base lts
 # the difference between a regression that outlives its author's shard table and one that quietly
 # stops running.
 #
-# The five XA writer tests of #575 (soak_xa_: the retried XAER_DUPID collision, the same collision
-# under an id a live session still holds, the mid-XA crash, the writer-start sweep, and the privilege
-# contract that provisions it) are a `soak` leg, not the binary's `* cells` default: no cell runs the
+# The six XA writer tests of #575 (soak_xa_: the retried XAER_DUPID collision, the same collision
+# under an id a live session still holds, the mid-XA crash, the writer-start sweep, the privilege
+# contract that provisions it, and #1079's sweep-race gate
+# `soak_xa_sweep_cannot_roll_back_a_live_branch`) are a `soak` leg, not the binary's `* cells` default: no cell runs the
 # soak binary (the two bounded soaks are the soak-pr job's steps by name), and the third step of that
 # job — ci.yml "soak XA writer legs (#575)" — is where the XA privilege contract is pinned on the
 # live server. Measured on the grid's own images (`tmp/lv-worker-fix-575-gate-probe.sh`): MySQL from

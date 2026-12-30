@@ -15,8 +15,8 @@ use common::soakcheck::{
 };
 use common::soakengine::{FullViews, Shipped, SoakEngine};
 use common::soakwork::{
-    run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters, SoakWorkload,
-    SOAK_TABLES,
+    run_paced, run_soak_batches, setup_soak, soak_rate, soak_views, soak_writers, PacedWriters,
+    SoakIds, SoakWorkload, SOAK_TABLES,
 };
 use common::workload::{
     run_txn, xa_recover_supported, Sizes, Txn, XA_RECOVER_STMT, XA_ROLLED_BACK_RETRIES,
@@ -488,6 +488,84 @@ fn soak_xa_crash_after_prepare_retries_and_completes() {
             Ok(())
         },
     );
+}
+
+/// A second writer set must not resolve a branch that the first set has already prepared.
+///
+/// On MySQL 8.0 `xa_detach_on_prepare=1` makes a prepared branch visible to `XA RECOVER` while
+/// its preparing session is still alive. The old `run_paced` did that sweep independently in
+/// every writer task: a second task could therefore list and `XA ROLLBACK` the first task's live
+/// branch, and its next `XA COMMIT` answered `XAER_NOTA` (1397). The gate below holds the first
+/// branch between `XA PREPARE` and `XA COMMIT`; the second set is started with its stop flag
+/// already set, so it performs only the start sweep and then exits. This is the race made
+/// deterministic, not a timing wait. The first set is started and paused first so the second
+/// set's sweep is the only one that can touch the gated branch.
+#[test]
+fn soak_xa_sweep_cannot_roll_back_a_live_branch() {
+    scenario("soak_xa_sweep_live", |ctx| async move {
+        let seed = ctx.sub_seed("seed");
+        let db = ctx.new_db("soak_xa_sweep_live").await?;
+        let ids = setup_soak(&db, seed, Sizes::tiny()).await?;
+        let mut initial = PacedWriters::start(&db, &ids, seed, 1, 1).await?;
+        initial.pause().await?;
+
+        let gate = format!("lv_gate_{}", db.name);
+        let mut gate_conn = db.conn().await?;
+        ensure!(
+            scalar_i64(&mut gate_conn, &format!("SELECT GET_LOCK('{gate}', 0)")).await? == 1,
+            "the test could not take its own gate lock {gate}"
+        );
+        let xid = format!("{}1079-live", ids.xa_prefix);
+        let item = SoakIds::reserve(&ids.item, 1);
+        let mut stmts = xa575_branch(&xid, item);
+        let commit = stmts.pop().expect("the branch ends in its commit");
+        stmts.push(format!("DO GET_LOCK('{gate}', 600)"));
+        stmts.push(commit);
+        let txn = Txn {
+            label: "xa_sweep_live".to_string(),
+            stmts,
+            rollback: false,
+            retry_duplicate: false,
+        };
+        let mut writer = db.conn().await?;
+        let tid = writer.id();
+        let task = tokio::spawn(async move {
+            let result = run_txn(&mut writer, &txn).await;
+            writer.disconnect().await.ok();
+            result
+        });
+        let observer = db.clone();
+        wait_until(
+            "the preparing session to wait in the XA gate",
+            Duration::from_secs(30),
+            || {
+                let observer = observer.clone();
+                async move {
+                    let mut c = observer.conn().await?;
+                    Ok(
+                        !session_ids(&mut c, &format!("ID = {tid} AND INFO LIKE '%GET_LOCK%'"))
+                            .await?
+                            .is_empty(),
+                    )
+                }
+            },
+        )
+        .await?;
+
+        // An already-stopped set still starts (and on the unfixed tree sweeps) before it exits.
+        let (_stop, rx) = tokio::sync::watch::channel(true);
+        let swept = run_paced(&db, ids.clone(), ctx.sub_seed("second"), 1, 1, rx).await;
+        exec(&mut gate_conn, &format!("DO RELEASE_LOCK('{gate}')")).await?;
+        let written = task.await.context("the gated XA writer task")?;
+        swept?;
+        written?;
+        ensure!(
+            count_where(&mut gate_conn, "items", &format!("id = {item}")).await? == 1,
+            "the gated branch was not committed exactly once"
+        );
+        gate_conn.disconnect().await.ok();
+        Ok(())
+    });
 }
 
 /// #575's privilege contract, pinned on the server itself (the #407 ruling: a leg that depends on
