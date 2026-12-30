@@ -855,8 +855,8 @@ pub(super) fn holds_everything_before<'a>(
         return false;
     }
     let mut below = false;
-    crate::engine::lag::floor_pins_of(std::slice::from_ref(s), pinned, true, |_, p| {
-        below |= !p.file.is_empty() && p.as_ref() < at;
+    crate::engine::lag::floor_pins_of(std::slice::from_ref(s), pinned, true, |_, p, engine| {
+        below |= engine && !p.file.is_empty() && p.as_ref() < at;
     });
     !below
 }
