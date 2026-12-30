@@ -41,12 +41,13 @@
 # fence modes are tested per product). The flag lists are kept identical by hand (YAML
 # cannot splice a shared list into `command`).
 #
-# Memory: MySQL and Percona run without performance_schema (about 250 MiB of their ~900 MiB idle
-# footprint; lazyview does not use it), except mysql80 and mysql84, which run its minimum for the
-# prepared-statement memory regression (see their flags) and with temptable_max_ram=1G (8.4 sizes it at 3% of the
+# Memory: the servers of the matrix run performance_schema at its minimum, for the prepared-
+# statement memory regression (see mysql80's flags); its default would take about 250 MiB of a
+# MySQL server's ~900 MiB idle footprint, and lazyview itself does not use it, so the cluster
+# nodes keep it off. MySQL and Percona run with temptable_max_ram=1G (8.4 sizes it at 3% of the
 # host's RAM, not the container's: 1.9 GiB on a 62 GB host) under a 3 GiB limit (at 2 GiB they
-# were OOM-killed six times in a day on a shared developer host). MariaDB (performance_schema
-# off by default, idle at 280-540 MiB) keeps 2 GiB.
+# were OOM-killed six times in a day on a shared developer host). MariaDB (idle at 280-540 MiB)
+# keeps 2 GiB.
 #
 # Durability: these are the server defaults (sync_binlog=1, innodb_flush_log_at_trx_commit=1),
 # as in CI. scripts/test-servers.sh adds docker-compose.local.yml on a developer host, which
@@ -160,7 +161,10 @@ services:
       # RSS as with it off (measured on 8.4.13, lv-worker-stmt-memory). It is what lets
       # reg_prepared_statement_memory_is_bounded_under_a_burst (tests/regressions/stmt_memory.rs)
       # measure each session's prepared statements: MySQL reports that memory nowhere else
-      # (Global_connection_memory stays 0 without it). The same flags on mysql80 and mysql84.
+      # (Global_connection_memory stays 0 without it). The same flags on every MySQL, Percona and
+      # MariaDB server of the matrix, so the test asserts on each flavor (a SKIP fails CI's skip
+      # guard); MariaDB takes them less --performance-schema-error-size. The cluster nodes and
+      # mysql84-tls run no regressions and keep performance_schema off.
       - --performance-schema=ON
       - --performance-schema-instrument=%=OFF
       - --performance-schema-instrument=memory/%=ON
@@ -222,7 +226,10 @@ services:
       # RSS as with it off (measured on 8.4.13, lv-worker-stmt-memory). It is what lets
       # reg_prepared_statement_memory_is_bounded_under_a_burst (tests/regressions/stmt_memory.rs)
       # measure each session's prepared statements: MySQL reports that memory nowhere else
-      # (Global_connection_memory stays 0 without it). The same flags on mysql80 and mysql84.
+      # (Global_connection_memory stays 0 without it). The same flags on every MySQL, Percona and
+      # MariaDB server of the matrix, so the test asserts on each flavor (a SKIP fails CI's skip
+      # guard); MariaDB takes them less --performance-schema-error-size. The cluster nodes and
+      # mysql84-tls run no regressions and keep performance_schema off.
       - --performance-schema=ON
       - --performance-schema-instrument=%=OFF
       - --performance-schema-instrument=memory/%=ON
@@ -279,7 +286,43 @@ services:
       - --enforce-gtid-consistency=ON
       - --skip-name-resolve
       - --mysqlx=OFF
-      - --performance-schema=OFF
+      # performance_schema at its minimum, as on mysql80 (why: see there).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-error-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --temptable-max-ram=1G
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
@@ -300,7 +343,43 @@ services:
       - --enforce-gtid-consistency=ON
       - --skip-name-resolve
       - --mysqlx=OFF
-      - --performance-schema=OFF
+      # performance_schema at its minimum, as on mysql80 (why: see there).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-error-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --temptable-max-ram=1G
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
@@ -321,7 +400,43 @@ services:
       - --binlog-row-image=FULL
       - --skip-name-resolve
       - --mysqlx=OFF
-      - --performance-schema=OFF
+      # performance_schema at its minimum, as on mysql80 (why: see there).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-error-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --temptable-max-ram=1G
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
@@ -342,7 +457,43 @@ services:
       - --enforce-gtid-consistency=ON
       - --skip-name-resolve
       - --mysqlx=OFF
-      - --performance-schema=OFF
+      # performance_schema at its minimum, as on mysql80 (why: see there).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-error-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --temptable-max-ram=1G
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
@@ -364,6 +515,43 @@ services:
       - --binlog-format=ROW
       - --binlog-row-image=FULL
       - --skip-name-resolve
+      # performance_schema at its minimum, as on mysql80 (why: see there), less its error-size flag
+      # (MariaDB has no such option).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
     volumes:
@@ -381,6 +569,43 @@ services:
       - --binlog-format=ROW
       - --binlog-row-image=FULL
       - --skip-name-resolve
+      # performance_schema at its minimum, as on mysql80 (why: see there), less its error-size flag
+      # (MariaDB has no such option).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
     volumes:
@@ -398,6 +623,43 @@ services:
       - --binlog-format=ROW
       - --binlog-row-image=FULL
       - --skip-name-resolve
+      # performance_schema at its minimum, as on mysql80 (why: see there), less its error-size flag
+      # (MariaDB has no such option).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
     volumes:
@@ -919,6 +1181,43 @@ services:
       - --binlog-format=ROW
       - --binlog-row-image=FULL
       - --skip-name-resolve
+      # performance_schema at its minimum, as on mysql80 (why: see there), less its error-size flag
+      # (MariaDB has no such option).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
     volumes:
@@ -936,6 +1235,43 @@ services:
       - --binlog-format=ROW
       - --binlog-row-image=FULL
       - --skip-name-resolve
+      # performance_schema at its minimum, as on mysql80 (why: see there), less its error-size flag
+      # (MariaDB has no such option).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
     volumes:
@@ -953,6 +1289,43 @@ services:
       - --binlog-format=ROW
       - --binlog-row-image=FULL
       - --skip-name-resolve
+      # performance_schema at its minimum, as on mysql80 (why: see there), less its error-size flag
+      # (MariaDB has no such option).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
     volumes:
@@ -972,6 +1345,43 @@ services:
       - --binlog-format=ROW
       - --binlog-row-image=FULL
       - --skip-name-resolve
+      # performance_schema at its minimum, as on mysql80 (why: see there), less its error-size flag
+      # (MariaDB has no such option).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
     volumes:
@@ -1002,6 +1412,43 @@ services:
       - --binlog-format=ROW
       - --binlog-row-image=FULL
       - --skip-name-resolve
+      # performance_schema at its minimum, as on mysql80 (why: see there), less its error-size flag
+      # (MariaDB has no such option).
+      - --performance-schema=ON
+      - --performance-schema-instrument=%=OFF
+      - --performance-schema-instrument=memory/%=ON
+      - --performance-schema-instrument=statement/%=ON
+      - --performance-schema-consumer-events-statements-current=OFF
+      - --performance-schema-consumer-events-statements-history=OFF
+      - --performance-schema-consumer-events-transactions-current=OFF
+      - --performance-schema-consumer-events-transactions-history=OFF
+      - --performance-schema-digests-size=0
+      - --performance-schema-max-digest-length=0
+      - --performance-schema-max-sql-text-length=0
+      - --performance-schema-events-statements-history-size=0
+      - --performance-schema-events-statements-history-long-size=0
+      - --performance-schema-events-stages-history-size=0
+      - --performance-schema-events-stages-history-long-size=0
+      - --performance-schema-events-waits-history-size=0
+      - --performance-schema-events-waits-history-long-size=0
+      - --performance-schema-events-transactions-history-size=0
+      - --performance-schema-events-transactions-history-long-size=0
+      - --performance-schema-max-table-instances=0
+      - --performance-schema-max-table-handles=0
+      - --performance-schema-max-index-stat=0
+      - --performance-schema-max-table-lock-stat=0
+      - --performance-schema-max-file-instances=0
+      - --performance-schema-max-mutex-instances=0
+      - --performance-schema-max-rwlock-instances=0
+      - --performance-schema-max-cond-instances=0
+      - --performance-schema-max-socket-instances=0
+      - --performance-schema-max-metadata-locks=0
+      - --performance-schema-max-program-instances=0
+      - --performance-schema-max-statement-stack=1
+      - --performance-schema-accounts-size=0
+      - --performance-schema-hosts-size=0
+      - --performance-schema-users-size=0
+      - --performance-schema-session-connect-attrs-size=0
       - --innodb-buffer-pool-size=128M
       - --max-connections=200
     volumes:
