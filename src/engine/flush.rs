@@ -1594,6 +1594,108 @@ pub(super) mod tests {
         assert_eq!(queue.earliest(), None);
     }
 
+    /// The flush's two queue calls, `ReplanQueue::due` and then `remove` for each due entry, touch
+    /// only due entries: the ordered deadline range yields the keys at most `now`, and a removal
+    /// visits the removed entry plus at most one leftmost key. Counted at 1 and 1000 scheduled
+    /// re-plans with 0 and 1 due, the visits and the allocations are the same at both sizes. The
+    /// oracle walk (the map-scanning shape the ordered index replaces) visits every scheduled entry.
+    #[test]
+    fn replan_due_and_remove_work_follows_due_entries_at_two_sizes() {
+        use crate::metrics::work::{replan_queue_visit, take_replan_queue_visits};
+        use std::time::{Duration, Instant};
+
+        fn walked(queue: &ReplanQueue, now: Instant) -> usize {
+            queue
+                .entries
+                .values()
+                .filter(|entry| {
+                    replan_queue_visit();
+                    entry.0 <= now
+                })
+                .count()
+        }
+
+        // (scheduled, due, due visits, due allocations, remove visits, remove allocations)
+        let mut seen = Vec::new();
+        for size in [1usize, 1000] {
+            for due_now in [0usize, 1] {
+                let base = Instant::now();
+                let mut queue = ReplanQueue::default();
+                // Every deadline is after `base`; entry 0 is the earliest and is scheduled last.
+                for i in (0..size).rev() {
+                    let at = base + Duration::from_secs(10 * (i as u64 + 1));
+                    queue.schedule(i as u64, at, false, RebuildReason::DefinitionChange);
+                }
+                // None due before the earliest deadline; exactly entry 0 at it (the range is
+                // inclusive of `now`).
+                let now = base + Duration::from_secs(if due_now == 0 { 5 } else { 10 });
+
+                take_replan_queue_visits();
+                assert_eq!(walked(&queue, now), due_now);
+                assert_eq!(
+                    take_replan_queue_visits(),
+                    size as u64,
+                    "the oracle must really walk the {size} scheduled entries"
+                );
+
+                let (ready, due_allocations) = crate::alloc_measure::count(|| queue.due(now));
+                let due_visits = take_replan_queue_visits();
+                assert_eq!(ready.len(), due_now);
+                assert!(ready.iter().all(|(id, freeze, reasons)| *id == 0
+                    && !freeze
+                    && reasons.contains(RebuildReason::DefinitionChange)));
+
+                // As the flush does: one `remove` per entry of the due snapshot.
+                let ((), remove_allocations) = crate::alloc_measure::count(|| {
+                    for (id, _, _) in &ready {
+                        assert!(queue.remove(id).is_some());
+                    }
+                });
+                let remove_visits = take_replan_queue_visits();
+                assert_eq!(queue.entries.len(), size - due_now);
+                assert_eq!(queue.deadlines.len(), size - due_now);
+                let next =
+                    (size > due_now).then(|| base + Duration::from_secs(10 * (due_now as u64 + 1)));
+                assert_eq!(queue.earliest(), next);
+
+                println!(
+                    "scheduled replans={size} due={due_now}: due visits={due_visits} allocations={due_allocations}, remove visits={remove_visits} allocations={remove_allocations}, oracle walk visits={size}"
+                );
+                seen.push((
+                    size,
+                    due_now,
+                    due_visits,
+                    due_allocations,
+                    remove_visits,
+                    remove_allocations,
+                ));
+            }
+        }
+        for due_now in [0usize, 1] {
+            let work: Vec<_> = seen
+                .iter()
+                .filter(|s| s.1 == due_now)
+                .map(|s| (s.2, s.3, s.4, s.5))
+                .collect();
+            assert_eq!(
+                work[0], work[1],
+                "due/remove work with {due_now} due must not grow from 1 to 1000 scheduled: {seen:?}"
+            );
+        }
+        // Exact per-call work: one visited key per due entry in `due`; the removed entry and one
+        // leftmost read (it was the cached minimum) in `remove`; the snapshot allocates only when
+        // something is due, and removal allocates nothing.
+        assert!(
+            seen.iter()
+                .all(|s| s.2 == s.1 as u64 && s.4 == 2 * s.1 as u64 && s.5 == 0),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().all(|s| (s.3 == 0) == (s.1 == 0)),
+            "the due snapshot allocates only when an entry is due: {seen:?}"
+        );
+    }
+
     /// The dedup target filter reuses its output Vec and uses set membership, rather than building
     /// a lagging Vec and rescanning it for every target. After warming the buffer, the counted call
     /// allocates only the two retained target strings; the Vec itself does not grow or allocate.

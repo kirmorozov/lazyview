@@ -1583,14 +1583,21 @@ impl ReplanQueue {
         );
     }
 
-    /// Removes one queued re-plan and its ordered-index key. Cost: one hash-map remove and one
-    /// O(log R) ordered-index remove, once per due re-plan handled by a flush. If the removed
-    /// deadline was the cached minimum, one leftmost-edge read restores it; that is removal work,
-    /// never the per-item check.
+    /// Removes one queued re-plan and its ordered-index key. Cost (guard R3): one expected-O(1)
+    /// hash-map remove and one O(log R) ordered-index remove by its exact `(deadline, id)` key,
+    /// once per due re-plan handled by a flush (R scheduled entries). If the removed deadline was
+    /// the cached minimum, one leftmost-edge read (`keys().next()`, an O(log R) descent that yields
+    /// one key) restores it; no other entry is visited. Nothing is allocated (both removes only
+    /// free) and no SQL is issued. The test-only counter records the removed entry and the
+    /// leftmost read, pinned by `replan_due_and_remove_work_follows_due_entries_at_two_sizes`.
     fn remove(&mut self, id: &u64) -> Option<(Instant, bool, RebuildReasons)> {
         let entry = self.entries.remove(id)?;
+        #[cfg(test)]
+        crate::metrics::work::replan_queue_visit();
         self.deadlines.remove(&(entry.0, *id));
         if self.earliest_deadline == Some(entry.0) {
+            #[cfg(test)]
+            crate::metrics::work::replan_queue_visit();
             self.earliest_deadline = self.deadlines.keys().next().map(|(deadline, _)| *deadline);
         }
         Some(entry)
@@ -1605,14 +1612,21 @@ impl ReplanQueue {
         self.earliest_deadline
     }
 
-    /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush,
-    /// the ordered range visits D due entries and does one hash-map lookup per due entry; future
-    /// entries are not visited. The returned Vec holds D entries and may grow amortized; the flush
-    /// sorts that snapshot by definition id, as before. No SQL query is issued here.
+    /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush.
+    /// `range(..=(now, u64::MAX))` seeks the ordered index once (O(log R), R scheduled entries) and
+    /// yields exactly the keys whose deadline is at most `now`: a key `(deadline, id)` is at most
+    /// `(now, u64::MAX)` only when `deadline <= now`, so a future entry is never yielded. Each of
+    /// the D yielded keys costs one expected-O(1) hash-map lookup and a copy of fixed-size fields.
+    /// The Vec is empty without allocating when D = 0 and otherwise grows amortized to D entries;
+    /// the flush sorts that snapshot by definition id, as before. No SQL query is issued here. The
+    /// test-only counter records each yielded key, pinned by
+    /// `replan_due_and_remove_work_follows_due_entries_at_two_sizes`.
     fn due(&self, now: Instant) -> Vec<(u64, bool, RebuildReasons)> {
         self.deadlines
             .range(..=(now, u64::MAX))
             .filter_map(|((_, id), _)| {
+                #[cfg(test)]
+                crate::metrics::work::replan_queue_visit();
                 self.entries
                     .get(id)
                     .map(|(_, freeze, reasons)| (*id, *freeze, *reasons))

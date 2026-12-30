@@ -934,11 +934,11 @@ impl Engine {
     /// O(V_replace), with no SQL or new collection allocation. `plan_and_read`'s
     /// AST/table/dependency/target walks, allocations and catalog SQL are bounded at its cost
     /// comment below. `start_next`'s old/new target lists, asked map, declaration/built records,
-    /// plan/access metadata and cache routes are bounded at `start_next` (build.rs:113-419). Error
+    /// plan/access metadata and cache routes are bounded at `start_next`'s cost comment (build.rs). Error
     /// paths are bounded by their callees: a planner panic uses `view_panic`'s per-panic
     /// slot-error/halt bounds; `plan_failed`, `slot_building` and `slot_error` clone one slot's
     /// name/hash/targets/plan, issue at most one `set_state` per target using the bounds at
-    /// `start_next`, and may use `update_blocked`'s 17-depth-value/S-slot walk (state.rs:296-452).
+    /// `start_next`, and may use `update_blocked`'s 17-depth-value/S-slot walk (state.rs).
     /// `schedule_replan` does one O(S) slot find and an O(log R) queue update (R queued re-plan
     /// entries), with at most one Position clone; all run once for the failed DUE entry, never per
     /// event. No row or event collection is walked by this dispatcher. Only `due` is threaded
