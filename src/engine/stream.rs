@@ -1746,6 +1746,8 @@ impl Engine {
                 self.persist_needed |= {
                     let foreign = std::mem::take(&mut self.txn_foreign);
                     let seen = std::mem::take(&mut self.txn_view_seen);
+                    // E3a: from the first delivered change, a source read needs the xid fence.
+                    self.pg_delivered |= seen;
                     foreign && seen
                 };
                 self.after_boundary();
@@ -2032,6 +2034,8 @@ impl Engine {
             }
         }
         let marked = Self::postgres_truncate_mark(&mut self.slots, &truncated, &at);
+        // E3a: a delivered change, as a row is ([`Engine::pg_delivered`]).
+        self.pg_delivered = true;
         if marked.is_empty() {
             debug!(
                 relations = ?truncated.relations,

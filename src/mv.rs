@@ -578,8 +578,11 @@ pub async fn probe_pg(client: &tokio_postgres::Client, plan: &ViewPlan) -> Resul
     let mods: Vec<i32> = columns.iter().map(|c| c.type_modifier()).collect();
     let printed = client
         .query(
+            // `ROWS FROM` of two one-array calls, each `pg_catalog`-qualified: the multi-array
+            // `unnest(a, b)` is FROM-clause syntax the parser expands only unqualified.
             "SELECT pg_catalog.format_type(t.oid, t.typmod) \
-             FROM pg_catalog.unnest($1::pg_catalog.oid[], $2::pg_catalog.int4[]) \
+             FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), \
+                             pg_catalog.unnest($2::pg_catalog.int4[])) \
              WITH ORDINALITY AS t(oid, typmod, n) ORDER BY t.n",
             &[&oids, &mods],
         )

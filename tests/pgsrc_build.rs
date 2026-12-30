@@ -53,12 +53,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use common::pg;
-use common::pgsrc::load_table;
 use lazyview::analyze::{parse_definition_in, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::TableInfo;
 use lazyview::mv::{layout_from, Layout, MvCol};
 use lazyview::pgsrc::build::{resume_from, BuildRead, ChunkRows, ExportSession, ExportedSnapshot};
+// The crate's own `pg_catalog` loader (E3a): these legs plan over the catalog the product reads, in
+// the PostgreSQL family, never over a test-side copy of it.
+use lazyview::pgsrc::load_table;
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot};
 use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport::Options;

@@ -563,8 +563,9 @@ fn mysql_meta_server(test: &str) -> Option<String> {
     }
 }
 
-/// lazyview's own tables on the MySQL-family server: the service's schema (named like the source's,
-/// as the engine names it) and a definitions database of the leg's own.
+/// lazyview's own tables on the MySQL-family server: the service's database (named like the source's
+/// schema, as the engine names it; the metadata DSN names it too, since a MySQL-family store keeps
+/// its tables in the database its session reads) and a definitions database of the leg's own.
 struct MyMeta {
     my: mysql_async::Conn,
     dsn: String,
@@ -573,16 +574,22 @@ struct MyMeta {
 }
 
 impl MyMeta {
-    async fn create(dsn: &str, schema: &str) -> Result<Self> {
+    async fn create(base_dsn: &str, schema: &str) -> Result<Self> {
         let defs = format!("{schema}_defs");
-        let mut my = mysql_async::Conn::from_url(dsn).await?;
-        my.query_drop(format!("CREATE DATABASE IF NOT EXISTS `{schema}`"))
+        let mut admin = mysql_async::Conn::from_url(base_dsn).await?;
+        admin
+            .query_drop(format!("CREATE DATABASE `{schema}`"))
             .await?;
-        my.query_drop(format!("CREATE DATABASE `{defs}`")).await?;
+        admin
+            .query_drop(format!("CREATE DATABASE `{defs}`"))
+            .await?;
+        drop(admin);
+        let dsn = common::dsn_with_db(base_dsn, schema);
+        let mut my = mysql_async::Conn::from_url(dsn.as_str()).await?;
         lazyview::meta::ensure(&mut my, schema, &defs).await?;
         Ok(MyMeta {
             my,
-            dsn: dsn.to_string(),
+            dsn,
             schema: schema.to_string(),
             defs,
         })
@@ -680,6 +687,10 @@ impl PgMeta {
         let dsn = common::dsn_with_db(&source.base_dsn, &name);
         let client = connect(&dsn).await?;
         let defs = format!("{name}_defs");
+        // The definitions schema is the operator's (the setup run creates only the store's own).
+        client
+            .batch_execute(&format!("CREATE SCHEMA {}", qid(&defs)))
+            .await?;
         lazyview::meta::postgres::ensure(&client, &name, &defs).await?;
         Ok(PgMeta {
             name,

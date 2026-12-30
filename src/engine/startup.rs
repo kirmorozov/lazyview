@@ -1010,6 +1010,7 @@ impl Engine {
             pg_ack_recheck: None,
             pg_reopen: false,
             pg_first_build: None,
+            pg_delivered: false,
             replay_until: None,
             catchup_hooks,
             unread: Vec::new(),
