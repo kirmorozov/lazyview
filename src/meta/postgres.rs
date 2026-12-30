@@ -119,6 +119,7 @@ pub(crate) fn create_state(schema: &str) -> String {
   \"pending_indexes\" TEXT,
   \"built_indexes\" TEXT,
   \"carry_indexes\" TEXT,
+  \"resume_at\" TEXT,
   \"refreshed_at\" TIMESTAMPTZ,
   \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
   PRIMARY KEY (\"name\", \"target\")
@@ -198,6 +199,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
     (STATE, "pending_indexes", "TEXT"),
     (STATE, "built_indexes", "TEXT"),
     (STATE, "carry_indexes", "TEXT"),
+    (STATE, "resume_at", "TEXT"),
 ];
 
 /// One migration's `ALTER`, rendered the way [`ensure`] applies it: `IF NOT EXISTS`
@@ -803,6 +805,30 @@ async fn load_state_where(
             ))
         })
         .collect()
+}
+
+/// The PostgreSQL arm of [`crate::meta::load_resume_at`]: every `(name, target)` whose state row
+/// records a resume position, with its text.
+pub async fn load_resume_at(
+    client: &Client,
+    schema: &str,
+) -> Result<HashMap<(String, String), String>> {
+    let sql = format!(
+        "SELECT \"name\", \"target\", \"resume_at\" FROM {} WHERE \"resume_at\" IS NOT NULL",
+        qname(schema, STATE)
+    );
+    let rows = client.query(&sql, &[]).await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in &rows {
+        out.insert(
+            (
+                field::<String>(r, 0, "_lazyview_state.name")?,
+                field::<String>(r, 1, "_lazyview_state.target")?,
+            ),
+            field::<String>(r, 2, "_lazyview_state.resume_at")?,
+        );
+    }
+    Ok(out)
 }
 
 /// `(name, target)` of every state row, on the PostgreSQL meta connection.

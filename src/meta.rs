@@ -260,6 +260,7 @@ pub(crate) const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_sta
   `pending_indexes` MEDIUMTEXT NULL,
   `built_indexes` MEDIUMTEXT NULL,
   `carry_indexes` MEDIUMTEXT NULL,
+  `resume_at` MEDIUMTEXT NULL,
   `refreshed_at` TIMESTAMP(3) NULL,
   `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`name`, `target`)
@@ -384,6 +385,15 @@ pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
         STATE,
         "carry_indexes",
         "MEDIUMTEXT NULL AFTER `built_indexes`",
+    ),
+    (
+        // #1089: where this view's table is known to hold every change logged before, when that
+        // is past the saved position ([`set_resume_at`]). Written only when a source DDL's
+        // same-reads swap could not move the saved position past the DDL; a start that resumes
+        // the table there does not replay the DDL into a plan read after it.
+        STATE,
+        "resume_at",
+        "MEDIUMTEXT NULL AFTER `carry_indexes`",
     ),
 ];
 
@@ -679,6 +689,8 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             // The carry of a rebuild that has not been created on the new table yet (kind 3), the
             // only place the shape of an operator's index is kept once the old table is dropped.
             "carry_indexes",
+            // #1089: the position the view's table is known to hold every change before.
+            "resume_at",
             "refreshed_at",
             "updated_at",
         ],
@@ -1896,6 +1908,60 @@ pub async fn set_carry_indexes<'a>(
         render_carry_indexes(list),
     )
     .await
+}
+
+/// #1089: records where one view and target's table holds every change logged before (`at`, the
+/// [`crate::source::Position`] text), or clears the record (`None`). The engine writes it when a
+/// source DDL's same-reads swap could not move the saved position past the DDL, because another
+/// view still held it, and the view itself had applied everything before the DDL. A start whose
+/// saved position is below it resumes the table there instead of replaying the DDL. Only this
+/// column is written; a row that does not exist yet is not created here.
+pub async fn set_resume_at<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    name: &str,
+    target: &str,
+    at: Option<&str>,
+) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_index_record(
+                client,
+                schema,
+                "resume_at",
+                name,
+                target,
+                at.map(str::to_string),
+            ))
+            .await;
+        }
+    };
+    conn.exec_drop(
+        "UPDATE `_lazyview_state` SET `resume_at` = ? WHERE `name` = ? AND `target` = ?",
+        (at, name, target),
+    )
+    .await?;
+    Ok(())
+}
+
+/// #1089: every `(name, target)` whose state row records a resume position ([`set_resume_at`]),
+/// with that position's text. Read once per start.
+pub async fn load_resume_at<'a>(
+    conn: impl Into<MetaConn<'a>>,
+) -> Result<HashMap<(String, String), String>> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::load_resume_at(client, schema)).await;
+        }
+    };
+    let rows: Vec<(String, String, String)> = conn
+        .query(
+            "SELECT `name`, `target`, CAST(`resume_at` AS CHAR) FROM `_lazyview_state` \
+             WHERE `resume_at` IS NOT NULL",
+        )
+        .await?;
+    Ok(rows.into_iter().map(|(n, t, at)| ((n, t), at)).collect())
 }
 
 /// Removes leftover error rows of a definition under other names (e.g. `#7` before it parsed).
