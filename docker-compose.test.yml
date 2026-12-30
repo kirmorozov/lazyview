@@ -157,8 +157,9 @@ services:
       - --skip-name-resolve
       - --mysqlx=OFF
       # performance_schema here, at its minimum (instruments memory/% and statement/% only; no
-      # history, digests, SQL text, table, file, lock or account instances): about 31 MiB, idle
-      # RSS as with it off (measured on 8.4.13, lv-worker-stmt-memory). It is what lets
+      # history, digests, SQL text, table, file, lock or account instances): +35 to +38 MiB of
+      # idle RSS on MySQL and Percona, +30 to +44 MiB on MariaDB (measured per image with this
+      # file, lv-worker-stmt-memory, 2026-12-30), not the ~250 MiB of its default. It is what lets
       # reg_prepared_statement_memory_is_bounded_under_a_burst (tests/regressions/stmt_memory.rs)
       # measure each session's prepared statements: MySQL reports that memory nowhere else
       # (Global_connection_memory stays 0 without it). The same flags on every MySQL, Percona and
@@ -222,8 +223,9 @@ services:
       - --skip-name-resolve
       - --mysqlx=OFF
       # performance_schema here, at its minimum (instruments memory/% and statement/% only; no
-      # history, digests, SQL text, table, file, lock or account instances): about 31 MiB, idle
-      # RSS as with it off (measured on 8.4.13, lv-worker-stmt-memory). It is what lets
+      # history, digests, SQL text, table, file, lock or account instances): +35 to +38 MiB of
+      # idle RSS on MySQL and Percona, +30 to +44 MiB on MariaDB (measured per image with this
+      # file, lv-worker-stmt-memory, 2026-12-30), not the ~250 MiB of its default. It is what lets
       # reg_prepared_statement_memory_is_bounded_under_a_burst (tests/regressions/stmt_memory.rs)
       # measure each session's prepared statements: MySQL reports that memory nowhere else
       # (Global_connection_memory stays 0 without it). The same flags on every MySQL, Percona and

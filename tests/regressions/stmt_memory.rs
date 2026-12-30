@@ -64,7 +64,8 @@ const OPEN_MAX: u64 = 33;
 
 /// Why this server cannot measure the memory of each session's prepared statements, or `None`
 /// when it can: `performance_schema` with the statement memory and statement-prepare instruments
-/// enabled (docker-compose.test.yml turns them on for mysql80 and mysql84 only).
+/// enabled. docker-compose.test.yml turns them on for every MySQL, Percona and MariaDB server of
+/// the matrix, so in CI this never skips: a skip there fails the job's skip guard.
 async fn statement_memory_unmeasured(c: &mut mysql_async::Conn) -> Option<String> {
     let enabled = scalar_i64(
         c,
