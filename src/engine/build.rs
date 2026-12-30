@@ -2822,21 +2822,6 @@ impl FirstBuild {
     }
 }
 
-/// The named refusal of a PostgreSQL build outside the first wave (E3a): a rebuild, a retry, a view
-/// defined while the instance runs. Such a build cannot read at the stream's own position (the slot
-/// exists, and only its creation takes a snapshot), so it would read at a later snapshot and owe the
-/// stream's changes since its start by key — the refresh reads of E3b, behind the xid fence of E3c.
-/// Until both land it is refused here, before anything is read or written: the view stays in error
-/// and is retried with the build backoff, and no slot is touched.
-pub(super) fn later_build_refused(name: &str) -> anyhow::Error {
-    anyhow!(
-        "the build of `{name}` on a PostgreSQL source is not part of the first build wave: a later \
-         build reads at a later snapshot and replays the stream by key, which needs the source's \
-         refresh reads and its snapshot fence (issue #57, E3b and E3c); the view stays as it is \
-         until then"
-    )
-}
-
 /// The start of the WARN a view whose table gets no primary key earns ([`build_task`]); the soak's
 /// WARN rule expects it (`tests/common/soakcheck.rs`, `EXPECTED_WARNS`).
 pub(crate) const NO_KEY_WARN: &str = "the view's table gets no primary key";
@@ -2944,7 +2929,7 @@ pub(super) async fn build_task(
     test_panic: Option<String>,
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
-    source_family: crate::dialect::Family,
+    _source_family: crate::dialect::Family,
     // A PostgreSQL source's first build wave (E3a): the snapshot this build reads at, held until
     // its read has taken it. `None` on a MySQL-family source, and on a PostgreSQL build outside the
     // wave, which is refused by name.
@@ -2970,11 +2955,6 @@ pub(super) async fn build_task(
     let result = view_op(
         "build",
         Box::pin(async {
-        // A PostgreSQL build reads only at its first wave's snapshot (E3a); any other is refused
-        // by name before anything is read or written ([`later_build_refused`]).
-        if source_family == crate::dialect::Family::Postgres && first_build.is_none() {
-            return Err(later_build_refused(&name));
-        }
         let _permit = slots.acquire_owned().await?;
         // #593: this build's target writes ARE writes of the instance even though they take no
         // supervisor write permit — the shadow DDLs, every chunk of `mv::fill` and the swaps below
@@ -3228,21 +3208,29 @@ pub(super) async fn build_task(
                     )
                     .await?
                 }
-                // E3a: the read at the wave's snapshot, its cursor fetched in chunks of a batch.
+                // The read at the first wave's snapshot, or (any later build) at its own; its cursor
+                // fetched in chunks of a batch.
                 BuildSource::Postgres(c) => {
-                    let Some(first) = first_build.take() else {
-                        return Err(later_build_refused(&name));
+                    let mut read = match first_build.take() {
+                        Some(first) => {
+                            let start = crate::pgsrc::build::BuildRead::start(
+                                &c.client,
+                                &layout,
+                                &plan,
+                                &first.snapshot,
+                            );
+                            let read = on_source(&src_peer, every, m, start).await?;
+                            // The read's own transaction holds the snapshot from here: this build
+                            // no longer keeps the export session (the wave's last read closes it).
+                            drop(first);
+                            read
+                        }
+                        None => {
+                            let start =
+                                crate::pgsrc::build::BuildRead::start_fresh(&c.client, &layout, &plan);
+                            on_source(&src_peer, every, m, start).await?
+                        }
                     };
-                    let start = crate::pgsrc::build::BuildRead::start(
-                        &c.client,
-                        &layout,
-                        &plan,
-                        &first.snapshot,
-                    );
-                    let mut read = on_source(&src_peer, every, m, start).await?;
-                    // The read's own transaction holds the snapshot from here: this build no
-                    // longer keeps the export session (the last read of the wave closes it).
-                    drop(first);
                     let filled = mv::fill_pg(
                         &mut read,
                         &src_peer,
@@ -3537,17 +3525,6 @@ pub(super) mod tests {
             !shipped.contains("meta::load_state(c)"),
             "the non-routine build must not read every state row"
         );
-    }
-
-    /// A PostgreSQL build outside the first wave is refused by name (E3a): it names the view, that
-    /// it is not of the first wave, and the two steps whose reads it waits for — never a quiet
-    /// build at a later snapshot with nothing replaying the stream since.
-    #[test]
-    fn a_later_postgres_build_is_refused_by_name() {
-        let msg = later_build_refused("v_orders").to_string();
-        for what in ["`v_orders`", "first build wave", "E3b", "E3c", "#57"] {
-            assert!(msg.contains(what), "the refusal must name {what}: {msg}");
-        }
     }
 
     /// A re-plan whose only difference is the derived proof takes the in-place swap branch, not

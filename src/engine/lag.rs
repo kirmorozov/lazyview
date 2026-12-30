@@ -3277,6 +3277,11 @@ impl Engine {
         let read = self.boundary.to_position();
         // An adopted cursor still holds another server's position (#576): nothing is past it.
         let ours = !self.foreign_start;
+        // A PostgreSQL window closes only under this flush's fence: reading past the WAL end proves
+        // a commit was delivered, and only an Exact proves this flush's reads saw it.
+        let pg = self
+            .stream_is_postgres()
+            .then(|| own_read_verdict(self.pg_fence));
         for l in self.slots.iter_mut().filter_map(|s| s.live.as_mut()) {
             let (lag, applied) = (&l.lag, ours && l.dirty.is_empty());
             l.own_reads.retain(|t, o| {
@@ -3286,7 +3291,15 @@ impl Engine {
                 if o.until.is_none() {
                     o.until = end.clone();
                 }
-                !applied || o.until.as_ref().is_none_or(|end| *end > read)
+                let over = match pg {
+                    Some(verdict) => crate::pgsrc::fence::own_read_over(
+                        verdict,
+                        o.until.as_ref().map(|end| end.pos),
+                        read.pos,
+                    ),
+                    None => o.until.as_ref().is_some_and(|end| *end <= read),
+                };
+                !applied || !over
             });
         }
     }
@@ -3608,6 +3621,16 @@ pub(super) fn first_failure(e: &anyhow::Error) -> (u32, u32, Duration) {
 /// for the waits it describes.
 pub(super) const FLOOR_STALL_WARN: Duration = Duration::from_secs(30);
 
+/// The fence verdict an own-read window on a PostgreSQL source is closed under: this flush's step.
+/// `Read` is the step of an `Exact` and of nothing else (`pgsrc::fence::flush_step`); a held, a
+/// re-opened or an unasked flush proves nothing, so its window stays open.
+fn own_read_verdict(step: Option<crate::pgsrc::fence::FlushStep>) -> crate::source::FenceVerdict {
+    match step {
+        Some(crate::pgsrc::fence::FlushStep::Read) => crate::source::FenceVerdict::Exact,
+        _ => crate::source::FenceVerdict::NotYet,
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -3616,6 +3639,27 @@ pub(super) mod tests {
     use crate::engine::slots::tests::*;
     use crate::engine::*;
     use anyhow::anyhow;
+
+    /// An own-read window on a PostgreSQL source closes only in a flush whose fence read: a hold,
+    /// a re-open or no answer at all keeps it open whatever the positions say.
+    #[test]
+    fn a_postgres_own_read_window_closes_only_under_a_read_step() {
+        use crate::pgsrc::fence::{own_read_over, FlushStep};
+        for (step, over) in [
+            (Some(FlushStep::Read), true),
+            (Some(FlushStep::Hold), false),
+            (Some(FlushStep::Reopen), false),
+            (None, false),
+        ] {
+            let verdict = own_read_verdict(step);
+            assert_eq!(own_read_over(verdict, Some(100), 150), over, "{step:?}");
+            assert!(
+                !own_read_over(verdict, Some(200), 150),
+                "{step:?}: not read past"
+            );
+            assert!(!own_read_over(verdict, None, 150), "{step:?}: no end read");
+        }
+    }
 
     /// The two halves of the hold rule, pinned against the two statements its constants were chosen
     /// from (#658): the bound decides **whether** a rewrite the price refused goes, and the wait

@@ -32,7 +32,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use common::pgengine::*;
 use common::pgsrc::scenario_pg;
 
@@ -618,99 +618,3 @@ fn reads_env(src: &SrcDb, meta: &MyMeta, extra: &[(&str, &str)]) -> BTreeMap<Str
     env
 }
 
-/// The view's `/stats`, failing when the engine does not list it.
-fn stats(eng: &common::Engine, src: &SrcDb, view: &str) -> Result<common::ViewStats> {
-    eng.view_stats_in(&src.name, view)
-        .with_context(|| format!("view `{view}` is not listed in /stats"))
-}
-
-/// Waits (bounded) until the view's `/stats` satisfies `ok`, and answers them.
-async fn wait_stats(
-    eng: &mut common::Engine,
-    src: &SrcDb,
-    view: &str,
-    ok: impl Fn(&common::ViewStats) -> bool,
-) -> Result<common::ViewStats> {
-    let ok = &ok;
-    common::wait_until(&format!("{view}'s /stats"), BOUND, || {
-        let alive = eng.check_alive();
-        let st = eng.view_stats_in(&src.name, view);
-        async move {
-            alive?;
-            Ok(st.as_ref().is_some_and(ok))
-        }
-    })
-    .await?;
-    stats(eng, src, view)
-}
-
-/// Waits until every view of `views` holds its oracle's rows.
-async fn all_same(
-    eng: &mut common::Engine,
-    src: &SrcDb,
-    views: &[(&str, &str, &str, &str)],
-) -> Result<()> {
-    for (name, _, oracle, cols) in views {
-        wait_same(eng, src, oracle, name, cols).await?;
-    }
-    Ok(())
-}
-
-/// Waits (bounded, on the condition) until the view's table holds exactly the rows `oracle`
-/// answers on the source: both read as text, by position, compared as sorted lists (a multiset, so
-/// a duplicated or a lost row is a difference). The session reads in UTC, as the engine's do.
-async fn wait_same(
-    eng: &mut common::Engine,
-    src: &SrcDb,
-    oracle: &str,
-    view: &str,
-    cols: &str,
-) -> Result<()> {
-    let cols: Vec<&str> = cols.split(", ").collect();
-    let want_sql = format!(
-        "SELECT {} FROM ({oracle}) AS o({})",
-        (1..=cols.len())
-            .map(|i| format!("o.c{i}::text"))
-            .collect::<Vec<_>>()
-            .join(", "),
-        (1..=cols.len())
-            .map(|i| format!("c{i}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let got_sql = format!(
-        "SELECT {} FROM {}.{}",
-        cols.iter()
-            .map(|c| format!("({c})::text"))
-            .collect::<Vec<_>>()
-            .join(", "),
-        common::pg::qid(&src.name),
-        common::pg::qid(view)
-    );
-    src.exec(&["SET TimeZone = 'UTC'"]).await?;
-    type Rows = Vec<Vec<Option<String>>>;
-    let last: std::sync::Mutex<(Rows, Rows)> = Default::default();
-    let r = common::wait_until(&format!("{view} to hold the source's rows"), BOUND, || {
-        let alive = eng.check_alive();
-        let (want_sql, got_sql, last) = (&want_sql, &got_sql, &last);
-        async move {
-            alive?;
-            let mut want = src.text_rows(want_sql).await?;
-            let mut got = src.text_rows(got_sql).await?;
-            want.sort();
-            got.sort();
-            let same = want == got;
-            *last.lock().expect("one leg's own lock") = (want, got);
-            Ok(same)
-        }
-    })
-    .await;
-    if let Err(e) = r {
-        let (want, got) = last.into_inner().expect("one leg's own lock");
-        bail!(
-            "[{}] {view} holds {got:?}, the source answers {want:?}: {e:#}",
-            src.flavor
-        );
-    }
-    Ok(())
-}

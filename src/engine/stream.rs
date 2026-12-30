@@ -631,6 +631,8 @@ impl Engine {
         // run's own: the row then holds where the views are, and the next start asks the gate the
         // question this run was refused on instead of one about an older save.
         let mut refused: Option<anyhow::Error> = None;
+        // A PostgreSQL reader alive when the shutdown came: the final flush asks its fence.
+        let mut final_reader: Option<Reader> = None;
         // Since when there is no stream, for the targets that are behind (`lag::source_was_away`).
         let mut away: Option<Instant> = None;
         'reconnect: loop {
@@ -904,6 +906,8 @@ impl Engine {
             let mut end_detail: Option<String> = None;
             // Read while the last flush ran: processed first, in order (see `flush_draining`).
             let mut drained = Drained::new(self.cfg.mem.drain_max_bytes);
+            // The shutdown was asked while this round's reader was alive.
+            let mut stopping = false;
             loop {
                 Metrics::set(
                     &self.metrics.gauges.heartbeat_unix,
@@ -936,7 +940,8 @@ impl Engine {
                 // off the head there, and nothing else does (see `SourceClock::at_head`).
                 let mut read = drained.pop();
                 if read.is_some() && *shutdown.borrow() {
-                    break 'reconnect;
+                    stopping = true;
+                    break;
                 }
                 if read.is_none() {
                     let sleep_fut = tokio::time::sleep_until(
@@ -948,7 +953,8 @@ impl Engine {
                         biased;
                         _ = shutdown.changed() => {
                             if *shutdown.borrow() {
-                                break 'reconnect;
+                                stopping = true;
+                                break;
                             }
                         }
                         Some(report) = build_rx.recv() => self.on_report(report),
@@ -1117,7 +1123,8 @@ impl Engine {
                             )
                             .await?
                     {
-                        break 'reconnect;
+                        stopping = true;
+                        break;
                     }
                 }
                 if !self.in_txn {
@@ -1133,6 +1140,14 @@ impl Engine {
                     }
                     self.housekeeping().await?;
                 }
+            }
+            if stopping {
+                // A PostgreSQL flush reads only under its own stream's fence, so the final flush
+                // keeps this reader to ask it; a MySQL reader goes here, as before.
+                if reader.arm() == source::ReaderArm::Postgres {
+                    final_reader = Some(reader);
+                }
+                break 'reconnect;
             }
             // The round is over, so this instance has no stream: the gauge goes to 0 here, ahead of
             // the report below that names the reason — the same rule `Metrics::set_and_report`
@@ -1262,10 +1277,24 @@ impl Engine {
         // into the other server's row, next to view tables that hold that server's rows. Nothing is
         // lost: what the flush would apply is pinned by the floor, the row keeps the last save, and
         // the next start re-reads from there.
-        if !self.in_txn && switched.is_none() {
+        // A PostgreSQL stream answers the final flush's fence from the reader kept for it; with no
+        // reader (a refused reconnect) nothing can fence it, and what it would apply stays above
+        // the save floor for the next start to read again.
+        let fenced = match final_reader.as_mut() {
+            Some(r) => {
+                self.pg_ask_fence(r).await;
+                true
+            }
+            None => !self.stream_is_postgres(),
+        };
+        if !self.in_txn && switched.is_none() && fenced {
             if let Err(e) = on_heap(|| self.flush()).await {
                 debug!("final flush at shutdown: {e:#}");
             }
+        }
+        self.pg_fence = None;
+        if let Some(r) = final_reader.take() {
+            let _ = r.close().await;
         }
         // The row's last word, and it has to be the WHOLE cursor. Every save the loop takes is
         // priced: rewriting a `binlog_cursor` whose set has grown to tens of kilobytes may wait for
@@ -1289,6 +1318,16 @@ impl Engine {
             if let Err(e) = self.persist_position(true).await {
                 warn!("the cursor save at shutdown failed: {e:#}");
             }
+        }
+        // A reconnect refused because the slot is lost or gone: the WAL after the saved cursor is
+        // gone for good, so the views are stale and their state rows say so. Nothing is rebuilt.
+        if let Some(stop) = refused
+            .as_ref()
+            .and_then(crate::pgsrc::stream::resume_stop)
+            .filter(|stop| stop.gone)
+        {
+            let line = stop.line.clone();
+            self.mark_unusable(&line).await;
         }
         if let Some(sup) = &self.sup {
             // A write the last flushes lost and parked is fenced before the lock goes (#785): the next
