@@ -1949,14 +1949,11 @@ impl Engine {
                     Some(r) => Some(self.check_shapes(&key, r, width).await?),
                     None => None,
                 };
-                // `Some(width)`: an occurrence planned for another column count re-plans its view, as
-                // `check_shapes` does for a route's plan. The catalog count, per the note above. The
-                // `Arc` is the row's guarantee, not the core's: a `Source` copy is up to three
-                // `Vec<usize>`s, and this is the one place per transaction that pays for it.
+                // The core's view of this width ([`Self::pg_relation_source`]). The `Arc` is the
+                // row's guarantee, not the core's: a `Source` copy is up to three `Vec<usize>`s,
+                // and this is the one place per transaction that pays for it.
                 let src = self
-                    .dedup
-                    .core
-                    .source(&key, Some(width as usize))
+                    .pg_relation_source(reader, *rel_id, &key, width)
                     .map(Arc::new);
                 let need = self.route_need.get(&key).cloned();
                 self.table_ids
@@ -2018,6 +2015,48 @@ impl Engine {
             self.feed_core(s, [(before, after)], None, routes.is_none());
         }
         Ok(())
+    }
+
+    /// The core's `Source` for rows of `rel_id` that are `width` columns wide. pgoutput describes a
+    /// relation again with its first row after an `ALTER`, and the views are re-planned only by the
+    /// catalog re-check of the next flush. Until then, rows that only add columns after every
+    /// column a compiled plan reads are fed by the same positions. Any other shape is never read by
+    /// guessed positions: those rows are skipped and the views that read the table are marked for
+    /// one re-read.
+    ///
+    /// Cost: once per relation per transaction; the walk of the skipped layouts runs only when a
+    /// compiled plan has another column count.
+    fn pg_relation_source(
+        &mut self,
+        reader: &Reader,
+        rel_id: u32,
+        key: &TableRef,
+        width: u64,
+    ) -> Option<crate::dedup::Source> {
+        let s = self.dedup.core.source(key, Some(width as usize))?;
+        if !s.skips() {
+            return Some(s);
+        }
+        let now = reader.relation(rel_id).ok().map(|t| t.columns.as_slice());
+        let kept = |cols: &[crate::catalog::Column]| {
+            now.is_some_and(|now| {
+                cols.len() <= now.len()
+                    && cols.iter().zip(now).all(|(a, b)| Self::same_column(a, b))
+            })
+        };
+        if self.dedup.core.skipped_layouts(&s).all(kept) {
+            return self.dedup.core.source(key, None);
+        }
+        let since = self.boundary.to_position();
+        self.answer_unreadable(
+            key,
+            (u64::from(rel_id), width),
+            "its rows arrived in a column layout the views' plans cannot read by position; the \
+             catalog re-check of the next flush re-plans them",
+            tracing::Level::WARN,
+            &since,
+        );
+        Some(s)
     }
 
     /// The engine's answer to a pgoutput `Truncate` (PR S3e): every view that reads one of the

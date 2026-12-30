@@ -143,13 +143,13 @@ impl SrcDb {
     }
 
     /// The view's table on the `source` target (this schema) holds exactly the oracle's rows: both
-    /// read as text, by position, ordered by their first column (in its own type).
+    /// read as text, by position, compared as sorted lists (a duplicated or a lost row differs).
     pub async fn same_rows(&self, oracle: &str, view: &str, cols: &str) -> Result<()> {
         let cols: Vec<&str> = cols.split(", ").collect();
         let names: Vec<String> = (1..=cols.len()).map(|i| format!("c{i}")).collect();
-        let want = self
+        let mut want = self
             .text_rows(&format!(
-                "SELECT {} FROM ({oracle}) AS o({}) ORDER BY o.c1",
+                "SELECT {} FROM ({oracle}) AS o({})",
                 names
                     .iter()
                     .map(|c| format!("o.{c}::text"))
@@ -158,18 +158,19 @@ impl SrcDb {
                 names.join(", ")
             ))
             .await?;
-        let got = self
+        let mut got = self
             .text_rows(&format!(
-                "SELECT {} FROM {}.{} ORDER BY {}",
+                "SELECT {} FROM {}.{}",
                 cols.iter()
                     .map(|c| format!("({c})::text"))
                     .collect::<Vec<_>>()
                     .join(", "),
                 qid(&self.name),
-                qid(view),
-                cols[0]
+                qid(view)
             ))
             .await?;
+        want.sort();
+        got.sort();
         if want.is_empty() || got != want {
             bail!(
                 "[{}] {view} holds {got:?}, the source answers {want:?}",

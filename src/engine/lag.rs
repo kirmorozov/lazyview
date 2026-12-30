@@ -3283,7 +3283,7 @@ impl Engine {
             .stream_is_postgres()
             .then(|| own_read_verdict(self.pg_fence));
         for l in self.slots.iter_mut().filter_map(|s| s.live.as_mut()) {
-            let (lag, applied) = (&l.lag, ours && l.dirty.is_empty());
+            let (lag, applied, name) = (&l.lag, ours && l.dirty.is_empty(), &l.name);
             l.own_reads.retain(|t, o| {
                 if lag.contains_key(t) {
                     return true;
@@ -3299,7 +3299,11 @@ impl Engine {
                     ),
                     None => o.until.as_ref().is_some_and(|end| *end <= read),
                 };
-                !applied || !over
+                let keep = !applied || !over;
+                if !keep {
+                    debug!(view = %name, target = %t, "a target's own source read is over: one read answers for every target again");
+                }
+                keep
             });
         }
     }

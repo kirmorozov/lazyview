@@ -2,7 +2,7 @@
 //! the test hook `LAZYVIEW_TEST_PG_SOURCE=1`: the flush fence on the paths outside the stream flush
 //! (the catalog re-check's swap, the final flush of a stop), a slot lost under a running engine, a
 //! slot found ahead of the saved cursor at a start, the operator's one rebuild with and without a
-//! slot made by hand, and a build outside the first wave.
+//! slot made by hand, and a build that is not the first wave's.
 //!
 //! - `stop_applies_what_was_delivered`: changes the stream delivered and no flush applied yet are
 //!   applied by the final flush of a clean stop, under that flush's own fence, and a restart builds
@@ -15,9 +15,12 @@
 //! - `slot_ahead_keeps_views`: a slot found ahead of the saved cursor stops the start and leaves
 //!   the views' state rows as they were; a rebuild with that slot there builds every view at a
 //!   snapshot of its own, and the next start resumes.
-//! - `later_build_converges`: a view defined while the engine streams is built at a snapshot of its
-//!   own, the rows written while it builds arrive through the stream, and the views that were there
-//!   build nothing.
+//! - `later_build_converges`: a view defined while the engine is down is built at the next start at
+//!   a snapshot of its own while the others resume, the rows written while it builds arrive
+//!   through the stream, and the views that were there build nothing.
+//! - `own_read_ends_under_the_fence`: a target that comes back catches up by a source read of its
+//!   own, and that read's window closes only in a flush whose fence let it read, once the stream
+//!   is past the read.
 //!
 //! Needs the PostgreSQL sources (`common::pgsrc::SOURCE_VARS`) and one MySQL-family server in
 //! `LAZYVIEW_TEST_DSNS` for lazyview's own tables — `tmp/lvs-suite.sh` flavors `mysql84+pg17`,
@@ -69,6 +72,15 @@ async fn start_ready(
         meta.wait_state(&mut eng, v, "ready").await?;
     }
     Ok(eng)
+}
+
+/// Waits until every view of [`VIEWS`] went live in this run of the engine: a start whose state rows
+/// already read `ready` proves nothing by them.
+async fn live_here(eng: &mut common::Engine) -> Result<()> {
+    for (v, ..) in VIEWS {
+        eng.wait_log_line(&format!("live view={v} "), BOUND).await?;
+    }
+    Ok(())
 }
 
 /// The state row of `view` on target `source`: its state and its last error. Read directly, so it
@@ -411,7 +423,8 @@ async fn slot_ahead_keeps_views(src: &SrcDb, my_dsn: &str) -> Result<()> {
         //    its own, the stream starts at the slot's point.
         let mut rebuild = env.clone();
         rebuild.insert("LAZYVIEW_START_MODE".into(), "rebuild".into());
-        let mut eng = start_ready(&meta, &rebuild, &logs, 2).await?;
+        let mut eng = spawn(&rebuild, &logs, 2)?;
+        live_here(&mut eng).await?;
         src.exec(&["UPDATE t SET g = 2 WHERE id = 50"]).await?;
         all_same(&mut eng, src, VIEWS).await?;
         eng.stop().await?;
@@ -462,17 +475,20 @@ async fn later_build_converges(src: &SrcDb, my_dsn: &str) -> Result<()> {
             meta.define(&format!("CREATE VIEW {name} AS {def}")).await?;
         }
         let mut env = engine_env(src, &meta.env_meta_dsn(), &meta.defs);
-        env.insert("LAZYVIEW_TEST_BUILD_DELAY".into(), format!("{HELD}:4000"));
         let logs = logs_dir(src)?;
         let mut eng = start_ready(&meta, &env, &logs, 0).await?;
         src.exec(&["UPDATE t SET n = n + 1 WHERE g = 1"]).await?;
         all_same(&mut eng, src, VIEWS).await?;
-        let first_wave = eng.snapshot().full_rebuilds;
-        // A view defined while the engine streams: no exported snapshot is left for it.
+        eng.stop().await?;
+        // A view defined while the engine is down: the next start resumes the slot, so no exported
+        // snapshot is there for it.
         meta.define(&format!(
             "CREATE VIEW v_late AS SELECT {HELD} g, MAX(n) AS top FROM t GROUP BY g"
         ))
         .await?;
+        src.exec(&["UPDATE t SET n = n + 2 WHERE g = 0"]).await?;
+        env.insert("LAZYVIEW_TEST_BUILD_DELAY".into(), format!("{HELD}:4000"));
+        let mut eng = spawn(&env, &logs, 1)?;
         meta.wait_state(&mut eng, "v_late", "building").await?;
         src.exec(&[
             "INSERT INTO t VALUES (60, 3, 600)",
@@ -484,13 +500,170 @@ async fn later_build_converges(src: &SrcDb, my_dsn: &str) -> Result<()> {
         let late = ("v_late", "", "SELECT g, MAX(n) FROM t GROUP BY g", "g, top");
         all_same(&mut eng, src, &[late]).await?;
         all_same(&mut eng, src, VIEWS).await?;
-        let built = eng.snapshot().full_rebuilds - first_wave;
+        let built = eng.snapshot().full_rebuilds;
         if built != 1 {
-            bail!("{built} build(s) after the first wave; the new view's is the only one");
+            bail!("the start built {built} view(s); the new view's is the only build, the others resume");
         }
         eng.stop().await
     }
     .await;
     meta.drop().await;
     r
+}
+
+// ---------------------------------------------------------------------------------------------
+// own_read_ends_under_the_fence
+// ---------------------------------------------------------------------------------------------
+
+/// A port of this host that refuses every connect.
+const REFUSES: &str = "127.0.0.1:1";
+
+/// What the engine logs when a target's own-read window closes.
+const OWN_READ_OVER: &str = "own source read is over";
+
+#[test]
+fn pgsrc_engine_repair_own_read_ends_under_the_fence() {
+    const TEST: &str = "pgsrc_engine_repair_own_read_ends_under_the_fence";
+    scenario_pg(TEST, |source| async move {
+        let Some(my) = mysql_meta_server(TEST) else {
+            return Ok(());
+        };
+        let src = SrcDb::create(&source, "e3cown").await?;
+        let far = common::pg::new_pg_db(
+            &common::pg::Server {
+                flavor: source.flavor.clone(),
+                base_dsn: source.base_dsn.clone(),
+            },
+            "e3cfar",
+        )
+        .await?;
+        let r = own_read_ends_under_the_fence(&src, &far, &my).await;
+        let gone = common::pg::drop_dbs(std::slice::from_ref(&far)).await;
+        finish(r.and(gone), src, &source).await
+    });
+}
+
+const JOINED: (&str, &str, &str, &str) = (
+    "v_join",
+    "SELECT t.id, t.n, p.name FROM t JOIN p ON p.id = t.g",
+    "SELECT t.id, t.n, p.name FROM t JOIN p ON p.id = t.g",
+    "id, n, name",
+);
+
+async fn own_read_ends_under_the_fence(
+    src: &SrcDb,
+    far: &common::pg::PgDb,
+    my_dsn: &str,
+) -> Result<()> {
+    src.exec(&[
+        "CREATE TABLE t (id bigint PRIMARY KEY, g integer, n integer)",
+        "INSERT INTO t SELECT i, i % 4, i FROM generate_series(1, 20) AS i",
+        "CREATE TABLE p (id integer PRIMARY KEY, name text)",
+        "INSERT INTO p SELECT i, 'p' || i FROM generate_series(0, 3) AS i",
+    ])
+    .await?;
+    src.publish(&["t", "p"]).await?;
+    // `far` is a database of its own on the same server, behind a name the leg cuts.
+    let upstream = common::endpoint::host_port(&far.dsn)?;
+    let name = common::endpoint::Endpoint::bind(&upstream)?;
+    let meta = MyMeta::create(my_dsn, &src.name).await?;
+    let r = async {
+        let (view, def, oracle, cols) = JOINED;
+        let mut c = mysql_async::Conn::from_url(meta.dsn.as_str()).await?;
+        c.exec_drop(
+            format!(
+                "INSERT INTO `{}`.`_lazyview` (definition, targets) VALUES (?, 'source,far')",
+                meta.defs
+            ),
+            (format!("CREATE VIEW {view} AS {def}"),),
+        )
+        .await?;
+        let mut env = engine_env(src, &meta.env_meta_dsn(), &meta.defs);
+        for (k, v) in common::target_env(&[("far", &name.dsn(&far.dsn)?)]) {
+            env.insert(k, v);
+        }
+        let logs = logs_dir(src)?;
+        let mut eng = spawn(&env, &logs, 0)?;
+        meta.wait_state(&mut eng, view, "ready").await?;
+        wait_far_same(&mut eng, src, far, oracle, view, cols).await?;
+        // `far` goes: the changes reach `source`, and `far` falls behind.
+        name.switch(REFUSES);
+        src.exec(&[
+            "UPDATE t SET n = n + 100 WHERE g = 1",
+            "UPDATE p SET name = 'moved' WHERE id = 2",
+            "DELETE FROM t WHERE id = 8",
+        ])
+        .await?;
+        all_same(&mut eng, src, &[JOINED]).await?;
+        // `far` is back: its catch-up reads the source on its own, which opens its window; the
+        // window closes only in a flush whose fence answered Exact, once the stream has read past
+        // the WAL end taken after that read.
+        name.switch(&upstream);
+        wait_far_same(&mut eng, src, far, oracle, view, cols).await?;
+        src.exec(&["UPDATE t SET n = 0 WHERE id = 5"]).await?;
+        let line = eng.wait_log_line(OWN_READ_OVER, BOUND).await?;
+        must_name(&line, &["v_join", "far"])?;
+        all_same(&mut eng, src, &[JOINED]).await?;
+        wait_far_same(&mut eng, src, far, oracle, view, cols).await?;
+        eng.stop().await
+    }
+    .await;
+    meta.drop().await;
+    r
+}
+
+/// Waits (bounded) until `far`'s table of `view` holds exactly the rows `oracle` answers on the
+/// source, both read as sorted text rows.
+async fn wait_far_same(
+    eng: &mut common::Engine,
+    src: &SrcDb,
+    far: &common::pg::PgDb,
+    oracle: &str,
+    view: &str,
+    cols: &str,
+) -> Result<()> {
+    let n = cols.split(", ").count();
+    let want_sql = format!(
+        "SELECT {} FROM ({oracle}) AS o({})",
+        (1..=n)
+            .map(|i| format!("o.c{i}::text"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        (1..=n).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ")
+    );
+    let got_sql = format!(
+        "SELECT {} FROM {}.{}",
+        cols.split(", ")
+            .map(|c| format!("({c})::text"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        common::pg::qid(&far.schema),
+        common::pg::qid(view)
+    );
+    let client = far.client().await?;
+    let client = &client;
+    common::wait_until(&format!("far's {view} to hold the source's rows"), BOUND, || {
+        let alive = eng.check_alive();
+        let (want_sql, got_sql) = (&want_sql, &got_sql);
+        async move {
+            alive?;
+            let mut want = src.text_rows(want_sql).await?;
+            // The table is not there before the first build swaps it in.
+            let Ok(rows) = client.query(got_sql.as_str(), &[]).await else {
+                return Ok(false);
+            };
+            let mut got = Vec::with_capacity(rows.len());
+            for r in &rows {
+                let mut cells = Vec::with_capacity(r.len());
+                for i in 0..r.len() {
+                    cells.push(r.try_get::<_, Option<String>>(i)?);
+                }
+                got.push(cells);
+            }
+            want.sort();
+            got.sort();
+            Ok(want == got)
+        }
+    })
+    .await
 }

@@ -8,8 +8,9 @@
 # under a running engine stops it with the operator's line and marks the views stale, a plain start
 # then stops the same way and makes no slot, and the operator's one rebuild converges; a slot found
 # ahead of the saved cursor stops the start and leaves the views' state rows alone, and a rebuild with
-# that slot there builds at a snapshot of its own; a view defined while the engine streams is built at
-# a snapshot of its own. Each leg drops or makes only its own instance's slot. The runner supplies
+# that slot there builds at a snapshot of its own; a view defined while the engine is down is built at
+# the next start at a snapshot of its own while the others resume; a target that comes back closes its
+# own read's window only under the flush fence. Each leg drops or makes only its own instance's slot. The runner supplies
 # each PostgreSQL DSN and REQUIRE_PG=1; this hook supplies the MySQL 8.4 metadata server from the
 # same compose file. PGSRC_SKIP_REFUSE=1 makes a skip red.
 #
@@ -19,7 +20,7 @@ PGSRC_LEG=engine-repair
 PGSRC_MAJORS=(pg17 pg18 pg19)
 PGSRC_STRICT=pgsrc_
 PGSRC_SKIP_REFUSE=1
-PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_engine_repair -- --color never --test-threads=1 --exact pgsrc_engine_repair_stop_applies_what_was_delivered pgsrc_engine_repair_ddl_swaps_in_place pgsrc_engine_repair_lost_slot_stops_without_rebuild pgsrc_engine_repair_slot_ahead_keeps_views pgsrc_engine_repair_later_build_converges "
+PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_engine_repair -- --color never --test-threads=1 --exact pgsrc_engine_repair_stop_applies_what_was_delivered pgsrc_engine_repair_ddl_swaps_in_place pgsrc_engine_repair_lost_slot_stops_without_rebuild pgsrc_engine_repair_slot_ahead_keeps_views pgsrc_engine_repair_later_build_converges pgsrc_engine_repair_own_read_ends_under_the_fence "
 PGSRC_UNITS="pgsrc"
 PGSRC_LEGS=(
   "pgsrc_engine_repair pgsrc_engine_repair_ pgsrc"

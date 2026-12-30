@@ -1470,9 +1470,9 @@ impl Engine {
         // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
         // definition is a no-op). Read before the position, a commit in between was in neither and its
         // view was never built.
-        // A PostgreSQL source's definitions were read for its admission, above: definitions reach a
-        // PostgreSQL run by the definitions poll, never by the stream, so the one read misses nothing
-        // a second one would catch, and the builds it starts are the wave the snapshot was taken for.
+        // A PostgreSQL source's definitions were read for its admission, above: no stream carries the
+        // definitions table to a PostgreSQL run, so they are read at a start only, and the builds this
+        // read starts are the wave the snapshot was taken for.
         let defs = match pg_defs {
             Some(defs) => defs,
             None => {
