@@ -52,8 +52,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use common::pg;
-use common::pgsrc::load_table;
-use lazyview::analyze::{parse_definition, ViewPlan};
+use lazyview::analyze::{parse_definition_in, ViewPlan};
+use lazyview::dialect::Family;
+use lazyview::pgsrc::load_table;
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::TableInfo;
 use lazyview::mv::{layout_from, Layout, MvCol};
@@ -90,7 +91,7 @@ async fn case_of(
     table: &str,
     names: &[&str],
 ) -> Result<(ViewPlan, Layout)> {
-    let d = parse_definition(&format!("CREATE VIEW lv_build_probe AS {def}"))
+    let d = parse_definition_in(Family::Postgres, &format!("CREATE VIEW lv_build_probe AS {def}"))
         .with_context(|| format!("parse {def}"))?;
     for r in referenced_tables(&d.query, schema) {
         anyhow::ensure!(
@@ -505,7 +506,7 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
     // One table, one column per shape — each column carries its own tagged value so a shifted
     // read cannot pass. `id` (folded), `Case`, `Weird Name`, `has"quote`, ``with`tick``,
     // `select` (a reserved word), `Ünïcodé` (non-ASCII). The names are written as PostgreSQL
-    // keeps them; the definitions reach the analyzer in the plan renderer's own backtick flavor.
+    // keeps them.
     let tbl = format!("lv_bld_shapes_{sfx}");
     let pg = db.client().await.unwrap();
     pg.batch_execute(&format!(
@@ -542,13 +543,9 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
 
     let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
     cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
-    // The definition in the flavor the plan's renderer writes: this family's odd names arrive
-    // from a MySQL-flavored text between backticks — exactly what the requote exists to carry.
-    // Only the name's OWN quote character doubles in that flavor: a double quote inside a
-    // backtick name is an ordinary character (`with``tick` is the name with one backtick in it,
-    // as [`unquoted_name`] unfolds it), which is why the two shapes are written differently here.
+    // PostgreSQL quotes each odd name with double quotes; a quote inside a name doubles.
     let def = format!(
-        "SELECT id, `Case`, `Weird Name`, `has\"quote`, `with``tick`, `select`, `Ünïcodé` FROM {tbl}"
+        "SELECT id, \"Case\", \"Weird Name\", \"has\"\"quote\", \"with`tick\", \"select\", \"Ünïcodé\" FROM {tbl}"
     );
     let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &want_cols)
         .await
@@ -638,7 +635,7 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
     // `Double X2` — the name a source probe with a column list gives it, in the case the view
     // was defined with.
     let def = format!("SELECT id, id * 2 FROM {tbl}");
-    let d = parse_definition(&format!("CREATE VIEW lv_build_probe AS {def}")).unwrap();
+    let d = parse_definition_in(Family::Postgres, &format!("CREATE VIEW lv_build_probe AS {def}")).unwrap();
     let plan = plan(&d, &db.schema, &cat).unwrap();
     let id_col = src.columns.iter().find(|c| c.name == "id").unwrap();
     let cols = vec![

@@ -302,19 +302,11 @@ impl Layout {
         }
     }
 
-    /// The SELECT a build read runs on a source of `family` — the family branch this layout's
-    /// MySQL-only [`Layout::source_sql`] predates (PR S3b). The MySQL arm is that answer exactly;
-    /// the PostgreSQL one is the plan's text requoted and every item cast to `text` and named by
-    /// **this layout's own column names** ([`crate::dialect::postgres::source_select_labeled`]: an item
-    /// written without `AS` is named from the layout, every label is quoted so a mixed-case name
-    /// survives the server's fold, and the read maps cells by position). A PostgreSQL layout
-    /// carries no epochs (D1), so none is read.
-    ///
-    /// A `Result` because the PostgreSQL answer refuses a plan it cannot render as text rather
-    /// than handing back the plan's own (the other family's quoting on its way to this family's
-    /// server); the caller names the view in its context. One call per build read, never per
-    /// chunk or event — see [`crate::pgsrc::build`] for the once-per-build rule that keeps the
-    /// requote off every hot path.
+    /// The SELECT a build read runs on a source of `family`. The MySQL arm is the existing answer
+    /// byte for byte. The PostgreSQL arm is made from the plan's tree: a derived table keeps the
+    /// plan's query and clauses, and the outer items cast each positional column to text under
+    /// this layout's labels. A key filter is filled into the finished template, not parsed.
+    /// One call per build read, never per chunk or event.
     pub fn source_sql_family(
         &self,
         family: crate::dialect::Family,
@@ -329,11 +321,11 @@ impl Layout {
         }
         match family {
             crate::dialect::Family::Mysql => Ok(self.source_sql(filter)),
-            crate::dialect::Family::Postgres => crate::dialect::postgres::source_select_labeled(
-                &plan.select_sql(&self.hidden, filter),
-                &[],
-                &self.column_labels(),
-            ),
+            crate::dialect::Family::Postgres => {
+                let keyed = filter.is_some() && plan.full_select.is_none();
+                let read = follow::build_read(plan, &self.hidden, keyed, &self.column_labels())?;
+                Ok(read.template(&[])?.with_keys(filter.unwrap_or_default()))
+            }
         }
     }
 
@@ -4346,13 +4338,8 @@ mod tests {
         assert!(epoch_cols(&p, &cols, &[]).is_empty());
     }
 
-    /// The family branch of the first build read (PR S3b): the MySQL arm is `source_sql`
-    /// byte for byte — epochs and quoting and all — and the PostgreSQL arm is the plan's text
-    /// requoted with every item cast to `text` and named by **this layout's own column names**:
-    /// the labels are quoted (the server folds an unquoted alias, the layout keeps the case),
-    /// and an item written without `AS` — which the unlabeled read refuses — takes its name from
-    /// the layout. Epochs belong to the MySQL arm alone: a PostgreSQL source has no counterpart
-    /// to read them through (D1).
+    /// The MySQL arm stays byte-identical. The PostgreSQL arm is built from the plan tree and
+    /// labels every positional result with the layout's own name; epochs belong to MySQL alone.
     #[test]
     fn source_sql_family_labels_the_postgres_read_and_keeps_the_mysql_one() {
         // The MySQL arm: byte-identical to `source_sql`, epochs included.
@@ -4382,27 +4369,18 @@ mod tests {
         for name in ["\"g\"", "\"mx\"", "\"n\""] {
             assert!(pg.contains(&format!("AS {name}")), "{pg}");
         }
-        // The layout labels: a view whose second item is written without `AS` (its probe names
-        // it from the source server). The unlabeled read refuses that item — the shape has no
-        // name in the text — and the build read names it with the layout's column, quoted.
+        // An expression without its own alias still takes the layout's label by position.
         let p = ev_plan("CREATE VIEW v AS SELECT id, g+1 FROM ev");
         let cols = vec![
             col("id", "int", "int", None),
             col("expr", "int", "int", None),
         ];
         let l = layout(cols, 2, vec![0], true);
-        assert!(
-            crate::dialect::postgres::source_select(&p.select_sql(&[], None), &[]).is_err(),
-            "the plan's text carries an item with no name of its own"
-        );
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
         assert!(
-            pg.contains(&format!(
-                "({})::text AS \"expr\"",
-                p.clauses().projection[1]
-            )),
+            pg.contains("::text AS \"expr\""),
             "the layout names the item the plan left nameless: {pg}"
         );
     }

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use sqlparser::ast::{
     CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    ObjectNamePart, Query, Select, SetExpr, TableFactor, TimezoneInfo, Visit, Visitor,
+    ObjectNamePart, Query, Select, SetExpr, TableFactor, TimezoneInfo, Value, Visit, Visitor,
 };
 
 use super::expr::Scope;
@@ -32,10 +32,19 @@ const TIMESTAMP: &str = "timestamp without time zone";
 const TIMESTAMPTZ: &str = "timestamp with time zone";
 const DATE: &str = "date";
 
-/// The measured volatility (`pg_proc.provolatile`: `i`, `s` or `v`) of the one overload a call
-/// resolves to; None when the call resolves to no measured overload.
+/// The measured answers of one resolved call. `volatility` is `pg_proc.provolatile`; the
+/// `string_agg` result is `text` or `bytea` for the two server overloads.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CallInfo {
+    volatility: Option<char>,
+    string_agg_result: Option<&'static str>,
+}
+
+/// The measured volatility and result type of the one overload a call resolves to; None when the
+/// call resolves to no measured overload.
 pub(crate) trait CallTypes {
     fn volatility(&self, f: &Function) -> Option<char>;
+    fn string_agg_result(&self, f: &Function) -> Option<&'static str>;
 }
 
 /// The block planner's flat scope. The analyzer judged the parsed statement in its lexical scopes
@@ -45,15 +54,27 @@ impl CallTypes for Scope<'_> {
     fn volatility(&self, f: &Function) -> Option<char> {
         call_volatility(f, &|e| resolved_column_type(self.aliases, self.names, e))
     }
+
+    fn string_agg_result(&self, f: &Function) -> Option<&'static str> {
+        string_agg_result(f, &|e| resolved_column_type(self.aliases, self.names, e))
+    }
 }
 
 /// The calls of one parsed statement that resolve to a measured overload, by AST address: the
 /// statement is not changed between [`TypeMap::of`] and the classifier's scan of it.
-pub(crate) struct TypeMap(HashMap<*const Function, char>);
+pub(crate) struct TypeMap(HashMap<*const Function, CallInfo>);
 
 impl CallTypes for TypeMap {
     fn volatility(&self, f: &Function) -> Option<char> {
-        self.0.get(&(f as *const Function)).copied()
+        self.0
+            .get(&(f as *const Function))
+            .and_then(|info| info.volatility)
+    }
+
+    fn string_agg_result(&self, f: &Function) -> Option<&'static str> {
+        self.0
+            .get(&(f as *const Function))
+            .and_then(|info| info.string_agg_result)
     }
 }
 
@@ -83,6 +104,53 @@ fn call_volatility(f: &Function, column: &impl Fn(&Expr) -> Option<&'static str>
     let name = builtin_name(&f.name.0)?;
     let types = arg_types(f, column)?;
     postgres_signatures::volatility(&name, &types)
+}
+
+/// The result type of `string_agg` for its two PostgreSQL overloads. An unknown literal can take
+/// either input type, so it is resolved from the other argument; two unknown arguments stay
+/// unresolved and are refused by the caller rather than guessed as text.
+fn string_agg_result(
+    f: &Function,
+    column: &impl Fn(&Expr) -> Option<&'static str>,
+) -> Option<&'static str> {
+    if builtin_name(&f.name.0)?.as_str() != "string_agg" {
+        return None;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return None;
+    };
+    if f.uses_odbc_syntax || !matches!(f.parameters, FunctionArguments::None) {
+        return None;
+    }
+    let args: Vec<&Expr> = list
+        .args
+        .iter()
+        .map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    if args.len() != 2 {
+        return None;
+    }
+    let input = |e: &Expr| match e {
+        Expr::Value(v)
+            if matches!(
+                v.value,
+                Value::SingleQuotedString(_) | Value::DoubleQuotedString(_) | Value::Null
+            ) =>
+        {
+            Some("unknown")
+        }
+        _ => expr_type(e, column),
+    };
+    let first = input(args[0])?;
+    let second = input(args[1])?;
+    match (first, second) {
+        ("text", "text" | "unknown") | ("unknown", "text") => Some("text"),
+        ("bytea", "bytea" | "unknown") | ("unknown", "bytea") => Some("bytea"),
+        _ => None,
+    }
 }
 
 /// The name a built-in is called by: unqualified (the name-level lists assume the same identity)
@@ -287,7 +355,7 @@ struct Walk<'a> {
     tables: &'a HashMap<TableRef, Arc<TableInfo>>,
     queries: Vec<QueryFrame>,
     selects: Vec<FromScope>,
-    calls: HashMap<*const Function, char>,
+    calls: HashMap<*const Function, CallInfo>,
 }
 
 impl Visitor for Walk<'_> {
@@ -338,11 +406,15 @@ impl Visitor for Walk<'_> {
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         if let Expr::Function(f) = expr {
-            if let Some(v) = self
-                .scope()
-                .and_then(|from| call_volatility(f, &|e| from.column_type(e)))
-            {
-                self.calls.insert(f as *const Function, v);
+            if let Some(from) = self.scope() {
+                let column = |e| from.column_type(e);
+                let info = CallInfo {
+                    volatility: call_volatility(f, &column),
+                    string_agg_result: string_agg_result(f, &column),
+                };
+                if info.volatility.is_some() || info.string_agg_result.is_some() {
+                    self.calls.insert(f as *const Function, info);
+                }
             }
         }
         ControlFlow::Continue(())

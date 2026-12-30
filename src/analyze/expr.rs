@@ -2,7 +2,7 @@ use super::pg_types::{CallTypes, TypeMap};
 use super::*;
 use super::{parse::*, plan::*, routes::*, vocab::*};
 
-pub(crate) use crate::analyzer::{function_name, has_subquery};
+pub(crate) use crate::analyzer::{function_name, has_subquery, is_aggregate};
 
 /// Column reference resolved against the FROM clause.
 pub(crate) type ColRef = (usize, usize);
@@ -716,7 +716,25 @@ pub(crate) fn function_determinism_reason(
     types: Option<&dyn CallTypes>,
 ) -> Option<String> {
     let n = function_name(f);
-    if f.over.is_some() || AGGREGATES.contains(&n.as_str()) {
+    if family == Family::Postgres && n == "STRING_AGG" {
+        match types.and_then(|t| t.string_agg_result(f)) {
+            Some("text") => return None,
+            Some("bytea") => {
+                return Some(
+                    "string_agg(bytea, bytea) is refused by name: its result type is bytea, not text"
+                        .into(),
+                )
+            }
+            _ if types.is_some() => {
+                return Some(
+                    "unknown function STRING_AGG: no certain overload for these argument types"
+                        .into(),
+                )
+            }
+            _ => {}
+        }
+    }
+    if f.over.is_some() || is_aggregate(family, &n) {
         return None;
     }
     let suffix = if top_n_order {
@@ -850,8 +868,13 @@ pub(crate) fn scan_exprs_with_options(
                         },
                         WindowType::NamedWindow(w) => named(w).unwrap_or_default(),
                     });
-                } else if AGGREGATES.contains(&n.as_str()) {
+                } else if is_aggregate(family, &n) {
                     has_agg = true;
+                    if check_functions && family == Family::Postgres && n == "STRING_AGG" {
+                        if let Some(r) = function_determinism_reason(f, family, false, types) {
+                            reason.get_or_insert(r);
+                        }
+                    }
                 } else if check_functions {
                     if let Some(r) = function_determinism_reason(f, family, false, types) {
                         reason.get_or_insert(r);

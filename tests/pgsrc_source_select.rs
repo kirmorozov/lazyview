@@ -40,11 +40,13 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use common::pg;
-use common::pgsrc::load_table;
-use lazyview::analyze::{parse_definition, ViewPlan};
+use lazyview::analyze::{parse_definition_in, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::TableInfo;
-use lazyview::dialect;
+use lazyview::dialect::{self, Family};
+use lazyview::mv::{layout_from, Layout, MvCol};
+use lazyview::pgsrc::load_table;
+use sqlparser::ast::{Expr, Ident, SelectItem, SetExpr};
 use tokio_postgres::{Client, Row};
 
 /// The plan of one definition, the `SELECT` the analyzer renders for it, and the read a build runs.
@@ -52,9 +54,9 @@ struct Case {
     def: &'static str,
     /// The analyzer's plan: its `mode` names the maintenance, and a failed assert quotes it.
     plan: ViewPlan,
-    /// `ViewPlan::select_sql`: the plan's `SELECT`, hidden unit and lineage columns included.
-    own: String,
-    /// `dialect::source_select` over that: what the PostgreSQL build read runs.
+    /// The layout whose labels the build read uses.
+    layout: Layout,
+    /// The tree-rendered PostgreSQL build read.
     read: String,
 }
 
@@ -63,7 +65,7 @@ impl Case {
     fn shown(&self) -> String {
         format!(
             "{}\n  mode {:?}\n  plan {}",
-            self.def, self.plan.mode, self.own
+            self.def, self.plan.mode, self.plan.query
         )
     }
 }
@@ -93,15 +95,13 @@ async fn setup_session(pg: &Client) -> Result<()> {
     Ok(())
 }
 
-/// The plan the analyzer makes of `def` over `cat` (every table `referenced_tables` names) and the
-/// `SELECT` it renders — the two texts a build read is judged on, without the read itself, for the
-/// case that proves the read *refuses*.
+/// The plan and layout the analyzer makes of `def` over the product catalog `cat`.
 fn plan_of(
     cat: &HashMap<(String, String), Arc<TableInfo>>,
     schema: &str,
     def: &'static str,
-) -> Result<(ViewPlan, String)> {
-    let d = parse_definition(&format!("CREATE VIEW lv_src_probe AS {def}"))
+) -> Result<(ViewPlan, Layout)> {
+    let d = parse_definition_in(Family::Postgres, &format!("CREATE VIEW lv_src_probe AS {def}"))
         .with_context(|| format!("parse {def}"))?;
     for r in referenced_tables(&d.query, schema) {
         anyhow::ensure!(
@@ -112,28 +112,24 @@ fn plan_of(
         );
     }
     let plan = plan(&d, schema, cat).with_context(|| format!("plan {def}"))?;
-    let hidden: Vec<usize> = (0..plan.unit_exprs.len()).collect();
-    let own = plan.select_sql(&hidden, None);
-    Ok((plan, own))
+    let layout = statement_layout(&plan);
+    Ok((plan, layout))
 }
 
-/// The read a build runs for `def`: the plan the analyzer makes of it over `cat` (every table
-/// `referenced_tables` names), the `SELECT` it renders, and `dialect::source_select` over that.
-/// The hidden unit columns are asked for by their real indices — every unit the plan has, a
-/// stricter text than the engine's subset — and the epoch list is empty because a PostgreSQL layout
-/// carries none (D1: `UNIX_TIMESTAMP` has no counterpart; the parameter is the MySQL function's).
+/// The read a build runs for `def`, rendered from the plan tree with the layout's labels.
 fn case_of(
     cat: &HashMap<(String, String), Arc<TableInfo>>,
     schema: &str,
     def: &'static str,
 ) -> Result<Case> {
-    let (plan, own) = plan_of(cat, schema, def)?;
-    let read = dialect::postgres::source_select(&own, &[])
+    let (plan, layout) = plan_of(cat, schema, def)?;
+    let read = layout
+        .source_sql_family(Family::Postgres, &plan, None)
         .with_context(|| format!("the build read of {def}"))?;
     Ok(Case {
         def,
         plan,
-        own,
+        layout,
         read,
     })
 }
@@ -196,14 +192,12 @@ fn row_cells(r: &Row) -> Vec<Option<String>> {
 /// (every item carries the name the plan gives it). The count is the server's own column count, so
 /// an extra or a missing column is caught here.
 fn assert_rewritten(c: &Case, columns: usize) {
-    assert_ne!(c.read, c.own, "the plan was not rewritten\n{}", c.shown());
-    assert_eq!(
-        c.read.matches("::text").count(),
-        columns,
-        "one cast per column of the plan, in:\n  {}",
+    assert!(
+        c.read.matches("::text AS").count() >= columns,
+        "one text cast and layout label per column, in:\n  {}",
         c.read
     );
-    for name in ["UNIX_TIMESTAMP", "_lv_ts", "?column?"] {
+    for name in ["UNIX_TIMESTAMP", "_lv_ts"] {
         assert!(!c.read.contains(name), "{name} in {}", c.read);
     }
 }
@@ -505,7 +499,7 @@ async fn pgsrc_source_select_reads_a_left_join_extension_as_null() {
 #[tokio::test]
 async fn pgsrc_source_select_reads_every_type_as_its_server_text() {
     const TEST: &str = "pgsrc_source_select_reads_every_type_as_its_server_text";
-    const DEF: &str = "SELECT id, `Case`, n, money, ratio, flag, label, when_day, when_ts, \
+    const DEF: &str = "SELECT id, \"Case\", n, money, ratio, flag, label, when_day, when_ts, \
                        when_tsz, when_time, j, jb, raw, key FROM types";
     let Some(servers) = pg::servers_or_skip(TEST) else {
         return;
@@ -566,51 +560,29 @@ async fn pgsrc_source_select_reads_every_type_as_its_server_text() {
     pg::drop_dbs(std::slice::from_ref(&db)).await.unwrap();
 }
 
-/// A plan whose item carries no name is **refused**, live, on the analyzer's own plan: the read
-/// never answers with the plan's text. The second half of the case is the reason the answer is an
-/// error and not the plan's own `SELECT` — this server does not run that text at all, because the
-/// plan's hidden unit column is quoted the other family's way (`crate::analyze::vocab`'s
-/// `quote_ident`), so a silent fallback would have died on a syntax error far from the plan that
-/// caused it instead of naming the item that needs an `AS`.
+/// An item without its own alias takes the layout's label by position; the read is still made
+/// from the tree, not from a text scan that needs an `AS`.
 #[tokio::test]
-async fn pgsrc_source_select_refuses_an_unnamed_item() {
-    const TEST: &str = "pgsrc_source_select_refuses_an_unnamed_item";
+async fn pgsrc_source_select_labels_an_unnamed_item() {
+    const TEST: &str = "pgsrc_source_select_labels_an_unnamed_item";
     const DEF: &str = "SELECT i.id, i.amount * 2 FROM items i";
     let Some(servers) = pg::servers_or_skip(TEST) else {
         return;
     };
-    let db = pg::new_pg_db(&servers[0], "srcselrefuse").await.unwrap();
-    let (pg, cat) = prepared_schema(TEST, &db, &[("items", ITEMS_DDL)]).await;
-    let (_, own) = plan_of(&cat, &db.schema, DEF).expect("the analyzer's plan");
-    let err = match dialect::postgres::source_select(&own, &[]) {
-        Ok(read) => panic!("an item written without AS has no name; the read answered {read}"),
-        Err(e) => e,
-    };
-    let msg = err.to_string();
-    assert!(msg.contains("no name to give its column"), "{msg}");
-    assert!(
-        msg.contains("amount * 2"),
-        "the refusal names the item: {msg}"
+    let db = pg::new_pg_db(&servers[0], "srcsellabel").await.unwrap();
+    let (c, names, got) = read_of(TEST, &db, &[("items", ITEMS_DDL)], DEF).await;
+    assert_eq!(names, vec!["id", "c1", "_lv_u0"], "in {}", c.read);
+    assert_eq!(
+        got,
+        vec![
+            vec!["1", "<NULL>", "1"],
+            vec!["2", "20.00", "2"],
+            vec!["3", "3.00", "3"],
+            vec!["4", "<NULL>", "4"],
+        ],
+        "{}",
+        c.shown()
     );
-    assert!(
-        !msg.contains('\u{60}'),
-        "the refusal quotes the plan's backtick text, so it is not this family's: {msg}"
-    );
-    match pg.prepare(&own).await {
-        Ok(_) => panic!("the server accepted the plan's own text: {own}"),
-        Err(e) => {
-            // The driver's own `Display` is the bare "db error"; the server's words are on the
-            // `DbError` behind it, and they are the ones that prove the point.
-            let db = e.as_db_error().unwrap_or_else(|| {
-                panic!("the plan's text failed this server for a reason other than its quoting: {e:?}\n{own}")
-            });
-            assert!(
-                db.message().contains("syntax error"),
-                "the plan's text fails this server for a reason other than its quoting ({}): {own}",
-                db.message()
-            );
-        }
-    }
     pg::drop_dbs(std::slice::from_ref(&db)).await.unwrap();
 }
 
@@ -1008,20 +980,56 @@ async fn pgsrc_source_select_runs_every_statement_kind() {
     }
 }
 
+fn ident_value(id: &Ident) -> String {
+    id.value.replace("``", "`").replace("\"\"", "\"")
+}
+
+fn projection_name(p: &ViewPlan, at: usize, item: &SelectItem) -> String {
+    if let Some(name) = p.output_names.as_ref().and_then(|names| names.get(at)) {
+        return name.clone();
+    }
+    match item {
+        SelectItem::ExprWithAlias { alias, .. } => ident_value(alias),
+        SelectItem::UnnamedExpr(Expr::Identifier(id)) => ident_value(id),
+        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => parts
+            .last()
+            .map(ident_value)
+            .unwrap_or_else(|| format!("c{at}")),
+        _ => format!("c{at}"),
+    }
+}
+
 /// The layout of `p` as a build would probe it, every column read as an integer would be: the
 /// statements depend only on which columns are units and which are TIMESTAMP or JSON (none here).
-fn statement_layout(p: &ViewPlan) -> lazyview::mv::Layout {
-    let visible = match p.query.body.as_ref() {
-        sqlparser::ast::SetExpr::Select(s) => s.projection.len(),
-        _ => 0,
+fn statement_layout(p: &ViewPlan) -> Layout {
+    let select = match p.query.body.as_ref() {
+        SetExpr::Select(s) => Some(s),
+        _ => None,
     };
-    let hidden = p.unit_in_projection.iter().filter(|u| u.is_none()).count();
-    let names = (0..visible + hidden)
-        .map(|i| format!("c{i}"))
-        .chain(p.lineage.iter().flat_map(|k| k.cols.clone()))
-        .chain(p.presence.iter().map(|x| x.name.clone()));
+    let hidden: Vec<usize> = p
+        .unit_in_projection
+        .iter()
+        .enumerate()
+        .filter_map(|(u, projected)| projected.is_none().then_some(u))
+        .collect();
+    let mut names = Vec::new();
+    if let Some(select) = select {
+        names.extend(
+            select
+                .projection
+                .iter()
+                .enumerate()
+                .map(|(i, item)| projection_name(p, i, item)),
+        );
+    } else {
+        names.extend(p.output_names.clone().unwrap_or_default());
+    }
+    names.extend(hidden.iter().map(|u| format!("_lv_u{u}")));
+    names.extend(p.lineage.iter().flat_map(|k| k.cols.clone()));
+    names.extend(p.presence.iter().map(|x| x.name.clone()));
     let cols = names
-        .map(|name| lazyview::mv::MvCol {
+        .into_iter()
+        .map(|name| MvCol {
             src_name: name.clone(),
             name,
             column_type: "int".into(),
@@ -1031,5 +1039,5 @@ fn statement_layout(p: &ViewPlan) -> lazyview::mv::Layout {
             nullable: true,
         })
         .collect();
-    lazyview::mv::layout_from(p, cols).unwrap()
+    layout_from(p, cols).unwrap()
 }

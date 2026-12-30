@@ -27,8 +27,7 @@ use anyhow::Result;
 use sqlparser::ast::{Query, SetExpr, TableFactor};
 
 use crate::analyze::{self, Mode, ParsedDef, ViewPlan};
-pub(crate) use normalize::expr_key;
-pub(crate) use normalize::is_semi_marker;
+pub(crate) use normalize::{expr_key, is_aggregate, is_semi_marker};
 
 pub(crate) use ast::{
     and_all, binary, call, cast, exists, function_name, has_subquery, is_in, number,

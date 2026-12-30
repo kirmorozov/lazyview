@@ -54,6 +54,15 @@ pub(crate) const AGGREGATES: &[&str] = &[
     "JSON_OBJECTAGG",
 ];
 
+/// Whether `name` is an aggregate on `family`. The MySQL list is unchanged; PostgreSQL's
+/// `string_agg` joins it only when the family says that aggregate is supported.
+pub(crate) fn is_aggregate(family: crate::dialect::Family, name: &str) -> bool {
+    AGGREGATES.contains(&name)
+        || (family == crate::dialect::Family::Postgres
+            && crate::dialect::scoping(family).string_agg
+            && name == "STRING_AGG")
+}
+
 /// Functions whose result is not NULL when an argument is NULL.
 const SEMI_MARKER: &str = "__lv_semi_";
 const OUTER_PLACEHOLDER: &str = "__lv_outer_";
@@ -72,11 +81,11 @@ pub(crate) fn block(bld: &Builder, b: &mut Block, scope: &Scope) -> Result<()> {
 // ------------------------------------------------------------------------------------ facts
 
 /// Whether `e` contains an aggregate function call (window functions excluded).
-fn has_aggregate(e: &Expr) -> bool {
+fn has_aggregate(e: &Expr, family: crate::dialect::Family) -> bool {
     let mut found = false;
     let _ = visit_expressions(e, |x: &Expr| {
         if let Expr::Function(f) = x {
-            if f.over.is_none() && AGGREGATES.contains(&function_name(f).as_str()) {
+            if f.over.is_none() && is_aggregate(family, &function_name(f)) {
                 found = true;
                 return ControlFlow::Break(());
             }
@@ -109,7 +118,7 @@ fn group_exprs(s: &Select) -> Option<&Vec<Expr>> {
 pub(crate) fn aggregated(b: &Block) -> bool {
     !matches!(group_exprs(&b.select), Some(es) if es.is_empty())
         || b.select.having.is_some()
-        || b.outputs.iter().any(|o| has_aggregate(&o.expr))
+        || b.outputs.iter().any(|o| has_aggregate(&o.expr, b.family))
 }
 
 fn windowed(b: &Block) -> bool {
@@ -171,7 +180,7 @@ pub(crate) fn blocker(b: &Block) -> Option<String> {
     if b.select.having.is_some() {
         return Some("HAVING".into());
     }
-    if b.outputs.iter().any(|o| has_aggregate(&o.expr)) {
+    if b.outputs.iter().any(|o| has_aggregate(&o.expr, b.family)) {
         return Some("aggregate function".into());
     }
     if block_has_subquery(b) {
@@ -1215,7 +1224,7 @@ fn pull_up(b: &mut Block) -> Result<()> {
         .iter()
         .map(|o| keys.contains(&expr_key(&nested(o.expr.clone()))))
         .collect();
-    let out_agg: Vec<bool> = q.outputs.iter().map(|o| has_aggregate(&o.expr)).collect();
+    let out_agg: Vec<bool> = q.outputs.iter().map(|o| has_aggregate(&o.expr, b.family)).collect();
     // The outputs the group keys determine (the family's `functional_dependency_on_pk` answers
     // whether that question may be asked at all): reading one of them names one value per group,
     // exactly like reading a group key does.
@@ -1287,7 +1296,7 @@ fn distinct_to_group(b: &mut Block) {
         .collect();
     match group_exprs(&b.select) {
         Some(es) if es.is_empty() && b.select.having.is_none() => {
-            if b.outputs.iter().any(|o| has_aggregate(&o.expr)) {
+            if b.outputs.iter().any(|o| has_aggregate(&o.expr, b.family)) {
                 // A single aggregate row is distinct already.
             } else if keys.is_empty() {
                 // Only constants: one row when there is any.
@@ -1859,7 +1868,7 @@ fn semi_shape<'a>(
         && !windowed(&sb)
         && sb.semis.is_empty()
         && sb.select.having.is_none()
-        && !sb.outputs.iter().any(|o| has_aggregate(&o.expr))
+        && !sb.outputs.iter().any(|o| has_aggregate(&o.expr, b.family))
         && !block_has_subquery(&sb);
     if !simple {
         blockers.push(semi_blocker(kind, &sb));

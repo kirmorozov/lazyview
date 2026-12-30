@@ -4,8 +4,9 @@
 //! condition. They are printed once, with the plan ([`Statements`]).
 
 use sqlparser::ast::{
-    DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
-    SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableFactor, TableWithJoins, Value,
+    CastKind, DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind,
+    OrderByOptions, SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableFactor,
+    TableWithJoins, Value,
 };
 
 use super::*;
@@ -156,6 +157,76 @@ pub(crate) fn rows(v: &ViewPlan, hidden: &[usize], epochs: &[usize], keyed: bool
         query,
         written: written.into_iter().chain(v.written.clone()).collect(),
     }
+}
+
+/// The build read as a tree. The plan's rows, or the full query for a full plan, stays intact in
+/// a derived table; the outer projection casts each positional column to text and gives it the
+/// layout's label. Keeping the inner query intact preserves its clauses, aliases and LIMIT.
+pub(crate) fn build_read(
+    v: &ViewPlan,
+    hidden: &[usize],
+    keyed: bool,
+    labels: &[String],
+) -> anyhow::Result<Statement> {
+    if labels.is_empty() {
+        anyhow::bail!("a build read needs at least one output column");
+    }
+    let inner = if v.full_select.is_some() || v.branches.is_some() {
+        Statement {
+            family: v.family,
+            query: (*v.query).clone(),
+            written: Vec::new(),
+        }
+    } else {
+        rows(v, hidden, &[], keyed)
+    };
+    let scope = crate::dialect::qident(v.family, "_lv_build");
+    let columns: Vec<_> = (0..labels.len())
+        .map(|i| crate::dialect::qident(v.family, &format!("c{i}")))
+        .collect();
+    let text_type = match v.family {
+        Family::Mysql => DataType::Char(None),
+        Family::Postgres => DataType::Text,
+    };
+    let projection = columns
+        .iter()
+        .zip(labels)
+        .map(|(column, label)| {
+            let expr = Expr::CompoundIdentifier(vec![scope.clone(), column.clone()]);
+            let expr = match v.family {
+                Family::Mysql => cast(expr, text_type.clone()),
+                Family::Postgres => Expr::Cast {
+                    kind: CastKind::DoubleColon,
+                    expr: Box::new(expr),
+                    data_type: text_type.clone(),
+                    format: None,
+                },
+            };
+            SelectItem::ExprWithAlias {
+                expr,
+                alias: crate::dialect::qident(v.family, label),
+            }
+        })
+        .collect();
+    let relation = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(inner.query),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: scope,
+            columns,
+            at: None,
+        }),
+        sample: None,
+    };
+    let from = TableWithJoins {
+        relation,
+        joins: Vec::new(),
+    };
+    Ok(Statement::new(
+        v.family,
+        select(projection, vec![from], None),
+    ))
 }
 
 /// `SELECT DISTINCT <units> FROM from WHERE selection`.
