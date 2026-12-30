@@ -719,12 +719,10 @@ pub(crate) fn function_determinism_reason(
     if family == Family::Postgres && n == "STRING_AGG" {
         match types.and_then(|t| t.string_agg_result(f)) {
             Some("text") => return None,
-            Some("bytea") => {
-                return Some(
-                    "string_agg(bytea, bytea) is refused by name: its result type is bytea, not text"
-                        .into(),
-                )
-            }
+            Some("bytea") => return Some(
+                "string_agg(bytea, bytea) is refused by name: its result type is bytea, not text"
+                    .into(),
+            ),
             _ if types.is_some() => {
                 return Some(
                     "unknown function STRING_AGG: no certain overload for these argument types"

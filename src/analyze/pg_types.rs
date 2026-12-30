@@ -447,8 +447,8 @@ impl Visitor for Walk<'_> {
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         if let Expr::Function(f) = expr {
             if let Some(from) = self.scope() {
-                let volatility_column = |e| from.column_type(e);
-                let string_agg_column = |e| from.string_agg_column_type(e);
+                let volatility_column = |e: &Expr| from.column_type(e);
+                let string_agg_column = |e: &Expr| from.string_agg_column_type(e);
                 let info = CallInfo {
                     volatility: call_volatility(f, &volatility_column),
                     string_agg_result: string_agg_result(f, &string_agg_column),

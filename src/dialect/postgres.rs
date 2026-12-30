@@ -393,6 +393,9 @@ pub(crate) const NULL_STRICT: &[&str] = &[
 /// The builtins whose value is text whatever their arguments are. `string_agg` is deliberately
 /// absent: its result is text for the text overload and bytea for the bytea overload, so the
 /// analyzer decides that call per overload instead of putting it in this name-level list.
+/// Ordered aggregates whose result type depends on their argument overloads.
+pub(crate) const STRING_AGGREGATES: &[&str] = &["STRING_AGG"];
+
 pub(crate) const STR_FUNCTIONS: &[&str] = &[
     "TO_CHAR",
     "LOWER",
@@ -854,5 +857,4 @@ mod tests {
         assert!(crate::dialect::conditional_functions(Family::Postgres).is_empty());
         assert!(crate::dialect::date_functions(Family::Postgres).is_empty());
     }
-
 }

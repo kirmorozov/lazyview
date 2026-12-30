@@ -27,6 +27,8 @@ use anyhow::Result;
 use sqlparser::ast::{Query, SetExpr, TableFactor};
 
 use crate::analyze::{self, Mode, ParsedDef, ViewPlan};
+#[cfg(test)]
+pub(crate) use normalize::AGGREGATES;
 pub(crate) use normalize::{expr_key, is_aggregate, is_semi_marker};
 
 pub(crate) use ast::{
@@ -36,7 +38,6 @@ pub(crate) use ast::{
 };
 #[cfg(test)]
 pub(crate) use names::has_comment_in;
-pub(crate) use normalize::AGGREGATES;
 pub(crate) use source::Text;
 
 /// The block planner's reason for a group key on the NULL side of a LEFT JOIN.

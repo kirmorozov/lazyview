@@ -188,7 +188,10 @@ fn each_call_resolves_in_its_own_lexical_scope() {
 #[test]
 fn string_agg_result_is_decided_per_overload() {
     assert_eq!(
-        reason("SELECT string_agg(label, ',') FROM sample", Family::Postgres),
+        reason(
+            "SELECT string_agg(label, ',') FROM sample",
+            Family::Postgres
+        ),
         None
     );
     assert_eq!(
@@ -200,8 +203,9 @@ fn string_agg_result_is_decided_per_overload() {
     );
     let bytea = reason("SELECT string_agg(raw, raw) FROM sample", Family::Postgres);
     assert!(
-        bytea.as_deref().is_some_and(|r| r
-            .contains("string_agg(bytea, bytea) is refused by name")),
+        bytea
+            .as_deref()
+            .is_some_and(|r| r.contains("string_agg(bytea, bytea) is refused by name")),
         "{bytea:?}"
     );
     let unknown = reason("SELECT string_agg(id, id) FROM sample", Family::Postgres);

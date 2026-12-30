@@ -377,7 +377,7 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
             let fits = match kind {
                 Str | Null => true,
                 Date | DateTime | Time => n >= 26,
-                Num | Dbl | Unknown => false,
+                Num | Dbl | Binary | Unknown => false,
             };
             if !fits {
                 return None;

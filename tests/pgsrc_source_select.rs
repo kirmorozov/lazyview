@@ -83,8 +83,11 @@ fn plan_of(
     schema: &str,
     def: &'static str,
 ) -> Result<(ViewPlan, Layout)> {
-    let d = parse_definition_in(Family::Postgres, &format!("CREATE VIEW lv_src_probe AS {def}"))
-        .with_context(|| format!("parse {def}"))?;
+    let d = parse_definition_in(
+        Family::Postgres,
+        &format!("CREATE VIEW lv_src_probe AS {def}"),
+    )
+    .with_context(|| format!("parse {def}"))?;
     for r in referenced_tables(&d.query, schema) {
         anyhow::ensure!(
             cat.contains_key(&r),
@@ -545,7 +548,9 @@ async fn pgsrc_source_select_string_agg_overloads() {
     let Some(servers) = pg::servers_or_skip(TEST) else {
         return;
     };
-    let db = pg::new_pg_db(&servers[0], "srcselaggoverload").await.unwrap();
+    let db = pg::new_pg_db(&servers[0], "srcselaggoverload")
+        .await
+        .unwrap();
     let text_def = "SELECT string_agg(label, ',' ORDER BY label) AS labels FROM types";
     let (c, names, got) = read_of(TEST, &db, &[("types", TYPES_DDL)], text_def).await;
     assert_eq!(names, vec!["labels"], "in {}", c.read);
@@ -567,14 +572,12 @@ async fn pgsrc_source_select_string_agg_overloads() {
         ),
         other => panic!("the bytea overload was not refused: {other:?}"),
     }
-    let st = pg.prepare("SELECT string_agg(raw, raw ORDER BY raw) FROM types").await.unwrap();
-    assert_eq!(st.columns()[0].type_(), &tokio_postgres::types::Type::BYTEA);
-    let value: Option<Vec<u8>> = pg
-        .query_one(&st, &[])
+    let st = pg
+        .prepare("SELECT string_agg(raw, raw ORDER BY raw) FROM types")
         .await
-        .unwrap()
-        .try_get(0)
         .unwrap();
+    assert_eq!(st.columns()[0].type_(), &tokio_postgres::types::Type::BYTEA);
+    let value: Option<Vec<u8>> = pg.query_one(&st, &[]).await.unwrap().try_get(0).unwrap();
     assert_eq!(value, Some(vec![0, 255, 1]));
     drop(pg);
     pg::drop_dbs(std::slice::from_ref(&db)).await.unwrap();

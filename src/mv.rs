@@ -330,11 +330,7 @@ impl Layout {
                 let read = if plan.family == family {
                     read
                 } else {
-                    let query = crate::dialect::rewrite::rewrite(
-                        read.query,
-                        plan.family,
-                        family,
-                    )?;
+                    let query = crate::dialect::rewrite::rewrite(read.query, plan.family, family)?;
                     crate::dialect::text::Statement {
                         family,
                         query,
@@ -4376,12 +4372,11 @@ mod tests {
                 .unwrap(),
             l.source_sql(Some("(g) IN (1)"))
         );
-        assert!(
-            l.source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
-                .unwrap_err()
-                .to_string()
-                .contains("another family")
-        );
+        assert!(l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
+            .unwrap_err()
+            .to_string()
+            .contains("another family"));
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();

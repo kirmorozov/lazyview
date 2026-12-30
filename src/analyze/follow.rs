@@ -5,8 +5,8 @@
 
 use sqlparser::ast::{
     CastKind, DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind,
-    OrderByOptions, SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableFactor,
-    TableWithJoins, Value,
+    OrderByOptions, SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableAliasColumnDef,
+    TableFactor, TableWithJoins, Value,
 };
 
 use super::*;
@@ -208,13 +208,21 @@ pub(crate) fn build_read(
             }
         })
         .collect();
+    let alias_columns = columns
+        .iter()
+        .cloned()
+        .map(|name| TableAliasColumnDef {
+            name,
+            data_type: None,
+        })
+        .collect();
     let relation = TableFactor::Derived {
         lateral: false,
         subquery: Box::new(inner.query),
         alias: Some(TableAlias {
             explicit: true,
             name: scope,
-            columns,
+            columns: alias_columns,
             at: None,
         }),
         sample: None,

@@ -53,12 +53,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use common::pg;
 use lazyview::analyze::{parse_definition_in, ViewPlan};
-use lazyview::dialect::Family;
-use lazyview::pgsrc::load_table;
 use lazyview::analyzer::{plan, referenced_tables};
 use lazyview::catalog::TableInfo;
+use lazyview::dialect::Family;
 use lazyview::mv::{layout_from, Layout, MvCol};
 use lazyview::pgsrc::build::{resume_from, BuildRead, ChunkRows, ExportSession, ExportedSnapshot};
+use lazyview::pgsrc::load_table;
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot};
 use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport::Options;
@@ -91,8 +91,11 @@ async fn case_of(
     table: &str,
     names: &[&str],
 ) -> Result<(ViewPlan, Layout)> {
-    let d = parse_definition_in(Family::Postgres, &format!("CREATE VIEW lv_build_probe AS {def}"))
-        .with_context(|| format!("parse {def}"))?;
+    let d = parse_definition_in(
+        Family::Postgres,
+        &format!("CREATE VIEW lv_build_probe AS {def}"),
+    )
+    .with_context(|| format!("parse {def}"))?;
     for r in referenced_tables(&d.query, schema) {
         anyhow::ensure!(
             cat.contains_key(&r),
@@ -635,7 +638,11 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
     // `Double X2` — the name a source probe with a column list gives it, in the case the view
     // was defined with.
     let def = format!("SELECT id, id * 2 FROM {tbl}");
-    let d = parse_definition_in(Family::Postgres, &format!("CREATE VIEW lv_build_probe AS {def}")).unwrap();
+    let d = parse_definition_in(
+        Family::Postgres,
+        &format!("CREATE VIEW lv_build_probe AS {def}"),
+    )
+    .unwrap();
     let plan = plan(&d, &db.schema, &cat).unwrap();
     let id_col = src.columns.iter().find(|c| c.name == "id").unwrap();
     let cols = vec![

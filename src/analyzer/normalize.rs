@@ -60,7 +60,7 @@ pub(crate) fn is_aggregate(family: crate::dialect::Family, name: &str) -> bool {
     AGGREGATES.contains(&name)
         || (family == crate::dialect::Family::Postgres
             && crate::dialect::scoping(family).string_agg
-            && name == "STRING_AGG")
+            && crate::dialect::postgres::STRING_AGGREGATES.contains(&name))
 }
 
 /// Functions whose result is not NULL when an argument is NULL.
@@ -1224,7 +1224,11 @@ fn pull_up(b: &mut Block) -> Result<()> {
         .iter()
         .map(|o| keys.contains(&expr_key(&nested(o.expr.clone()))))
         .collect();
-    let out_agg: Vec<bool> = q.outputs.iter().map(|o| has_aggregate(&o.expr, b.family)).collect();
+    let out_agg: Vec<bool> = q
+        .outputs
+        .iter()
+        .map(|o| has_aggregate(&o.expr, b.family))
+        .collect();
     // The outputs the group keys determine (the family's `functional_dependency_on_pk` answers
     // whether that question may be asked at all): reading one of them names one value per group,
     // exactly like reading a group key does.
@@ -1868,7 +1872,7 @@ fn semi_shape<'a>(
         && !windowed(&sb)
         && sb.semis.is_empty()
         && sb.select.having.is_none()
-        && !sb.outputs.iter().any(|o| has_aggregate(&o.expr, b.family))
+        && !sb.outputs.iter().any(|o| has_aggregate(&o.expr, sb.family))
         && !block_has_subquery(&sb);
     if !simple {
         blockers.push(semi_blocker(kind, &sb));
