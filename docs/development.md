@@ -230,9 +230,11 @@ controls below are harness inputs as well.
   run must not count, so nothing in that proof waits on a clock. Each of the `LAZYVIEW_TEST_CATCHUP_*`
   hooks fires once, on the first catch-up of the view its marker names ([`CatchupHooks`](../src/engine/catchup.rs)): they stand for the shapes of one run, and a hook that fired again on
   the rebuild a failed catch-up earns would leave the view in a loop that never serves.
-* `LAZYVIEW_TEST_FENCE_PARK=<marker>` is the test-only gate for the first connection-class GTID
-  fence of the view whose name contains `marker`; the harness releases it after arranging the scenario
-  (`src/config.rs:857-861`, `tests/common/engine.rs`).
+* `LAZYVIEW_TEST_FENCE_PARK` is a test-only switch: with any non-empty value, the first
+  connection-class GTID fence failure parks before its error is handled; the harness releases it
+  after healing the source. The value is not compared with a view name
+  (`src/config.rs:1193-1196`, `src/engine/fence.rs:763-769`,
+  `tests/common/engine.rs:151-163`).
 * `LAZYVIEW_TEST_GLOBAL_SQL_MODE=1` enables the regression test that changes the servers' GLOBAL
   `sql_mode` (`tests/regressions.rs`, ANSI quotes); same rule: no other suite on the same servers
   at the same time.
