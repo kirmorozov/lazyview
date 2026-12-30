@@ -52,8 +52,8 @@ docker run -d --name lazyview --restart unless-stopped \
 * Before the first start of the service, and once per upgrade, run the setup run with the same
   file ([the two runs](#the-two-runs)): `docker run --rm --env-file lazyview.env
   ghcr.io/kirmorozov/lazyview:0.2.0 setup`. It creates and migrates lazyview's own tables and
-  validates the definitions; the operations run above creates and alters none of them and refuses
-  to start until they exist.
+  validates the definitions; apart from the commit-fence `CREATE TABLE IF NOT EXISTS` described
+  above, the operations run creates and alters none of them and refuses to start until they exist.
 * The image runs as `65532:65532` and writes no files, so `--read-only`, `--cap-drop ALL` and
   `--security-opt no-new-privileges` work.
 * The endpoint binds `127.0.0.1:8080` inside the container, which is not the host: `-p 8080:8080`
@@ -133,7 +133,7 @@ docker compose -f docker-compose.example.yml up -d --build --wait
 
 | command | effect |
 |---|---|
-| `lazyview` (`lazyview run`) | run the service — the operations run (configured by environment variables); it never issues DDL on lazyview's own tables |
+| `lazyview` (`lazyview run`) | run the service — the operations run (configured by environment variables); apart from the commit-fence `CREATE TABLE IF NOT EXISTS` described above, it issues no DDL on lazyview's own tables |
 | `lazyview setup` | the setup and migration run: create and migrate lazyview's own tables, validate every enabled definition and log its mode and plan, then exit (`0` ready, `1` a definition is invalid). Run it as the setup account, once at install and once per upgrade |
 | `lazyview healthcheck` | exit `0` if the running service's `/livez` answers `200` within 3 s, else `1` |
 | `lazyview --version` (`-V`, `version`) | print the version |
@@ -144,10 +144,11 @@ Exit codes of the service: `0` after a clean stop (SIGTERM or Ctrl-C), after
 configuration error (`configuration error: {}`), an unknown argument, and for a missing
 table or column of lazyview's own (the error names `lazyview setup` with the setup account as
 the fix). `3` when the source endpoint reaches another server under a running stream (a VIP or
-DNS failover, a proxy that moved its backend): one `WARN` line containing `the source endpoint now reaches server {found}, but the stream's positions belong to server {expected}`. Nothing is wrong
-with lazyview or its data; the restart (the restart policy
-makes it) resumes on the new server by the saved GTID set, or stops with one `ERROR` naming why
-the set cannot prove the new server holds what the views consumed (the server-change bullet under
+DNS failover, a proxy that moved its backend): one `WARN` line containing
+`the source endpoint now reaches server {found}, but the stream's positions belong to server {expected}`.
+Nothing is wrong with lazyview or its data; the restart (the restart policy makes it) resumes on the
+new server by the saved GTID set, or stops with one `ERROR` naming why the set cannot prove the new
+server holds what the views consumed (the server-change bullet under
 [Restart and resume](#restart-and-resume)). `1` for any other fatal
 error (`fatal: {}`), including an invalid or schema-less `LAZYVIEW_DSN` and a missing
 `LAZYVIEW_TLS_CA` file (see [configuration](configuration.md)). Run it with a restart
@@ -223,10 +224,11 @@ flush ends, and one INFO `the target takes writes again` when it is over (`repor
 `BINLOG_CONNECT_TIMEOUT` (20 s; [`src/engine/connect.rs`](../src/engine/connect.rs)), the widest
 backoff between them, and one 30 s cap wait after a wholly failed run
 ([`src/engine/stream.rs`](../src/engine/stream.rs)). Its upper bound is therefore
-`(5 + 1) × 20 s + Σ backoff_max(1..=5) + 30 s` = **196.5 s**. The two can follow one another — a
-flush whose statement times out, then the stream's own reconnect — so an engine can go about
-**437.025 s** by these bounds without advancing `applied` and be perfectly healthy: the retry loop
-beats the liveness heartbeat every round, so `/livez` stays up while it retries. A source that goes
+`(5 + 1) × 20 s + Σ backoff_max(1..=5) + 30 s` = **196.5 s**. If one such statement-policy run is
+followed by one such reconnect-policy run, their isolated upper bounds sum to **437.025 s**. That is
+not a universal catch-up or stall bound: stream pause/backoff and target-owned retries can extend
+the wait, even without advancing `applied`. The retry loop beats the liveness heartbeat every round,
+so `/livez` can stay up while it retries. A source that goes
 silent under one of the engine's own statements is bounded the same way: the statement is given
 up after at most one `LAZYVIEW_TARGET_TIMEOUT_MS` plus the connect bound
 (`supervisor::CONNECT_TIMEOUT`, 10 s, [`src/supervisor.rs`](../src/supervisor.rs)) — the engine ends it only when a
@@ -248,10 +250,14 @@ deadlock), 40001 (a serialization failure) or 55P03 (`lock_not_available` at the
 `lock_timeout`). The classifier is `lock_conflict` in [`src/supervisor.rs`](../src/supervisor.rs).
 The statement retry uses `Policy::STATEMENTS` (three retries after the first try); for an answered
 conflict the write keeps the same connection and its permit, so the zombie fence does not park or
-kill it and `supervisor_zombie_kills` does not count it.
+kill it and `supervisor_zombie_kills` does not count it. Each failed lock-conflict try still counts
+in `supervisor_overload_errors`, and each retry decision counts in `supervisor_retries`;
+`lock_conflicts_retried` counts only conflicts cleared by a later successful retry.
 
-When a retry wins, the write logs the INFO message `a lock conflict cleared on retry {attempt} of {} ({cause})`, prefixed by `writing to target {}`. It is rate-limited per operation and engine to
-one line per minute and counts the cleared conflicts in `lock_conflicts_retried`. The per-view
+When a retry wins, the write logs the INFO message
+`writing to target {}: a lock conflict cleared on retry {attempt} of {} ({cause})`. It is
+rate-limited per operation and engine to one line per minute and counts the cleared conflicts in
+`lock_conflicts_retried`. The per-view
 `/stats` field and its `lazyview_view_lock_conflicts_retried_total` series cover the view's
 supervised writes; the engine-wide `lazyview_lock_conflicts_retried_total` also covers other
 engine retry helpers, including the commit-order fence write. If the retries are spent, the
@@ -317,8 +323,9 @@ because the aggregator lagged; see [per-view update statistics](#per-view-update
 for [concurrent refreshes](configuration.md#concurrent-refreshes)
 `supervisor_overload_errors` (ops that failed with an overload error), `supervisor_retries`,
 `supervisor_zombie_kills` (writes that timed out or lost their connection while a statement was
-open, and had to be killed) and
-`supervisor_cpu_offloads` (diffs run off the async threads), and `lock_conflicts_retried`
+open, and had to be killed), `supervisor_cpu_offloads` (diffs run off the async threads),
+`supervisor_cpu_offload_wait_ns` and `supervisor_cpu_offload_waits` (time and count of CPU-permit
+acquisitions before an offloaded diff or prepare), and `lock_conflicts_retried`
 (server-answered lock conflicts cleared by a same-connection retry; see below). The binlog keeps
 being read while a flush runs, within the read-ahead queue's event and byte bounds
 ([performance](performance.md#memory-what-is-bounded-and-by-what)): `flushes_overlapped` counts
@@ -335,9 +342,11 @@ The remaining operational counters are `position_saves` (source position stateme
 `src_heals` (query-session replacements after a fault), `shadow_reads_in_window` (a diagnostic for
 shadow reads inside a resumed replay window), `index_catalog_reads` (answered catalog round trips
 in reconcile turns), `image_refusals` (latched unreadable-image decisions),
-`supervisor_increases` and `supervisor_decreases` (pool-limit adjustments), and
-`supervisor_pg_reuses` and `supervisor_pg_reconnects` (PostgreSQL write-pool backend reuse and
-reconnect). `lazyview_build_writes_in_flight` is the build/swap write-phase gauge.
+`supervisor_increases` and `supervisor_decreases` (declared but currently unused: they remain zero;
+adaptive limiting is not implemented), and `supervisor_pg_reuses` and `supervisor_pg_reconnects`
+(PostgreSQL pool backend reuse and reconnect; process-wide counters, including the source read pool
+in the development PostgreSQL-source configuration as well as target write pools).
+`lazyview_build_writes_in_flight` is the build/swap write-phase gauge.
 
 The keys kept for a target that is behind have their own counters, and with the two gauges below
 they tell a behind target's whole story: the keys are kept (their estimate is
@@ -375,8 +384,9 @@ caught up` only once that build has been swapped in. One build pays such a debt,
 source writes meanwhile. What changed during the build is written with the next flush. If a change
 that cannot be traced to keys arrived during the build, a view maintained by key is rebuilt once
 more. Failed writes to PostgreSQL-family targets are
-counted per error class in `target_write_err_reset`, `_closed`, `_terminated`, `_server`, `_connect`
-and `_other` (per failed write attempt, never per row); `lazyview_target_down` below says whether
+counted per error class in `target_write_err_reset`, `target_write_err_closed`,
+`target_write_err_terminated`, `target_write_err_server`, `target_write_err_connect` and
+`target_write_err_other` (per failed write attempt, never per row); `lazyview_target_down` below says whether
 the target is down now.
 
 A PostgreSQL *source* keeps a replication slot per instance, and the slot is what lets this instance
@@ -384,9 +394,10 @@ come back where it left off. Its two numbers are `lazyview_pg_flush_lsn` (where 
 `lazyview_pg_slot_lag_bytes` (how much WAL that leaves behind); the flush pass writes both from the
 one measurement, and both go back to 0 when the stream's round ends, because a dead stream must not
 show a stale lag (the same rule `lazyview_streaming` follows). **Development only:** PostgreSQL
-source support is in development and is not a user-facing deployment option. A normal build refuses
-a `postgres://` source DSN at startup; the test-only development path is not a feature. On a MySQL
-source, and in a normal build without that path, both gauges are 0. In the development path, when
+source support is in development and is not a user-facing deployment option. A release build refuses
+both `postgres://` and `postgresql://` source DSNs at startup; `LAZYVIEW_TEST_PG_SOURCE` is a
+test-hook development path honored only by builds with test hooks, not a user feature. On a MySQL
+source, and in a release build without that path, both gauges are 0. In the development path, when
 the slot runs: when the lag
 passes the server's `max_slot_wal_keep_size` the engine logs one WARN naming the slot, the gap it
 measured and the bound, and one INFO when the gap comes back under it — never one line per
@@ -395,8 +406,8 @@ instance owns: the gap is counted from the position the instance acknowledged, s
 grows is a consumer that is not keeping up (a slow target, a stalled write, a paused process), and
 the fix is here rather than in `postgresql.conf`. The server's own decision is counted from the
 slot's `restart_lsn`, which sits at or below that acknowledged position, so PostgreSQL may drop the
-slot — and with it the resume point, which forces a whole rebuild — at or before that warning, not
-only after it. Raise the parameter only when the source must keep WAL for longer for its own
+slot — and with it the resume point, which stops the stream and requires an explicit operator
+rebuild to recover — at or before that warning, not only after it. Raise the parameter only when the source must keep WAL for longer for its own
 reasons: lazyview never changes a server setting. It is a server-level one (`pg_settings.context`
 says `sighup`), so changing it means `ALTER SYSTEM` plus a reload, and lazyview reads it once, when
 the stream connects — a running instance picks up a new bound on its next connect, not mid-stream.
@@ -435,8 +446,10 @@ whatever the number of transactions: each delivered transaction is proven agains
 snapshot, one `SELECT pg_catalog.pg_current_snapshot()::text` per 8192 of them
 ([`MAX_UNPROVEN`, `verdict_from`](../src/pgsrc/fence.rs)), and what one snapshot sees leaves the
 batch for good, so a backlog drains on the stream it is already on. If a full batch waits, the
-warning's format string starts `{} transactions were committed on the source and are visible to nobody yet`; it names the synchronous standby and says that the stream waits for it. The reader asks
-the server again every 100 ms (a wait its own loop may drop) and logs the line once per episode.
+warning's format string starts
+`{} transactions were committed on the source and are visible to nobody yet`; it names the
+synchronous standby and says that the stream waits for it. The reader asks the server again every
+100 ms (a wait its own loop may drop) and logs the line once per episode.
 Check the standby: the stream goes on by itself once it answers.
 
 The leadership lock ([duplicate instances](#duplicate-instances-and-hot-standby)) keeps its own
@@ -449,8 +462,9 @@ and `leader_fenced` (this instance was replaced: another session holds the lock 
 moved while its session was away).
 
 The binlog stream reports why one round of the binlog loop ended and the reader reconnected:
-`stream_reconnect_undecodable`, `_transient`, `_closed` and `_silence` (each counted per round,
-never per event), so `/metrics` tells a reader stuck on one event (`stream_reconnect_undecodable`
+`stream_reconnect_undecodable`, `stream_reconnect_transient`, `stream_reconnect_closed` and
+`stream_reconnect_silence` (each counted per round, never per event), so `/metrics` tells a reader
+stuck on one event (`stream_reconnect_undecodable`
 rising while the applied position does not move) from a source that keeps cutting the connection.
 `stream_reconnect_silence` counts rounds in which the binlog connection received nothing at all
 for 3 × `LAZYVIEW_HEARTBEAT_MS`, never less than 15 s
@@ -462,9 +476,10 @@ over a slow link. The server sends no heartbeat in the middle of an event, but t
 keep arriving — the bound asks what the socket received
 ([`Liveness::receiving`](../src/source/liveness.rs), the shared detector of the library half: a
 host reading a replication stream with its own loop drives this same one) — so the engine keeps
-reading. Once per bound
-it logs at INFO `no complete binlog event for {silence:?}, but the binlog socket is still receiving: one large event is arriving over a slow link; reading on`. If the connection dies in the middle of
-such an event, the engine notices within two bounds of the last byte it received.
+reading. Once per bound it logs at INFO
+`no complete binlog event for {silence:?}, but the binlog socket is still receiving: one large event is arriving over a slow link; reading on`.
+If the connection dies in the middle of such an event, the engine notices within two bounds of the
+last byte it received.
 `events_undecodable` counts events the decoder could not map, once per event. A reconnecting round
 re-reads from the saved boundary, so none of these counters means a change was lost. DML that
 arrives as a statement-format `QUERY` event (a session whose `binlog_format` was moved away from
@@ -485,8 +500,10 @@ having: the rebuild repairs the views, but a replica of the same source has lost
 never re-plans or rebuilds, so the per-view streak is `lazyview_view_refresh_failures` below.
 `late_build_reports` counts reports that arrived for a build already abandoned or retired: an
 expected event, never a fault. `cascade_children_named` and `cascade_gap_mark_all` count gap-window
-parent changes whose vanished children the cascade cache could, respectively could not, name from
-the materialized table — the latter is the fallback that costs a whole-view refresh.
+fallback decisions whose vanished children the cascade cache could, respectively could not, name
+from the materialized table — the latter is the fallback that costs a whole-view refresh. The
+whole-view ask coalesces, but `cascade_gap_mark_all` counts each fallback decision; lag-retry
+decisions are process-wide only and do not enter the per-view `/stats` field.
 
 The source can also end the dump thread while the run is only busy. The loop keeps reading the
 stream while a flush runs, but only until the read-ahead queue reaches its event and byte bounds
@@ -507,9 +524,11 @@ source ending the write on the far side of it.
 
 Per connection pool of concurrent refreshes, labelled
 `{pool="read|write", endpoint="source|<target>"}`: `lazyview_supervisor_limit`, `_max` (pool
-size), `_inflight`, `_peak_inflight`, `_queued` (ops waiting for a permit), `_connections` and
-`_idle` (the pool's own connection gauges). The PostgreSQL write pool also reports
-`supervisor_pg_reuses` and `supervisor_pg_reconnects`.
+size), `_inflight`, `_peak_inflight`, and `_queued` (ops waiting for a permit). `_connections` and
+`_idle` are published only by a pool that maintains its own backends (PostgreSQL pools, including
+the source read pool in the development PostgreSQL-source configuration); on other pools they are
+absent, not zero. `supervisor_pg_reuses` and `supervisor_pg_reconnects` are the process-wide counters
+listed above.
 `lazyview_inflight_rows`: rows read from the sources and not yet written to every target. It is the
 refresh supervisor's admission-budget counter itself, read when `/metrics` is scraped, so it is
 zero whenever no refresh holds rows (#599: it used to be a second value, mirrored from the budget
@@ -570,17 +589,19 @@ is more memory to the process (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold an
 follow) or fewer views whose cascade the plan cannot trace through the parent's row; a held far below
 the budget with decisions flat only says the caches are not full.
 
-The rows the unresolved XA transactions keep have the same shape of story: they and the share each
-whole-view read holds while it reads are `lazyview_bytes_held{kind="xa"}` against
-`lazyview_bytes_budget_bytes{kind="xa"}`, and past it nothing more is kept
-(`lazyview_xa_rows_dropped`, row images the bound refused) and a prepared transaction still
-unresolved past [`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes) gives up what it
-holds (`lazyview_xa_txn_shed`, one per transaction given up) — the two units differ, so read them
-beside the decisions counter and not against it.
+The row images that unresolved XA transactions choose to retain, and the share each whole-view read
+holds while it reads, are `lazyview_bytes_held{kind="xa"}` against
+`lazyview_bytes_budget_bytes{kind="xa"}`. The keep gate refuses additional retained images when they
+would exceed that pot (`lazyview_xa_rows_dropped`); a prepared transaction still unresolved past
+[`LAZYVIEW_XA_HOLD_WAIT_MS`](configuration.md#concurrent-refreshes) gives up its retained rows
+(`lazyview_xa_txn_shed`, one per transaction given up) — the two units differ, so read them beside the
+decisions counter and not against it. The pot does not bound the routed/core dirty buffers fed before
+the gate or all XA transaction metadata.
 `lazyview_budget_decisions_total{kind="xa"}` counts both kinds of refusal: a rows event whose images
-were not kept, and a whole-view read that was refused rather than started. Either way a view that had
-read one of those tables takes ONE whole-view refresh at the commit — the WARN names the table and the
-xid — and no view is rebuilt by it unless its version was still being built at that moment
+were not kept, and a whole-view read that was refused rather than started. For a live view that read
+one of those tables, a shed takes ONE whole-view refresh at the commit — the WARN names the table and
+the xid. A building version can instead be marked for rebuild (`XaRowBudget`), and rows dropped
+because no view read the table can also cause a rebuild (`XaTableDrop`)
 ([XA transactions](views.md#xa-transactions)). A refused read is not lost: the view keeps its
 whole-view debt and asks again after the backoff the WARN names. Like the lag bound, this one never
 holds the binlog reader: the only pauses `binlog_backpressure` counts are a full read-ahead queue and
@@ -662,8 +683,8 @@ sustained 2 h is a build that never gets applied); and a target that stays past 
 instance-wide: `lazyview_refresh_errors_total` rising across two 30-minute windows, and the
 per-view series being gone at all while views exist, which blinds the per-view rules.
 An incremental view rebuilt as a whole (`increase(lazyview_view_whole_view_refreshes_total[1h]) > 0`
-on a view whose `_lazyview_state.mode` is `incremental`) is worth a look too: row changes never
-cause that, so its reason (in `/stats`) says what did. Of the lock's own counters,
+on a view whose `_lazyview_state.mode` is `incremental`) is worth a look too: ordinary traced row
+changes do not cause that, so its reason (in `/stats`) says what did. Of the lock's own counters,
 `lazyview_leader_fenced_total` rising on an instance you did not restart says a second instance
 took the lock, and `lazyview_leader_uncertain_total` rising steadily says the lock server keeps
 going silent on it — each entry is a stall of that instance's refreshes. A
@@ -673,10 +694,14 @@ going silent on it — each entry is a stall of that instance's refreshes. A
 ## Per-view update statistics
 
 `GET /stats` returns, per view, whether the work follows the change: an update of one row may
-refresh rows in several views, but never a whole view. The counters are kept in memory only: they
-start at zero when the process starts and are never written to the database. `since_unix` records
-that start, `now_unix` is the snapshot time, and `read_position` is the replay position of the
-newest handed-off batch (`null` before the first batch).
+refresh rows in several views and, when the change cannot be traced to keys, a whole view. The
+top-level object contains `since_unix`,
+`now_unix`, `batches_dropped`, `read_position`, and `views`; `views` maps each `<schema>.<view>` to
+the fields below. The counters are kept in memory only: they start at zero when the process starts
+and are never written to the database. `since_unix` records that start, `now_unix` is the snapshot
+time, and `read_position` is the replay position of the newest batch the aggregator actually folded
+and applied (`null` before the first folded batch). A batch dropped because the channel was full does
+not advance it.
 
 The numbers are best effort. Each flush hands them to a background task, which folds them and
 publishes the snapshot `/stats` and `/metrics` serve, so they may lag the binlog by about a
@@ -704,7 +729,7 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `images_marked`, `images_absorbed` | row images of tables that do not carry the target id, buffered for a lookup at the flush, and of those the ones already buffered |
 | `cascade_rows` | child rows replayed from the in-memory cascade cache for a parent delete or key update ([mapped cascade routes](views.md#foreign-key-cascades)) |
 | `cascade_gaps` | parent changes replayed from before the cache's startup seed: counted and warned about at most once a minute, no recovery — the rows heal on their next change |
-| `cascade_gap_mark_all` | gap windows on this view's mapped routes that ended in a whole-view refresh instead of the bounded naming read, at most once per flush; the per-view form of `lazyview_cascade_gap_mark_all_total` |
+| `cascade_gap_mark_all` | gap-window fallback decisions on this view's mapped routes that chose a whole-view refresh instead of the bounded naming read. It is not limited to one per flush because the whole-view ask itself coalesces; lag-retry decisions increment only the process-wide `lazyview_cascade_gap_mark_all_total`, not this per-view field |
 | `xa_unknown_commits` | unknown `XA COMMIT`s (prepared before this run) that refreshed the whole view |
 | `cascade_short_images` | flushes that refreshed the whole view because a row image left out a column the view reads of a kept child row or a cascade parent image |
 | `cascade_cached_rows` | child rows kept in the live version's in-memory cascade cache; the view holds one entry per kept row |
@@ -712,11 +737,11 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `cascade_budget_decisions` | times that pot refused this view a keep or cost it a repair (the per-view form of `lazyview_budget_decisions_total{kind="cascade"}`). Rising while the view's parent changes get slower is the signature of a full pot: its routes keep nothing new and pay the bounded name read or the whole-view refresh |
 | `entities_updated` | target ids refreshed after deduplication (each id once per flush), summed over flushes |
 | `rows_inserted`, `rows_updated`, `rows_deleted`, `rows_unchanged` | view rows written by refreshes (summed over targets): new, replaced in place, deleted, and compared but equal (not written) |
-| `whole_view_refreshes`, `last_whole_view_refresh` | builds that replaced a live version of the view (a full-mode refresh, affected ids unknown, a changed definition or source schema, a target rebuilt after it was down), with the last one's legacy `reason` and `unix` time |
+| `whole_view_refreshes`, `last_whole_view_refresh` | builds that replaced a live version of the view (a full-mode refresh, affected ids unknown, a changed definition or source schema, a target rebuilt after it was down), with the last one's legacy object `{reason, unix}`, or `null` before the first replacement build |
 | `rebuild_reasons` | an object keyed by the stable `RebuildReason::as_str()` labels, counting the typed causes carried by replacement builds; several coalesced causes each count once |
 | `whole_view_sweeps` | completed whole-view refreshes that used the unit-cursor sweep, one per sweep rather than per chunk; a sweep is a refresh, not a rebuild |
 | `whole_view_reads` | times a whole-view ask was answered by an in-place source read, including the cascade-gap fallback; not a rebuild alarm |
-| `sweep_chunks` | unit chunks written by those sweeps, summed over them |
+| `sweep_chunks` | unit chunks processed by those sweeps, including chunks with no write and chunks skipped for a target that already failed, summed over them |
 | `sweep_max_chunk_rows` | the largest number of view rows held by one sweep chunk at once (a peak, not a tally) |
 | `builds` | first builds (no live version yet) |
 | `source_queries`, `lookup_queries` | source reads and lookups the view's refreshes ran |
@@ -731,13 +756,14 @@ curl -s localhost:8080/stats | jq '.views["mydb.my_view"]'
 | `covered_key_count` | how many; the `lazyview_view_covered_keys` gauge above. `0` when the view declares no key and no index the key covers |
 | `built_indexes` | the indexes lazyview built itself on this view's tables from a declaration: `[{target, index}]`, `index` being the physical name on the target (on PostgreSQL the prefixed `<view>_<name>`). Kind 2 of the index model: this record, not a shape, is what tells the reconciler its own indexes from the operator's — one named here that the definition no longer declares is dropped, and anything on the table that is in neither this list nor the engine's keys is the operator's own, never dropped, never logged, carried onto the new table by a rebuild. The persisted copy is `_lazyview_state.built_indexes` ([the three kinds of index](views.md#the-three-kinds-of-index-on-the-views-table)) |
 | `built_index_count` | how many; the `lazyview_view_built_indexes` gauge above. `0` for a view that declares nothing, which is a state and not a case |
-| `since` | the oldest replay position the view's table does not have yet and the unix time it was first shown, or `null` when it holds nothing back; a full-mode view can show one for up to one `LAZYVIEW_FULL_REFRESH_MS` and its rebuild, an incremental one for about a flush |
+| `since` | the oldest replay position the view's table does not have yet and the unix time it was first shown, as `{position, unix}`, or `null` when it holds nothing back; a full-mode view can show one for up to one `LAZYVIEW_FULL_REFRESH_MS` and its rebuild, an incremental one for about a flush |
 | `source_lag_seconds` | seconds this view is behind the source's clock: 0 once it has applied every change to the tables it reads that the reader has seen and the stream has proven it reached the source's head (a binlog heartbeat); the age of the newest applied change during a backlog. An idle caught-up source is exactly 0, however long it has been idle — writes to other tables and the engine's own bookkeeping (position saves, state rows, the views' own tables) never move it. Both sides are the source's own clock, so no host clock skew enters it |
 | `balanced` | `ids_marked == ids_absorbed + entities_updated + ids_pending` |
 
 `rebuild_reasons` uses the stable labels from `RebuildReason::as_str()`
 ([`src/accumulate.rs`](../src/accumulate.rs), consumed by [`src/engine/build.rs`](../src/engine/build.rs)
-and [`src/stats.rs`](../src/stats.rs)). The complete set is:
+and [`src/stats.rs`](../src/stats.rs)). The possible labels are (the object contains only causes
+that occurred):
 
 ```text
 cascading-foreign-key, unreadable-image, derivation-failure, cascade-layout,
@@ -748,17 +774,17 @@ upstream-replaced, operator-request, full-mode-cadence, startup, binlog-incident
 binlog-purged, view-table-lost, index-rebuild, plan-retry, unknown
 ```
 
-`last_whole_view_refresh.reason` remains the older single summary string; it is not a substitute
-for the typed `rebuild_reasons` object.
+When `last_whole_view_refresh` is present, its `.reason` remains the older single summary string; it
+is not a substitute for the typed `rebuild_reasons` object.
 
 Every mark either finds its id pending or adds it to the buffer, from which the next flush
 refreshes it once, so `balanced` is true after every flush unless batches were dropped. A
 whole-view refresh drops the ids it covers; after one, `ids_marked` may be larger. `ids_marked /
-entities_updated` shows how much deduplication saves. For an incremental view
-`whole_view_refreshes` stays 0: a value above 0 is an update storm, and
-`last_whole_view_refresh.reason` says why. There are no recent-window fields; for a recent rate
-use `/metrics`, e.g. `rate(lazyview_view_ids_marked_total[1m])` or
-`rate(lazyview_view_entities_updated_total[1m])`.
+entities_updated` shows how much deduplication saves. For an incremental view, ordinary traced row
+changes leave `whole_view_refreshes` at 0. A nonzero value is a whole-view replacement to investigate;
+when present, `last_whole_view_refresh.reason` says why, including an untraced change. There are no
+recent-window fields; for a recent rate use `/metrics`, e.g.
+`rate(lazyview_view_ids_marked_total[1m])` or `rate(lazyview_view_entities_updated_total[1m])`.
 
 `scripts/stats-check.sh [URL]` (curl + jq; URL defaults to `http://127.0.0.1:8080/stats`) prints
 marked / absorbed / updated / pending / whole-view refreshes per view and exits 1 when an
@@ -800,9 +826,9 @@ per line. The default level `info` logs lifecycle events and problems only:
 | `the cascade cache missed binlog events (gap); the kept rows under this parent key may be stale` (warning, at most once a minute per view) | a parent delete or key update was replayed from before the cache's startup seed; it is counted in `cascade_gaps` and the kept rows heal on their next change |
 | ``the cascade cache reached its byte budget: this route stops keeping child rows, and a parent change on it costs a bounded name read or a whole-view refresh (the memory budget of the process, and so this budget, is set by LAZYVIEW_MEMORY_BUDGET_BYTES)`` (warning, once per route when the latch closes; it carries `route`, `budget` and `held`) | the ONE process-wide cascade pot is full, so this route keeps nothing new and its parent changes pay the bounded name read or the whole-view refresh until a build seeds the route again. Counted per view in `cascade_budget_decisions`; the budget follows `LAZYVIEW_MEMORY_BUDGET_BYTES` ([foreign-key cascades](views.md#foreign-key-cascades)) |
 
-`RUST_LOG=lazyview=debug` adds a summary every 60 s
-(`last 60s: {} binlog events, {} rows ({} irrelevant), {} units refreshed ({} changed), +{}/-{} rows written, {} flushes`)
-and the routine full-mode rebuilds.
+`RUST_LOG=lazyview=debug` adds a summary on 60-second rounds that had binlog events
+(`last 60s: {} binlog events, {} rows ({} irrelevant), {} units refreshed ({} changed), +{}/-{} rows written, {} flushes`);
+idle rounds do not emit that summary. Routine full-mode rebuilds are logged separately.
 
 A connection string is printed as `scheme://user@host:port/db` — never its password, never its
 parameters ([`safe_dsn`](../src/config.rs)). That covers every place one is printed: the debug line of
@@ -832,30 +858,40 @@ state to act on — it is what the `LazyviewViewsInError` alert keys on
 ([Kubernetes](kubernetes.md#metrics)), and [rebuilding a
 view](views.md#rebuilding-a-view) says what a failed rebuild does to the row while it retries.
 
-## Rebuild requests and panic halts
+## Panic recovery: explicit operator rebuild
 
-An operator can request one online rebuild without changing the definition:
+A caught panic in one view's operation is not an ordinary refresh failure. For this panic, the
+engine never falls back to an automatic rebuild of that incremental view: while the halt is active,
+the view's target rows (and any blocked descendants) remain in `error`, and every other view
+continues. The view's `last_error` names the panic site. The engine logs the following message at
+`ERROR` (the logger adds its normal level, target and `view` fields; the panic error and view name
+are substituted):
 
-```sql
-UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
+```text
+{e:#}; view halted after a caught panic; no automatic re-plan or rebuild will run; after fixing the panic, request an explicit operator rebuild with UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = '{name}'
 ```
 
-A value different from the served value requests one rebuild; increment the counter for another
-request. After the new version is live, the service acknowledges the value in
-`_lazyview_state.rebuild_served` and logs `rebuild of {} served at request {v}; request another with UPDATE _lazyview SET rebuild = rebuild + 1`. Reusing the same served value is not a new request.
-`LAZYVIEW_START_MODE=rebuild` and `once` are the startup modes described below.
+`slot_error` emits that message through `error!` and stores the same text in `last_error`
+([`src/engine/state.rs`](../src/engine/state.rs), [`src/engine/refresh.rs`](../src/engine/refresh.rs)).
+It freezes that view's live version, suppresses its routes and automatic re-plans, rebuilds and
+catch-ups, cancels an in-flight next version, and makes best-effort DROP requests for its unswapped
+shadow tables (DROP failures are ignored by this cleanup). It does not create rebuild/`all` debt,
+restart the binlog loop, or touch the leadership lock. Automatic DDL, incident, and reconciliation
+re-plans do not clear the halt. A half-written chunk remains subject to the idempotent write ordering.
 
-A caught panic in one view's operation is not an ordinary refresh failure. The engine writes an
-`error` state row whose `last_error` contains `view halted after a caught panic` and gives the
-operator rebuild command. It freezes that view's live version, suppresses its routes and automatic
-re-plans, rebuilds and catch-ups, cancels an in-flight next version, and drops its unswapped shadow
-tables. It does not create rebuild/`all` debt, restart the binlog loop, or touch the leadership
-lock; other views continue. Automatic DDL, incident, and reconciliation re-plans do not clear the
-halt. After fixing the cause, increment the rebuild counter (or change the definition) to start an
-explicit new episode; a changed definition also clears the halt. A panic abandons a rebuild request
-without acknowledging it, so the same counter is not retried automatically — increment it for a new
-attempt. A half-written chunk remains subject to the idempotent write ordering; the explicit rebuild
-re-reads the source rather than retrying the unwound round
+For an unchanged definition, the way out is the operator's explicit request, not routine maintenance
+or general incremental-view rebuild advice. Fix the cause named in `last_error` first, then ask for
+one explicit rebuild:
+
+```sql
+UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view'
+```
+
+That request re-reads the view from the source once rather than retrying the unwound round. Increment
+the counter for another attempt: a panic abandons a request without acknowledging it automatically.
+A changed view body or target set also starts a new episode and clears the halt; a declaration-only
+change by itself does not. A process restart creates fresh in-memory halt state, so an unacknowledged
+request can be retried at startup
 ([`src/engine/refresh.rs`](../src/engine/refresh.rs), [`src/engine/slots.rs`](../src/engine/slots.rs),
 [`src/engine/plan.rs`](../src/engine/plan.rs)).
 
@@ -940,8 +976,9 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   older marked set, or the set the row already holds, never the set the stream has run ahead to,
   because an over-claiming set would let a GTID resume skip changes the views never got.
 * Five things can hold one run back from the set to file-and-offset, each named in the startup line
-  `binlog dump anchored on the {}` (its `held_back` field says which; the value is `consumed GTID
-  set` or `file and position`): the seeding read's high-water mark is not consumed through yet, so the set
+  `binlog dump anchored on the {}`: the `{}` is `consumed GTID set` or `file and position`, while the
+  separate `held_back` field names the reason (when present). The reasons are: the seeding read's
+  high-water mark is not consumed through yet, so the set
   would skip transactions; the seed's over-claim cannot be proven for this run; an XA `COMMIT`
   arrived without its prepared transaction, so part of the set is unattributable; the MySQL-family
   set does not yet contain everything the server has purged (the server would refuse such a dump
@@ -958,15 +995,16 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   the run takes as its own (when the set cannot anchor a dump here — a MariaDB `domain-server` pair
   the set never saw, or no dump could be opened — the cursor stays as saved and the stream answers
   the refusal as before). One `INFO` line carries the move, with fields `adopted=` and `position=`:
-  `the adopted cursor's file and position belong to the server that wrote it; on this server its set starts the stream at this position, which every position this run saves and reports follows from`.
+  `the adopted cursor's file and position belong to the server that wrote it; on this server its set
+  starts the stream at this position, which every position this run saves and reports follows from`.
   From then on `lazyview_applied_binlog_pos{file}` and the status row's
   `binlog_file`/`binlog_pos` name the new server's binlog, so a lag or progress alert comparing
   them with the new server's `SHOW BINARY LOG STATUS` stays correct across a promotion. The row's
-  `server_identity` changes to the new server only together with a position of the new server's
-  own — the identity is written second, never first, so a start between the two reads an adoption
-  again, which the set answers. A restart after the adopted start finds the saved position in the
-  new server's coordinates and resumes by the set again; the run never streams from the old
-  server's file and position.
+  `server_identity` and position are separate writes, not an atomic pair. On the current successful
+  adoption path, the identity is saved before the forced position save; that ordering is an open
+  implementation issue, so do not rely on the intended “identity second, never first” invariant.
+  A restart after the adopted start finds the saved position in the new server's coordinates and
+  resumes by the set again; the run never streams from the old server's file and position.
 * The same holds when the server behind the source endpoint changes while lazyview runs, with no
   restart in between (a VIP or DNS failover, RDS Multi-AZ, a proxy that moved its backend). A
   binlog position means something only in the binlog it names, so every binlog connection first
@@ -985,7 +1023,9 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
   started again.
 
   The exact line (one `WARN`, the process's last words) is
-  `{sw}: the run ended before reading anything from it, and the next start resumes there by the saved GTID set or refuses when that set cannot prove the server holds what the views consumed (exit code 3: restart lazyview)`; `sw` is the `ServerChanged` text above.
+  `{sw}: the run ended before reading anything from it, and the next start resumes there by the saved
+  GTID set or refuses when that set cannot prove the server holds what the views consumed (exit code
+  3: restart lazyview)`; `sw` is the `ServerChanged` text above.
 
   MariaDB: the server change is detected and ends the run the same way, but a resume on a
   promoted MariaDB node is not proven yet: issue #568 (open) — the promoted node's own bootstrap
@@ -1000,27 +1040,44 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
 * At startup every definition is planned again, views in error included: a view stays in
   `error` only if it still fails (with a fresh `last_error` and `updated_at`), and the state rows
   of definitions deleted while lazyview was stopped are removed.
-* If the saved binlog file has been purged in the meantime, lazyview fails with `saved binlog position {start} is no longer available on the server`, and before it exits every view's state row says so
-  (`state = 'error'`, `last_error` starting with `stale: lazyview stopped:`), since the views no
-  longer follow the source. Other reasons the position cannot be read (a position saved on
-  another server, a replication error while the file still exists) stop lazyview too but leave
-  the state rows as they are: once the cause is fixed, the next start resumes. Set
+* If the saved binlog file has been purged in the meantime, lazyview fails with
+  `saved binlog position {start} is no longer available on the server`, and before it exits every
+  view's state row says so (`state = 'error'`, `last_error` starting with `stale: lazyview stopped:`),
+  since the views no
+  longer follow the source. For MySQL-family sources, other reasons the position cannot be read (a
+  position saved on another server, a replication error while the file still exists) stop lazyview
+  too but leave the state rows as they are: once the cause is fixed, the next start resumes. Set
   `LAZYVIEW_ON_MISSING_BINLOG=rebuild` (or start once with `LAZYVIEW_START_MODE=rebuild`) to
   rebuild instead; the rebuild clears it. Keep binlogs long enough
   ([server setup](server-setup.md#requirements)).
 * **Development only — PostgreSQL source resume.** PostgreSQL source support is in development and
-  is not a user-facing deployment option; a normal build refuses a `postgres://` source DSN at
-  startup. In the development path, the saved cursor carries its LSN plus
-  `[g=system_identifier:database:timeline=N]`. Before `START_REPLICATION`, the stream checks the
-  cluster and timeline with `IDENTIFY_SYSTEM` / `TIMELINE_HISTORY` and checks the replication slot
-  with `admission` ([`src/pgsrc/stream.rs`](../src/pgsrc/stream.rs),
-  [`src/pgsrc/resume.rs`](../src/pgsrc/resume.rs), [`src/pgsrc/slot.rs`](../src/pgsrc/slot.rs)).
-  Another cluster, or a position past the fork named by the timeline history, stops; the same
-  cluster and timeline, or a position at or before that fork, goes on. A gate refusal stops before
-  streaming and never triggers an automatic rebuild. Recovery is an explicit operator rebuild after
-  fixing the slot or topology. `LAZYVIEW_ON_MISSING_BINLOG=rebuild` is refused for a PostgreSQL
-  source, while an explicit `LAZYVIEW_START_MODE=rebuild` remains the operator's choice
-  ([`check_missing_binlog`](../src/config.rs)).
+  is not a user-facing deployment option; a release build refuses both `postgres://` and
+  `postgresql://` source DSNs at startup. In the development path, a saved cursor carries its LSN
+  and, when available, `[g=system_identifier:database:timeline=N]`. On a saved-cursor resume, before
+  `START_REPLICATION`, the stream checks the cluster with `IDENTIFY_SYSTEM`, requests
+  `TIMELINE_HISTORY` when the timeline is above 1, and checks the replication slot with `admission`
+  ([`src/pgsrc/stream.rs`](../src/pgsrc/stream.rs), [`src/pgsrc/resume.rs`](../src/pgsrc/resume.rs),
+  [`src/pgsrc/slot.rs`](../src/pgsrc/slot.rs)). A cursor with no saved timeline goes directly from
+  the cluster check to the slot check. `ResumeFrom::FirstStream` has no saved identity to check and
+  may create or reuse a slot; it still refuses a slot the server marks lost. Another cluster, an
+  unproven cursor identity, or a position past the fork named by the timeline history stops; the
+  same cluster and a covered timeline, or a position at or before that fork, goes on to the slot
+  check. A gate refusal stops before streaming and does not itself trigger an automatic rebuild.
+  The refusal distinguishes identity/timeline problems from a lost/gone slot and from a slot ahead
+  of the cursor or without a readable flush position. The slot gate also stops for an invalidated or
+  dropped slot (`wal_removed`, `rows_removed`, `wal_level_insufficient`, or `idle_timeout` on 18+),
+  and a saved-cursor resume never creates, advances or drops that slot. For a lost/gone slot, fix the
+  server-side cause (the server log names it; `max_slot_wal_keep_size` is usual, with
+  `max_replication_slots` and `wal_level` the other checks), recreate the slot, and start ONCE with
+  `LAZYVIEW_START_MODE=rebuild`; PostgreSQL cannot move a slot back to the saved position. For an
+  ahead/no-flush slot, the operator must judge the skipped or unknown range and rebuild if it cannot
+  be resumed. In every case, fix the reported cause and resume only when the saved cursor is valid;
+  otherwise start ONCE with `LAZYVIEW_START_MODE=rebuild` (the gate never chooses that rebuild
+  itself). `LAZYVIEW_ON_MISSING_BINLOG=rebuild` is refused for a PostgreSQL source, while an explicit
+  `LAZYVIEW_START_MODE=rebuild` remains the operator's choice
+  ([`check_missing_binlog`](../src/config.rs)). Startup lost/gone handling is intended to mark the
+  affected state rows stale; the current startup/reconnect wiring discrepancies are open code issues,
+  not a supported state-row recovery contract.
 
 ## Duplicate instances and hot standby
 
@@ -1077,8 +1134,10 @@ healthy target is never reported down because this instance lost its lock. Once 
 confirmed again, the owed keys are caught up as usual.
 
 Every takeover increments `_lazyview_status.epoch`, and every position write checks it. An
-instance that lost the lock without noticing stops at its next flush with the `another lazyview
-instance took over` warning.
+instance that lost the lock without noticing stops at its next position save with a fatal error
+whose chain contains `another lazyview instance took over (epoch {cur}, ours {epoch}); stopping`
+(the pair-save form uses `{cur:?}`). A disconnected rejoin instead reports
+`another lazyview instance took over while disconnected (epoch {got}, ours {ours}); stopping`.
 
 A single instance with a restart policy is enough for most setups. A standby only shortens the gap
 after a failure. Do not run instances with *different* `LAZYVIEW_INSTANCE_ID`s against the same
@@ -1116,30 +1175,35 @@ position for the views of its own instance.
 | `server {version} does not meet {}'s binlog requirements:` | each listed item says what to change; see [server setup](server-setup.md) |
 | `access denied for user '{user}': check LAZYVIEW_USER / LAZYVIEW_PASSWORD (or the DSN) and that the user may connect from this host` | wrong credentials, or the user may not connect from this host |
 | `the lazyview database user lacks privileges; as an admin run:` | run the printed `GRANT`s |
-| `registering as a replica was refused` | `GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO <user>` |
+| `registering as a replica was refused: the account needs the REPLICATION SLAVE privilege (GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO <user>)` | `GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO <user>` |
 | `` database `{schema}` does not exist; create it first: CREATE DATABASE `{schema}` `` | create the database, or fix `LAZYVIEW_DATABASE` |
-| `TLS to {what} at {endpoint} failed` | set `LAZYVIEW_TLS_CA` to the server's CA bundle, or use `LAZYVIEW_TLS=required`; see [TLS](configuration.md#tls) |
-| `TLS CA file` (exit 1) | the path in `LAZYVIEW_TLS_CA` does not exist in the container (mount it) |
+| `TLS to {what} at {endpoint} failed; for a private/managed CA set LAZYVIEW_TLS_CA=/path/to/ca.pem (the certificate must name this host), or LAZYVIEW_TLS=required to encrypt without verifying it` | set `LAZYVIEW_TLS_CA` to the server's CA bundle, or use `LAZYVIEW_TLS=required`; see [TLS](configuration.md#tls) |
+| `` TLS CA file `{c}` not found ({}TLS_CA / tls_ca DSN parameter) `` (exit 1) | the path in `LAZYVIEW_TLS_CA` does not exist in the container (mount it) |
 | `saved binlog position {start} is no longer available on the server` (also in `last_error` of every view) | binlogs were purged while lazyview was down; see [restart and resume](#restart-and-resume) |
 | `the saved GTID set {text:?} leaves no transaction to resume after`, `the saved GTID set names a source id that is not a uuid: {sid:?}` | the saved set is unusable, and lazyview refused to ask the server rather than silently restart the stream from its oldest binlog; start once with `LAZYVIEW_START_MODE=rebuild` to begin fresh, or report the row of `_lazyview_status` |
 | `the server no longer has the binlogs the saved GTID set needs ({why}): the stream goes on from the saved file position, and the set is read from the server again` (warning) | nothing to do: the saved file position is a resume point of its own on the server that wrote it, so the stream continues from it and the set is read from that server again (the line names both the set it left and the position it kept). If it comes back at every start, the source removes binlogs faster than lazyview is ever stopped — compare the line's position with `SHOW BINARY LOGS` and see [restart and resume](#restart-and-resume) |
-| `another replica connected with the same server_id {server_id}` | give every lazyview instance and every real replica a unique `LAZYVIEW_SERVER_ID` |
+| `another replica connected with the same server_id {server_id} and the server dropped this stream (at {at}); give every {} instance and every real replica a unique server_id ({}SERVER_ID)` | give every lazyview instance and every real replica a unique `LAZYVIEW_SERVER_ID` |
 | `Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume and rebuilds all views. Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);` (warning) | set the retention long enough for the planned outage |
-| a view in `error`: ``name `{}` already used by row #{owner_id}`` | the view name of its `CREATE VIEW` statement belongs to row N; rename one of the two views |
-| `another definition already materializes` | two rows define the same view; remove one |
-| `refusing to replace existing` | a table with that name exists; rename or drop it, or pick another view name |
-| ``table `{}`.`{}` does not exist`` | create the table; the view is retried when it appears |
-| `unknown target` | configure `LAZYVIEW_TARGET_<NAME>_*`, or fix `_lazyview.targets` |
-| `chained views need the upstream view` | add `source` to the upstream view's `targets` |
-| `view calls stored function` | stored and loadable functions are not supported; inline the logic |
+| a view in `error`: `` name `{}` already used by row #{owner_id}: rename this view, or remove the other definition with DELETE FROM {} WHERE id = {owner_id} `` | the view name of its `CREATE VIEW` statement belongs to row N; rename one of the two views |
+| `` another definition already materializes `{}` `` | two rows define the same view; remove one |
+| `` refusing to replace existing {} `{ts}`.`{name}` on target {t} that lazyview does not manage `` | a table with that name exists; rename or drop it, or pick another view name |
+| `` table `{}`.`{}` does not exist `` | create the table; the view is retried when it appears |
+| `` unknown target `{t}` (configure LAZYVIEW_TARGETS / LAZYVIEW_TARGET_<NAME>_DSN) `` | configure `LAZYVIEW_TARGET_<NAME>_*`, or fix `_lazyview.targets` |
+| `` view reads `{}`, which is materialized only on other instances; chained views need the upstream view on target `source` `` | add `source` to the upstream view's `targets` |
+| `` view calls stored function `{f}`: the tables it reads are invisible to lazyview, so the view could not be kept correct `` | stored and loadable functions are not supported; inline the logic |
 | a view is `full` but should be incremental | `detail` names the construct; see [views](views.md#what-makes-a-view-full). `SELECT name, detail FROM _lazyview_overview WHERE mode = 'full' AND state <> 'error'` lists them (a view in `error` keeps the mode of its plan) |
 | a view is on the `viewplan` route (it is refreshed through the view plan, not by per-table keys) | `access` in `_lazyview_overview` names the occurrence (or cascade) and why; the plan log prints the same text at build time (`RUST_LOG=info`, the default) |
 | a full-mode view lags | it is rebuilt at most once per `LAZYVIEW_FULL_REFRESH_MS`; lower it, or make the view incremental |
-| `the rows the unresolved XA transactions keep are at their budget; this transaction's rows of the table are not kept, so every view that reads it takes one whole-view refresh at the commit (never a rebuild)` (one line per transaction and table) | no action: that is the XA byte bound working. The rows are simply not kept, every view that reads such a table takes one whole-view refresh at the commit (never a rebuild), and the binlog reader keeps running. `lazyview_xa_rows_dropped_total` and `lazyview_xa_txn_shed_total` say how much it gave up; more memory (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold follows) is the lever ([XA transactions](views.md#xa-transactions), [metrics](#metrics)) |
+| `the rows the unresolved XA transactions keep are at their budget; this transaction's rows of the table are not kept, so every view that reads it takes one whole-view refresh at the commit (never a rebuild)` (one line per transaction and table) | no action: that is the XA byte bound working, and the binlog reader keeps running. The warning is verbatim but overbroad: a live view takes a whole-view refresh, while a building version can be marked for rebuild and rows dropped for tables no view read can also cause a rebuild. `lazyview_xa_rows_dropped_total` and `lazyview_xa_txn_shed_total` say how much it gave up; more memory (`LAZYVIEW_MEMORY_BUDGET_BYTES`, which the hold follows) is the lever ([XA transactions](views.md#xa-transactions), [metrics](#metrics)) |
 | `the whole-view read this view owes does not fit the bytes the XA hold is bounded by, so it did not start: the view keeps its whole-view debt and asks again after the backoff; the rows it will read stay in the source meanwhile, and the saved position keeps waiting for them` | no action either: the view keeps its whole-view debt and asks again after the backoff the line names. If the line's `reason` is `whole_pool_permits`, the read pools are why the read is whole at all — raise `LAZYVIEW_MAX_SOURCE_CONCURRENCY` / `LAZYVIEW_MAX_TARGET_CONCURRENCY` so its units can be swept in chunks ([metrics](#metrics)) |
 | `XA transaction prepared over {XA_PIN_MAX:?} ago is still unresolved; the saved position no longer waits for it (if it commits after a restart, every view is rebuilt)` | a two-phase coordinator that died between `XA PREPARE` and `XA COMMIT`. Nothing at the engine needs a hand — the memory is bounded and the views are repaired — but find the session that left it prepared: while the position waited, a restart re-reads the transaction, and once it stops waiting, a commit that lands after a restart rebuilds every view ([XA transactions](views.md#xa-transactions)) |
 | the container is `unhealthy` with `LAZYVIEW_HEALTH_ADDR=off` | run it with `--no-healthcheck` |
 | `/readyz` stays 503 on an otherwise fine instance | `curl 'localhost:8080/readyz?verbose'` names the failing check |
+
+The RDS/Aurora warning above is quoted verbatim. Its “rebuilds all views” wording is not the default
+recovery behavior: `LAZYVIEW_ON_MISSING_BINLOG` defaults to `fail`, which stops; a rebuild requires
+the explicit `rebuild` setting or `LAZYVIEW_START_MODE=rebuild`. The warning's automatic-rebuild
+claim is an open code wording issue.
 
 ## Upgrading
 
