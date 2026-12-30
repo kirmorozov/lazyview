@@ -504,7 +504,7 @@ mod tests {
         assert_eq!(
             got,
             "SELECT CASE WHEN _lv_read.c1 IS NULL THEN NULL ELSE pg_catalog.format('%s', \
-             _lv_read.c1) END AS id, CASE WHEN _lv_read.c2 IS NULL THEN NULL ELSE \
+             _lv_read.c1) END AS \"id\", CASE WHEN _lv_read.c2 IS NULL THEN NULL ELSE \
              pg_catalog.format('%s', _lv_read.c2) END AS \"Name\" FROM (SELECT id, \"Name\" FROM \
              t WHERE id = $1) AS _lv_read(c1, c2)"
         );

@@ -16,8 +16,8 @@
 //!   NULL part, a two-hop aggregate and a unit of a generated column converge through partner
 //!   updates, key moves, NULL keys and deletes.
 //! - `refresh_sweep_and_catchup_match_oracle`: incremental refreshes, a whole-view refresh after a
-//!   `TRUNCATE` swept in chunks (units that vanished deleted), and a held build's catch-up — with no
-//!   rebuild after the first wave and no whole-view read.
+//!   `TRUNCATE` swept in chunks of at most a chunk's rows (units that vanished deleted), and a held
+//!   build's catch-up — with no rebuild after the first wave and no read of the whole view at once.
 //! - `restart_preserves_units`: a crash mid-stream and a stop, with writes while the engine is
 //!   down, lose and duplicate no unit, and the restart builds nothing.
 //! - `parameter_and_row_codec`: integer, numeric, float, boolean, text, `character(n)`, jsonb,
@@ -45,6 +45,7 @@ const HOLD_MS: u64 = 4000;
 /// The unit keys one refresh chunk binds (`LAZYVIEW_QUERY_CHUNK`): small, so a sweep of a few dozen
 /// units is many chunks.
 const CHUNK: &str = "4";
+const CHUNK_KEYS: u64 = 4;
 
 // ---------------------------------------------------------------------------------------------
 // write_behind_the_snapshot_arrives_once
@@ -345,14 +346,11 @@ async fn refresh_sweep_and_catchup(src: &SrcDb, my_dsn: &str) -> Result<()> {
         // 2. A whole-view refresh: TRUNCATE leaves every unit of every view owed at once, the sweep
         //    walks the source's units in chunks of `CHUNK` keys, and the units the source no longer
         //    has are deleted by the pass over the targets' own units.
-        let before: BTreeMap<&str, (u64, u64, u64)> = SWEEP_VIEWS
+        let before: BTreeMap<&str, (u64, u64)> = SWEEP_VIEWS
             .iter()
             .map(|(v, ..)| {
                 let st = stats(&eng, src, v)?;
-                Ok((
-                    *v,
-                    (st.whole_view_sweeps, st.sweep_chunks, st.whole_view_reads),
-                ))
+                Ok((*v, (st.whole_view_sweeps, st.sweep_chunks)))
             })
             .collect::<Result<_>>()?;
         src.exec(&[
@@ -362,18 +360,24 @@ async fn refresh_sweep_and_catchup(src: &SrcDb, my_dsn: &str) -> Result<()> {
         .await?;
         all_same(&mut eng, src, SWEEP_VIEWS).await?;
         for (v, ..) in SWEEP_VIEWS {
-            let st = stats(&eng, src, v)?;
-            let (sweeps, chunks, reads) = before[v];
-            if st.whole_view_sweeps <= sweeps || st.sweep_chunks < chunks + 2 {
+            let (sweeps, chunks) = before[v];
+            // The sweep reports itself in `/stats` when its run ends, which can be just after the
+            // rows it wrote are visible: wait for the report, bounded.
+            let st = wait_stats(&mut eng, src, v, |st| st.whole_view_sweeps > sweeps).await?;
+            if st.sweep_chunks < chunks + 2 {
                 bail!(
-                    "{v}: the TRUNCATE was refreshed with {} sweep(s) in {} chunk(s); a sweep in \
-                     chunks of {CHUNK} keys was expected",
-                    st.whole_view_sweeps - sweeps,
+                    "{v}: the TRUNCATE was swept in {} chunk(s); chunks of {CHUNK} keys were \
+                     expected",
                     st.sweep_chunks - chunks
                 );
             }
-            if st.whole_view_reads != reads {
-                bail!("{v}: a whole-view read ran where the sweep reads in chunks");
+            // Bounded: every unit of these views is one row, so no chunk held more rows than the
+            // chunk has keys — never the view.
+            if st.sweep_max_chunk_rows > CHUNK_KEYS {
+                bail!(
+                    "{v}: a chunk of the sweep held {} rows; at most {CHUNK_KEYS} (one per key)",
+                    st.sweep_max_chunk_rows
+                );
             }
         }
         // 3. Incremental again after the sweep.
@@ -505,25 +509,28 @@ fn pgsrc_engine_reads_parameter_and_row_codec() {
 /// The codec leg's views: every type as a row cell (`v_typed`), and the types that can be a unit
 /// key as the parts of two composite units, so each is bound as a filter parameter and read back as
 /// a unit. The oracle states each value in the form the target keeps it in: a boolean as the 1 / 0
-/// of its `smallint`, a time as its canonical `HH:MM:SS.uuuuuu` text (D1).
+/// of its `smallint`, a `character(n)` with its padding (the text the stream prints, which a cast to
+/// `text` would trim), a time as the target's TIME text (D1: hours unpadded, six fraction digits).
 const CODEC_VIEWS: &[(&str, &str, &str, &str)] = &[
     (
         "v_typed",
         "SELECT id, b, i8, n, f, t, c4, j, raw, d, ts, tz, tm, u FROM typed",
-        "SELECT id, b::int, i8, n, f, t, c4, j, raw, d, ts, tz, \
-         to_char(tm, 'HH24:MI:SS.US'), u FROM typed",
+        "SELECT id, b::int, i8, n, f, t, \
+         CASE WHEN c4 IS NULL THEN NULL ELSE format('%s', c4) END, j, raw, d, ts, tz, \
+         to_char(tm, 'FMHH24:MI:SS.US'), u FROM typed",
         "id, b, i8, n, f, t, c4, j, raw, d, ts, tz, tm, u",
     ),
     (
         "v_keys_a",
         "SELECT b, t, c4, raw, COUNT(*) AS n FROM typed GROUP BY b, t, c4, raw",
-        "SELECT b::int, t, c4, raw, COUNT(*) FROM typed GROUP BY b, t, c4, raw",
+        "SELECT b::int, t, CASE WHEN c4 IS NULL THEN NULL ELSE format('%s', c4) END, raw, \
+         COUNT(*) FROM typed GROUP BY b, t, c4, raw",
         "b, t, c4, raw, n",
     ),
     (
         "v_keys_b",
         "SELECT d, ts, tm, u, j, i8, COUNT(*) AS n FROM typed GROUP BY d, ts, tm, u, j, i8",
-        "SELECT d, ts, to_char(tm, 'HH24:MI:SS.US'), u, j, i8, COUNT(*) FROM typed \
+        "SELECT d, ts, to_char(tm, 'FMHH24:MI:SS.US'), u, j, i8, COUNT(*) FROM typed \
          GROUP BY d, ts, tm, u, j, i8",
         "d, ts, tm, u, j, i8, n",
     ),
@@ -611,6 +618,26 @@ fn reads_env(src: &SrcDb, meta: &MyMeta, extra: &[(&str, &str)]) -> BTreeMap<Str
 fn stats(eng: &common::Engine, src: &SrcDb, view: &str) -> Result<common::ViewStats> {
     eng.view_stats_in(&src.name, view)
         .with_context(|| format!("view `{view}` is not listed in /stats"))
+}
+
+/// Waits (bounded) until the view's `/stats` satisfies `ok`, and answers them.
+async fn wait_stats(
+    eng: &mut common::Engine,
+    src: &SrcDb,
+    view: &str,
+    ok: impl Fn(&common::ViewStats) -> bool,
+) -> Result<common::ViewStats> {
+    let ok = &ok;
+    common::wait_until(&format!("{view}'s /stats"), BOUND, || {
+        let alive = eng.check_alive();
+        let st = eng.view_stats_in(&src.name, view);
+        async move {
+            alive?;
+            Ok(st.as_ref().is_some_and(ok))
+        }
+    })
+    .await?;
+    stats(eng, src, view)
 }
 
 /// Waits until every view of `views` holds its oracle's rows.

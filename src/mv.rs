@@ -4502,8 +4502,9 @@ mod tests {
     }
 
     /// E3a: a PostgreSQL plan's layout reads no epoch (its `timestamptz` is exact text in a UTC
-    /// session), and its build read is the plan's own whole-rows statement, cast to text by
-    /// position under the layout's names — no epoch, no requote, nothing MySQL's.
+    /// session), and its build read is the plan's own whole-rows statement, read by position as
+    /// each column's output text (E3b, `crate::pgsrc::read::text_read`) under the layout's names —
+    /// no epoch, no requote, nothing MySQL's.
     #[test]
     fn a_postgres_layout_reads_no_epoch_and_its_build_read_wraps_the_plan() {
         let p = ev_plan_pg("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) FROM ev GROUP BY g");
@@ -4517,11 +4518,19 @@ mod tests {
         let rows = l.source_sql(None);
         assert!(!rows.contains("EXTRACT") && !rows.contains('`'), "{rows}");
         let read = crate::pgsrc::build::build_read_sql(&l, &p).unwrap();
+        let item = |c: &str, label: &str| {
+            format!(
+                "CASE WHEN _lv_read.{c} IS NULL THEN NULL ELSE pg_catalog.format('%s', \
+                 _lv_read.{c}) END AS \"{label}\""
+            )
+        };
         assert_eq!(
             read,
             format!(
-                "SELECT _lv_read.c1::text AS \"g\", _lv_read.c2::text AS \"mx\", \
-                 _lv_read.c3::text AS \"count\" FROM ({rows}) AS _lv_read(c1, c2, c3)"
+                "SELECT {}, {}, {} FROM ({rows}) AS _lv_read(c1, c2, c3)",
+                item("c1", "g"),
+                item("c2", "mx"),
+                item("c3", "count")
             )
         );
         // A plan of the other family is not this source's to read.
