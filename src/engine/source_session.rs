@@ -507,7 +507,9 @@ impl RoleConn<SourceConnection> {
         ) -> Result<Vanished>
     );
     role_operation!(probe(schema: &str, plan: &ViewPlan) -> Result<Layout>);
-    role_operation!(pg_preflight_server(publication: &str) -> Result<crate::pgsrc::preflight::Report>);
+    role_operation!(
+        pg_preflight_server(publication: &str) -> Result<crate::pgsrc::preflight::Report>
+    );
     role_operation!(
         pg_preflight_view(
             publication: &str,

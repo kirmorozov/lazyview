@@ -1611,7 +1611,8 @@ impl Engine {
             connect_timeout: cfg.connect_timeout,
             status_interval: cfg.status_interval,
         };
-        let first = super::build::FirstBuild::export(cfg.dsn, &slot, cfg.publication, &options).await?;
+        let first =
+            super::build::FirstBuild::export(cfg.dsn, &slot, cfg.publication, &options).await?;
         info!(
             slot = %slot,
             consistent_point = %crate::pgsrc::slot::cursor_text(first.snapshot.consistent_point),
@@ -5875,8 +5876,8 @@ pub(super) mod tests {
 mod live {
     use super::*;
     use crate::analyze::parse_definition_in;
-    use crate::dialect::Family;
     use crate::catalog::TableInfo;
+    use crate::dialect::Family;
     use crate::engine::slots::tests::{next, pos, slot};
     use crate::engine::*;
     use crate::livetest::{servers, Db, Server};
@@ -5951,7 +5952,7 @@ mod live {
             Family::Postgres,
             &format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"),
         )
-            .expect("the leg's view definition");
+        .expect("the leg's view definition");
         let plan = Arc::new(crate::analyzer::plan(&def, &s, &cat).expect("the leg's plan"));
         assert_eq!(
             plan.tables,
@@ -6280,7 +6281,7 @@ mod live {
             Family::Postgres,
             &format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"),
         )
-            .expect("the leg's second definition");
+        .expect("the leg's second definition");
         let plan = crate::analyzer::plan(&def, &s, &cat).expect("the leg's second plan");
         assert_eq!(plan.tables, vec![(s, tbl.to_string())]);
         db.cleanup().await;

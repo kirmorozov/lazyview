@@ -93,7 +93,9 @@ async fn first_snapshot_converges(src: &SrcDb, my_dsn: &str) -> Result<()> {
         if src.slot_count().await? != 1 {
             bail!("the source holds no single slot `{}`", src.slot);
         }
-        let admitted = eng.wait_log_line("PostgreSQL stream admitted", BOUND).await?;
+        let admitted = eng
+            .wait_log_line("PostgreSQL stream admitted", BOUND)
+            .await?;
         if field(&admitted, "start=")?.split('[').next() != Some(point.as_str()) {
             bail!("the stream was admitted at `{admitted}`, the snapshot's point is {point}");
         }
@@ -200,7 +202,12 @@ async fn preflight_is_per_view(src: &SrcDb, my_dsn: &str) -> Result<()> {
         let logs = logs_dir(src)?;
         let mut eng = spawn(&env, &logs, 0)?;
         let why = meta.wait_state(&mut eng, "v_refused", "error").await?;
-        for words in ["REPLICA IDENTITY FULL", "ALTER TABLE", "plain_ident", "v_refused"] {
+        for words in [
+            "REPLICA IDENTITY FULL",
+            "ALTER TABLE",
+            "plain_ident",
+            "v_refused",
+        ] {
             if !why.contains(words) {
                 bail!("v_refused's error does not name {words:?}: {why}");
             }
@@ -267,7 +274,11 @@ async fn missing_saved_cursor_stops(src: &SrcDb, my_dsn: &str) -> Result<()> {
         let Some(death) = eng.wait_death(BOUND).await else {
             bail!("the engine started on views that applied changes with no saved cursor");
         };
-        for words in ["holds no saved cursor", "LAZYVIEW_START_MODE=rebuild", &src.slot] {
+        for words in [
+            "holds no saved cursor",
+            "LAZYVIEW_START_MODE=rebuild",
+            &src.slot,
+        ] {
             if !death.contains(words) {
                 bail!("the stop does not name {words:?}: {death}");
             }
@@ -311,12 +322,8 @@ async fn pg_meta_round_trip(src: &SrcDb, source: &Source) -> Result<()> {
         meta.wait_ready(&mut eng, "v_items").await?;
         let exported = eng.wait_log_line(EXPORTED, BOUND).await?;
         let point = parse_cursor(&field(&exported, "consistent_point=")?)?;
-        src.same_rows(
-            "SELECT id, v FROM items ORDER BY id",
-            "v_items",
-            "id, v",
-        )
-        .await?;
+        src.same_rows("SELECT id, v FROM items ORDER BY id", "v_items", "id, v")
+            .await?;
         let saved = meta.saved_cursor(&src.instance).await?;
         if !saved.contains("[g=") || lsn_of(&saved)? < point {
             bail!("the PostgreSQL store saved `{saved}`, the snapshot's point is {point}");
@@ -460,7 +467,10 @@ impl SrcDb {
             ))
             .await?;
         if want.is_empty() || got != want {
-            bail!("[{}] {view} holds {got:?}, the source answers {want:?}", self.flavor);
+            bail!(
+                "[{}] {view} holds {got:?}, the source answers {want:?}",
+                self.flavor
+            );
         }
         Ok(())
     }
@@ -585,7 +595,10 @@ impl MyMeta {
     async fn define(&self, definition: &str) -> Result<()> {
         let mut c = mysql_async::Conn::from_url(self.dsn.as_str()).await?;
         c.exec_drop(
-            format!("INSERT INTO `{}`.`_lazyview` (definition) VALUES (?)", self.defs),
+            format!(
+                "INSERT INTO `{}`.`_lazyview` (definition) VALUES (?)",
+                self.defs
+            ),
             (definition,),
         )
         .await?;
@@ -593,12 +606,7 @@ impl MyMeta {
     }
 
     /// Waits for `view`'s state on target `source` to read `want`; answers its `last_error`.
-    async fn wait_state(
-        &self,
-        eng: &mut common::Engine,
-        view: &str,
-        want: &str,
-    ) -> Result<String> {
+    async fn wait_state(&self, eng: &mut common::Engine, view: &str, want: &str) -> Result<String> {
         let sql = format!(
             "SELECT state, last_error FROM `{}`.`_lazyview_state` \
              WHERE name = ? AND target = 'source'",
@@ -638,8 +646,14 @@ impl MyMeta {
     }
 
     async fn drop(mut self) {
-        let _ = self.my.query_drop(format!("DROP DATABASE `{}`", self.defs)).await;
-        let _ = self.my.query_drop(format!("DROP DATABASE `{}`", self.schema)).await;
+        let _ = self
+            .my
+            .query_drop(format!("DROP DATABASE `{}`", self.defs))
+            .await;
+        let _ = self
+            .my
+            .query_drop(format!("DROP DATABASE `{}`", self.schema))
+            .await;
     }
 }
 
@@ -678,7 +692,10 @@ impl PgMeta {
     async fn define(&self, definition: &str) -> Result<()> {
         self.client
             .execute(
-                &format!("INSERT INTO {}._lazyview (definition) VALUES ($1)", qid(&self.defs)),
+                &format!(
+                    "INSERT INTO {}._lazyview (definition) VALUES ($1)",
+                    qid(&self.defs)
+                ),
                 &[&definition],
             )
             .await?;

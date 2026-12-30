@@ -594,9 +594,9 @@ pub async fn probe_pg(client: &tokio_postgres::Client, plan: &ViewPlan) -> Resul
     );
     let mut cols = Vec::with_capacity(columns.len());
     for (at, (c, row)) in columns.iter().zip(&printed).enumerate() {
-        let pg_type: Option<String> = row.try_get(0).with_context(|| {
-            format!("the type of column `{}` (format_type: text)", c.name())
-        })?;
+        let pg_type: Option<String> = row
+            .try_get(0)
+            .with_context(|| format!("the type of column `{}` (format_type: text)", c.name()))?;
         let pg_type = pg_type.with_context(|| {
             format!(
                 "view `{}`: the server names no type for column `{}` (oid {})",
@@ -4503,7 +4503,10 @@ mod tests {
         let my = ev_plan("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM ev GROUP BY g");
         let lm = layout_from(
             &my,
-            vec![col("g", "int", "int", None), col("n", "bigint", "bigint", None)],
+            vec![
+                col("g", "int", "int", None),
+                col("n", "bigint", "bigint", None),
+            ],
         )
         .unwrap();
         let e = crate::pgsrc::build::build_read_sql(&lm, &my).unwrap_err();

@@ -130,7 +130,12 @@ pub(crate) fn not_null_at(v: &ViewPlan, hidden: &[usize], at: usize) -> bool {
 /// The one FROM alias column `e` names (`alias.col`, `schema.alias.col`, or a bare `col` exactly one
 /// alias has), as (alias, column) positions. Semi-join tables are not FROM aliases.
 fn column_ref(v: &ViewPlan, e: &Expr) -> Option<(usize, usize)> {
-    let from = || v.aliases.iter().enumerate().filter(|(_, a)| a.semi.is_none());
+    let from = || {
+        v.aliases
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.semi.is_none())
+    };
     let mut found = match e {
         Expr::Nested(inner) => return column_ref(v, inner),
         Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {

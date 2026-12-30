@@ -810,12 +810,18 @@ mod tests {
                 .expect("an expression");
             value_kind(&e, &t, family)
         };
-        assert_eq!(kind("string_agg(label, ',')", Family::Postgres), ValueKind::Str);
+        assert_eq!(
+            kind("string_agg(label, ',')", Family::Postgres),
+            ValueKind::Str
+        );
         assert_eq!(
             kind("string_agg(blob, '\\x2c'::bytea)", Family::Postgres),
             ValueKind::Unknown,
             "the bytea overload is bytea, not text"
         );
-        assert_eq!(kind("to_char(label, 'x')", Family::Postgres), ValueKind::Str);
+        assert_eq!(
+            kind("to_char(label, 'x')", Family::Postgres),
+            ValueKind::Str
+        );
     }
 }
