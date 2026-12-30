@@ -1569,12 +1569,7 @@ impl std::fmt::Display for HoldCrossings {
 /// behind too) and healed before it is read the same way, and its crossing counts as one before the
 /// outage's hold. A later tick is recognised by the blocked target's `held_at=Map` line: a tick lists
 /// each (view, target) of the map once, before any other family (`lag_holders_of`).
-fn hold_crossings(
-    path: &Path,
-    from: u64,
-    view: &str,
-    targets: &[String],
-) -> Result<HoldCrossings> {
+fn hold_crossings(path: &Path, from: u64, view: &str, targets: &[String]) -> Result<HoldCrossings> {
     use std::io::{BufRead, Seek, SeekFrom};
 
     let mut file =
@@ -2130,10 +2125,18 @@ mod tests {
             ],
         );
         assert_eq!(
-            (ci.before_hold, ci.at_hold, ci.during_hold, ci.named.as_deref()),
+            (
+                ci.before_hold,
+                ci.at_hold,
+                ci.during_hold,
+                ci.named.as_deref()
+            ),
             (0, 1, 0, Some("w_top_items"))
         );
-        assert_eq!((ci.max_held, ci.naming_blocked, ci.caught_up), (112, 0, true));
+        assert_eq!(
+            (ci.max_held, ci.naming_blocked, ci.caught_up),
+            (112, 0, true)
+        );
         assert_eq!(ci.problem(1), None, "{ci}");
         // The release shape expects no crossing naming it, and the whole window is read for that.
         assert_eq!(ci.problem(0), None);
@@ -2165,9 +2168,15 @@ mod tests {
                 caught_up(B),
             ],
         );
-        assert_eq!((healed.before_hold, healed.at_hold, healed.caught_up), (1, 0, true));
+        assert_eq!(
+            (healed.before_hold, healed.at_hold, healed.caught_up),
+            (1, 0, true)
+        );
         assert_eq!(healed.problem(1), None, "{healed}");
-        assert!(healed.problem(0).is_some(), "the release shape names a crossing for it");
+        assert!(
+            healed.problem(0).is_some(),
+            "the release shape names a crossing for it"
+        );
     }
 
     /// What the engine does not promise is red: a crossing reported again while the blocked target
@@ -2187,9 +2196,18 @@ mod tests {
             ],
         );
         assert_eq!(twice.during_hold, 1);
-        assert!(twice.problem(1).unwrap().contains("1 more time(s)"), "{twice}");
-        let silent = read_hold(&[], &[refused(B), holder(B, 48), holder(B, 64), caught_up(B)]);
-        assert!(silent.problem(1).unwrap().contains("never reported"), "{silent}");
+        assert!(
+            twice.problem(1).unwrap().contains("1 more time(s)"),
+            "{twice}"
+        );
+        let silent = read_hold(
+            &[],
+            &[refused(B), holder(B, 48), holder(B, 64), caught_up(B)],
+        );
+        assert!(
+            silent.problem(1).unwrap().contains("never reported"),
+            "{silent}"
+        );
         // Another target of the same view, or another view, is not the blocked target's hold.
         let unlisted = read_hold(
             &[],
@@ -2201,7 +2219,10 @@ mod tests {
                 caught_up(B),
             ],
         );
-        assert!(unlisted.problem(1).unwrap().contains("never listed"), "{unlisted}");
+        assert!(
+            unlisted.problem(1).unwrap().contains("never listed"),
+            "{unlisted}"
+        );
         // A final line without its newline is still being written: not a second crossing.
         let unended = read_hold(
             &[],
@@ -2213,7 +2234,10 @@ mod tests {
                 crossing(B).trim_end().to_string(),
             ],
         );
-        assert!(unended.problem(1).unwrap().contains("caught up"), "{unended}");
+        assert!(
+            unended.problem(1).unwrap().contains("caught up"),
+            "{unended}"
+        );
     }
 
     // The lines are the engine's own shape (`src/access.rs:776`), including the ", "-joined
