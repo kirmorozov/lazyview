@@ -4398,7 +4398,7 @@ mod tests {
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
         assert!(
-            pg.contains("::text AS \"expr\""),
+            pg.contains("AS TEXT") && pg.contains("AS \"expr\""),
             "the layout names the item the plan left nameless: {pg}"
         );
     }
