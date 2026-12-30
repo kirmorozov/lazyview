@@ -195,8 +195,8 @@ fn reg_json_unit_filters_match_json_equal_groups() {
 /// JSON by value in `(doc) <=> CAST(? AS JSON)` but by representation in a row-constructor IN
 /// of two or more tuples, so a key `{"a": 1.0}` in `((g), (doc)) IN ((?, CAST(? AS JSON)), ..)`
 /// missed the group's `{"a": 1}` row and the MV kept a stale row beside the new one. Drives
-/// `mv::apply` directly with the filters the engine uses (the planner runs a JSON value in a
-/// composite unit in full mode on MySQL, G5). MariaDB (JSON is LONGTEXT) runs the text path.
+/// `mv::apply_prepared` directly with the filters the engine uses (the planner runs a JSON value
+/// in a composite unit in full mode on MySQL, G5). MariaDB (JSON is LONGTEXT) runs the text path.
 #[test]
 fn reg_json_shared_composite_units_match_json_equal_rows() {
     scenario("reg_json_shared", |ctx| async move {
@@ -237,13 +237,13 @@ fn reg_json_shared_composite_units_match_json_equal_rows() {
             Arc::from(vec![Datum::Int(g), Datum::Bytes(doc.as_bytes().to_vec())])
         };
         let r = rows(&mut c, &l_gj, sel, &["g", "doc"], None).await?;
-        mv::apply(
+        mv::apply_prepared(
             &mut c,
             &db.name,
             &name_for(&db, "mv_gj"),
             &l_gj,
             None,
-            &r,
+            &mv::prepare(&l_gj, r),
             &w,
             &metrics,
             mv::Gate::OPEN,
@@ -278,13 +278,13 @@ fn reg_json_shared_composite_units_match_json_equal_rows() {
                 l_gj.unit_kinds(),
                 r.iter().map(|row| row.last().cloned()).collect::<Vec<_>>()
             ));
-            mv::apply(
+            mv::apply_prepared(
                 &mut c,
                 &db.name,
                 &name_for(&db, "mv_gj"),
                 &l_gj,
                 Some(&chunk),
-                &r,
+                &mv::prepare(&l_gj, r),
                 &w,
                 &metrics,
                 mv::Gate::OPEN,
