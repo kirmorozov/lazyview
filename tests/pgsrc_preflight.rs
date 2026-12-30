@@ -1151,3 +1151,65 @@ async fn pgsrc_preflight_probes_pass_and_refuse_on_a_real_server() {
         ledger.problems.join("\n"),
     );
 }
+
+/// `Planned::from_view` (clean AST B2) on the catalog a real server gives: a PostgreSQL view over the
+/// quoted mixed-case table `"MixedCase"` and one over its unquoted, folded twin `mixedcase` plan
+/// against the tables the source loader reads from `pg_catalog`, and the planned tables are the ones
+/// the identity probe finds, by the exact names the server keeps (`"MixedCase"` at `REPLICA IDENTITY
+/// FULL`, `mixedcase` at its default), each with the view's name and its plan's route fact.
+#[tokio::test]
+async fn pgsrc_preflight_plans_the_tables_a_view_names() {
+    const TEST: &str = "pgsrc_preflight_plans_the_tables_a_view_names";
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let db = pg::new_pg_db(&servers[0], "pfview").await.unwrap();
+    let client = db
+        .client()
+        .await
+        .expect("a connection to the source schema");
+    client
+        .batch_execute(
+            "CREATE TABLE \"MixedCase\" (\"Id\" integer PRIMARY KEY, \"Label\" text); \
+             ALTER TABLE \"MixedCase\" REPLICA IDENTITY FULL; \
+             CREATE TABLE mixedcase (id integer PRIMARY KEY, label text);",
+        )
+        .await
+        .expect("the two tables");
+    let mut cat = std::collections::HashMap::new();
+    for name in ["MixedCase", "mixedcase"] {
+        let t = lazyview::pgsrc::load_table(&client, &db.schema, name)
+            .await
+            .unwrap_or_else(|e| panic!("{TEST}: catalog of {name}: {e:#}"));
+        cat.insert((t.schema.clone(), t.name.clone()), std::sync::Arc::new(t));
+    }
+    for (def, table, identity) in [
+        (
+            "CREATE VIEW quoted AS SELECT \"Id\", \"Label\" FROM \"MixedCase\"",
+            "MixedCase",
+            "f",
+        ),
+        (
+            "CREATE VIEW folded AS SELECT ID, Label FROM MixedCase",
+            "mixedcase",
+            "d",
+        ),
+    ] {
+        let d = lazyview::analyze::parse_definition_in(lazyview::dialect::Family::Postgres, def)
+            .unwrap();
+        let plan = lazyview::analyzer::plan(&d, &db.schema, &cat)
+            .unwrap_or_else(|e| panic!("{TEST}: {def}: {e:#}"));
+        let planned = Planned::from_view(&plan, &cat).unwrap();
+        assert_eq!(planned.len(), 1, "{TEST}: {def}: {planned:?}");
+        let want = format!("\"{}\".\"{table}\"", db.schema);
+        assert_eq!(planned[0].qualified(), want, "{TEST}: {def}");
+        let probes = preflight::identity_probe(&client, &planned)
+            .await
+            .unwrap_or_else(|e| panic!("{TEST}: {def}: {e:#}"));
+        let got: Vec<_> = probes
+            .iter()
+            .map(|p| (p.relkind.as_deref(), p.relreplident.as_deref()))
+            .collect();
+        assert_eq!(got, vec![(Some("r"), Some(identity))], "{TEST}: {def}");
+    }
+}
