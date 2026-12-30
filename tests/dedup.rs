@@ -273,3 +273,90 @@ fn dedup_hop_cache_scale() {
         eng.stop().await
     });
 }
+
+/// A unit of an integer and a JSON document (`GROUP BY i.g, i.doc`) that `v` reaches only through
+/// the hop `v.item_id = i.id`. On MariaDB (JSON is LONGTEXT) the view is incremental: its changed
+/// units come from the hop answers (`UnitChunk::SharedKeys`) with the document's text as a key
+/// part, and a settled repeat change is served by them. On the MySQL family a JSON value in a
+/// composite unit is planned in full mode (G5). Every step, including moves between spellings of
+/// one JSON-equal document, is verified against the oracle.
+#[test]
+fn dedup_hop_json_unit_keys() {
+    scenario("dedup_hop_json", |ctx| async move {
+        let maria = ctx.server().is_mariadb();
+        let kind = if maria { Kind::Incremental } else { Kind::Full };
+        let specs = vec![ViewSpec::new(
+            "d_json_units",
+            kind,
+            "SELECT i.g, i.doc, COUNT(*) AS n, SUM(v.val) AS total FROM jitems i \
+             JOIN jvals v ON v.item_id = i.id GROUP BY i.g, i.doc",
+        )];
+        let ddl = [
+            "CREATE TABLE jitems (id INT PRIMARY KEY, g INT NOT NULL, doc JSON NOT NULL)",
+            "CREATE TABLE jvals (item_id INT PRIMARY KEY, val INT NOT NULL)",
+        ];
+        let (db, mut eng) = setup_views(&ctx, "dedup_hop_json", &ddl, &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        let mode: Option<String> = typed_first(
+            &mut c,
+            "SELECT `mode` FROM _lazyview_state WHERE name = 'd_json_units'",
+        )
+        .await?;
+        ensure!(
+            (mode.as_deref() == Some("incremental")) == maria,
+            "mode {mode:?}: incremental on MariaDB, full on the MySQL family (G5)"
+        );
+        // Six spellings of three JSON-equal documents, two of each per group value.
+        let docs = [
+            r#"{"a": 1}"#,
+            r#"{"a": 1.0}"#,
+            "[1, 2]",
+            "[1.0, 2]",
+            r#""x""#,
+            r#"{"b": [1, {"c": 2}]}"#,
+        ];
+        let items: Vec<String> = (1..=48)
+            .map(|i| format!("({i}, {}, '{}')", i % 2, docs[(i / 2) % docs.len()]))
+            .collect();
+        let vals: Vec<String> = (1..=48).map(|i| format!("({i}, {i})")).collect();
+        exec_all(
+            &mut c,
+            &[
+                format!("INSERT INTO jitems (id, g, doc) VALUES {}", items.join(",")),
+                format!("INSERT INTO jvals (item_id, val) VALUES {}", vals.join(",")),
+            ],
+        )
+        .await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the load").await?;
+        let repeat = "UPDATE jvals SET val = val + 1";
+        // `served`: a settled repeat change the hop answers must serve (incremental only).
+        for (what, stmt, served) in [
+            ("first change of every value", repeat, false),
+            ("repeat change", repeat, true),
+            (
+                "an item moves to another spelling of its document",
+                r#"UPDATE jitems SET doc = '{"a": 1.00}' WHERE id = 4"#,
+                false,
+            ),
+            ("repeat change over the moved item", repeat, false),
+        ] {
+            let before = if maria && served {
+                Some(settled(&mut eng, &db, "d_json_units").await?)
+            } else {
+                None
+            };
+            exec(&mut c, stmt).await?;
+            verify(&ctx, &mut eng, &db, &specs, what).await?;
+            if let Some(s0) = before {
+                let d = delta(&settled(&mut eng, &db, "d_json_units").await?, &s0);
+                ctx.log(format!("d_json_units after the {what}: {d:?}"));
+                ensure!(
+                    d.lookup_queries == 0,
+                    "the {what} queried {} links the hop answers should have served: {d:?}",
+                    d.lookup_queries
+                );
+            }
+        }
+        eng.stop().await
+    });
+}

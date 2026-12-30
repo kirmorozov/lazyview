@@ -185,6 +185,114 @@ fn reg_json_unit_filters_match_json_equal_groups() {
     });
 }
 
+/// Composite (int, JSON) unit keys shared with the hop answers (`UnitChunk::SharedKeys`, #330)
+/// refresh every row of a JSON-equal group, whichever spelling the key carries. MySQL compares
+/// JSON by value in `(doc) <=> CAST(? AS JSON)` but by representation in a row-constructor IN
+/// of two or more tuples, so a key `{"a": 1.0}` in `((g), (doc)) IN ((?, CAST(? AS JSON)), ..)`
+/// missed the group's `{"a": 1}` row and the MV kept a stale row beside the new one. Drives
+/// `mv::apply` directly with the filters the engine uses (the planner runs a JSON value in a
+/// composite unit in full mode on MySQL, G5). MariaDB (JSON is LONGTEXT) runs the text path.
+#[test]
+fn reg_json_shared_composite_units_match_json_equal_rows() {
+    scenario("reg_json_shared", |ctx| async move {
+        use std::sync::Arc;
+
+        use lazyview::datum::Datum;
+        use lazyview::mv;
+        use lazyview::Metrics;
+
+        let db = ctx.new_db("reg_json_shared").await?;
+        let mut c = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE jt (id INT PRIMARY KEY, g INT NOT NULL, doc JSON NOT NULL)",
+                "CREATE TABLE mv_gj (g INT NOT NULL, doc JSON NOT NULL, n BIGINT NOT NULL)",
+                r#"INSERT INTO jt VALUES (1, 1, '{"a": 1}'), (2, 1, '{"a": 1.0}'), (3, 2, '[1, 2]'), (4, 2, '[1.0, 2]'), (5, 3, '"x"')"#,
+            ],
+        )
+        .await?;
+        let l_gj = probe(&mut c, &db.name, "mv_gj", 2).await?;
+        let metrics = Metrics::default();
+        let w = lazyview::target::write_opts(
+            &mut c,
+            lazyview::target::Kind::Mysql,
+            1000,
+            mv::DEFAULT_WRITE_BATCH_BYTES,
+        )
+        .await?;
+        let sel = "SELECT g, doc, COUNT(*) AS n FROM jt WHERE {F} GROUP BY g, doc";
+        let orc = "SELECT g, doc, COUNT(*) AS n FROM jt GROUP BY g, doc";
+        let on = "o.g <=> m.g AND o.doc <=> m.doc";
+        // One spelling per dirty unit, as the hop statement's rows name it: MySQL prints its
+        // stored JSON value, MariaDB the text as written (every text is its own group there).
+        let maria = ctx.servers[0].is_mariadb();
+        let key = |g: i64, mysql: &str, mariadb: &str| -> Arc<[Datum]> {
+            let doc = if maria { mariadb } else { mysql };
+            Arc::from(vec![Datum::Int(g), Datum::Bytes(doc.as_bytes().to_vec())])
+        };
+        let r = rows(&mut c, &l_gj, sel, &["g", "doc"], None).await?;
+        mv::apply(
+            &mut c,
+            &db.name,
+            &name_for(&db, "mv_gj"),
+            &l_gj,
+            None,
+            &r,
+            &w,
+            &metrics,
+            mv::Gate::OPEN,
+        )
+        .await?;
+        check(&mut c, "mv_gj", orc, on, "initial fill").await?;
+        let steps: [(&str, &str, UnitChunk); 2] = [
+            (
+                "insert into two JSON-equal groups",
+                r#"INSERT INTO jt VALUES (6, 1, '{"a": 1.00}'), (7, 2, '[1, 2]')"#,
+                UnitChunk::SharedKeys(vec![
+                    key(1, r#"{"a": 1.0}"#, r#"{"a": 1.00}"#),
+                    key(2, "[1, 2]", "[1, 2]"),
+                ]),
+            ),
+            (
+                "delete one spelling of a JSON-equal group",
+                "DELETE FROM jt WHERE id IN (1, 5)",
+                UnitChunk::SharedKeys(vec![
+                    key(1, r#"{"a": 1}"#, r#"{"a": 1}"#),
+                    key(3, r#""x""#, r#""x""#),
+                ]),
+            ),
+        ];
+        for (what, stmt, chunk) in steps {
+            exec(&mut c, stmt).await?;
+            let r = rows(&mut c, &l_gj, sel, &["g", "doc"], Some(&chunk)).await?;
+            let (f, _) = chunk.filter_typed(
+                &["g".to_string(), "doc".to_string()],
+                &l_gj.unit_kinds(),
+            );
+            ctx.log(format!(
+                "{what}: kinds {:?}, filter {f}: source groups {:?}",
+                l_gj.unit_kinds(),
+                r.iter().map(|row| row.last().cloned()).collect::<Vec<_>>()
+            ));
+            mv::apply(
+                &mut c,
+                &db.name,
+                &name_for(&db, "mv_gj"),
+                &l_gj,
+                Some(&chunk),
+                &r,
+                &w,
+                &metrics,
+                mv::Gate::OPEN,
+            )
+            .await?;
+            check(&mut c, "mv_gj", orc, on, what).await?;
+        }
+        Ok(())
+    });
+}
+
 /// A view grouped by a JSON column stays equal to its oracle through inserts, updates and
 /// deletes of JSON-equal and NULL values. The planner runs it in full mode today ("JSON group
 /// key"); once it is maintained incrementally (typed unit filters, see
