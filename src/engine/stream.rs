@@ -5831,8 +5831,9 @@ pub(super) mod tests {
 #[cfg(all(test, feature = "service"))]
 mod live {
     use super::*;
-    use crate::analyze::parse_definition;
+    use crate::analyze::parse_definition_in;
     use crate::catalog::TableInfo;
+    use crate::dialect::Family;
     use crate::engine::slots::tests::{next, pos, slot};
     use crate::engine::*;
     use crate::livetest::{servers, Db, Server};
@@ -5903,8 +5904,13 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"))
-            .expect("the leg's view definition");
+        // The view is written in its source's family: a PostgreSQL catalog plans only a
+        // PostgreSQL-family definition.
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"),
+        )
+        .expect("the leg's view definition");
         let plan = Arc::new(crate::analyzer::plan(&def, &s, &cat).expect("the leg's plan"));
         assert_eq!(
             plan.tables,
@@ -6082,7 +6088,7 @@ mod live {
         // source's content. The build's rows came from the snapshot; this is what the mark buys.
         // Read here, before the teardown drops the leg's schema out from under it.
         let sweep_sql = layout
-            .source_sql_family(crate::dialect::Family::Postgres, &plan, None)
+            .source_sql_family(Family::Postgres, &plan, None)
             .expect("the plan's PostgreSQL read");
         let sweep_client = session(server, &s).await;
         let swept: Vec<String> = sweep_client
@@ -6230,8 +6236,11 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"))
-            .expect("the leg's second definition");
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"),
+        )
+        .expect("the leg's second definition");
         let plan = crate::analyzer::plan(&def, &s, &cat).expect("the leg's second plan");
         assert_eq!(plan.tables, vec![(s, tbl.to_string())]);
         db.cleanup().await;
