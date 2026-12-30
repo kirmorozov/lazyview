@@ -31,6 +31,12 @@
 //! or backticks (quoted everywhere), mixed-case names and, for columns, a different letter case
 //! at each occurrence (columns are case-insensitive).
 //!
+//! A statement is renamed in the SQL family it is written in ([`Family`]): parsed on that family's
+//! profile, its names quoted and read the way that family's server reads them. On the MySQL family
+//! a name is what is written; on PostgreSQL an unquoted name is folded to lower case and a
+//! double-quoted one is exactly what is written, so `"MixedCase"` and `mixedcase` are two tables
+//! there and get two spellings of the renaming, each quoted the PostgreSQL way where it has to be.
+//!
 //! Test-only. Shared by the analyzer's unit tests (`tests_rename.rs`) and the integration
 //! harness (`tests/common/mod.rs`), both through `#[path]`: it depends on sqlparser and std only.
 
@@ -44,9 +50,69 @@ use sqlparser::ast::{
     ObjectNamePart, RenameTableNameKind, Select, SelectItem, SetExpr, Statement, TableConstraint,
     TableFactor, TableObject, Value, ValueWithSpan, Visit, Visitor,
 };
-use sqlparser::dialect::MySqlDialect;
+use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
+
+/// The SQL family a text is written in: the two families of lazyview's dialect seam
+/// (`crate::dialect::Family`), restated here because this file depends on sqlparser and std only.
+/// It decides how a statement parses (sqlparser's `MySqlDialect` / `PostgreSqlDialect`, the
+/// profiles of the seam's two parse profiles), how a name is quoted (`` `a` `` / `"a"`) and what
+/// its letter case means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Family {
+    /// MySQL, MariaDB, Percona: a name is what is written, quoted with backticks.
+    #[default]
+    Mysql,
+    /// PostgreSQL: an unquoted name folds to lower case, a double-quoted one is exact.
+    Postgres,
+}
+
+static MYSQL: MySqlDialect = MySqlDialect {};
+static POSTGRES: PostgreSqlDialect = PostgreSqlDialect {};
+
+impl Family {
+    /// The parse profile of the family.
+    pub fn dialect(self) -> &'static dyn Dialect {
+        match self {
+            Family::Mysql => &MYSQL,
+            Family::Postgres => &POSTGRES,
+        }
+    }
+
+    /// The name an identifier stands for on this family's server: as written on the MySQL family
+    /// (whose comparisons decide the case themselves), folded to lower case on PostgreSQL unless it
+    /// is double-quoted.
+    fn name(self, i: &Ident) -> String {
+        match self {
+            Family::Postgres if i.quote_style.is_none() => i.value.to_lowercase(),
+            _ => i.value.clone(),
+        }
+    }
+
+    /// Whether `s` must be quoted to be read as the name `s`: on PostgreSQL also every name with
+    /// an upper-case letter, which the server would fold unquoted.
+    fn needs_quote(self, s: &str) -> bool {
+        needs_quote(s) || (self == Family::Postgres && s.chars().any(|c| c.is_uppercase()))
+    }
+
+    /// `s` as a quoted identifier of this family.
+    fn quote(self, s: &str) -> String {
+        match self {
+            Family::Mysql => quote(s),
+            Family::Postgres => format!("\"{}\"", s.replace('"', "\"\"")),
+        }
+    }
+
+    /// `s` as an identifier of this family: bare where it reads as `s`, else quoted.
+    fn ident_sql(self, s: &str) -> String {
+        if self.needs_quote(s) {
+            self.quote(s)
+        } else {
+            s.to_string()
+        }
+    }
+}
 
 /// What a name is, where it is defined: decides which adversarial names it may get.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -575,8 +641,28 @@ impl Names {
     /// How occurrence `k` of `new` is written where the statement wrote `orig`: columns (case-
     /// insensitive) in a letter case of their own at each occurrence when `vary_case` is set,
     /// everything else in the case [`Self::case_like`] gives.
-    fn spell(&mut self, new: &str, orig: &str, quoted: bool, column: bool, k: usize) -> String {
+    ///
+    /// On PostgreSQL `orig` is the name the server reads ([`Family::name`]) and the case of a name is
+    /// part of it, a column's too: the spelling is exactly the one [`Self::case_like`] gives (two
+    /// names that differ only in case get two spellings), written bare only where the server reads
+    /// it back as that spelling and the statement wrote the name bare.
+    fn spell(
+        &mut self,
+        family: Family,
+        new: &str,
+        orig: &str,
+        quoted: bool,
+        column: bool,
+        k: usize,
+    ) -> String {
         let mut s = self.case_like(new, orig);
+        if family == Family::Postgres {
+            return if quoted {
+                family.quote(&s)
+            } else {
+                family.ident_sql(&s)
+            };
+        }
         if column && self.vary_case && s.chars().any(|c| c.is_ascii_alphabetic()) {
             let pick = if self.alternate_case {
                 1 + (k as u64 % 2)
@@ -606,25 +692,30 @@ impl Names {
         }
     }
 
-    /// Renames every name in `sql` (one or more statements).
+    /// Renames every name in `sql` (one or more statements of the MySQL family).
     pub fn rename_sql(&mut self, sql: &str) -> Result<Renamed, String> {
-        let stmts = match Parser::new(&MySqlDialect {})
+        self.rename_sql_in(Family::Mysql, sql)
+    }
+
+    /// Renames every name in `sql`, one or more statements of `family`.
+    pub fn rename_sql_in(&mut self, family: Family, sql: &str) -> Result<Renamed, String> {
+        let stmts = match Parser::new(family.dialect())
             .try_with_sql(sql)
             .and_then(|mut p| p.parse_statements())
         {
             Ok(s) => s,
-            Err(_) if check_option_tail(sql).is_some() => {
+            Err(_) if check_option_tail(family, sql).is_some() => {
                 // `CREATE VIEW … WITH [CASCADED | LOCAL] CHECK OPTION`: the parser does not read the
                 // clause, which names nothing. The pure guard and this call read the same `sql`.
-                let at = check_option_tail(sql).unwrap();
-                let mut r = self.rename_sql(&sql[..at])?;
+                let at = check_option_tail(family, sql).unwrap();
+                let mut r = self.rename_sql_in(family, &sql[..at])?;
                 r.sql.push_str(&sql[at..]);
                 return Ok(r);
             }
             Err(e) => {
                 // Statements the parser does not know (XA, SHOW variants, ...) pass unchanged when
                 // they name nothing that was renamed.
-                return match self.lexical_names(sql).first() {
+                return match self.lexical_names(family, sql).first() {
                     None => Ok(Renamed {
                         sql: sql.to_string(),
                         metadata: false,
@@ -636,6 +727,7 @@ impl Names {
             }
         };
         let mut scan = Scan {
+            family,
             relations: self.relation_names(),
             ..Default::default()
         };
@@ -663,7 +755,8 @@ impl Names {
             if !scan.is_name_position(&k) || !seen.insert(k) {
                 continue;
             }
-            let Some(new) = self.get(&i.value) else {
+            let name = family.name(i);
+            let Some(new) = self.get(&name) else {
                 continue;
             };
             if i.span.start.line == 0 {
@@ -678,7 +771,7 @@ impl Names {
             edits.push((
                 a,
                 b,
-                self.spell(&new, &i.value, i.quote_style.is_some(), column, *n),
+                self.spell(family, &new, &name, i.quote_style.is_some(), column, *n),
             ));
         }
         if scan.metadata {
@@ -688,9 +781,9 @@ impl Names {
                     // A stored definition the parser cannot read (a test stores a broken one on
                     // purpose) is renamed word by word: the engine rejects it the same way in
                     // both runs.
-                    Some(match self.rename_sql(val) {
+                    Some(match self.rename_sql_in(family, val) {
                         Ok(r) => r.sql,
-                        Err(_) => self.rename_words(val),
+                        Err(_) => self.rename_words(family, val),
                     })
                 } else if scan.name_literals.contains(&k) {
                     let new = self.assign(val, Role::View);
@@ -723,8 +816,8 @@ impl Names {
     }
 
     /// Original names that occur as words of `sql` (outside literals and comments).
-    fn lexical_names(&self, sql: &str) -> Vec<String> {
-        let Ok(tokens) = Tokenizer::new(&MySqlDialect {}, sql).tokenize() else {
+    fn lexical_names(&self, family: Family, sql: &str) -> Vec<String> {
+        let Ok(tokens) = Tokenizer::new(family.dialect(), sql).tokenize() else {
             return Vec::new();
         };
         tokens
@@ -738,15 +831,21 @@ impl Names {
             .collect()
     }
 
-    /// `sql` with every known original name (bare or backtick-quoted) replaced by its new
-    /// name, word by word: for text the parser cannot read.
-    fn rename_words(&self, sql: &str) -> String {
-        map_words(sql, &mut |w, q| match q {
-            Quote::None | Quote::Backtick => self.get(w).map(|n| match q {
-                Quote::None => ident_sql(&n),
-                _ => quote(&n),
-            }),
-            _ => None,
+    /// `sql` with every known original name (bare or quoted as an identifier of `family`)
+    /// replaced by its new name, word by word: for text the parser cannot read.
+    fn rename_words(&self, family: Family, sql: &str) -> String {
+        let ident = match family {
+            Family::Mysql => Quote::Backtick,
+            Family::Postgres => Quote::Double,
+        };
+        map_words(sql, &mut |w, q| {
+            if q == Quote::None {
+                self.get(w).map(|n| family.ident_sql(&n))
+            } else if q == ident {
+                self.get(w).map(|n| family.quote(&n))
+            } else {
+                None
+            }
         })
     }
 
@@ -754,16 +853,23 @@ impl Names {
     /// their originals. Quoted names always map; bare words map unless the new name is a
     /// reserved word (`trigger` in a message is the word).
     pub fn unrename_text(&self, text: &str) -> String {
-        map_words(text, &mut |w, q| self.unrename_word(w, q))
+        self.unrename_text_in(Family::Mysql, text)
     }
 
-    fn unrename_word(&self, w: &str, q: Quote) -> Option<String> {
+    /// [`Self::unrename_text`] for a text of `family`: an original that needs quotes there is
+    /// quoted that family's way (on PostgreSQL also one with an upper-case letter, which its server
+    /// would fold bare).
+    pub fn unrename_text_in(&self, family: Family, text: &str) -> String {
+        map_words(text, &mut |w, q| self.unrename_word(family, w, q))
+    }
+
+    fn unrename_word(&self, family: Family, w: &str, q: Quote) -> Option<String> {
         let o = self.original_name(w)?;
         if q == Quote::None && RESERVED_WORDS.contains(&w.to_ascii_lowercase().as_str()) {
             return None;
         }
         Some(match q {
-            Quote::None => ident_sql(&o),
+            Quote::None => family.ident_sql(&o),
             Quote::Backtick => quote(&o),
             Quote::Single => format!("'{}'", o.replace('\'', "''")),
             Quote::Double => format!("\"{}\"", o.replace('"', "\"\"")),
@@ -786,7 +892,7 @@ impl Names {
                 if METADATA_COLUMNS.contains(&w.to_ascii_lowercase().as_str()) {
                     return None;
                 }
-                self.unrename_word(w, q)
+                self.unrename_word(Family::Mysql, w, q)
             });
         }
         self.unrename_text(&t)
@@ -834,6 +940,14 @@ impl Names {
     /// be): texts of a plain and of a renamed run (mapped back) compare equal when they differ
     /// only in the letter case or the quoting of names.
     pub fn canonical(&self, text: &str) -> String {
+        self.canonical_in(Family::Mysql, text)
+    }
+
+    /// [`Self::canonical`] for a text of `family`. On PostgreSQL the letter case of a name is part
+    /// of it: a bare name is spelled as the server folds it, a double-quoted one exactly as written,
+    /// each in one quoting (bare where the server reads it back as that name), so `"MixedCase"` and
+    /// `mixedcase` stay two names and a name written `"id"` or `ID` is one.
+    pub fn canonical_in(&self, family: Family, text: &str) -> String {
         map_words(text, &mut |w, q| {
             let l = w.to_ascii_lowercase();
             // Names derived from a name by a suffix (`<alias>__m1`) are names too.
@@ -842,8 +956,13 @@ impl Names {
                     c == '_' && i > 0 && !l[..i].ends_with('_') && self.fwd.contains_key(&l[..i])
                 })
             };
-            (matches!(q, Quote::None | Quote::Backtick) && (self.fwd.contains_key(&l) || derived()))
-                .then(|| ident_sql(&l))
+            let named = || self.fwd.contains_key(&l) || derived();
+            match (family, q) {
+                (Family::Mysql, Quote::None | Quote::Backtick) if named() => Some(ident_sql(&l)),
+                (Family::Postgres, Quote::None) if named() => Some(family.ident_sql(&l)),
+                (Family::Postgres, Quote::Double) if named() => Some(family.ident_sql(w)),
+                _ => None,
+            }
         })
     }
 
@@ -889,8 +1008,8 @@ impl Names {
 }
 
 /// Where a trailing `WITH [CASCADED | LOCAL] CHECK OPTION` starts, if `sql` ends with one.
-fn check_option_tail(sql: &str) -> Option<usize> {
-    let tokens = Tokenizer::new(&MySqlDialect {}, sql)
+fn check_option_tail(family: Family, sql: &str) -> Option<usize> {
+    let tokens = Tokenizer::new(family.dialect(), sql)
         .tokenize_with_location()
         .ok()?;
     let words: Vec<(String, Location)> = tokens
@@ -1084,6 +1203,9 @@ fn plain_column(e: &Expr) -> Option<&Ident> {
 /// What one pass over a statement's AST finds.
 #[derive(Default)]
 struct Scan {
+    /// The family the statement is written in: the names it registers are the ones that family's
+    /// server reads ([`Family::name`]).
+    family: Family,
     idents: Vec<Ident>,
     /// Identifiers that are not names (functions, types, character sets, options, variables).
     excluded: HashSet<SpanKey>,
@@ -1139,7 +1261,7 @@ impl Scan {
 
     fn define(&mut self, i: Option<&Ident>, role: Role) {
         if let Some(i) = i {
-            self.defining.push((i.value.clone(), role));
+            self.defining.push((self.family.name(i), role));
             if matches!(role, Role::Table { .. } | Role::View | Role::Alias) {
                 self.relations.insert(i.value.to_ascii_lowercase());
             }
@@ -1517,7 +1639,7 @@ impl Visitor for Scan {
             } else {
                 self.relation.insert(key(&p.span));
                 self.referenced
-                    .push((p.value.clone(), Role::Table { plain: true }));
+                    .push((self.family.name(p), Role::Table { plain: true }));
             }
         }
         ControlFlow::Continue(())
@@ -1544,7 +1666,7 @@ impl Visitor for Scan {
                 } else {
                     self.columnish.insert(key(&i.span));
                     self.referenced
-                        .push((i.value.clone(), Role::Column { fk: false }));
+                        .push((self.family.name(i), Role::Column { fk: false }));
                 }
             }
             Expr::CompoundIdentifier(parts) => {
@@ -1563,9 +1685,9 @@ impl Visitor for Scan {
                 } else if let Some((l, qualifiers)) = parts.split_last() {
                     self.columnish.insert(key(&l.span));
                     self.referenced
-                        .push((l.value.clone(), Role::Column { fk: false }));
+                        .push((self.family.name(l), Role::Column { fk: false }));
                     for q in qualifiers {
-                        self.referenced.push((q.value.clone(), Role::Alias));
+                        self.referenced.push((self.family.name(q), Role::Alias));
                     }
                 }
             }
@@ -1600,14 +1722,22 @@ impl Visitor for Scan {
 /// `sys`). The one call spelling that *is* a name is the index-column prefix `total(4)`, which
 /// [`Scan::forced`] keeps in scope.
 pub fn name_idents(sql: &str) -> Vec<Ident> {
-    let stmts = match Parser::new(&MySqlDialect {})
+    name_idents_in(Family::Mysql, sql)
+}
+
+/// [`name_idents`] of a text of `family`.
+pub fn name_idents_in(family: Family, sql: &str) -> Vec<Ident> {
+    let stmts = match Parser::new(family.dialect())
         .try_with_sql(sql)
         .and_then(|mut p| p.parse_statements())
     {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    let mut scan = Scan::default();
+    let mut scan = Scan {
+        family,
+        ..Default::default()
+    };
     for s in &stmts {
         let _ = s.visit(&mut scan);
     }

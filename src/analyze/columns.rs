@@ -460,7 +460,19 @@ pub(crate) fn virtual_expansion(
         let mut e = parse_sql_in(family, &g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
         crate::dialect::fold_names(family, &mut e);
         let kind = value_kind(&e, t, family);
-        let mut converted = virtual_conversion(col, kind).ok_or_else(|| {
+        // PostgreSQL stores a generated value as its expression assigned to the column's type:
+        // the expression cast to the type as the server names it ([`crate::catalog::Param::Typed`],
+        // the PostgreSQL catalog's parameter of the column). A column without that name (bytea)
+        // has no conversion here.
+        let converted = match (family, &col.param) {
+            (Family::Postgres, crate::catalog::Param::Typed(ty)) => {
+                let name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(ty))]);
+                Some(cast(value_place(), DataType::Custom(name, vec![])))
+            }
+            (Family::Postgres, _) => None,
+            (Family::Mysql, _) => virtual_conversion(col, kind),
+        };
+        let mut converted = converted.ok_or_else(|| {
             format!(
                 "VIRTUAL generated column `{}`.`{}` of type {}: no exact SQL conversion of its expression ({kind}) to that type",
                 t.name, col.name, col.column_type

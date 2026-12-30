@@ -518,6 +518,85 @@ impl VisitorMut for Walk {
     }
 }
 
+/// `node`, a tree of `family`'s own SQL, with the names the planner minted spelled the family's way:
+/// the one walk [`super::text::print`] makes before it prints a PostgreSQL statement.
+///
+/// The planner makes every name it adds a quoted one (`crate::analyze::qident`), the quote the
+/// MySQL family's backtick; a PostgreSQL parse never yields that quote (the backtick is no quote on
+/// that profile), so in a PostgreSQL tree a backtick-quoted name is always the planner's and is
+/// quoted the PostgreSQL way here, the name it stands for unchanged. Every other node is the
+/// family's already. A form the planner makes only for the MySQL family (`<=>`, `IF`,
+/// `UNIX_TIMESTAMP`, `FROM_UNIXTIME`, `UNHEX`, `IFNULL`, a cast to `SIGNED`, `UNSIGNED` or
+/// `DATETIME`, a `?` parameter) has no place in a PostgreSQL tree: it is refused by name, never
+/// printed. The MySQL family's tree is returned as it is.
+pub(crate) fn spell_in<T: VisitMut>(mut node: T, family: Family) -> Result<T, Unsupported> {
+    if family == Family::Mysql {
+        return Ok(node);
+    }
+    let mut walk = Spell { to: family };
+    match node.visit(&mut walk) {
+        ControlFlow::Break(form) => Err(Unsupported {
+            form,
+            from: Family::Mysql,
+            to: family,
+        }),
+        ControlFlow::Continue(()) => Ok(node),
+    }
+}
+
+/// The walk of [`spell_in`].
+struct Spell {
+    to: Family,
+}
+
+impl VisitorMut for Spell {
+    type Break = String;
+
+    fn pre_visit_ident(&mut self, i: &mut Ident) -> Step {
+        if i.quote_style == Some('`') {
+            let span = i.span;
+            *i = super::qident(self.to, &i.value.replace("``", "`"));
+            i.span = span;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> Step {
+        match e {
+            Expr::BinaryOp {
+                op: BinaryOperator::Spaceship,
+                ..
+            } => refuse("`<=>`"),
+            Expr::Function(f) => match f.name.0.as_slice() {
+                [ObjectNamePart::Identifier(i)] if i.quote_style.is_none() => {
+                    let name = i.value.to_uppercase();
+                    match FUNCTIONS.iter().any(|(m, _, _)| *m == name) {
+                        true => refuse(format!("the call `{name}`")),
+                        false => ControlFlow::Continue(()),
+                    }
+                }
+                _ => ControlFlow::Continue(()),
+            },
+            Expr::Cast { data_type, .. } => match data_type {
+                DataType::Signed
+                | DataType::SignedInteger
+                | DataType::Unsigned
+                | DataType::UnsignedInteger
+                | DataType::Datetime(_) => refuse(format!("`CAST(… AS {data_type})`")),
+                _ => ControlFlow::Continue(()),
+            },
+            _ => ControlFlow::Continue(()),
+        }
+    }
+
+    fn pre_visit_value(&mut self, v: &mut ValueWithSpan) -> Step {
+        match &v.value {
+            Value::Placeholder(p) if p == "?" => refuse("the parameter `?`"),
+            _ => ControlFlow::Continue(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
