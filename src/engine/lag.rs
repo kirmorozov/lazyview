@@ -2307,6 +2307,7 @@ impl Engine {
             )
             .await;
         self.lag_end(g, r).await;
+        self.slots[i].sync_down_due();
     }
 
     /// #580: a due catch-up of slot `i` is not started at all while this instance cannot prove its
@@ -2839,18 +2840,12 @@ impl Engine {
     /// of a concurrent retry added to it — [`Self::note_refresh`] gives a target that is behind
     /// the units this flush applied elsewhere — is kept with it, and put back last: `l` borrows
     /// the slot, and `target_down` and `rebuild_routes` need `self` to itself.
-    pub(super) async fn lag_end(&mut self, retry: LagRetry, r: Result<Refreshed>) {
-        let i = retry.i;
-        self.lag_fold(retry, r).await;
-        // The group put back (or dropped) and a `down` entry readmitted, on whichever arm returned.
-        if let Some(s) = self.slots.get_mut(i) {
-            s.sync_down_due();
-        }
-    }
-
-    /// [`Self::lag_end`]'s fold, every arm of it: the caller brings [`Slot::down_due`] up to date
-    /// once it returns.
-    async fn lag_fold(&mut self, mut retry: LagRetry, r: Result<Refreshed>) {
+    ///
+    /// The group goes back to the map (or is dropped) and a `down` entry may be readmitted on any of
+    /// its arms, so each caller brings [`Slot::down_due`] up to date once it returns: an async
+    /// wrapper that did it here would hold this fold's future inside its own, past the large-future
+    /// bound (clippy.toml).
+    pub(super) async fn lag_end(&mut self, mut retry: LagRetry, r: Result<Refreshed>) {
         let i = retry.i;
         // The gap-window fallback this retry's feed decided, charged as `live_end` charges it for
         // the flush's rounds (the process counter only: this buffer is a lag group's, not the
@@ -3273,6 +3268,7 @@ impl Engine {
                 }
             }
             self.lag_end(g, r).await;
+            self.slots[i].sync_down_due();
         }
         // A retry whose task ended without a message (it panicked): free the target so its
         // `retry_at` schedules a new attempt. A finished handle whose result is in `lag_held` is
@@ -3348,6 +3344,7 @@ impl Engine {
                     ))
                     .await;
                     self.lag_end(g, result).await;
+                    self.slots[i].sync_down_due();
                     continue;
                 }
                 // The claim gets its identity here, with the task: the fold of this retry's
