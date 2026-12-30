@@ -398,8 +398,10 @@ impl UnitChunk {
     /// bind `Vec`; a partial chunk also its positions' expressions and kinds (O(positions)); a
     /// UNION ALL branch chunk (`UnitChunk::Branch`) one more `String`, its inner filter (or
     /// `TRUE`) wrapped in the literal branch scope, with no parameter.
-    /// No caller passes another family than MySQL on this tree (they all enter through
-    /// [`Self::filter_typed`]). Every caller, by frequency and the bound of P:
+    /// Two callers pass the plan's own family (`mv::chunk_units_sql`, `Dedup::hop_sql`, clean AST
+    /// B2); every plan the engine runs is a MySQL-family plan on this tree (a PostgreSQL source
+    /// refuses a build until E3), so the work below is the MySQL family's. Every caller, by
+    /// frequency and the bound of P:
     ///
     /// * once per chunk, P <= `query_chunk.min(MAX_FILTER_PARAMS / C)`: `mv::read_source`
     ///   (`src/mv.rs:2282`, from the refresh, sweep, supervisor and source-session chunk reads),
