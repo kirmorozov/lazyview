@@ -843,10 +843,11 @@ impl Engine {
 ///
 /// Cost: O(1) map-emptiness tests, then one `floor_pins_of` walk over this one slot with `held`:
 /// at most six pins (stale table, live buffer, dedup core, build, and the lookback floors of its
-/// live version and its build; the target lag map is empty by then), each `Lookback::floor`
-/// reading the first key of the counted `from`s (O(log H) node steps, one candidate per Lookback
-/// node, B fixed by the plan's UNION arms), never a walk over the H held batches. One compare per
-/// pin; the walk itself allocates nothing.
+/// live version and its build; the target lag map is empty by then), each `Lookback::floor` reading
+/// the first outer ordering key of its counted `from`s (O(log H) node steps) and one exact inner
+/// position (expected O(1)), with one candidate per Lookback node (B fixed by the plan's UNION
+/// arms), never a walk over the H held batches. One compare per pin; the walk itself allocates
+/// nothing.
 pub(super) fn holds_everything_before<'a>(
     s: &'a Slot,
     pinned: impl FnMut(u64) -> Option<std::borrow::Cow<'a, Position>>,

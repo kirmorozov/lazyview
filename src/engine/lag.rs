@@ -1059,21 +1059,23 @@ pub(super) fn engine_floor_skips(l: &Version) -> bool {
 /// holds a position back, and the engine's differs from the views' in one pin alone, a maintained
 /// full-mode version's own buffer ([`engine_floor_skips`]).
 ///
-/// Cost per walk: O(V + sum_v G_v) visits and no allocation (every pin is borrowed, `pinned` is one
-/// map get of the dedup core per live version). V is the slot list (one per definition, fixed when
-/// the definitions are loaded); per non-error slot at most four pins (`stale_since`, the live
+/// Cost per walk: O(V + sum_v G_v) pin visits and no allocation (every pin is borrowed, `pinned` is
+/// one map get of the dedup core per live version). V is the slot list (one per definition, fixed
+/// when the definitions are loaded); per non-error slot at most four pins (`stale_since`, the live
 /// `since`, the dedup core's id, `building_floor`) plus one lag pin per entry of `Version::lag`, a
 /// `BTreeMap` keyed by target name, so G_v is at most the view's configured targets; no entry's key
 /// sets are walked. The flag per pin is one bool; [`engine_floor_skips`] adds O(1) per live
-/// version.
+/// version. A `held` walk additionally pays the logarithmic lookback-floor bound below, not a scan
+/// of held batches.
 ///
 /// With `held` the walk also takes the lookback floors of the live version and of the build
 /// ([`Next::images_floor`], after its O(A) plan-alias check): `Lookback::floor` reads the first
-/// key of the lookback's counted `from`s, O(log H) B-tree node steps and one candidate per
-/// Lookback node (B nodes, fixed by the plan's UNION arms, B = 1 without one). It never walks the
-/// H held batches, which nothing configured bounds: one batch per flush whose lookups the reader
-/// has not yet read past, so H grows with the reader's distance from the server while it catches
-/// up. Only two callers walk with `held`: the position save ([`save_floor_of`], from
+/// outer ordering key of the lookback's counted `from`s (O(log H) B-tree node steps) and one exact
+/// inner position (expected O(1)), then takes one candidate per Lookback node (B nodes, fixed by
+/// the plan's UNION arms, B = 1 without one). It never walks the H held batches, which nothing
+/// configured bounds: one batch per flush whose lookups the reader has not yet read past, so H
+/// grows with the reader's distance from the server while it catches up. Only two callers walk
+/// with `held`: the position save ([`save_floor_of`], from
 /// `Engine::persist_position`, which takes the floor at the end of every flush before it decides
 /// whether to write, plus the forced saves at start, shutdown and a source DDL that swapped a
 /// plan in place), and a source DDL's resume claim (`holds_everything_before`, one slot, per view
@@ -1860,9 +1862,11 @@ pub(super) fn set_write_budget(
 /// `is_empty` tests over `dirty.images` (one set per plan alias; no key visited). When it prunes,
 /// `Lookback::prune` peeks the front of its `until`-ordered heap: with nothing due that is one
 /// peek per Lookback node (B, fixed by the plan's UNION arms, B = 1 without one) and no held batch
-/// is visited, however many are held. A batch that is due is popped in O(log H) with its E images
-/// uncounted in O(E), and only once in its life, so the per-boundary work is amortized O(1) per
-/// remembered batch: it never scans the H batches it keeps. Allocates nothing.
+/// is visited, however many are held. A batch that is due is popped in O(log H), its `from` is
+/// uncounted in O(log H) plus an expected-O(1) exact-position lookup, and its E images are
+/// uncounted in O(E), only once in its life. Thus a call costs O(B + X log H + E), where X is the
+/// number dropped, and never scans the H batches it keeps; with nothing due X = E = 0. Allocates
+/// nothing.
 pub(super) fn prune_lookbacks(slots: &mut [Slot], read: &Position) {
     // Remembered images are forgotten once the binlog is read past their window, unless
     // images still to be resolved need them.
@@ -1878,9 +1882,11 @@ pub(super) fn prune_lookbacks(slots: &mut [Slot], read: &Position) {
 /// see the method for why its rows must be re-read after a restart). Split from the method so the
 /// rule a restart depends on can be tested without a server.
 ///
-/// Cost: one [`floor_pins_of`] walk with `held` (its bound: O(V + sum_v G_v) pins and one
-/// `Lookback::floor` read per live version and build, never a walk over the held batches) and
-/// one compare for `unresolved`. Once per flush end and per forced save, never per boundary.
+/// Cost: one [`floor_pins_of`] walk with `held`: O(V + sum_v G_v) pin visits plus the per-Lookback
+/// O(log H) outer/expected-O(1) inner floor read for each live version and build, never a walk over
+/// the held batches; one compare for `unresolved`. `persist_position` calls this at every flush
+/// attempt before deciding whether to write, and at forced start, shutdown and source-DDL saves;
+/// it is not a per-row or per-transaction-boundary step.
 pub(super) fn save_floor_of<'a>(
     boundary: &Position,
     slots: &'a [Slot],
@@ -1991,10 +1997,11 @@ impl Engine {
     /// `src/engine/stream.rs`: `Item::Commit`, the XA prepare/commit/rollback items, a `Query`, an
     /// `Item::Incident`, `PgItem::Commit`), once per heartbeat and at the end of each flush; never per
     /// row event. Per call: [`prune_lookbacks`] (per live version O(A_v) plus, with nothing due,
-    /// one heap peek per Lookback node and no held batch visited; a due batch is popped once in its
-    /// life), then, unless `defs_dirty`, one [`pending_floors_of`] walk with `held == false` (no
-    /// lookback floor), [`Metrics::raise_views_applied`] (one lock and compare, a copy into its own
-    /// buffer only when it moves) and the `applied` update.
+    /// one heap peek per Lookback node and no held batch visited; each due batch is popped once in
+    /// its life for O(log H) plus its own image work, never a scan of the kept batches), then, unless
+    /// `defs_dirty`, one [`pending_floors_of`] walk with `held == false` (no lookback floor),
+    /// [`Metrics::raise_views_applied`] (one lock and compare, a copy into its own buffer only when
+    /// it moves) and the `applied` update.
     pub(super) fn after_boundary(&mut self) {
         let read = self.boundary.to_position();
         prune_lookbacks(&mut self.slots, &read);
@@ -6968,26 +6975,48 @@ pub(super) mod tests {
             let (saved, save_allocs) =
                 crate::alloc_measure::count(|| save_floor_of(&read, &slots, |_| None, None));
             let save = take_all();
-            let (claimed, claim_allocs) = crate::alloc_measure::count(|| {
-                holds_everything_before(&slots[0], |_| None, &read)
-            });
+            let (claimed, claim_allocs) =
+                crate::alloc_measure::count(|| holds_everything_before(&slots[0], |_| None, &read));
             let claim = take_all();
 
-            assert_eq!(floor, read, "the boundary walk takes no lookback floor at H={n}");
-            assert_eq!(saved, oldest, "the save waits for the oldest `from` at H={n}");
-            assert!(!claimed, "the images held below `read` refuse the claim at H={n}");
+            assert_eq!(
+                floor, read,
+                "the boundary walk takes no lookback floor at H={n}"
+            );
+            assert_eq!(
+                saved, oldest,
+                "the save waits for the oldest `from` at H={n}"
+            );
+            assert!(
+                !claimed,
+                "the images held below `read` refuse the claim at H={n}"
+            );
             let live_recent = &slots[0].live.as_ref().expect("live").recent;
-            assert_eq!(live_recent.key_count() as u64, n, "nothing was due at H={n}");
+            assert_eq!(
+                live_recent.key_count() as u64,
+                n,
+                "nothing was due at H={n}"
+            );
             // [frontier peeks, heap compares, image visits, floor candidates, position compares]
             assert_eq!(boundary, [1, 0, 0, 0, 0], "boundary at H={n}");
             assert_eq!(save, [0, 0, 0, 2, 2], "save at H={n}");
             assert_eq!(claim, [0, 0, 0, 2, 0], "DDL claim at H={n}");
-            assert_eq!(boundary_allocs, 0, "the boundary allocates nothing at H={n}");
+            assert_eq!(
+                boundary_allocs, 0,
+                "the boundary allocates nothing at H={n}"
+            );
             println!(
                 "H={n}: boundary {boundary:?} allocations={boundary_allocs}; save {save:?} \
                  allocations={save_allocs}; DDL claim {claim:?} allocations={claim_allocs}"
             );
-            measured.push((boundary, save, claim, boundary_allocs, save_allocs, claim_allocs));
+            measured.push((
+                boundary,
+                save,
+                claim,
+                boundary_allocs,
+                save_allocs,
+                claim_allocs,
+            ));
         }
         assert_eq!(measured[0], measured[1], "the same work at both sizes");
     }
