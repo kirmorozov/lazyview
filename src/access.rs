@@ -101,7 +101,7 @@ pub struct Hop {
     /// `select` as one branch of a statement that asks for several links, each labelled.
     pub labelled: Template,
     /// The family of the plan's statements: `partner` is its text, and the key filter a reader
-    /// fills in is written in it ([`crate::accumulate::UnitChunk::filter_in`]).
+    /// fills in is written in it.
     pub family: crate::dialect::Family,
 }
 
