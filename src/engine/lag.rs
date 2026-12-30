@@ -1064,9 +1064,21 @@ pub(super) fn engine_floor_skips(l: &Version) -> bool {
 /// the definitions are loaded); per non-error slot at most four pins (`stale_since`, the live
 /// `since`, the dedup core's id, `building_floor`) plus one lag pin per entry of `Version::lag`, a
 /// `BTreeMap` keyed by target name, so G_v is at most the view's configured targets; no entry's key
-/// sets are walked. With `held` (the save's walk only) also the lookback floor of the live version
-/// and of the build, `Lookback::floor`, a min over its held batches. The flag per pin is one bool;
-/// [`engine_floor_skips`] adds O(1) per live version.
+/// sets are walked. The flag per pin is one bool; [`engine_floor_skips`] adds O(1) per live
+/// version.
+///
+/// With `held` the walk also takes the lookback floors of the live version and of the build
+/// ([`Next::images_floor`], after its O(A) plan-alias check): `Lookback::floor` reads the first
+/// key of the lookback's counted `from`s, O(log H) B-tree node steps and one candidate per
+/// Lookback node (B nodes, fixed by the plan's UNION arms, B = 1 without one). It never walks the
+/// H held batches, which nothing configured bounds: one batch per flush whose lookups the reader
+/// has not yet read past, so H grows with the reader's distance from the server while it catches
+/// up. Only two callers walk with `held`: the position save ([`save_floor_of`], from
+/// `Engine::persist_position`, which takes the floor at the end of every flush before it decides
+/// whether to write, plus the forced saves at start, shutdown and a source DDL that swapped a
+/// plan in place), and a source DDL's resume claim (`holds_everything_before`, one slot, per view
+/// that DDL swapped in place while the save is held below it). Every other walk, the boundary's
+/// among them, has `held == false` and takes no lookback floor.
 /// The walk runs once per transaction boundary (`Engine::after_boundary`, from the stream's
 /// commit-class items in `src/engine/stream.rs`: `Item::Commit`, the XA prepare/commit/rollback
 /// items, a `Query` (DDL), an `Item::Incident` and `PgItem::Commit`), once per heartbeat
@@ -1840,10 +1852,35 @@ pub(super) fn set_write_budget(
     }
 }
 
+/// Forgets the remembered images whose window the binlog has been read past (`read`), for every
+/// live version whose images still to be resolved do not need them: `Engine::after_boundary`'s
+/// first step, once per transaction boundary.
+///
+/// Cost per call: per live version one atomic load (`Lookback::is_empty`) and at most A_v
+/// `is_empty` tests over `dirty.images` (one set per plan alias; no key visited). When it prunes,
+/// `Lookback::prune` peeks the front of its `until`-ordered heap: with nothing due that is one
+/// peek per Lookback node (B, fixed by the plan's UNION arms, B = 1 without one) and no held batch
+/// is visited, however many are held. A batch that is due is popped in O(log H) with its E images
+/// uncounted in O(E), and only once in its life, so the per-boundary work is amortized O(1) per
+/// remembered batch: it never scans the H batches it keeps. Allocates nothing.
+pub(super) fn prune_lookbacks(slots: &mut [Slot], read: &Position) {
+    // Remembered images are forgotten once the binlog is read past their window, unless
+    // images still to be resolved need them.
+    for l in slots.iter_mut().filter_map(|s| s.live.as_mut()) {
+        if !l.recent.is_empty() && l.dirty.images.iter().all(HashSet::is_empty) {
+            l.recent.prune(read);
+        }
+    }
+}
+
 /// [`Engine::persist_position`]'s floor: [`pending_floor_of`] with the images held, lowered to the
 /// cursor before an XA transaction that is still open or prepared (`held` is `true` for the save,
 /// see the method for why its rows must be re-read after a restart). Split from the method so the
 /// rule a restart depends on can be tested without a server.
+///
+/// Cost: one [`floor_pins_of`] walk with `held` (its bound: O(V + sum_v G_v) pins and one
+/// `Lookback::floor` read per live version and build, never a walk over the held batches) and
+/// one compare for `unresolved`. Once per flush end and per forced save, never per boundary.
 pub(super) fn save_floor_of<'a>(
     boundary: &Position,
     slots: &'a [Slot],
@@ -1953,21 +1990,14 @@ impl Engine {
     /// Runs once per transaction boundary (the stream's commit-class items in
     /// `src/engine/stream.rs`: `Item::Commit`, the XA prepare/commit/rollback items, a `Query`, an
     /// `Item::Incident`, `PgItem::Commit`), once per heartbeat and at the end of each flush; never per
-    /// row event. Per call: the lookback prune loop, per live version one `is_empty` per alias set of
-    /// `dirty.images` (A_v, the plan's aliases; never a set's keys) and, when those are all empty and
-    /// the version remembers images, `Lookback::prune` over its held batches (unchanged here, the
-    /// data-sized step the note at its `Item::Commit` call site records); then, unless `defs_dirty`,
-    /// one [`pending_floors_of`] walk, [`Metrics::raise_views_applied`] (one lock and compare, a copy
-    /// into its own buffer only when it moves) and the `applied` update.
+    /// row event. Per call: [`prune_lookbacks`] (per live version O(A_v) plus, with nothing due,
+    /// one heap peek per Lookback node and no held batch visited; a due batch is popped once in its
+    /// life), then, unless `defs_dirty`, one [`pending_floors_of`] walk with `held == false` (no
+    /// lookback floor), [`Metrics::raise_views_applied`] (one lock and compare, a copy into its own
+    /// buffer only when it moves) and the `applied` update.
     pub(super) fn after_boundary(&mut self) {
-        // Remembered images are forgotten once the binlog is read past their window, unless
-        // images still to be resolved need them.
         let read = self.boundary.to_position();
-        for l in self.slots.iter_mut().filter_map(|s| s.live.as_mut()) {
-            if !l.recent.is_empty() && l.dirty.images.iter().all(HashSet::is_empty) {
-                l.recent.prune(&read);
-            }
-        }
+        prune_lookbacks(&mut self.slots, &read);
         // #1089: a resumed version waiting for its own resume position is fed once the stream has
         // read up to it. Cost (guard R3): one `Option` test per boundary, and one `Position`
         // compare while a version waits; the walk over the S slots runs only at the boundary that
@@ -6880,6 +6910,86 @@ pub(super) mod tests {
                 assert_eq!(reported, boundary, "{phase}, reported: {sql}");
             }
         }
+    }
+
+    /// Guard R3 (#1004): nothing configured bounds the H held lookback batches, so none of the
+    /// floor walks may grow with them. At H = 10 and 10 000 batches held by the live version and by
+    /// a build, with nothing due, each path makes the same counted work at both sizes:
+    ///  - the boundary (`after_boundary`: [`prune_lookbacks`] and its `held == false` walk) makes
+    ///    one heap peek, takes no lookback floor and visits no batch or image;
+    ///  - the position save ([`save_floor_of`]) and a source DDL's resume claim
+    ///    (`holds_everything_before`) take one floor candidate per lookback, the live version's and
+    ///    the build's, and still find the oldest `from`, which sits at the back of the `until`
+    ///    order.
+    #[test]
+    fn held_lookback_batches_cost_the_floor_walks_the_same_at_two_sizes() {
+        use crate::engine::routes::holds_everything_before;
+        use crate::lookback::work;
+        fn take_all() -> [u64; 5] {
+            [
+                work::take_frontiers(),
+                work::take(),
+                work::take_visits(),
+                work::take_floor_candidates(),
+                crate::metrics::work::take_position_compares(),
+            ]
+        }
+        let sql = "CREATE VIEW v AS SELECT i.kind_id, COUNT(*) AS n FROM items i \
+                   JOIN owners o ON o.id = i.owner_id JOIN item_links l ON l.parent_id = o.id \
+                   GROUP BY i.kind_id";
+        let p = Arc::new(plan(sql));
+        let read = pos("binlog.000009", 9000);
+        let mut measured = Vec::new();
+        for n in [10u64, 10_000] {
+            let image = KeySet::from_iter([vec![Datum::Int(1)].into()]);
+            let per_alias = vec![image; p.aliases.len()];
+            // Batch k's window ends after `read` (nothing is due); its `from` falls as k grows.
+            let window = |lb: &mut Lookback| {
+                for k in 0..n {
+                    let until = pos("binlog.000010", 100 + k);
+                    lb.remember(until, pos("binlog.000003", 2 * n - k), &[1], &per_alias);
+                }
+            };
+            let oldest = pos("binlog.000003", n + 1);
+            let mut version = live(&p, false, None);
+            window(&mut version.recent);
+            let mut build = next(&p, pos("binlog.000002", 200), None);
+            build.partial = true;
+            window(&mut build.recent);
+            let mut slots = [slot(Some(version), Some(build))];
+            let mut floor = read.clone();
+            take_all();
+
+            let ((), boundary_allocs) = crate::alloc_measure::count(|| {
+                prune_lookbacks(&mut slots, &read);
+                std::hint::black_box(pending_floors_into(&mut floor, &slots, |_| None, false));
+            });
+            let boundary = take_all();
+            let (saved, save_allocs) =
+                crate::alloc_measure::count(|| save_floor_of(&read, &slots, |_| None, None));
+            let save = take_all();
+            let (claimed, claim_allocs) = crate::alloc_measure::count(|| {
+                holds_everything_before(&slots[0], |_| None, &read)
+            });
+            let claim = take_all();
+
+            assert_eq!(floor, read, "the boundary walk takes no lookback floor at H={n}");
+            assert_eq!(saved, oldest, "the save waits for the oldest `from` at H={n}");
+            assert!(!claimed, "the images held below `read` refuse the claim at H={n}");
+            let live_recent = &slots[0].live.as_ref().expect("live").recent;
+            assert_eq!(live_recent.key_count() as u64, n, "nothing was due at H={n}");
+            // [frontier peeks, heap compares, image visits, floor candidates, position compares]
+            assert_eq!(boundary, [1, 0, 0, 0, 0], "boundary at H={n}");
+            assert_eq!(save, [0, 0, 0, 2, 2], "save at H={n}");
+            assert_eq!(claim, [0, 0, 0, 2, 0], "DDL claim at H={n}");
+            assert_eq!(boundary_allocs, 0, "the boundary allocates nothing at H={n}");
+            println!(
+                "H={n}: boundary {boundary:?} allocations={boundary_allocs}; save {save:?} \
+                 allocations={save_allocs}; DDL claim {claim:?} allocations={claim_allocs}"
+            );
+            measured.push((boundary, save, claim, boundary_allocs, save_allocs, claim_allocs));
+        }
+        assert_eq!(measured[0], measured[1], "the same work at both sizes");
     }
 
     /// #57: an idle beat moves a PostgreSQL source's boundary over WAL no view reads, and the same
