@@ -62,7 +62,7 @@ const OPEN_MAX: u64 = 33;
 /// Why this server cannot measure the memory of each session's prepared statements, or `None`
 /// when it can: `performance_schema` with the statement memory and statement-prepare instruments
 /// enabled (docker-compose.test.yml turns them on for mysql80 and mysql84 only).
-async fn statement_memory_unmeasured(c: &mut Conn) -> Option<String> {
+async fn statement_memory_unmeasured(c: &mut mysql_async::Conn) -> Option<String> {
     let enabled = scalar_i64(
         c,
         "SELECT COUNT(*) FROM performance_schema.setup_instruments WHERE ENABLED = 'YES' AND \
@@ -125,7 +125,10 @@ async fn burst_and_measure(ctx: &Ctx, tag: &str, items: usize) -> Result<Stateme
 
 /// The prepared statements of every session using `schema` but the probe's own, per session, as
 /// the server accounts them.
-async fn session_statement_memory(probe: &mut Conn, schema: &str) -> Result<StatementMemory> {
+async fn session_statement_memory(
+    probe: &mut mysql_async::Conn,
+    schema: &str,
+) -> Result<StatementMemory> {
     let sql = format!(
         "SELECT t.PROCESSLIST_ID, \
            (SELECT COUNT(*) FROM performance_schema.prepared_statements_instances p \
@@ -144,7 +147,7 @@ async fn session_statement_memory(probe: &mut Conn, schema: &str) -> Result<Stat
             .with_context(|| format!("not a count: {v:?}"))
     };
     let mut out = StatementMemory::default();
-    for r in rows(probe, &sql).await? {
+    for r in common::rows(probe, &sql).await? {
         out.sessions += 1;
         out.open = out.open.max(num(&r[1])?);
         out.retained = out.retained.max(num(&r[2])?);
