@@ -1232,6 +1232,12 @@ fn open_gate() -> Result<()> {
 /// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row. A
 /// statement of more parameters than [`PREPARED_PARAMS_KEPT`] is closed after it, refused, failed
 /// or done, so a burst's large batches do not stay prepared on the target.
+///
+/// Cost per write statement (one per batch of a flush chunk): at most 64 parameters, unchanged.
+/// More: the same prepare and execute, the prepare a round trip because a closed text is never
+/// cached (an identical large batch is no longer reused), then the close: one COM_STMT_CLOSE the
+/// server does not answer (no round trip), the driver's O(1) cache removal (one hash of the text,
+/// as its insert did) and its boxed future; nothing per row.
 async fn exec_write<C: Queryable>(
     conn: &mut C,
     sql: String,
@@ -2331,7 +2337,7 @@ pub(crate) fn keeps_prepared(params: usize) -> bool {
 /// with `NOT IN (subquery)` once the subquery's result changes between empty and non-empty (it
 /// keeps answering as before; docs/server-setup.md). A statement of more parameters than
 /// [`PREPARED_PARAMS_KEPT`] is closed after it too, on every server, so a burst's large lookups
-/// do not stay prepared. Any other statement is cached.
+/// do not stay prepared. Any other statement is cached. Cost: [`exec_rows`]'s, nothing more.
 pub async fn exec_source<T>(
     src: &mut Conn,
     sql: String,
@@ -2347,6 +2353,16 @@ where
 /// The rows of `sql` run once on `conn` with `params`. With `cache`, a statement [`keeps_prepared`]
 /// allows is run through the connection's statement cache; any other is prepared for this
 /// execution only and closed after it, failed or not.
+///
+/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
+/// per [`read_old`]): cached and at most 64 parameters, unchanged: the cached statement (a prepare
+/// round trip only on a cache miss) and one execute, its rows into the returned `Vec` as before.
+/// Otherwise one prepare (a round trip: a closed text is never cached), one execute and one
+/// COM_STMT_CLOSE the server does not answer (no round trip), plus the driver's O(1) cache removal
+/// (one hash of the text); nothing per row. The prepare caches the text first, so in a full cache
+/// it pushes out the least recently used statement, as any new text did before; the close frees
+/// that slot again, so large statements evict at most one cached statement per refill of the
+/// cache instead of one each.
 pub(crate) async fn exec_rows<C, T>(
     conn: &mut C,
     sql: String,
@@ -3195,6 +3211,12 @@ pub(crate) fn row_deletes<'a>(
 }
 
 /// Current MV rows of the units in `chunk` (all rows when `None`).
+///
+/// Cost per call (once per flush chunk; `chunk` holds at most `query_chunk` units, `None` is the
+/// whole-view refresh): one statement through [`exec_rows`] (its cost there; the close only when
+/// the unit filter binds more than 64 parameters), then the walk as before: [`Layout::normalize`]
+/// of each row read, O(columns), collected into the returned `Vec`, as many rows as the chunk's
+/// units hold; nothing added per row.
 pub async fn read_old(
     conn: &mut Conn,
     schema: &str,

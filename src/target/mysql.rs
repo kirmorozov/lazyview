@@ -683,6 +683,14 @@ pub(crate) fn layout_matches<C: ColumnInfo>(layout: &Layout, existing: &[C]) -> 
 /// Cost per batch: no new statement, at most `per` driver rows and at most `per` units in the
 /// batch; the allocations are the current row, its key and the batch set. `per` is the existing
 /// `query_chunk` bound clamped to the filter parameter budget.
+///
+/// Cost per call (once per lookup-path read of a chunk of keys or of a pinned child's presence):
+/// one prepare through the statement cache as before (a round trip only on a miss; a statement of
+/// more than 64 parameters is never cached, see `crate::mv::PREPARED_PARAMS_KEPT`) and one
+/// execute whose open result set is the cursor; per row, its unit key (O(unit columns)) into the
+/// batch set; per batch, one `sink` call. When the filter binds more than 64 parameters, after the
+/// cursor: one COM_STMT_CLOSE the server does not answer (no round trip) and the driver's O(1)
+/// cache removal. The block that holds the cursor is awaited in place: no allocation of its own.
 #[allow(clippy::too_many_arguments)] // read_materialized: the batch, metrics and sink are its explicit inputs.
 pub(crate) async fn read_materialized(
     conn: &mut Conn,
