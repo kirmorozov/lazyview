@@ -1229,21 +1229,33 @@ fn open_gate() -> Result<()> {
 /// own whenever the connection's statement cache does not hold the text yet, and a freeze in it would
 /// otherwise send the execute out on the wake unasked. The two steps are the ones `exec_drop` took on
 /// a text: the cached statement, prepared and cached if it was not, then its execute. Split, they
-/// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row.
+/// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row. A
+/// statement of more parameters than [`PREPARED_PARAMS_KEPT`] is closed after it, refused, failed
+/// or done, so a burst's large batches do not stay prepared on the target.
 async fn exec_write<C: Queryable>(
     conn: &mut C,
     sql: String,
     params: Vec<Value>,
     gate: Gate<'_>,
 ) -> Result<()> {
+    let keep = keeps_prepared(params.len());
     let stmt = conn
         .prep(sql.as_str())
         .await
         .map_err(|e| LockConflict::attach(&sql, e.into()))?;
-    gate.check()?;
-    conn.exec_drop(&stmt, params)
-        .await
-        .map_err(|e| LockConflict::attach(&sql, e.into()))
+    let done = match gate.check() {
+        Ok(()) => conn
+            .exec_drop(&stmt, params)
+            .await
+            .map_err(|e| LockConflict::attach(&sql, e.into())),
+        Err(refused) => Err(refused),
+    };
+    if keep {
+        return done;
+    }
+    let closed = conn.close(stmt).await;
+    done?;
+    Ok(closed?)
 }
 
 /// Multi-row parameterized INSERTs (upserts with `upsert`, see [`Layout::row_key`]), at most
@@ -2288,10 +2300,37 @@ pub async fn read_source(
     }
 }
 
+/// The most parameters a statement may bind and still stay prepared on its connection once it has
+/// run ([`keeps_prepared`]).
+///
+/// The driver keeps the last 32 statements of a connection prepared on the server (its statement
+/// cache), and the server holds each one's whole parse tree for as long as it stays prepared: about
+/// 0.6 KB per parameter of an `IN` list and 4.8 KB per row of a lookup's changed-rows table, so 7.2
+/// MB for a lookup of one chunk of 1,000 three-column rows (`Prepared_statement::main_mem_root`,
+/// measured on MySQL 8.0.46 and 8.4.13). Those statements are as many texts as there are chunk
+/// lengths and alias sets, so a burst filled the cache with its largest ones and the session held
+/// them all: 409 MB on one source session after 2,000 parent rows in
+/// `reg_prepared_statement_memory_is_bounded_under_a_burst` (tests/regressions/stmt_memory.rs), 2.2
+/// GB in the report it reproduces. Bound by this, what a connection keeps is at most 32 statements
+/// of the view's own size plus this many parameters each, whatever the burst; a statement with more
+/// is prepared, run once and closed. That costs no round trip (the close is a packet the server
+/// does not answer), only the reuse of the same large text, which a statement of more than this
+/// many parameters pays for with as many keys. The one-row changes of a steady stream bind far
+/// fewer and stay cached.
+pub(crate) const PREPARED_PARAMS_KEPT: usize = 64;
+
+/// Whether a statement binding `params` parameters stays prepared on its connection once it has run
+/// (see [`PREPARED_PARAMS_KEPT`]); otherwise it is closed right after its execution.
+pub(crate) fn keeps_prepared(params: usize) -> bool {
+    params <= PREPARED_PARAMS_KEPT
+}
+
 /// Runs a read of the sources. `fresh` (MariaDB): the statement is prepared for this execution
 /// only and closed after it. MariaDB returns a stale result for a re-executed prepared statement
 /// with `NOT IN (subquery)` once the subquery's result changes between empty and non-empty (it
-/// keeps answering as before; docs/server-setup.md). Without `fresh` the statement is cached.
+/// keeps answering as before; docs/server-setup.md). A statement of more parameters than
+/// [`PREPARED_PARAMS_KEPT`] is closed after it too, on every server, so a burst's large lookups
+/// do not stay prepared. Any other statement is cached.
 pub async fn exec_source<T>(
     src: &mut Conn,
     sql: String,
@@ -2301,12 +2340,28 @@ pub async fn exec_source<T>(
 where
     T: FromRow + Send + 'static,
 {
-    if !fresh {
-        return Ok(src.exec(sql, params).await?);
+    exec_rows(src, sql, params, !fresh).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`. With `cache`, a statement [`keeps_prepared`]
+/// allows is run through the connection's statement cache; any other is prepared for this
+/// execution only and closed after it, failed or not.
+pub(crate) async fn exec_rows<C, T>(
+    conn: &mut C,
+    sql: String,
+    params: Vec<Value>,
+    cache: bool,
+) -> Result<Vec<T>>
+where
+    C: Queryable,
+    T: FromRow + Send + 'static,
+{
+    if cache && keeps_prepared(params.len()) {
+        return Ok(conn.exec(sql, params).await?);
     }
-    let stmt = src.prep(sql).await?;
-    let rows = src.exec(&stmt, params).await;
-    let closed = src.close(stmt).await;
+    let stmt = conn.prep(sql).await?;
+    let rows = conn.exec(&stmt, params).await;
+    let closed = conn.close(stmt).await;
     let rows = rows?;
     closed?;
     Ok(rows)
@@ -3153,17 +3208,14 @@ pub async fn read_old(
         Some(c) => crate::target::unit_filter(kind, c, &unit_cols, &layout.unit_kinds()),
         None => ("TRUE".to_string(), Vec::new()),
     };
-    let old: Vec<Row> = conn
-        .exec(
-            format!(
-                "SELECT {} FROM {}.{} WHERE {filter}",
-                layout.read_list(),
-                q(schema),
-                q(table)
-            ),
-            params,
-        )
-        .await?;
+    let sql = format!(
+        "SELECT {} FROM {}.{} WHERE {filter}",
+        layout.read_list(),
+        q(schema),
+        q(table)
+    );
+    // A chunk's read stays prepared only while it is small (see [`PREPARED_PARAMS_KEPT`]).
+    let old: Vec<Row> = exec_rows(conn, sql, params, true).await?;
     Metrics::add(&metrics.mv_queries, 1);
     Ok(old
         .into_iter()
