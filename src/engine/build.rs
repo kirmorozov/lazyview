@@ -3151,6 +3151,9 @@ pub(super) async fn build_task(
                 // declares, and what the record says it built (#624: the record alone lags a pass
                 // that has built a declared index and not been folded yet, and the declared index
                 // was carried as the operator's).
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: a build (`build_task`), once.
                 let owned = target::decls::owned_names(
                     &name,
                     &spec.decls,
@@ -3204,6 +3207,9 @@ pub(super) async fn build_task(
                     );
                     carry_all.push((spec.target.clone(), carry.clone()));
                 }
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: a build (`build_task`), once.
                 let declared = target::decls::apply_shadow(
                     c,
                     srv,

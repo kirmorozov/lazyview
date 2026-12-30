@@ -885,6 +885,10 @@ impl Engine {
             .failed
             .iter()
             .filter_map(|(t, e)| {
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: PER FLUSH, bounded: one call per collision failure among
+                // the flush's writes (at most one per target write of the flush); never per event.
                 self.declared_collision(i, t, e)
                     .map(|(p, _)| (t.clone(), p))
             })

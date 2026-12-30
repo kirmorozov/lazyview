@@ -1006,6 +1006,10 @@ impl Engine {
         // refreshes have been applied. Started, never waited for: each target's turn runs off the
         // binlog loop under the one liveness rule (`crate::engine::reconcile`), so a target that
         // stops answering costs its own turn and never this flush.
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: PER FLUSH, bounded: once per flush, reaching `desired` only through a completed
+        // pass's fold.
         self.idx_service().await;
         if let Err(e) = self.persist_position(false).await {
             self.meta_failed(e, "saving the binlog position").await?;

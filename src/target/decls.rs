@@ -795,13 +795,15 @@ pub(crate) fn covered_by_pk(decls: &[IndexDecl], layout: &Layout) -> Vec<(String
 /// which the index-failure rule would then have to drop. Plain and FULLTEXT declarations, and the
 /// exact-key rule of [`covered_by_pk`], never come here.
 ///
-/// Cost: with D declared columns, n visible columns and S proven positions in all, the check is
-/// O(D*n + S*D) comparisons and does no target I/O. It runs once per declaration validation at
-/// planning/build, start/resume, and each due index pass (including the periodic `RECHECK` pass).
-/// Flush-boundary folds are bounded by completed index-pass jobs. The failed-write collision caller
-/// at `src/engine/indexes.rs:1080` can also run during a flush, once per failed-target entry (and
-/// once for a lag retry's first failure), bounded by the plan-time target list. It is not called
-/// per binlog event or per row.
+/// Cost, for one UNIQUE declaration `d` (guard R3): D = `d`'s declared columns, n = the view's
+/// visible columns, S = the proof positions over all its sets (the query's alternatives and the
+/// table key), k = one set's length, U = the distinct sets (at most the alternatives plus one). The
+/// check is O(D*n + S*D + sum_k (k log k + k log 2U)) comparisons and does no target I/O: the name
+/// lookups are O(D*n), the coverage scan O(S*D). Only a refusal also clones, sorts, dedups and
+/// inserts each set into a BTreeSet; `log 2U` counts the one comparison of the first insert. A name
+/// comparison is one step, since the servers cap identifiers at 64 bytes. `pk_key` is O(n) with at
+/// most 16 key-prefix tries (`MAX_KEY_PARTS`). Where it runs, and the sum over the view's
+/// declarations: see [`desired`].
 fn unique_proven(view: &str, d: &IndexDecl, layout: &Layout) -> Result<()> {
     let shown: Vec<&crate::mv::MvCol> = layout.cols.iter().take(layout.n_visible).collect();
     let declared: Vec<usize> = d
@@ -872,15 +874,23 @@ fn unique_proven(view: &str, d: &IndexDecl, layout: &Layout) -> Result<()> {
 /// **product** ([`rules`]) and only the key budget and the naming rules the SQL [`Kind`], because the
 /// two products of one family answer `FULLTEXT` differently.
 ///
-/// Cost (guard R3): validation is O(D*n + S*D) per declaration and has no target I/O. Planning and
-/// build callers validate once per plan/build. The engine's five direct sites are
-/// `src/engine/indexes.rs:414` (start/resume), `:450` (converged index-pass fold), `:481`
-/// (start/resume and converged fold), `:516` (start/resume and converged fold), and `:1080`
-/// (failed-write collision classification). The ordinary sites run at start/resume or when a
-/// completed index pass folds; `idx_service` is called once per flush, but that fold is bounded by
-/// completed target jobs, and periodic rechecks use `RECHECK`. Site `:1080` can run during a flush,
-/// once per failed-target entry (and once for a lag retry's first failure), bounded by the plan-time
-/// target list; none runs per binlog event.
+/// Cost (guard R3): one call validates the view's M declarations, and each UNIQUE one costs the
+/// [`unique_proven`] bound (D, n, S, k, U as defined there). No target I/O. The other checks are
+/// unchanged by the set dedup. Where it runs, by call site (each carries the same cost line):
+/// - start/resume, once per view or target: `src/engine/startup.rs:2222` and `:2337`,
+///   `src/engine/indexes.rs:398` and `:414`.
+/// - a completed index pass (the converged fold, `idx_fold_view`): `src/engine/indexes.rs:450`,
+///   `:481`, `:516`, `:578`, and `src/engine/reconcile.rs:903-905`. A pass starts when due, on the
+///   `RECHECK` grid (`src/engine/indexes.rs:27`) or sooner when it has work left.
+/// - an index pass run by its target's turn, off the binlog loop: `src/engine/reconcile.rs:418`,
+///   `:433`, `:469`.
+/// - a build: `src/engine/build.rs:3154` and `:3207`.
+/// - PER FLUSH, bounded: `src/engine/flush.rs:1009` (`idx_service`, once per flush, reaching this
+///   only through a completed pass's fold), and `src/engine/refresh.rs:888` (`note_refresh`, one
+///   call per collision failure among the flush's writes, at most one per target write of that
+///   flush), which calls `src/engine/indexes.rs:1080` (`declared_collision`).
+/// - `src/engine/lag.rs:2921` (`lag_end`): once per failed lag retry of a target, after its flush.
+/// Never per binlog event or per row.
 pub(crate) fn desired(
     view: &str,
     decls: &[IndexDecl],

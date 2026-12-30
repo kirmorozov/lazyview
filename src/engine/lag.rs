@@ -2918,6 +2918,10 @@ impl Engine {
                 // drops it, and the write is retried once the pass has run — the flush never
                 // stalls on it, and it is not the target's failure (no down report, no backoff
                 // toward one). A first refusal is a failure like any other, retried after the flush.
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: once per failed lag retry of a target, after its flush;
+                // never per event.
                 if let Some((phys, refusal)) = self.declared_collision(i, &t, &e) {
                     let recorded = refusal
                         .stmts
