@@ -975,7 +975,6 @@ impl Budget {
 /// One target of a [`Job`].
 pub struct TargetJob {
     pub name: String,
-    pub kind: crate::target::Kind,
     pub schema: String,
     pub write: WriteOpts,
     pub endpoint: Arc<Endpoint>,
@@ -2234,6 +2233,18 @@ async fn read_chunk(
     }
 }
 
+/// Record one CPU-permit acquisition without allocating or doing work proportional to the rows.
+/// The counter includes acquisitions that found a permit immediately available, so the nanosecond
+/// counter divided by the wait counter is the mean acquisition wait per offload.
+fn note_cpu_permit_wait(metrics: &Metrics, started: Instant) {
+    let waited = started.elapsed().as_nanos();
+    Metrics::add(
+        &metrics.supervisor_cpu_offload_wait_ns,
+        u64::try_from(waited).unwrap_or(u64::MAX),
+    );
+    Metrics::add(&metrics.supervisor_cpu_offload_waits, 1);
+}
+
 /// Prepares a chunk's rows and writes them to every target not failed yet (concurrently). The
 /// ordinary chunk op and the vanished op's `Ambiguous` answer share this; a delete-only op
 /// reaches the target through [`write_op`] directly.
@@ -2247,7 +2258,9 @@ async fn write_chunk(run: Arc<Run>, chunk: Option<UnitChunk>, rows: Vec<Vec<Valu
     let _held = run.budget.hold(rows.len());
     let prepared = if rows.len() >= OFFLOAD_ROWS {
         let layout = job.layout.clone();
+        let wait_started = Instant::now();
         let _cpu = run.cpu.clone().acquire_owned().await;
+        note_cpu_permit_wait(&run.metrics, wait_started);
         Metrics::add(&run.metrics.supervisor_cpu_offloads, 1);
         tokio::task::spawn_blocking(move || mv::prepare(&layout, rows))
             .await
@@ -2713,7 +2726,9 @@ async fn diff(run: &Run, old: Vec<Vec<Value>>, new: &Arc<Prepared>) -> Result<Di
         return Ok(mv::diff(&run.job.layout, old, new));
     }
     let (layout, new) = (run.job.layout.clone(), new.clone());
+    let wait_started = Instant::now();
     let _cpu = run.cpu.clone().acquire_owned().await;
+    note_cpu_permit_wait(&run.metrics, wait_started);
     Metrics::add(&run.metrics.supervisor_cpu_offloads, 1);
     tokio::task::spawn_blocking(move || mv::diff(&layout, old, &new))
         .await

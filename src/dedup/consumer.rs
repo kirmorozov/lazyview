@@ -678,7 +678,7 @@ fn send<U, S: Sink<U>>(t: usize, s: SpaceId, k: Tuple, op: Op, cascaded: bool, s
 }
 
 /// Records the effect of a parent-row change the storage engine cascades into the child
-/// table `cas`'s target reads (ported from `accumulate::feed_cascade`, same decisions).
+/// table `cas`'s target reads (ported from `accumulate::feed_cascade_with_image`, same decisions).
 /// The consumer never rebuilds: a short parent image becomes a note for the caller's
 /// safety net (guard R1 c).
 fn cascade<U, S: Sink<U>>(
@@ -819,7 +819,7 @@ fn derived<U, S: Sink<U>>(
 }
 
 /// A child row of a mapped cascade keeps its entry in the cache of `(target, plan)` (ported from
-/// `accumulate::feed_map`, same decisions): an update of no stored column, and a row neither
+/// `accumulate::feed_map_with_image`, same decisions): an update of no stored column, and a row neither
 /// image keeps, are nothing; while the cache seeds the change goes to its log instead, which is
 /// what makes the caller hold the position until [`Consumer::install`]. No id.
 fn feed_map<U, S: Sink<U>>(

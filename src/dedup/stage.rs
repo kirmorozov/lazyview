@@ -41,12 +41,6 @@ impl<U: Hash + Eq + Clone> Staged<U> {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.per
-            .iter()
-            .all(|(_, ids, items)| ids.iter().all(IdSet::is_empty) && items.is_empty())
-    }
-
     pub fn drop_target(&mut self, t: usize) {
         if let Ok(i) = self.per.binary_search_by(|(slot, _, _)| slot.cmp(&t)) {
             self.per.remove(i);

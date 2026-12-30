@@ -14,6 +14,12 @@ use sqlparser::ast::{
 /// the view's own is taken for a place only if it spells a whole name between two of them.
 const MARK: char = '\u{E000}';
 
+/// Whether `text` (a name or a parameter of a tree) holds a place of a template rather than a name
+/// of the statement: [`super::rewrite`] leaves such a node as it is.
+pub(crate) fn holds_place(text: &str) -> bool {
+    text.contains(MARK)
+}
+
 /// What a flush puts into a statement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Place {

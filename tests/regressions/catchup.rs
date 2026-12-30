@@ -2264,7 +2264,7 @@ fn reg_whole_view_sweep_memory_is_bounded_by_the_batch() {
     });
 }
 
-// Helpers of the mv-level JSON unit tests (they drive `mv::apply` directly).
+// Helpers of the mv-level JSON unit tests (they drive `mv::apply_prepared` directly).
 
 // ---------------------------------------------------------------------------------------------
 // The off-loop catch-up of the changes buffered during a build (N-03): the three rounds of
