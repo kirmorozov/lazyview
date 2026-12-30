@@ -153,6 +153,7 @@ PGSRC_LEGS_PINNED=(
   cursor
   ddl-check
   engine-build
+  engine-defs
   engine-reads
   engine-repair
   engine-stream
