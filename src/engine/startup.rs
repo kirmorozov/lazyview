@@ -825,11 +825,32 @@ impl Engine {
         // A PostgreSQL source's are its connect gate's (E3a): the server's half runs here, once,
         // and refuses the run (settings, role, publication); the view's half runs when each view
         // is planned (`Engine::plan_and_read`), so the caps hold of every view that runs.
+        // Failover finding E: a PostgreSQL metadata store on the source's own endpoint writes every
+        // status save into the source's WAL, so the slot's ack of a saved position waits until the
+        // stream has read that save back (`crate::pgsrc::ack`). The metadata role resolves to
+        // `LAZYVIEW_DSN` unless its own DSN is set, so the same text is the same endpoint; a store on
+        // another endpoint keeps acks following saves.
+        let pg_meta_on_source = family == crate::dialect::Family::Postgres
+            && matches!(&meta_opts, target::Opts::Postgres(d) if *d == cfg.dsn);
         let caps = if src.is_postgres() {
             let report = src
                 .pg_preflight_server(&cfg.publication)
                 .await
                 .context("the PostgreSQL source's connect gate")?;
+            // E3d: definitions on the source reach a running engine through the stream, so the
+            // publication must carry their table; one that does not is warned once, as a binlog
+            // filter that drops the definitions schema is on a MySQL-family source
+            // (`binlog_filter_checks`). A store on another endpoint is not this stream's: its
+            // definitions are read at a start, as on a MySQL-family source whose store is elsewhere.
+            if pg_meta_on_source {
+                if let Err(e) = src.pg_preflight_defs(&cfg.publication, &defs_schema).await {
+                    warn!(
+                        "the definitions table `{defs_schema}`.`{}` is not in the stream, so a new \
+                         or edited definition is noticed only when the service restarts: {e:#}",
+                        meta::DEFS
+                    );
+                }
+            }
             info!(
                 publication = %cfg.publication,
                 max_slot_wal_keep_size = ?report.max_slot_wal_keep_size,
@@ -895,13 +916,6 @@ impl Engine {
             &metrics.gauges.index_recheck_epoch_ms,
             crate::metrics::unix_millis(),
         );
-        // Failover finding E: a PostgreSQL metadata store on the source's own endpoint writes every
-        // status save into the source's WAL, so the slot's ack of a saved position waits until the
-        // stream has read that save back (`crate::pgsrc::ack`). The metadata role resolves to
-        // `LAZYVIEW_DSN` unless its own DSN is set, so the same text is the same endpoint; a store on
-        // another endpoint keeps acks following saves.
-        let pg_meta_on_source = family == crate::dialect::Family::Postgres
-            && matches!(&meta_opts, target::Opts::Postgres(d) if *d == cfg.dsn);
         let mut e = Engine {
             cfg,
             metrics,
@@ -1209,6 +1223,12 @@ impl Engine {
                 Ok((at, id)) => {
                     if !matches!(admission, StartAdmission::Resume(_)) {
                         start = at;
+                        // E3d: the definitions were read above, before the slot's point was fixed,
+                        // so a definition committed in between is in neither that read nor the
+                        // stream. The first flush reads them once more, under its fence (an
+                        // unchanged definition reloads as a no-op). A resumed start needs nothing:
+                        // its stream replays from a cursor saved before that read.
+                        e.defs_dirty = true;
                     }
                     pg_identity = id;
                 }
@@ -1470,9 +1490,10 @@ impl Engine {
         // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
         // definition is a no-op). Read before the position, a commit in between was in neither and its
         // view was never built.
-        // A PostgreSQL source's definitions were read for its admission, above: no stream carries the
-        // definitions table to a PostgreSQL run, so they are read at a start only, and the builds this
-        // read starts are the wave the snapshot was taken for.
+        // A PostgreSQL source's definitions were read for its admission, above, and the builds this
+        // read starts are the wave the snapshot was taken for. A later change reaches the run the way
+        // it reaches a MySQL one: the publication carries the definitions table, and its rows raise
+        // `defs_dirty` (`Engine::postgres_row_feed`).
         let defs = match pg_defs {
             Some(defs) => defs,
             None => {

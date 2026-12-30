@@ -1744,7 +1744,10 @@ impl Engine {
             PgItem::Row { .. } => {
                 // #853: every change a publication carries is a table the views of this stream
                 // were subscribed for, so a transaction with a row of it is one the position save
-                // is owed (see the arm of `PgItem::Commit` and `Engine::txn_view_seen`).
+                // is owed (see the arm of `PgItem::Commit` and `Engine::txn_view_seen`). E3d: the
+                // definitions table counts too — the re-read it asks for is a read of the source
+                // cluster, so it needs the same xid fence a delivered change does
+                // (`Engine::pg_delivered`).
                 self.txn_view_seen = true;
                 self.postgres_row_feed(reader, item).await
             }
@@ -1935,6 +1938,18 @@ impl Engine {
                 // layout change (it runs on the executor, which maps), and a table that really did
                 // gain a column is one, on the rebuild path.
                 let (key, width) = match reader.relation(*rel_id) {
+                    // E3d: a row of the definitions table (the publication carries it when it lives
+                    // in the source database) is the signal the binlog rows arm raises for a MySQL
+                    // source (`Item::Rows`, `key == self.own_defs`): the next flush re-reads the
+                    // definitions under its fence; the row itself is never applied. It is never
+                    // cached, so every row of it takes this branch: two string compares against the
+                    // owned pair and no allocation. A row of any other relation pays those two
+                    // compares once per transaction (the cache miss), never per row.
+                    Ok(t) if t.schema == self.own_defs.0 && t.name == self.own_defs.1 => {
+                        self.defs_dirty = true;
+                        self.first_dirty.get_or_insert_with(Instant::now);
+                        return Ok(());
+                    }
                     Ok(t) => ((t.schema.clone(), t.name.clone()), t.columns.len() as u64),
                     Err(e) => bail!(
                         "a {op:?} of relation {rel_id} is unreadable: {e:#}. The relation's \

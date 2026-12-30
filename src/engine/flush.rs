@@ -428,13 +428,11 @@ impl Engine {
             SourceItem::Mysql(Item::Rows { table_id, .. }) => !own_ids.contains(table_id),
             SourceItem::Mysql(Item::Statement { .. }) => true,
             // S2g: the PostgreSQL arm's answer. A row or a truncate is a change the targets owe —
-            // there is no `own_ids` filter to apply, because the engine's own bookkeeping tables
-            // are MySQL-family tables this stream cannot carry (its rows come from a publication
-            // of the source's tables, and the engine writes nothing to a PostgreSQL source). The
-            // rest of the items carry no change: the boundaries, the beat, and a record with no
-            // handling here. (None of this is reachable while the row arm refuses: see
-            // `Engine::on_postgres_item`; the classification is written now so that S2h's feed
-            // finds the question already answered rather than inventing one.)
+            // there is no `own_ids` filter to apply: the publication is the DBA's list of the
+            // views' tables, and the one table of lazyview's it may also carry is the definitions
+            // table (E3d), written by the management user, a few rows per edit. Such a row counts
+            // as owed here, which can add only its own bytes to `owed_bytes`. The rest of the
+            // items carry no change: the boundaries, the beat, and a record with no handling here.
             SourceItem::Postgres(PgItem::Row { .. } | PgItem::Truncate { .. }) => true,
             _ => false,
         }

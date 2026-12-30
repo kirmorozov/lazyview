@@ -391,6 +391,23 @@ impl SourceConnection {
         }
     }
 
+    /// Whether a PostgreSQL source's publication carries the definitions table whole (E3d,
+    /// [`crate::pgsrc::preflight::defs`]). Once per start, when the definitions live on the source.
+    pub(super) async fn pg_preflight_defs(
+        &mut self,
+        publication: &str,
+        defs_schema: &str,
+    ) -> Result<()> {
+        match self {
+            SourceConnection::Postgres(c) => {
+                crate::pgsrc::preflight::defs(&c.client, publication, defs_schema).await
+            }
+            SourceConnection::Mysql(_) => {
+                bail!("the PostgreSQL connect gate is not asked of a MySQL-family source")
+            }
+        }
+    }
+
     /// One view's half of a PostgreSQL source's connect gate (E3a): the publication covers its
     /// tables whole and each logs its whole old row ([`crate::pgsrc::preflight::view`]). Once per
     /// plan of the view, never per event.
@@ -545,6 +562,7 @@ impl RoleConn<SourceConnection> {
     role_operation!(
         pg_preflight_server(publication: &str) -> Result<crate::pgsrc::preflight::Report>
     );
+    role_operation!(pg_preflight_defs(publication: &str, defs_schema: &str) -> Result<()>);
     role_operation!(
         pg_preflight_view(
             publication: &str,

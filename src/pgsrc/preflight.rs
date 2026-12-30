@@ -591,6 +591,20 @@ pub async fn server<C: GenericClient>(client: &C, publication: &str) -> Result<R
     Ok(report(settings, caps(&Observed { old_image: true })))
 }
 
+/// Whether the publication carries the definitions table `defs_schema`.`_lazyview` whole (E3d): a
+/// running engine sees a new or edited definition through the rows of that table in its stream,
+/// the way a MySQL-family source's binlog carries them. `Err` is the publication's answer in
+/// [`check_publication`]'s words, with the `ALTER PUBLICATION` the DBA runs; the caller warns with
+/// it and runs (a definition is then noticed at the next start), as a binlog filter that drops the
+/// definitions schema is warned on a MySQL-family source. No old row is asked of it: its rows only
+/// say that the definitions changed. Once per start, two statements.
+pub async fn defs<C: GenericClient>(client: &C, publication: &str, defs_schema: &str) -> Result<()> {
+    let info = read_publication(client, publication).await?;
+    let covered = read_covered(client, publication).await?;
+    let table = Planned::new(defs_schema, crate::meta::DEFS, None, false);
+    check_publication(publication, info.as_ref(), &covered, &[table])
+}
+
 /// The view's half of the connect gate (E3a): the publication covers each table `planned` names,
 /// whole, and each is a plain table that logs its whole old row. `planned` is ONE view's tables
 /// ([`Planned::from_view`]); an `Err` is that view's refusal, the one line the operator reads on it,
