@@ -1936,6 +1936,7 @@ fn route_kept_overflow(
             l.lag.insert(t, g);
         }
     }
+    slots[i].sync_down_due();
 }
 
 impl Engine {
@@ -2349,6 +2350,15 @@ impl Engine {
     /// One flush cannot pick the same target twice: its retry is awaited before the next one
     /// begins.
     pub(super) fn lag_due(&mut self, i: usize, take: bool) -> Vec<LagRetry> {
+        let due = self.claim_lag_due(i, take);
+        // The entries a due behind flag seeded, and the groups `take` moved out of the map.
+        self.slots[i].sync_down_due();
+        due
+    }
+
+    /// [`Self::lag_due`]'s claims, every return of it: the caller brings [`Slot::down_due`] up to
+    /// date once it returns.
+    fn claim_lag_due(&mut self, i: usize, take: bool) -> Vec<LagRetry> {
         // A routine rebuild is being swapped in: its changes wait for it (see `finish_next`),
         // and with them its retries (as in `live_begin`).
         if self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
@@ -2796,6 +2806,7 @@ impl Engine {
             shed: false,
             keys_shed: false,
         });
+        self.slots[i].sync_down_due();
         true
     }
 
@@ -2828,7 +2839,18 @@ impl Engine {
     /// of a concurrent retry added to it — [`Self::note_refresh`] gives a target that is behind
     /// the units this flush applied elsewhere — is kept with it, and put back last: `l` borrows
     /// the slot, and `target_down` and `rebuild_routes` need `self` to itself.
-    pub(super) async fn lag_end(&mut self, mut retry: LagRetry, r: Result<Refreshed>) {
+    pub(super) async fn lag_end(&mut self, retry: LagRetry, r: Result<Refreshed>) {
+        let i = retry.i;
+        self.lag_fold(retry, r).await;
+        // The group put back (or dropped) and a `down` entry readmitted, on whichever arm returned.
+        if let Some(s) = self.slots.get_mut(i) {
+            s.sync_down_due();
+        }
+    }
+
+    /// [`Self::lag_end`]'s fold, every arm of it: the caller brings [`Slot::down_due`] up to date
+    /// once it returns.
+    async fn lag_fold(&mut self, mut retry: LagRetry, r: Result<Refreshed>) {
         let i = retry.i;
         // The gap-window fallback this retry's feed decided, charged as `live_end` charges it for
         // the flush's rounds (the process counter only: this buffer is a lag group's, not the

@@ -231,6 +231,7 @@ impl Engine {
             s.last_plan = None;
             s.last_plan_head = None;
             s.down.clear();
+            s.sync_down_due();
             if let Ok(p) = analyze::parse_definition(&d.effective_definition()) {
                 s.wanted = analyze::referenced_tables(&p.query, &self.schema);
                 if s.live.is_none() {
@@ -484,6 +485,7 @@ pub(super) mod tests {
             retry_at: None,
             down: BTreeMap::new(),
             asked: BTreeMap::new(),
+            down_due: None,
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,

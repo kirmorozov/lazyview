@@ -671,6 +671,16 @@ struct Slot {
     /// [`Engine::take_answers`] acts on it. An asked target is not asked again and schedules
     /// nothing: the answer itself wakes the loop.
     asked: BTreeMap<String, Option<Result<()>>>,
+    /// The earliest `retry_at` of the [`Self::down`] entries [`Engine::retry_down`] may act on
+    /// ([`Slot::down_retryable`]), or `None` when there are none: the down arm of
+    /// [`Engine::flush_deadline`], which runs at every item boundary of the binlog stream, reads
+    /// this field instead of walking `down`. A MAINTAINED value: every change of what it is made
+    /// of — a `down` entry inserted, removed or given a new `retry_at`, a target asked or answered
+    /// ([`Self::asked`]), a lag entry of the live version inserted or removed, the live version or
+    /// the definition's `targets` replaced — is followed by [`Slot::sync_down_due`] before the
+    /// engine gives the read loop back, and `flush_deadline` checks it against the walk in debug
+    /// builds.
+    down_due: Option<Instant>,
     /// Latest plan of the current definition (its mode stays visible in state `error`).
     last_plan: Option<Arc<ViewPlan>>,
     /// As [`Version::catalog_head`], for `last_plan`.
@@ -2398,6 +2408,49 @@ impl Slot {
         self.live
             .as_ref()
             .is_some_and(|l| l.lag.values().any(|g| g.unknown))
+    }
+
+    /// Whether the down target `t` is one [`Engine::retry_down`] may ask once its backoff has
+    /// passed: the definition still lists it, it is not asked already (#789: the answer wakes the
+    /// loop), and the live version keeps no lag entry for it (that entry's own `retry_at` schedules
+    /// its next attempt, and `retry_down` leaves it alone: #419). The one rule of both
+    /// `retry_down` and the deadline that wakes the loop for it ([`Slot::down_due`]).
+    ///
+    /// Cost: one scan of `targets` (the definition's list) and two map lookups keyed by target.
+    fn down_retryable(&self, t: &str) -> bool {
+        self.targets.iter().any(|x| x == t)
+            && !self.asked.contains_key(t)
+            && !self.live.as_ref().is_some_and(|l| l.lag.contains_key(t))
+    }
+
+    /// [`Slot::down_due`] as the `down` map says it now: the walk the maintained field stands for.
+    ///
+    /// Cost (guard R3): one pass over `down` with [`Slot::down_retryable`] per entry — O(down x
+    /// targets of the view), both fixed by the definition — and no allocation. It runs in
+    /// [`Slot::sync_down_due`], where those maps change (a build's report, a retry's fold, a
+    /// refresh, a target-down report, a connect asked or answered, a definition reload): never per
+    /// binlog item. [`Engine::flush_deadline`] calls it only inside its `debug_assert`.
+    fn down_due_now(&self) -> Option<Instant> {
+        self.down
+            .iter()
+            .filter(|(t, _)| self.down_retryable(t))
+            .map(|(_, d)| d.retry_at)
+            .min()
+    }
+
+    /// Brings [`Slot::down_due`] up to date after a change of what it is made of (see the field).
+    /// Cost: [`Slot::down_due_now`]'s.
+    fn sync_down_due(&mut self) {
+        self.down_due = self.down_due_now();
+    }
+
+    /// The down arm's deadline for [`Engine::flush_deadline`]: one field read, O(1) whatever
+    /// `down` and `targets` hold, with no allocation. The test-only counter is what
+    /// `down_deadline_work_is_constant_at_two_sizes` counts the reads with.
+    fn down_deadline(&self) -> Option<Instant> {
+        #[cfg(test)]
+        crate::metrics::work::down_deadline_read();
+        self.down_due
     }
 
     /// The definition read check a build of this slot carries ([`ReadCheck`]): a build that

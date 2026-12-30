@@ -193,6 +193,7 @@ impl Engine {
         self.slots[i].sweep = None;
         self.slots[i].retry_at = None;
         self.slots[i].asked.clear();
+        self.slots[i].sync_down_due();
         self.slots[i].replan_after = false;
         // Suppress routes before any target cleanup can await. The next version was taken above;
         // the halted-live filter in rebuild_routes also covers a late route rebuild.
@@ -336,6 +337,8 @@ impl Engine {
                 seed_down_target(l, t, failures, retry_at, now, &boundary);
             }
         }
+        // The entry's new `retry_at`, and the lag entry the seed may have added.
+        s.sync_down_due();
         let unknown_lag = s
             .live
             .as_ref()
@@ -380,6 +383,7 @@ impl Engine {
         e: &anyhow::Error,
     ) {
         self.slots[i].down.remove(t);
+        self.slots[i].sync_down_due();
         let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
         let msg = format!("{e:#}");
         self.set_state(name, t, id, &hash, plan, "error", Some(&msg))
@@ -399,18 +403,13 @@ impl Engine {
             if s.next.is_some() || s.waiting.is_some() || self.replan.contains_key(&s.def_id) {
                 continue;
             }
-            let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
+            if s.live.as_ref().is_none_or(|l| l.frozen) {
                 continue;
-            };
+            }
             let due: Vec<String> = s
                 .down
                 .iter()
-                .filter(|(t, d)| {
-                    d.retry_at <= now
-                        && s.targets.contains(t)
-                        && !l.lag.contains_key(t.as_str())
-                        && !s.asked.contains_key(t.as_str())
-                })
+                .filter(|(t, d)| d.retry_at <= now && s.down_retryable(t))
                 .map(|(t, _)| t.clone())
                 .collect();
             for t in due {
@@ -721,6 +720,8 @@ impl Engine {
             // `chaos_tgt_bandwidth_starvation` (witness: `owed=[] behind=[] buffered(all zero)
             // since=binlog.000003:3820537`, the reader 130 KB ahead).
             l.since = since_after_round(&l.dirty, l.since.take());
+            // The entries `owe_excluded_target` added above.
+            s.sync_down_due();
             return None;
         }
         if let Mode::Full(_) = plan.mode {
@@ -782,6 +783,7 @@ impl Engine {
                     l.behind.remove(t.as_str());
                     owe_excluded_target(l, t, &debt, &since, now);
                 }
+                self.slots[i].sync_down_due();
                 let mut reasons = RebuildReasons::one(RebuildReason::FullModeCadence);
                 reasons |= dirty.reasons_for_build();
                 self.start_next(i, plan, name, all, BuildKind::Replace, reasons)
@@ -1003,6 +1005,8 @@ impl Engine {
                 s.retry_at = Some(Instant::now() + connect_retry_delay(1));
             }
             s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
+            // The lag entries this arm added for the targets left out.
+            s.sync_down_due();
             return;
         }
         // Outside the replay window a target that did not answer is owed the keys it was asked for
@@ -1150,6 +1154,8 @@ impl Engine {
         s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
         let over = hand_kept_keys(l, &mut r, lagging, self.cfg.mem.lag_target_bytes);
         self.lag_shed_kept(i, name, over);
+        // The lag entries this refresh added for the targets it left out (above).
+        self.slots[i].sync_down_due();
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.
@@ -1343,6 +1349,7 @@ impl Engine {
                                     now,
                                 );
                             }
+                            self.slots[i].sync_down_due();
                             // The routine build holds nothing ([`building_floor`]) and `since`
                             // is cleared below, so the slot is pinned here until that build swaps
                             // in (it starts at the boundary, past the change, so its swap releases

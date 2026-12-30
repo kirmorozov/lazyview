@@ -158,6 +158,7 @@ impl Engine {
         }
         // This build connects to its targets itself: what one answered before says nothing after it.
         self.slots[idx].asked.retain(|t, _| !targets.contains(t));
+        self.slots[idx].sync_down_due();
         let def_id = self.slots[idx].def_id;
         let hash = self.slots[idx].hash.clone();
         // #278 (E4): what the shadow table was built with, so the swap can tell whether an
@@ -1978,6 +1979,8 @@ impl Engine {
                 });
             }
         }
+        // The `down` and lag entries the catch-up above settled, and the version swapped in.
+        self.slots[i].sync_down_due();
         self.slots[i].stats.carried(carried.0, carried.1);
         // #278: the layout the build started with knew the records of that moment only.
         self.slots[i].sync_declared_keys();
@@ -2166,6 +2169,7 @@ impl Engine {
                     .expect("the entry was here")
                     .lag
                     .insert(t.to_string(), entry);
+                self.slots[i].sync_down_due();
                 return;
             }
             self.slots[i]
@@ -2207,6 +2211,7 @@ impl Engine {
         let bound = self.cfg.target_timeout;
         let (def_id, target) = (self.slots[i].def_id, t.to_string());
         self.slots[i].asked.insert(target.clone(), None);
+        self.slots[i].sync_down_due();
         tokio::spawn(async move {
             // A panic is an answer too: nothing else would ever free the target to be asked again.
             let dial = AssertUnwindSafe(dial_target(&target, &opts, kind, None, &metrics));
@@ -2245,6 +2250,7 @@ impl Engine {
             }
             _ => true,
         });
+        s.sync_down_due();
         let Some((plan, name)) = s.live.as_ref().map(|l| (l.plan.clone(), l.name.clone())) else {
             return;
         };
@@ -2258,7 +2264,9 @@ impl Engine {
         if self.replan.contains_key(&self.slots[i].def_id) {
             return;
         }
-        let Some((kind, targets)) = next_answered(&mut self.slots[i]) else {
+        let answered = next_answered(&mut self.slots[i]);
+        self.slots[i].sync_down_due();
+        let Some((kind, targets)) = answered else {
             return;
         };
         if matches!(kind, BuildKind::LagCatchUp) {
