@@ -890,6 +890,7 @@ fn unique_proven(view: &str, d: &IndexDecl, layout: &Layout) -> Result<()> {
 ///   call per collision failure among the flush's writes, at most one per target write of that
 ///   flush), which calls `src/engine/indexes.rs:1080` (`declared_collision`).
 /// - `src/engine/lag.rs:2921` (`lag_end`): once per failed lag retry of a target, after its flush.
+///
 /// Never per binlog event or per row.
 pub(crate) fn desired(
     view: &str,
