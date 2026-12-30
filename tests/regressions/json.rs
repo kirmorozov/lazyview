@@ -266,10 +266,8 @@ fn reg_json_shared_composite_units_match_json_equal_rows() {
         for (what, stmt, chunk) in steps {
             exec(&mut c, stmt).await?;
             let r = rows(&mut c, &l_gj, sel, &["g", "doc"], Some(&chunk)).await?;
-            let (f, _) = chunk.filter_typed(
-                &["g".to_string(), "doc".to_string()],
-                &l_gj.unit_kinds(),
-            );
+            let (f, _) =
+                chunk.filter_typed(&["g".to_string(), "doc".to_string()], &l_gj.unit_kinds());
             ctx.log(format!(
                 "{what}: kinds {:?}, filter {f}: source groups {:?}",
                 l_gj.unit_kinds(),

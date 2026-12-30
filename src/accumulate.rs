@@ -753,7 +753,9 @@ impl UnitChunkKeysRef<'_> {
     /// * [`UnitKind::Json`]: the keys are JSON texts, bound as `CAST(? AS JSON)`. MySQL groups
     ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
     ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
-    ///   MariaDB JSON is LONGTEXT and never of this kind.
+    ///   MariaDB JSON is LONGTEXT and never of this kind. A composite key with a JSON part is
+    ///   matched key by key (`(g) <=> ? AND (doc) <=> CAST(? AS JSON)`), never in the row IN:
+    ///   MySQL compares JSON by representation in a row IN list of two or more tuples.
     ///
     /// Written in `family`'s SQL, parameters numbered from `first` (see [`UnitChunk::filter_in`]).
     ///
@@ -832,12 +834,16 @@ fn filter_key_slices_in<'a>(
     };
     let mut params = Vec::new();
     let mut parts = Vec::new();
+    let tupled = exprs.len() != 1;
     // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
-    // of two or more TIME(fsp > 0) parameters matches nothing.
+    // of two or more TIME(fsp > 0) parameters matches nothing. So does a composite key with a
+    // JSON part: MySQL compares JSON by value in `(doc) <=> CAST(? AS JSON)` and in a one-column
+    // `IN`, but by representation in a row-constructor `IN` of two or more tuples, which misses
+    // the rows of a JSON-equal group spelled otherwise (`{"a": 1.0}` for the key `{"a": 1}`).
     let (null_safe, plain): (Vec<&[Datum]>, Vec<&[Datum]>) = keys.partition(|k| {
-        k.iter()
-            .enumerate()
-            .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
+        k.iter().enumerate().any(|(i, d)| {
+            matches!(d, Datum::Null | Datum::Time(..)) || local(i, d) || (tupled && json(i))
+        })
     });
     if !plain.is_empty() {
         let lhs = if exprs.len() == 1 {
@@ -847,7 +853,6 @@ fn filter_key_slices_in<'a>(
         };
         // `?` / `(?,?)` per key, comma-separated, in one buffer sized once: exactly
         // on the MySQL family, by the widest parameter number where they are numbered.
-        let tupled = exprs.len() != 1;
         let widest = first + plain.len() * exprs.len();
         let tuple = (0..exprs.len())
             .map(|i| key_len(family, json(i), widest))
@@ -7432,23 +7437,45 @@ pub(crate) mod tests {
         );
         assert_eq!(p.len(), 2);
         assert_eq!(p[0], j(r#"{"a":1.0}"#).to_value());
-        // Composite units bind per position.
-        let k = UnitChunk::Keys(vec![
-            Box::new([Datum::Int(1), j("[1, 2]")]),
-            Box::new([Datum::Int(2), j("[3]")]),
-            Box::new([Datum::Int(3), Datum::Null]),
-            Box::new([Datum::Null, j("4")]),
-        ]);
+        // Composite units bind per position, key by key: MySQL compares JSON by representation
+        // in a row IN of two or more tuples, so a JSON part never stands in one.
+        let composite = vec![
+            vec![Datum::Int(1), j("[1, 2]")],
+            vec![Datum::Int(2), j("[3]")],
+            vec![Datum::Int(3), Datum::Null],
+            vec![Datum::Null, j("4")],
+        ];
+        let k = UnitChunk::Keys(composite.iter().map(|d| d.clone().into()).collect());
         let (f, p) = k.filter_typed(
             &["g".into(), "doc".into()],
             &[UnitKind::Plain, UnitKind::Json],
         );
         assert_eq!(
             f,
-            "(((g), (doc)) IN ((?,CAST(? AS JSON)),(?,CAST(? AS JSON))) \
+            "(((g) <=> ? AND (doc) <=> CAST(? AS JSON)) \
+             OR ((g) <=> ? AND (doc) <=> CAST(? AS JSON)) \
              OR ((g) <=> ? AND (doc) IS NULL) OR ((g) IS NULL AND (doc) <=> CAST(? AS JSON)))"
         );
-        assert_eq!(p.len(), 6);
+        assert_eq!(
+            p,
+            vec![
+                Datum::Int(1).to_value(),
+                j("[1, 2]").to_value(),
+                Datum::Int(2).to_value(),
+                j("[3]").to_value(),
+                Datum::Int(3).to_value(),
+                j("4").to_value()
+            ]
+        );
+        // The keys shared with the hop answers render the same filter.
+        let shared = UnitChunk::SharedKeys(composite.into_iter().map(Arc::from).collect());
+        assert_eq!(
+            shared.filter_typed(
+                &["g".into(), "doc".into()],
+                &[UnitKind::Plain, UnitKind::Json]
+            ),
+            (f, p)
+        );
         // Plain kinds (MariaDB, where JSON is LONGTEXT) are unchanged.
         assert_eq!(
             k.filter_typed(
