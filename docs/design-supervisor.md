@@ -7,7 +7,9 @@
 > same fixed limits as `fixed`; the adaptive limiter in §4 is a proposal, not implemented. `off`
 > disables the supervisor and uses sequential per-view refresh on the engine's own connections.
 > The read-ahead drain is independent of the mode. The whole-view unit-cursor sweep is implemented
-> when `mv::streamable` and the pool permits allow it; otherwise the single whole read remains.
+> on the ordinary MySQL-family source path when `mv::streamable` and the pool permits allow it; its
+> target-side cursors support both families. The single whole read remains for other sweep-guard
+> cases.
 >
 > Not implemented: the adaptive limiter (§4), a background data/control flush split (§3), and
 > parallel lookup scheduling. `LAZYVIEW_STALE_AFTER_MS` does not exist; position floors are described
@@ -42,12 +44,13 @@ flush split; parallel lookup scheduling is still sequential within each view.
 Binlog, metadata, control and build connections remain separate from these pools; builds use their
 own connections and `LAZYVIEW_BUILD_CONCURRENCY`. MySQL-family endpoints use a
 `mysql_async::Pool` with `PoolConstraints::new(0, max)`, `with_reset_connection(false)`,
-`target::session_setup(...)` and a 30 s inactive-connection TTL. PostgreSQL write endpoints use
+`target::session_setup(...)` and a 30 s inactive-connection TTL. PostgreSQL endpoints use
 `target::postgres::PgPool`, with its own maximum backend slots, session setup at connect and the same
-TTL; it reuses healthy backends and publishes the pool's connection and idle gauges. The pool caps
-connections, and the fixed semaphore caps operations in use. There is no adaptive shrink or permit
-debt in the current implementation. The ordinary source is MySQL; PostgreSQL source support remains
-in development, while PostgreSQL targets use the write-pool path above.
+TTL; this includes the write pools and, in development, the PostgreSQL-source read pool. It reuses
+healthy backends and publishes the pool's connection and idle gauges. The pool caps connections, and
+the fixed semaphore caps operations in use. There is no adaptive shrink or permit debt in the current
+implementation. The ordinary source is MySQL; PostgreSQL source support remains in development,
+while PostgreSQL targets use the write-pool path above.
 
 **Flush job.** `Engine::flush()` handles control work, then supervised live views go through
 `refresh_all_live`: it prepares one `PendingRefresh` per view and joins `run_pending` for those
@@ -58,10 +61,10 @@ taken dirty set); it is not a single `run(jobs)` call.
    supervisor job (`src/engine/refresh.rs`, `src/engine/union.rs`).
 2. **Chunk cursors.** `Supervisor::run` creates a `ChunkCursor` for ordinary units, followed by each
    nonempty partial-key set. A whole-view request with no ordinary or partial keys uses `run_sweep`
-   when `mv::streamable` and the pool permits allow it; otherwise it keeps one `chunk: None` whole
-   read. The sweep walks source units and each target's units in chunks (`mv::source_units`,
-   `mv::target_units`, `TargetUnitsPg`), with one sweep at a time (`src/supervisor.rs`,
-   `src/engine/sweep.rs`).
+   on the ordinary MySQL-family source path when `mv::streamable` and the pool permits allow it;
+   otherwise it keeps one `chunk: None` whole read. The sweep walks MySQL source units and each
+   target's units in chunks (`mv::source_units`, `mv::target_units`, with `TargetUnitsPg` on
+   PostgreSQL targets), with one sweep at a time (`src/supervisor.rs`, `src/engine/sweep.rs`).
 3. **Chunk op.** Take a read permit, run `mv::read_source`, and release it. Prepare the new rows once
    (Datums and grouping, shared through `Arc`; large prepares/diffs use the CPU semaphore). Then fan
    out one write task per target: each takes its target write permit, reads old rows, computes the
@@ -119,7 +122,9 @@ PostgreSQL source recovery. MySQL 1205/1213 and PostgreSQL 55P03/40P01/40001 are
 conflicts. Other errors are returned to the caller; they are not automatically congestion signals.
 A normal write retry re-acquires its target permit and connection; an answered lock conflict keeps
 the same connection and permit. A final failure goes to the view/target retry path. The retry
-classifier does not itself request a rebuild.
+classifier does not itself request a rebuild. An exhausted live-refresh retry stays on the
+view/target backoff path; it does not use the old three-failure re-plan escalation
+(`src/engine/refresh.rs:33-35`).
 
 **4.3 Zombie fence.** A write that times out or loses its connection after its first statement went
 out may still be applied by the server, after a newer write of the same unit. Writes are autocommit
@@ -179,9 +184,10 @@ Metrics (`src/metrics.rs`, rendered by `health::prometheus` on `/metrics`; per-v
   limiter is absent.
 * **Per-pool gauges**, labelled `{pool="read|write", endpoint="source|<target>"}`:
   `lazyview_supervisor_limit` (float), `_max`, `_inflight`, `_peak_inflight`, `_queued`,
-  `_connections` and `_idle`. `connections` and `idle` are emitted only for the PostgreSQL write
-  pool, which owns those backends; other pools omit them rather than publishing an unknown as zero.
-  There are no RTT, baseline or gradient gauges on main.
+  `_connections` and `_idle`. `connections` and `idle` are emitted for PostgreSQL pools, which own
+  those backends (including the development PostgreSQL-source read pool); MySQL-family pools omit
+  them rather than publishing an unknown as zero. There are no RTT, baseline or gradient gauges on
+  main.
 * **Engine gauges**: `lazyview_inflight_rows`; `lazyview_build_writes_in_flight` separately counts
   build/swap write phases, which do not hold supervisor write permits.
 

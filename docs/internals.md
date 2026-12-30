@@ -19,14 +19,13 @@
   that caused it (`tests/pgsrc_source_select.rs` covers accepted and refused unlabeled texts;
   `src/mv.rs` covers the labeled family branch). The labeled form takes output labels from the layout
   and quotes them, and the read maps cells by position; an unquoted alias folded by the server
-  therefore cannot change the layout's labels. The
-  engine's own call site, `crate::mv`'s `Layout::source_sql`, returns the layout's finished
-  statement; the family branch is `Layout::source_sql_family`, which calls the labeled form for the
-  pgsrc build read.
+  therefore cannot change the layout's labels. The engine's own call site, `crate::mv`'s
+  `Layout::source_sql`, returns the layout's finished statement; the family branch is
+  `Layout::source_sql_family`, which calls the labeled form for the pgsrc build read.
 * **One source-change stream, fanned out.** Each MySQL binlog row or development PostgreSQL pgoutput
   row is decoded once and routed to every view that reads the table. Updates that touch no column a
-  view uses are dropped. A row maps to its units
-  straight from the row image when the unit is reachable through equalities
+  view uses are dropped. A row maps to its units straight from the row image when the unit is
+  reachable through equalities
   (`left_table.parent_id = right_table.id`). Otherwise one `SELECT DISTINCT` lookup per batch finds
   them.
 * **One pair of row images, both families.** A pgoutput `Insert`, `Update` or `Delete` decodes to the
@@ -64,8 +63,8 @@
   `event_refused` (`src/engine/stream.rs`). A cascade route also records the short image and
   distrusts its map; a later parent change uses the streamed rebuild to reseed it
   (`src/accumulate.rs`). Columns above the prefix are don't-care, which is what keeps an image that
-  leaves a trailing VIRTUAL
-  generated column out legal rather than short (the VIRTUAL-column row images of
+  leaves a trailing VIRTUAL generated column out legal rather than short (the VIRTUAL-column row
+  images of
   [server setup](server-setup.md#caveats-per-line), issue #7).
 * **Lineage, not the current state, for old rows.** The current state of the sources can be
   ahead of the binlog read so far, so an old row joined with the *current* rows of the other
@@ -138,8 +137,8 @@
   the family's row index — `_lv_row` on MySQL-family targets and `<table>_lv_row` on PostgreSQL —
   when the unit can be NULL or is hidden) for grouped and single-table views, the unit plus the
   lineage columns (the family's row index) for select/join views whose other tables all carry their
-  primary key as lineage. In a changed unit only the rows that differ are
-  written: changed and new rows go in as multi-row upserts — `INSERT … ON DUPLICATE KEY UPDATE` on
+  primary key as lineage. In a changed unit only the rows that differ are written: changed and new
+  rows go in as multi-row upserts — `INSERT … ON DUPLICATE KEY UPDATE` on
   MySQL-family targets (row alias on MySQL and Percona, `VALUES()` on MariaDB) and
   `INSERT … ON CONFLICT (<row key>) DO UPDATE` on PostgreSQL (`PgConn::write_tx`,
   [`src/target/postgres.rs`](../src/target/postgres.rs)) — and only then are the rows that vanished
@@ -151,12 +150,11 @@
   joined straight on the unit, such as `left_table JOIN right_table ON left_table.parent_id =
   right_table.id`, one without a primary key, unit columns that can only be indexed by a prefix) are
   written as a multiset: the new copies of each row value go in first, then the surplus old copies are
-  deleted
-  one per copy by their exact values — again, a unit is never absent in between. Statements are
-  bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
+  deleted one per copy by their exact values — again, a unit is never absent in between. Statements
+  are bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
   table built by a version without upserts lacks the family's row index and is rebuilt once on
-  resume. On a table with a declared UNIQUE the writes of a chunk are ordered so that no statement takes a
-  unique value another row of the chunk still holds: frees before takes, and a changed row that
+  resume. On a table with a declared UNIQUE the writes of a chunk are ordered so that no statement
+  takes a unique value another row of the chunk still holds: frees before takes, and a changed row that
   keeps a unique value moved in place by one `UPDATE`, keyed and keyless chunks alike
   (`src/mv/order.rs`, #650; [views](views.md#declared-indexes) has what that costs a swap). Two
   comparisons live here, deliberately apart: the key order of
@@ -177,15 +175,16 @@
   `'2020-00-00'` with `'0000-00-00'`. TIMESTAMP columns are read as `UNIX_TIMESTAMP(…)` and
   written in a `+00:00` session, so instants in a DST fall-back hour keep their hour. Other
   expressions keep the server's time zone. BIT values are written as integers. PostgreSQL targets
-  use their text codec and UTC session; a zero date is written as NULL and read back as zero only in
-  a NOT NULL date column (`src/target/postgres.rs`, D5).
+  use their text codec and UTC session; a zero date is written as NULL and reads back as zero only
+  in a NOT NULL date-family column (`date`, `datetime` or `timestamp`). A nullable date-family
+  column and every other type keep NULL on read (`src/target/postgres.rs`, `src/datum.rs`, D5).
 * **Cascade cache.** On MySQL/MariaDB, changes made by a cascading foreign key are done by the
   storage engine and never reach the binlog ([foreign-key cascades](views.md#foreign-key-cascades));
   the development PostgreSQL-source path logs them as child rows (`src/source/postgres/mod.rs`).
   On MySQL/MariaDB, where the plan cannot trace such a route through the parent's row, and the child
-  table has a primary or
-  NOT NULL unique key and the foreign key is compared by equality, the version keeps the child
-  rows the view can read — their key, their foreign-key value and the stored columns its routes
+  table has a primary or NOT NULL unique key and the foreign key is compared by equality, the version
+  keeps the child rows the view can read — their key, their foreign-key value and the stored columns
+  its routes
   take values from, only the rows its aliases' filters keep — in an in-memory cache
   (`src/cascade.rs`, one per version, no table). The cache is seeded from the source when the
   version is built and when lazyview starts, and kept current from the child's own row events;
@@ -219,9 +218,10 @@
   never a rebuild — the bound never trades correctness for memory.
 * **Full-refresh fallback.** Definitions that cannot be maintained per unit
   ([list](views.md#what-makes-a-view-full)) are rebuilt into a shadow table and swapped in. A
-  change marks the view stale; the next routine rebuild is eligible once `LAZYVIEW_FULL_REFRESH_MS`
-  (60 s) has passed since the previous rebuild started. Changes arriving during a running build are
-  marked for another rebuild.
+  change marks the view stale; with no rebuild in this run it is eligible immediately, and
+  otherwise the next routine rebuild is eligible once `LAZYVIEW_FULL_REFRESH_MS` (60 s) has passed
+  since the previous rebuild started. Changes arriving during a running build are marked for another
+  rebuild.
 * **Online changes.** New or changed definitions, renames, and source-table `ALTER`, `TRUNCATE` or
   `RENAME` are reconciled into a new version when the plan cannot be swapped in place. The new table
   then replaces the old one with an atomic swap (`RENAME TABLE` on MySQL-family targets and the
