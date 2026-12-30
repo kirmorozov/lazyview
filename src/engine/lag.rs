@@ -3267,7 +3267,10 @@ impl Engine {
         let end = match asks {
             false => None,
             true => match self.stream_role().current_position().await {
-                Ok(p) => Some(p),
+                Ok(p) => {
+                    debug!(end = %p, "a target is back from its own source read: its window ends once the stream has read past this end");
+                    Some(p)
+                }
                 Err(e) => {
                     debug!("the end of a target's own source read is not known yet: {e:#}");
                     None

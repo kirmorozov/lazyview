@@ -518,6 +518,9 @@ async fn later_build_converges(src: &SrcDb, my_dsn: &str) -> Result<()> {
 /// A port of this host that refuses every connect.
 const REFUSES: &str = "127.0.0.1:1";
 
+/// What the engine logs when it has read the end of a target's own-read window.
+const OWN_READ_END: &str = "back from its own source read";
+
 /// What the engine logs when a target's own-read window closes.
 const OWN_READ_OVER: &str = "own source read is over";
 
@@ -595,12 +598,15 @@ async fn own_read_ends_under_the_fence(
         ])
         .await?;
         all_same(&mut eng, src, &[JOINED]).await?;
-        // `far` is back: its catch-up reads the source on its own, which opens its window; the
-        // window closes only in a flush whose fence answered Exact, once the stream has read past
-        // the WAL end taken after that read.
+        // `far` is back: its catch-up reads the source on its own, which opens its window. The
+        // next flush reads the WAL end (a write makes one run), and the window closes only in a
+        // flush whose fence answered Exact, once the stream has read past that end: a commit
+        // after it does.
         name.switch(&upstream);
         wait_far_same(&mut eng, src, far, oracle, view, cols).await?;
         src.exec(&["UPDATE t SET n = 0 WHERE id = 5"]).await?;
+        eng.wait_log_line(OWN_READ_END, BOUND).await?;
+        src.exec(&["UPDATE t SET n = 1 WHERE id = 6"]).await?;
         let line = eng.wait_log_line(OWN_READ_OVER, BOUND).await?;
         must_name(&line, &["v_join", "far"])?;
         all_same(&mut eng, src, &[JOINED]).await?;
