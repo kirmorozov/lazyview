@@ -1003,10 +1003,6 @@ impl Dedup {
             .map(Cow::Borrowed)
     }
 
-    pub fn pinned(&self, def_id: u64) -> Option<Position> {
-        self.pinned_ref(def_id).map(Cow::into_owned)
-    }
-
     pub fn pending(&self, def_id: u64) -> u64 {
         self.entries
             .get(&def_id)
@@ -1088,7 +1084,13 @@ impl Dedup {
     /// link, so its SQL/params are O(L*(S+P)) with S the fixed labelled template. It issues no
     /// query; `hop_statements` returns one statement per chunk and the engine executes one source
     /// query per returned statement.
-    pub fn hop_sql(hop: &Hop, links: &[Tuple]) -> (String, Vec<mysql_async::Value>) {
+    ///
+    /// The filter is the hop's family's ([`Hop::family`]); its parameters are numbered on from
+    /// branch to branch (PostgreSQL's `$n`). `Err`: a link the family has no certain way to match.
+    pub fn hop_sql(
+        hop: &Hop,
+        links: &[Tuple],
+    ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
         if links
             .iter()
             .all(|l| l.iter().all(|d| matches!(d, Datum::Int(_))))
@@ -1107,8 +1109,8 @@ impl Dedup {
             } else {
                 UnitChunk::Keys(links.to_vec())
             };
-            let (f, params) = chunk.filter(&hop.partner);
-            return (hop.select.with_keys(&f), params);
+            let (f, params) = chunk.filter_in(hop.family, &hop.partner, &[], 1)?;
+            return Ok((hop.select.with_keys(&f), params));
         }
         let mut sql = String::new();
         let mut params = Vec::new();
@@ -1116,11 +1118,12 @@ impl Dedup {
             if i > 0 {
                 sql.push_str(" UNION ALL ");
             }
-            let (f, p) = UnitChunk::Keys(vec![l.clone()]).filter(&hop.partner);
+            let chunk = UnitChunk::Keys(vec![l.clone()]);
+            let (f, p) = chunk.filter_in(hop.family, &hop.partner, &[], params.len() + 1)?;
             hop.labelled.branch(&mut sql, i, &f, |_| 1);
             params.extend(p);
         }
-        (sql, params)
+        Ok((sql, params))
     }
 
     /// The statements that resolve `links`: at most `chunk` links per statement, one statement per
@@ -1154,7 +1157,7 @@ impl Dedup {
                 .hop(h)
                 .ok_or_else(|| anyhow::anyhow!("hop {:?} is gone", h))?;
             for c in ls.chunks(chunk.max(1)) {
-                let (sql, params) = Self::hop_sql(hop, c);
+                let (sql, params) = Self::hop_sql(hop, c)?;
                 out.push(HopStatement {
                     hop: h,
                     links: c.to_vec(),
@@ -2316,7 +2319,6 @@ mod tests {
             }],
             facts: None,
             origin: pos(0),
-            high: pos(1),
         };
         let (dirty, hops) = Dedup::to_dirty(&plan(TWO_PARTIALS), chunk);
         assert_eq!(dirty.units.len(), 2);
@@ -2340,7 +2342,7 @@ mod tests {
             other => panic!("expected a hop, got {other:?}"),
         };
         let links: Vec<Tuple> = [1i64, 2, 3, 4, 9].into_iter().map(link).collect();
-        let (sql, params) = Dedup::hop_sql(&hop, &links);
+        let (sql, params) = Dedup::hop_sql(&hop, &links).unwrap();
         let (f, fp) = UnitChunk::Ints(vec![1, 2, 3, 4, 9]).filter(&hop.partner);
         assert_eq!(sql, hop.select.with_keys(&f));
         bound(&sql, &params);
@@ -2352,7 +2354,7 @@ mod tests {
             ..hop.clone()
         };
         let two: Vec<Tuple> = vec![Box::new([Datum::Int(1), Datum::Int(2)])];
-        let (sql2, params2) = Dedup::hop_sql(&hop2, &two);
+        let (sql2, params2) = Dedup::hop_sql(&hop2, &two).unwrap();
         assert!(sql2.ends_with("IN ((?,?))"), "{sql2}");
         assert_eq!(params2.len(), 2);
         bound(&sql2, &params2);
@@ -2366,7 +2368,7 @@ mod tests {
             Box::new([Datum::Bytes(b"abc".to_vec())]),
             Box::new([Datum::Bytes(b"ABC".to_vec())]),
         ];
-        let (sql3, params3) = Dedup::hop_sql(&hop3, &texts);
+        let (sql3, params3) = Dedup::hop_sql(&hop3, &texts).unwrap();
         assert_eq!(sql3.matches(" UNION ALL ").count(), 1, "{sql3}");
         assert!(
             sql3.contains("SELECT 0 AS `__lnk`") && sql3.contains("SELECT 1 AS `__lnk`"),

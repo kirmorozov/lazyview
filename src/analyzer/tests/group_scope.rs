@@ -195,7 +195,7 @@ fn a_grouped_primary_key_determines_the_select_list_only_for_the_family_that_kno
     );
     let pg = shape(sql, Family::Postgres);
     assert!(
-        pg.starts_with("Grouped: ") && pg.contains("GROUP BY `orders`.id"),
+        pg.starts_with("Grouped: ") && pg.contains("GROUP BY \"orders\".id"),
         "{pg}: grouping by the primary key must merge the aggregate"
     );
     // The same view without the join was already planned by both families, key-determined or not:
@@ -360,11 +360,12 @@ fn a_having_alias_resolves_only_where_the_server_resolves_it() {
     // PostgreSQL resolves the alias where its server resolves it — in `GROUP BY` — and leaves the name
     // in `HAVING` as the plain reference its server would look for among the FROM columns (`42703` for
     // the statement as written, which `crate::pgsrc::group_scope` runs). The analyzer invents no
-    // resolution the server does not perform.
+    // resolution the server does not perform. (The names the planner minted are quoted the
+    // PostgreSQL way: the plan's statements are that family's SQL.)
     assert_eq!(
         shape(sql, Family::Postgres),
-        "Grouped: SELECT `entities`.name AS `g`, count(*) AS n FROM entities \
-         GROUP BY `entities`.name HAVING g <> 'new'"
+        "Grouped: SELECT \"entities\".name AS \"g\", count(*) AS n FROM entities \
+         GROUP BY \"entities\".name HAVING g <> 'new'"
     );
     // A qualified reference is not the flag's: it means the same on both servers, and the plan is
     // therefore the same on both families.

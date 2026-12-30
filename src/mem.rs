@@ -347,19 +347,7 @@ impl MemoryBudget {
         }
     }
 
-    /// Resolves the total on this machine: the explicit value, else the cgroup limit, else the
-    /// fallback capped at the host's memory (the order in the module docs). Opens each of the three
-    /// files at most once, and asks the host only when nothing before it answered.
-    pub fn resolve(explicit: Option<u64>) -> Self {
-        Self::resolve_from(
-            explicit,
-            &CgroupPaths::default(),
-            &mut read_limit,
-            &mut read_memtotal,
-        )
-    }
-
-    /// `resolve` with the cgroup files injected: `read` answers the limit of a path (`None` for no
+    /// `resolve_from` with the cgroup files injected: `read` answers the limit of a path (`None` for no
     /// file, `max`, the v1 sentinel or anything unparsable). The host is NOT asked, so the total
     /// does not follow the machine a test runs on; [`Self::resolve_from`] injects that answer too.
     pub fn resolve_with(
@@ -370,7 +358,7 @@ impl MemoryBudget {
         Self::resolve_from(explicit, paths, read, &mut || None)
     }
 
-    /// `resolve` with every answer of the machine injected: `read` the limit of a cgroup path,
+    /// `resolve_from` with every answer of the machine injected: `read` the limit of a cgroup path,
     /// `read_memtotal` the host's `MemTotal` in bytes (asked at most once, and only when nothing
     /// before it answered). The seam the unit tests and `Config::from_lookup_with_host_read` use,
     /// so the cap, its source and its WARN are proven against a text, not against the runner.

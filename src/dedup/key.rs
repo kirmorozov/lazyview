@@ -216,10 +216,6 @@ impl Spaces {
             .map(|i| SpaceId(i as u16))
     }
 
-    pub fn positions(&self, s: SpaceId) -> &[usize] {
-        &self.defs[s.index()].positions
-    }
-
     pub fn label(&self, s: SpaceId) -> &str {
         &self.defs[s.index()].label
     }

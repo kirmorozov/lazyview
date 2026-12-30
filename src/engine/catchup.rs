@@ -564,7 +564,6 @@ impl BufferedCtx {
             );
             jobs.push(supervisor::TargetJob {
                 name: t.name.clone(),
-                kind: t.kind,
                 schema: t.schema.clone(),
                 write: t.settings.write,
                 endpoint,

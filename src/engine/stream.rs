@@ -854,6 +854,18 @@ impl Engine {
                     continue 'reconnect;
                 }
             };
+            // The failover verdict of the node this stream reached: one line per stream start,
+            // never a stop or a retry. A promoted node that still names its old standby holds the
+            // stream, and this line is where an operator reads that and its fix.
+            if let Reader::Postgres(p) = &reader {
+                let verdict = tokio::time::timeout(
+                    BINLOG_CONNECT_TIMEOUT,
+                    p.failover_readiness(&self.cfg.publication),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {BINLOG_CONNECT_TIMEOUT:?}")));
+                crate::pgsrc::ha::log_at_connect(&verdict, p.slot_name());
+            }
             // The gauge is published BEFORE the line, as its twin at the round end is (#437): this
             // line is what a scenario or an operator waits for to learn the dump is open, and the
             // `SELECT UNIX_TIMESTAMP()` below is a whole round trip to the source — long enough on
@@ -3896,7 +3908,7 @@ impl Engine {
         // its place among the values the image carries (the caller proved those columns
         // arrived). Both sides of the row are always marked — refreshing a unit that did not
         // move costs one lookup the refresh makes anyway, missing one that did leaves the view
-        // wrong — through the same three buckets as `accumulate::feed` (direct unit, partial
+        // wrong — through the same three buckets as `accumulate::feed_with_image` (direct unit, partial
         // set, literal image) and in its order, without its change checks: a compacted image
         // cannot be trusted to say what changed.
         let mark_units = |plan: &ViewPlan,
@@ -5844,8 +5856,9 @@ pub(super) mod tests {
 #[cfg(all(test, feature = "service"))]
 mod live {
     use super::*;
-    use crate::analyze::parse_definition;
+    use crate::analyze::parse_definition_in;
     use crate::catalog::TableInfo;
+    use crate::dialect::Family;
     use crate::engine::slots::tests::{next, pos, slot};
     use crate::engine::*;
     use crate::livetest::{servers, Db, Server};
@@ -5916,8 +5929,13 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"))
-            .expect("the leg's view definition");
+        // The view is written in its source's family: a PostgreSQL catalog plans only a
+        // PostgreSQL-family definition.
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"),
+        )
+        .expect("the leg's view definition");
         let plan = Arc::new(crate::analyzer::plan(&def, &s, &cat).expect("the leg's plan"));
         assert_eq!(
             plan.tables,
@@ -6095,7 +6113,7 @@ mod live {
         // source's content. The build's rows came from the snapshot; this is what the mark buys.
         // Read here, before the teardown drops the leg's schema out from under it.
         let sweep_sql = layout
-            .source_sql_family(crate::dialect::Family::Postgres, &plan, None)
+            .source_sql_family(Family::Postgres, &plan, None)
             .expect("the plan's PostgreSQL read");
         let sweep_client = session(server, &s).await;
         let swept: Vec<String> = sweep_client
@@ -6243,8 +6261,11 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"))
-            .expect("the leg's second definition");
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"),
+        )
+        .expect("the leg's second definition");
         let plan = crate::analyzer::plan(&def, &s, &cat).expect("the leg's second plan");
         assert_eq!(plan.tables, vec![(s, tbl.to_string())]);
         db.cleanup().await;

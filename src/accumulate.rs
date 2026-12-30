@@ -552,7 +552,7 @@ impl UnitChunk {
 
     pub fn len(&self) -> usize {
         match self {
-            UnitChunk::Partial(_, c) => c.len(),
+            UnitChunk::Partial(_, c) => c.keys_ref().len(),
             UnitChunk::Branch(_, None) => 1,
             UnitChunk::Branch(_, Some(c)) => c.len(),
             _ => self.keys_ref().len(),
@@ -616,8 +616,10 @@ impl UnitChunk {
     /// bind `Vec`; a partial chunk also its positions' expressions and kinds (O(positions)); a
     /// UNION ALL branch chunk (`UnitChunk::Branch`) one more `String`, its inner filter (or
     /// `TRUE`) wrapped in the literal branch scope, with no parameter.
-    /// No caller passes another family than MySQL on this tree (they all enter through
-    /// [`Self::filter_typed`]). Every caller, by frequency and the bound of P:
+    /// Two callers pass the plan's own family (`mv::chunk_units_sql`, `Dedup::hop_sql`, clean AST
+    /// B2); every plan the engine runs is a MySQL-family plan on this tree (a PostgreSQL source
+    /// refuses a build until E3), so the work below is the MySQL family's. Every caller, by
+    /// frequency and the bound of P:
     ///
     /// * once per chunk, P <= `query_chunk.min(MAX_FILTER_PARAMS / C)`: `mv::read_source`
     ///   (`src/mv.rs:2282`, from the refresh, sweep, supervisor and source-session chunk reads),
@@ -675,18 +677,6 @@ impl UnitChunkKeys {
 
     pub fn insert_into(&self, set: &mut UnitSet) {
         self.keys_ref().insert_into(set);
-    }
-
-    pub fn len(&self) -> usize {
-        self.keys_ref().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn filter(&self, exprs: &[String]) -> (String, Vec<mysql_async::Value>) {
-        self.filter_typed(exprs, &[])
     }
 
     pub fn filter_typed(
@@ -2511,81 +2501,6 @@ impl<'a> FeedRow<'a> for RowImage<'a> {
     }
 }
 
-/// The identity entry point of [`feed_with_image`] (issue #7 / C-01): the image carries
-/// every catalog column, so each value is read at its own position.
-pub fn feed(
-    plan: &ViewPlan,
-    alias: usize,
-    dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
-) -> Fed {
-    feed_with_image(
-        plan,
-        alias,
-        dirty,
-        before.map(RowImage::Binlog),
-        after.map(RowImage::Binlog),
-        None,
-    )
-}
-
-/// The identity entry point of [`feed_cascade_with_image`] (issue #7 / C-01).
-pub fn feed_cascade(
-    plan: &ViewPlan,
-    ci: usize,
-    dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
-) -> Fed {
-    feed_cascade_with_image(
-        plan,
-        ci,
-        dirty,
-        before.map(RowImage::Binlog),
-        after.map(RowImage::Binlog),
-        None,
-    )
-}
-
-/// The identity entry point of [`feed_map_with_image`] (issue #7 / C-01).
-pub fn feed_map(
-    plan: &ViewPlan,
-    ci: usize,
-    dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
-) -> Fed {
-    feed_map_with_image(
-        plan,
-        ci,
-        dirty,
-        before.map(RowImage::Binlog),
-        after.map(RowImage::Binlog),
-        None,
-    )
-}
-
-/// The identity entry point of [`replay_with_image`] (issue #7 / C-01): a row re-read from
-/// the source, or one [`crate::cascade::kept_image`] synthesizes, is laid out at catalog
-/// positions.
-pub fn replay(
-    plan: &ViewPlan,
-    table: &crate::catalog::TableRef,
-    dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
-) -> Fed {
-    replay_with_image(
-        plan,
-        table,
-        dirty,
-        before.map(RowImage::Binlog),
-        after.map(RowImage::Binlog),
-        None,
-    )
-}
-
 /// The image slot that holds catalog column `c` of an image laid out by `image` (C-01, #7).
 ///
 /// A server that logs generated columns out of the image shifts every column after the first
@@ -3912,7 +3827,7 @@ fn cache_child(dirty: &mut ViewDirty, ci: usize, old: Option<Key>, new: Option<(
     // What leaves the map, counted in the three parts a refusal separates: `removed` is the entry
     // under `old`, which `Cache::child` deletes on BOTH paths; `add` is what the put writes;
     // `replaced` is the entry the put OVERWRITES under the new key, which leaves the map ONLY when
-    // the put runs. The put runs on every accept, including the same-key case — `feed_map` /
+    // the put runs. The put runs on every accept, including the same-key case — `feed_map_with_image` /
     // `feed_mapped_cascade` pass `old = None` for an update that keeps the child's key or moves
     // only the FK, and the row is already in the map — so the overwritten entry is measured
     // whenever a put is on the table, not only when the key moved. Skipping it there charged a
@@ -5452,7 +5367,7 @@ pub(crate) mod tests {
         // main gives it (path-to-green step 1c closes the in-memory whole-view read to new uses).
         let short = BinlogRow::new(vec![], Arc::from(Vec::new()));
         let mut d = ViewDirty::for_aliases(p.aliases.len());
-        feed_cascade(&p, kind, &mut d, Some(&short), None);
+        feed_cascade_with_image(&p, kind, &mut d, Some(&short), None, None);
         assert!(
             d.rebuild && !d.all && d.tally.cascade_short_images == 1,
             "an unreadable parent image must cost one counted streamed rebuild: {d:?}"
@@ -5626,7 +5541,7 @@ pub(crate) mod tests {
         );
         let mut d2 = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, to_attrs, &mut d2, None, Some(&short)),
+            feed_map_with_image(&p, to_attrs, &mut d2, None, Some(&short), None),
             Fed::Recorded
         );
         assert!(
@@ -5643,7 +5558,7 @@ pub(crate) mod tests {
         // kept the row under a key its unreadable change should have moved it from).
         d2.rebuild = false;
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut d2, Some(&row(&[10])), None),
+            feed_cascade_with_image(&p, to_attrs, &mut d2, Some(&row(&[10])), None, None),
             Fed::Recorded
         );
         assert!(
@@ -6682,7 +6597,7 @@ pub(crate) mod tests {
 
     /// The catalog of the two parent/keep accounting legs below: `grp(id)` ← `kid(kid_id, gid,
     /// note)`, where the kid's PK is its own column and does NOT contain the FK — so an update
-    /// that moves the FK keeps the key, which is the shape `feed_map` reports as `old = None` —
+    /// that moves the FK keeps the key, which is the shape `feed_map_with_image` reports as `old = None` —
     /// and the view reads only the kid, so the route is mapped and keeps rows. `on_delete` is a
     /// parameter because the map's parent branches differ and the record has to follow both.
     fn parent_child_plan(on_delete: FkAction) -> ViewPlan {
@@ -6780,7 +6695,7 @@ pub(crate) mod tests {
     }
 
     /// The record is the map's bytes through an update that keeps the child's key and moves only
-    /// its FK. `feed_map` passes `old = None` for exactly this row (its key did not move), so the
+    /// its FK. `feed_map_with_image` passes `old = None` for exactly this row (its key did not move), so the
     /// entry the put overwrites is invisible to a `removed` term alone: measuring only `removed`
     /// charged the update as an INSERT and the record drifted one entry above the map per such
     /// update, until some later release asked for bytes the record did not have and
@@ -8522,13 +8437,13 @@ pub(crate) mod tests {
         // alive through a child under another FK, so `mark_all` used to be the only recourse.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, ci, &mut d, None, Some(&full_row(&[7, 99, 5]))),
+            feed_map_with_image(&p, ci, &mut d, None, Some(&full_row(&[7, 99, 5])), None),
             Fed::Skipped,
             "a child under a different FK keeps the route cached without naming the deleted parent"
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(&p, ci, &mut d, Some(&full_row(&[10, 1])), None),
+            feed_cascade_with_image(&p, ci, &mut d, Some(&full_row(&[10, 1])), None, None),
             Fed::Recorded
         );
         assert!(
@@ -8549,12 +8464,12 @@ pub(crate) mod tests {
         // set is named for the vanished ones — no whole-view refresh either way.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, ci, &mut d, None, Some(&full_row(&[10, 1, 5]))),
+            feed_map_with_image(&p, ci, &mut d, None, Some(&full_row(&[10, 1, 5])), None),
             Fed::Skipped
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(&p, ci, &mut d, Some(&full_row(&[10, 1])), None),
+            feed_cascade_with_image(&p, ci, &mut d, Some(&full_row(&[10, 1])), None, None),
             Fed::Recorded
         );
         assert!(
@@ -8578,7 +8493,7 @@ pub(crate) mod tests {
             let mut d = ViewDirty::for_aliases(p.aliases.len());
             if keep {
                 assert_eq!(
-                    feed_map(&p, ci, &mut d, None, Some(&full_row(&[10, 1, 5]))),
+                    feed_map_with_image(&p, ci, &mut d, None, Some(&full_row(&[10, 1, 5])), None),
                     Fed::Skipped
                 );
             }
@@ -8635,12 +8550,13 @@ pub(crate) mod tests {
         );
         let ev = d.cascade_budget_events;
         assert_eq!(
-            feed_cascade(
+            feed_cascade_with_image(
                 &p,
                 ci,
                 &mut d,
                 Some(&full_row(&[10, 1])),
-                Some(&full_row(&[11, 1]))
+                Some(&full_row(&[11, 1])),
+                None,
             ),
             Fed::Recorded
         );
@@ -8668,7 +8584,7 @@ pub(crate) mod tests {
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         note_cascade_over_budget(&mut d, ci);
         assert_eq!(
-            feed_cascade(&p, ci, &mut d, Some(&full_row(&[10, 1])), None),
+            feed_cascade_with_image(&p, ci, &mut d, Some(&full_row(&[10, 1])), None, None),
             Fed::Recorded
         );
         assert_eq!(
@@ -8778,7 +8694,7 @@ pub(crate) mod tests {
     /// A cascade child grouped BY its FK (the `wc_notes_by_set` shape: `sets_notes` under a
     /// `SET NULL` parent, `GROUP BY set_id`) is a UNIT route, not a map route — the group key IS
     /// the FK, so `unit_from_parent` is `Some` and the parent's change marks the old and NULL
-    /// groups directly (see `feed_cascade`). It therefore never reaches `feed_mapped_cascade` or
+    /// groups directly (see `feed_cascade_with_image`). It therefore never reaches `feed_mapped_cascade` or
     /// the nameable read; the fix's `map.is_some()` gate leaves it alone. This pins why the gate
     /// does not need to cover it, and that a grouped view is never nameable.
     #[test]
@@ -8855,17 +8771,18 @@ pub(crate) mod tests {
         );
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, notes, &mut d, None, Some(&full_row(&[1, 10, 5]))),
+            feed_map_with_image(&p, notes, &mut d, None, Some(&full_row(&[1, 10, 5])), None),
             Fed::Skipped
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(
+            feed_cascade_with_image(
                 &p,
                 notes,
                 &mut d,
                 Some(&full_row(&[10, 1])),
-                Some(&full_row(&[11, 1]))
+                Some(&full_row(&[11, 1])),
+                None,
             ),
             Fed::Recorded
         );
