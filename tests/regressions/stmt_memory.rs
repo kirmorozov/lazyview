@@ -43,17 +43,20 @@ fn reg_prepared_statement_memory_is_bounded_under_a_burst() {
 }
 
 /// Parent rows of the smaller burst; the larger one has four times as many.
-const SMALL_BURST: usize = 500;
+const SMALL_BURST: usize = 250;
 
 /// Parent rows per transaction of a burst, as a bulk import commits them.
 const BURST_TXN: usize = 250;
 
 /// The most bytes of prepared statements one engine session may still hold once a burst is
-/// applied.
-const RETAINED_MAX: u64 = 32 << 20;
+/// applied: the driver cache's 32 statements, each of a view's own size plus at most
+/// `PREPARED_PARAMS_KEPT` (64) parameters (src/mv.rs), a few hundred KB apiece for these views.
+const RETAINED_MAX: u64 = 16 << 20;
 
-/// The most bytes of prepared statements one engine session may hold at any moment of a burst.
-const HIGH_MAX: u64 = 128 << 20;
+/// The most bytes of prepared statements one engine session may hold at any moment of a burst:
+/// [`RETAINED_MAX`] and the one large statement in flight, a lookup of at most a chunk of rows per
+/// changed alias (`LAZYVIEW_QUERY_CHUNK`), which these views keep under about 40 MB.
+const HIGH_MAX: u64 = 64 << 20;
 
 /// The most prepared statements one engine session may hold open: the driver's statement cache
 /// (`mysql_async`'s default of 32) and the statement in flight.

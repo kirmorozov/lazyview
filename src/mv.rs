@@ -2305,13 +2305,14 @@ pub async fn read_source(
 ///
 /// The driver keeps the last 32 statements of a connection prepared on the server (its statement
 /// cache), and the server holds each one's whole parse tree for as long as it stays prepared: about
-/// 0.6 KB per parameter of an `IN` list and 4.8 KB per row of a lookup's changed-rows table, so 7.2
-/// MB for a lookup of one chunk of 1,000 three-column rows (`Prepared_statement::main_mem_root`,
-/// measured on MySQL 8.0.46 and 8.4.13). Those statements are as many texts as there are chunk
-/// lengths and alias sets, so a burst filled the cache with its largest ones and the session held
-/// them all: 409 MB on one source session after 2,000 parent rows in
-/// `reg_prepared_statement_memory_is_bounded_under_a_burst` (tests/regressions/stmt_memory.rs), 2.2
-/// GB in the report it reproduces. Bound by this, what a connection keeps is at most 32 statements
+/// 0.6 KB per parameter of an `IN` list and 4.8 to 10.8 KB per row of a lookup's changed-rows table
+/// (one to six columns), so 7.2 MB for a lookup of one chunk of 1,000 three-column rows
+/// (`Prepared_statement::main_mem_root`, measured on MySQL 8.0.46 and 8.4.13). Those statements are
+/// as many texts as there are chunk lengths and alias sets, so a burst filled the cache with its
+/// largest ones and the session held them all: 410 MB on one source session after a burst of 2,000
+/// parent rows of the shape `reg_prepared_statement_memory_is_bounded_under_a_burst`
+/// (tests/regressions/stmt_memory.rs) loads, 2.2 GB in the report it reproduces. Bound by this,
+/// what a connection keeps is at most 32 statements
 /// of the view's own size plus this many parameters each, whatever the burst; a statement with more
 /// is prepared, run once and closed. That costs no round trip (the close is a packet the server
 /// does not answer), only the reuse of the same large text, which a statement of more than this
