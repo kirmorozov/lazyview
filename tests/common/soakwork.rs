@@ -18,7 +18,7 @@ use mysql_async::Conn;
 use tokio::sync::watch;
 
 use super::oracle::{Kind, ViewSpec};
-use super::workload::{run_txn, sweep_prepared_xa_branches, Gen, Sizes, Txn};
+use super::workload::{run_txn, sweep_prepared_xa_branches, Gen, Sizes, Txn, XaSweep};
 use super::{exec, q, txn, Db};
 
 /// `NULL` with probability `p`, else the (lazily evaluated) value (the `workload.rs:21` shape).
@@ -502,6 +502,11 @@ pub struct SoakIds {
     /// prefix also scopes the crash sweep of
     /// [`super::workload::sweep_prepared_xa_branches`] to the branches this run itself left.
     pub xa_prefix: String,
+    /// The one start sweep for this id set. `run_paced` is called once per writer by some
+    /// callers, so the cell makes every caller wait for the same sweep: a later writer can
+    /// never `XA RECOVER`/`XA ROLLBACK` a branch an earlier writer has just prepared. MySQL
+    /// 8.0's `xa_detach_on_prepare=1` makes that live branch visible to the sweep (#1079).
+    pub xa_sweep: tokio::sync::OnceCell<XaSweep>,
     /// XA branch ids; the id is [`SoakIds::xa_prefix`] + this counter's value, so a branch id
     /// is unique per run.
     pub xid: AtomicI64,
@@ -842,6 +847,7 @@ pub fn soak_seed_statements(seed: u64, s: &Sizes) -> (Vec<String>, SoakIds) {
         set_note: AtomicI64::new(n_notes + 1),
         ref_seq: AtomicI64::new(ref_seq),
         xa_prefix: format!("soak-{}-{:x}-", std::process::id(), xa_nonce()),
+        xa_sweep: tokio::sync::OnceCell::new(),
         xid: AtomicI64::new(1),
         steady: AtomicBool::new(false),
     };
@@ -1797,6 +1803,24 @@ pub async fn run_soak_batches(conn: &mut Conn, wl: &mut SoakWorkload, n: usize) 
     Ok(txns)
 }
 
+/// The one XA start sweep for an id set, shared by every caller of [`run_paced`].
+///
+/// `XA RECOVER` is server-global, not scoped to a session. On MySQL 8.0 a branch detached at
+/// `XA PREPARE` is already listed while its preparing session is alive, so sweeping independently
+/// in each writer task can roll back another writer's live branch and make its `XA COMMIT` fail
+/// with `XAER_NOTA` (#1079). `OnceCell` makes the first caller perform the sweep and makes every
+/// other caller wait for that same completion before any of them starts writing. The report is
+/// copied so [`PacedWriters::start`] can still expose what its awaited start sweep did.
+async fn sweep_once(db: &Db, ids: &SoakIds) -> Result<XaSweep> {
+    let mut c = db.conn().await?;
+    let swept = ids
+        .xa_sweep
+        .get_or_try_init(|| async { sweep_prepared_xa_branches(&mut c, &ids.xa_prefix).await })
+        .await?;
+    c.disconnect().await.ok();
+    Ok(*swept)
+}
+
 /// `writers` concurrent paced writers (each on its own connection and derived seed) until `stop`
 /// turns true; returns the total transactions executed. Like `workload.rs:1635 run_until_stopped`
 /// but paced (F9): each writer owns `tps / writers` transactions per second, accumulating its debt
@@ -1819,14 +1843,10 @@ pub async fn run_paced(
         let stop = stop.clone();
         handles.push(tokio::spawn(async move {
             let mut c = db.conn().await?;
-            // #575 (best effort here): clear the PREPARED branches this run's own earlier
-            // phases left on the server (a chaos crash between `XA PREPARE` and its resolve
-            // outlives the session). [`PacedWriters::start`] sweeps and *awaits* it, so a
-            // caller that needs the property has it; this copy covers the paths that spawn
-            // `run_paced` straight — `resume`'s fresh sets after a pause, chaos's own writers.
-            // Best effort: a server without the privilege reads it as a visible SKIP, never as
-            // a writer failure.
-            sweep_prepared_xa_branches(&mut c, &ids.xa_prefix).await?;
+            // #575/#1079: clear old remnants once for the whole id set, never once per writer.
+            // The shared cell also makes concurrent callers wait for that one sweep before any
+            // of them can prepare a branch of their own.
+            sweep_once(&db, &ids).await?;
             let mut wl = SoakWorkload::new(super::derive_seed(seed, &format!("soak{w}")), ids);
             let start = Instant::now();
             let mut n = 0usize;
@@ -1890,9 +1910,10 @@ impl PacedWriters {
     /// returning, not a race a test can win. It used to live in [`run_paced`]'s spawned body, and
     /// `soak_xa_writer_start_sweeps_prepared_remnants` then lost that race on mariadb1011 — it
     /// probed the id the sweep was about to free and read `1440/XAER_DUPID` (measured 3 pass / 1
-    /// fail, consistently, not a flake). [`run_paced`] keeps a best-effort sweep of its own for
+    /// fail, consistently, not a flake). [`run_paced`] uses the same per-id-set sweep cell for
     /// the paths that spawn it directly: [`Self::resume`]'s fresh sets after a pause, and chaos's
-    /// own writers.
+    /// own writers. Those callers wait for this sweep rather than starting another one beside a
+    /// live branch (#1079).
     pub async fn start(
         db: &Db,
         ids: &Arc<SoakIds>,
@@ -1901,13 +1922,11 @@ impl PacedWriters {
         per_writer: u32,
     ) -> Result<Self> {
         // One sweep for the set, on a session that opens no branch: XA RECOVER lists the
-        // server's branches globally, so this does not need a writer's own connection, and doing
-        // it once instead of once per writer keeps the start to a single round trip. The report is
-        // kept, not dropped: the leg that pins this cleanup asserts on what the sweep *saw*
-        // (`listed`/`cleared`), not on an id that happens to be free.
-        let mut c = db.conn().await?;
-        let swept = sweep_prepared_xa_branches(&mut c, &ids.xa_prefix).await?;
-        c.disconnect().await.ok();
+        // server's branches globally, so this does not need a writer's own connection. The shared
+        // cell makes the writers' own starts wait for this same sweep instead of sweeping again
+        // beside a live branch. The report is kept, not dropped: the leg that pins this cleanup
+        // asserts on what the sweep *saw* (`listed`/`cleared`), not on an id that happens to be free.
+        let swept = sweep_once(db, ids).await?;
         let mut w = Self {
             db: db.clone(),
             ids: ids.clone(),

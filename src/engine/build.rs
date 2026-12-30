@@ -111,6 +111,27 @@ impl Engine {
     /// the unchanged live version). Each target is prepared independently by the build: one
     /// that is unreachable, or holds a table lazyview does not own, is reported back and retried
     /// later while the view is built on the others.
+    /// #1089: clears the `_lazyview_state.resume_at` record of every target of slot `idx`
+    /// ([`crate::meta::set_resume_at`]). One `UPDATE` per target, only for a definition that has a
+    /// record ([`Engine::resume_recorded`]) and only when a build of it starts. A failed write
+    /// leaves the record, which stays true of any later table of the view (a build reads the
+    /// source after the position was recorded), so it is said at DEBUG and not retried.
+    pub(super) async fn clear_resume_at(&mut self, idx: usize) {
+        let (name, targets) = (
+            self.slots[idx].name.clone(),
+            self.slots[idx].targets.clone(),
+        );
+        for t in &targets {
+            let cleared = self
+                .meta
+                .run(async |c| crate::meta::set_resume_at(c, &name, t, None).await)
+                .await;
+            if let Err(e) = cleared {
+                debug!(view = %name, target = %t, "clearing where the view's table resumes failed: {e:#}");
+            }
+        }
+    }
+
     pub(super) async fn start_next(
         &mut self,
         idx: usize,
@@ -124,6 +145,11 @@ impl Engine {
         // operator rebuild clears the halt before this function is reached.
         if self.panic_halted(idx) {
             return;
+        }
+        // #1089: the table a recorded resume position describes is being replaced; the record goes
+        // with it (a table built from now on holds everything before it anyway: its read is later).
+        if self.resume_recorded.remove(&self.slots[idx].def_id) {
+            self.clear_resume_at(idx).await;
         }
         let replacing = matches!(kind, BuildKind::Replace);
         // Starting a replacement can abort the build already in this slot. Keep the causes owed by
@@ -1918,7 +1944,10 @@ impl Engine {
             None => {
                 let empty = live_dirty.is_empty();
                 let s = &mut self.slots[i];
-                let old = s.live.take().map(|l| l.lag).unwrap_or_default();
+                let old = s.live.take();
+                // #1089: a version still waiting for its resume position leaves with this swap.
+                let waited = old.as_ref().is_some_and(|l| l.resume_at.is_some());
+                let old = old.map(|l| l.lag).unwrap_or_default();
                 let lag = still_owed(old, &swapped, &s.targets);
                 let table_from = table_from_build(&n.started, n.catalog_head.as_ref());
                 self.slots[i].live = Some(Version {
@@ -1938,7 +1967,11 @@ impl Engine {
                     catalog_head: n.catalog_head,
                     table_heads: HashMap::new(),
                     table_from,
+                    resume_at: None,
                 });
+                if waited {
+                    self.reset_resume_wait();
+                }
             }
         }
         self.slots[i].stats.carried(carried.0, carried.1);

@@ -939,6 +939,9 @@ impl Engine {
             table_ids: HashMap::new(),
             shapes: HashMap::new(),
             readahead: HashMap::new(),
+            resume_points: HashMap::new(),
+            resume_wait: None,
+            resume_recorded: HashSet::new(),
             idx_read: HashMap::new(),
             idx_epoch,
             idx_tx,
@@ -1235,6 +1238,11 @@ impl Engine {
             .run(async |c| meta::load_identity(c, &e.cfg.instance_id).await)
             .await?
             .filter(|s| !s.is_empty());
+        // #1089: the cursor was written by another server, whose binlog positions the views'
+        // `resume_at` records name too: none of them means anything here.
+        let other_server = saved_identity
+            .as_ref()
+            .is_some_and(|s| !identity.is_empty() && *s != identity);
         // `(why, gone)`: `gone` = the saved file verifiably no longer exists on the source.
         let unusable = if pg_stop.is_some() {
             pg_stop
@@ -1448,6 +1456,12 @@ impl Engine {
             source: (!identity.is_empty()).then_some(identity.as_str()),
         });
         e.boundary = start.clone();
+        // #1089: the views' own resume positions, in this server's coordinates only (a rebuild
+        // resumes no table; an adopted cursor, or one still in another server's coordinates, makes
+        // every record meaningless here; the PostgreSQL family adopts no DDL in place).
+        if !rebuild_all && !other_server && !e.foreign_start && !e.stream_is_postgres() {
+            e.load_resume_points().await?;
+        }
         // Read the definitions only now that `start` is fixed: a definition committed while the engine
         // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
         // definition is a no-op). Read before the position, a commit in between was in neither and its
@@ -1467,6 +1481,9 @@ impl Engine {
         // The wave's builds hold their own clones; the engine keeps none (the export session closes
         // with the last read that took the snapshot).
         e.pg_first_build = None;
+        // #1089: the records describe this start's resume only; a view resumed later in the run
+        // (a definition reloaded) resumes at the boundary it is resumed at.
+        e.resume_points.clear();
         e.rebuild_routes();
 
         if e.slots.is_empty() {
@@ -2210,6 +2227,48 @@ impl Engine {
     /// Existing tables are reused per target: a ready state with the same definition hash and a
     /// table whose columns match the plan's layout. Returns the targets that still need a build
     /// (unreachable ones included: they are built once they answer).
+    /// #1089: reads the views' `resume_at` records ([`meta::load_resume_at`]) into
+    /// [`Engine::resume_points`], keeping the ones past the run's resume position and not past the
+    /// binlog's end the start read (`replay_until`). Any other record says nothing this run can
+    /// use, and could only mislead a later one (a position that is behind the saved one now would
+    /// read as ahead of it once the binlog numbering started over), so it is cleared. One read per
+    /// start, plus one statement per record cleared.
+    pub(super) async fn load_resume_points(&mut self) -> Result<()> {
+        let rows = self
+            .meta
+            .run(async |c| meta::load_resume_at(c).await)
+            .await?;
+        let start = self.boundary.to_position();
+        for ((name, target), text) in rows {
+            let at = self.flavor.parse_cursor(&text).map(|c| c.to_position());
+            match at {
+                Some(at) if at > start && self.replay_until.as_ref().is_some_and(|u| at <= *u) => {
+                    self.resume_points.insert((name, target), at);
+                }
+                _ => {
+                    self.meta
+                        .run(async |c| meta::set_resume_at(c, &name, &target, None).await)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// #1089: the position a resumed version of view `name` on `targets` starts being fed from: the
+    /// lowest of the targets' [`Engine::resume_points`], `None` unless every target has one (a
+    /// target without a record holds only what the run's resume position promises).
+    pub(super) fn resume_at_of(&self, name: &str, targets: &[String]) -> Option<Position> {
+        let mut lowest: Option<&Position> = None;
+        for t in targets {
+            let at = self.resume_points.get(&(name.to_string(), t.clone()))?;
+            if lowest.is_none_or(|l| at < l) {
+                lowest = Some(at);
+            }
+        }
+        lowest.cloned()
+    }
+
     pub(super) async fn try_resume(
         &mut self,
         idx: usize,
@@ -2411,6 +2470,24 @@ impl Engine {
         let catalog_head = self.plan_head(idx, plan);
         let mut dirty = ViewDirty::for_plan(plan);
         dirty.cache = cache;
+        // #1089: where every resumed target's table is known to hold all changes before, when the
+        // run before recorded one past this run's resume position (a same-reads swap whose save
+        // another view held, [`Engine::record_resume_at`]). The lowest of them; none unless every
+        // resumed target has one.
+        let resume_at = self.resume_at_of(&name, &resumed);
+        if let Some(at) = &resume_at {
+            self.resume_recorded.insert(self.slots[idx].def_id);
+            if self.resume_wait.as_ref().is_none_or(|w| at < w) {
+                self.resume_wait = Some(at.clone());
+            }
+            info!(
+                view = %name,
+                position = %at,
+                resume = %self.boundary,
+                "the view's table holds every change before a position past the run's resume \
+                 position: what the stream replays before it is history, and the view is fed from it"
+            );
+        }
         self.slots[idx].live = Some(Version {
             plan: plan.clone(),
             layout,
@@ -2427,7 +2504,10 @@ impl Engine {
             table_heads: HashMap::new(),
             // The run's resume position (`boundary` is the start until the stream opens, and only
             // the start resumes): the run before this one applied every change before it here.
-            table_from: self.boundary.to_position(),
+            table_from: resume_at
+                .clone()
+                .unwrap_or_else(|| self.boundary.to_position()),
+            resume_at,
         });
         self.slots[idx].sync_declared_keys();
         // The seed read above enforced the cascade cache's byte budget (R-01, budget PR M4):

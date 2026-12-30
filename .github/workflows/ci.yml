@@ -1455,6 +1455,15 @@ jobs:
         # through the same script (scripts/chaos-gate.sh --self-test) so the gate cannot regress to
         # hiding a red again. No cargo, no servers: it is the gate checking its own eyes.
         run: scripts/chaos-gate.sh --self-test
+      - name: golden-plans compare self-test
+        # The `golden plans` job judges plan CONTENT over ONE corpus (#1086: a cached base dump of an
+        # earlier head's corpus, 627 definitions, was diffed against the head's 632, and the shifted
+        # file:line labels read as "the plans moved"). The fixtures pin each verdict of
+        # scripts/golden-plans.sh compare and key on synthetic dumps: identical and pure relabels
+        # pass, a moved plan line is red under relabels too (green only with `plans-change`), two
+        # dumps of different corpora are never compared (label or not), and the cache key moves
+        # with the definitions and the catalog but not with the labels. No cargo, no servers.
+        run: scripts/golden-plans.sh --self-test
       - name: compose gate self-tests (#489)
         # The two scripts every server job of this workflow runs before its first test step:
         # scripts/ci-compose-pull.sh (the images, with ONE bounded retry) and
@@ -1476,20 +1485,10 @@ jobs:
           scripts/ci-compose-pull.sh --self-test
           scripts/ci-compose-require-up.sh --self-test
       - name: image build carve-out self-tests (#376)
-        # The two build steps of the `image smoke + end-to-end` job build through
-        # scripts/ci-image-build.sh (the pinned buildx, the log tee'd): a pull_request run whose
-        # PR was merged while the leg was queued gets a token with NO writable cache scopes, and
-        # buildx's unconditional cache-to export died AFTER the image was built and loaded (runs
-        # 45582567735 and 45548822450), reding the job before its smoke step ever ran. The script
-        # passes ONLY that failure -- its exact error string AND the tagged image in docker -- and
-        # these fixtures run every state through a stubbed docker: build ok, denial with the image
-        # loaded (pass), denial without it (red), a compile break (red), and a failure after the
-        # load with no denial (red: the case a continue-on-error on the step would have swallowed).
-        # They also check the buildx call kept the platform/tag/REVISION and the per-arch gha
-        # cache scopes publish-image.yml assembles from, that ci.yml still calls the script with
-        # unconditional smoke steps behind it, and that no cache-to crept back into the workflow.
-        # No docker, no buildx, no cache service: the gate checking its own eyes.
-        run: scripts/ci-image-build.sh --self-test
+        # The fixtures cover build failures, OCI output, metadata, and archive wiring.
+        run: |
+          scripts/ci-image-build.sh --self-test
+          scripts/ci-image-publish.sh --self-test
       - name: ci map self-test
         # scripts/ci-cells.sh decides what every run runs, so its gaps are checked before anything
         # else: every tracked src/ and tests/ path has its own rule (none falls to the full set
@@ -1834,11 +1833,14 @@ jobs:
     # (the choice, since a push has no base to compare with): the pushed commit IS the base the
     # next PR compares against, so the push generates its plans and writes them to the plans
     # cache. Caching (owner 2026-12-20: "ci can keep caching"): the base's generated plans live
-    # in actions/cache under `golden-plans-<base sha>-<hash of the generator>`
-    # (gp/tool/scripts/golden-plans.sh key), so a pull request normally generates ONLY its own side — the
-    # head's binary is this run's `test-bins` artifact and the base's plans are a cache hit, no
-    # compile in the job at all; a cache miss builds the base tree's lib test binary, the one
-    # compile this job may ever do. The head-side generation prints its seconds per family (the
+    # in actions/cache under `golden-plans-<base sha>-<hash of the generator and the corpus>`
+    # (gp/tool/scripts/golden-plans.sh key; the corpus part is the definitions and the catalog, not
+    # the file:line labels), so a pull request that renders its base's corpus generates ONLY its
+    # own side — the head's binary is this run's `test-bins` artifact and the base's plans are a
+    # cache hit, no compile in the job at all; a cache miss (also: a PR that adds or edits a
+    # definition or a suite table) builds the base tree's lib test binary, the one compile this
+    # job may ever do. The comparison judges plan content: a pure relabel (a line shift above a
+    # definition) is reported and passes, and two dumps of different corpora are never compared. The head-side generation prints its seconds per family (the
     # owner asked for the cost to be measurable: it goes to the job log and the summary). Locally,
     # scripts/golden-plans-local-diff.sh does the same against origin/main before a push.
     name: golden plans
@@ -1912,7 +1914,10 @@ jobs:
             # Keep the existing workflow_dispatch behaviour.
             base=$(git merge-base origin/main HEAD)
           fi
-          key=$(gp/tool/scripts/golden-plans.sh key "$base")
+          # the key names the corpus fingerprint too (golden-plans.sh key): a cached base dump
+          # rendered over another corpus (an earlier head of this PR, or main's corpus when this PR
+          # adds a definition) is never paired with this head's dump
+          key=$(gp/tool/scripts/golden-plans.sh key "$base" gp/corpus)
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "base commit \`$base\`, plans-cache key \`$key\`" >> "$GITHUB_STEP_SUMMARY"
@@ -4941,9 +4946,15 @@ jobs:
     if: needs.scope.outputs.e2e == 'true'  # scope (unit e2e, or the comprehensive set); never a draft or docs-only PR
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      metadata: ${{ steps.meta.outputs.json }}
     env:
       AMD64_IMAGE: lazyview:ci-amd64
       ARM64_IMAGE: lazyview:ci-arm64
+      IMAGE: ghcr.io/kirmorozov/lazyview
+      SOURCE: https://github.com/kirmorozov/lazyview
+      DESCRIPTION: Materialized views for MySQL/MariaDB/Percona maintained from the binlog
+      DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -4957,24 +4968,44 @@ jobs:
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=edge,branch=main
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=sha,format=short
+          labels: |
+            org.opencontainers.image.title=lazyview
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.source=${{ env.SOURCE }}
+            org.opencontainers.image.url=${{ env.SOURCE }}
+            org.opencontainers.image.documentation=${{ env.SOURCE }}#readme
+            org.opencontainers.image.base.name=gcr.io/distroless/static-debian12:nonroot
+          annotations: |
+            org.opencontainers.image.title=lazyview
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.source=${{ env.SOURCE }}
+            org.opencontainers.image.url=${{ env.SOURCE }}
+            org.opencontainers.image.documentation=${{ env.SOURCE }}#readme
+            org.opencontainers.image.base.name=gcr.io/distroless/static-debian12:nonroot
 
-      # The per-platform GitHub Actions caches written here are what the publish
-      # job (publish-image.yml) builds from, so it only assembles and pushes.
-      # #376: the build goes through scripts/ci-image-build.sh (the pinned buildx of
-      # setup-buildx-action above) instead of docker/build-push-action, so the build log is
-      # tee'd to a file and the job can tell the post-merge cache-write denial -- the token
-      # of a run whose PR was already merged or closed has no writable cache scopes, and the
-      # unconditional cache-to export died AFTER the image was built and loaded, before the
-      # smoke step ever ran (runs 45582567735 and 45548822450) -- from a real build break.
-      # The script passes exactly that one failure (its exact error string AND the loaded
-      # image) and keeps everything else red; the platform, tag, REVISION, and the per-arch
-      # cache scopes and mode=max export are the ones the step had. scripts/ci-image-build.sh
-      # --self-test (the lint step "#376") pins both halves, so this cannot rot back.
+      # The OCI archives are the scan and publish data edge.
       - name: build linux/amd64
+        env:
+          LV_IMAGE_ARCHIVE: image-amd64.tar
+          LV_IMAGE_METADATA: ${{ steps.meta.outputs.json }}
+          LV_IMAGE_PROVENANCE_BUILDER_ID: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: scripts/ci-image-build.sh linux/amd64 "$AMD64_IMAGE"
+      - name: load linux/amd64 archive
+        run: skopeo copy --override-arch amd64 oci-archive:image-amd64.tar "docker-daemon:$AMD64_IMAGE"
       - name: smoke test linux/amd64
-        # Unconditional on purpose: the build step exits 0 only when the image is really
-        # loaded, so reaching this step IS the proof that a passed leg smoked a built image.
+        # Unconditional: the preceding load step proves the archive was imported.
         run: make docker-smoke IMAGE="$AMD64_IMAGE"
       - name: binary version matches the tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -5064,19 +5095,30 @@ jobs:
 
       # #376: the same script and the same exact tolerance as the amd64 build above.
       - name: build linux/arm64
+        env:
+          LV_IMAGE_ARCHIVE: image-arm64.tar
+          LV_IMAGE_METADATA: ${{ steps.meta.outputs.json }}
+          LV_IMAGE_PROVENANCE_BUILDER_ID: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: scripts/ci-image-build.sh linux/arm64 "$ARM64_IMAGE"
+      - name: load linux/arm64 archive
+        run: skopeo copy --override-arch arm64 oci-archive:image-arm64.tar "docker-daemon:$ARM64_IMAGE"
       - name: smoke test linux/arm64 (QEMU)
         run: |
           test "$(docker image inspect "$ARM64_IMAGE" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
           make docker-smoke IMAGE="$ARM64_IMAGE"
+      - name: upload image archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-archives
+          path: |
+            image-amd64.tar
+            image-arm64.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
   scan-image:
     name: image scan (trivy)
-    # Needs e2e so the GHA build cache below is warm: this rebuild is a cache hit. The scope decides
-    # whether it runs at all (unit `e2e`, the same flag as the `e2e` job): a pull request that does not
-    # select the image runs neither, and a DRAFT labelled `ci:full` runs both -- the label is the
-    # comprehensive set draft or not (lv-super, 2026-12-03), and its own `if` used to be the draft
-    # flag, which left the scan out of the very run that claims the comprehensive proof.
     needs: [e2e, scope]
     if: needs.scope.outputs.covered != 'true' && needs.scope.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
@@ -5085,7 +5127,8 @@ jobs:
       # Pinned supply-chain tools: exact version + sha256, never a floating tag.
       TRIVY_VERSION: "0.76.2"
       TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
-      SCAN_IMAGE: lazyview:ci-scan-amd64
+      SCAN_ARCHIVE: image-archives/image-amd64.tar
+      SCAN_ROOT: scan-image
       # Official sources for the vulnerability DB, tried in order: ghcr.io first
       # (reachable from GitHub runners, unlike public.ecr.org on some networks:
       # run 43877158353 dialed public.ecr.org into a blackhole and trivy aborted
@@ -5093,27 +5136,18 @@ jobs:
       # anonymous ghcr rate-limit cannot make the gate flaky either.
       TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db,public.ecr.org/aqua/trivy-db
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: download image archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - name: drop a Docker Hub login that is refused
-        # setup-buildx-action pulls its BuildKit image from Docker Hub.
-        run: scripts/ci-docker-login.sh
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: build linux/amd64 (cache hit from the e2e job)
-        # The same Dockerfile publish-image.yml publishes, so what is scanned
-        # is what ships (default features, distroless, nonroot).
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          tags: ${{ env.SCAN_IMAGE }}
-          build-args: |
-            REVISION=${{ github.sha }}
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=image-amd64
+          name: image-archives
+          path: image-archives
+      - name: identify the scanned archive
+        run: |
+          mkdir -p "$SCAN_ROOT"
+          tar -xf "$SCAN_ARCHIVE" -C "$SCAN_ROOT"
+          skopeo inspect --raw "oci-archive:$SCAN_ARCHIVE" > scanned-index.json
+          echo "scan archive digest=sha256:$(sha256sum scanned-index.json | cut -d' ' -f1)"
+          jq -e '[.manifests[] | select(.platform.architecture == "amd64")] | length == 1' scanned-index.json >/dev/null
       - name: install pinned trivy
         run: |
           curl -fsSLo trivy.tar.gz \
@@ -5127,7 +5161,7 @@ jobs:
         # an unfixed-upstream finding is a log note, not a permanent red (the
         # dependency source fixes arrive by bumping the base image / lockfile).
         run: |
-          ./trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$SCAN_IMAGE"
+          ./trivy image --input "$SCAN_ROOT" --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
 
   image:
     name: publish edge
@@ -5139,6 +5173,8 @@ jobs:
       attestations: write
       id-token: write
     uses: ./.github/workflows/publish-image.yml
+    with:
+      metadata: ${{ needs.e2e.outputs.metadata }}
 
   release:
     name: publish release
@@ -5152,6 +5188,8 @@ jobs:
       attestations: write
       id-token: write
     uses: ./.github/workflows/publish-image.yml
+    with:
+      metadata: ${{ needs.e2e.outputs.metadata }}
 
   # ---- The bounded soak (tests/soak.rs), the pull request's half. Strict: LAZYVIEW_TEST_STRICT=soak_
   # is the harness's own strict mode (tests/common, from the tests-strict-targets PR), so a skipped
@@ -5265,9 +5303,10 @@ jobs:
           grep -q "^test result: ok\. 1 passed" "$LV_TEST_LOGS/soak-pause.log" \
             || { echo "::error::soak_source_pause did not run and pass"; exit 1; }
       - name: soak XA writer legs (#575)
-        # The five XA writer tests of #575 (the retried collision, the collision under an id a live
-        # session still holds, the mid-XA crash, the writer-start sweep, and the privilege contract
-        # that provisions it) run NOWHERE else in CI: the two steps above filter to
+        # The six XA writer tests of #575 (the retried collision, the collision under an id a live
+        # session still holds, the mid-XA crash, the writer-start sweep, the privilege contract
+        # that provisions it, and #1079's sweep-race gate
+        # `soak_xa_sweep_cannot_roll_back_a_live_branch`) run NOWHERE else in CI: the two steps above filter to
         # soak_smoke_30m and soak_source_pause, and no other job runs the soak binary. That is how
         # the issue came back once already. This step is also where the XA privilege contract is
         # pinned on the real server: the sweep and the probe both read what `XA RECOVER` answers
@@ -5276,7 +5315,7 @@ jobs:
         # leg says so instead of claiming a gate), and
         # LAZYVIEW_TEST_STRICT=soak_xa_ (#407) refuses a skipped leg outright — so an account that
         # loses what its grant carried is a red check here, never a green SKIP line.
-        # The five take seconds (no soak window: crafted branches, one KILL, one sweep).
+        # The six take seconds (no soak window: crafted branches, one KILL, one sweep).
         if: ${{ !cancelled() && steps.servers-up.outcome == 'success' }}
         timeout-minutes: 10
         env:
@@ -5289,8 +5328,8 @@ jobs:
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_xa_ 2>&1 | tee "$LV_TEST_LOGS/soak-xa.log"
-          grep -q "^test result: ok\. 5 passed" "$LV_TEST_LOGS/soak-xa.log" \
-            || { echo "::error::the #575 XA writer legs did not run and pass (5 tests expected)"; exit 1; }
+          grep -q "^test result: ok\. 6 passed" "$LV_TEST_LOGS/soak-xa.log" \
+            || { echo "::error::the #575 XA writer legs did not run and pass (6 tests expected)"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.
