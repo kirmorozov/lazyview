@@ -38,11 +38,12 @@ flush split; parallel lookup scheduling is still sequential within each view.
 
 | pool | server | used for | cap |
 |---|---|---|---|
-| `read` | source | fence, lookups, refresh SELECTs and whole-view cursors | `LAZYVIEW_MAX_SOURCE_CONCURRENCY` (4) |
+| `read` | source | supervised chunk reads and whole-view cursors | `LAZYVIEW_MAX_SOURCE_CONCURRENCY` (4) |
 | `write/<t>` | each target, incl. `source` | old MV rows, diff and autocommit statements | `LAZYVIEW_MAX_TARGET_CONCURRENCY` (2) |
 
-Binlog, metadata, control and build connections remain separate from these pools; builds use their
-own connections and `LAZYVIEW_BUILD_CONCURRENCY`. MySQL-family endpoints use a
+Binlog, metadata, control, fence and lookup connections remain separate from these pools; builds use
+their own connections and `LAZYVIEW_BUILD_CONCURRENCY`. The capped `read` pool is for supervised
+chunk reads and sweep cursors, not for the engine's fence or lookup statements. MySQL-family endpoints use a
 `mysql_async::Pool` with `PoolConstraints::new(0, max)`, `with_reset_connection(false)`,
 `target::session_setup(...)` and a 30 s inactive-connection TTL. PostgreSQL endpoints use
 `target::postgres::PgPool`, with its own maximum backend slots, session setup at connect and the same
@@ -54,8 +55,9 @@ while PostgreSQL targets use the write-pool path above.
 
 **Flush job.** `Engine::flush()` handles control work, then supervised live views go through
 `refresh_all_live`: it prepares one `PendingRefresh` per view and joins `run_pending` for those
-views. Each `Supervisor::run` handles one `Job` (`Arc<ViewPlan>`, `Layout`, table, targets and the
-taken dirty set); it is not a single `run(jobs)` call.
+views. Each `Supervisor::run` handles one `Job` (`Arc<ViewPlan>`, `Layout`, table and targets);
+`run_pending` passes the taken units, partial keys and whole flag separately; it is not a single
+`run(jobs)` call.
 1. **Fence and prepare.** The engine fences before reads. Each view's lookups are prepared and run in
    `prepare_refresh`; UNION ALL branches use the `refresh`/`refresh_union` path instead of a synthetic
    supervisor job (`src/engine/refresh.rs`, `src/engine/union.rs`).
@@ -64,7 +66,8 @@ taken dirty set); it is not a single `run(jobs)` call.
    on the ordinary MySQL-family source path when `mv::streamable` and the pool permits allow it;
    otherwise it keeps one `chunk: None` whole read. The sweep walks MySQL source units and each
    target's units in chunks (`mv::source_units`, `mv::target_units`, with `TargetUnitsPg` on
-   PostgreSQL targets), with one sweep at a time (`src/supervisor.rs`, `src/engine/sweep.rs`).
+   PostgreSQL targets), with one supervised sweep at a time (`src/supervisor.rs`; the separate engine
+   path is `src/engine/sweep.rs`).
 3. **Chunk op.** Take a read permit, run `mv::read_source`, and release it. Prepare the new rows once
    (Datums and grouping, shared through `Arc`; large prepares/diffs use the CPU semaphore). Then fan
    out one write task per target: each takes its target write permit, reads old rows, computes the
@@ -72,18 +75,19 @@ taken dirty set); it is not a single `run(jobs)` call.
 4. **Scheduling.** Chunks within one cursor are spawned in a `JoinSet`; the first chunk of a later
    cursor waits for every op of the earlier cursors. There is no ascending-dirty-size or round-robin
    scheduler across views; the outer round joins the per-view runs.
-5. **Chunk size (keyed runs).** `c = clamp(ceil(U / (2·P)), 100, max_chunk)`, with U = the view's
+5. **Chunk size (keyed runs).** `c = min(max(ceil(U / (2·P)), 100), max_chunk)`, with U = the view's
    units plus its partial keys, P = the minimum of the read-pool and target-pool maxima, and
-   `max_chunk` = the job's `LAZYVIEW_QUERY_CHUNK`, further capped by its placeholder budget.
+   `max_chunk` = the job's `LAZYVIEW_QUERY_CHUNK`, further capped by its placeholder budget and kept
+   at least 1. The nominal minimum is 100 before the cap; a smaller `max_chunk` lowers the result.
    `ChunkCursor::next_chunk` materializes only the requested chunk; the sequential path uses
    `UnitSet::chunks`.
 6. **Rules.** A chunk op releases its read permit before target writes, so it does not hold read and
    write permits together; sweep cursors hold their own permits separately. A unit or partial key is
-   in exactly one chunk of its cursor. An MV with no unit index (neither PRIMARY nor `_lv_unit`, e.g.
-   a JSON unit) gets one write op at a time per target within that run, because full-scan DELETEs
-   would lock-wait on each other. For indexed MVs under READ COMMITTED, disjoint units in one cursor
-   do not overlap in row locks; different cursors can cover the same rows, so the cursor boundary
-   orders their writes.
+   in exactly one chunk of its cursor. An MV whose layout has no unit index
+   (`Layout::has_unit_index()` is false, e.g. a JSON unit) gets one write op at a time per target
+   within that run, because full-scan DELETEs would lock-wait on each other. For indexed MVs under
+   READ COMMITTED, disjoint units in one cursor do not overlap in row locks; different cursors can
+   cover the same rows, so the cursor boundary orders their writes.
 7. **Result.** `Outcome` carries chunks, rows, failed targets and their batches, sweep state and
    cleared lock conflicts. `finish_refresh` and `live_end` fold it into the view: a failed target is
    skipped for the rest of that run, and owed work is retained for its retry path.
@@ -100,8 +104,9 @@ as if they had been read after it.
 There is no background data-flush/control-flush split on main. `self.flush()` remains inline and
 contains definition reloads and re-plans, finished-build swaps, live refreshes (one joined supervised
 round or sequential per-view refresh), dedup jobs and position persistence. Read-ahead is a queue
-around that invocation, not a second executor. `flushes_overlapped` counts flushes that read at
-least one real item; `binlog_backpressure` counts full-queue stops and build-budget holds.
+around that invocation, not a second executor. `flushes_overlapped` counts flushes with any
+non-heartbeat drained result (including `Ok(None)` and errors); `binlog_backpressure` counts
+full-queue stops and build-budget holds.
 
 The trigger is `flush_deadline`/`flush_due_within`: the batch window and maximum keys, definitions
 and re-plans, build/swap and lag work, core bounds, and other due work. A flush longer than the
@@ -129,10 +134,12 @@ view/target backoff path; it does not use the old three-failure re-plan escalati
 **4.3 Zombie fence.** A write that times out or loses its connection after its first statement went
 out may still be applied by the server, after a newer write of the same unit. Writes are autocommit
 statements since #331, so this is an open statement, not an open transaction. A detached run (a
-lagging target's retry or a build catch-up) fences before reporting the failure. The flush instead
-parks the write and marks the target lost, leaving the fence, reconnect and repeat to the target's
-own retry; until the target answers again, the flush does not try it. A listed write is also fenced
-when the leadership lease stops being provable, and at shutdown before the lock is released.
+lagging target's retry or a build catch-up) fences before reporting the failure. For an unanswered
+loss or timeout in the flush, it instead parks the write and marks the target lost, leaving the fence,
+reconnect and repeat to the target's own retry; until the target answers again, the flush does not try
+it. A server-answered connection-class error is fenced inline in either run. At leadership loss and at
+shutdown before lock release, the parked-write fence path tries only entries not already tried; an
+entry whose fence could not be confirmed remains listed and keeps the target closed.
 
 An answered lock conflict is not connection-class: `transient_conn` and `is_conn_lost` exclude those
 codes even though the shared transient list carries MySQL 1205/1213 for its other callers. The write
@@ -148,28 +155,29 @@ from the mode.
 
 **4.5 CPU and memory.** The diff is Datum conversion of old rows, grouping and a sorted compare.
 Row preparation offloads at 4096 rows; diff offloads when old plus new rows reach 4096 or datums
-reach 65,536, behind the `LAZYVIEW_CPU_WORKERS` semaphore. Smaller work stays inline, and the
-operation keeps its current permit while offloaded work waits. Admission is one row budget
-(`LAZYVIEW_MAX_INFLIGHT_ROWS`): a chunk read starts only while rows read but not yet written
-everywhere are under it, and the rows are held until the target writes finish. A slow target can fill
-that budget and stall later reads; when
-the read-ahead queue also reaches its bounds, §3 applies backpressure to the source loop.
+reach 65,536, behind the `LAZYVIEW_CPU_WORKERS` semaphore. Row preparation offloads before target write
+tasks acquire their permits, so it holds no target write permit while waiting; diff offload holds that
+permit while it waits. Smaller work stays inline. Admission uses one supervisor-wide row budget (`LAZYVIEW_MAX_INFLIGHT_ROWS`): a chunk
+read starts only while the count of rows read but not yet written to every target is below it, and the
+read's rows are then held until target writes finish. Concurrent admissions can overshoot the threshold,
+so it is not a hard cap; a slow target can fill it and stall later reads. When the read-ahead queue also
+reaches its bounds, §3 applies backpressure to the source loop.
 
 ## 5. Configuration and metrics
 
 | variable | default | meaning |
 |---|---|---|
 | `LAZYVIEW_SUPERVISOR` | `adaptive` | `adaptive` and `fixed` currently use the same fixed pool limits; `off` disables the supervisor and uses sequential per-view refresh. Read-ahead is independent of the mode |
-| `LAZYVIEW_MAX_SOURCE_CONCURRENCY` | `4` | source read pool size = maximum read concurrency |
+| `LAZYVIEW_MAX_SOURCE_CONCURRENCY` | `4` | capped supervisor source-read pool size; engine fence and lookup connections are separate |
 | `LAZYVIEW_MAX_TARGET_CONCURRENCY` | `2` | write pool size per target (including `source`); override with `LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY` |
-| `LAZYVIEW_MAX_INFLIGHT_ROWS` | `200000` | row admission budget (§4.5) |
+| `LAZYVIEW_MAX_INFLIGHT_ROWS` | `200000` | supervisor-wide row-admission threshold (§4.5; concurrent reads can overshoot it) |
 | `LAZYVIEW_CPU_WORKERS` | dynamic | `min(4, max(1, visible_cores × max(1, configured_named_target_count)))`; concurrent off-reactor prepare/diff work (zero named targets counts as one) |
 | `LAZYVIEW_QUERY_CHUNK` | `1000` | requested maximum keys in one refresh chunk, before the placeholder-budget cap |
-| `LAZYVIEW_TARGET_TIMEOUT_MS` | `60000` ms (floor 1000 ms) | bound on one supervised source-read or target-write operation try |
+| `LAZYVIEW_TARGET_TIMEOUT_MS` | `60000` ms (floor 1000 ms) | bound on supervised source-read or post-connect target-write work; permit and connection acquisition are separate |
 | `LAZYVIEW_TARGET_LOCK_WAIT_MS` | `5000` ms (floor 1000 ms) | row-lock wait bound on target write sessions; the server can answer 1205 or 55P03 |
 | `LAZYVIEW_STALE_AFTER_MS` | — | **does not exist**. Saved and reported positions use `FloorPin`/`floor_pins_of`: a stale table, the live buffer, a dedup id, lookup images, a lagging target or a build; a view in `error` is skipped by the scan |
 
-Code constants in `src/supervisor.rs`: `MIN_CHUNK` = 100, `OFFLOAD_ROWS` = 4096,
+Code constants in `src/supervisor.rs`: `MIN_CHUNK` = 100 (nominal minimum; the cap can lower it), `OFFLOAD_ROWS` = 4096,
 `OFFLOAD_DATUMS` = 65,536, `INACTIVE_TTL` = 30 s, `CONNECT_TIMEOUT` = 10 s and `FENCE_WAIT` = 5 s.
 `Policy::STATEMENTS` has three retries, a 50 ms base and a 500 ms cap. There are no adaptive L0,
 hysteresis-band or sub-window constants on main.
@@ -230,7 +238,8 @@ loop. Their refresh calls use the supervisor where applicable, but there is no s
 barrier.
 
 **I4. Bounded resources.** Endpoint pools bound connections and permits, `LAZYVIEW_MAX_INFLIGHT_ROWS`
-bounds rows held by a refresh, and the read-ahead queue has event and byte bounds. Build/swap writes are
+is a supervisor-wide admission threshold for rows read but not yet written to every target (concurrent
+reads can overshoot it), and the read-ahead queue has event and byte bounds. Build/swap writes are
 counted separately from supervisor write permits. The old adaptive task-count formula is not current;
 the actual role, pool and build connections are visible in `src/engine/startup.rs`,
 `src/engine/build.rs` and `src/supervisor.rs`.
