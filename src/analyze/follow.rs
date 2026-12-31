@@ -14,7 +14,8 @@ use super::*;
 use crate::analyzer::{binary, call, cast, exists, is_in, number, table_factor};
 use crate::dialect::rewrite::Unsupported;
 use crate::dialect::text::{
-    keys_place, nth_place, print, query, rows as changed_rows, select, template, Cell, Statement, Template,
+    keys_place, nth_place, print, query, rows as changed_rows, select, template, Cell, Statement,
+    Template,
 };
 
 /// The finished statements of a plan that do not depend on the types of its columns (those are
@@ -369,7 +370,12 @@ fn derived(query: Query, alias: &str) -> TableFactor {
 fn constant_row(v: &ViewPlan, alias: usize) -> TableFactor {
     let a = &v.aliases[alias];
     let k = v.lineage_of(alias).expect("constant keys require lineage");
-    let projection = k.keys.iter().cloned().map(SelectItem::UnnamedExpr).collect();
+    let projection = k
+        .keys
+        .iter()
+        .cloned()
+        .map(SelectItem::UnnamedExpr)
+        .collect();
     let s = select(
         projection,
         vec![TableWithJoins {
@@ -415,18 +421,14 @@ fn replace_columns<N: VisitMut>(node: &mut N, v: &ViewPlan, alias: usize) {
     // The dialect-aware visitor does not mistake function keywords such as TIMESTAMPDIFF for
     // column identifiers. The flat-shape guards above exclude nested queries, and the mutable
     // bottom-up visitor does not revisit a scalar subquery installed by the callback.
-    let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
-        node,
-        v.family,
-        |e| {
-            if let Some((a, c)) = scope.resolve(e) {
-                if a == alias {
-                    *e = scalar_column(v, alias, c);
-                }
+    let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(node, v.family, |e| {
+        if let Some((a, c)) = scope.resolve(e) {
+            if a == alias {
+                *e = scalar_column(v, alias, c);
             }
-            ControlFlow::<()>::Continue(())
-        },
-    );
+        }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// Whether a FROM clause is just base tables and join predicates, with no derived relation or
@@ -457,8 +459,7 @@ fn flat_from(from: &[TableWithJoins]) -> bool {
 fn constant_key_lookup(v: &ViewPlan, alias: usize) -> Result<Option<Template>, Unsupported> {
     if v.unit_refs.iter().flatten().any(|(a, _)| *a == alias)
         || !flat_from(&v.select().from)
-        || v
-            .select()
+        || v.select()
             .selection
             .as_ref()
             .is_some_and(crate::analyzer::has_subquery)
@@ -487,9 +488,7 @@ fn constant_key_lookup(v: &ViewPlan, alias: usize) -> Result<Option<Template>, U
 
 /// The optional per-key templates, indexed like `ViewPlan.aliases`. Other families and shapes keep
 /// their existing statement path.
-pub(crate) fn constant_key_templates(
-    v: &ViewPlan,
-) -> Result<Vec<Option<Template>>, Unsupported> {
+pub(crate) fn constant_key_templates(v: &ViewPlan) -> Result<Vec<Option<Template>>, Unsupported> {
     (0..v.aliases.len())
         .map(|a| {
             if v.family != Family::Mysql || !crate::access::needs_constant_key(v, a) {

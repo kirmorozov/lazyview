@@ -104,7 +104,10 @@ fn constant_key_templates_follow_semi_join_lowering() {
     if let Some(template) = v.constant_keys[alias].as_ref() {
         let sql = template.to_string();
         assert!(!sql.contains("__lv_semi_"), "stale marker in {sql}");
-        assert!(sql.contains("order_items"), "lowered predicate missing in {sql}");
+        assert!(
+            sql.contains("order_items"),
+            "lowered predicate missing in {sql}"
+        );
     }
 }
 

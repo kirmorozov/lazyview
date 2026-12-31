@@ -66,8 +66,14 @@ fn refused_lineage_has_a_key_only_template() {
         )
     });
     assert!(sql.contains("JOIN (SELECT"), "{sql}");
-    assert!(sql.contains("(`l`.`child_id`, `l`.`parent_id`) IN ((1, 2))"), "{sql}");
-    assert!(!sql.contains("SELECT (SELECT"), "the keyed row was rewritten recursively: {sql}");
+    assert!(
+        sql.contains("(`l`.`child_id`, `l`.`parent_id`) IN ((1, 2))"),
+        "{sql}"
+    );
+    assert!(
+        !sql.contains("SELECT (SELECT"),
+        "the keyed row was rewritten recursively: {sql}"
+    );
     assert!(params.is_empty());
 }
 

@@ -1154,13 +1154,10 @@ const MAX_CONSTANT_KEY_BRANCHES: usize = 128;
 const MAX_CONSTANT_SQL_BYTES: usize = 256 * 1024;
 
 /// Conservative rendered size of one key branch, including every repeated key filter.
-fn constant_branch_len(
-    template: &crate::dialect::text::Template,
-    exprs: &[String],
-) -> usize {
-    let filters = exprs.iter().fold(0usize, |n, e| {
-        n.saturating_add(e.len().saturating_add(32))
-    });
+fn constant_branch_len(template: &crate::dialect::text::Template, exprs: &[String]) -> usize {
+    let filters = exprs
+        .iter()
+        .fold(0usize, |n, e| n.saturating_add(e.len().saturating_add(32)));
     template
         .key_only_len()
         .saturating_add(filters.saturating_mul(template.key_count()))
@@ -1276,7 +1273,8 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         if current {
             // New rows: the current rows that contain them. A refused equality hop uses one
             // key per statement, with each changed-row value made constant for the optimizer.
-            let special = constant.and_then(|template| constant_lookup_sql(template, &chunk, &k.exprs));
+            let special =
+                constant.and_then(|template| constant_lookup_sql(template, &chunk, &k.exprs));
             if let Some((sql, p)) = special {
                 let rows = r.source(sql, p).await?;
                 units_add_source_rows(units, rows);

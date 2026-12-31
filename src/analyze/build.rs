@@ -2,7 +2,15 @@ use std::cell::RefCell;
 
 use super::pg_types::CallTypes;
 use super::*;
-use super::{columns::*, expr::*, follow::{self, Statements}, parse::*, plan::*, routes::*, vocab::*};
+use super::{
+    columns::*,
+    expr::*,
+    follow::{self, Statements},
+    parse::*,
+    plan::*,
+    routes::*,
+    vocab::*,
+};
 use crate::analyzer::and_all;
 use crate::dialect::text;
 

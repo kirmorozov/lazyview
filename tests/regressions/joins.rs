@@ -728,11 +728,7 @@ fn reg_refused_lineage_self_join_oracle() {
                 s.name,
                 occurrence.path
             );
-            let alias = p
-                .aliases
-                .iter()
-                .position(|a| a.name == "a")
-                .unwrap();
+            let alias = p.aliases.iter().position(|a| a.name == "a").unwrap();
             assert!(
                 p.constant_keys[alias].is_some(),
                 "{}: no per-key template",
