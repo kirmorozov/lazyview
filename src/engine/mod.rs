@@ -1970,6 +1970,16 @@ struct Engine {
     pg_ack_recheck: Option<Instant>,
     /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
     pg_reopen: bool,
+    /// A PostgreSQL source's first build wave (E3a): the ONE exported snapshot every build the
+    /// start begins reads at, `Some` only while the start begins those builds
+    /// (`Engine::load_slots`). Each build holds its own clone until its read has taken the snapshot;
+    /// the engine keeps none, so the export session closes when the last of them has.
+    pg_first_build: Option<Arc<build::FirstBuild>>,
+    /// A PostgreSQL stream has delivered a change of a table the views read since this run began
+    /// (a committed transaction with a row, or a `TRUNCATE` record): from then on a source read
+    /// must be fenced by the server's snapshot, which `Engine::fence` refuses to answer until E3c
+    /// wires the xid fence into the flush. Set once per transaction at its commit, never per row.
+    pg_delivered: bool,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog
     /// end, read once at the start. The run before this one saved its position only after a
     /// flush had written every target, so it may have left the targets of one view at different

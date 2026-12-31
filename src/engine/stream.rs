@@ -1590,6 +1590,50 @@ impl Engine {
         }
     }
 
+    /// What a PostgreSQL start is (E3a), from this instance's own metadata store: the saved cursor
+    /// `stored`, whether a definition waits, and whether a view applied changes (a state row reads
+    /// `ready`) — [`crate::pgsrc::resume::start_admission`]'s three facts. Answers the definitions it
+    /// read too, which the start then builds from. Once per start: two reads of the store.
+    pub(super) async fn pg_start_admission(
+        &mut self,
+        stored: Option<&Cursor>,
+    ) -> Result<(Vec<meta::DefRow>, crate::pgsrc::resume::StartAdmission)> {
+        let defs = self
+            .meta
+            .run(async |c| meta::load_definitions(c, &self.defs_schema).await)
+            .await?;
+        let states = self.meta.run(async |c| meta::load_state(c).await).await?;
+        let prior = crate::pgsrc::resume::Prior {
+            cursor: stored,
+            defined: defs.iter().any(|d| d.enabled),
+            applied: states.values().any(|r| r.state == "ready"),
+        };
+        let admission = crate::pgsrc::resume::start_admission(self.cfg.start_mode, &prior);
+        info!(?admission, "PostgreSQL start");
+        Ok((defs, admission))
+    }
+
+    /// The first build wave's slot and snapshot (E3a): [`super::build::FirstBuild::export`] on the
+    /// stream role's endpoint, with this instance's slot and publication and the stream's own connect
+    /// bound — the session is configured exactly as the stream's.
+    pub(super) async fn pg_export(&self) -> Result<super::build::FirstBuild> {
+        let cfg = self.pg_stream_config(crate::pgsrc::stream::ResumeFrom::FirstStream);
+        let slot = crate::pgsrc::slot::slot_name(cfg.instance_id);
+        let options = crate::pgsrc::transport::Options {
+            connect_timeout: cfg.connect_timeout,
+            status_interval: cfg.status_interval,
+        };
+        let first =
+            super::build::FirstBuild::export(cfg.dsn, &slot, cfg.publication, &options).await?;
+        info!(
+            slot = %slot,
+            consistent_point = %crate::pgsrc::slot::cursor_text(first.snapshot.consistent_point),
+            "the first build's slot is created with its snapshot: every view of this start is built \
+             from it, and the stream starts at its point"
+        );
+        Ok(first)
+    }
+
     /// The start's admission of a PostgreSQL stream: the reader's own gates on a walsender session
     /// that is never started. `claim` is the saved cursor; `None` makes the slot when the server
     /// has none and takes the one there otherwise. Answers the cursor the stream starts from, with
@@ -1714,6 +1758,8 @@ impl Engine {
                 self.persist_needed |= {
                     let foreign = std::mem::take(&mut self.txn_foreign);
                     let seen = std::mem::take(&mut self.txn_view_seen);
+                    // E3a: from the first delivered change, a source read needs the xid fence.
+                    self.pg_delivered |= seen;
                     foreign && seen
                 };
                 self.after_boundary();
@@ -2000,6 +2046,8 @@ impl Engine {
             }
         }
         let marked = Self::postgres_truncate_mark(&mut self.slots, &truncated, &at);
+        // E3a: a delivered change, as a row is ([`Engine::pg_delivered`]).
+        self.pg_delivered = true;
         if marked.is_empty() {
             debug!(
                 relations = ?truncated.relations,
@@ -5988,10 +6036,13 @@ mod live {
         let mut read = BuildRead::start(&read_client, &layout, &plan, &exported)
             .await
             .expect("the build read on the exported snapshot");
-        let build_rows = read
-            .next_chunk(crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"))
-            .await
-            .expect("the build's rows");
+        let mut build_rows = Vec::new();
+        read.next_chunk(
+            crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"),
+            &mut build_rows,
+        )
+        .await
+        .expect("the build's rows");
         assert_eq!(
             build_rows.len(),
             3,
@@ -6112,8 +6163,7 @@ mod live {
         // current state — the statement the flush's sweep runs for a whole-view ask — is the
         // source's content. The build's rows came from the snapshot; this is what the mark buys.
         // Read here, before the teardown drops the leg's schema out from under it.
-        let sweep_sql = layout
-            .source_sql_family(Family::Postgres, &plan, None)
+        let sweep_sql = crate::pgsrc::build::build_read_sql(&layout, &plan)
             .expect("the plan's PostgreSQL read");
         let sweep_client = session(server, &s).await;
         let swept: Vec<String> = sweep_client

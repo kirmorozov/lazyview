@@ -5,7 +5,8 @@ use crate::binlog::Position;
 use crate::cascade;
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
-    connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
+    connect_pg_source, connect_retry_delay, connect_source, connect_target, no_answer,
+    TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::fence::{
     is_leader_hold, leader_holds, leader_unconfirmed, LeaderHold, LEADER_HOLD_WORDS,
@@ -368,6 +369,8 @@ impl Engine {
             rb,
             self.leader_state.clone(),
             self.cfg.source_family,
+            self.pg_first_build.clone(),
+            self.caps.cascades_logged,
             self.said.clone(),
             read_check,
             test_read_check_misread,
@@ -2882,30 +2885,91 @@ pub(super) async fn on_source<T>(
 /// the cascade seed and the fill's read each run under the same rule ([`on_source`]). A silent
 /// source fails the whole build, since every target needs its rows, and the closing `disconnect`s
 /// are capped at `target_timeout` like the targets' ones.
-/// Refuses a PostgreSQL source at the MySQL family's build: the guard that makes `build_task`'s
-/// read a real refusal, compiled into every profile, not a comment that a future wiring may miss.
+/// A build's source sessions, in the family of the source (E3a): the MySQL family's read connection
+/// (and the read split's writer session), or one PostgreSQL session in the source's schema, which
+/// the build's read opens its snapshot transaction on.
+enum BuildSource {
+    Mysql {
+        src: Conn,
+        ctrl: Option<(Conn, target::Opts)>,
+    },
+    Postgres(super::connect::PgSource),
+}
+
+/// A PostgreSQL source's first build wave (E3a): the slot this instance streams from, created with
+/// the ONE exported snapshot every build of the wave reads at (`crate::pgsrc::build`). A slot is the
+/// instance's, and it can take a snapshot only while it is created, so the wave shares this one: a
+/// second export would be refused (`already exists`), and two snapshots would leave two views built
+/// at two moments with one stream behind them.
 ///
-/// `build_task` is the MySQL family's build — the probe on a `mysql_async::Conn`, `mv::fill`'s
-/// one big `SELECT` through it, and the epoch read of `Layout::source_sql`. None is an answer a
-/// PostgreSQL source has: this family's first build is the exported-snapshot read
-/// ([`crate::pgsrc::build`], PR S3b — `CREATE_REPLICATION_SLOT … SNAPSHOT 'export'`, the
-/// `REPEATABLE READ` transaction that reads by that snapshot, the chunked cursor, the stream
-/// from the slot's `consistent_point`), and the engine that calls it is S5d-2's wiring of a
-/// PostgreSQL reader. Until then `Config` refuses a `postgres://` source DSN outright
-/// ([`crate::dialect::Family::from_source_dsn`]), which makes this arm compiled-and-unreachable —
-/// exactly the posture S3a's `refuse_postgres_at_fence` set: a misrouting reaches a named error
-/// in every profile rather than MySQL-family work speaking to a server that cannot answer it.
-/// The check costs one enum compare per build, never per row or event.
-fn refuse_postgres_at_build(source_family: crate::dialect::Family) -> Result<()> {
-    if source_family == crate::dialect::Family::Postgres {
-        return Err(anyhow!(
-            "a PostgreSQL source reached the MySQL family's build: this family's first build is \
-             the exported-snapshot read of `src/pgsrc/build.rs` (PR S3b), the engine's own \
-             PostgreSQL wiring is S5d-2, and until that lifts no `postgres://` source is \
-             accepted at config (issue #57)"
-        ));
+/// The export session stays idle for its whole life — its next command would retire the snapshot —
+/// and closes when the last `Arc` goes: each build of the wave drops its clone right after its read
+/// has taken the snapshot (`SET TRANSACTION SNAPSHOT`, after which the read's own transaction holds
+/// it), and the engine keeps none past the start. Nothing here is asked per row or per event.
+pub(crate) struct FirstBuild {
+    /// The slot's position and the snapshot of that very position.
+    pub(crate) snapshot: crate::pgsrc::build::ExportedSnapshot,
+    /// Held, never used again: the snapshot lives as long as this session does.
+    _export: crate::pgsrc::build::ExportSession,
+}
+
+impl FirstBuild {
+    /// Creates the instance's slot `slot` with its exported snapshot on `dsn`, the stream role's
+    /// endpoint — the one statement that pairs a snapshot with a WAL position. Not retried: the
+    /// creation is not idempotent, and an existing slot is an `Err` naming it (an earlier first start
+    /// that stopped before it saved a position left it, and only the operator decides to drop it).
+    pub(crate) async fn export(
+        dsn: &str,
+        slot: &str,
+        publication: &str,
+        options: &crate::pgsrc::transport::Options,
+    ) -> Result<Self> {
+        let export = crate::pgsrc::build::ExportSession::open(dsn, slot, publication, options)
+            .await
+            .context("opening the session that creates the first build's slot")?;
+        let snapshot = export.export().await.with_context(|| {
+            format!(
+                "creating the slot `{slot}` with the first build's snapshot: a first build reads at \
+                 the snapshot only the slot's creation can take. If the slot already exists (a first \
+                 start that stopped before it saved a position), drop it once nothing else reads it — \
+                 SELECT pg_drop_replication_slot('{slot}'); — and start again; lazyview never drops a \
+                 slot by itself"
+            )
+        })?;
+        Ok(Self {
+            snapshot,
+            _export: export,
+        })
     }
-    Ok(())
+
+    /// The claim the stream is admitted on: the snapshot's own position, with the identity of the
+    /// cluster that made it — the cursor the first build saves.
+    pub(crate) fn claim(&self) -> source::Cursor {
+        let at = self.snapshot.consistent_point;
+        source::Cursor::from_position(
+            source::Flavor::Postgres,
+            &Position {
+                file: crate::pgsrc::slot::cursor_text(at),
+                pos: at,
+            },
+        )
+        .with_gtid(Some(self.snapshot.identity.carried()))
+    }
+}
+
+/// The named refusal of a PostgreSQL build outside the first wave (E3a): a rebuild, a retry, a view
+/// defined while the instance runs. Such a build cannot read at the stream's own position (the slot
+/// exists, and only its creation takes a snapshot), so it would read at a later snapshot and owe the
+/// stream's changes since its start by key — the refresh reads of E3b, behind the xid fence of E3c.
+/// Until both land it is refused here, before anything is read or written: the view stays in error
+/// and is retried with the build backoff, and no slot is touched.
+pub(super) fn later_build_refused(name: &str) -> anyhow::Error {
+    anyhow!(
+        "the build of `{name}` on a PostgreSQL source is not part of the first build wave: a later \
+         build reads at a later snapshot and replays the stream by key, which needs the source's \
+         refresh reads and its snapshot fence (issue #57, E3b and E3c); the view stays as it is \
+         until then"
+    )
 }
 
 /// The start of the WARN a view whose table gets no primary key earns ([`build_task`]); the soak's
@@ -3016,6 +3080,13 @@ pub(super) async fn build_task(
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
     source_family: crate::dialect::Family,
+    // A PostgreSQL source's first build wave (E3a): the snapshot this build reads at, held until
+    // its read has taken it. `None` on a MySQL-family source, and on a PostgreSQL build outside the
+    // wave, which is refused by name.
+    mut first_build: Option<Arc<FirstBuild>>,
+    // `SourceCaps::cascades_logged`: the stream carries the child rows a cascade takes, so there is
+    // no cascade cache to seed.
+    cascades_logged: bool,
     said: Said,
     read_check: Option<Arc<ReadCheck>>,
     test_read_check_misread: bool,
@@ -3034,10 +3105,11 @@ pub(super) async fn build_task(
     let result = view_op(
         "build",
         Box::pin(async {
-        // A PostgreSQL source does not reach the MySQL read (see [`refuse_postgres_at_build`]:
-        // named, compiled in every profile, unreachable while config refuses `postgres://`).
-        refuse_postgres_at_build(source_family)?;
-        let src_opts = super::connect::mysql_opts(&src_opts, "the build")?.clone();
+        // A PostgreSQL build reads only at its first wave's snapshot (E3a); any other is refused
+        // by name before anything is read or written ([`later_build_refused`]).
+        if source_family == crate::dialect::Family::Postgres && first_build.is_none() {
+            return Err(later_build_refused(&name));
+        }
         let _permit = slots.acquire_owned().await?;
         // #593: this build's target writes ARE writes of the instance even though they take no
         // supervisor write permit — the shadow DDLs, every chunk of `mv::fill` and the swaps below
@@ -3065,43 +3137,72 @@ pub(super) async fn build_task(
         // ([`on_source`]): the read connection is probed on its own DSN, and the writer session of
         // the read split on its own.
         let (every, m) = (target_timeout, &*metrics);
-        let src_peer = target::Opts::Mysql(src_opts.clone());
+        let src_peer = src_opts.clone();
         // The read split (PR G §2, §3.3): the probe DDL runs on a writer session, the seed and
         // the one big SELECT run on the read connection with the flavor's guard set, after the
         // build's single wait for the position the engine had consumed at spawn. Without the
-        // split: one connection, today's shape, no wait, no extra connect.
-        let mut src = on_source(&src_peer, every, m, async {
-            let mut c = connect_source(&src_opts, lock_wait_s, m).await?;
-            if let Some(rb) = &read_barrier {
-                source::init_read_session(&mut c, rb.flavor, rb.ceil_s).await?;
+        // split: one connection, today's shape, no wait, no extra connect. A PostgreSQL source has
+        // no read split (refused at the start): one session, in the source's schema.
+        let mut source = match &src_opts {
+            target::Opts::Mysql(src_opts) => {
+                let src = on_source(&src_peer, every, m, async {
+                    let mut c = connect_source(src_opts, lock_wait_s, m).await?;
+                    if let Some(rb) = &read_barrier {
+                        source::init_read_session(&mut c, rb.flavor, rb.ceil_s).await?;
+                    }
+                    Ok(c)
+                })
+                .await?;
+                let mut ctrl: Option<(Conn, target::Opts)> = None;
+                if let Some(rb) = &read_barrier {
+                    let peer = target::Opts::Mysql(rb.ctrl_opts.clone());
+                    let c = connect_source(&rb.ctrl_opts, lock_wait_s, m);
+                    ctrl = Some((on_source(&peer, every, m, c).await?, peer));
+                }
+                BuildSource::Mysql { src, ctrl }
             }
-            Ok(c)
-        })
-        .await?;
-        let mut ctrl: Option<(Conn, target::Opts)> = None;
-        if let Some(rb) = &read_barrier {
-            let peer = target::Opts::Mysql(rb.ctrl_opts.clone());
-            let c = connect_source(&rb.ctrl_opts, lock_wait_s, m);
-            ctrl = Some((on_source(&peer, every, m, c).await?, peer));
-        }
-        let mut layout = match &mut ctrl {
-            Some((c, peer)) => on_source(peer, every, m, mv::probe(c, &src_schema, &plan)).await?,
-            None => on_source(&src_peer, every, m, mv::probe(&mut src, &src_schema, &plan)).await?,
+            target::Opts::Postgres(dsn) => BuildSource::Postgres(
+                on_source(&src_peer, every, m, connect_pg_source(dsn, lock_wait_s)).await?,
+            ),
+        };
+        let mut layout = match &mut source {
+            BuildSource::Mysql {
+                ctrl: Some((c, peer)),
+                ..
+            } => on_source(peer, every, m, mv::probe(c, &src_schema, &plan)).await?,
+            BuildSource::Mysql { src, ctrl: None } => {
+                on_source(&src_peer, every, m, mv::probe(src, &src_schema, &plan)).await?
+            }
+            // Read-only: the server describes the plan's statement (E3a).
+            BuildSource::Postgres(c) => {
+                on_source(&src_peer, every, m, mv::probe_pg(&c.client, &plan)).await?
+            }
         };
         // The definition read check, on the probe's session and before anything is written: a
         // definition the server reads differently is refused here, with nothing built for it.
         if let Some(rc) = &read_check {
-            let reading = match &mut ctrl {
-                Some((c, peer)) => {
-                    on_source(peer, every, m, mv::server_reading(c, &src_schema, &rc.def)).await?
+            let reading = match &mut source {
+                BuildSource::Mysql {
+                    ctrl: Some((c, peer)),
+                    ..
+                } => Some(
+                    on_source(peer, every, m, mv::server_reading(c, &src_schema, &rc.def)).await?,
+                ),
+                BuildSource::Mysql { src, ctrl: None } => {
+                    let read = mv::server_reading(src, &src_schema, &rc.def);
+                    Some(on_source(&src_peer, every, m, read).await?)
                 }
-                None => {
-                    let read = mv::server_reading(&mut src, &src_schema, &rc.def);
-                    on_source(&src_peer, every, m, read).await?
-                }
+                // The check compares the server's own text of a view (`VIEW_DEFINITION`), which a
+                // PostgreSQL source is never asked to create: there is nothing of the server's to
+                // compare, so the check is answered as not applicable, never as passed.
+                BuildSource::Postgres(_) => None,
             };
             rc.ran.store(true, std::sync::atomic::Ordering::Relaxed);
-            check_reading(rc, &src_schema, reading, test_read_check_misread)?;
+            match reading {
+                Some(reading) => check_reading(rc, &src_schema, reading, test_read_check_misread)?,
+                None => debug!(view = %name, "the definition read check is the MySQL family's: \
+                    a PostgreSQL source has no server text of the view to compare"),
+            }
         }
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
@@ -3141,11 +3242,11 @@ pub(super) async fn build_task(
         // once here, before the seed and the fill: the position the engine had consumed when
         // the build was spawned, at the operator's bound. Miss it and the build fails clean
         // (the supervisor retries it) — never stale rows, never a silent source fallback.
-        if let Some(rb) = &read_barrier {
+        if let (Some(rb), BuildSource::Mysql { src, .. }) = (&read_barrier, &mut source) {
             if let Some(t) = rb.target.as_deref() {
                 let (flavor, ceil_s, bound_ms, wsrep) = (rb.flavor, rb.ceil_s, rb.bound_ms, rb.wsrep);
                 let wait = wait_for_read_position(
-                    &mut src,
+                    src,
                     flavor,
                     wsrep,
                     t,
@@ -3179,18 +3280,18 @@ pub(super) async fn build_task(
             }
         }
         let mut seed_gap = Vec::new();
-        let cache = if plan.branches.is_some() {
-            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
-            // cache shared by differently shaped branch plans.
-            cascade::Cache::default()
-        } else {
-            on_source(
-                &src_peer,
-                every,
-                m,
-                seed_cache(&mut src, &plan, &mut seed_gap),
-            )
-            .await?
+        let cache = match &mut source {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single cache
+            // shared by differently shaped branch plans. A source that logs the child rows a
+            // cascade takes has nothing to seed: the stream carries them (E3a).
+            _ if plan.branches.is_some() || cascades_logged => cascade::Cache::default(),
+            BuildSource::Mysql { src, .. } => {
+                on_source(&src_peer, every, m, seed_cache(src, &plan, &mut seed_gap)).await?
+            }
+            BuildSource::Postgres(_) => bail!(
+                "view `{name}`: a PostgreSQL source that does not log its cascades has no cascade \
+                 cache seed"
+            ),
         };
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
@@ -3232,33 +3333,66 @@ pub(super) async fn build_task(
                     kind: spec.kind,
                 });
             }
-            let filled = if plan.branches.is_some() {
-                mv::fill_union(
-                    &mut src,
-                    &src_peer,
-                    &plan,
-                    &layout,
-                    &mut bt,
-                    &name,
-                    batch.0,
-                    target_timeout,
-                    &metrics,
-                    &hold,
-                )
-                .await?
-            } else {
-                mv::fill(
-                    &mut src,
-                    &src_peer,
-                    &layout,
-                    &mut bt,
-                    &name,
-                    batch.0,
-                    target_timeout,
-                    &metrics,
-                    &hold,
-                )
-                .await?
+            let filled = match &mut source {
+                BuildSource::Mysql { src, .. } if plan.branches.is_some() => {
+                    mv::fill_union(
+                        src,
+                        &src_peer,
+                        &plan,
+                        &layout,
+                        &mut bt,
+                        &name,
+                        batch.0,
+                        target_timeout,
+                        &metrics,
+                        &hold,
+                    )
+                    .await?
+                }
+                BuildSource::Mysql { src, .. } => {
+                    mv::fill(
+                        src,
+                        &src_peer,
+                        &layout,
+                        &mut bt,
+                        &name,
+                        batch.0,
+                        target_timeout,
+                        &metrics,
+                        &hold,
+                    )
+                    .await?
+                }
+                // E3a: the read at the wave's snapshot, its cursor fetched in chunks of a batch.
+                BuildSource::Postgres(c) => {
+                    let Some(first) = first_build.take() else {
+                        return Err(later_build_refused(&name));
+                    };
+                    let start = crate::pgsrc::build::BuildRead::start(
+                        &c.client,
+                        &layout,
+                        &plan,
+                        &first.snapshot,
+                    );
+                    let mut read = on_source(&src_peer, every, m, start).await?;
+                    // The read's own transaction holds the snapshot from here: this build no
+                    // longer keeps the export session (the last read of the wave closes it).
+                    drop(first);
+                    let filled = mv::fill_pg(
+                        &mut read,
+                        &src_peer,
+                        &layout,
+                        &mut bt,
+                        &name,
+                        batch.0,
+                        target_timeout,
+                        &metrics,
+                        &hold,
+                    )
+                    .await?;
+                    on_source(&src_peer, every, m, read.finish()).await?;
+                    filled
+                }
             };
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
@@ -3456,10 +3590,18 @@ pub(super) async fn build_task(
                 let _ = supervisor::within(target_timeout, c.disconnect()).await;
             }
         }
-        if let Some((c, _)) = ctrl {
-            let _ = supervisor::within(target_timeout, async { Ok(c.disconnect().await?) }).await;
+        match source {
+            BuildSource::Mysql { src, ctrl } => {
+                if let Some((c, _)) = ctrl {
+                    let _ = supervisor::within(target_timeout, async { Ok(c.disconnect().await?) })
+                        .await;
+                }
+                let _ = supervisor::within(target_timeout, async { Ok(src.disconnect().await?) })
+                    .await;
+            }
+            // Dropping the client ends the session (and its driver task).
+            BuildSource::Postgres(c) => drop(c),
         }
-        let _ = supervisor::within(target_timeout, async { Ok(src.disconnect().await?) }).await;
         Ok::<_, anyhow::Error>(Built {
             layout,
             failed,
@@ -3538,22 +3680,15 @@ pub(super) mod tests {
         );
     }
 
-    /// The PostgreSQL source's named refusal at the MySQL family's build (the posture S3a set at
-    /// the fence): the refusal fires on the family alone, names where this family's first build
-    /// actually lives (`src/pgsrc/build.rs`, PR S3b) and whose wiring lifts it (S5d-2), and the
-    /// MySQL family passes through untouched. It is unreachable in production only because
-    /// `Config` refuses a `postgres://` source DSN first — and that is exactly why it must be a
-    /// real `Err` compiled into every profile rather than an assumption: a release build has no
-    /// `debug_assert` to catch a misrouting, and `mv::fill` would otherwise speak MySQL to a
-    /// server that cannot answer it.
+    /// A PostgreSQL build outside the first wave is refused by name (E3a): it names the view, that
+    /// it is not of the first wave, and the two steps whose reads it waits for — never a quiet
+    /// build at a later snapshot with nothing replaying the stream since.
     #[test]
-    fn postgres_source_is_refused_at_the_build_by_name() {
-        let e = refuse_postgres_at_build(crate::dialect::Family::Postgres).unwrap_err();
-        let msg = e.to_string();
-        for what in ["src/pgsrc/build.rs", "PR S3b", "S5d-2", "postgres://"] {
+    fn a_later_postgres_build_is_refused_by_name() {
+        let msg = later_build_refused("v_orders").to_string();
+        for what in ["`v_orders`", "first build wave", "E3b", "E3c", "#57"] {
             assert!(msg.contains(what), "the refusal must name {what}: {msg}");
         }
-        refuse_postgres_at_build(crate::dialect::Family::Mysql).unwrap();
     }
 
     /// The integration regression `reg_source_ddl_with_same_reads_needs_no_rebuild`
