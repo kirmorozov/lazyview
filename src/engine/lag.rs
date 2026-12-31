@@ -8,7 +8,7 @@ use crate::config::LagOverBudget;
 use crate::datum::{Datum, Key};
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::fence::{is_leader_hold, leader_holds};
-use crate::engine::flush::units_bytes;
+use crate::engine::flush::{units_bytes, units_carried};
 use crate::engine::refresh::{finish_refresh, run_pending, view_op};
 use crate::engine::slots::{full_due_of, waits_for_refresh_slot};
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
@@ -359,9 +359,8 @@ impl Lag {
         self.branch_dirty = std::mem::take(&mut self.branch_posted);
         self.branch_dirty.retain(|_, d| !d.is_empty());
         self.answered();
-        let nothing_owed = self.units.is_empty()
-            && self.partial.iter().all(UnitSet::is_empty)
-            && self.branch_dirty.is_empty();
+        let nothing_owed =
+            !units_carried(&self.units, &self.partial) && self.branch_dirty.is_empty();
         nothing_owed.then(ViewDirty::default)
     }
 
@@ -612,6 +611,10 @@ pub(super) struct Fed {
 
 impl Fed {
     /// Moves a refresh's sets into one to share: no copy, and the size from the lengths of the sets.
+    ///
+    /// Cost (guard R3), `src/engine/lag.rs:620`: `units_bytes` reads the whole-unit set in O(1)
+    /// and makes one pass over at most `P = partial.len()` plan partial sets (`src/engine/flush.rs:37`).
+    /// It does not walk pending keys, and this happens once when the refresh is moved, not per target.
     fn moved(units: &mut UnitSet, partial: &mut Vec<UnitSet>) -> Arc<Fed> {
         let (units, partial) = (std::mem::take(units), std::mem::take(partial));
         let bytes = units_bytes(&units, &partial);
@@ -714,15 +717,17 @@ fn copy_units(
 /// and its re-fed marks alike. An entry copies them into its own sets where those are read
 /// ([`Lag::settle`]), so the caller counts them before this call (the view's statistics do).
 ///
-/// Cost (guard R3), per refresh: the refresh's unit sets moved into one shared [`Fed`], no copy, and
-/// their size read from the lengths of the sets (two per set of the plan's partial units). Then per
-/// target it did not write (targets of the view, fixed by its definition): two map lookups, an `Arc`
-/// clone, a push and three adds, and for a target that answers for its own rows what
-/// [`keep_looked_up`] costs. None of that grows with the refresh's sets. One step keeps the measure
-/// honest: a target whose refreshes held by reference count for more than `budget`, its own share,
-/// copies them in at once ([`Lag::settle`]): at most one share and one refresh, once per share's worth
-/// handed, so what the bound and the gauge read ([`lag_entry_held`]) never runs ahead of what the
-/// target holds by more than that.
+/// Cost (guard R3), per refresh: `units_carried` (`src/engine/lag.rs:741`) checks the whole-unit set
+/// and at most `P = r.partial.len()` plan partial sets, stopping at the first non-empty one; when
+/// anything is carried, [`Fed::moved`] makes one `units_bytes` pass over those same `P` sets
+/// (`src/engine/flush.rs:37`). Neither walk visits pending keys. Then per target it did not write
+/// (targets of the view, fixed by its definition): two map lookups, an `Arc` clone, a push and three
+/// adds, and for a target that answers for its own rows what [`keep_looked_up`] costs. The target
+/// work is bounded by the view's target list, not by the refresh's pending keys. One step keeps the
+/// measure honest: a target whose refreshes held by reference count for more than `budget`, its own
+/// share, copies them in at once ([`Lag::settle`]): at most one share and one refresh, once per
+/// share's worth handed, so what the bound and the gauge read ([`lag_entry_held`]) never runs ahead
+/// of what the target holds by more than that.
 pub(super) fn hand_kept_keys<'a, I>(
     l: &mut Version,
     r: &mut Refreshed,
@@ -733,7 +738,7 @@ where
     I: IntoIterator<Item = &'a String>,
 {
     let mut over = Vec::new();
-    let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty);
+    let carried = units_carried(&r.units, &r.partial);
     let mut fed: Option<Arc<Fed>> = None;
     macro_rules! hand_one {
         ($t:expr) => {{
@@ -901,10 +906,12 @@ pub(super) fn owe_excluded_target(
 /// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
 /// one target, or the lag retry that reports it down), never per binlog event and never per
 /// refresh: one lookup and one insert in `lag` (keyed by the view's targets), the O(1) plan and
-/// layout checks of [`crate::engine::sweep::whole_read_reason`], one O(1) `is_empty` per entry
-/// of the buffer's plan-sized vectors `images` (one per alias) and `derive` (one per derivation
-/// site), and three more on `marks`, `holds` and `name_pending`. No key of the buffer is read or
-/// copied; what is allocated is the target's name and the floor's copy, whatever the buffer holds.
+/// layout checks of [`crate::engine::sweep::whole_read_reason`], and `ViewDirty::has_unresolved`
+/// (`src/engine/lag.rs:931`). That reads the maintained key and pending totals instead of walking
+/// the plan-sized `images`/`derive` vectors or the `marks`, `holds`, `name_pending` sets: release
+/// work is O(1), with UNION branches included and debug-only invariant recounts. No key of the
+/// buffer is read or copied; what is allocated is the target's name and the floor's copy,
+/// whatever the buffer holds.
 fn seed_target(
     l: &mut Version,
     t: &str,
@@ -920,12 +927,8 @@ fn seed_target(
     let sweepable = crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
     let d = &l.dirty;
     // Changes the buffer holds that are not yet unit keys: images to look up, rows to derive,
-    // cascade marks and holds, names still pending.
-    let unresolved = !(d.images.iter().all(KeySet::is_empty)
-        && d.derive.iter().all(KeySet::is_empty)
-        && d.marks.is_empty()
-        && d.holds.is_empty()
-        && d.name_pending.is_empty());
+    // cascade marks and holds, names still pending. The cached totals include UNION branches.
+    let unresolved = d.has_unresolved();
     // Known units, none at all included: the keys reach the entry by the round that writes them.
     let traceable = !unresolved && !d.all && !d.rebuild;
     let bounded_all = d.all && !d.rebuild && sweepable;
@@ -1978,6 +1981,11 @@ fn route_kept_overflow(
 /// This is the seed phase of [`Engine::lag_due`], kept separate so its allocation cost can be
 /// measured without starting a retry. The buffer remains in the live version: a healthy target
 /// still has to receive it in the next refresh.
+///
+/// Cost (guard R3), `src/engine/lag.rs:1996`: one pass over at most `B = behind.len()` behind
+/// flags, cloning only the due names. `pending_count` is one maintained subtree total, so the
+/// whole/partial unit check is O(1) in release (the debug invariant may recount pending keys), not
+/// a walk of `partial`; `B` is bounded by the view's behind/target list, never by pending keys.
 fn seed_due_targets(l: &mut Version, now: Instant, boundary: &Position) {
     let flagged: Vec<String> = l
         .behind
@@ -1985,13 +1993,12 @@ fn seed_due_targets(l: &mut Version, now: Instant, boundary: &Position) {
         .filter(|(_, at)| **at <= now)
         .map(|(t, _)| t.clone())
         .collect();
+    let pending = !flagged.is_empty() && l.dirty.pending_count() > 0;
+    let all = l.dirty.all;
     let name = l.name.clone();
     for t in flagged {
         let existing = l.lag.contains_key(t.as_str());
-        let owed = existing
-            || !l.dirty.units.is_empty()
-            || !l.dirty.partial.iter().all(UnitSet::is_empty)
-            || l.dirty.all;
+        let owed = existing || pending || all;
         if !owed {
             l.behind.remove(&t);
             debug!(view = %name, target = %t,
@@ -2008,6 +2015,53 @@ fn seed_due_targets(l: &mut Version, now: Instant, boundary: &Position) {
         // claim it before the next live round hands the shared buffer to it.
         seed_due_target(l, &t, now, boundary);
     }
+}
+
+/// Collects the due target names for one claim. A filtered pass borrows its `only` names into one
+/// foldhash set, so each of the `L = lag.len()` lag entries needs one expected-O(1) membership
+/// lookup instead of scanning all `S = only.len()` names.
+///
+/// Cost (guard R3), `src/engine/lag.rs:2035`: expected O(S) to build the borrowed set plus O(L)
+/// lag-entry visits; the `behind` and `asked` BTreeMap probes are O(log T), where T is the view's
+/// target list. There is no O(L × S) nested walk and no pending-key collection is visited. The set
+/// is built once per filtered due pass and borrows the names, so it adds no per-name allocation.
+fn due_target_names(
+    lag: &BTreeMap<String, Lag>,
+    behind: &BTreeMap<String, Instant>,
+    asked: &BTreeMap<String, Option<Result<()>>>,
+    now: Instant,
+    only: Option<&[String]>,
+) -> Vec<String> {
+    let only = only.map(|names| {
+        #[cfg(test)]
+        crate::metrics::work::due_pass(names.len());
+        names
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_, foldhash::fast::RandomState>>()
+    });
+    lag.iter()
+        .filter(|(t, g)| {
+            #[cfg(test)]
+            crate::metrics::work::due_pass(1);
+            // A target the bound reported `shed` holds nothing by decision: a retry has no keys
+            // to apply, and a build of the live view is never the answer to a dropped key set
+            // (owner rule). It stays behind, at the capped backoff, until an operator acts, and
+            // `hand_kept_keys` hands it nothing in the meantime.
+            // One asked for a connect has its attempt under way (#789).
+            !g.shed
+                && !g.unknown
+                && g.retry_at <= now
+                && !asked.contains_key(t.as_str())
+                // A newly seeded due entry waits for the refresh that hands it the live
+                // buffer; its behind flag is the marker of that hand-off still being due.
+                && !behind.contains_key(t.as_str())
+                && only
+                    .as_ref()
+                    .is_none_or(|names| names.contains(t.as_str()))
+        })
+        .map(|(t, _)| t.clone())
+        .collect()
 }
 
 impl Engine {
@@ -2036,6 +2090,8 @@ impl Engine {
         // images still to be resolved need them.
         let read = self.boundary.to_position();
         for l in self.slots.iter_mut().filter_map(|s| s.live.as_mut()) {
+            // Cost: at most `A = l.dirty.images.len()` plan aliases, each an O(1) set-empty check;
+            // no row image or key is walked (`src/engine/lag.rs:2095`).
             if !l.recent.is_empty() && l.dirty.images.iter().all(HashSet::is_empty) {
                 l.recent.prune(&read);
             }
@@ -2482,37 +2538,20 @@ impl Engine {
         // reader never saw, a change no trace could follow): a flag never invents a whole-view debt
         // the engine cannot name — where it knows the units, it feeds units (ruling 2026-11-22).
         // Whatever of it is `all` is caught up by the streamed build below, never by a refresh
-        // ([`Self::lag_build`], guard R1). Cost (guard R3), src/engine/lag.rs:2495: one target name
-        // and floor plus O(1) buffer-shape checks per newly seeded due target; no key is read or
-        // cloned. The hand-off moves the buffer's sets into one Arc<Fed> once and takes an Arc
-        // reference per target; copying is deferred to the target's claim.
+        // ([`Self::lag_build`], guard R1). Cost (guard R3), `src/engine/lag.rs:2554`: the seed walks
+        // at most the due behind flags; its cached shape checks are O(1) in release. The due walk
+        // then visits `L = lag.len()` entries and, for a filtered pass, builds one borrowed foldhash
+        // set of `S = only.len()` names before expected-O(1) lookups (`due_target_names`,
+        // `src/engine/lag.rs:2035`). Thus the filtered claim is O(S + L), apart from logarithmic
+        // target-map probes, never O(L × S); no key is read or cloned by the seed. The hand-off moves
+        // the buffer's sets into one Arc<Fed> once and takes an Arc reference per target; copying is
+        // deferred to the target's claim.
         if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
             seed_due_targets(l, now, &self.boundary.to_position());
         }
         let asked = &self.slots[i].asked;
         let due: Vec<String> = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
-            Some(l) => l
-                .lag
-                .iter()
-                // A target the bound reported `shed` holds nothing by decision: a retry has no keys
-                // to apply, and a build of the live view is never the answer to a dropped key set
-                // (owner rule). It stays behind, at the capped backoff, until an operator acts, and
-                // `hand_kept_keys` hands it nothing in the meantime.
-                // One asked for a connect has its attempt under way (#789).
-                .filter(|(t, g)| {
-                    !g.shed
-                        && !g.unknown
-                        && g.retry_at <= now
-                        && !asked.contains_key(t.as_str())
-                        // A newly seeded due entry waits for the refresh that hands it the live
-                        // buffer; its behind flag is the marker of that hand-off still being due.
-                        && !l.behind.contains_key(t.as_str())
-                        && only.is_none_or(|names| {
-                            names.iter().any(|name| name.as_str() == t.as_str())
-                        })
-                })
-                .map(|(t, _)| t.clone())
-                .collect(),
+            Some(l) => due_target_names(&l.lag, &l.behind, asked, now, only),
             None => return Vec::new(),
         };
         let mut out = Vec::new();
@@ -2741,10 +2780,9 @@ impl Engine {
             g.feed_union_branch(branch, dirty, false);
         }
         g.branch_dirty.retain(|_, dirty| !dirty.is_empty());
-        g.branch_dirty.is_empty()
-            && g.units.is_empty()
-            && g.partial.iter().all(UnitSet::is_empty)
-            && !g.all
+        // The final unit check is `units_carried`: at most the plan's `P = partial.len()`
+        // partial sets, with no walk of their keys.
+        g.branch_dirty.is_empty() && !units_carried(&g.units, &g.partial) && !g.all
     }
 
     /// Subtracts what a retry carried (the bounded claim-time snapshot) from the group: while the
@@ -2797,7 +2835,7 @@ impl Engine {
         g.all |= std::mem::take(&mut g.posted_all);
         // The following streamed build starts after this fold and reads that whole-view debt.
         g.posted_all_bounded = false;
-        g.units.is_empty() && g.partial.iter().all(UnitSet::is_empty) && !g.all
+        !units_carried(&g.units, &g.partial) && !g.all
     }
 
     /// The target of a Full-mode view's maintained live version that a build or swap failed on
@@ -6593,6 +6631,28 @@ pub(super) mod tests {
             (hand_three.1 - hand_one.1) * 1_000 < copy,
             "a down target takes a reference to the round's sets: {hand_one:?} -> {hand_three:?}"
         );
+    }
+
+    /// A filtered due pass builds its borrowed foldhash set once, then examines each lag entry once.
+    /// At a fixed eight-entry lag map, two and eight `only` names therefore cost 10 and 16 counted
+    /// visits respectively: linear in the only-list, with no lag-by-only nested scan.
+    #[test]
+    pub(crate) fn filtered_due_claim_work_is_linear_in_only_at_two_sizes() {
+        const LAG: usize = 8;
+        let entries: BTreeMap<String, Lag> = (0..LAG)
+            .map(|n| (format!("t{n}"), lag(("binlog.000003", 42), false)))
+            .collect();
+        let behind: BTreeMap<String, Instant> = BTreeMap::new();
+        let asked: BTreeMap<String, Option<Result<()>>> = BTreeMap::new();
+        let run = |only_len: usize| {
+            let only: Vec<String> = (0..only_len).map(|n| format!("t{n}")).collect();
+            crate::metrics::work::take_due_pass();
+            let due = due_target_names(&entries, &behind, &asked, Instant::now(), Some(&only));
+            let work = crate::metrics::work::take_due_pass();
+            (due.len(), work)
+        };
+        assert_eq!(run(2), (2, (LAG + 2) as u64));
+        assert_eq!(run(8), (8, (LAG + 8) as u64));
     }
 
     /// The due-flag seed of [`Engine::lag_due`] has the same bounded-memory rule as the down-target

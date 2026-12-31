@@ -4,6 +4,7 @@ use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
+use crate::engine::flush::units_carried;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
     kept_after_no_target_round, lower_since, owe_excluded_target, seed_down_target,
@@ -25,7 +26,7 @@ use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::FutureExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -527,6 +528,10 @@ impl Engine {
         }
         // A due seed keeps its behind flag until this round hands its keys over. Remember exactly
         // those targets so the sequential path can retry just them immediately after the hand-off.
+        // Cost (guard R3), `src/engine/refresh.rs:535`: one pass over `B = behind.len()` flags and
+        // one `lag` lookup plus name clone per seeded target, so O(B + S) with S <= B, bounded by
+        // the view's behind/target list and run once per refresh. The filtered due claim borrows
+        // these names into one foldhash set once per pass; it does not rescan this list per lag entry.
         let seeded: Vec<String> = self.slots[i]
             .live
             .as_ref()
@@ -630,25 +635,31 @@ impl Engine {
         let hard: Vec<String> = l.lag.keys().cloned().collect();
         let behind: Vec<String> = l.behind.keys().cloned().collect();
         // A due seed keeps its behind flag until the hand-off, so it can occur in both maps. Feed
-        // it once, not once for each map, while preserving the hard-targets-first order.
+        // it once, not once for each map, while preserving the hard-targets-first order. The
+        // borrowed foldhash set is built once, so neither this merge nor the target filters pay a
+        // nested `Vec::contains` scan (`src/engine/refresh.rs:642`).
         let mut lagging = hard.clone();
+        let mut lagging_names: HashSet<&str, foldhash::fast::RandomState> =
+            hard.iter().map(String::as_str).collect();
         for t in &behind {
-            if !lagging.contains(t) {
+            if lagging_names.insert(t.as_str()) {
                 lagging.push(t.clone());
             }
         }
         let mut targets: Vec<String> = l
             .targets
             .iter()
-            .filter(|t| !lagging.contains(t))
+            .filter(|t| !lagging_names.contains(t.as_str()))
             .cloned()
             .collect();
         if targets.is_empty() && !behind.is_empty() {
-            lagging = hard;
+            // Keep `hard` alive for the first set's borrows; the fallback needs only its own names.
+            lagging = hard.clone();
+            lagging_names = lagging.iter().map(String::as_str).collect();
             targets = l
                 .targets
                 .iter()
-                .filter(|t| !lagging.contains(t))
+                .filter(|t| !lagging_names.contains(t.as_str()))
                 .cloned()
                 .collect();
         }
@@ -665,10 +676,10 @@ impl Engine {
         // position, and the buffer is cleared as a flush clears it. Cost (guard R3): one set feed
         // per excluded target per round that carries something — never per binlog event.
         if targets.is_empty() {
-            let carries = dirty.rebuild
-                || !dirty.units.is_empty()
-                || !dirty.partial.iter().all(UnitSet::is_empty)
-                || dirty.all;
+            // `pending_count` is the maintained whole/partial unit total for this buffer subtree;
+            // it replaces a walk of `partial` and includes UNION branches. Release cost is O(1),
+            // with the debug-only invariant recount bounded by pending keys.
+            let carries = dirty.rebuild || dirty.pending_count() > 0 || dirty.all;
             if carries {
                 let floor = l
                     .since
@@ -778,7 +789,7 @@ impl Engine {
                 let all: Vec<String> = l
                     .targets
                     .iter()
-                    .filter(|t| !lagging.contains(t))
+                    .filter(|t| !lagging_names.contains(t.as_str()))
                     .cloned()
                     .collect();
                 if all.is_empty() {
@@ -1114,12 +1125,16 @@ impl Engine {
         // buffer beside it. Turning every such refresh into a lag entry sent a HEALTHY target out
         // of the flush path and into a claim-read-write-fold round trip per view per target per
         // flush, which is how the direct target of `chaos_tgt_blackhole_during_flush` spent the
-        // 90 s its oracle allows on mysql80. Cost (guard R3): one entry feed per excluded target
-        // per refresh that carried units — never per binlog event.
+        // 90 s its oracle allows on mysql80. Cost (guard R3), `src/engine/refresh.rs:1137`: one
+        // `units_carried` check visits at most `P = r.partial.len()` plan partial sets and stops at
+        // the first non-empty one, never the pending keys; the following pass is over the refresh's
+        // `lagging` target list (L), with one entry feed per excluded target that carries units.
+        // Thus the collection work is O(P + L), bounded by the plan's partial sets and the view's
+        // targets, never per binlog event.
         //
         // A target written from a read of its own is owed the keys the refresh looked up as well,
         // also when they named no unit on the targets that were asked (#811).
-        let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty) || r.all;
+        let carried = units_carried(&r.units, &r.partial) || r.all;
         for t in lagging.clone() {
             let owes = carried || !r.looked_up.is_empty() && l.own_reads.contains_key(t.as_str());
             if !owes {
@@ -1339,10 +1354,14 @@ impl Engine {
                         // targets stayed two rows stale past the oracle's 90 s
                         // (`wc_child_only` on mysql80). What the targets left out are owed for it
                         // is recorded below, before the build starts (#391).
+                        // One borrowed foldhash set makes this target filter O(targets + lagging)
+                        // expected work instead of a nested `Vec::contains` scan.
+                        let lagging_names: HashSet<&str, foldhash::fast::RandomState> =
+                            lagging.iter().map(String::as_str).collect();
                         let all: Vec<String> = l
                             .targets
                             .iter()
-                            .filter(|t| !lagging.contains(t))
+                            .filter(|t| !lagging_names.contains(t.as_str()))
                             .cloned()
                             .collect();
                         if all.is_empty() {
