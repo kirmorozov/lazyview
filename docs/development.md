@@ -1190,6 +1190,10 @@ lib tests, then every integration test binary against each server of `LAZYVIEW_T
 one at a time (as CI runs them), merged and exported with `llvm-profdata` / `llvm-cov`
 (needs the `llvm-tools` rustup component).
 
+Test coverage: 81.7 % of production lines combined (48,763/59,688; integration + unit), nightly
+coverage run [52096229292](https://github.com/kirmorozov/lazyview/actions/runs/52096229292) of
+2026-12-27 on main `5a4dd56`, re-measured nightly; how it is measured: [this section](#coverage).
+
 * The figure counts production code only: `tests/`, test-only files and inline
   `#[cfg(test)]` modules are excluded (the owner's rule of 2026-11-05). "Test-only file"
   means four things, all applied in `scripts/coverage-summary.py`: the file is

@@ -59,8 +59,9 @@ namespace once, as above.
 * The chart's [Deployment template](../deploy/helm/lazyview/templates/deployment.yaml) runs both
   runs of [one deployment](operations.md#the-two-runs): a `setup` initContainer (`setup.enabled`,
   `args: ["setup"]`) creates and migrates lazyview's own tables and validates the definitions, then
-  the service container starts. It is idempotent and runs on every pod start, so a rollout with a
-  new image is also the upgrade step; a failing setup fails the pod, which the rollout reports
+  the service container starts. This makes the two runs one copy-paste step. The initContainer is
+  idempotent and runs on every pod start, so a rollout with a new image is also the upgrade step; a
+  failing setup fails the pod, which the rollout reports
   (`kubectl -n lazyview rollout undo deployment/lazyview`). The hot standby (`--set replicas=2`)
   means two `setup` initContainers can be in flight at once, and on an upgrade both can find the
   same column missing: the `ADD` the other run already made converges instead of failing the pod.

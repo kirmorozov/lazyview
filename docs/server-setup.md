@@ -17,10 +17,16 @@ pages give the exact configuration, grants, session pitfalls and known limitatio
 
 Choose a page: [MySQL](sources/mysql.md), [Percona Server](sources/percona.md),
 [MariaDB](sources/mariadb.md), [Amazon RDS and Aurora](sources/aws-rds-aurora.md), or
-[PostgreSQL as a target](targets/postgresql.md). PostgreSQL as a *source* is **in development**,
-not a user-facing source on main; there is no PostgreSQL source page.
+[PostgreSQL as a target](targets/postgresql.md). PostgreSQL is a target only in the published build:
+a `postgres://` source DSN is refused at startup; PostgreSQL as a *source* is **in development**
+([issue #57](https://github.com/kirmorozov/lazyview/issues/57)), not a user-facing source on main;
+there is no PostgreSQL source page.
 
 ## Supported servers
+
+The **source** — the server whose binlog lazyview reads — is MySQL, Percona Server or MariaDB. A view's
+table lives on the source, on other servers of those families or in PostgreSQL, and one view can be
+materialized on several targets at once ([targets](views.md#targets-one-source-many-servers)).
 
 The blocking source matrix and the advisory pre-release are pinned in
 `docker-compose.test.yml` and `.github/workflows/ci.yml`; the build column is the exact CI pin,
@@ -47,6 +53,8 @@ are targets only.
 | PostgreSQL (target) | 18 | 18.7 | blocking target | supported target line | not a source | [PostgreSQL target](targets/postgresql.md) |
 | PostgreSQL (target) | 19 | 19.0 | blocking target, latest GA | released 2026-11-19 | not a source | [PostgreSQL target](targets/postgresql.md) |
 
+Every major line a vendor supports is in the list plus the latest GA; the lines kept past community
+EOL, the advisory pre-releases and the RDS/Aurora coverage are detailed in the flavor pages above.
 The source matrix has 13 blocking servers plus one advisory pre-release. Percona has no Innovation
 or pre-release line; its latest GA line is 9.7 LTS. AWS-only lines remain because RDS / Aurora still
 run them. The separate PostgreSQL-target rotation marks mysql2610, mariadb130 and the 13.2
@@ -111,7 +119,8 @@ and [RDS / Aurora](sources/aws-rds-aurora.md#user-and-grants).
 
 ## Advanced setup (recommended for production)
 
-The production three-account layout is on each source page under
+The production layout is three accounts — **setup**, **control** (it alone writes the definitions) and
+**consumption** (the service). The exact layout is on each source page under
 [User and grants](#user-and-grants); start with [MySQL](sources/mysql.md#advanced-setup-recommended-for-production)
 or the page for your flavor.
 
@@ -176,11 +185,15 @@ The parameter-group blocks, retention command and endpoint caveats are in
 
 ## Simple setup
 
+**Prepare the database** (once, as an admin). lazyview keeps its own tables, and the tables it builds
+for your views, in a schema of its own (`lazyview`); `app` holds your tables, which lazyview only reads.
+The simple setup uses one account for both runs and creates and drops tables only in lazyview's own schema.
 The one-account script is repeated under [User and grants](sources/mysql.md#simple-setup) on each
-source page.
+source page; choose the page for your server. See [Common source requirements](#common-source-requirements)
+for the required binlog settings and the flavor-specific RDS and Aurora configuration.
 
 ## PostgreSQL as a target
 
 PostgreSQL 17–19 target setup, grants, TLS and known limitations are in
-[PostgreSQL as a target](targets/postgresql.md). PostgreSQL as a source is in development and is
-not user-facing on main.
+[PostgreSQL as a target](targets/postgresql.md). For views whose tables live in PostgreSQL, use the
+target's user and grants in [User and grants](targets/postgresql.md#user-and-grants).
