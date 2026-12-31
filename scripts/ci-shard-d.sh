@@ -192,10 +192,20 @@ fi
 # alone cannot tell two live names from one live name and one renamed, which is exactly how
 # #767 went red: the cell printed a SKIP the filter did not remove, and the gate read the
 # other test's single `filtered out` as the filter being honest.
-tests=(catchup::reg_one_lag_retry_per_target_at_a_time catchup::reg_retry_in_flight_lets_the_flush_sleep)
+# D2 also takes the three chains:: tests (#1136): their subject is ONE live round that refreshes
+# an upstream view and the chained view reading it together (refresh_all_live), which places
+# the downstream read beside the upstream's write. With the supervisor off a flush refreshes one
+# view at a time (the sequential path), so that overlap cannot be placed and each test calls
+# ctx.skip (tests/regressions/chains.rs). They are filtered here by the same --skip and proved by
+# the same two checks, and run for real in every supervisor-on cell's shard B, where the two red
+# ones are declared in tests/integration-known-red.txt (scoped to those cells).
+tests=(catchup::reg_one_lag_retry_per_target_at_a_time catchup::reg_retry_in_flight_lets_the_flush_sleep
+  chains::reg_chain_reads_no_keyless_unit_mid_write chains::reg_chain_reads_a_keyed_upsert_whole
+  chains::reg_chain_reads_no_replaced_key_mid_write)
 LV_CATCHUP_FILTER=""
 if [ "$LV_MATRIX_SUPERVISOR" = off ]; then
   echo "supervisor off: no detached retry can be in flight (retry_lag runs the retry inside the flush), so neither catchup test has its subject (tests/regressions/catchup.rs, each test's LAZYVIEW_SUPERVISOR=off leg); both filtered for this cell, both run for real in the supervisor-on cells' shard B"
+  echo "supervisor off: a flush refreshes one view at a time, so the chains tests cannot place a chained read beside its upstream's write (tests/regressions/chains.rs); the three are filtered for this cell and run for real in the supervisor-on cells' shard B"
   for t in "${tests[@]}"; do LV_CATCHUP_FILTER="$LV_CATCHUP_FILTER --skip ${t##*::}"; done
 fi
 # A1+A3+C1 (lv-super ack msg_5131fdd5110c, #424): three tests of the catch-all print SKIP in

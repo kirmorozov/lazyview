@@ -36,3 +36,18 @@
 # tests run strict again. If either comes back, the engine now prints one line per whole-view
 # refresh naming the position it read the source at and whether an XA transaction was open there —
 # the evidence a red of this shape was missing.
+
+# Fix will follow: clean cutoffs, P-6 (#1136). A chained view's recompute reads its upstream view's
+# table while that upstream's write of the same live round is between its statements, and writes a
+# total the source never had (21.50 = 6.00 + 8.00 + 7.50, then 15.50). Owner decision: windows are
+# clean cutoffs; the fix PR orders the downstream read after the upstream's writes and deletes these
+# lines. Scoped to shard B (the regressions binary) of the supervisor-on groups: the supervisor-off
+# cell filters these tests (scripts/ci-shard-d.sh, D2), and the other shards do not run them.
+chains::reg_chain_reads_no_keyless_unit_mid_write #1136 on latest-lts group shard B
+chains::reg_chain_reads_no_keyless_unit_mid_write #1136 on mysql group shard B
+chains::reg_chain_reads_no_keyless_unit_mid_write #1136 on mariadb group shard B
+chains::reg_chain_reads_no_keyless_unit_mid_write #1136 on advisory group shard B
+chains::reg_chain_reads_no_replaced_key_mid_write #1136 on latest-lts group shard B
+chains::reg_chain_reads_no_replaced_key_mid_write #1136 on mysql group shard B
+chains::reg_chain_reads_no_replaced_key_mid_write #1136 on mariadb group shard B
+chains::reg_chain_reads_no_replaced_key_mid_write #1136 on advisory group shard B
