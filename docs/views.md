@@ -930,9 +930,10 @@ ALTER TABLE item_totals ADD CONSTRAINT u_owner UNIQUE (owner_id);  -- …or the 
 ALTER TABLE item_totals ADD INDEX i_total (total), ADD UNIQUE KEY u_owner (owner_id);
 ```
 
-lazyview converges the view's table to its declarations with the family's online DDL and keeps it
+lazyview converges the view's table to its accepted declarations with the family's online DDL and keeps it
 converged — the same statements the build runs on the shadow table, applied online to the live one
-— and never invents an index you did not write.
+— and never invents an index you did not write. A declaration that fails validation or the UNIQUE proof is
+recorded as described below.
 
 **The two spellings are one index.** What is applied is identical for both: same name, same kind
 (plain, `UNIQUE`, `FULLTEXT`), same columns in the order written. Switching a declaration from one
@@ -948,6 +949,52 @@ created. And lazyview never replays your `ALTER TABLE`: each accepted declaratio
 `ALTER TABLE … ADD INDEX` exists (there the index lands under the physical name
 `<view>_<name>`).
 
+### A UNIQUE the query proves
+
+A declared B-tree `UNIQUE` needs a proof: the view's own `SELECT` can prove it in one of the three ways
+below, and the table's real `PRIMARY KEY` is a fourth proof. For a SELECT proof, the declaration must
+contain every column of one proven set; column order does not matter and it may contain additional columns.
+Plain and `FULLTEXT` declarations are not subject to this proof gate. The SELECT proofs are computed while
+the definition is planned or replanned, from the SELECT and the source catalog. Computing them sends no query
+and reads no rows; nothing is recomputed per event.
+
+| The SELECT | The set it makes unique |
+|---|---|
+| `GROUP BY`, without `ROLLUP`, a window or `LIMIT`/`FETCH` | the visible outputs of the `GROUP BY` expressions. The written cover and, when the planner can reduce it through source keys, the reduced cover are alternatives; a group expression that is not projected gives no proof for that alternative. |
+| top-level `SELECT DISTINCT` | the whole visible output row, when the planner can determine its width; otherwise there is no R2 proof. A part of that row is not an R2 proof, even when it is a source key; a join does not prevent this whole-row proof. |
+| a plain SELECT over one base table (after any supported flattening; no join, set operation, `GROUP BY`, `DISTINCT`, window or `LIMIT`/`FETCH`) | every whole key of that table — its primary key or a whole-column `UNIQUE` key over `NOT NULL` columns — when every key column is projected as itself. An alias or a view column list may rename the outputs; an expression such as `id + 0`, a `COLLATE`, or a `VIRTUAL` generated column does not qualify. |
+
+The view table's real `PRIMARY KEY` is a fourth proof: a `UNIQUE` containing all of its columns is accepted.
+An exactly matching declaration in the key's order is still reported as `covered_keys`, not created again.
+Otherwise, an unproven B-tree `UNIQUE` is refused before its statement is sent to a target. The refusal uses
+the existing failed-index rule below: one `ERROR` when the failure is recorded, a `_lazyview_state.failed_indexes`
+entry, the view stays `ready`, and the declaration is not retried until it changes. The existing restart rule
+can report that recorded failure again, but still sends no build for it. The error names the proven sets. For
+example, if the only proven set is (`grp`, `note`), then:
+
+    index `u_grp` of view `alpha_groups` is UNIQUE over (`grp`), which the view's SELECT does not prove unique: a UNIQUE must hold every column of one set the SELECT makes unique: (`grp`, `note`). lazyview builds a UNIQUE only where the query guarantees it; declare it over such a set, or as a plain INDEX
+
+```sql
+CREATE VIEW alpha_groups AS SELECT grp, note, COUNT(*) AS n FROM alpha GROUP BY grp, note;
+CREATE UNIQUE INDEX u_groups ON alpha_groups (note, grp);   -- accepted: the GROUP BY cover
+CREATE UNIQUE INDEX u_grp ON alpha_groups (grp);            -- refused unless another proof covers grp
+
+CREATE VIEW alpha_codes AS SELECT DISTINCT code, note FROM alpha;
+CREATE UNIQUE INDEX u_all ON alpha_codes (note, code);      -- accepted: the whole DISTINCT row
+CREATE UNIQUE INDEX u_code ON alpha_codes (code);           -- not proved by DISTINCT alone
+
+CREATE VIEW alpha_rows AS SELECT id, code, note FROM alpha; -- alpha: PK(id), UNIQUE(code), code NOT NULL
+CREATE UNIQUE INDEX u_code ON alpha_rows (code);            -- accepted: a whole source key (R3)
+CREATE UNIQUE INDEX u_note ON alpha_rows (note);            -- refused: no proven set
+```
+
+A source key does not narrow a DISTINCT proof. If the view's own real `PRIMARY KEY` is `code`, however, that
+separate proof can still accept or cover `u_code`, as described above.
+
+A source key carried through a join is not an R3 proof, even for a one-to-one `JOIN`; use R1 or R2 when the
+SELECT itself proves the group or whole output row. Set operations, including `UNION` and `UNION ALL`, have no
+proof yet, so their B-tree `UNIQUE` declarations are refused. Declare a plain `INDEX` there instead.
+
 ### The three kinds of index on the view's table
 
 A view's table ends up carrying three kinds of index, and only the first two are lazyview's
@@ -960,9 +1007,10 @@ business ([`src/target/decls.rs`](../src/target/decls.rs), module docs):
    [`is_engine_key`](../src/target/decls.rs), and on PostgreSQL it matches the exact computed
    `{table}_pkey`, never a suffix — an index you named `orders_pkey_hist` stays yours.
 2. **Declared indexes** — the follow-up lines of the definition, in either spelling above. They
-   are a *desired state*, never a command: lazyview creates them, changes them and drops them so
-   the table matches the definition. What it built from a declaration is its own record, per view
-   and target: `_lazyview_state.built_indexes`, a JSON list of names ([`render_built_indexes`](../src/meta.rs)), also
+   are a *desired state*, never a command: lazyview reconciles accepted declarations so the table converges
+   to them; a declaration refused by those checks is recorded rather than built. What it built from a
+   declaration is its own record, per view and target: `_lazyview_state.built_indexes`, a JSON list of names
+   ([`render_built_indexes`](../src/meta.rs)), also
    shown as `built_indexes` and `built_index_count` by `GET /stats` (`snapshot`, [`src/stats.rs`](../src/stats.rs)).
 3. **Hand-made indexes** — anything else on the table: put there by a person or a tool, not
    declared by the view. **Normal.** lazyview leaves them exactly as they are: it never drops one,
@@ -974,7 +1022,7 @@ business ([`src/target/decls.rs`](../src/target/decls.rs), module docs):
    replaces leaves out every index the definition declares and every index `built_indexes` says
    lazyview built ([`owned_names`](../src/target/decls.rs), read at [`build_task`](../src/engine/build.rs));
    and a `carry_indexes` entry an older version could leave behind under such a name is not created
-   a second time — the declaration's own index is built once and the carry record is cleared behind
+   a second time — an accepted declaration's own index is built once and the carry record is cleared behind
    it ([`with_carry`](../src/target/decls.rs), spent at [`fold_converged`](../src/engine/indexes.rs), #624).
 
 The line between what the reconcile drops and what it leaves is its **own record, never a
@@ -1012,7 +1060,7 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    `… cannot be served online; planning the one rebuild that applies it`
    (`idx_finish`,
    [`src/engine/reconcile.rs`](../src/engine/reconcile.rs)).
-2. **A rebuild.** Declared indexes and the carried hand-made ones are built on the filled shadow
+2. **A rebuild.** Accepted declared indexes and the carried hand-made ones are built on the filled shadow
    table before it is swapped ([`apply_shadow`](../src/target/decls.rs)), which is the only
    place a MySQL-family `FULLTEXT` index may be created. On a PostgreSQL target index names are
    schema-wide while the live table is still there holding them, so a rebuild leaves both kinds to
@@ -1068,7 +1116,7 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    (60 s) per statement ([`prepare_session`](../src/target/decls.rs)), and a start that waited
    would answer nothing for that long (#782, #806). The statements are the live pass's, whose
    first round runs as soon as the stream does, while the service already serves: an index the
-   definition declares and the table does not carry is built; one lazyview built and the
+   definition declares and the table does not carry is built when it is accepted; one lazyview built and the
    definition no longer declares is dropped; and the hand-made indexes a rebuild of the previous
    run read off the table it replaced and had not created yet are created from
    `_lazyview_state.carry_indexes`, with the one line above naming them. So after a restart a view
@@ -1113,7 +1161,7 @@ view: the median write landed after 61 to 66 ms on MySQL 8.4 and MariaDB 11.4, d
 to 66 s. Single writes took longer, up to 1.3 s on MySQL 8.4 and 5.3 s on MariaDB 11.4. That
 includes the MariaDB table that carries a `FULLTEXT`, where the statement cannot say `LOCK=NONE`.
 
-Declared indexes on a **live** PostgreSQL table are built with `CREATE INDEX CONCURRENTLY` and
+Accepted declared indexes on a **live** PostgreSQL table are built with `CREATE INDEX CONCURRENTLY` and
 dropped with `DROP INDEX CONCURRENTLY`, one statement per round trip
 ([`converge_declarations`](../src/target/postgres.rs)); only the shadow-table path uses a plain
 `CREATE INDEX` batch. A concurrent build waits inside its own statement for the sessions whose
@@ -1141,8 +1189,8 @@ lost such a clause says the new thing. What is read and ignored is not part of t
 — changing it re-creates nothing, records nothing in `_lazyview_state.failed_indexes`, writes
 nothing on the view's state row and never moves `/readyz`.
 
-An option lazyview does not implement is left out and the index is still built from its name, its
-kind and its columns. One `WARN` per option, in the shape
+An option lazyview does not implement is left out and an otherwise accepted index is still built from its
+name, its kind and its columns. One `WARN` per option, in the shape
 `not implemented yet: <option> on index <name> is ignored`:
 
 | You write | The `WARN` names |
@@ -1209,7 +1257,8 @@ view, one of the engine's reserved `_lv_*` names, a column the view does not def
 no name, a `FULLTEXT` over a column the product does not index — InnoDB builds one over `CHAR`,
 `VARCHAR` and the `TEXT` family only, so a `BLOB` or any binary type is refused by lazyview's own
 rule, the same named `ERROR` an `INT` column earns and naming the product that answers it, with no
-statement ever sent to the server (#627)), the target refusing it (an over-budget key, an index
+statement ever sent to the server (#627)), a `UNIQUE` the view's SELECT does not prove
+([a UNIQUE the query proves](#a-unique-the-query-proves)), the target refusing it (an over-budget key, an index
 kind the target has not got, a
 UNIQUE the rows do not satisfy, with the duplicate key the server names), or a later write breaking
 a UNIQUE that was built (that index is dropped) — lazyview logs ONE `ERROR` line naming the view,
@@ -1233,7 +1282,7 @@ points at is somebody else's ([`invalid_index_on`](../src/target/postgres.rs)).
 a column list that is missing, empty (`()`) or holds a stray comma (`(total,)`), a `(` the
 statement never closes, anything after the `)` that closes the list or after the statement itself,
 and a clause of `ALTER TABLE` that is none of the clauses above (say `DISCARD TABLESPACE`). It is
-that one statement's failure alone — the indexes the rest of the script declares are still built —
+that one statement's failure alone — the other accepted indexes in the script are still built —
 and nothing of the refused statement is ever sent to a target, so no half of it lands there. One
 statement lazyview *can* read but will not build (a `SPATIAL` index, an expression part, a partial
 index) is the other outcome: skipped with one `WARN`, and no record at all.
@@ -1424,9 +1473,10 @@ without them.
 
 A declared index — plain or `UNIQUE` — whose column list is **exactly** the table's
 `PRIMARY KEY`, in that order, *is* that key and is never created a second time: `/stats` reports
-it under `covered_keys` as satisfied. A `UNIQUE` over a *prefix* of the key is still built,
-because it forbids something the key does not, and so is a `FULLTEXT` over the same columns,
-because a key does not search.
+it under `covered_keys` as satisfied. A `UNIQUE` over a *prefix* of the key is not covered by it — it
+forbids something the key does not — so it is built only when its columns contain a set the SELECT proves
+([a UNIQUE the query proves](#a-unique-the-query-proves)); otherwise it is refused. A `FULLTEXT` over the
+same columns is still built, because a key does not search.
 
 Two things to expect:
 
