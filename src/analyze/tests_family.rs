@@ -3,6 +3,7 @@
 //! what it was.
 
 use super::*;
+use crate::catalog::Column;
 use crate::dialect::Family;
 
 /// The names of a parsed tree as `(value, quoted)`, in tree order.
@@ -129,4 +130,112 @@ fn a_postgres_select_keeps_the_callers_name() {
     assert_eq!(p.name, "Sel");
     assert_eq!(p.query.to_string(), "SELECT id FROM t");
     assert!(parse_select_in(Family::Postgres, "CREATE VIEW v AS SELECT 1", "x").is_err());
+}
+
+/// E3a: a PostgreSQL layout reads NOT NULL off the plan and its catalog (the server describes a
+/// statement's types, never its nullability). A column of the FROM table declared NOT NULL stays
+/// NOT NULL; the same declaration on a LEFT-joined table does not survive the join; a nullable
+/// column and an expression are nullable; an INNER join keeps its table's NOT NULL.
+///
+/// Every formulation of one query answers alike: the join order permuted (a leading RIGHT JOIN is
+/// the LEFT JOIN read from the other side), the inner join's condition in ON or in WHERE, a comma
+/// join, and either table behind a CTE or a derived table that renames its columns. The answer is
+/// the plan's, not the dialect's, so both families' parsers give it.
+#[test]
+fn a_postgres_layout_reads_not_null_off_the_plan() {
+    let col = |name: &str, data_type: &str, nullable: bool| {
+        let mut c = Column::simple(name, data_type);
+        c.nullable = nullable;
+        c
+    };
+    let table = |name: &str, columns: Vec<Column>| {
+        Arc::new(TableInfo {
+            schema: "s".into(),
+            name: name.into(),
+            columns,
+            pk: vec![0],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        })
+    };
+    let cat: HashMap<TableRef, Arc<TableInfo>> = [
+        (
+            ("s".to_string(), "item".to_string()),
+            table(
+                "item",
+                vec![
+                    col("id", "bigint", false),
+                    col("entity_id", "bigint", false),
+                    col("val", "int", true),
+                ],
+            ),
+        ),
+        (
+            ("s".to_string(), "entity".to_string()),
+            table(
+                "entity",
+                vec![col("id", "bigint", false), col("label", "varchar", false)],
+            ),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let not_null = |family: Family, select: &str| {
+        let def = parse_definition_in(family, &format!("CREATE VIEW v AS {select}")).unwrap();
+        let p = plan(&def, "s", &cat).unwrap();
+        assert!(p.is_incremental(), "{family:?} {select}: {:?}", p.mode);
+        let hidden: Vec<usize> = (0..p.unit_exprs.len())
+            .filter(|&u| p.unit_in_projection[u].is_none())
+            .collect();
+        (0..4)
+            .map(|at| follow::not_null_at(&p, &hidden, at))
+            .collect::<Vec<_>>()
+    };
+    // The four columns of every formulation: id, label, val, next_id.
+    let items = "SELECT i.id, e.label, i.val, i.entity_id + 1 AS next_id";
+    let renamed = "SELECT i.id, x.tag AS label, i.val, i.entity_id + 1 AS next_id";
+    let entity_as_x = "(SELECT id AS eid, label AS tag FROM entity)";
+    let inner = [
+        format!("{items} FROM item i INNER JOIN entity e ON e.id = i.entity_id"),
+        format!("{items} FROM entity e JOIN item i ON i.entity_id = e.id"),
+        format!("{items} FROM item i CROSS JOIN entity e WHERE e.id = i.entity_id"),
+        format!("{items} FROM item i, entity e WHERE e.id = i.entity_id"),
+        format!("WITH x AS {entity_as_x} {renamed} FROM item i JOIN x ON x.eid = i.entity_id"),
+        format!("{renamed} FROM item i JOIN {entity_as_x} AS x ON x.eid = i.entity_id"),
+    ];
+    let left = [
+        format!("{items} FROM item i LEFT JOIN entity e ON e.id = i.entity_id"),
+        format!("{items} FROM entity e RIGHT JOIN item i ON i.entity_id = e.id"),
+        // A condition on the null-extended side stays in ON: the alias is still null-extended.
+        format!("{items} FROM item i LEFT JOIN entity e ON e.id = i.entity_id AND e.label <> ''"),
+        // The same condition in WHERE drops the null-extended rows, but the reading does not
+        // simplify outer joins: it keeps the LEFT answer, which never claims a NOT NULL a row
+        // could break.
+        format!("{items} FROM item i LEFT JOIN entity e ON e.id = i.entity_id WHERE e.label <> ''"),
+        format!("WITH x AS {entity_as_x} {renamed} FROM item i LEFT JOIN x ON x.eid = i.entity_id"),
+        format!("{renamed} FROM item i LEFT JOIN {entity_as_x} AS x ON x.eid = i.entity_id"),
+        // The preserved side behind a renaming derived table keeps its NOT NULL.
+        "SELECT y.iid AS id, e.label, y.val, y.entity_id + 1 AS next_id \
+         FROM (SELECT id AS iid, entity_id, val FROM item) AS y \
+         LEFT JOIN entity e ON e.id = y.entity_id"
+            .to_string(),
+    ];
+    for family in [Family::Postgres, Family::Mysql] {
+        for select in &inner {
+            assert_eq!(
+                not_null(family, select),
+                [true, true, false, false],
+                "{family:?} {select}"
+            );
+        }
+        for select in &left {
+            assert_eq!(
+                not_null(family, select),
+                [true, false, false, false],
+                "{family:?} {select}"
+            );
+        }
+    }
 }

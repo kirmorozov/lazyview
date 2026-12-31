@@ -424,8 +424,12 @@ impl Catalog {
         Ok(Some(t))
     }
 
-    /// The PostgreSQL source loader. A missing or unsupported shape is a named error, never an
-    /// empty catalog entry. Both the connection and the loader live behind `service`.
+    /// The PostgreSQL source loader, as the planner asks it (E3a): a relation that is not there is
+    /// `Ok(None)`, the answer [`Self::get`] gives for the MySQL family (the planner decides on it: a
+    /// table another definition is still building is waited for, any other missing table refused);
+    /// a view, a partitioned root, a foreign or materialized relation stays a named error. Only a
+    /// table that is there is cached, so a later ask after a `CREATE TABLE` reads it. Both the
+    /// connection and the loader live behind `service`.
     #[cfg(feature = "service")]
     pub(crate) async fn get_postgres(
         &mut self,
@@ -437,7 +441,11 @@ impl Catalog {
         if let Some(t) = self.tables.get(&key) {
             return Ok(Some(t.clone()));
         }
-        let loaded = crate::pgsrc::catalog::load_table_pg(&conn.client, schema, name).await?;
+        let Some(loaded) =
+            crate::pgsrc::catalog::planner_table_pg(&conn.client, schema, name).await?
+        else {
+            return Ok(None);
+        };
         let t = Arc::new(loaded);
         self.tables.insert(key, t.clone());
         Ok(Some(t))

@@ -11,6 +11,8 @@ macro_rules! counters {
         pub struct Metrics {
             $(pub $name: AtomicU64,)*
             applied: Mutex<Option<Position>>,
+            /// [`Metrics::views_applied`].
+            views_applied: Mutex<Option<Position>>,
             pub gauges: Gauges,
             /// Per-pool supervisor gauges (one entry per connection pool).
             pub pools: Mutex<Vec<Arc<PoolGauges>>>,
@@ -481,6 +483,8 @@ pub struct HeldGauge {
 /// * [`unfolded_update`]: one refresh fed to or removed from a target's unfolded byte aggregates
 ///   (`crate::engine::lag::Lag::feed` and `Lag::fold`; pinned by
 ///   `unfolded_byte_sums_keep_constant_counted_work`);
+/// * [`position_compare`]: one Position ordering comparison in the floor-lowering path, counted by
+///   `boundary_lowering_work_at_two_pin_counts`;
 /// * [`lag_overflow_ask`]: one executor decision about a behind target's kept keys, recorded by the
 ///   overflow-path test so a direct shed cannot pass as a hooked decision.
 #[cfg(test)]
@@ -496,6 +500,7 @@ pub(crate) mod work {
         static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
         static UNIT_COPIES: Cell<u64> = const { Cell::new(0) };
         static UNFOLDED_UPDATES: Cell<u64> = const { Cell::new(0) };
+        static POSITION_COMPARES: Cell<u64> = const { Cell::new(0) };
         static LAG_OVERFLOW_ASKS: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -579,6 +584,16 @@ pub(crate) mod work {
     /// The unfolded aggregate updates on this thread since the last call.
     pub(crate) fn take_unfolded_updates() -> u64 {
         UNFOLDED_UPDATES.with(|v| v.replace(0))
+    }
+
+    /// One Position ordering comparison in the floor-lowering path.
+    pub(crate) fn position_compare() {
+        POSITION_COMPARES.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The floor-lowering comparisons on this thread since the last call.
+    pub(crate) fn take_position_compares() -> u64 {
+        POSITION_COMPARES.with(|v| v.replace(0))
     }
 
     /// One call to the executor's lag-overflow hook.
@@ -1161,13 +1176,36 @@ impl Metrics {
         record();
     }
 
-    /// Binlog position up to which every change has been applied to the views.
+    /// Binlog position up to which every change has been applied to the views kept incrementally
+    /// (the engine's floor): a full-mode view may still defer changes before it to its next
+    /// refresh slot, which its own `/stats` `since` shows, and every start rebuilds such a view
+    /// from a whole read instead of replaying them.
     pub fn applied(&self) -> Option<Position> {
         lock(&self.applied).clone()
     }
 
     pub fn set_applied(&self, p: Position) {
         *lock(&self.applied) = Some(p);
+    }
+
+    /// Binlog position up to which every change has been applied to EVERY view, full-mode ones
+    /// included: [`Self::applied`] lowered by the changes a full-mode view still defers to its
+    /// refresh slot. What `applied` meant before those stopped holding it.
+    pub fn views_applied(&self) -> Option<Position> {
+        lock(&self.views_applied).clone()
+    }
+
+    /// Moves [`Self::views_applied`] up to `p`, never down. Called once per transaction boundary
+    /// (`Engine::after_boundary`): one lock and one compare; a move copies into the position it
+    /// already holds (`Position::clone_from` reuses the file name's buffer), so only the first value
+    /// and a longer file name allocate.
+    pub fn raise_views_applied(&self, p: &Position) {
+        let mut at = lock(&self.views_applied);
+        match at.as_mut() {
+            Some(a) if *a >= *p => {}
+            Some(a) => a.clone_from(p),
+            None => *at = Some(p.clone()),
+        }
     }
 }
 
