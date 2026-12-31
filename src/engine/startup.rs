@@ -2299,6 +2299,10 @@ impl Engine {
                             // a key refusal is propagated as an operator action, never collapsed to
                             // `false` and sent to the build path.
                             match conn.has_row_index(&ts, &name, &layout).await {
+                                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log
+                                // k + k log 2U)) per UNIQUE declaration, summed over the view's
+                                // declarations (D, n, S, k, U as defined there). Runs: start/resume
+                                // of a view (`try_resume`), once per target.
                                 Ok(true) => {
                                     let fits = target::decls::shape_matches(
                                         conn,
@@ -2423,6 +2427,9 @@ impl Engine {
                 }
             }
             // A target that goes silent here ends its own turn, never the resume (#530).
+            // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+            // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined
+            // there). Runs: start/resume of a view (`try_resume`), once per target.
             if let Err(e) = self.record_owed_at_start(idx, t, &name, &layout).await {
                 self.drop_decl_conn_on(t, &e);
                 warn!(view = %name, target = %t, "reading the index set at resume got no answer; the online pass retries it: {t}: {e:#}");
