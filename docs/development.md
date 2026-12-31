@@ -12,15 +12,17 @@ make fmt          # cargo fmt
 make lint         # cargo fmt --check + clippy -D warnings
 ```
 
-CI uses Rust 1.100.1 (`RUST_TOOLCHAIN` in `.github/workflows/ci.yml`, the same as the rust image
-in the `Dockerfile`); the minimum supported version is 1.99 (`rust-version` in `Cargo.toml`).
+`ci.yml` uses Rust 1.100.1 (`RUST_TOOLCHAIN` in `.github/workflows/ci.yml`, the same as the rust image
+in the `Dockerfile`); the nightly coverage workflow has its own instrumentation pin (`RUST_TOOLCHAIN`
+in `coverage.yml`, currently 1.100.0). The minimum supported version is 1.99 (`rust-version` in
+`Cargo.toml`).
 
 ## Local test servers
 
 Integration tests run against real MySQL, MariaDB and Percona servers: the matrix of
 [Server setup](server-setup.md#supported-servers), one flavor name per line. Compose mode (Docker)
 works on macOS and Windows; on Windows, WSL 2 works too. The tarball mode needs the host libraries
-libaio, libnuma and libncurses, and is Linux only. Two ways to get
+libaio, libnuma, libncurses and libtinfo, and is Linux only. Two ways to get
 them, with the same flavor names, ports, credentials and settings (so `LAZYVIEW_TEST_DSNS` and the
 test harness do not care which one runs a flavor):
 
@@ -49,7 +51,7 @@ test harness do not care which one runs a flavor):
   ```
 
   Each instance lives in `tmp/out/servers/<flavor>/` (`my.cnf`, data, binlogs, error log).
-  The MySQL tarballs need `libaio`, `libnuma` and (the client) `libncurses` on the host;
+  The MySQL tarballs need `libaio`, `libnuma`, (the client) `libncurses` and `libtinfo` on the host;
   `scripts/test-servers.sh libs` copies them out of the Percona image into `tmp/out/lib` when the
   host lacks them. Overrides: `LV_DB_ROOT`, `LV_SERVERS_ROOT`, `LV_LIB_DIR`,
   `LV_START_TIMEOUT` (seconds, default 180). Every compose flavor has a tarball pin too; the EOL `percona80` exists in
@@ -85,16 +87,17 @@ trio has an order (primary healthy → init exits 0 → standby healthy) that a 
 failure of:
 
 ```sh
-scripts/pg-ha-pair.sh reset pg17     # drop the volumes, bring a fresh trio up, print its two DSNs
+scripts/pg-ha-pair.sh reset pg17     # drop the volumes, bring a fresh trio up, print its assignments
 scripts/pg-ha-pair.sh up pg17        # start (idempotent) and wait for the same trio
 scripts/pg-ha-pair.sh status pg17    # state + health of each side
-scripts/pg-ha-pair.sh dsns pg17      # the two LAZYVIEW_TEST_PG_HA_*_DSN assignments
+scripts/pg-ha-pair.sh dsns pg17      # both DSNs and the primary container, when running
 scripts/pg-ha-pair.sh down pg17      # containers only, volumes kept
 ```
 
-`up` and `reset` print the two `LAZYVIEW_TEST_PG_HA_*_DSN` assignments as their last lines, so a caller
-exports what comes back; the standby is what streams — `healthy` there means `pg_isready` accepts reads
-*and* `pg_stat_wal_receiver` reports `streaming`, which is the flavor's whole meaning. `reset` ends with a
+`up` and `reset` print the two `LAZYVIEW_TEST_PG_HA_*_DSN` assignments and, when the primary is
+running, `LAZYVIEW_TEST_PG_HA_PRIMARY_CONTAINER`; a caller exports every `LAZYVIEW_TEST_PG_HA_*`
+assignment that comes back. The standby is what streams — `healthy` there means `pg_isready` accepts
+reads *and* `pg_stat_wal_receiver` reports `streaming`, which is the flavor's whole meaning. `reset` ends with a
 RUNNING pair, not an empty project: the standby of a pair that already ran a promotion is a promoted node,
 and a promoted node cannot be promoted twice. `COMPOSE_PROJECT_NAME` runs the trio in your own project and
 `HA_COMPOSE_FILES` adds one override file (e.g. all three on `network_mode: bridge`, for a host that must
@@ -139,19 +142,25 @@ make test-integration   # every integration suite against every server
 ```
 
 `make test-integration` takes the servers from `LAZYVIEW_TEST_DSNS`, else from
-`scripts/test-servers.sh dsns` (containers or tarball instances), else the blocking matrix's
-`docker-compose.test.yml` ports. It runs the suites one
-test at a time. To run one suite against one server:
+`scripts/test-servers.sh dsns` (containers or tarball instances), else its hard-coded
+`COMPOSE_DSNS` fallback in `Makefile`. That fallback currently contains 12 flavors and omits
+`mariadb131`; use `LAZYVIEW_TEST_DSNS` or the script's `dsns` output when the complete 13-flavor
+blocking matrix is needed. It runs the suites one test at a time. To run one suite against one server:
 
 ```sh
 LAZYVIEW_TEST_DSNS=mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest cargo test --test lifecycle -- --test-threads=1
 ```
 
-The `LAZYVIEW_TEST_*` hooks described here exist only in a dev-profile build: a shipped binary
-(no `debug_assertions`) honours none of them — a hook set there is ignored, once, with a debug
-line naming what was ignored (`src/config.rs`).
+The `LAZYVIEW_TEST_*` hooks described here are development and test-harness controls, not part of
+the published 0.2.0 user-configuration contract. They exist only in a dev-profile build: a shipped
+binary (no `debug_assertions`) honours none of them — a hook set there is ignored, once, with a debug
+line naming what was ignored (`src/config.rs:464-491`). PostgreSQL as a source remains development-only;
+a `postgres://` source DSN is refused in a normal build, while PostgreSQL targets are supported. The
+engine-setting registry is [Test-only settings](configuration.md#test-only-settings); the suite-level
+controls below are harness inputs as well.
 
-* Without `LAZYVIEW_TEST_DSNS`, every scenario passes with a printed note.
+* Without `LAZYVIEW_TEST_DSNS`, scenarios that need a server print a skip note and pass unless the
+  CI/require-multi rules below make that skip a failure.
 * Multi-server scenarios need two or three servers in `LAZYVIEW_TEST_DSNS` (every listed server
   is the source once, the next ones in the list are its targets):
 
@@ -221,6 +230,11 @@ line naming what was ignored (`src/config.rs`).
   run must not count, so nothing in that proof waits on a clock. Each of the `LAZYVIEW_TEST_CATCHUP_*`
   hooks fires once, on the first catch-up of the view its marker names ([`CatchupHooks`](../src/engine/catchup.rs)): they stand for the shapes of one run, and a hook that fired again on
   the rebuild a failed catch-up earns would leave the view in a loop that never serves.
+* `LAZYVIEW_TEST_FENCE_PARK` is a test-only switch: with any non-empty value, the first
+  connection-class GTID fence failure parks before its error is handled; the harness releases it
+  after healing the source. The value is not compared with a view name
+  (`src/config.rs:1193-1196`, `src/engine/fence.rs:763-769`,
+  `tests/common/engine.rs:151-163`).
 * `LAZYVIEW_TEST_GLOBAL_SQL_MODE=1` enables the regression test that changes the servers' GLOBAL
   `sql_mode` (`tests/regressions.rs`, ANSI quotes); same rule: no other suite on the same servers
   at the same time.
@@ -280,15 +294,17 @@ line naming what was ignored (`src/config.rs`).
    `cargo test --lib`) holds the strictest offline check,
    `ri_renamer_round_trips_the_suites_statements`: every `.rs` under `tests/` and `tests/common/`
    is a **statement corpus** it reads off disk at run time, and every string literal that starts
-   like SQL and parses is a statement the renamer must round-trip. A literal that *uses* a name
-   registers it (`Scan::referenced` hands every table and column reference to `Names::assign` in
-   `src/analyzer/rename.rs`), across four seeds, every file, in file-name order. Two consequences,
+   like SQL and parses in its suite's SQL family is a statement the renamer must round-trip.
+   PostgreSQL suites also try the MySQL family for cross-family fixtures, so those statements are
+   checked rather than skipped. A literal that *uses* a name registers it (`Scan::referenced` hands
+   every table and column reference to `Names::assign` in `src/analyzer/rename.rs`), across four
+   seeds, every file, in file-name order. Two consequences,
    to know before a red lands on someone else: a literal that must not enter the corpus is written
    as a `format!` template — the check refuses any literal containing `{` (`tests/pgsrc_transport.rs`
    uses this for its `pg_stat_ssl` query) — and a column named with a word a server also spells as
    a built-in function (`version`, `user`, …) collides with a statement that *calls* that function
    elsewhere in the corpus: the renamer never renames a function's name — correctly, it is not a
-   name (`name_idents`, `src/analyzer/rename.rs`) — so the check that demands every identifier
+   name (`name_idents_in`, `src/analyzer/rename.rs`) — so the check that demands every identifier
    report a correct renaming reports the problem in whichever file the call happens to be written
    (the shard-D red of PR #673 was exactly this). The statements that made #667, #668 and #673 red
    are pinned in `SERVER_OWN_STATEMENTS` in `tests/rename_invariance.rs`, and the check asserts
@@ -331,24 +347,37 @@ line naming what was ignored (`src/config.rs`).
   a successful run by default); `LAZYVIEW_TEST_SKIP_SETUP=1` leaves the test schema untouched by
   the harness's setup step, for tests that drive the two runs themselves.
 * `LAZYVIEW_TEST_PG_DSNS=<label>=<postgres://…>,...` (for example
-  `pg17=postgres://lv:lv@127.0.0.1:35433/lvtest`) names the PostgreSQL servers the target
-  scenarios use — never `LAZYVIEW_TEST_DSNS`, which is the source list. Without it the pg legs
-  print a skip note; `LAZYVIEW_TEST_REQUIRE_PG=1` turns the missing server into a failure (CI
-  sets it). `docker-compose.test.yml` carries the services `pg17` (35433), `pg18` (35434) and
-  `pg19` (35437) that CI wires here, plus `pg17-tls` (35443), the grid's one TLS-enabled
-  PostgreSQL service. The
-  `pg14`/`pg15`/`pg16` rows and their ports (35431/35432/35436) went with the target floor of
-  2026-12-06 and stay unassigned, so nothing that remembers them can dial a server that is not
-  what it expects.
+  `pg17=postgres://lv:lv@127.0.0.1:35433/lvtest`) names PostgreSQL endpoints for target scenarios;
+  the shared target helper reads only this list. `LAZYVIEW_TEST_SOURCE_PG_DSNS` is the dedicated
+  PostgreSQL-source list for `common::pgsrc` suites and takes precedence over the `LAZYVIEW_TEST_PG_DSNS`
+  fallback there. These PostgreSQL lists are distinct from `LAZYVIEW_TEST_DSNS`, the MySQL-family
+  source list. Without the
+  applicable list the pg legs print a skip note; `LAZYVIEW_TEST_REQUIRE_PG=1` turns the missing server
+  into a failure (CI sets it). `docker-compose.test.yml` carries the services `pg17` (35433), `pg18`
+  (35434) and `pg19` (35437) that CI wires here, plus `pg17-tls` (35443), the grid's one TLS-enabled
+  PostgreSQL service. The `pg14`/`pg15`/`pg16` rows and their ports (35431/35432/35436) went with the
+  target floor of 2026-12-06 and stay unassigned, so nothing that remembers them can dial a server
+  that is not what it expects.
 * `LAZYVIEW_TEST_PG_HA_PRIMARY_DSN` and `LAZYVIEW_TEST_PG_HA_STANDBY_DSN` name the two sides of a
   PostgreSQL HA pair: the `pg-ha` trio of [Local test servers](#local-test-servers), whose
-  `scripts/pg-ha-pair.sh up`/`reset` print exactly these two assignments on their last lines.
-  `LAZYVIEW_TEST_REQUIRE_PG_HA=1` turns "no pair published" from a printed SKIP into a failure, so the
-  one suite that needs a pair cannot be left green by a skip — `pgsrc_failover` below.
+  `scripts/pg-ha-pair.sh up`/`reset` print those assignments and the primary container when available.
+  `LAZYVIEW_TEST_PG_HA_PRIMARY_CONTAINER` names the primary container for the metadata-failover leg
+  that pauses its physical walsender. `LAZYVIEW_TEST_REQUIRE_PG_HA=1` turns "no pair published" from
+  a printed SKIP into a failure, so a suite that needs a pair cannot be left green by a skip — the
+  failover suites below.
 * `LAZYVIEW_TEST_BINLOG_DSN`, `LAZYVIEW_TEST_QUERY_DSN` and `LAZYVIEW_TEST_META_DSN` (each also as
   the usual `_HOST`/`_PORT`/`_USER`/`_PASSWORD`/`_TLS` set): per-role source endpoints — the
   binlog dump, the reads and the metadata connection each go to a server of their own when set
   (unset: `LAZYVIEW_DSN`, nothing extra opened). The network tests cut one link alone with them.
+* `LAZYVIEW_TEST_FAILOVER_DSNS` is the comma-separated `label=dsn` list of promotion and member-switch
+  endpoints for `tests/failover_source.rs`; `LAZYVIEW_TEST_READ_DSNS` is the corresponding read-endpoint
+  list for `tests/read_endpoint.rs`, in the same order as `LAZYVIEW_TEST_DSNS`. These are test-only
+  topology lists, not the production `LAZYVIEW_READ_DSN` setting.
+* `LAZYVIEW_TEST_PG_EXCLUSIVE=<flavor>=<container>,...` is the PostgreSQL-target counterpart of
+  `LAZYVIEW_TEST_EXCLUSIVE`: it names containers that the exclusive suite may restart or purge.
+* `LAZYVIEW_TEST_REPO_DIR` overrides the checkout used by prebuilt test binaries for source and log
+  paths; `LAZYVIEW_TEST_TMPDIR` overrides the temporary directory used by test harnesses (including
+  secret tests and coverage's engine-profile collection).
 
 Suites in `tests/`: `bench_throughput` (steady-state throughput per view shape and flavor, the
 real binary as its own process; see below), `binlog_stream`, `brutal` (randomized correctness with
@@ -358,11 +387,11 @@ same section), `cte`, `ddl`, `efficiency`, `exclusive`, `generated_facts`
 (row-image facts of VIRTUAL/STORED generated columns), `harness_selftest`, `health`, `indexes`
 (user-declared secondary indexes and generated columns on view tables), `lifecycle`, `migration`,
 `otel_off_free` (otel being off-and-free, proved from outside the crate), `pgsrc_failover` (PostgreSQL as
-a source across a REAL promotion, and the only SUITE that needs a pair — the `pg-ha` trio of
-[Local test servers](#local-test-servers), which `scripts/pg-ha-pair.sh` brings up. It holds two tests
-now, and each promotes for real on a trio of its own: a standby is promotable once per reset, so both of
-its CI legs start with `scripts/pg-ha-pair.sh reset` rather than share a bring-up, and neither can pass
-on a topology the other already promoted. A
+a source across a REAL promotion, and a reader suite that needs a pair — the `pg-ha` trio of
+[Local test servers](#local-test-servers), which `scripts/pg-ha-pair.sh` brings up. It holds three tests,
+and each promotes for real on a trio of its own: a standby is promotable once per reset, so each of its
+three CI legs starts with `scripts/pg-ha-pair.sh reset` rather than share a bring-up, and none can pass
+on a topology another already promoted. A
 `pg_create_logical_replication_slot(…, failover => true)` slot is created on the primary and read back
 from `pg_replication_slots`, so the leg cannot pass on a mistyped fifth argument, and the standby is then
 promoted FOR REAL with `pg_promote`. The claim is the gap: rows written in two batches, one consumed on
@@ -400,8 +429,9 @@ pair into a failure. CI runs that test — `pgsrc_failover_failover_slot_resumes
 per major `pg17`–`pg19` in `integration-pgsrc`'s leg "failover
 promotion (pg17 + pg18 + pg19, blocking)" (`scripts/pgsrc-legs.d/23-failover-promote.sh`), which owns its
 servers: the trio is in no job's `SERVICES`, so the leg brings the pair up through
-`scripts/pg-ha-pair.sh reset` and exports the DSNs that come back — which is also what keeps six containers
-off every pull request that does not touch the PostgreSQL source. It starts no engine.
+`scripts/pg-ha-pair.sh reset` and exports the assignments that come back — which is also what keeps six containers
+off every pull request that does not touch the PostgreSQL source. That first leg starts no engine;
+the separate `pgsrc_failover_engine` entry below does.
 The suite's second test, `pgsrc_failover_the_resume_gate_judges_both_sides_of_a_real_fork`, is the
 reader's two connect-time gates judged across ONE real fork, and it reads **data back, not only a
 verdict** — which is the gap the `pgsrc_resume` verdict leg could not close, since that truth table was
@@ -420,8 +450,22 @@ same pair; `integration-pgsrc` runs it by name per major in a leg of its own, "f
 (pg17 + pg18 + pg19, blocking)" (`scripts/pgsrc-legs.d/23d-failover-resume-gate.sh`, its own
 `PGSRC_LEG=failover-resume-gate`, no new compose service — the `pg-ha` profile above), with
 `LAZYVIEW_TEST_REQUIRE_PG_HA=1` and `LAZYVIEW_TEST_STRICT=pgsrc_` so a missing pair is red and a skip is
-red. Nothing in a running engine calls the guard yet (#57 still owes the wiring), so what these legs
-prove is the gate, not a recovery an operator sees.), `pgsrc_ha` (the H2
+red. These reader legs prove the gate, not a recovery an operator sees. The third reader test,
+`pgsrc_failover_a_standby_is_waited_for_and_an_unpersisted_copy_stops`, covers the in-recovery wait
+and the refused unpersisted copy; CI runs it in "failover standby admit"
+(`scripts/pgsrc-legs.d/23e-failover-standby-admit.sh`), with the same fresh-pair requirements.),
+`pgsrc_failover_engine` (the development-only running-engine half: three tests cover a branch stop
+surviving restart, following a promotion without restart, and restarting across a promotion. Every
+stream connect logs the failover readiness verdict in the development source path
+(`src/engine/stream.rs:854-869`, `src/pgsrc/ha.rs:695-710`); CI runs the tests in "failover engine
+branch stop", "failover engine follow" and "failover engine restart"
+(`scripts/pgsrc-legs.d/23f-failover-engine-branch-stop.sh`, `scripts/pgsrc-legs.d/23g-failover-engine-follow.sh`,
+`scripts/pgsrc-legs.d/23h-failover-engine-restart.sh`), each with a fresh pair, `LAZYVIEW_TEST_REQUIRE_PG_HA=1` and the
+MySQL metadata server.), `pgsrc_failover_meta` (the development-only engine failover with lazyview's
+own tables on the PostgreSQL source: one test proves that the slot ack waits for the stream to read
+the status save back and that the restarted engine is admitted after promotion. It needs the pair and
+`LAZYVIEW_TEST_PG_HA_PRIMARY_CONTAINER`; CI runs it in "failover with lazyview's tables on the source"
+(`scripts/pgsrc-legs.d/23g-meta-on-source-failover.sh`), which resets the pair.), `pgsrc_ha` (the H2
 failover-readiness verdict of #57: `pgsrc::ha::readiness` against a live primary; its live leg is
 one test, because the fixture writes the cluster-wide `synchronized_standby_slots` and a sibling
 test on the shared server would be racing it for that GUC. The case plays the operator: a slot
@@ -506,8 +550,8 @@ guard verdict code leg (offline, blocking)" (`scripts/pgsrc-legs.d/23b-resume-ve
 module's sixteen lib tests, no server) — the only job that runs them, since a group cell has no
 PostgreSQL source to open a replication session on: `scripts/ci-cells.sh`'s `pgsrc` leg routes that,
 its map rows for the suite being this file's `PGSRC_LEGS` and `PGSRC_PATHS` lines, which rule 7 of
-its self-test pins. Nothing in a running engine calls the guard yet (#57 still owes the wiring), so
-what these two legs prove is the guard, not a recovery an operator sees), `pgsrc_slot` (the S2c slot lifecycle on an
+its self-test pins. These two legs prove the reader guard; the separate `pgsrc_failover_engine`
+entry above covers the running engine), `pgsrc_slot` (the S2c slot lifecycle on an
 ordinary session: the slot of one `LAZYVIEW_INSTANCE_ID` — `slot_name` — is created by
 `pg_create_logical_replication_slot` with `failover => true`, read back from `pg_replication_slots`
 and dropped, with `drop` idempotent; its second test makes the same failover assertion about the
@@ -555,7 +599,7 @@ verdict depends on how many significant digits the WAL happened to reach — whi
 first showed, red on pg19 and green on pg17 and pg18, that green being luck of the position rather
 than any property of those majors, until the comparison went through the parse),
 `pgsrc_source_select` (the S3b build read of a PostgreSQL source
-(#57): six of its seven cases take one view definition through the real pipeline —
+(#57): six of its eight cases take one view definition through the real pipeline —
 `parse_definition` / `referenced_tables` / `plan` over a catalog the test reads from `pg_catalog`
 (`pg_attribute`, `format_type`, `pg_index`) — render the plan with `ViewPlan::select_sql`, hidden
 `_lv_u<i>` unit and join lineage columns included. The first-build path calls
@@ -577,10 +621,13 @@ quotes, so its label keeps its case while every unquoted name — a column's or 
 wrote — is folded by the server). The separate seventh case refuses a plan whose item is written
 without `AS` in that unlabeled live proof, naming the item, and shows the server rejecting the plan's
 own text outright (the backtick quoting of its hidden unit column), which is why the read is a
-`Result` and not a text that quietly falls back. The session carries the GUCs of
+`Result` and not a text that quietly falls back. The eighth case,
+`pgsrc_source_select_runs_every_statement_kind`, prepares and executes every statement kind produced
+by the production sample templates and checks refresh, chunk/unit, lineage, partial and cascade reads
+against server oracles. The session carries the GUCs of
 `target::postgres::session_setup` (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
 `extra_float_digits=1`) and asserts them back, because those are the text forms the read's values
-are. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs all seven by name in `integration-pgsrc`'s leg
+are. Needs `LAZYVIEW_TEST_PG_DSNS`; CI runs all eight by name in `integration-pgsrc`'s leg
 "build read of a PostgreSQL source (pg17 + pg18 + pg19, blocking)"
 (`scripts/pgsrc-legs.d/16-build-read.sh`) — the only job that runs them,
 since a group cell has no PostgreSQL source to run a plan read against: `scripts/ci-cells.sh`'s
@@ -604,10 +651,17 @@ for a DSN that asks, plaintext for one without `sslmode`, the host-name and `ver
 two against `mysql84-tls`, read on `Ssl_cipher` (TLS for `require_ssl=true`, and the refusal of the
 same DSN with every TLS parameter stripped — the control that makes a cipher evidence about the
 parameter, not about a driver default); gated on `LAZYVIEW_TEST_PG_TLS_DSN`/`LAZYVIEW_TEST_PG_TLS_CA`
-and `LAZYVIEW_TEST_MYSQL_TLS_DSN`, and CI runs all six in `integration-pg`'s "harness TLS leg" step
-and no cell ever runs the binary — `scripts/ci-cells.sh` routes its legs to that one step), `types`,
+and `LAZYVIEW_TEST_MYSQL_TLS_DSN`. `LAZYVIEW_TEST_REQUIRE_PG`, `LAZYVIEW_TEST_REQUIRE_PG_TLS` or
+`LAZYVIEW_TEST_REQUIRE_PG_TLS_HARNESS=1` makes a missing PostgreSQL TLS pair a failure; the latter two
+also gate the MySQL TLS DSN. CI sets `LAZYVIEW_TEST_REQUIRE_PG_TLS=1` and runs all six in
+`integration-pg`'s "harness TLS leg" step, and no cell ever runs the binary — `scripts/ci-cells.sh`
+routes its legs to that one step), `types`,
 `upsert`,
-`values`, `view_stats`, `visibility`, `xa`.
+`values`, `view_stats`, `visibility`, `xa`. The other integration binaries in `tests/` are
+`failover_source`, `interface_contract`, `json_table`, `leftover`, `meta_own_ddl`, `pgsrc_build`,
+`pgsrc_ddl_check`, `pgsrc_engine_stream`, `pgsrc_fence`, `pgsrc_flags`,
+`pgsrc_harness`, `pgsrc_items`, `pgsrc_meta_ddl`, `pgsrc_meta_twin`, `pgsrc_preflight`, `pgsrc_stream`,
+`public_surface`, `read_endpoint` and `virtual_image_map`.
 
 The catch-up cases of `tests/regressions/catchup.rs` (the `regressions` binary) hold the rules of the
 apply that runs off the binlog loop (`src/engine/catchup.rs`; see
@@ -655,13 +709,13 @@ with their oracle by the server (one `COUNT(*)` plus a checksum over the wire, s
 holds a view). Five shapes, all over the neutral tables `entities`, `items`, `links`, one per
 engine run because the engine's counters are process-global: `simple` (filter and projection of one
 table), `join`, `aggregate` (`GROUP BY` plus a global aggregate), `cascade` (a chained view fed by
-FK cascade deletes) and `setop` (`UNION ALL`, a full-mode view, so its rate is the whole-refresh
-cadence's). An incremental shape may refresh but may not raise `full_rebuilds`. Knobs, all
-optional and all printed in the run header:
+FK cascade deletes) and `setop` (`UNION ALL` with independent incremental branches). Every shape is
+incremental: a refresh is allowed, but `full_rebuilds` may not rise (`tests/common/benchwork.rs:30-35`).
+Knobs, all optional and all printed in the run header:
 `LAZYVIEW_TEST_BENCH_ROWS` (row budget per window, default 6000), `LAZYVIEW_TEST_BENCH_REPS` (5
 windows per shape, the medians are printed), `LAZYVIEW_TEST_BENCH_WRITERS` (2 concurrent writer
-connections), `LAZYVIEW_TEST_BENCH_SHAPES` (comma list filter), `LAZYVIEW_TEST_BENCH_FULL_MS` (the
-engine's `LAZYVIEW_FULL_REFRESH_MS`, to measure the cadence-bound rate),
+connections), `LAZYVIEW_TEST_BENCH_SHAPES` (comma list filter), `LAZYVIEW_TEST_BENCH_FULL_MS` (sets
+the engine's `LAZYVIEW_FULL_REFRESH_MS`, default `0`),
 `LAZYVIEW_TEST_BENCH_MIN_WINDOW_S` (5: the shortest window that counts), `LAZYVIEW_TEST_BENCH_PIN`
 (a `taskset` cpu list the run pins), `LAZYVIEW_TEST_BENCH_JSON=<file>` (write the measured windows
 as JSON). The PostgreSQL-target leg needs `LAZYVIEW_TEST_PG_DSNS` and prints a visible `SKIP`
@@ -716,14 +770,15 @@ without a container never run it. `LAZYVIEW_TEST_TOXI_HOST` names the host the c
 back to when it is reachable under another name (default `host.docker.internal`), and
 `LAZYVIEW_TEST_TOXI_UPSTREAM` / `LAZYVIEW_TEST_TOXI_PG_UPSTREAM` point a proxy's upstream at a
 server outside the compose network — the tarball mode of `scripts/test-servers.sh`, e.g.
-`host.docker.internal:33084`. The faults arm one upstream per cell, so a CI chaos cell starts one
-server plus the daemon. CI runs the suite wherever the map routes the chaos binary: on every
-blocking flavor (unit `chaos`) for `tests/chaos.rs` itself and the version-sensitive replication
-paths (`src/binlog*`, `src/source/*`, `src/fence*`); on the pair `mysql84` and `mariadb1011` (unit
-`chaos2`) for `src/meta.rs` — the saved position, the fourth line of that map block — and for the
-orchestration core (`src/engine/*`, `src/supervisor.rs`, `src/coord.rs`, `src/mem.rs`); and on
-every flavor, the advisory one included, for the comprehensive set (its PostgreSQL target
-scenarios are a separate leg of `pgall`). `scripts/chaos-gate.sh` fails the step on any failure
+`host.docker.internal:33084`. Each proxy arms its own flavor's upstream; a bounded CI chaos cell
+starts all of that cell's servers (at most two flavors) plus the daemon. CI runs the suite wherever
+the map routes the chaos binary: in bounded cells covering every blocking flavor (unit `chaos`) for
+`tests/chaos.rs` itself and the version-sensitive replication paths (`src/binlog*`, `src/source/*`,
+`src/fence*`); in one mixed `mysql84` + `mariadb1011` cell (unit `chaos2`) for `src/meta.rs` and the
+orchestration core (`src/engine/*`, `src/supervisor.rs`, `src/coord.rs`, `src/mem.rs`); and in nine
+bounded comprehensive cells — three MySQL-family, four MariaDB, one advisory and one supervisor-off
+— covering every flavor, the advisory one included (its PostgreSQL target scenarios are a separate
+leg of `pgall`). `scripts/chaos-gate.sh` fails the step on any failure
 `tests/chaos-known-red.txt` does not list (the plain integration shards are gated the same way, on
 `tests/integration-known-red.txt`).
 
@@ -1225,11 +1280,12 @@ each cell's suites from `--binaries`, the other jobs' filters from `--skips`, th
 their ports from `docker-compose.test.yml`, every suite through `scripts/ci-run-binaries.sh`,
 and the known-red verdicts through `scripts/chaos-gate.sh`. Adding a suite to CI adds it to
 coverage with no edit to the workflow — that is the test for "reuse, not a second matrix". The
-default set is `--cells "groups supoff chaos2"`: the MySQL and MariaDB shards A–E with the slow
-tier included (coverage wants every test), the supervisor-off shards A–D, and one chaos cell
-per family plus the supervisor-off leg — the fault paths in `src/` are flavor-independent, the
-same argument that keeps the chaos binary out of the plain shards — plus the PostgreSQL target
-matrix with the `pg17-tls` verify-full leg of #521, the mysql-family-source × `pg17` grid, the
+default set is `--cells "groups supoff chaos2"`: 16 integration cells — the MySQL and MariaDB
+shards A–E with the slow tier included (coverage wants every test), the four supervisor-off shards
+A–D, one mixed `mysql84` + `mariadb1011` chaos cell, and the supervisor-off chaos cell. The fault
+paths in `src/` are flavor-independent, the same argument that keeps the chaos binary out of the
+plain shards — plus the PostgreSQL target matrix with the `pg17-tls` verify-full leg of #521, the
+mysql-family-source × `pg17` grid, the
 `pg17` + `pg18` + `pg19` source job with the S2a-tls walsender-over-TLS leg, the multi-server
 job, and the unit tests — that last one the WHOLE lib binary, through the script's own `ci_run`
 helper, with `--skip scale_check::core_scale`: the nightly's benchmark of the dedup core is 13
@@ -1237,15 +1293,15 @@ minutes of that job and buys no line this report needs, since `nightly.yml`'s `s
 that sweep in release. It is the same skip `ci.yml`'s three debug lib steps carry, and rule 6b of
 `scripts/ci-cells.sh --self-test` reads these `ci_run` lines exactly to refuse losing it. A
 `workflow_dispatch` with `full_matrix` switches to
-`scripts/ci-cells.sh --cells full` — the comprehensive 38 cells: every flavor's own chaos cell
-and the advisory pre-release group. What is left out cannot add a line of `src/`: the soaks
+`scripts/ci-cells.sh --cells full` — 32 integration cells: 23 group cells plus nine bounded chaos
+cells (three MySQL-family, four MariaDB, one advisory and one supervisor-off), with the advisory
+pre-release group included. What is left out cannot add a line of `src/`: the soaks
 (timed, not behavioural), the image/e2e/scan jobs, and the cluster lanes.
 
-Cost, replayed from main run `47672629370` (the same jobs, uninstrumented): 16,970 s of test
-time ≈ 4.7 runner-hours; budget **5–9 runner-hours a night** for the instrumentation's own
-1.3–2× slowdown plus the instrumented build and the report job, and ~9–13 for a `full_matrix`
-dispatch. One push to `main` already costs 9.1 runner-hours over 56 jobs, and this never runs
-beside a pull request.
+The historical cost replay from main run `47672629370` (the same jobs, uninstrumented, before the
+bounded-chaos change) recorded 16,970 s of test time ≈ 4.7 runner-hours and a 9.1-runner-hour push
+over 56 jobs. Those figures are not a current `full_matrix` estimate; a current dispatch cost must
+be measured rather than inferred from the old matrix. The workflow never runs beside a pull request.
 
 Two properties of the number to keep in mind when reading one, both inherited from the local
 method: it is a **lower bound** — crash and chaos tests `SIGKILL` the engine, and a process
@@ -1267,17 +1323,19 @@ step `src/main.rs` reads 0 %.
   `HEALTHCHECK ["/lazyview", "healthcheck"]` (every 30 s). It writes no files.
 * Tags:
   * `edge`: the latest push to `main`.
-  * `sha-<commit>` (7 hex digits): every published build; the newest 20 are kept.
-  * Releases (`vX.Y.Z` git tags): `X.Y.Z`, `X.Y`, `X` (not for `0.x`) and `latest`. Pre-release
-    tags (`v1.2.0-rc.1`) publish only `1.2.0-rc.1` (plus `sha-<commit>`). `latest` does not exist
-    before the first release. Release and `edge` images are never deleted.
+  * `sha-<commit>` (7 hex digits): every published build; commit images are retained for 90 days.
+  * Releases (`vX.Y.Z` git tags): `X.Y.Z` and `X.Y` (including `0.2`), `X` for non-0.x releases,
+    and `latest`. Pre-release tags (`v1.2.0-rc.1`) publish only `1.2.0-rc.1` (plus `sha-<commit>`).
+    Release, `edge` and `latest` images are never deleted.
+  * The published release is v0.2.0 (2026-12-27). Use `0.2.0` or a release digest for a released
+    build; `edge` means only the latest build of `main`.
 * Pushed images carry BuildKit provenance (`mode=max`) and SBOM attestations, and a signed GitHub
-  build-provenance attestation:
+  build-provenance attestation (substitute `edge` only when the latest `main` build is intended):
 
   ```sh
-  docker buildx imagetools inspect ghcr.io/kirmorozov/lazyview:edge --format '{{json .SBOM}}'
-  docker buildx imagetools inspect ghcr.io/kirmorozov/lazyview:edge --format '{{json .Provenance}}'
-  gh attestation verify oci://ghcr.io/kirmorozov/lazyview:edge --owner kirmorozov
+  docker buildx imagetools inspect ghcr.io/kirmorozov/lazyview:0.2.0 --format '{{json .SBOM}}'
+  docker buildx imagetools inspect ghcr.io/kirmorozov/lazyview:0.2.0 --format '{{json .Provenance}}'
+  gh attestation verify oci://ghcr.io/kirmorozov/lazyview:0.2.0 --owner kirmorozov
   ```
 
 ## Building the image
@@ -1292,7 +1350,7 @@ step `src/main.rs` reads 0 %.
   current builder uses the `docker` driver, the Makefile creates and uses one named
   `lazyview-multiarch`. `BUILDER=<name>` selects another builder. With plain buildx, run
   `docker buildx create --use --driver docker-container` once.
-* `make docker` adds no attestations; add them with
+* The Makefile does not explicitly request provenance or SBOM attestations; add them with
   `DOCKER_FLAGS='--provenance=mode=max --sbom=true'`.
 * `make docker-smoke [IMAGE=...]` checks a loaded image: `--version`, exit code `2` without
   configuration, user and entrypoint, healthcheck, no shell. CI runs the same target.
@@ -1301,6 +1359,12 @@ step `src/main.rs` reads 0 %.
 * Plain `docker buildx build .` works too. The build stages cross-compile on the build platform
   with cargo-zigbuild (no QEMU). BuildKit cache mounts keep the crate downloads, and a separate
   layer keeps the compiled dependencies.
+
+CI's `image smoke + end-to-end` job uses `scripts/ci-image-build.sh` to build one OCI archive per
+architecture with max provenance and SBOM, loads each archive into Docker for the smoke tests, and
+uploads the `image-archives` artifact. The image-scan job scans the downloaded archive, and
+`publish-image.yml` uses `scripts/ci-image-publish.sh` to push those archived bytes and assemble the
+multi-arch index rather than rebuilding a different image.
 
 ## CI and publishing
 
@@ -1319,19 +1383,23 @@ Workflows in `.github/workflows/`:
   or `tests/` path with no rule, a test no job runs, a leg whose filter matches nothing, one of
   the routes rule 7 pins, or a pull-request step that would pay for the nightly's benchmark of the
   dedup core (rule 6b, under `src/scale_check.rs` below).
-  * a **draft pull request** runs the `base` jobs and nothing that needs a server or a container:
-    `lint`, `helm`, `build-tests`, `unit tests` (from that artifact), `golden plans`, `deny` and
-    `features` — minutes, which is what makes pushing work in progress cheap. Marking the PR ready
-    (`ready_for_review`, one of `ci.yml`'s pull-request types) is what starts the heavy set.
+  * a **draft pull request** runs the `base` jobs and nothing that needs a server or a container
+    (a prose-only draft is narrower, as below): `lint (fmt + clippy)`, `helm chart (lint + render)`,
+    `build test binaries`, `unit tests` (from that artifact), `golden plans`,
+    `supply-chain (cargo-deny: advisories + licenses)`, `library shape (--no-default-features)` and
+    the two `optional features` jobs — minutes, which is what makes pushing work in progress cheap.
+    Marking the PR ready (`ready_for_review`, one of `ci.yml`'s pull-request types) is what starts
+    the heavy set.
     `ci.yml` is the only workflow that **runs checks** on a pull request: the other two that
     trigger on `pull_request` are `ci-full-label.yml` and `ci-selected-label.yml`, both only for
     `types: [labeled]` — each has one job that dispatches `ci.yml` for its own label and is
     skipped for any other, so neither runs checks of its own (see the `ci:full` and
     `ci:selected` bullets below).
   * a **ready pull request** runs `base` plus the checks its changed paths select:
-    `src/engine/*` the latest-LTS cells with the slow tier, the supervisor-off cells, a chaos
-    pair on `mysql84` and `mariadb1011`, the four blocking cluster lanes, the bounded soak and the
-    PostgreSQL target; `tests/chaos.rs` the chaos binary on every blocking flavor; `src/dedup/*`
+    `src/engine/*` the latest-LTS cells with the slow tier, the supervisor-off cells, one mixed
+    chaos2 cell on `mysql84` and `mariadb1011`, the four blocking cluster lanes, the bounded soak and
+    the PostgreSQL target; `tests/chaos.rs` the chaos binary in bounded cells covering every blocking
+    flavor; `src/dedup/*`
     and `src/intset.rs` the latest-LTS cells of every family with the slow tier, which rule 7 of
     the self-test pins. The map is the list, and
     `scripts/ci-cells.sh --explain BASE HEAD` shows it, per path, for a diff. `scope` reads the
@@ -1349,8 +1417,8 @@ Workflows in `.github/workflows/`:
     `src/scale_check.rs` is the exception at the other end: a `cfg(test)`-only report of the lib test
     binary that no cell reads, so it routes to `base` alone and its leg in `scripts/ci-cells.sh` is
     `none` — the `none` leg is what tells the self-test that the run which has that test is the
-    nightly. The three debug steps that take the WHOLE lib binary — `unit tests`, `features` and
-    `nodefault` (the `--no-default-features` shape of the one package) — each filter it out with
+    nightly. The three debug steps that take the WHOLE lib binary — `unit tests`, the `optional
+    features` jobs and `library shape (--no-default-features)` — each filter it out with
     `--skip scale_check::core_scale`: one debug run of the sweep is 823 s of an 841 s lib run
     (measured 2026-12-14) and the wall column it prints there means nothing. Rule 6b of the
     self-test (#791) is what keeps those skips in place. Over the same `invocations()` record rules
@@ -1372,7 +1440,8 @@ Workflows in `.github/workflows/`:
     workflow-level `paths` filter, so `unit tests` reports on every pull request (a required check
     that never reports blocks the merge forever).
   * the **`golden plans`** job generates the MySQL and PostgreSQL plan dumps at run time and compares
-    plans at the pull request's merge base with `origin/main` and at the PR head. Identical plans
+    them at the PR head and at the pull request merge ref's first parent (the main tree the head
+    binary was built on); a `workflow_dispatch` keeps its merge-base comparison. Identical plans
     pass; moved plans report the diff count and first 40 lines per family in the job summary and fail
     unless the PR carries `plans-change`. A push to `main` generates and caches the pushed commit's
     plans for later pull requests instead of comparing them. The corpus and dumps are generated,
@@ -1429,10 +1498,12 @@ Workflows in `.github/workflows/`:
     failing; the diff count and first 40 lines per family stay in the job summary. Adding it starts
     workflow runs of `ci-full-label.yml` and `ci-selected-label.yml`, but both `dispatch` jobs are
     skipped for `plans-change` because their conditions require `ci:full` or `ci:selected`; it does
-    not start a `ci.yml` run. A later `pull_request` run reads the label from its event payload.
+    not start a `ci.yml` run. A later `pull_request` run reads the PR's current labels through the
+    GitHub API, falling back to the event payload if that lookup cannot decide, so a re-run sees a
+    label added after the original event.
   * a **push to `main` or a `v*` tag** gets the COMPREHENSIVE set (`full`): every supported
-    flavor with the slow tier included, the chaos binary on every flavor (one cell each), the
-    multi-server job, every PostgreSQL grid, the bounded soak and the image — but not the
+    flavor with the slow tier included, the chaos binary in bounded cells covering every flavor,
+    the multi-server job, every PostgreSQL grid, the bounded soak and the image — but not the
     30-minute smoke, which the nightly runs on main. Concurrency is per workflow and ref: the
     next push to a pull request's branch cancels its in-flight run, a run of `main` is never
     cancelled — one goes, at most one waits, and a newer merge replaces the waiting run.
@@ -1506,7 +1577,7 @@ Workflows in `.github/workflows/`:
     route, so editing the map cannot silently un-run the leg); and a step in `integration-pg` that
     runs the test BY NAME with `LAZYVIEW_TEST_REQUIRE_PG=1` and `LAZYVIEW_TEST_STRICT=<prefix>`,
     tees into `$LV_TEST_LOGS` and greps its own log, so neither a missing `... ok` nor a printed
-    `SKIP` can leave the step green. `build-tests` runs `scripts/ci-cells.sh --self-test` on the
+    `SKIP` can leave the step green. `build test binaries` runs `scripts/ci-cells.sh --self-test` on the
     built manifest, so a leg whose filter matches no test, or a test no job selects, breaks the
     build instead of shipping uncovered. Concretely:
     `tests/xa.rs::xa_shed_rows_on_a_postgres_target_are_repaid_by_the_unit_sweep` runs in
@@ -1531,16 +1602,17 @@ Workflows in `.github/workflows/`:
   the lander readies, that run is its own `ci:selected` run on the draft (bullet above). The landing
   pass reads the same names (see [COMMITTING.md](COMMITTING.md)), and `ci ok` stays the one aggregate
   check a branch ruleset requires.
-* The integration matrix builds once (`build-tests`; the unit tests run from the same artifact,
-  so a run compiles the test profile once) and then runs only cells: (server group × binary
+* The integration matrix builds once (`build test binaries`; the unit tests run from the same
+  artifact, so a run compiles the test profile once) and then runs only cells: (server group × binary
   shard), each cell downloading the test binaries, starting its group's servers with one
   `docker compose up` and executing its shard against all of them. `scripts/ci-cells.sh` is the
   one definition of the cells: a pull request runs the cells of its units (`--cells UNIT...`, the
   latest-LTS group's 5 for the `lts` unit alone — and those same 5 in the comprehensive set too
   since #606: lv-super's ruling of 2026-12-06, main and the nightly run the latest-lts tier) and
-  the comprehensive set is 38: 23 group cells (5 + 5 + 5 + 4 + 4 — the latest-LTS group next to
+  the comprehensive set is 32: 23 group cells (5 + 5 + 5 + 4 + 4 — the latest-LTS group next to
   the mysql, mariadb, advisory and `LAZYVIEW_SUPERVISOR=off` legs, the last two with no shard E)
-  plus one chaos cell per flavor (15). Rule 10 of the script's own `--self-test` keeps it that
+  plus nine bounded chaos cells (three MySQL-family, four MariaDB, one advisory and one
+  supervisor-off), with at most two flavors per cell. Rule 10 of the script's own `--self-test` keeps it that
   way: it fails when a comprehensive run stops including the latest-LTS cells, when a pull
   request's paths start running cells they did not before, or when `ci.yml`'s header states a
   count other than what `--cells full` gives.
@@ -1616,7 +1688,7 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   as a TARGET on the baseline source `mysql84`; the `chaos_tgt_pg_` scenarios run here, next to the
   daemon; a run of the `pg` unit alone gets the newest GA major, `pg19`, and `pgall` or a full run
   the whole grid), `integration-pg-multi` (every MySQL-family source against the baseline target
-  `pg17`; the `pgall` unit) and `integration-pgsrc` (PostgreSQL as a SOURCE over the majors its
+  `pg17`; the `pgall` unit) and `integration-pgsrc` (development-only PostgreSQL as a SOURCE over the majors its
   floor keeps, `pg17` + `pg18` + `pg19` — `MIN_SOURCE_MAJOR` in `src/pgsrc/transport.rs`;
   `pg14`–`pg16` are gone from `docker-compose.test.yml` as well: the target floor of 2026-12-06
   left them no target code either), with the
@@ -1625,7 +1697,7 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   lost-slot leg — that one its own file, because it bounds WAL retention for the whole server
   (the `pgsrc_slot` entry above) — the
   `pgsrc_ha` failover-readiness verdict, the `pgsrc_items` item streams, the `pgsrc_preflight`
-  connect probes, the `pgsrc_cursor` cursor
+  connect and table-name planning probes, the `pgsrc_cursor` cursor
   grammar, the `pgsrc_source_select` build read, the `pgsrc_stream` quiet-source leg (the published
   tables idle on a busy server: the keepalive advances the slot, and the ack never runs ahead of the
   save, #801), the `pgsrc_failover` promotion leg (a real `pg_promote` of a streaming standby, on a pair
@@ -1642,6 +1714,12 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   `scripts/pgsrc-legs.d/` — so the job has ONE test step, `run: scripts/ci-pgsrc-legs.sh`, the
   generic runner (the bullet below); each per-major leg run
   on all three pins with the test's own name grepped out of its log so a skip cannot be green.
+  The failover set also includes `scripts/pgsrc-legs.d/23e-failover-standby-admit.sh` for the third
+  reader test, `scripts/pgsrc-legs.d/23f-failover-engine-branch-stop.sh`,
+  `scripts/pgsrc-legs.d/23g-failover-engine-follow.sh` and
+  `scripts/pgsrc-legs.d/23h-failover-engine-restart.sh` for the three engine tests, and
+  `scripts/pgsrc-legs.d/23g-meta-on-source-failover.sh` for the metadata-on-source test. Each resets
+  its own pair and is pinned in `scripts/ci-pgsrc-legs.sh`'s `PGSRC_LEGS_PINNED`.
   The target floor has a step of its own in `integration-pg` — "target floor (a pre-17 PostgreSQL
   target is refused at connect)", a `lib` leg
   (`target::postgres::connect::tests::the_target_floor_refuses_16_and_accepts_17`) that boots no
@@ -1718,22 +1796,24 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   position, the lock, the fence, the config, and the compose test stack and `ci.yml` themselves,
   whose steps these lanes are the proof of); a push runs all of them unconditionally, so a filter
   never hides a red lane from main.
-* The supply chain gates images and releases and is never advisory: `deny` runs cargo-deny
-  (RustSec advisories plus a licence allow-list) over the whole `Cargo.lock`, the optional-feature
-  trees included, where each known exception is a line in `deny.toml` with a written reason;
-  `scan-image` runs Trivy over the built runtime image (`--severity HIGH,CRITICAL
-  --ignore-unfixed --exit-code 1`: what a rebuild can remove). Both tools are pinned to an exact
-  version and sha256, never a floating tag. `features` builds and unit-tests the optional cargo
-  features (`roaring`, `aws-secrets`), so no part of the lockfile ships untested, and `lint`
-  clippy-checks both features over all targets (`-D warnings`).
-* `ci-ok` is the ONE aggregate check a branch ruleset requires: it reports on every pull request
+* The supply chain gates images and releases and is never advisory: the `supply-chain` job (`deny`
+  id) runs cargo-deny (RustSec advisories plus a licence allow-list) over the whole `Cargo.lock`, the
+  optional-feature trees included, where each known exception is a line in `deny.toml` with a written
+  reason; `image scan (trivy)` runs Trivy over the downloaded OCI archive of the built runtime image
+  (`--severity HIGH,CRITICAL --ignore-unfixed --exit-code 1`: what a rebuild can remove). Both tools
+  are pinned to an exact version and sha256, never a floating tag. The two `optional features` jobs
+  build and unit-test the optional cargo features (`roaring`, `aws-secrets`), so no part of the
+  lockfile ships untested, and `lint (fmt + clippy)` clippy-checks both features over all targets
+  (`-D warnings`).
+* `ci ok` (job id `ci-ok`) is the ONE aggregate check a branch ruleset requires: it reports on every pull request
   — prose-only, draft, path-selected, `ci:full`, `ci:selected`, **or a run covered by a green run
   of the same head sha** — and reads the results of every job a PR can run, the four blocking
   cluster lanes included:
   a lane left out of its list could report a failure nobody has to act on, which is what "blocking"
   must not mean. It is an allowlist: only `success` and `skipped` pass (skipped = not in this run's
-  scope), and `scope`, `lint` and `unit tests` must have SUCCEEDED — except on a covered run, where
-  `scope` is the only gate that ran and `lint` and `unit tests` are skipped by the cover, their proof
+  scope), and `run scope`, `lint (fmt + clippy)` and `unit tests` must have SUCCEEDED — except on a
+  covered run, where `run scope` is the only gate that ran and `lint (fmt + clippy)` and `unit tests`
+  are skipped by the cover, their proof
   being the covering run `ci ok` names in its summary with its id, tier and URL. Advisory legs are
   `continue-on-error` and already report success. The bounded `soak-pr` is in its list and the
   30-minute smoke is not: since #327 `soak-smoke` is a job of `soak.yml`, so `ci ok` judges only what
@@ -1789,34 +1869,37 @@ of the "integration tests (shard …)" step of [`.github/workflows/ci.yml`](../.
   `nightly.yml`'s own jobs green, no `soak.yml` job at all, and no failed step in the log. Rule 11
   of `scripts/ci-cells.sh --self-test` pins the coercion, so tidying it back to the bare input
   fails the map instead of reopening the issue.
-* `helm` runs `helm lint --strict` and the render checks of `scripts/helm-render-check.sh`
-  offline (the chart is the Kubernetes deployment path of record), `e2e` the image smoke and the
-  end-to-end run.
+* `helm chart (lint + render)` runs `helm lint --strict` and the render checks of
+  `scripts/helm-render-check.sh` offline (the chart is the Kubernetes deployment path of record);
+  `image smoke + end-to-end` builds, loads, smokes and runs the per-architecture images.
 * The managed-database test stacks live under `deploy/cloud-test/` (the weekly managed matrix,
   owner-side infrastructure — no workflow of a pull request or a push runs it). `aws/` is a CDK
   app: private, encrypted RDS instances of the MySQL, MariaDB and PostgreSQL families, the
   Multi-AZ and Aurora variants, the engine parameter groups and the Secrets Manager secret, on a
   VPC whose Fargate task runs the suites — the databases keep no public endpoint, which is the
   surface this matrix exists to measure the absence of. `gcp/` is Terraform (`.terraform-version`
-  pinned): Cloud SQL for the MySQL lines and for every supported PostgreSQL major, each of them
-  both a target and a WAL-decoded source, with the settings lazyview requires carried as Cloud SQL
-  database flags, and a promotable standby in a second zone for the failover lane. The AWS
-  PostgreSQL rows and their leg source, the contract the runner image's entrypoint owes, and what
-  a run costs: [the weekly managed-database matrix](#the-weekly-managed-database-matrix).
+  pinned): Cloud SQL for the MySQL lines and the PostgreSQL rows currently defined in
+  `deploy/cloud-test/gcp/postgres.tf` (`pg-15` through `pg-18` in this owner-side matrix), each as a
+  target and, only in development/test runs, a WAL-decoded source. Those rows do not redefine main's
+  supported target floor (`pg17`–`pg19`), and a normal 0.2.0 build refuses a PostgreSQL source DSN.
+  The source settings are carried as Cloud SQL database flags, with a promotable standby in a second
+  zone for the failover lane. The AWS PostgreSQL rows and their leg source, the contract the runner
+  image's entrypoint owes, and what a run costs: [the weekly managed-database matrix](#the-weekly-managed-database-matrix).
 * Every image is built and tested before it is pushed: `--version`, exit code `2` without
   configuration, user `65532`, no shell and the healthcheck, on both architectures (arm64 under
   QEMU). An end-to-end run of `docker-compose.example.yml` against MySQL 8.4 (amd64) follows.
-* `publish-image.yml` is called by `ci.yml`. Pushes to `main` publish `edge` once lint, unit and
-  end-to-end tests pass (the integration jobs run alongside, not required). `v*` tags publish a
-  release, which additionally needs the integration matrix (`scripts/ci-cells.sh --cells full` is
-  its one definition, the same set a `v*` push's `scope` gives the run; a cell blocks the release
-  unless its `advisory` flag is set, which makes it
+* `publish-image.yml` is called by `ci.yml`; it uses the OCI archives from `image smoke + end-to-end`
+  and the metadata passed by that job, pushes those archived bytes and creates the multi-arch index.
+  Pushes to `main` publish `edge` once lint, unit and end-to-end tests pass (the integration jobs run
+  alongside, not required). `v*` tags publish a release, which additionally needs the integration
+  matrix (`scripts/ci-cells.sh --cells full` is its one definition, the same set a `v*` push's `scope`
+  gives the run; a cell blocks the release unless its `advisory` flag is set, which makes it
   `continue-on-error` — today the four `mariadb132-pre` group cells and that group's chaos cell),
-  `integration-multi` and the supply-chain gate (`deny` +
-  `scan-image` + `features`). Pull requests never get registry credentials and never push.
-* `ghcr-cleanup.yml` deletes untagged images and `sha-*` images beyond the newest 20. It runs
-  after each publish, daily, and on demand (dry run by default). It never touches the platform and
-  attestation manifests of kept multi-arch images.
+  `integration-multi` and the supply-chain gate (`supply-chain` + `image scan (trivy)` +
+  `optional features`). Pull requests never get registry credentials and never push.
+* `ghcr-cleanup.yml` deletes untagged images older than one hour and `sha-*` images older than 90
+  days. It runs after each publish, daily, and on demand (dry run by default). Release, `edge` and
+  `latest` tags are protected, as are the platform and attestation manifests of kept multi-arch images.
 * Dependabot (`.github/dependabot.yml`) proposes weekly updates for GitHub Actions, crates and the
   base images.
 
@@ -1839,9 +1922,14 @@ nothing in the repository bills by itself. `cdk synth` looks nothing up in an ac
 is composed and reviewed offline:
 
 ```bash
-cdk synth -c targets=rds-pg-17 -c expiry=2026-12-16T09:00:00Z -c run-id=1234 \
+cdk synth -c targets=rds-pg-17 -c expiry=2027-01-31T09:00:00Z -c run-id=1234 \
           -c runner-image=<account>.dkr.ecr.<region>.amazonaws.com/<repo>:<tag>
 ```
+
+Use a future ISO-8601 expiry; `assertValidExpiry` refuses a past instant (`lib/tags.ts:45-53`). The
+managed stacks also contain development-only PostgreSQL-source legs. Those are not a released
+feature: use a dev-profile test build with `LAZYVIEW_TEST_PG_SOURCE=1`; a published binary refuses
+the source DSN. The row sets are owner-side infrastructure, not the main support matrix.
 
 **A PostgreSQL row is a target, and a target needs something to read from.** lazyview reads a
 MySQL-family binlog and writes PostgreSQL, so the unit of a run is a *leg*: one MySQL-family
@@ -1850,9 +1938,9 @@ rows therefore also deploys `POSTGRES_LEG_SOURCE` (`rds-mysql-84`, `bin/app.ts`)
 build CI drives the PostgreSQL-target suites from (MySQL 8.4.13), the same class, the same
 parameter-group family as the standalone row of that name, so a leg and a row cannot drift apart.
 A run that already names a MySQL-family row adds nothing and pays nothing extra. The three rules
-that follow are asserted by `npm test` in `deploy/cloud-test/aws`: a composition of PostgreSQL
-rows with nothing to read from is refused (`assertRunShape` — such a row would bill for hours
-while every leg skipped); the two halves are one run (one VPC, one subnet group, one database
+that follow are asserted by `npm test` in `deploy/cloud-test/aws`: the app adds `POSTGRES_LEG_SOURCE`
+for a PostgreSQL-only run, and `assertRunShape` refuses a composition that still has no MySQL-family
+source (such a row would bill for hours while every leg skipped); the two halves are one run (one VPC, one subnet group, one database
 security group, one artifact bucket, one task, and the task opens 3306 and 5432 — 3306 because
 the source is a database too); and a row that is not deployed has no rule about it: `MATRIX_ROWS`
 names exactly the databases this run created, in row order, so an entrypoint cannot test a host
@@ -1880,13 +1968,16 @@ image, so the contract is written down here: compose `LAZYVIEW_TEST_DSNS` (the M
 servers the suites read) and `LAZYVIEW_TEST_PG_DSNS` (the PostgreSQL targets they write) as
 comma-separated `flavor=dsn` lists from the `MATRIX_ROW_*` facts, filling each password from
 `MATRIX_CREDENTIAL_<ID>` (the template deliberately stops short of that — a DSN with a password
-in it would be a credential in plain environment); create the unprivileged suite account on every
+in it would be a credential in plain environment). For a development-only PostgreSQL-source leg,
+also compose `LAZYVIEW_TEST_SOURCE_PG_DSNS` (or its `LAZYVIEW_TEST_PG_DSNS` fallback), set
+`LAZYVIEW_TEST_PG_SOURCE=1` in a dev-profile test build, and use `LAZYVIEW_TEST_STRICT=pgsrc_`;
+never enable that hook in the published binary. Create the unprivileged suite account on every
 database of the run, as the master, over TLS, with a password generated inside the task and never
 written to environment — on MySQL-family rows the accounts and grants of
 `docker/initdb/01-lazyview.sql` (`lv` for the harness, `lvdoc` for the engine — replication
 rights on the server, data rights on `lvt_%` only), on PostgreSQL rows `CREATE ROLE lvdoc LOGIN
-CREATEDB …`, since a
-managed PostgreSQL has no SUPER and the harness creates and drops each test's `lvt_*` database
+CREATEDB …`, with `REPLICATION` as well for development-only source rows, since a managed
+PostgreSQL has no SUPER and the harness creates and drops each test's `lvt_*` database
 itself (`DROP DATABASE … WITH (FORCE)`) — and export `LAZYVIEW_TEST_ENGINE_USER=lvdoc:<password>`;
 call `CALL mysql.rds_set_configuration('binlog retention hours', 24)` once on each MySQL-family
 source (it is a server-administration procedure, not engine state, so no parameter group can
@@ -1903,7 +1994,7 @@ unverified PostgreSQL target connection at all (`sslmode=verify-ca` is refused, 
 `src/target/postgres/connect.rs`), and the harness proving all of this is `tests/tls_harness.rs`
 ([Tests](#tests)). Export what turns a missing server from a SKIP into a failure
 (`LAZYVIEW_TEST_REQUIRE_PG=1` when the run has a PostgreSQL target, `LAZYVIEW_TEST_REQUIRE_MULTI=1`,
-`LAZYVIEW_TEST_STRICT=targets_pg_,idx_`), keep the `PG-LEG` proof the CI leg keeps
+`LAZYVIEW_TEST_STRICT=targets_pg_,idx_`, plus `pgsrc_` for development source legs), keep the `PG-LEG` proof the CI leg keeps
 (`tests/indexes.rs` prints one `PG-LEG <test> <flavor>: ran on <host>` line per executed
 PostgreSQL leg, and zero of them is a failure, not a green run), and upload what the suites
 produced under `s3://<MATRIX_ARTIFACT_BUCKET>/artifacts/<MATRIX_RUN_ID>/`.
