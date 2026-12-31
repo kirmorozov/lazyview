@@ -618,7 +618,7 @@ pub(super) struct Fed {
 impl Fed {
     /// Moves a refresh's sets into one to share: no copy, and the size from the lengths of the sets.
     ///
-    /// Cost (guard R3), `src/engine/lag.rs:620`: `units_bytes` reads the whole-unit set in O(1)
+    /// Cost (guard R3), `src/engine/lag.rs:626`: `units_bytes` reads the whole-unit set in O(1)
     /// and makes one pass over at most `P = partial.len()` plan partial sets (`src/engine/flush.rs:37`).
     /// It does not walk pending keys, and this happens once when the refresh is moved, not per target.
     fn moved(units: &mut UnitSet, partial: &mut Vec<UnitSet>) -> Arc<Fed> {
@@ -723,7 +723,7 @@ fn copy_units(
 /// and its re-fed marks alike. An entry copies them into its own sets where those are read
 /// ([`Lag::settle`]), so the caller counts them before this call (the view's statistics do).
 ///
-/// Cost (guard R3), per refresh: `units_carried` (`src/engine/lag.rs:741`) checks the whole-unit set
+/// Cost (guard R3), per refresh: `units_carried` (`src/engine/lag.rs:747`) checks the whole-unit set
 /// and at most `P = r.partial.len()` plan partial sets, stopping at the first non-empty one; when
 /// anything is carried, [`Fed::moved`] makes one `units_bytes` pass over those same `P` sets
 /// (`src/engine/flush.rs:37`). Neither walk visits pending keys. Then per target it did not write
@@ -913,7 +913,7 @@ pub(super) fn owe_excluded_target(
 /// one target, or the lag retry that reports it down), never per binlog event and never per
 /// refresh: one lookup and one insert in `lag` (keyed by the view's targets), the O(1) plan and
 /// layout checks of [`crate::engine::sweep::whole_read_reason`], and `ViewDirty::has_unresolved`
-/// (`src/engine/lag.rs:931`). That reads the maintained key and pending totals instead of walking
+/// (`src/engine/lag.rs:937`). That reads the maintained key and pending totals instead of walking
 /// the plan-sized `images`/`derive` vectors or the `marks`, `holds`, `name_pending` sets: release
 /// work is O(1), with UNION branches included and debug-only invariant recounts. No key of the
 /// buffer is read or copied; what is allocated is the target's name and the floor's copy,
@@ -2150,7 +2150,7 @@ fn route_kept_overflow(
 /// measured without starting a retry. The buffer remains in the live version: a healthy target
 /// still has to receive it in the next refresh.
 ///
-/// Cost (guard R3), `src/engine/lag.rs:1996`: one pass over at most `B = behind.len()` behind
+/// Cost (guard R3), `src/engine/lag.rs:2164`: one pass over at most `B = behind.len()` behind
 /// flags, cloning only the due names. `pending_count` is one maintained subtree total, so the
 /// whole/partial unit check is O(1) in release (the debug invariant may recount pending keys), not
 /// a walk of `partial`; `B` is bounded by the view's behind/target list, never by pending keys.
@@ -2189,7 +2189,7 @@ fn seed_due_targets(l: &mut Version, now: Instant, boundary: &Position) {
 /// foldhash set, so each of the `L = lag.len()` lag entries needs one expected-O(1) membership
 /// lookup instead of scanning all `S = only.len()` names.
 ///
-/// Cost (guard R3), `src/engine/lag.rs:2035`: expected O(S) to build the borrowed set plus O(L)
+/// Cost (guard R3), `src/engine/lag.rs:2203`: expected O(S) to build the borrowed set plus O(L)
 /// lag-entry visits; the `behind` and `asked` BTreeMap probes are O(log T), where T is the view's
 /// target list. There is no O(L × S) nested walk and no pending-key collection is visited. The set
 /// is built once per filtered due pass and borrows the names, so it adds no per-name allocation.
@@ -2698,11 +2698,11 @@ impl Engine {
         // reader never saw, a change no trace could follow): a flag never invents a whole-view debt
         // the engine cannot name — where it knows the units, it feeds units (ruling 2026-11-22).
         // Whatever of it is `all` is caught up by the streamed build below, never by a refresh
-        // ([`Self::lag_build`], guard R1). Cost (guard R3), `src/engine/lag.rs:2554`: the seed walks
+        // ([`Self::lag_build`], guard R1). Cost (guard R3), `src/engine/lag.rs:2714`: the seed walks
         // at most the due behind flags; its cached shape checks are O(1) in release. The due walk
         // then visits `L = lag.len()` entries and, for a filtered pass, builds one borrowed foldhash
         // set of `S = only.len()` names before expected-O(1) lookups (`due_target_names`,
-        // `src/engine/lag.rs:2035`). Thus the filtered claim is O(S + L), apart from logarithmic
+        // `src/engine/lag.rs:2203`). Thus the filtered claim is O(S + L), apart from logarithmic
         // target-map probes, never O(L × S); no key is read or cloned by the seed. The hand-off moves
         // the buffer's sets into one Arc<Fed> once and takes an Arc reference per target; copying is
         // deferred to the target's claim.

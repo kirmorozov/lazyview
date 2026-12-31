@@ -1128,7 +1128,7 @@ impl Engine {
         // buffer beside it. Turning every such refresh into a lag entry sent a HEALTHY target out
         // of the flush path and into a claim-read-write-fold round trip per view per target per
         // flush, which is how the direct target of `chaos_tgt_blackhole_during_flush` spent the
-        // 90 s its oracle allows on mysql80. Cost (guard R3), `src/engine/refresh.rs:1137`: one
+        // 90 s its oracle allows on mysql80. Cost (guard R3), `src/engine/refresh.rs:1140`: one
         // `units_carried` check visits at most `P = r.partial.len()` plan partial sets and stops at
         // the first non-empty one, never the pending keys; the following pass is over the refresh's
         // `lagging` target list (L), with one entry feed per excluded target that carries units.
