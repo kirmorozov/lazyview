@@ -1455,6 +1455,15 @@ jobs:
         # through the same script (scripts/chaos-gate.sh --self-test) so the gate cannot regress to
         # hiding a red again. No cargo, no servers: it is the gate checking its own eyes.
         run: scripts/chaos-gate.sh --self-test
+      - name: golden-plans compare self-test
+        # The `golden plans` job judges plan CONTENT over ONE corpus (#1086: a cached base dump of an
+        # earlier head's corpus, 627 definitions, was diffed against the head's 632, and the shifted
+        # file:line labels read as "the plans moved"). The fixtures pin each verdict of
+        # scripts/golden-plans.sh compare and key on synthetic dumps: identical and pure relabels
+        # pass, a moved plan line is red under relabels too (green only with `plans-change`), two
+        # dumps of different corpora are never compared (label or not), and the cache key moves
+        # with the definitions and the catalog but not with the labels. No cargo, no servers.
+        run: scripts/golden-plans.sh --self-test
       - name: compose gate self-tests (#489)
         # The two scripts every server job of this workflow runs before its first test step:
         # scripts/ci-compose-pull.sh (the images, with ONE bounded retry) and
@@ -1817,18 +1826,25 @@ jobs:
     # (src/analyzer/tests/golden_plans.rs) — at the base tree and at this head, and
     # diffs the two printings: same plans green; different plans RED with the first lines and the
     # count in the job summary, unless the PR carries the `plans-change` label (owner: a planned
-    # change is a reviewed diff, and the label is how the author says so). Both sides render the
-    # HEAD's corpus: the corpus is extracted by scripts/extract-golden-corpus.py into the job's
-    # own output dir (gp/corpus/), never committed; the base side is the base's planner over the
-    # head's corpus, so the diff is pure planner drift. A push to main compares with NOTHING
+    # change is a reviewed diff, and the label is how the author says so). On a pull request the
+    # head is the run's MERGE REF (github.sha), the commit `build-tests` built the head binary
+    # from, and the base is its first parent: the corpus, the command overlaid on the base and the
+    # cache key all come from that one checkout (#1110: a PR head older than a change to the
+    # command rendered the base with the old command and the head with the new one). Both sides
+    # render the HEAD's corpus: the corpus is extracted by scripts/extract-golden-corpus.py into
+    # the job's own output dir (gp/corpus/), never committed; the base side is the base's planner
+    # over the head's corpus, so the diff is pure planner drift. A push to main compares with NOTHING
     # (the choice, since a push has no base to compare with): the pushed commit IS the base the
     # next PR compares against, so the push generates its plans and writes them to the plans
     # cache. Caching (owner 2026-12-20: "ci can keep caching"): the base's generated plans live
-    # in actions/cache under `golden-plans-<base sha>-<hash of the generator>`
-    # (gp/tool/scripts/golden-plans.sh key), so a pull request normally generates ONLY its own side — the
-    # head's binary is this run's `test-bins` artifact and the base's plans are a cache hit, no
-    # compile in the job at all; a cache miss builds the base tree's lib test binary, the one
-    # compile this job may ever do. The head-side generation prints its seconds per family (the
+    # in actions/cache under `golden-plans-<base sha>-<hash of the generator and the corpus>`
+    # (scripts/golden-plans.sh key; the corpus part is the definitions and the catalog, not
+    # the file:line labels), so a pull request that renders its base's corpus generates ONLY its
+    # own side — the head's binary is this run's `test-bins` artifact and the base's plans are a
+    # cache hit, no compile in the job at all; a cache miss (also: a PR that adds or edits a
+    # definition or a suite table) builds the base tree's lib test binary, the one compile this
+    # job may ever do. The comparison judges plan content: a pure relabel (a line shift above a
+    # definition) is reported and passes, and two dumps of different corpora are never compared. The head-side generation prints its seconds per family (the
     # owner asked for the cost to be measurable: it goes to the job log and the summary). Locally,
     # scripts/golden-plans-local-diff.sh does the same against origin/main before a push.
     name: golden plans
@@ -1841,10 +1857,6 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
-    # The script is loaded from gp/tool (the workflow commit), while its code-tree arguments stay
-    # rooted at the PR head checkout. This matters for PRs whose head predates #874.
-    env:
-      GOLDEN_PLANS_TREE: ${{ github.workspace }}
     # The hit path is minutes (one artifact download + four dump runs). The 40-min bound is the
     # miss path: one cargo test --lib build (rust-cache warm ~5-10 min, cold ~15-20). It is a
     # hang guard, not an expected time.
@@ -1857,21 +1869,15 @@ jobs:
         if: needs.scope.outputs.code == 'true'
         with:
           persist-credentials: false
-          # the PR's own head (not the merge ref): the head side must be the PR's code. Full
-          # history for a pull request / dispatch run: a pull request base is the merge ref's
-          # FIRST PARENT (fetched below), while a dispatch keeps its merge base; a push needs neither.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
-      - name: checkout the workflow's golden-plans tooling
-        # The code checkout above can be older than #874 and have none of these scripts. Load the
-        # tools from this workflow's own commit (the PR merge ref on pull_request), not from HEAD.
-        if: needs.scope.outputs.code == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          path: gp/tool
+          # github.sha: on a pull request the MERGE REF, the very commit `build-tests` built the
+          # head binary from (#1110). NOT the PR's own head: a head older than a change on main to
+          # the command (golden_plans.rs) or the tooling would put its old command on the base side
+          # and in the cache key while the head binary carries main's. This checkout is also the
+          # workflow's own commit, so the scripts below are this run's tooling. Full history for a
+          # pull request / dispatch run: a pull request base is the merge ref's FIRST PARENT, while
+          # a dispatch keeps its merge base; a push needs neither.
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
       - name: extract the corpus
         # The corpus is GENERATED OUTPUT, never committed (owner 2026-12-20). The extractor
         # scans the suites' own sources (VIEW_CORPUS plus every static case(...)/ViewSpec::new
@@ -1882,7 +1888,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p gp/corpus
-          gp/tool/scripts/golden-plans.sh extract . gp/corpus
+          scripts/golden-plans.sh extract . gp/corpus
       - name: the plans-cache key
         if: needs.scope.outputs.code == 'true'
         id: keys
@@ -1893,16 +1899,18 @@ jobs:
           if [ "$EVENT" = push ]; then
             base=$GITHUB_SHA   # a push has no base to compare (job header): it CACHES its own plans
           elif [ "$EVENT" = pull_request ]; then
-            # The head binary was built from this run's pull_request MERGE REF. Fetch that exact
-            # commit and use its FIRST PARENT: the main tree the head binary was built on top of,
+            # The checkout IS this run's pull_request MERGE REF, the commit the head binary was
+            # built from: its FIRST PARENT is the main tree the head binary was built on top of,
             # not the PR head's older merge-base with main.
-            git fetch --no-tags origin "$GITHUB_SHA"
             base=$(git rev-parse "$GITHUB_SHA^1")
           else
             # Keep the existing workflow_dispatch behaviour.
             base=$(git merge-base origin/main HEAD)
           fi
-          key=$(gp/tool/scripts/golden-plans.sh key "$base")
+          # the key names the corpus fingerprint too (golden-plans.sh key): a cached base dump
+          # rendered over another corpus (an earlier head of this PR, or main's corpus when this PR
+          # adds a definition) is never paired with this head's dump
+          key=$(scripts/golden-plans.sh key "$base" gp/corpus)
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "base commit \`$base\`, plans-cache key \`$key\`" >> "$GITHUB_STEP_SUMMARY"
@@ -1968,9 +1976,9 @@ jobs:
             echo "::warning::the base's tree does not build the head's command: the planner internals moved, and with them what the command can compile against — no comparison is possible"
             echo "- the base tree does not build the command (planner internals drifted): no comparison possible; the \`plans-change\` label was taken as saying this is planned" >> "$GITHUB_STEP_SUMMARY"
           }
-          gp/tool/scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
+          scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
             || { [ "$PLANS_CHANGE" = 1 ] || exit 1; drift; exit 0; }
-          if ! exe=$(gp/tool/scripts/golden-plans.sh build gp/build-tree); then
+          if ! exe=$(scripts/golden-plans.sh build gp/build-tree); then
             # cargo's own error is already in the log (build writes it to build.err and the ::error::
             # line). Without the label this is red: a command that does not compile against the base
             # is exactly the drift an unlabelled PR must not carry.
@@ -1979,8 +1987,8 @@ jobs:
             exit 0
           fi
           chmod +x "$exe"
-          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
-            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
+          { scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
+            scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: get the test binaries (built once by build-tests)
         # #448/#532: bounded below the job timeout, with ONE retry below.
@@ -2009,8 +2017,8 @@ jobs:
           exe=$(awk -F'\t' '$1 == "lib" { print $2 }' ci-bins/ci-manifest.tsv)
           { [ -n "$exe" ] && [ -x "$exe" ]; } \
             || { echo "::error::no lib test binary in ci-bins/ci-manifest.tsv (suite 'lib')" >&2; exit 1; }
-          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
-            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
+          { scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
+            scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: same plans at the base and at the head
         # The check. A push to main never lands here (job header: nothing to compare); a
@@ -2045,7 +2053,7 @@ jobs:
           fi
           export PLANS_CHANGE
           echo "PLANS_CHANGE=$PLANS_CHANGE (from $PLANS_CHANGE_SOURCE)" | tee -a "$GITHUB_STEP_SUMMARY"
-          gp/tool/scripts/golden-plans.sh compare gp/base gp/head
+          scripts/golden-plans.sh compare gp/base gp/head
       - name: cache the generated base plans (miss)
         # Only re-runs of THIS PR read a pull-request-scoped entry — which is exactly the point:
         # a retry after an unrelated failure does not pay for the base build twice.
@@ -5288,9 +5296,10 @@ jobs:
           grep -q "^test result: ok\. 1 passed" "$LV_TEST_LOGS/soak-pause.log" \
             || { echo "::error::soak_source_pause did not run and pass"; exit 1; }
       - name: soak XA writer legs (#575)
-        # The five XA writer tests of #575 (the retried collision, the collision under an id a live
-        # session still holds, the mid-XA crash, the writer-start sweep, and the privilege contract
-        # that provisions it) run NOWHERE else in CI: the two steps above filter to
+        # The six XA writer tests of #575 (the retried collision, the collision under an id a live
+        # session still holds, the mid-XA crash, the writer-start sweep, the privilege contract
+        # that provisions it, and #1079's sweep-race gate
+        # `soak_xa_sweep_cannot_roll_back_a_live_branch`) run NOWHERE else in CI: the two steps above filter to
         # soak_smoke_30m and soak_source_pause, and no other job runs the soak binary. That is how
         # the issue came back once already. This step is also where the XA privilege contract is
         # pinned on the real server: the sweep and the probe both read what `XA RECOVER` answers
@@ -5299,7 +5308,7 @@ jobs:
         # leg says so instead of claiming a gate), and
         # LAZYVIEW_TEST_STRICT=soak_xa_ (#407) refuses a skipped leg outright — so an account that
         # loses what its grant carried is a red check here, never a green SKIP line.
-        # The five take seconds (no soak window: crafted branches, one KILL, one sweep).
+        # The six take seconds (no soak window: crafted branches, one KILL, one sweep).
         if: ${{ !cancelled() && steps.servers-up.outcome == 'success' }}
         timeout-minutes: 10
         env:
@@ -5312,8 +5321,8 @@ jobs:
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_xa_ 2>&1 | tee "$LV_TEST_LOGS/soak-xa.log"
-          grep -q "^test result: ok\. 5 passed" "$LV_TEST_LOGS/soak-xa.log" \
-            || { echo "::error::the #575 XA writer legs did not run and pass (5 tests expected)"; exit 1; }
+          grep -q "^test result: ok\. 6 passed" "$LV_TEST_LOGS/soak-xa.log" \
+            || { echo "::error::the #575 XA writer legs did not run and pass (6 tests expected)"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

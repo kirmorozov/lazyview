@@ -748,7 +748,7 @@ fn merge_picks(b: &mut Block, picks: &[usize]) -> Result<Vec<Block>> {
                     .table()
                     .and_then(|t| t.row_key().map(|k| t.columns[k[0]].name.clone()))
                     .unwrap();
-                null_without_row(qcol(&t.alias, &qident(&pk)), o.expr.clone())
+                null_without_row(inner.family, qcol(&t.alias, &qident(&pk)), o.expr.clone())
             } else {
                 o.expr.clone()
             };
@@ -1566,7 +1566,11 @@ fn scalar(
     let value = if reads_inner && null_propagating(&value, sb.family) {
         value
     } else {
-        null_without_row(qcol(&alias, &qident(&info.columns[key[0]].name)), value)
+        null_without_row(
+            sb.family,
+            qcol(&alias, &qident(&info.columns[key[0]].name)),
+            value,
+        )
     };
     let on = and_all(conds.into_iter().map(localize).collect());
     let name = ObjectName(vec![

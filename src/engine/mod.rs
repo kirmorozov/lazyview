@@ -52,6 +52,8 @@ mod read;
 mod reconcile;
 mod refresh;
 mod routes;
+#[doc(hidden)]
+pub mod samples;
 mod slots;
 mod source_session;
 mod startup;
@@ -840,6 +842,9 @@ struct RouteT {
     slot: usize,
     next: bool,
     kind: RouteKind,
+    /// The table is one a kept hop answer of this version depends on
+    /// ([`crate::lookback::hop_chain_tables`]): its row events make those answers stale.
+    hops: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -2857,6 +2857,10 @@ mod tests {
             match c {
                 UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
                 UnitChunk::Keys(v) => v.clone(),
+                UnitChunk::SharedKeys(v) => v
+                    .iter()
+                    .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                    .collect(),
                 UnitChunk::Partial(..) => unreachable!("no partial keys here"),
                 UnitChunk::Branch(..) => unreachable!("no branch chunks here"),
             }

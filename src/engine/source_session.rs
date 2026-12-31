@@ -319,6 +319,23 @@ impl SourceConnection {
         .await
     }
 
+    /// Streams one source statement's rows to `on_row`, rather than collecting the result set.
+    pub(super) async fn exec_source_rows<F>(
+        &mut self,
+        sql: String,
+        params: Vec<Value>,
+        fresh: bool,
+        on_row: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Row),
+    {
+        self.mysql("source statement", async move |c| {
+            mv::exec_source_rows(c, sql, params, fresh, on_row).await
+        })
+        .await
+    }
+
     pub(super) async fn vanished(
         &mut self,
         plan: &ViewPlan,
