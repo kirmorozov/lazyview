@@ -533,23 +533,6 @@ impl Conn {
         }
     }
 
-    /// Checks the ownership marker on the same connection immediately before a destructive DDL.
-    /// An absent table is harmless (`DROP ... IF EXISTS`); an existing table is droppable only
-    /// when its marker is the one lazyview wrote for this view and definition.
-    pub(crate) async fn ensure_owned(
-        &mut self,
-        schema: &str,
-        name: &str,
-        marker: &str,
-    ) -> Result<()> {
-        if self.table_kind(schema, name).await?.is_some()
-            && self.table_marker(schema, name).await?.as_deref() != Some(marker)
-        {
-            return Err(foreign_table_error(schema, name));
-        }
-        Ok(())
-    }
-
     /// Adds the ownership marker to a pre-marker table after lazyview's metadata and layout have
     /// identified it as its own. This is the upgrade path for tables made by an older build.
     pub(crate) async fn mark_table(
@@ -573,10 +556,9 @@ impl Conn {
         marker: &str,
         metrics: &Metrics,
     ) -> Result<()> {
-        self.ensure_owned(schema, name, marker).await?;
         match self {
-            Conn::Mysql(c) => mysql::drop_table(c, schema, name, metrics).await,
-            Conn::Postgres(c) => c.drop_table(schema, name).await,
+            Conn::Mysql(c) => mysql::drop_table(c, schema, name, marker, metrics).await,
+            Conn::Postgres(c) => c.drop_table(schema, name, marker).await,
         }
     }
 

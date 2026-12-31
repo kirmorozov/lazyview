@@ -1006,10 +1006,13 @@ pub(crate) async fn drop_table(
     conn: &mut Conn,
     schema: &str,
     name: &str,
+    marker: &str,
     metrics: &crate::metrics::Metrics,
 ) -> Result<()> {
-    // DROP TABLE IF EXISTS is a repeat (R4.2).
+    // DROP TABLE IF EXISTS is a repeat (R4.2). The marker check is inside the retry as well:
+    // a retry must not turn an earlier ownership answer into permission for a replacement table.
     let sql = format!("DROP TABLE IF EXISTS {}.{}", q(schema), q(name));
+    let (schema_t, name_t, marker_t) = (schema.to_string(), name.to_string(), marker.to_string());
     crate::supervisor::retrying_mut(
         metrics,
         "dropping a table",
@@ -1017,7 +1020,9 @@ pub(crate) async fn drop_table(
         conn,
         |conn| {
             let sql = sql.clone();
+            let (schema_t, name_t, marker_t) = (schema_t.clone(), name_t.clone(), marker_t.clone());
             Box::pin(async move {
+                ensure_owned(conn, &schema_t, &name_t, &marker_t).await?;
                 conn.query_drop(sql).await?;
                 Ok(())
             })

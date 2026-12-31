@@ -2489,7 +2489,8 @@ impl PgConn {
     /// `DROP TABLE IF EXISTS` (the analogue of `crate::target::mysql::drop_table`). Reached
     /// through `target::Conn::drop_table` (a shadow left by an interrupted build, the table of a
     /// retargeted view, M-02).
-    pub(crate) async fn drop_table(&self, schema: &str, name: &str) -> Result<()> {
+    pub(crate) async fn drop_table(&self, schema: &str, name: &str, marker: &str) -> Result<()> {
+        self.ensure_owned(schema, name, marker).await?;
         self.client
             .execute(
                 &format!(
@@ -5460,9 +5461,9 @@ mod live {
             let plain_after = c.table_columns(&s, "aud_plain").await.unwrap();
             let no_row_index = c.has_row_index(&s, "aud_plain", &layout).await.unwrap();
             // Teardown, then assert.
-            c.drop_table(&s, "aud_m").await.unwrap();
+            c.drop_table(&s, "aud_m", &marker).await.unwrap();
             let dropped = c.table_kind(&s, "aud_m").await.unwrap();
-            c.drop_table(&s, "aud_m").await.unwrap(); // idempotent (`IF EXISTS`)
+            c.drop_table(&s, "aud_m", &marker).await.unwrap(); // idempotent (`IF EXISTS`)
             drop(c);
             db.cleanup().await;
             let f = &server.flavor;

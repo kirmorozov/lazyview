@@ -268,6 +268,11 @@ impl Engine {
                         || state
                             .get(&key)
                             .is_some_and(|r| r.managed && r.state == "ready"));
+                let legacy_side = self.owned.contains_key(&key)
+                    && (routine
+                        || state
+                            .get(&key)
+                            .is_some_and(|r| r.managed && r.definition_id == def_id));
                 BuildSpec {
                     target: t.clone(),
                     // #278: what this target still wants; a declaration recorded failed on it is
@@ -290,6 +295,7 @@ impl Engine {
                             .unwrap_or(false),
                     check_table: !(self.owned.contains_key(&key) || live_has),
                     legacy,
+                    legacy_side,
                     naming: self.decl_naming(t.as_str(), &name),
                     // What the engine built here from a declaration: the read that decides what the
                     // operator made by hand must not count its own indexes as the operator's.
@@ -2831,6 +2837,23 @@ pub(super) async fn prepare_target(
                     && !ours(c.table_marker(ts, &side).await?)
                 {
                     bail!("refusing to build `{name}`: table `{ts}`.`{side}` on target {t} exists and was not created by lazyview for this view");
+                }
+            }
+        } else {
+            for side in [target::shadow_name(name), target::old_name(name)] {
+                if c.table_kind(ts, &side).await?.is_some()
+                    && !own_table_for_build(
+                        &mut c,
+                        spec.kind,
+                        ts,
+                        &side,
+                        &spec.marker,
+                        layout,
+                        spec.legacy_side,
+                    )
+                    .await?
+                {
+                    return Err(crate::target::foreign_table_error(ts, &side));
                 }
             }
         }
