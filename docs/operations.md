@@ -14,6 +14,8 @@ accounts and their `GRANT`s: [server setup](server-setup.md#advanced-setup-recom
 | setup and migration | `lazyview setup` | creates and migrates lazyview's own tables (`_lazyview` in the definitions schema — `LAZYVIEW_DEFINITIONS_DATABASE`, or the service's own schema (`LAZYVIEW_DATABASE`) when unset — and `_lazyview_state`, `_lazyview_status`, `_lazyview_fence` in the service's own schema), validates every enabled definition and logs its mode and plan; exits `0` when all is ready, `1` when a definition is invalid. Idempotent, and safe to run twice at once or again after a run that was killed: an `ADD` another setup run already made converges, and a run that converged re-checks the whole schema with the operations run's own pre-flight before it says ready. It builds no view tables and never moves the saved binlog position | setup (DDL on lazyview's own tables, and on the definitions table) |
 | operations | `lazyview` (or `lazyview run`) | streams the binlog and maintains the views. It issues no DDL on lazyview's own tables except one `CREATE TABLE IF NOT EXISTS` of the commit fence, which it sends itself when the server orders commits and that table is absent (`probe`, [`src/fence.rs`](../src/fence.rs)); everything else it checks through `information_schema` with `SELECT` rights only, and a missing table or column is a startup error (exit `2`) naming the fix — run `lazyview setup` with the setup account. Because that CREATE runs only while the table is absent, an account without `CREATE` works once the table exists | consumption (no DDL on lazyview's own tables beyond that one fence `CREATE`) |
 
+The commit-fence probe also heals a dropped fence, and layout checks use temporary `_lv_probe_*` views.
+
 View tables are **not** lazyview's own tables: their DDL (build, swap, drop) stays in the
 operations run, as always. `lazyview setup` is also a CI check: an invalid definition is exit `1`.
 It takes the instance lock first, so next to a running instance give it another
@@ -128,6 +130,19 @@ Compose v2.23.1 or newer (inline `configs`).
 ```sh
 docker compose -f docker-compose.example.yml up -d --build --wait
 ```
+
+For an existing database, the setup run can use a DSN directly (run it once at install and once per upgrade):
+
+```sh
+export LAZYVIEW_DSN=mysql://lazyview:change-me@db.example.com:3306/lazyview
+lazyview setup
+docker run --rm -e LAZYVIEW_DSN="$LAZYVIEW_DSN" ghcr.io/kirmorozov/lazyview:0.2.0 setup
+```
+
+The service uses the same connection settings; the Docker command above shows the operations run. To use
+the published image with the bundled Compose file instead of a local build, set
+`LAZYVIEW_IMAGE=ghcr.io/kirmorozov/lazyview:0.2.0` before
+`docker compose -f docker-compose.example.yml pull && docker compose -f docker-compose.example.yml up -d --no-build`.
 
 ## Command line
 

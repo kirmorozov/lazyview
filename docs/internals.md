@@ -1,5 +1,10 @@
 # How it works
 
+**Overview.** lazyview stores a view definition (a `SELECT`) in a table and keeps a real table current from it. It is a
+small Rust service that reads the binlog as a replica, and the table it maintains is an InnoDB table on the
+source or another MySQL-family server, or a plain table in a PostgreSQL schema. Reading a view is a plain
+table read, and lazyview reads source tables with non-locking `SELECT`s.
+
 * **Units.** Each definition is parsed on the source family's profile
   (`analyze::parse_definition_in`) into its source tables, joins, filters and grouping. The ordinary
   source is MySQL; the development PostgreSQL-source path uses its own profile. It gets a *unit*:
