@@ -6,7 +6,8 @@ use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
-    kept_after_no_target_round, lower_since, owe_excluded_target, since_after_round, stale_from,
+    kept_after_no_target_round, lower_since, owe_excluded_target, seed_down_target,
+    since_after_round, stale_from,
 };
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::{self, SweepRound};
@@ -192,6 +193,7 @@ impl Engine {
         self.slots[i].sweep = None;
         self.slots[i].retry_at = None;
         self.slots[i].asked.clear();
+        self.slots[i].sync_down_due();
         self.slots[i].replan_after = false;
         // Suppress routes before any target cleanup can await. The next version was taken above;
         // the halted-live filter in rebuild_routes also covers a late route rebuild.
@@ -295,6 +297,12 @@ impl Engine {
 
     /// The view could not be built or kept on target `t`: state `error` there, retried with
     /// backoff by a partial build while the other targets stay maintained.
+    ///
+    /// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
+    /// `t`, or the lag retry that reports it down), never per binlog event and never per refresh:
+    /// one scan of the live version's `targets` (O(targets of the view), fixed by its definition),
+    /// lookups in the `down` and `lag` maps (keyed by those targets), [`seed_down_target`]'s
+    /// plan-sized checks with no key read or copied, and the state row's write.
     pub(super) async fn target_down(
         &mut self,
         i: usize,
@@ -303,15 +311,46 @@ impl Engine {
         plan: Option<&ViewPlan>,
         e: &anyhow::Error,
     ) {
+        let boundary = self.boundary.to_position();
+        let now = Instant::now();
         let s = &mut self.slots[i];
+        let maintained = s.down.get(t).is_some_and(|d| d.maintained)
+            || s.live
+                .as_ref()
+                .is_some_and(|l| l.targets.iter().any(|x| x == t) || l.lag.contains_key(t));
         let d = s.down.entry(t.to_string()).or_insert(Down {
             failures: 0,
-            retry_at: Instant::now(),
+            retry_at: now,
+            maintained,
         });
+        d.maintained |= maintained;
         d.failures += 1;
         let delay = connect_retry_delay(d.failures);
-        d.retry_at = Instant::now() + delay;
-        let msg = format!("{e:#}");
+        d.retry_at = now + delay;
+        let (failures, retry_at) = (d.failures, d.retry_at);
+
+        // A previously maintained incremental target must not fall through to Rejoin when its
+        // build failed before a Lag entry existed: it gets one, with no copy of the live buffer
+        // (`seed_down_target`, which says how the buffer still reaches it and what it costs).
+        if maintained && plan.is_some_and(|p| p.is_incremental()) {
+            if let Some(l) = s.live.as_mut() {
+                seed_down_target(l, t, failures, retry_at, now, &boundary);
+            }
+        }
+        // The entry's new `retry_at`, and the lag entry the seed may have added.
+        s.sync_down_due();
+        let unknown_lag = s
+            .live
+            .as_ref()
+            .and_then(|l| l.lag.get(t))
+            .is_some_and(|g| g.unknown);
+        let msg = if unknown_lag {
+            format!(
+                "{e:#}; the owed change is not enumerable, so this target waits for a definition/schema change or UPDATE _lazyview SET rebuild = rebuild + 1"
+            )
+        } else {
+            format!("{e:#}")
+        };
         warn!(view = %name, target = %t, "{msg}; retrying in {delay:?}");
         let (id, hash) = (s.def_id, s.hash.clone());
         // A swap that only spent its own bounded wait on the table's metadata lock is transient
@@ -320,7 +359,9 @@ impl Engine {
         // it swaps or gives up for good. `error` tells an operator to act (and the stall alerts
         // key on it), so it stays for the failures that are real. The retry below is what gets
         // this view swapped: the next build, or the re-arm in `finish_next`.
-        let state = if target::is_lock_wait_timeout(e) {
+        let state = if unknown_lag {
+            "error"
+        } else if target::is_lock_wait_timeout(e) {
             "building"
         } else {
             "error"
@@ -342,6 +383,7 @@ impl Engine {
         e: &anyhow::Error,
     ) {
         self.slots[i].down.remove(t);
+        self.slots[i].sync_down_due();
         let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
         let msg = format!("{e:#}");
         self.set_state(name, t, id, &hash, plan, "error", Some(&msg))
@@ -361,18 +403,13 @@ impl Engine {
             if s.next.is_some() || s.waiting.is_some() || self.replan.contains_key(&s.def_id) {
                 continue;
             }
-            let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
+            if s.live.as_ref().is_none_or(|l| l.frozen) {
                 continue;
-            };
+            }
             let due: Vec<String> = s
                 .down
                 .iter()
-                .filter(|(t, d)| {
-                    d.retry_at <= now
-                        && s.targets.contains(t)
-                        && !l.lag.contains_key(t.as_str())
-                        && !s.asked.contains_key(t.as_str())
-                })
+                .filter(|(t, d)| d.retry_at <= now && s.down_retryable(t))
                 .map(|(t, _)| t.clone())
                 .collect();
             for t in due {
@@ -683,6 +720,8 @@ impl Engine {
             // `chaos_tgt_bandwidth_starvation` (witness: `owed=[] behind=[] buffered(all zero)
             // since=binlog.000003:3820537`, the reader 130 KB ahead).
             l.since = since_after_round(&l.dirty, l.since.take());
+            // The entries `owe_excluded_target` added above.
+            s.sync_down_due();
             return None;
         }
         if let Mode::Full(_) = plan.mode {
@@ -744,6 +783,7 @@ impl Engine {
                     l.behind.remove(t.as_str());
                     owe_excluded_target(l, t, &debt, &since, now);
                 }
+                self.slots[i].sync_down_due();
                 let mut reasons = RebuildReasons::one(RebuildReason::FullModeCadence);
                 reasons |= dirty.reasons_for_build();
                 self.start_next(i, plan, name, all, BuildKind::Replace, reasons)
@@ -943,6 +983,8 @@ impl Engine {
                         posted: UnitSet::default(),
                         posted_partial: Vec::new(),
                         posted_all: false,
+                        posted_all_bounded: false,
+                        unknown: false,
                         fed: Default::default(),
                         branch_dirty: BTreeMap::new(),
                         branch_posted: BTreeMap::new(),
@@ -963,6 +1005,8 @@ impl Engine {
                 s.retry_at = Some(Instant::now() + connect_retry_delay(1));
             }
             s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
+            // The lag entries this arm added for the targets left out.
+            s.sync_down_due();
             return;
         }
         // Outside the replay window a target that did not answer is owed the keys it was asked for
@@ -1010,6 +1054,8 @@ impl Engine {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                posted_all_bounded: false,
+                unknown: false,
                 fed: Default::default(),
                 branch_dirty: BTreeMap::new(),
                 branch_posted: BTreeMap::new(),
@@ -1073,6 +1119,8 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    posted_all_bounded: false,
+                    unknown: false,
                     fed: Default::default(),
                     branch_dirty: BTreeMap::new(),
                     branch_posted: BTreeMap::new(),
@@ -1106,6 +1154,8 @@ impl Engine {
         s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
         let over = hand_kept_keys(l, &mut r, lagging, self.cfg.mem.lag_target_bytes);
         self.lag_shed_kept(i, name, over);
+        // The lag entries this refresh added for the targets it left out (above).
+        self.slots[i].sync_down_due();
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.
@@ -1226,11 +1276,20 @@ impl Engine {
                     l.dirty.merge_branch_buffers(&mut dirty);
                 }
                 self.note_refresh(i, &name, r, &lagging, floor, &targets);
+                // Asked only by a round that carries a rebuild: O(targets of the view), see
+                // `Slot::has_unknown_lag`.
+                let unknown_lag = dirty.rebuild && self.slots[i].has_unknown_lag();
                 let s = &mut self.slots[i];
                 let Some(l) = s.live.as_mut() else {
                     return;
                 };
-                if dirty.rebuild {
+                if dirty.rebuild && unknown_lag {
+                    // An unknown incremental lag debt is not a licence for a routine replacement.
+                    // Keep the live buffer and its floor, and wait for the explicit operator or
+                    // definition/schema path instead of handing the rebuild to this build.
+                    l.dirty.inherit_rebuild(&dirty);
+                    s.retry_at = Some(Instant::now() + connect_retry_delay(1));
+                } else if dirty.rebuild {
                     let rebuild_reasons = dirty.reasons_for_build();
                     let live_since = l.since.clone();
                     if s.next.is_some() {
@@ -1290,6 +1349,7 @@ impl Engine {
                                     now,
                                 );
                             }
+                            self.slots[i].sync_down_due();
                             // The routine build holds nothing ([`building_floor`]) and `since`
                             // is cleared below, so the slot is pinned here until that build swaps
                             // in (it starts at the boundary, past the change, so its swap releases
@@ -1539,6 +1599,7 @@ impl Engine {
                 units: UnitSet::default(),
                 partial: Vec::new(),
                 all: true,
+                all_bounded: true,
                 failed,
                 work,
                 ..Default::default()
@@ -1825,6 +1886,7 @@ impl Engine {
             // it: the units the buffer kept (the changes that arrived while the cursors ran) are
             // refreshed here, in the same round, so nothing of the view waits for a later wake-up.
             all: swept,
+            all_bounded: swept,
             failed,
             failed_batches,
             work,
@@ -2367,6 +2429,7 @@ pub(super) fn finish_refresh(
             return Err(out.failed.remove(at).1);
         }
     }
+    let swept = out.swept;
     failed.extend(out.failed);
     let mut failed_batches = out.failed_batches;
     if let Some(batch) = out.first_batch {
@@ -2386,6 +2449,7 @@ pub(super) fn finish_refresh(
             units: UnitSet::default(),
             partial: Vec::new(),
             all: true,
+            all_bounded: true,
             failed,
             work,
             ..Default::default()
@@ -2401,6 +2465,7 @@ pub(super) fn finish_refresh(
             units: UnitSet::default(),
             partial: Vec::new(),
             all: true,
+            all_bounded: swept,
             failed,
             work,
             ..Default::default()
@@ -2417,6 +2482,7 @@ pub(super) fn finish_refresh(
         units: p.units.unwrap_or_default(),
         partial: p.partial,
         all: false,
+        all_bounded: false,
         failed,
         failed_batches,
         work,

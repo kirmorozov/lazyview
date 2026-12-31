@@ -2125,6 +2125,8 @@ impl Engine {
             retry_at: None,
             down: BTreeMap::new(),
             asked: BTreeMap::new(),
+            // Nothing is down yet.
+            down_due: None,
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
@@ -2445,6 +2447,8 @@ impl Engine {
                 .unwrap_or_else(|| self.boundary.to_position()),
             resume_at,
         });
+        // A new live version, with no lag entry yet.
+        self.slots[idx].sync_down_due();
         self.slots[idx].sync_declared_keys();
         // The seed read above enforced the cascade cache's byte budget (R-01, budget PR M4):
         // account the resumed version's cache with the one walk and latch the gap on every route
