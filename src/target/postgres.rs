@@ -3249,38 +3249,107 @@ pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> 
 /// change of its own. A cell that does not parse stays `Bytes` - a surprise stays visible instead
 /// of quietly becoming a NULL.
 pub(crate) fn cell_value(text: Option<&str>, col: &MvCol, nullable: bool) -> Value {
-    let Some(text) = text else {
-        // D5: the writer sends NULL for the zero date, so in a NOT NULL date column a NULL can
-        // only mean that date; everywhere else (and in a nullable column) it stays NULL.
-        return if !nullable && is_date_type(&col.data_type) {
-            Value::Date(0, 0, 0, 0, 0, 0, 0)
-        } else {
-            Value::NULL
-        };
-    };
-    let dt = col.data_type.to_ascii_lowercase();
-    if dt == "time" {
-        // TIME is stored as text (D1): the only case the target type alone cannot tell apart.
-        return parse_time_text(text).unwrap_or_else(|| bytes(text));
+    match text {
+        // A NULL runs no type map: only D5's rule reads the column.
+        None => null_cell(col, nullable),
+        Some(text) => CellForm::of(col).value(text),
     }
-    // BIT keeps the `UInt` shape `normalize` gives it (`src/mv.rs`), whatever the map made of the
-    // column: the `numeric` of a BIT wider than 63 bits must still read as `UInt`, so the column's
-    // own type cannot answer this — the parser in `src/source/pgtext.rs` does.
-    if dt == "bit" {
-        return bit_cell(text);
+}
+
+/// D5: the writer sends NULL for the zero date, so in a NOT NULL date column a NULL can only mean
+/// that date; everywhere else (and in a nullable column) it stays NULL.
+fn null_cell(col: &MvCol, nullable: bool) -> Value {
+    if !nullable && is_date_type(&col.data_type) {
+        Value::Date(0, 0, 0, 0, 0, 0, 0)
+    } else {
+        Value::NULL
     }
-    match pg_type(col).as_str() {
-        "smallint" | "integer" | "bigint" => int_cell(text, false),
-        // `bigint unsigned`: u64, and `Int` where it fits so binlog- and query-sourced keys
-        // compare equal (see [`crate::datum::Datum::uint`]).
-        "numeric(20,0)" => int_cell(text, true),
-        "real" | "double precision" => float_cell(text),
-        "bytea" => parse_bytea(text),
-        "date" => parse_date_text(text).unwrap_or_else(|| bytes(text)),
-        s if s.starts_with("timestamp") => parse_date_text(text).unwrap_or_else(|| bytes(text)),
-        // numeric, text (char, varchar, TEXT, enum, set, the unknown fallback) and jsonb: the
-        // bytes as PostgreSQL printed them, which is what `normalize` compares for those columns.
-        _ => bytes(text),
+}
+
+/// [`cell_value`] with its answer to the column decided once: a read that takes many rows of one
+/// layout (the PostgreSQL source's build read, `crate::pgsrc::build::BuildRead`) keeps one per
+/// column. Deciding is [`pg_type`] plus the type's lower case (three `String`s); a cell then costs
+/// its parse and nothing else, and both paths answer through the same [`CellForm::value`] and
+/// [`null_cell`].
+#[derive(Debug, Clone)]
+pub(crate) struct CellRead {
+    form: CellForm,
+    /// What a NULL in this column reads as ([`null_cell`]): `Value::NULL` or the zero date, both
+    /// without heap data, so handing it out per cell is a copy.
+    null: Value,
+}
+
+impl CellRead {
+    /// Once per column of a read.
+    pub(crate) fn of(col: &MvCol, nullable: bool) -> Self {
+        Self {
+            form: CellForm::of(col),
+            null: null_cell(col, nullable),
+        }
+    }
+
+    /// One cell: the driver's `None` for a SQL NULL, else the text the read cast.
+    pub(crate) fn value(&self, text: Option<&str>) -> Value {
+        match text {
+            None => self.null.clone(),
+            Some(text) => self.form.value(text),
+        }
+    }
+}
+
+/// Which parser a column's text goes through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CellForm {
+    /// TIME is stored as text (D1): the only case the target type alone cannot tell apart.
+    Time,
+    /// BIT keeps the `UInt` shape `normalize` gives it (`src/mv.rs`), whatever the map made of the
+    /// column: the `numeric` of a BIT wider than 63 bits must still read as `UInt`, so the column's
+    /// own type cannot answer this — the parser in `src/source/pgtext.rs` does.
+    Bit,
+    Int,
+    /// `bigint unsigned`: u64, and `Int` where it fits so binlog- and query-sourced keys compare
+    /// equal (see [`crate::datum::Datum::uint`]).
+    WideInt,
+    Float,
+    Bytea,
+    /// `date` and every `timestamp…`.
+    Date,
+    /// numeric, text (char, varchar, TEXT, enum, set, the unknown fallback) and jsonb: the bytes as
+    /// PostgreSQL printed them, which is what `normalize` compares for those columns.
+    Text,
+}
+
+impl CellForm {
+    fn of(col: &MvCol) -> Self {
+        let dt = col.data_type.to_ascii_lowercase();
+        if dt == "time" {
+            return Self::Time;
+        }
+        if dt == "bit" {
+            return Self::Bit;
+        }
+        match pg_type(col).as_str() {
+            "smallint" | "integer" | "bigint" => Self::Int,
+            "numeric(20,0)" => Self::WideInt,
+            "real" | "double precision" => Self::Float,
+            "bytea" => Self::Bytea,
+            "date" => Self::Date,
+            s if s.starts_with("timestamp") => Self::Date,
+            _ => Self::Text,
+        }
+    }
+
+    fn value(self, text: &str) -> Value {
+        match self {
+            Self::Time => parse_time_text(text).unwrap_or_else(|| bytes(text)),
+            Self::Bit => bit_cell(text),
+            Self::Int => int_cell(text, false),
+            Self::WideInt => int_cell(text, true),
+            Self::Float => float_cell(text),
+            Self::Bytea => parse_bytea(text),
+            Self::Date => parse_date_text(text).unwrap_or_else(|| bytes(text)),
+            Self::Text => bytes(text),
+        }
     }
 }
 

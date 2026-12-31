@@ -1857,9 +1857,10 @@ pub async fn fill(
 /// per-target failure contract, with the rows taken from the build's exported-snapshot read
 /// ([`crate::pgsrc::build::BuildRead`], already open on its snapshot) in chunks of the rows one batch
 /// writes. Its cells are the row values the target's own decoder made of the read's text, so no
-/// MySQL normalization applies. Cost: one `FETCH FORWARD` per chunk, a fixed statement (the read
-/// was rendered once when it started); the chunk's rows are the batch the targets write, so memory
-/// stays one batch.
+/// MySQL normalization applies. Cost: [`fill_rows`]'s, with one Bind/Execute of the read's prepared
+/// `FETCH FORWARD` per chunk; the chunk's rows are the batch the targets write, so memory stays one
+/// batch. Called once per build of the first wave (`engine::build::build_task`); a PostgreSQL build
+/// outside it is refused before its read starts.
 #[allow(clippy::too_many_arguments)] // fill_pg: the same call-site contract as `fill`.
 pub async fn fill_pg(
     read: &mut crate::pgsrc::build::BuildRead<'_>,
@@ -1934,8 +1935,15 @@ enum FillRows<'a, 'c> {
 
 impl FillRows<'_, '_> {
     /// Tops `buf` up to `per` rows in the form [`Layout::normalize`] gives; `true` when the read is
-    /// over. A PostgreSQL chunk is one `FETCH FORWARD per`, and a cursor answers fewer rows than
-    /// asked only at its end.
+    /// over. `buf` is empty at every call of [`fill_rows`] (written and recycled), so a chunk is
+    /// `per` rows.
+    ///
+    /// - MySQL family (unchanged from main, moved here): one `next()` of the open binary result per
+    ///   row, no query; per row the driver's row vector, which [`Layout::normalize_source`] keeps.
+    /// - PostgreSQL: one Bind/Execute of the read's prepared `FETCH FORWARD per`
+    ///   ([`crate::pgsrc::build::BuildRead::next_chunk`]), its rows appended to `buf` in row
+    ///   vectors the read takes back in [`Self::recycle`]. A cursor answers fewer rows than asked
+    ///   only at its end.
     async fn chunk(
         &mut self,
         layout: &Layout,
@@ -1954,17 +1962,38 @@ impl FillRows<'_, '_> {
             }
             FillRows::Postgres(read) => {
                 let want = per - buf.len();
-                let rows = read
-                    .next_chunk(crate::pgsrc::build::ChunkRows::new(want)?)
+                let got = read
+                    .next_chunk(crate::pgsrc::build::ChunkRows::new(want)?, buf)
                     .await?;
-                let over = rows.len() < want;
-                buf.extend(rows);
-                Ok(over)
+                Ok(got < want)
             }
+        }
+    }
+
+    /// Empties `buf` once every target has written it. A PostgreSQL read takes the row vectors
+    /// back for its next chunk; the MySQL family's rows are the driver's own, so they are dropped.
+    /// O(rows of the chunk), no allocation after a read's first chunk.
+    fn recycle(&mut self, buf: &mut Vec<Vec<Value>>) {
+        match self {
+            FillRows::Mysql(_) => buf.clear(),
+            FillRows::Postgres(read) => read.recycle(buf),
         }
     }
 }
 
+/// The fill loop both families share: read a chunk, write it to every live target's shadow, hand
+/// its rows back. Once per whole-view read: a build ([`fill`], [`fill_pg`]), a branch refresh
+/// ([`refresh_branch`]) or a union branch ([`fill_union`]).
+///
+/// Per chunk: one [`FillRows::chunk`] (PostgreSQL one `FETCH`, MySQL family no statement: the rows
+/// stream on the one `exec_iter`); one `hold()` ask; per live target one `insert_rows` of the chunk,
+/// split by that target's `WriteOpts` limits into its own INSERT statements; per target a scan of
+/// `failed` (failed targets only, empty in a healthy fill) and one `skip` lookup, so
+/// O(targets × failed); then [`FillRows::recycle`]. Allocations of the
+/// loop's own per chunk: none (`buf` has capacity `per`, made once per fill; `failed` grows only
+/// when a target fails). Bounds: a chunk is `per` = [`rows_per_insert`] = `MAX_PARAMS / columns`
+/// capped by `batch_rows` (`LAZYVIEW_WRITE_BATCH_ROWS`, `Config::write_batch_rows`, default 500),
+/// at least 1; `targets` is the view's target list, fixed when the build starts.
 #[allow(clippy::too_many_arguments)]
 async fn fill_rows(
     source: FillSource<'_, '_>,
@@ -2095,7 +2124,7 @@ async fn fill_rows(
                 return Err(failed.remove(0).1);
             }
             total += buf.len() as u64;
-            buf.clear();
+            res.recycle(&mut buf);
             if last_log.elapsed() >= std::time::Duration::from_secs(10) {
                 tracing::info!(view = %name, rows = total, "building: rows copied so far");
                 last_log = std::time::Instant::now();

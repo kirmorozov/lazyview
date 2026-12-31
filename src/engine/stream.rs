@@ -6023,10 +6023,13 @@ mod live {
         let mut read = BuildRead::start(&read_client, &layout, &plan, &exported)
             .await
             .expect("the build read on the exported snapshot");
-        let build_rows = read
-            .next_chunk(crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"))
-            .await
-            .expect("the build's rows");
+        let mut build_rows = Vec::new();
+        read.next_chunk(
+            crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"),
+            &mut build_rows,
+        )
+        .await
+        .expect("the build's rows");
         assert_eq!(
             build_rows.len(),
             3,

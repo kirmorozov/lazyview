@@ -65,12 +65,13 @@
 use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result};
+use futures_util::TryStreamExt;
 use mysql_async::Value;
 
 use crate::analyze::ViewPlan;
 use crate::dialect::Family;
 use crate::mv::Layout;
-use crate::target::postgres::cell_value;
+use crate::target::postgres::CellRead;
 
 use super::slot::parse_cursor;
 use super::transport::{check_slot_name, Options};
@@ -477,8 +478,8 @@ fn declare_sql(cursor: &str, read: &str) -> String {
 
 /// The one statement every chunk of the read takes: `FETCH FORWARD <n> FROM <cursor>`. `rows` is
 /// this module's own `usize` (digits, by construction) and `cursor` comes from [`cursor_name`],
-/// so neither carries text that came in from a plan or a parameter; and because the statement is
-/// fixed, the read pays no rendering per chunk — the cost line PR S3b owes lv-super's addendum.
+/// so neither carries text that came in from a plan or a parameter. It is rendered and prepared
+/// once per read and chunk size ([`BuildRead::next_chunk`]), never per chunk.
 fn fetch_sql(cursor: &str, rows: usize) -> String {
     format!("FETCH FORWARD {rows} FROM {cursor}")
 }
@@ -539,6 +540,15 @@ pub struct BuildRead<'c> {
     /// Whether a `FETCH` has already answered no rows: past the end, a cursor answers empty
     /// forever, and the flag is only so `next_chunk` can say so without a round trip.
     exhausted: bool,
+    /// Each layout column's cell decoder, decided once at [`Self::start`] (O(columns)), so a cell
+    /// costs its parse only ([`CellRead`]).
+    cells: Vec<CellRead>,
+    /// [`fetch_sql`] for the chunk size asked last, prepared on this session: every chunk of that
+    /// size is one Bind/Execute of it, with no text rendered and no Parse/Describe round trip.
+    fetch: Option<(ChunkRows, tokio_postgres::Statement)>,
+    /// Row vectors of written chunks, emptied, handed back by [`Self::recycle`]: the next chunk
+    /// fills them before it allocates one. At most one chunk's rows.
+    spare: Vec<Vec<Value>>,
 }
 
 impl<'c> BuildRead<'c> {
@@ -587,32 +597,53 @@ impl<'c> BuildRead<'c> {
             .batch_execute(&declare_sql(&cursor, &read))
             .await
             .with_context(|| format!("declaring the build read's cursor: {read}"))?;
+        let cells = layout
+            .cols
+            .iter()
+            .map(|col| CellRead::of(col, col.nullable))
+            .collect();
         Ok(Self {
             client,
             layout,
             cursor,
             read,
             exhausted: false,
+            cells,
+            fetch: None,
+            spare: Vec::new(),
         })
     }
 
-    /// The next `rows` rows of the read, in layout order: every cell is the `text` the read
-    /// cast (asked for as `Option<&str>`, the exact type and nullability — never `Row::get`),
-    /// and every cell becomes its row value through the target's own [`cell_value`], which the
+    /// The next `rows` rows of the read, appended to `into` in layout order; answers how many it
+    /// appended. Every cell is the `text` the read cast (asked for as `Option<&str>`, the exact type
+    /// and nullability — never `Row::get`), and every cell becomes its row value through the
+    /// target's own decoder ([`CellRead`], [`crate::target::postgres::cell_value`]'s), which the
     /// PostgreSQL target's diff read already proves against the same forms. The row's cells are
     /// taken **by position**, the rule the read was built on: the labels the read wrote are
     /// the layout's names for the operator's benefit, never the key anything is looked up by
     /// (two projection items may share a label).
     ///
-    /// A read that has run out says so, and stays said; asking for nothing is not how that is
+    /// A read that has run out says so (0), and stays said; asking for nothing is not how that is
     /// said, which is what [`ChunkRows`] is for.
-    pub async fn next_chunk(&mut self, rows: ChunkRows) -> Result<Vec<Vec<Value>>> {
+    ///
+    /// Cost per chunk: one Bind/Execute of the prepared `FETCH FORWARD <rows>` (prepared on the
+    /// first chunk of a size, [`Self::fetch`]), its rows decoded as they stream in, no `Vec` of
+    /// driver rows. Allocations of ours: none once [`Self::recycle`] has handed rows back; each
+    /// row's vector is a spare one when there is one. Per row: the driver's `Row` (its field ranges);
+    /// per non-NULL text, bytea or unparsable cell: the bytes of its `Value`, which the target's
+    /// `INSERT` binds. Rows held: `rows` at most, in `into`.
+    pub async fn next_chunk(
+        &mut self,
+        rows: ChunkRows,
+        into: &mut Vec<Vec<Value>>,
+    ) -> Result<usize> {
         if self.exhausted {
-            return Ok(Vec::new());
+            return Ok(0);
         }
-        let fetched = self
+        let fetch = self.fetch_for(rows).await?;
+        let stream = self
             .client
-            .query(&fetch_sql(&self.cursor, rows.get()), &[])
+            .query_raw(&fetch, std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>())
             .await
             .with_context(|| {
                 format!(
@@ -620,13 +651,15 @@ impl<'c> BuildRead<'c> {
                     self.read
                 )
             })?;
-        if fetched.is_empty() {
-            self.exhausted = true;
-            return Ok(Vec::new());
-        }
+        let mut stream = std::pin::pin!(stream);
         let cols = &self.layout.cols;
-        let mut out = Vec::with_capacity(fetched.len());
-        for row in &fetched {
+        let mut got = 0;
+        while let Some(row) = stream.try_next().await.with_context(|| {
+            format!(
+                "the build read stopped after its cursor opened: {}",
+                self.read
+            )
+        })? {
             anyhow::ensure!(
                 row.len() == cols.len(),
                 "the build read returned {} columns and the layout names {}: the read and the \
@@ -636,20 +669,55 @@ impl<'c> BuildRead<'c> {
                 cols.len(),
                 self.read,
             );
-            let mut values = Vec::with_capacity(cols.len());
-            for (i, col) in cols.iter().enumerate() {
-                let cell: Option<&str> = row.try_get(i).with_context(|| {
+            let mut values = self
+                .spare
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(cols.len()));
+            for (i, (col, cell)) in cols.iter().zip(&self.cells).enumerate() {
+                let text: Option<&str> = row.try_get(i).with_context(|| {
                     format!(
                         "the build read's column {i} (`{}`, text from the read's `::text`, \
                          NULL-able: {})",
                         col.name, col.nullable,
                     )
                 })?;
-                values.push(cell_value(cell, col, col.nullable));
+                values.push(cell.value(text));
             }
-            out.push(values);
+            into.push(values);
+            got += 1;
         }
-        Ok(out)
+        if got == 0 {
+            self.exhausted = true;
+        }
+        Ok(got)
+    }
+
+    /// The prepared [`fetch_sql`] for `rows`: the cached one when the size is the last one asked
+    /// (every chunk of a fill), else rendered and prepared once on this session. A handle clone is
+    /// a reference count, no allocation.
+    async fn fetch_for(&mut self, rows: ChunkRows) -> Result<tokio_postgres::Statement> {
+        if let Some((n, s)) = &self.fetch {
+            if *n == rows {
+                return Ok(s.clone());
+            }
+        }
+        let sql = fetch_sql(&self.cursor, rows.get());
+        let prepared = self
+            .client
+            .prepare(&sql)
+            .await
+            .with_context(|| format!("preparing `{sql}` for the build read: {}", self.read))?;
+        self.fetch = Some((rows, prepared.clone()));
+        Ok(prepared)
+    }
+
+    /// Takes back the rows of a chunk its caller has written, emptied: the next
+    /// [`Self::next_chunk`] fills these vectors before it allocates one. Drains `rows`; O(rows).
+    pub fn recycle(&mut self, rows: &mut Vec<Vec<Value>>) {
+        self.spare.extend(rows.drain(..).map(|mut r| {
+            r.clear();
+            r
+        }));
     }
 
     /// Closes the cursor and ends the snapshot transaction, releasing what the read pinned

@@ -168,14 +168,13 @@ async fn run_build_read(
     let mut rows: Vec<Vec<Value>> = Vec::new();
     loop {
         // Two rows per `FETCH`: the chunking path itself, not one big fetch.
-        let chunk = read
-            .next_chunk(ChunkRows::new(2)?)
+        let got = read
+            .next_chunk(ChunkRows::new(2)?, &mut rows)
             .await
             .with_context(|| format!("the build read after {} row(s)", rows.len()))?;
-        if chunk.is_empty() {
+        if got == 0 {
             break;
         }
-        rows.extend(chunk);
     }
     read.finish().await.context("finishing the build read")?;
     Ok((names, rows))
@@ -843,7 +842,7 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
             .unwrap();
         got.push((name.into(), v));
     }
-    read.next_chunk(ChunkRows::new(10).expect("10 rows is a chunk"))
+    read.next_chunk(ChunkRows::new(10).expect("10 rows is a chunk"), &mut Vec::new())
         .await
         .unwrap();
     read.finish().await.unwrap();
