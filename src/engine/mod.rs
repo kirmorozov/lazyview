@@ -374,20 +374,17 @@ struct Lag {
 /// [`owe_excluded_target`]. The two shapes are the two reasons a round skips a target: it is
 /// re-deriving the view (so nothing is knowable per key), or it applied the units it carried while
 /// this target stood aside.
-enum RoundDebt<'a> {
+enum RoundDebt {
     /// A whole-view round: a rebuild, or a change no key list can name. `posted` marks the debt as
     /// #214-posted as well, the way `note_refresh` does when the round's changes postdate a
     /// claimed retry's read; the rebuild that excludes a maintained target is not that case, and
     /// says so with `false`.
     WholeView { posted: bool },
-    /// The units the round carried for the targets it wrote, owed to the one it did not; `all` is a
-    /// whole-view debt the engine cannot list per key either (a cascade gap window, an XA COMMIT the
-    /// reader never saw, a change no trace could follow).
-    Units {
-        units: &'a UnitSet,
-        partial: &'a [UnitSet],
-        all: bool,
-    },
+    /// The units the round carried for the targets it wrote, owed to the one it did not. The sets
+    /// live in one shared [`lag::Fed`], so every excluded target takes a reference rather than a
+    /// copy of the round's buffer; `all` is a whole-view debt the engine cannot list per key either
+    /// (a cascade gap window, an XA COMMIT the reader never saw, a change no trace could follow).
+    Units { fed: Arc<lag::Fed>, all: bool },
 }
 
 /// Where a behind target's held bytes are, as reported by [`lag_holders_of`].

@@ -7,7 +7,7 @@ use crate::engine::fence::is_leader_hold;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
     kept_after_no_target_round, lower_since, owe_excluded_target, seed_down_target,
-    since_after_round, stale_from,
+    shared_units_debt, since_after_round, stale_from,
 };
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::{self, SweepRound};
@@ -525,7 +525,24 @@ impl Engine {
         if !self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
             self.retry_lag(i).await;
         }
+        // A due seed keeps its behind flag until this round hands its keys over. Remember exactly
+        // those targets so the sequential path can retry just them immediately after the hand-off.
+        let seeded: Vec<String> = self
+            .slots[i]
+            .live
+            .as_ref()
+            .map(|l| {
+                l.behind
+                    .keys()
+                    .filter(|t| l.lag.contains_key(*t))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         let Some(mut st) = self.live_begin(i).await else {
+            if !seeded.is_empty() {
+                self.retry_lag_filtered(i, &seeded).await;
+            }
             return;
         };
         // The same hook, same op, same place as in the supervised flush's [`Self::prepare_round`]:
@@ -554,6 +571,9 @@ impl Engine {
             }
         }
         self.live_end(i, st, r).await;
+        if !seeded.is_empty() {
+            self.retry_lag_filtered(i, &seeded).await;
+        }
     }
 
     /// What [`Self::refresh_live`] does before the refresh: full-mode views (rebuilt instead) and
@@ -589,7 +609,7 @@ impl Engine {
         // owes a rebuild is not a whole-read round: the rebuild is served by the streamed build, whose
         // bytes the BUILD budget bounds, and `dirty.all` on such a round is paid by the rebuild.
         let owes_all = l.dirty.all && l.plan.branches.is_none() && !l.dirty.rebuild;
-        let dirty = l.dirty.take();
+        let mut dirty = l.dirty.take();
         // C-01 (#7), R1: this round IS the re-read a refused row image was answered with, so
         // the latch of every table it reads opens again: rows refused from here on are changes
         // this read did not see and earn their own decision (see [`ImageRefusals::release`]).
@@ -610,9 +630,14 @@ impl Engine {
         // it was never rebuilt again and its healthy targets froze 129 rows behind the oracle.
         let hard: Vec<String> = l.lag.keys().cloned().collect();
         let behind: Vec<String> = l.behind.keys().cloned().collect();
-        let mut excluded: Vec<String> = hard.clone();
-        excluded.extend(behind.iter().cloned());
-        let mut lagging = excluded.clone();
+        // A due seed keeps its behind flag until the hand-off, so it can occur in both maps. Feed
+        // it once, not once for each map, while preserving the hard-targets-first order.
+        let mut lagging = hard.clone();
+        for t in &behind {
+            if !lagging.contains(t) {
+                lagging.push(t.clone());
+            }
+        }
         let mut targets: Vec<String> = l
             .targets
             .iter()
@@ -663,12 +688,14 @@ impl Engine {
                 } else {
                     // `dirty.all` here is a whole-view debt the engine cannot list per key either
                     // (a cascade gap window, an XA COMMIT the reader never saw, a change no trace
-                    // could follow): owed as `all`, caught up the same streamed way.
-                    RoundDebt::Units {
-                        units: &dirty.units,
-                        partial: &dirty.partial,
-                        all: dirty.all,
-                    }
+                    // could follow): owed as `all`, caught up the same streamed way. The unit sets
+                    // move into one shared Fed for all of the excluded targets.
+                    let all = dirty.all;
+                    shared_units_debt(
+                        std::mem::take(&mut dirty.units),
+                        std::mem::take(&mut dirty.partial),
+                        all,
+                    )
                 };
                 for t in &lagging {
                     l.behind.remove(t.as_str());
@@ -1092,10 +1119,15 @@ impl Engine {
         let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty) || r.all;
         for t in lagging.clone() {
             let owes = carried || !r.looked_up.is_empty() && l.own_reads.contains_key(t.as_str());
-            if !owes || l.lag.contains_key(t.as_str()) {
-                continue; // nothing to owe, or the owed group the feed below extends is there
+            if !owes {
+                continue; // nothing to owe; the flag stays for the due pass
             }
+            // A due flag may already have a no-copy seed waiting for this hand-off. Clear the
+            // marker even when the entry exists, so the next due pass can claim the shared keys.
             l.behind.remove(t.as_str());
+            if l.lag.contains_key(t.as_str()) {
+                continue; // the feed below extends the owed group that is already there
+            }
             l.lag.insert(
                 t.clone(),
                 Lag {
