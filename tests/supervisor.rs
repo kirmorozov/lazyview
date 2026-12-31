@@ -3717,11 +3717,12 @@ async fn build_keeps(
             exec(&mut c, &format!("{left} COMMENT '{marker}'")).await?;
             c.disconnect().await.ok();
         }
-        (_, Some(pgdb)) => pgdb
-            .client()
-            .await?
-            .batch_execute(&format!("{left}; COMMENT ON TABLE {shadow} IS '{marker}'"))
-            .await?,
+        (_, Some(pgdb)) => {
+            pgdb.client()
+                .await?
+                .batch_execute(&format!("{left}; COMMENT ON TABLE {shadow} IS '{marker}'"))
+                .await?
+        }
         _ => unreachable!("a leg has one far target"),
     }
     let mut env = run.env.clone();
