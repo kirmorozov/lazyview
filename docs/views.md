@@ -23,11 +23,11 @@ INSERT INTO app.items VALUES (1, 'a', 10), (2, 'b', 5), (3, 'a', 7);
 
 -- definition, after lazyview setup has created _lazyview
 INSERT INTO lazyview._lazyview (definition) VALUES
- ('CREATE VIEW category_totals AS
+ ('CREATE VIEW group_totals AS
    SELECT category, SUM(amount) AS total, COUNT(*) AS n FROM app.items GROUP BY category');
 
 SELECT * FROM lazyview._lazyview_overview;
-SELECT * FROM lazyview.category_totals;
+SELECT * FROM lazyview.group_totals;
 ```
 
 ```text
@@ -39,7 +39,7 @@ mysql> SELECT * FROM app.items;
 |  2 | b        |  5.00  |
 |  3 | a        |  7.00  |
 +----+----------+--------+
-mysql> SELECT * FROM lazyview.category_totals;        -- lazyview built this table
+mysql> SELECT * FROM lazyview.group_totals;        -- lazyview built this table
 +----------+-------+---+
 | category | total | n |
 +----------+-------+---+
@@ -47,7 +47,7 @@ mysql> SELECT * FROM lazyview.category_totals;        -- lazyview built this tab
 | b        |  5.00 | 1 |
 +----------+-------+---+
 mysql> UPDATE app.items SET amount = 12 WHERE id = 1;  -- one row of the source changes
-mysql> SELECT * FROM lazyview.category_totals;          -- the view followed it, unprompted
+mysql> SELECT * FROM lazyview.group_totals;          -- the view followed it, unprompted
 +----------+-------+---+
 | category | total | n |
 +----------+-------+---+
