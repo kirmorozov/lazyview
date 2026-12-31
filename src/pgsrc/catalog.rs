@@ -5,7 +5,7 @@
 //! and is not edited here. The text-to-type mapping is the inverse of the target's map: every
 //! pair [`catalog_types`] produces is a pair [`crate::target::postgres::pg_type`] renders back
 //! to the PostgreSQL type it came from, and the `data_type` choices are the ones
-//! [`crate::target::postgres::cell_value`] knows how to parse (`time` for TIME, `varbinary`
+//! [`crate::target::postgres::CellRead`] knows how to parse (`time` for TIME, `varbinary`
 //! for bytea). There is no second type map (source plan §0.2); the tests assert both.
 //!
 //! `TableInfo` is never partial: a key or foreign key naming a column the table does not have
@@ -28,6 +28,24 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
     schema: &str,
     name: &str,
 ) -> Result<TableInfo> {
+    match planner_table_pg(client, schema, name).await? {
+        Some(t) => Ok(t),
+        // The reader's answer to a relation that is not there: a named error, never an empty entry.
+        None => Err(missing_relation(schema, name)),
+    }
+}
+
+/// The planner's loader (E3a): [`load_table_pg`] with ONE difference, the answer to a relation that
+/// is not there. The planner asks for every table a definition names before it knows which of them
+/// another definition is still building (`Engine::plan_and_read`'s `WaitingFor`), so "not there" is an
+/// answer it decides on (`Ok(None)`), exactly as the MySQL family's `information_schema` read gives it.
+/// Every other refusal stays a named error: a view, a partitioned root, a foreign or materialized
+/// relation is there and is not a source table, which no later build changes.
+pub(crate) async fn planner_table_pg<C: GenericClient>(
+    client: &C,
+    schema: &str,
+    name: &str,
+) -> Result<Option<TableInfo>> {
     // `pg_class`/`pg_namespace`: the table must exist, and what it is decides the refusal. The cast
     // to `text` is what makes `String` the exact Rust type for `relkind` (the column itself is the
     // one-byte `"char"`, which `tokio_postgres` maps to `i8`), and it is read as an `Option` because
@@ -50,6 +68,9 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
         )?,
         None => None,
     };
+    if relkind.is_none() {
+        return Ok(None);
+    }
     let kind = plain_table_or_refusal(schema, name, relkind.as_deref())?;
     // A view is refused as a source table, with the message naming `REPLICA IDENTITY` (the
     // statement the base tables actually need, D2 #6: never degrade silently). `is_view` is the
@@ -61,7 +82,7 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
     let columns = columns_from_pg_rows(read_attributes(client, schema, name).await?);
     let (pk, unique_keys) = load_keys(client, schema, name, &columns).await?;
     let cascades = load_foreign_keys(client, schema, name, &columns).await?;
-    Ok(TableInfo {
+    Ok(Some(TableInfo {
         schema: schema.to_string(),
         name: name.to_string(),
         columns,
@@ -70,7 +91,7 @@ pub(crate) async fn load_table_pg<C: GenericClient>(
         cascades,
         is_view: false,
         view_bases: Vec::new(),
-    })
+    }))
 }
 
 /// The refusal of a view: no WAL of its own, so never a source table (the test pins that the
@@ -95,7 +116,7 @@ pub(crate) fn plain_table_or_refusal<'a>(
     relkind: Option<&'a str>,
 ) -> Result<&'a str> {
     let Some(kind) = relkind else {
-        bail!("table `{schema}.{name}` does not exist on the PostgreSQL source");
+        return Err(missing_relation(schema, name));
     };
     if kind != "r" && kind != "v" {
         bail!(
@@ -104,6 +125,11 @@ pub(crate) fn plain_table_or_refusal<'a>(
         );
     }
     Ok(kind)
+}
+
+/// The reader's refusal of a relation `pg_class` has no row for.
+fn missing_relation(schema: &str, name: &str) -> anyhow::Error {
+    anyhow!("table `{schema}.{name}` does not exist on the PostgreSQL source")
 }
 
 async fn is_view<C: GenericClient>(client: &C, schema: &str, name: &str) -> Result<bool> {
@@ -291,9 +317,9 @@ fn pg_caps() -> SourceCaps {
 /// `format_type` answers, the (data_type, column_type) pair that map renders back to it. This
 /// is the whole mapping — the target's map read backwards, never a new one (source plan §0.2).
 /// The folds are the map's own: `boolean` answers `smallint` (its `tinyint(1)` alias row),
-/// TIME answers `text` (D1) while the `time` data_type stays `cell_value`'s signal to parse a
+/// TIME answers `text` (D1) while the `time` data_type stays `CellRead`'s signal to parse a
 /// time, and the types the map only ever makes as `text` — char, varchar, uuid, interval,
-/// PostgreSQL's own `bit`, arrays, anything unknown — land there too, where `cell_value` keeps
+/// PostgreSQL's own `bit`, arrays, anything unknown — land there too, where `CellRead` keeps
 /// their text visible instead of guessing a shape.
 pub(crate) fn catalog_types(pg: &str) -> (String, String) {
     let t = pg.trim().to_ascii_lowercase();

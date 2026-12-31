@@ -764,7 +764,7 @@ fn state_select_sql(schema: &str, for_definition: bool) -> String {
     let mut sql = format!(
         "SELECT \"name\", \"target\", \"definition_id\", \"definition_hash\", \"state\", \"managed\", \
          \"access\", \"rebuild_served\", \"pending_indexes\", \"failed_indexes\", \
-         \"built_indexes\", \"carry_indexes\" FROM {}",
+         \"built_indexes\", \"carry_indexes\", \"mode\" FROM {}",
         qname(schema, STATE)
     );
     if for_definition {
@@ -794,6 +794,7 @@ async fn load_state_where(
                 field::<i64>(r, 2, "_lazyview_state.definition_id")?.max(0) as u64,
                 field::<String>(r, 3, "_lazyview_state.definition_hash")?,
                 field::<String>(r, 4, "_lazyview_state.state")?,
+                field::<String>(r, 12, "_lazyview_state.mode")?,
                 field::<bool>(r, 5, "_lazyview_state.managed")?,
                 field::<Option<String>>(r, 6, "_lazyview_state.access")?,
                 field::<i64>(r, 7, "_lazyview_state.rebuild_served")?,

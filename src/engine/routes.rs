@@ -634,9 +634,9 @@ impl Engine {
     /// `at`. `false` when it does not hold, when leadership is unproven, or when a write fails:
     /// nothing is recorded, and a restart replays from the saved position as before.
     ///
-    /// Cost: one floor walk over this one slot, and one `UPDATE` by primary key per target. Called
-    /// only for a view swapped in place by a source DDL while the save is held below that DDL —
-    /// never per row or per event.
+    /// Cost: one [`holds_everything_before`] walk over this one slot, and one `UPDATE` by primary
+    /// key per target. Called once per view swapped in place by a source DDL, and only while the
+    /// save is held below that DDL — never per row, per event or per boundary.
     pub(super) async fn record_resume_at(&mut self, id: u64, at: &Position) -> bool {
         if self.leader_holds_writes() {
             return false;
@@ -867,8 +867,15 @@ impl Engine {
 /// position save waits for on this view (its live buffer, a stale table, a build in flight, the
 /// dedup core's buffer, the images kept for lookups — [`crate::engine::lag::floor_pins_of`] with
 /// the images held, as the save reads it) is below `at`, and no target of it is behind, down or
-/// owed the whole view. A view in error holds nothing, so it is never claimed to. One walk over
-/// this one slot's pins.
+/// owed the whole view. A view in error holds nothing, so it is never claimed to.
+///
+/// Cost: O(1) map-emptiness tests, then one `floor_pins_of` walk over this one slot with `held`:
+/// at most six pins (stale table, live buffer, dedup core, build, and the lookback floors of its
+/// live version and its build; the target lag map is empty by then), each `Lookback::floor` reading
+/// the first outer ordering key of its counted `from`s (O(log H) node steps) and one exact inner
+/// position (expected O(1)), with one candidate per Lookback node (B fixed by the plan's UNION
+/// arms), never a walk over the H held batches. One compare per pin; the walk itself allocates
+/// nothing.
 pub(super) fn holds_everything_before<'a>(
     s: &'a Slot,
     pinned: impl FnMut(u64) -> Option<std::borrow::Cow<'a, Position>>,
@@ -883,8 +890,8 @@ pub(super) fn holds_everything_before<'a>(
         return false;
     }
     let mut below = false;
-    crate::engine::lag::floor_pins_of(std::slice::from_ref(s), pinned, true, |_, p| {
-        below |= !p.file.is_empty() && p.as_ref() < at;
+    crate::engine::lag::floor_pins_of(std::slice::from_ref(s), pinned, true, |_, p, engine| {
+        below |= engine && !p.file.is_empty() && p.as_ref() < at;
     });
     !below
 }

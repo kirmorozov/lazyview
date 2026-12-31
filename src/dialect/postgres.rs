@@ -392,9 +392,11 @@ pub(crate) const NULL_STRICT: &[&str] = &[
     "JUSTIFY_INTERVAL",
 ];
 
-/// The builtins whose value is text whatever their arguments are, including this family's ordered
-/// string aggregate (`string_agg`, MySQL's is `GROUP_CONCAT`) and `to_char`. The `->>` operator is
-/// text too, but it is a binary operator, not a call, so its kind is the operator path's answer.
+/// The builtins whose value is text, including this family's ordered string aggregate (`string_agg`,
+/// MySQL's is `GROUP_CONCAT`) and `to_char`. `string_agg` is text only over text: its
+/// `(bytea, bytea)` overload is bytea, which the kind reading answers by its first argument (E3a),
+/// and a layout reads either overload's type from the server. The `->>` operator is text too, but it
+/// is a binary operator, not a call, so its kind is the operator path's answer.
 pub(crate) const STR_FUNCTIONS: &[&str] = &[
     "STRING_AGG",
     "TO_CHAR",
@@ -500,7 +502,7 @@ const SET_OPS: [&str; 3] = ["UNION", "EXCEPT", "INTERSECT"];
 /// PostgreSQL counterpart (D1), because PostgreSQL needs none — a `timestamp` has exactly one
 /// text form, the `DateStyle = ISO` one that `crate::target::postgres::session_setup` asks a
 /// session for (with `TimeZone = 'UTC'`, `bytea_output = 'hex'` and `extra_float_digits = 1`),
-/// and `crate::target::postgres::cell_value` is that text's decoder. Three things follow, and
+/// and `crate::target::postgres::CellRead` is that text's decoder. Three things follow, and
 /// S3b's read is built on all three:
 ///
 /// * the read is the plan's `SELECT` with no column added, so the row a layout reads back has the
@@ -1505,7 +1507,7 @@ mod tests {
     /// Every column of the plan comes back as its own text under the name the plan gives it, and
     /// nothing else changes: that is what lets the read ask the driver for a `String` of every
     /// column (no `with-*` type feature, no per-type dispatch) and still hand the text to
-    /// `crate::target::postgres::cell_value`, the decoder the target's own read uses.
+    /// `crate::target::postgres::CellRead`, the decoder the target's own read uses.
     #[test]
     fn the_build_read_casts_every_column_to_text_and_names_it() {
         assert_eq!(

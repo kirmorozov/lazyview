@@ -1590,6 +1590,50 @@ impl Engine {
         }
     }
 
+    /// What a PostgreSQL start is (E3a), from this instance's own metadata store: the saved cursor
+    /// `stored`, whether a definition waits, and whether a view applied changes (a state row reads
+    /// `ready`) — [`crate::pgsrc::resume::start_admission`]'s three facts. Answers the definitions it
+    /// read too, which the start then builds from. Once per start: two reads of the store.
+    pub(super) async fn pg_start_admission(
+        &mut self,
+        stored: Option<&Cursor>,
+    ) -> Result<(Vec<meta::DefRow>, crate::pgsrc::resume::StartAdmission)> {
+        let defs = self
+            .meta
+            .run(async |c| meta::load_definitions(c, &self.defs_schema).await)
+            .await?;
+        let states = self.meta.run(async |c| meta::load_state(c).await).await?;
+        let prior = crate::pgsrc::resume::Prior {
+            cursor: stored,
+            defined: defs.iter().any(|d| d.enabled),
+            applied: states.values().any(|r| r.state == "ready"),
+        };
+        let admission = crate::pgsrc::resume::start_admission(self.cfg.start_mode, &prior);
+        info!(?admission, "PostgreSQL start");
+        Ok((defs, admission))
+    }
+
+    /// The first build wave's slot and snapshot (E3a): [`super::build::FirstBuild::export`] on the
+    /// stream role's endpoint, with this instance's slot and publication and the stream's own connect
+    /// bound — the session is configured exactly as the stream's.
+    pub(super) async fn pg_export(&self) -> Result<super::build::FirstBuild> {
+        let cfg = self.pg_stream_config(crate::pgsrc::stream::ResumeFrom::FirstStream);
+        let slot = crate::pgsrc::slot::slot_name(cfg.instance_id);
+        let options = crate::pgsrc::transport::Options {
+            connect_timeout: cfg.connect_timeout,
+            status_interval: cfg.status_interval,
+        };
+        let first =
+            super::build::FirstBuild::export(cfg.dsn, &slot, cfg.publication, &options).await?;
+        info!(
+            slot = %slot,
+            consistent_point = %crate::pgsrc::slot::cursor_text(first.snapshot.consistent_point),
+            "the first build's slot is created with its snapshot: every view of this start is built \
+             from it, and the stream starts at its point"
+        );
+        Ok(first)
+    }
+
     /// The start's admission of a PostgreSQL stream: the reader's own gates on a walsender session
     /// that is never started. `claim` is the saved cursor; `None` makes the slot when the server
     /// has none and takes the one there otherwise. Answers the cursor the stream starts from, with
@@ -1714,6 +1758,8 @@ impl Engine {
                 self.persist_needed |= {
                     let foreign = std::mem::take(&mut self.txn_foreign);
                     let seen = std::mem::take(&mut self.txn_view_seen);
+                    // E3a: from the first delivered change, a source read needs the xid fence.
+                    self.pg_delivered |= seen;
                     foreign && seen
                 };
                 self.after_boundary();
@@ -2000,6 +2046,8 @@ impl Engine {
             }
         }
         let marked = Self::postgres_truncate_mark(&mut self.slots, &truncated, &at);
+        // E3a: a delivered change, as a row is ([`Engine::pg_delivered`]).
+        self.pg_delivered = true;
         if marked.is_empty() {
             debug!(
                 relations = ?truncated.relations,
@@ -2931,8 +2979,11 @@ impl Engine {
                 // Prune allocates nothing and issues no query; expired entries drop their owned
                 // image keys (each entry dropped once).
                 //
-                // Unless defs_dirty, pending_floor(false) (lag.rs:1222,697-705) clones the
-                // boundary and floor_pins_of walks the V slots (lag.rs:548-617). With held =
+                // Unless defs_dirty, pending_floors_of(.., false) clones the boundary and
+                // floor_pins_of walks the V slots, one flag per pin and one flag and one mode-tag
+                // compare per live version saying whether the engine's floor counts its buffer
+                // (engine_floor_skips; the views' floor is the same walk's other minimum, a
+                // borrowed Cow, no copy). With held =
                 // false the two lookback pins (lag.rs:575,602) are skipped, so no
                 // recent.floor walk runs. For each non-error live version, the l.lag loop
                 // (lag.rs:584-600) visits L_v = lag.len() entries; lag is a BTreeMap keyed by
@@ -2941,12 +2992,15 @@ impl Engine {
                 // The other pins add at most four per slot (stale_since, since, building_floor
                 // and dedup.pinned: one map get, exec.rs:975-979, then an O(1) slot lookup,
                 // dedup/mod.rs:472-476,1142-1150). There is no SQL query. With P pin visits
-                // (P <= 4V + sum_v G_v), at most P+V+4 Position clones are made, each one
-                // file-name String: P in lower_pos, at most V in dedup.pinned, and four fixed
-                // copies (read, pending_floor's to_position, pending_floor_of's initial floor,
-                // applied(); source/mod.rs:164, lag.rs:231,697,1198, metrics.rs:1074-1079).
-                // No collection is allocated; the final bool take/OR has no query or
-                // allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
+                // (P <= 4V + sum_v G_v), the walk makes O(V + sum_v G_v) Position compares.
+                // pending_floors_of copies the boundary once into its result and lower_pos lowers
+                // into that existing Position with clone_from, so an improving pin does not make a
+                // fresh Position or file-name allocation once the result has sufficient capacity
+                // (a first value or a longer file name can allocate). At most V owned positions can
+                // also come from dedup.pinned; read, the initial floor and applied() are three fixed
+                // copies. views_applied's raise copies into the position it holds
+                // (Position::clone_from reuses the buffer: no allocation once it holds one). No
+                // collection is allocated; the final bool take/OR has no query or allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
                 // O(K*(1+A+sum_v(...))) scan, the optional lost-table scan and this boundary
                 // work; an affected DDL adds the nested product and the per-todo work above.
                 // Per transaction (COMMIT/XID) the boundary work is O(sum_v (A_v + G_v + 4))
@@ -5988,10 +6042,13 @@ mod live {
         let mut read = BuildRead::start(&read_client, &layout, &plan, &exported)
             .await
             .expect("the build read on the exported snapshot");
-        let build_rows = read
-            .next_chunk(crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"))
-            .await
-            .expect("the build's rows");
+        let mut build_rows = Vec::new();
+        read.next_chunk(
+            crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"),
+            &mut build_rows,
+        )
+        .await
+        .expect("the build's rows");
         assert_eq!(
             build_rows.len(),
             3,
@@ -6112,8 +6169,7 @@ mod live {
         // current state — the statement the flush's sweep runs for a whole-view ask — is the
         // source's content. The build's rows came from the snapshot; this is what the mark buys.
         // Read here, before the teardown drops the leg's schema out from under it.
-        let sweep_sql = layout
-            .source_sql_family(Family::Postgres, &plan, None)
+        let sweep_sql = crate::pgsrc::build::build_read_sql(&layout, &plan)
             .expect("the plan's PostgreSQL read");
         let sweep_client = session(server, &s).await;
         let swept: Vec<String> = sweep_client

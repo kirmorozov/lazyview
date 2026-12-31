@@ -213,7 +213,10 @@ struct Version {
     /// Source schema changed under it: kept readable but no longer maintained.
     frozen: bool,
     /// Replay position of the oldest change not yet in this table (buffered in `dirty`, or a
-    /// rebuild pending or in flight). The saved and the reported position never pass it.
+    /// rebuild pending or in flight). The saved and the reported position never pass it, unless
+    /// the version is a maintained full-mode one: a start builds that table from a whole read
+    /// instead of replaying the changes it deferred, and only its view's own floor (`/stats`'
+    /// `since`) waits for them ([`lag::engine_floor_skips`]).
     since: Option<Position>,
     /// Targets whose writes failed: units still to apply there, retried with backoff while the
     /// other targets are maintained as usual.
@@ -433,7 +436,9 @@ enum FloorPin<'a> {
     /// yet). Held until a build started after it is swapped in.
     Stale { def_id: u64 },
     /// What the live version still owes its table: the replay position of its oldest buffered
-    /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]).
+    /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]). A maintained
+    /// full-mode version's is in its view's own floor and not in the engine's: a start builds that
+    /// table from a whole read instead of resuming it ([`lag::engine_floor_skips`]).
     LiveSince { def_id: u64 },
     /// The dedup core's oldest buffered id of the definition.
     Dedup { def_id: u64 },
@@ -1415,6 +1420,10 @@ struct Buffered {
     err: Option<anyhow::Error>,
 }
 
+/// The `/stats` reason (`last_build`) of [`BuildKind::Start`].
+const START_WHOLE_READ: &str =
+    "start: kept in full mode, built from a whole read (its deferred changes are not in the saved position)";
+
 /// Why a build runs: what it does to the unchanged live version, and how it is counted. The reason
 /// strings it produces are the engine's vocabulary of a whole-view rebuild —
 /// `tests/common/soakcheck.rs` (`UNOWNED_REASONS`) and `tests/soak_widen.rs` read them, so the two
@@ -1423,6 +1432,14 @@ enum BuildKind {
     /// Replaces the live version: a new definition, target list or source schema, a rebuild
     /// request, a Full-mode cadence refresh, or an unknown-units heal of an incremental view.
     Replace,
+    /// A start's whole read of a view whose table is not resumed because of its FULL mode: the
+    /// plan is in full mode, or the last run kept the table in full mode (`_lazyview_state.mode`)
+    /// whatever its plan is now. A first build otherwise (counted as `Replace`'s first build is),
+    /// with its own reason ([`START_WHOLE_READ`]). Why no resume can serve such a table: the changes
+    /// it deferred to its refresh slot are not in the saved position — the engine's floor leaves a
+    /// maintained full-mode version's own buffer out ([`lag::engine_floor_skips`]) — so no replay
+    /// from that position brings them in, and a resumed table would miss them for good.
+    Start,
     /// Builds `targets` onto the unchanged live version: targets the view was never built on
     /// (startup resume, a target that was down and answered again — `Engine::retry_down`). Counted
     /// as a whole rebuild, which is what the soak suite's budget expects for "a target that came
@@ -1967,6 +1984,16 @@ struct Engine {
     pg_ack_recheck: Option<Instant>,
     /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
     pg_reopen: bool,
+    /// A PostgreSQL source's first build wave (E3a): the ONE exported snapshot every build the
+    /// start begins reads at, `Some` only while the start begins those builds
+    /// (`Engine::load_slots`). Each build holds its own clone until its read has taken the snapshot;
+    /// the engine keeps none, so the export session closes when the last of them has.
+    pg_first_build: Option<Arc<build::FirstBuild>>,
+    /// A PostgreSQL stream has delivered a change of a table the views read since this run began
+    /// (a committed transaction with a row, or a `TRUNCATE` record): from then on a source read
+    /// must be fenced by the server's snapshot, which `Engine::fence` refuses to answer until E3c
+    /// wires the xid fence into the flush. Set once per transaction at its commit, never per row.
+    pg_delivered: bool,
     /// The replay window of a run that resumed from a saved position (#393): the source's binlog
     /// end, read once at the start. The run before this one saved its position only after a
     /// flush had written every target, so it may have left the targets of one view at different
