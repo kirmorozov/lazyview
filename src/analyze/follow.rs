@@ -822,7 +822,7 @@ mod tests {
         let mut e = call(
             "TIMESTAMPDIFF",
             [
-                Expr::Identifier(qident("SECOND")),
+                Expr::Identifier(sqlparser::ast::Ident::new("SECOND")),
                 alias_column(&p.aliases[2], 1),
                 alias_column(&p.aliases[2], 0),
             ],

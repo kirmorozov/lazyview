@@ -100,7 +100,9 @@ pub(crate) fn plan_block_or_full(
     why_full: Option<&str>,
 ) -> Result<ViewPlan> {
     let shape = QueryShape::of_query(&def.query);
-    plan_block_impl(def, default_schema, tables, why_full, true, shape)
+    let mut plan = plan_block_impl(def, default_schema, tables, why_full, true, shape)?;
+    plan.constant_keys = follow::constant_key_templates(&plan)?;
+    Ok(plan)
 }
 
 /// The proof pieces collected by the block planner. `distinct_outputs` is filled separately from
@@ -1487,7 +1489,6 @@ fn plan_block_impl(
         branch: None,
     };
     plan.sql = Statements::of(&plan)?;
-    plan.constant_keys = follow::constant_key_templates(&plan)?;
     if plan.family != Family::Mysql {
         // What the refreshes read is the whole tree with every hidden column: printed once here,
         // so a form the family cannot say refuses the view now, by name, and never a build.

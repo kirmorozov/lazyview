@@ -113,6 +113,12 @@ pub(crate) fn plan_block(
     if let Err(why) = attach_semis(&mut plan, b, tables) {
         return Ok(Err(why));
     }
+    // The normalized plan still has semi-join markers until `attach_semis` finishes. Build the
+    // derived per-key templates only now, after aliases and the WHERE clause are final.
+    plan.constant_keys = match follow::constant_key_templates(&plan) {
+        Ok(templates) => templates,
+        Err(e) => return Ok(Err(Refused::Reason(e.to_string()))),
+    };
     Ok(Ok(plan))
 }
 
@@ -240,10 +246,6 @@ fn attach_semis(
     }
     plan.lookup_where = Some(Box::new(lookup_where));
     plan.sql = Statements::of(plan).map_err(|e| Refused::Reason(e.to_string()))?;
-    // Semi-join lowering appends aliases and changes the WHERE clause. Rebuild the derived
-    // per-key templates afterwards so they cannot retain marker calls or old alias indices.
-    plan.constant_keys = follow::constant_key_templates(plan)
-        .map_err(|e| Refused::Reason(e.to_string()))?;
     Ok(())
 }
 
