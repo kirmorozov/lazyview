@@ -842,9 +842,12 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
             .unwrap();
         got.push((name.into(), v));
     }
-    read.next_chunk(ChunkRows::new(10).expect("10 rows is a chunk"), &mut Vec::new())
-        .await
-        .unwrap();
+    read.next_chunk(
+        ChunkRows::new(10).expect("10 rows is a chunk"),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     read.finish().await.unwrap();
     drop(reader);
     drop(session);

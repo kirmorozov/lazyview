@@ -643,7 +643,10 @@ impl<'c> BuildRead<'c> {
         let fetch = self.fetch_for(rows).await?;
         let stream = self
             .client
-            .query_raw(&fetch, std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>())
+            .query_raw(
+                &fetch,
+                std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>(),
+            )
             .await
             .with_context(|| {
                 format!(

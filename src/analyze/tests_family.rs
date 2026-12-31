@@ -183,8 +183,7 @@ fn a_postgres_layout_reads_not_null_off_the_plan() {
     .into_iter()
     .collect();
     let not_null = |family: Family, select: &str| {
-        let def =
-            parse_definition_in(family, &format!("CREATE VIEW v AS {select}")).unwrap();
+        let def = parse_definition_in(family, &format!("CREATE VIEW v AS {select}")).unwrap();
         let p = plan(&def, "s", &cat).unwrap();
         assert!(p.is_incremental(), "{family:?} {select}: {:?}", p.mode);
         let hidden: Vec<usize> = (0..p.unit_exprs.len())
