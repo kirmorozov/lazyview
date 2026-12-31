@@ -373,6 +373,7 @@ fn http_lines(lines: &mut BTreeSet<String>) {
     collect_json(lines, "/stats", &empty.to_json());
     let view = crate::stats::ViewSnapshot {
         last_whole_view_refresh: Some(("contract".into(), 1)),
+        last_build: Some(("contract".into(), 1)),
         since: Some(("0/1".into(), 1)),
         failed_indexes: vec![crate::stats::FailedIndex::default()],
         pending_indexes: vec![crate::stats::PendingIndex::default()],

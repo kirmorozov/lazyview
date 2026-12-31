@@ -38,7 +38,7 @@
 //! image is decided by the view's join condition, which only the server evaluates.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -191,11 +191,22 @@ impl LookbackTotals {
     }
 }
 
+/// The exact `from` positions held at each binlog ordering key. The outer map finds the oldest
+/// ordering key; the inner map keeps distinct positions whose `Position::cmp` is equal (different
+/// file spellings can have the same numeric file sequence), so a removed position cannot leave a
+/// stale representative behind.
+type FromCounts = BTreeMap<(u64, u64), HashMap<Position, usize>>;
+
 /// Remembered images of one view version.
 pub struct Lookback {
     // `extend` merges independently produced sequences, so insertion order does not order
     // `until`. The heap keeps the expiry frontier at the front without scanning retained entries.
     held: BinaryHeap<Reverse<Held>>,
+    /// The `from` of every held entry, counted by its ordering key and exact position. The first
+    /// outer key and one inner key give an actual held position, so [`Lookback::floor`] does not
+    /// scan the H entries. An entry's position is counted when it is remembered and uncounted when
+    /// it is pruned.
+    froms: FromCounts,
     /// Per alias: the images of all held entries ([`HeldImages`]).
     images: Vec<HeldImages>,
     /// Hop answers are independent of the held-image window: they live until a chain changes or
@@ -213,6 +224,7 @@ impl Default for Lookback {
     fn default() -> Self {
         Self {
             held: BinaryHeap::new(),
+            froms: BTreeMap::new(),
             images: Vec::new(),
             hops: None,
             branches: Vec::new(),
@@ -335,17 +347,55 @@ impl Lookback {
         &mut self.branches[branch]
     }
 
+    /// Counts one held entry's exact `from` position. The outer lookup uses the same numeric key
+    /// as `Position::cmp`; the inner lookup uses `Position`'s exact equality and hash.
+    fn count_from(&mut self, from: &Position) {
+        let order = crate::source::mysql::position_key(from);
+        let positions = self.froms.entry(order).or_default();
+        match positions.get_mut(from) {
+            Some(n) => *n += 1,
+            None => {
+                positions.insert(from.clone(), 1);
+            }
+        }
+    }
+
+    /// Uncounts one pruned entry and removes an empty ordering bucket. No position is copied.
+    fn uncount_from(&mut self, from: &Position) {
+        let order = crate::source::mysql::position_key(from);
+        let empty = {
+            let positions = self
+                .froms
+                .get_mut(&order)
+                .expect("every held entry's `from` is counted");
+            let n = positions
+                .get_mut(from)
+                .expect("every held entry's exact `from` is counted");
+            *n -= 1;
+            if *n == 0 {
+                positions.remove(from);
+            }
+            positions.is_empty()
+        };
+        if empty {
+            self.froms.remove(&order);
+        }
+    }
+
     /// Remembers the new `images` of `aliases`, looked up against a state in which every visible
     /// change is before `until`; `from` is the replay position of the oldest change among them.
     ///
-    /// Cost: expected O(I + P + K + log H + D) work and O(K) allocations, for K new images (each
-    /// counted into its alias's [`HeldImages`], and copied once when no entry holds it yet), P =
-    /// `aliases.len()`, and H held entries (the heap push). I = `images.len()` is the plan's
-    /// alias count (`ViewPlan::aliases`, fixed when the plan is built); the per-alias sets are
-    /// sized to it once per version, so the I term is accounted for by the first remember only. The totals
-    /// adjustment is O(1) local work + O(D) ancestor updates, where D is the UNION nesting depth
-    /// of this view (fixed at planning time, not data); its parent walk allocates nothing. The
-    /// O(K) allocations above belong to the new images and heap entry.
+    /// Cost: expected O(I + P + K + log H + D) work and O(K + log H) allocations, for K new images
+    /// (each counted into its alias's [`HeldImages`], and copied once when no entry holds it yet),
+    /// P = `aliases.len()`, and H held entries. The heap push and counting `from` into `froms` use
+    /// one O(log H) outer ordering-key descent plus an expected-O(1) exact-position hash lookup; a
+    /// newly counted exact position also copies `from` and allocates its map nodes/buckets. I =
+    /// `images.len()` is the plan's alias count (`ViewPlan::aliases`, fixed when the plan is built);
+    /// the per-alias sets are sized to it once per version, so the I term is accounted for by the
+    /// first remember only. The totals adjustment is O(1) local work + O(D) ancestor updates, where
+    /// D is the UNION nesting depth of this view (fixed at planning time, not data); its parent walk
+    /// allocates nothing. The allocations above belong to the new images, heap entry and new index
+    /// keys.
     pub fn remember(
         &mut self,
         until: Position,
@@ -370,6 +420,7 @@ impl Lookback {
         }
         if !kept.is_empty() {
             let added = kept.len();
+            self.count_from(&from);
             self.held.push(Reverse(Held {
                 until,
                 from,
@@ -385,9 +436,10 @@ impl Lookback {
     ///
     /// Cost: with H held entries, X expired entries and E images in them, expected
     /// O(X log H + E) local work at one Lookback: the frontier `peek` is O(1), each of the X pops
-    /// sifts down in O(log H), and each of the E images is uncounted from its alias's
-    /// [`HeldImages`] in expected O(1). An entry lists its images with their aliases, so no alias
-    /// slot is scanned; nothing is allocated. Each nonzero totals adjustment at a node is O(1)
+    /// sifts down in O(log H) and uncounts its `from` with one O(log H) outer ordering-key lookup
+    /// plus an expected-O(1) exact-position hash lookup, and each of the E images is uncounted from
+    /// its alias's [`HeldImages`] in expected O(1). An entry lists its images with their aliases, so
+    /// no alias slot is scanned; nothing is allocated. Each nonzero totals adjustment at a node is O(1)
     /// local work + O(D) ancestor updates, where D is the UNION nesting depth of this view (fixed
     /// at planning time, not data); the parent walk allocates nothing. The recursive UNION
     /// housekeeping pass adds one O(1) frontier check per visited branch node and applies the same
@@ -405,8 +457,10 @@ impl Lookback {
             let Some(Reverse(expired)) = self.held.pop() else {
                 unreachable!("the frontier was just present")
             };
-            removed += expired.images.len();
-            for (a, key) in &expired.images {
+            let Held { from, images, .. } = expired;
+            self.uncount_from(&from);
+            removed += images.len();
+            for (a, key) in &images {
                 // An image several held entries hold stays until the last of them is dropped.
                 self.images[*a].remove(key);
             }
@@ -426,10 +480,21 @@ impl Lookback {
 
     /// Replay position of the oldest remembered change (the saved position must not pass it).
     /// A UNION root takes the minimum over its independent branch floors.
+    ///
+    /// Cost: per Lookback node the first outer key of `froms` (O(log H) node steps, since there are
+    /// at most H distinct ordering keys) and one expected-O(1) inner key lookup; no held entry is
+    /// visited. The inner key is an actual held `Position`, even when several exact positions have
+    /// the same binlog ordering key. One compare per candidate in the min: at most B candidates for
+    /// the B plan-fixed nodes of a UNION (B = 1 without one). The work is logarithmic in H, never a
+    /// scan of the held entries, and allocates nothing.
     pub fn floor(&self) -> Option<&Position> {
-        self.held
-            .iter()
-            .map(|h| &h.0.from)
+        let own = self
+            .froms
+            .first_key_value()
+            .and_then(|(_, positions)| positions.keys().next());
+        #[cfg(test)]
+        work::floor_candidate(u64::from(own.is_some()));
+        own.into_iter()
             .chain(self.branches.iter().filter_map(Lookback::floor))
             .min()
     }
@@ -448,12 +513,14 @@ impl Lookback {
 
     /// Adds `other`'s entries (a new target joined the live version): each image is counted
     /// into this version's [`HeldImages`] and shares its copy where one is held already. Once per
-    /// target join, O(E) for `other`'s E images plus a heap push per entry. UNION branches merge
-    /// by branch number, recursively moving their entries without recounting their heaps. Each
-    /// node's nonzero totals adjustment is O(1) local work + O(D) ancestor updates, where D is the
-    /// UNION nesting depth of this view (fixed at planning time, not data); the parent walk
-    /// allocates nothing. The recursive branch pass is plan-fixed and does not make that walk
-    /// depend on E or H.
+    /// target join, expected O(E + H_o log H) work for `other`'s E images and H_o entries: one heap
+    /// push per entry and one outer ordering-key/inner exact-position update per distinct incoming
+    /// `from` (at most H_o), with keys moved rather than copied. UNION branches merge by branch
+    /// number, recursively moving their entries without recounting their heaps. Each node's nonzero
+    /// totals adjustment is O(1) local work + O(D) ancestor updates, where D is the UNION nesting
+    /// depth of this view (fixed at planning time, not data); the parent walk allocates nothing.
+    /// The recursive branch pass adds only the plan-fixed branch structure; its entries are included
+    /// in H_o and E.
     pub fn extend(&mut self, mut other: Lookback) {
         // Detach first: if the incoming node was a branch, its old parent must lose the whole
         // subtree before the destination adds those entries to its own tree.
@@ -477,6 +544,12 @@ impl Lookback {
                 *key = self.images[*a].add(key, || shared);
             }
             self.held.push(Reverse(entry));
+        }
+        for (order, positions) in other.froms {
+            let mine = self.froms.entry(order).or_default();
+            for (from, n) in positions {
+                *mine.entry(from).or_insert(0) += n;
+            }
         }
         // One aggregate adjustment per node keeps ancestor propagation independent of E.
         self.totals.adjust(added as isize);
@@ -1039,8 +1112,8 @@ fn hop_held_gauge() -> &'static crate::metrics::HeldGauge {
     GAUGE.get_or_init(|| crate::metrics::held_gauge(HOP_HELD_KIND))
 }
 
-/// Test-only counts of heap comparisons, image visits, frontier checks and totals propagation on
-/// the measured paths. Each counter is per test thread, so the two sizes can be checked without
+/// Test-only counts of heap comparisons, image visits, frontier checks, totals propagation and
+/// floor candidates on the measured paths. Each counter is per test thread, so the two sizes can be checked without
 /// timing or sharing a global counter.
 #[cfg(test)]
 pub(crate) mod work {
@@ -1051,6 +1124,7 @@ pub(crate) mod work {
         static VISITS: Cell<u64> = const { Cell::new(0) };
         static FRONTIERS: Cell<u64> = const { Cell::new(0) };
         static PROPAGATIONS: Cell<u64> = const { Cell::new(0) };
+        static FLOOR_CANDIDATES: Cell<u64> = const { Cell::new(0) };
     }
 
     pub(crate) fn compare() {
@@ -1085,6 +1159,15 @@ pub(crate) mod work {
 
     pub(crate) fn take_propagations() -> u64 {
         PROPAGATIONS.with(|v| v.replace(0))
+    }
+
+    /// Positions [`super::Lookback::floor`] took as candidates for its minimum.
+    pub(crate) fn floor_candidate(n: u64) {
+        FLOOR_CANDIDATES.with(|v| v.set(v.get() + n));
+    }
+
+    pub(crate) fn take_floor_candidates() -> u64 {
+        FLOOR_CANDIDATES.with(|v| v.replace(0))
     }
 }
 
@@ -1129,6 +1212,17 @@ mod tests {
     /// Every alias's dense keys and slots describe the same set, each key once at its index,
     /// counted by exactly the held entries that hold it.
     fn assert_consistent(lb: &Lookback) {
+        // `froms` counts exactly the held entries' exact `from`s at their ordering keys.
+        let mut froms = FromCounts::new();
+        for e in &lb.held {
+            let order = crate::source::mysql::position_key(&e.0.from);
+            *froms
+                .entry(order)
+                .or_default()
+                .entry(e.0.from.clone())
+                .or_insert(0) += 1;
+        }
+        assert_eq!(lb.froms, froms);
         for (a, h) in lb.images.iter().enumerate() {
             assert_eq!(h.keys.len(), h.slots.len());
             for (i, k) in h.keys.iter().enumerate() {
@@ -1233,7 +1327,9 @@ mod tests {
     /// its P aliases and K images, a prune the E images of its expired entries, and neither
     /// visits held images or alias slots beyond those (the plan here has I = 3 aliases), at
     /// H = 1 000 and 10 000 held entries (counters reset right before each call). Allocations are
-    /// counted too: a remember allocates for its own images only, a prune nothing.
+    /// counted too: a remember allocates for its own images, plus, when no held entry has its exact
+    /// `from` yet, that position's copy and the index's node/bucket allocations (at most one B-tree
+    /// node per level plus the inner hash storage); a prune allocates nothing.
     #[test]
     fn remember_and_prune_work_does_not_grow_with_held_window() {
         const EXPIRED: usize = 32;
@@ -1256,8 +1352,10 @@ mod tests {
                 h.keys.reserve(1);
                 h.slots.reserve(1);
             }
+            // A `from` a held entry already has (the version still holds the same oldest
+            // change): counted onto its key, nothing copied.
             let img = imgs(&[&[n as i64], &[], &[n as i64 + 1]]);
-            let (until, from) = (pos(n as u64 + 1), pos(n as u64));
+            let (until, from) = (pos(n as u64 + 1), pos(n as u64 - 1));
             work::take_visits();
             let ((), allocs) =
                 crate::alloc_measure::count(|| lb.remember(until, from, &[0, 2], &img));
@@ -1266,6 +1364,31 @@ mod tests {
             assert_eq!(remembered[i].1, 1 + 2 * 2, "allocations at H={n}");
             assert_eq!(remembered[i].0, 2 + 2, "P + K at H={n}");
             assert_consistent(&lb);
+            // A new exact `from`: one copy of it, at most one outer B-tree node per level and the
+            // inner hash storage for the new position.
+            lb.held.reserve(1);
+            for h in &mut lb.images {
+                h.keys.reserve(1);
+                h.slots.reserve(1);
+            }
+            let img = imgs(&[&[n as i64 + 2], &[], &[n as i64 + 3]]);
+            let (until, from) = (pos(n as u64 + 2), pos(n as u64));
+            let ((), allocs) =
+                crate::alloc_measure::count(|| lb.remember(until, from, &[0, 2], &img));
+            let levels = (usize::BITS - n.leading_zeros()) as usize;
+            assert!(
+                (1 + 2 * 2 + 1..=1 + 2 * 2 + 1 + levels).contains(&allocs),
+                "a new `from` at H={n}: {allocs} allocations"
+            );
+            assert_eq!(work::take_visits(), 2 + 2, "P + K at H={n}");
+            assert_eq!(lb.floor(), Some(&pos(0)));
+            assert_eq!(
+                lb.froms
+                    .values()
+                    .map(|positions| positions.values().sum::<usize>())
+                    .sum::<usize>(),
+                lb.held.len()
+            );
 
             // D = 32 expired entries with E = 64 images.
             let mut lb = Lookback::default();
@@ -1813,6 +1936,117 @@ mod tests {
             assert_eq!(work::take_visits(), 2);
             assert_eq!(lb.branch_mut(0).key_count(), 0);
             assert_eq!(lb.branch_mut(1).key_count(), sibling_size);
+        }
+    }
+
+    /// Guard R3 (#1004): `floor` is read by the position save and a source DDL's resume claim,
+    /// and nothing configured bounds the H held batches it reads over. At H = 10 and 10 000 it
+    /// takes one candidate per Lookback node (1 plain, the 2 arms of a UNION root), makes no heap
+    /// comparison, visits no image and allocates nothing: the same counts at both sizes. The
+    /// oldest `from` is placed at the back of the `until` order, so a front-of-heap answer would
+    /// be wrong, and the floor follows a prune that drops it, a shared `from` and an `extend`.
+    #[test]
+    fn floor_work_does_not_grow_with_held_batches() {
+        let mut measured = [[0u64; 5]; 2];
+        for (i, n) in [10usize, 10_000].into_iter().enumerate() {
+            let window = |lb: &mut Lookback| {
+                // Batch k: `until` k + 1, `from` 2n - k: the oldest change has the latest window.
+                for k in 0..n {
+                    let (until, from) = (pos(k as u64 + 1), pos((2 * n - k) as u64));
+                    lb.remember(until, from, &[0], &imgs(&[&[k as i64]]));
+                }
+            };
+            let mut lb = Lookback::default();
+            window(&mut lb);
+            let mut union = Lookback::default();
+            window(union.branch_mut(0));
+            window(union.branch_mut(1));
+            work::take();
+            work::take_visits();
+            work::take_floor_candidates();
+
+            let (plain, allocs) = crate::alloc_measure::count(|| lb.floor().map(|p| p.pos));
+            let plain_candidates = work::take_floor_candidates();
+            let (root, root_allocs) = crate::alloc_measure::count(|| union.floor().map(|p| p.pos));
+            let root_candidates = work::take_floor_candidates();
+            let (compares, visits) = (work::take(), work::take_visits());
+            assert_eq!(plain, Some(n as u64 + 1), "the oldest `from` at H={n}");
+            assert_eq!(root, Some(n as u64 + 1), "the UNION root's at H={n}");
+            assert_eq!((plain_candidates, root_candidates), (1, 2), "at H={n}");
+            assert_eq!(
+                (compares, visits, allocs, root_allocs),
+                (0, 0, 0, 0),
+                "at H={n}"
+            );
+            measured[i] = [
+                plain_candidates,
+                root_candidates,
+                compares,
+                visits,
+                (allocs + root_allocs) as u64,
+            ];
+            println!(
+                "H={n}: floor candidates plain={plain_candidates} union-root={root_candidates}; \
+                 heap compares={compares} image visits={visits} allocations={}",
+                allocs + root_allocs
+            );
+
+            // A prune that drops every batch but the oldest-`from` one keeps it as the floor; a
+            // second batch with the same `from` keeps it until both are dropped.
+            lb.prune(&pos(n as u64 - 1));
+            assert_eq!(lb.floor(), Some(&pos(n as u64 + 1)));
+            lb.remember(pos(3 * n as u64), pos(n as u64 + 1), &[0], &imgs(&[&[-1]]));
+            lb.prune(&pos(n as u64));
+            assert_eq!(
+                lb.floor(),
+                Some(&pos(n as u64 + 1)),
+                "the shared `from` stays"
+            );
+            lb.prune(&pos(3 * n as u64));
+            assert_eq!(lb.floor(), None);
+            // An `extend` brings its own oldest change.
+            let mut incoming = Lookback::default();
+            incoming.remember(pos(4 * n as u64), pos(7), &[0], &imgs(&[&[-2]]));
+            lb.extend(incoming);
+            assert_eq!(lb.floor(), Some(&pos(7)));
+            assert_consistent(&lb);
+        }
+        assert_eq!(measured[0], measured[1]);
+    }
+
+    /// `Position::cmp` orders by numeric file sequence and offset, while its derived equality
+    /// also compares the file spelling. A floor index must therefore not leave the first spelling
+    /// behind after that exact entry is pruned. Exercise both a direct remember and an extend.
+    #[test]
+    fn floor_keeps_exact_positions_when_order_keys_tie() {
+        let first = Position {
+            file: "binlog.000001".into(),
+            pos: 10,
+        };
+        let second = Position {
+            file: "binlog.1".into(),
+            pos: 10,
+        };
+        assert_ne!(first, second);
+        assert_eq!(first.cmp(&second), Ordering::Equal);
+
+        for use_extend in [false, true] {
+            let mut lb = Lookback::default();
+            lb.remember(pos(100), first.clone(), &[0], &imgs(&[&[1]]));
+            if use_extend {
+                let mut incoming = Lookback::default();
+                incoming.remember(pos(200), second.clone(), &[0], &imgs(&[&[2]]));
+                lb.extend(incoming);
+            } else {
+                lb.remember(pos(200), second.clone(), &[0], &imgs(&[&[2]]));
+            }
+            assert_consistent(&lb);
+            lb.prune(&pos(100));
+            assert_eq!(lb.floor(), Some(&second), "extend={use_extend}");
+            assert_consistent(&lb);
+            lb.prune(&pos(200));
+            assert_eq!(lb.floor(), None, "extend={use_extend}");
+            assert_consistent(&lb);
         }
     }
 

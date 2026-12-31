@@ -791,6 +791,20 @@ impl Engine {
         // source would have taken the timing fallback below as if it were a fence — the silent
         // degradation the owner rule forbids. A PostgreSQL source's fence is its own server's
         // snapshot (`crate::pgsrc::fence`, run by the flush at the slot's boundary), never a wait.
+        //
+        // E3a's one exact answer before E3c wires that fence into the flush: while the stream has
+        // delivered no change of a table the views read since this run began (`pg_delivered`, and
+        // the transaction open now), there is no delivered transaction a read could miss — every
+        // read sees at least the state the run started from (the first wave's exported snapshot,
+        // or the saved position a resumed run's views were applied to), and whatever commits later
+        // is delivered later and answered then. That is what lets a first build swap in. From the
+        // first delivered change on, the refusal below stands, unchanged.
+        if self.cfg.source_family == crate::dialect::Family::Postgres
+            && !self.pg_delivered
+            && !self.txn_view_seen
+        {
+            return Ok(true);
+        }
         refuse_postgres_at_fence(self.cfg.source_family)?;
         // Read endpoint (PR G §3.1): the one wait of the flush is the executed **set** at the
         // operator's bound, on the read connection (visibility is a server property: one wait
@@ -1067,7 +1081,7 @@ impl Engine {
     }
 
     /// Saves the position replay must restart from: never past a change still pending (see
-    /// [`Self::pending_floor`]) or an open prepared XA transaction (its rows must be re-read
+    /// [`crate::engine::lag::pending_floor_of`]) or an open prepared XA transaction (its rows must be re-read
     /// after a restart to be applied at XA COMMIT), unless that one stayed unresolved for
     /// longer than [`XA_PIN_MAX`]. The boundary is a real resume point (`Cursor::is_some`), so
     /// it needs no guard here; [`meta::load_position`] is the one place that can hand back no
