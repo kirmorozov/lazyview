@@ -413,16 +413,22 @@ fn the_loader_reads_every_row_without_panicking() {
     // `Relation` message takes — one of the four below read without its `Option` — fails here.
     //
     // The existence read: `pg_class.relkind`, the loader's first `Option` — its `None` is the missing
-    // table — and the statement has no non-null column to read beside it.
+    // table — and the statement has no non-null column to read beside it. It lives in the planner's
+    // loader, which `load_table_pg` calls (E3a), so the reader and the planner read one way.
     assert_eq!(
-        used("load_table_pg", "col"),
+        used("planner_table_pg", "col"),
         0,
         "the existence read is all `Option`"
     );
     assert_eq!(
-        used("load_table_pg", "col::<Option<String>>"),
+        used("planner_table_pg", "col::<Option<String>>"),
         1,
         "and it is spelled as the `Option` it is"
+    );
+    assert_eq!(
+        used("load_table_pg", "col"),
+        0,
+        "the reader's loader reads no row of its own"
     );
     // The columns: `attname`, the `format_type` text and the two `"char"` flags cast to text, the
     // `attnotnull` bool, and the generated column's expression — the one `pg_attrdef` `LEFT JOIN`

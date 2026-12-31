@@ -1334,6 +1334,9 @@ pub struct StateRow {
     pub definition_id: u64,
     pub hash: String,
     pub state: String,
+    /// The mode the row was last written under (`full` or `incremental`, `unknown` without a
+    /// plan): a start resumes no table its last run kept in `full` mode (`Engine::try_resume`).
+    pub mode: String,
     /// The table was created by lazyview (and may be replaced or dropped by it).
     pub managed: bool,
     /// The access plan EXPLAIN text written with the state (NULL before the column existed).
@@ -1393,27 +1396,11 @@ pub async fn load_state_for_definition<'a>(
 }
 
 const STATE_SELECT_MYSQL: &str =
-    "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, \
-     `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
+    "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `mode`, \
+     `managed`, `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
      CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR), \
      CAST(`carry_indexes` AS CHAR) \
      FROM `_lazyview_state`";
-
-#[allow(clippy::type_complexity)]
-type StateRowTuple = (
-    String,
-    String,
-    u64,
-    String,
-    String,
-    i64,
-    Option<String>,
-    i64,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
 
 fn state_select_mysql(for_definition: bool) -> String {
     let mut sql = STATE_SELECT_MYSQL.to_string();
@@ -1423,26 +1410,33 @@ fn state_select_mysql(for_definition: bool) -> String {
     sql
 }
 
-fn map_state_rows(rows: Vec<StateRowTuple>) -> HashMap<(String, String), StateRow> {
+/// Decode by column: thirteen values do not fit a mysql_async row tuple.
+fn map_state_rows(rows: Vec<mysql_async::Row>) -> Result<HashMap<(String, String), StateRow>> {
+    fn col<T: FromValue>(r: &mut mysql_async::Row, i: usize) -> Result<T> {
+        match r.take_opt::<T, usize>(i) {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => anyhow::bail!("_lazyview_state column {i}: unexpected value {:?}", e.0),
+            None => anyhow::bail!("_lazyview_state column {i} is missing"),
+        }
+    }
     rows.into_iter()
-        .map(
-            |(n, t, id, hash, state, managed, access, served, pending, failed, built, carried)| {
-                state_row(
-                    n,
-                    t,
-                    id,
-                    hash,
-                    state,
-                    managed != 0,
-                    access,
-                    served,
-                    pending,
-                    failed,
-                    built,
-                    carried,
-                )
-            },
-        )
+        .map(|mut r| {
+            Ok(state_row(
+                col(&mut r, 0)?,
+                col(&mut r, 1)?,
+                col(&mut r, 2)?,
+                col(&mut r, 3)?,
+                col(&mut r, 4)?,
+                col(&mut r, 5)?,
+                col::<i64>(&mut r, 6)? != 0,
+                col(&mut r, 7)?,
+                col(&mut r, 8)?,
+                col(&mut r, 9)?,
+                col(&mut r, 10)?,
+                col(&mut r, 11)?,
+                col(&mut r, 12)?,
+            ))
+        })
         .collect()
 }
 
@@ -1456,11 +1450,11 @@ async fn load_state_mysql_where(
     name: Option<&str>,
 ) -> Result<HashMap<(String, String), StateRow>> {
     let sql = state_select_mysql(name.is_some());
-    let rows: Vec<StateRowTuple> = match name {
+    let rows: Vec<mysql_async::Row> = match name {
         Some(name) => conn.exec(sql.as_str(), (name,)).await?,
         None => conn.query(sql.as_str()).await?,
     };
-    Ok(map_state_rows(rows))
+    map_state_rows(rows)
 }
 
 /// One `_lazyview_state` row as the engine sees it — the one mapping both families'
@@ -1474,6 +1468,7 @@ pub(crate) fn state_row(
     id: u64,
     hash: String,
     state: String,
+    mode: String,
     managed: bool,
     access: Option<String>,
     served: i64,
@@ -1492,6 +1487,7 @@ pub(crate) fn state_row(
             definition_id: id,
             hash,
             state,
+            mode,
             managed,
             access,
             rebuild_served: served.max(0) as u64,
