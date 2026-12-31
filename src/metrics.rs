@@ -469,6 +469,10 @@ pub struct HeldGauge {
 ///   `remove` — the ordered deadline range yields only due entries, so the work grows with the due
 ///   entries and not with the scheduled ones (pinned by
 ///   `replan_due_and_remove_work_follows_due_entries_at_two_sizes`);
+/// * [`down_deadline_read`]: one earliest down-target retry read by the same check
+///   (`crate::engine::Slot::down_deadline`) — the maintained minimum is one field read, not a walk
+///   over the slot's down targets and its target list (pinned by
+///   `down_deadline_work_is_constant_at_two_sizes`);
 /// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
 ///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
 ///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`);
@@ -492,6 +496,7 @@ pub(crate) mod work {
         static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
         static REPLAN_DEADLINE_ASKS: Cell<u64> = const { Cell::new(0) };
         static REPLAN_QUEUE_VISITS: Cell<u64> = const { Cell::new(0) };
+        static DOWN_DEADLINE_READS: Cell<u64> = const { Cell::new(0) };
         static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
         static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
         static UNIT_COPIES: Cell<u64> = const { Cell::new(0) };
@@ -540,6 +545,17 @@ pub(crate) mod work {
     /// The queued re-plans touched on this thread since the last call.
     pub(crate) fn take_replan_queue_visits() -> u64 {
         REPLAN_QUEUE_VISITS.with(|v| v.replace(0))
+    }
+
+    /// One down-target deadline read by the per-item flush check. The maintained minimum is one
+    /// field read; the walk it replaced visited every down entry of the slot.
+    pub(crate) fn down_deadline_read() {
+        DOWN_DEADLINE_READS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The down-target deadline reads made on this thread since the last call.
+    pub(crate) fn take_down_deadline_reads() -> u64 {
+        DOWN_DEADLINE_READS.with(|v| v.replace(0))
     }
 
     /// One trip through [`held_gauge`]: its mutex and the scan of the registered kinds.

@@ -30,7 +30,7 @@ use super::soakcheck::{
     counter, counters_since, quiesce_and_check, unix_now, view_rows, Attribution, Check, CheckRow,
     Lag, Ledger, MemRow, SourceLoss, ONE_LIFE_FROM_MIN,
 };
-use super::soakengine::{FullViews, Life, SoakEngine, Standing};
+use super::soakengine::{FullViews, Life, SoakEngine, Standing, ViewNow};
 use super::soakwork::PacedWriters;
 use super::workload::names;
 use super::*;
@@ -693,15 +693,20 @@ pub async fn run_event<E: SoakEngine>(
                 c.disconnect().await.ok();
                 wait_startup_drained(&mut ev, run.src).await?;
                 let before = ev.reading().await?.counters;
+                let before_views = ev.views().await?;
+                let before_view = before_views
+                    .view(run.src, &blocked)
+                    .cloned()
+                    .with_context(|| format!("{blocked} was not flushed at the outage baseline"))?;
                 let mut block = run.src.conn().await?;
                 install_block(&mut block, &blocked).await?;
                 let log = ev.log_path().to_path_buf();
                 let log_from = std::fs::metadata(&log).map_or(0, |m| m.len());
-                Ok::<_, anyhow::Error>((before, block, log, log_from))
+                Ok::<_, anyhow::Error>((before, before_view, block, log, log_from))
             }
             .await;
             run.writers.resume();
-            let (before, mut block, outage_log, outage_log_from) = match baseline {
+            let (before, before_view, mut block, outage_log, outage_log_from) = match baseline {
                 Ok(v) => v,
                 Err(e) => return Err(e),
             };
@@ -709,9 +714,10 @@ pub async fn run_event<E: SoakEngine>(
             let down = async {
                 // A target that refuses writes is only reported down when there are changes to
                 // apply to it: five failed retries (`regressions/availability.rs:289`), which the
-                // reg drives with its own inserts (`:283`) because nothing else writes. The event
-                // pauses the paced writers for its check, so it writes them itself: two rows to
-                // the table the blocked view reads, one more while the target is down.
+                // reg drives with its own inserts (`:283`) because nothing else writes. The paced
+                // writers keep going through the outage (§3), but nothing makes them write a row
+                // the blocked view reads in time, so the event writes them itself: two rows to the
+                // table the blocked view reads, one more while the target is down.
                 held_rows(run.src, 2).await?;
                 wait_down(&mut block, &blocked, &mut ev).await?;
                 held_rows(run.src, 1).await
@@ -749,18 +755,31 @@ pub async fn run_event<E: SoakEngine>(
             // failure. `/stats` lists only what an engine has flushed itself (`engine.rs:230`), and
             // this engine lived for one outage, so the event reads its own view rather than the
             // whole table: the strict "flushed but not listed in /stats" rule of §4 stays with the
-            // checks, which run on the run's engine after real traffic.
-            let refreshers: Vec<String> = match ev.views().await?.view(run.src, &blocked) {
+            // checks, which run on the run's engine after real traffic. The per-view counter is
+            // cumulative since this engine started, so compare it with the baseline taken after
+            // startup drained; an earlier approved DDL must not be charged to this outage.
+            let after_views = ev.views().await?;
+            let refreshers: Vec<String> = match after_views.view(run.src, &blocked) {
                 None => {
                     problems.push(format!(
                         "{blocked} was never flushed on the engine that saw the outage"
                     ));
                     Vec::new()
                 }
-                Some(vs) if vs.whole_view_refreshes > 0 => {
-                    vec![format!("{blocked}@source = {}", vs.whole_view_refreshes)]
+                Some(vs) => {
+                    let observation = build_observation(&before_view, vs);
+                    extra.push(format!(
+                        "blocked {blocked} build observation: {observation}"
+                    ));
+                    if vs.whole_view_refreshes > before_view.whole_view_refreshes {
+                        vec![format!(
+                            "{blocked}@source = {} ({observation})",
+                            vs.whole_view_refreshes - before_view.whole_view_refreshes
+                        )]
+                    } else {
+                        Vec::new()
+                    }
                 }
-                Some(_) => Vec::new(),
             };
             if !refreshers.is_empty() {
                 problems.push(format!(
@@ -768,22 +787,41 @@ pub async fn run_event<E: SoakEngine>(
                     refreshers.join(", ")
                 ));
             }
-            // The aggregate counter also counts startup and other views.  Read the target-qualified
-            // WARN window only after the engine has stopped, so its last housekeeping report is
-            // included and no partial line can be mistaken for a crossing.
+            // The aggregate counter also counts startup and other views.  The crossing over the
+            // blocked target's hold is read from the engine's own lines ([`HoldCrossings`] says
+            // what the engine promises and why the target its one WARN names is not part of it),
+            // only after the engine has stopped, so its last housekeeping report is included and
+            // no partial line can be mistaken for a crossing.
             ev.stop().await?;
-            let blocked_crossings =
-                lag_warnings_in_window(&outage_log, outage_log_from, &blocked, &blocked_targets)?;
-            if blocked_crossings != crossings {
+            let build_kinds = build_kinds_in_window(&outage_log, outage_log_from, &blocked)?;
+            let kind_note = build_kinds
+                .iter()
+                .map(|(kind, count)| format!("{kind}={count}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let kind_note = if kind_note.is_empty() {
+                "none".to_string()
+            } else {
+                kind_note
+            };
+            extra.push(format!("blocked {blocked} build kinds: {kind_note}"));
+            let rebuilt_kinds = ["replace", "rejoin"]
+                .into_iter()
+                .filter(|kind| build_kinds.get(*kind).copied().unwrap_or(0) > 0)
+                .collect::<Vec<_>>();
+            if !rebuilt_kinds.is_empty() {
                 problems.push(format!(
-                    "the blocked target passed the budget {blocked_crossings} times and not \
-                     {crossings} (target-qualified lag_over_budget WARN for {blocked})"
+                    "an incremental view was rebuilt instead of kept: {} ({kind_note})",
+                    rebuilt_kinds.join(",")
                 ));
+            }
+            let hold = hold_crossings(&outage_log, outage_log_from, &blocked, &blocked_targets)?;
+            if let Some(p) = hold.problem(crossings) {
+                problems.push(format!("{p} ({blocked}: {hold})"));
             }
             extra.push(format!(
                 "blocked {blocked}: target_catchups {catchups}, aggregate lag_over_budget {over}, \
-                 target-qualified crossings {blocked_crossings}, full_rebuilds {rebuilds} \
-                 (F5: reported)"
+                 {hold}, full_rebuilds {rebuilds} (F5: reported)"
             ));
             eng = run.start_engine().await?;
             let mut c = run.src.conn().await?;
@@ -1353,6 +1391,10 @@ fn reads_column(access: &str, table: &str, ordinal: i64) -> bool {
     })
 }
 
+/// The error text of the block's trigger: the engine quotes it in every write it could not make,
+/// so it also marks, in the engine log, the moment the outage began ([`hold_crossings`]).
+const BLOCK_MESSAGE: &str = "lazyview soak: the target refuses writes";
+
 /// Blocks one view's own table with a `BEFORE INSERT … SIGNAL` trigger — the shape of
 /// `reg_down_target_keeps_its_keys` (`regressions/availability.rs:275`), which is what makes the
 /// engine keep the changes for a target that is behind. [`wait_down`] reports it down; the caller
@@ -1362,7 +1404,7 @@ async fn install_block(block: &mut Conn, view: &str) -> Result<()> {
         block,
         &format!(
             "CREATE TRIGGER lv_soak_block BEFORE INSERT ON {view} FOR EACH ROW \
-             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'lazyview soak: the target refuses writes'"
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = '{BLOCK_MESSAGE}'"
         ),
     )
     .await
@@ -1386,6 +1428,39 @@ async fn wait_down<E: SoakEngine>(block: &mut Conn, view: &str, eng: &mut E) -> 
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// A build observation for the target-down event: the per-view counters alone cannot distinguish a
+/// target-only Rejoin/LagCatchUp from a live Replace. Keep the build count, typed reasons and the
+/// legacy last-refresh reason beside the baseline and the observation.
+fn build_observation(before: &ViewNow, after: &ViewNow) -> String {
+    let reasons = after
+        .rebuild_reasons
+        .iter()
+        .filter_map(|(reason, count)| {
+            let old = before.rebuild_reasons.get(reason).copied().unwrap_or(0);
+            (*count != old).then(|| format!("{reason}+{}", count.saturating_sub(old)))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let last = after
+        .last_whole_view_refresh
+        .as_ref()
+        .map(|(reason, _)| reason.as_str())
+        .unwrap_or("none");
+    format!(
+        "builds {} -> {}, whole_view_refreshes {} -> {}, rebuild_reasons [{}] (last {})",
+        before.builds,
+        after.builds,
+        before.whole_view_refreshes,
+        after.whole_view_refreshes,
+        if reasons.is_empty() {
+            "none"
+        } else {
+            reasons.as_str()
+        },
+        last
+    )
 }
 
 /// The ids of the event's own rows, above anything the paced writers reach: they count up from the
@@ -1458,13 +1533,116 @@ pub fn grep_log(path: &Path, needle: &str) -> Result<Option<String>> {
         .map(|l| l.chars().take(200).collect()))
 }
 
-/// Count the budget-crossing WARNs for `view` and one of `targets` in the log bytes after `from`.
+/// The engine's three lines [`hold_crossings`] reads: the crossing WARN of
+/// `Engine::report_lag_over_budget` (`src/engine/lag.rs`), the per-holder `lag hold:` DEBUG line of
+/// the housekeeping tick (`src/engine/stream.rs`), and the catch-up line both catch-up paths write
+/// (`src/engine/lag.rs`, `src/engine/build.rs`).
+const CROSSING_LINE: &str = "the changes kept for this target exceed their";
+const HOLDER_LINE: &str = "lag hold: this behind target still keeps keys";
+const CAUGHT_UP_LINE: &str = "target caught up";
+
+/// What the outage window says about the budget crossings over the blocked target's hold.
+///
+/// The engine reports a crossing of the AGGREGATE budget once: one WARN naming the holder that has
+/// been behind longest, and the report re-arms only on a tick whose aggregate is back within the
+/// budget (`report_lag_over_budget` and its latch in the housekeeping tick). The aggregate is the
+/// sum of the holders the same tick lists in its `lag hold:` lines (`Engine::lag_held_bytes`). So
+/// while the blocked target holds keys the aggregate stays over the event's budget of one byte,
+/// and the engine promises exactly one crossing over that hold: the one open on the tick that first
+/// lists it, reported on that tick or before it, and none after it until the target catches up.
+/// WHICH target that one WARN names is not part of the promise: the paced writers keep going
+/// through the outage (§3), at a one-byte budget every flush the stream outruns flags its targets
+/// behind, and another target that went behind a few milliseconds earlier is named instead (CI run
+/// 52630167584: `w_top_items`, behind 11 ms longer than the blocked view, #1100).
+#[derive(Debug, Default)]
+struct HoldCrossings {
+    /// Crossing WARNs, of any view, written while the blocked target held nothing.
+    before_hold: u64,
+    /// The crossing WARN written on the tick that first listed the blocked target (0 or 1).
+    at_hold: u64,
+    /// Crossing WARNs written after a later tick listed it again, before its catch-up: the
+    /// engine's latch allows none.
+    during_hold: u64,
+    /// The view the crossing open over the hold named.
+    named: Option<String>,
+    /// The most bytes a `lag hold:` line gave the blocked target.
+    max_held: u64,
+    /// Crossing WARNs that name the blocked target, in the whole window.
+    naming_blocked: u64,
+    /// Whether its catch-up line ended the hold that the outage is part of.
+    caught_up: bool,
+}
+
+impl HoldCrossings {
+    /// What is wrong with the window, given how many crossings the event expects: 1 with the
+    /// test hooks' one-byte budget, 0 in the release shape, whose real budget the outage stays
+    /// within (there the engine log has no DEBUG holder lines, so only the WARNs are read).
+    fn problem(&self, expected: u64) -> Option<String> {
+        if expected == 0 {
+            return (self.naming_blocked != 0).then(|| {
+                format!(
+                    "the blocked target passed the budget {} times and not 0 (lag_over_budget \
+                     WARN naming it)",
+                    self.naming_blocked
+                )
+            });
+        }
+        if self.max_held == 0 {
+            Some(
+                "the blocked target was never listed as holding kept changes (no `lag hold:` \
+                 line for it: the engine log filter must keep lazyview=debug)"
+                    .to_string(),
+            )
+        } else if self.before_hold + self.at_hold == 0 {
+            Some(
+                "the budget crossing over the blocked target's hold was never reported (no \
+                 lag_over_budget WARN on or before the tick that first listed it)"
+                    .to_string(),
+            )
+        } else if self.during_hold != 0 {
+            Some(format!(
+                "the budget was reported passed {} more time(s) while the blocked target still \
+                 held keys: one crossing, one WARN",
+                self.during_hold
+            ))
+        } else if !self.caught_up {
+            Some("the blocked target has no `target caught up` line after its hold".to_string())
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for HoldCrossings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "held up to {} B; crossings {} before its hold, {} on its first tick, {} while held \
+             (the one over it named {}); WARNs naming it {}; caught up {}",
+            self.max_held,
+            self.before_hold,
+            self.at_hold,
+            self.during_hold,
+            self.named.as_deref().unwrap_or("-"),
+            self.naming_blocked,
+            if self.caught_up { "yes" } else { "no" }
+        )
+    }
+}
+
+/// Reads the crossings over `view`'s hold for one of `targets` from the log bytes after `from`.
 /// The caller takes `from` after the startup drain and the block installation, and calls this after
 /// stopping the engine: the window therefore contains the outage and its recovery, not startup, and
 /// every line is complete.  The file is streamed line by line; a long soak is never read into one
-/// string.  The aggregate `lag_over_budget` counter is deliberately not used here: it also charges
-/// crossings of other views and can re-arm while the same target remains behind.
-fn lag_warnings_in_window(path: &Path, from: u64, view: &str, targets: &[String]) -> Result<u64> {
+/// string.  The aggregate `lag_over_budget` counter is deliberately not used: it also charges a
+/// whole-view catch-up dropped for its own budget (`drop_catch_up_builds`, no crossing WARN).
+///
+/// The hold is the one the outage is part of: open when the first write the block refused is logged,
+/// or the first one after it. A hold the target had before the outage (a slow flush flags a target
+/// behind too) and healed before it is read the same way, and its crossing counts as one before the
+/// outage's hold. A later tick is recognised by the blocked target's `held_at=Map` line: a tick lists
+/// each (view, target) of the map once, before any other family (`lag_holders_of`).
+fn hold_crossings(path: &Path, from: u64, view: &str, targets: &[String]) -> Result<HoldCrossings> {
     use std::io::{BufRead, Seek, SeekFrom};
 
     let mut file =
@@ -1473,7 +1651,12 @@ fn lag_warnings_in_window(path: &Path, from: u64, view: &str, targets: &[String]
         .with_context(|| format!("seek engine log {} to {from}", path.display()))?;
     let mut reader = std::io::BufReader::new(file);
     let mut line = String::new();
-    let mut count = 0;
+    let ours = |line: &str| {
+        log_field(line, "view") == Some(view)
+            && log_field(line, "target").is_some_and(|t| targets.iter().any(|w| w == t))
+    };
+    let mut h = HoldCrossings::default();
+    let (mut refused, mut open, mut later) = (false, false, false);
     loop {
         line.clear();
         let n = reader
@@ -1482,20 +1665,52 @@ fn lag_warnings_in_window(path: &Path, from: u64, view: &str, targets: &[String]
         if n == 0 {
             break;
         }
-        // A final line without its newline is still being written, not a report to count.
-        if !line.ends_with('\n')
-            || !line.contains("the changes kept for this target exceed their")
-            || log_field(&line, "view") != Some(view)
-        {
+        // A final line without its newline is still being written, not a line to read.
+        if !line.ends_with('\n') {
             continue;
         }
-        if log_field(&line, "target")
-            .is_some_and(|target| targets.iter().any(|wanted| wanted == target))
-        {
-            count += 1;
+        if line.contains(CROSSING_LINE) {
+            if ours(&line) {
+                h.naming_blocked += 1;
+            }
+            let named = log_field(&line, "view").map(str::to_string);
+            if !open {
+                h.before_hold += 1;
+                h.named = named;
+            } else if !later && h.at_hold == 0 {
+                h.at_hold = 1;
+                h.named = named;
+            } else {
+                h.during_hold += 1;
+            }
+        } else if !ours(&line) {
+            continue;
+        } else if line.contains(BLOCK_MESSAGE) {
+            refused = true;
+        } else if line.contains(HOLDER_LINE) {
+            let held = log_field(&line, "held_bytes")
+                .and_then(|b| b.parse::<u64>().ok())
+                .unwrap_or(0);
+            if held == 0 {
+                continue;
+            }
+            h.max_held = h.max_held.max(held);
+            if !open {
+                (open, later) = (true, false);
+            } else if log_field(&line, "held_at") == Some("Map") {
+                later = true;
+            }
+        } else if line.contains(CAUGHT_UP_LINE) && open {
+            if refused {
+                h.caught_up = true;
+                break;
+            }
+            h.before_hold += h.at_hold;
+            h.at_hold = 0;
+            (open, later) = (false, false);
         }
     }
-    Ok(count)
+    Ok(h)
 }
 
 /// One structured field of a tracing text line (`view=...`, `target=...`).  Fields are tokens, not
@@ -1507,6 +1722,23 @@ fn log_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
             .strip_prefix(&prefix)
             .map(|value| value.trim_end_matches([',', ';', '\r']))
     })
+}
+
+/// Count the completed builds of `view` by their internal kind in the outage log window. Only the
+/// info-level `rebuilt`/`live` completion records carry `build_kind`; build-start and partial lines
+/// therefore cannot inflate the observation.
+fn build_kinds_in_window(path: &Path, from: u64, view: &str) -> Result<BTreeMap<String, u64>> {
+    let mut at = from;
+    let mut kinds = BTreeMap::new();
+    while let Some(line) = engineproc::first_line_with(path, "lazyview::engine::build:", &mut at) {
+        if log_field(&line, "view") != Some(view) {
+            continue;
+        }
+        if let Some(kind) = log_field(&line, "build_kind") {
+            *kinds.entry(kind.to_string()).or_default() += 1;
+        }
+    }
+    Ok(kinds)
 }
 
 /// The engine log's lines, once, for a witness that asks the same question of several views (one
@@ -1841,7 +2073,9 @@ async fn wait_server_up(db: &Db) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lag_warnings_in_window, plan, reads_column, Builds, Chaos, BUILDS_TO_SETTLE};
+    use super::{
+        build_kinds_in_window, hold_crossings, plan, reads_column, Builds, Chaos, BUILDS_TO_SETTLE,
+    };
     use crate::common::{Kind, ViewSpec};
 
     /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only
@@ -1914,43 +2148,221 @@ mod tests {
     }
 
     #[test]
-    fn lag_window_attributes_only_the_blocked_target() {
+    fn build_kinds_are_counted_only_in_the_outage_window() {
         use std::io::Write as _;
         let dir = crate::common::logs_root();
         std::fs::create_dir_all(&dir).unwrap();
         let run_id = rand::random::<u64>();
-        let path = dir.join(format!("lag-window-{}-{run_id}.log", std::process::id()));
-        let warning = |view: &str, target: &str| {
-            format!(
-                "2026-12-26T00:00:00Z  WARN lazyview::engine::lag: the changes kept for this \
-                 target exceed their 1 byte budget; kept view={view} target={target} buffered_mib=0\n"
-            )
-        };
+        let path = dir.join(format!("build-kinds-{}-{run_id}.log", std::process::id()));
         let mut log = std::fs::File::create(&path).unwrap();
-        // This startup report is before the outage window and must not be counted.
-        log.write_all(warning("w_top_items", "source").as_bytes())
+        let line = |what: &str, view: &str, kind: &str| {
+            format!("2026-12-17T06:30:31Z  INFO lazyview::engine::build: {what} view={view} build_kind={kind}\n")
+        };
+        log.write_all(line("rebuilt", "w_a", "replace").as_bytes())
             .unwrap();
         let from = std::fs::metadata(&path).unwrap().len();
-        log.write_all(warning("w_entities_active", "source").as_bytes())
+        log.write_all(line("live", "w_a", "lag-catch-up").as_bytes())
             .unwrap();
-        log.write_all(warning("w_other", "source").as_bytes())
+        log.write_all(line("live", "w_b", "rejoin").as_bytes())
             .unwrap();
-        log.write_all(warning("w_entities_active", "peer").as_bytes())
-            .unwrap();
-        // A final partial line is not a completed WARN.
-        log.write_all(b"the changes kept for this target exceed their 1 byte budget view=w_entities_active target=source")
-            .unwrap();
-        let targets = vec!["source".to_string()];
-        assert_eq!(
-            lag_warnings_in_window(&path, from, "w_entities_active", &targets).unwrap(),
-            1
-        );
-        // No blocked-target report is a real zero, not a reason to accept the aggregate counter.
-        assert_eq!(
-            lag_warnings_in_window(&path, from, "w_no_such_view", &targets).unwrap(),
-            0
-        );
+        log.write_all(
+            b"2026-12-17T06:30:32Z  INFO lazyview::engine::build: live view=w_a build_kind=replace",
+        )
+        .unwrap();
+
+        let all = build_kinds_in_window(&path, 0, "w_a").unwrap();
+        assert_eq!(all.get("replace"), Some(&1));
+        assert_eq!(all.get("lag-catch-up"), Some(&1));
+        assert!(!all.contains_key("rejoin"));
+        let window = build_kinds_in_window(&path, from, "w_a").unwrap();
+        assert_eq!(window.get("lag-catch-up"), Some(&1));
+        assert!(!window.contains_key("replace"));
         std::fs::remove_file(&path).ok();
+    }
+
+    /// The engine's lines, in the shape `hold_crossings` reads them.
+    fn crossing(view: &str) -> String {
+        format!(
+            "2026-12-30T00:21:25.277091Z  WARN lazyview::engine::lag: the changes kept for this \
+             target exceed their 1 byte budget; they are kept until it catches up view={view} \
+             target=source buffered_mib=0\n"
+        )
+    }
+    fn holder(view: &str, bytes: u64) -> String {
+        format!(
+            "2026-12-30T00:21:25.277037Z DEBUG lazyview::engine::stream: lag hold: this behind \
+             target still keeps keys view={view} target=source held_bytes={bytes} held_at=Map \
+             behind_for=Some(16.4ms) budget=67108864 hold_max=3600s shed=false \
+             owed_whole_view=false\n"
+        )
+    }
+    fn refused(view: &str) -> String {
+        format!(
+            "2026-12-30T00:21:25.260544Z  WARN lazyview::engine::refresh: write failed: target \
+             source: Server error: `ERROR 1644 (45000): {}': retrying view={view} target=source\n",
+            super::BLOCK_MESSAGE
+        )
+    }
+    fn caught_up(view: &str) -> String {
+        format!(
+            "2026-12-30T00:21:51.427279Z  INFO lazyview::engine::lag: target caught up \
+             view={view} target=source\n"
+        )
+    }
+
+    /// Writes `before` (outside the window) and `lines`, returns what the window says for the
+    /// blocked `w_entities_active`@source.
+    fn read_hold(before: &[String], lines: &[String]) -> super::HoldCrossings {
+        use std::io::Write as _;
+        let dir = crate::common::logs_root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_id = rand::random::<u64>();
+        let path = dir.join(format!("hold-window-{}-{run_id}.log", std::process::id()));
+        let mut log = std::fs::File::create(&path).unwrap();
+        log.write_all(before.concat().as_bytes()).unwrap();
+        let from = std::fs::metadata(&path).unwrap().len();
+        log.write_all(lines.concat().as_bytes()).unwrap();
+        let h = hold_crossings(&path, from, "w_entities_active", &["source".to_string()]).unwrap();
+        std::fs::remove_file(&path).ok();
+        h
+    }
+
+    /// CI run 52630167584 (seed 603273051104, `engine-1.log:193-211`, `:2880`): on the tick that
+    /// first listed the blocked view, `w_top_items` had been behind 11 ms longer, so the one
+    /// crossing WARN named it. The engine kept its promise (one crossing over the hold, none while
+    /// held), and the window says so; the old target-qualified count read 0 here and went red.
+    #[test]
+    fn hold_window_reads_the_one_crossing_whoever_it_names() {
+        const B: &str = "w_entities_active";
+        let ci = read_hold(
+            // A startup crossing is before the window and is not read.
+            &[crossing("w_top_items")],
+            &[
+                refused(B),
+                holder(B, 48),
+                holder("w_top_items", 32),
+                crossing("w_top_items"),
+                holder(B, 64),
+                holder(B, 112),
+                caught_up(B),
+                // After the catch-up the paced writers may cross the budget again: not this hold.
+                crossing(B),
+            ],
+        );
+        assert_eq!(
+            (
+                ci.before_hold,
+                ci.at_hold,
+                ci.during_hold,
+                ci.named.as_deref()
+            ),
+            (0, 1, 0, Some("w_top_items"))
+        );
+        assert_eq!(
+            (ci.max_held, ci.naming_blocked, ci.caught_up),
+            (112, 0, true)
+        );
+        assert_eq!(ci.problem(1), None, "{ci}");
+        // The release shape expects no crossing naming it, and the whole window is read for that.
+        assert_eq!(ci.problem(0), None);
+        // A crossing another target opened before the blocked one held anything stays open over
+        // its hold (the aggregate never fell back): reported once, before the hold.
+        let earlier = read_hold(
+            &[],
+            &[
+                holder("w_top_items", 32),
+                crossing("w_top_items"),
+                holder(B, 48),
+                refused(B),
+                holder(B, 64),
+                caught_up(B),
+            ],
+        );
+        assert_eq!((earlier.before_hold, earlier.at_hold), (1, 0));
+        assert_eq!(earlier.problem(1), None, "{earlier}");
+        // A hold that healed before the outage began is not the outage's hold.
+        let healed = read_hold(
+            &[],
+            &[
+                holder(B, 16),
+                crossing(B),
+                caught_up(B),
+                refused(B),
+                holder(B, 48),
+                holder(B, 64),
+                caught_up(B),
+            ],
+        );
+        assert_eq!(
+            (healed.before_hold, healed.at_hold, healed.caught_up),
+            (1, 0, true)
+        );
+        assert_eq!(healed.problem(1), None, "{healed}");
+        assert!(
+            healed.problem(0).is_some(),
+            "the release shape names a crossing for it"
+        );
+    }
+
+    /// What the engine does not promise is red: a crossing reported again while the blocked target
+    /// still held keys, a hold no crossing covered, a target never listed, a hold never ended.
+    #[test]
+    fn hold_window_rejects_what_the_engine_does_not_promise() {
+        const B: &str = "w_entities_active";
+        let twice = read_hold(
+            &[],
+            &[
+                refused(B),
+                holder(B, 48),
+                crossing("w_top_items"),
+                holder(B, 64),
+                crossing(B),
+                caught_up(B),
+            ],
+        );
+        assert_eq!(twice.during_hold, 1);
+        assert!(
+            twice.problem(1).unwrap().contains("1 more time(s)"),
+            "{twice}"
+        );
+        let silent = read_hold(
+            &[],
+            &[refused(B), holder(B, 48), holder(B, 64), caught_up(B)],
+        );
+        assert!(
+            silent.problem(1).unwrap().contains("never reported"),
+            "{silent}"
+        );
+        // Another target of the same view, or another view, is not the blocked target's hold.
+        let unlisted = read_hold(
+            &[],
+            &[
+                refused(B),
+                holder("w_other", 48),
+                holder(B, 48).replace("target=source", "target=peer"),
+                crossing("w_other"),
+                caught_up(B),
+            ],
+        );
+        assert!(
+            unlisted.problem(1).unwrap().contains("never listed"),
+            "{unlisted}"
+        );
+        // A final line without its newline is still being written: not a second crossing.
+        let unended = read_hold(
+            &[],
+            &[
+                refused(B),
+                holder(B, 48),
+                crossing(B),
+                holder(B, 64),
+                crossing(B).trim_end().to_string(),
+            ],
+        );
+        assert!(
+            unended.problem(1).unwrap().contains("caught up"),
+            "{unended}"
+        );
     }
 
     // The lines are the engine's own shape (`src/access.rs:776`), including the ", "-joined

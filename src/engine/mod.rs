@@ -52,6 +52,8 @@ mod read;
 mod reconcile;
 mod refresh;
 mod routes;
+#[doc(hidden)]
+pub mod samples;
 mod slots;
 mod source_session;
 mod startup;
@@ -349,6 +351,13 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// Every whole-view ask posted since the last claim was bounded (a cursor sweep or the
+    /// one-row global read). An unbounded incremental ask is left for the explicit operator path.
+    posted_all_bounded: bool,
+    /// An incremental whole-view ask that cannot be enumerated or bounded. The entry and its
+    /// floor stay here until a real definition/read-changing schema change or an operator rebuild
+    /// consumes it.
+    unknown: bool,
     /// The refreshes this entry was handed by reference since its sets were last read
     /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
     /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
@@ -452,6 +461,9 @@ enum FloorPin<'a> {
 struct Down {
     failures: u32,
     retry_at: Instant,
+    /// The target had a live table or a Lag entry when it went down. An incremental target like
+    /// this must recover through its kept changes, never through a whole-view Rejoin.
+    maintained: bool,
 }
 
 struct Next {
@@ -469,6 +481,13 @@ struct Next {
     /// attempt is dropped rather than pausing the binlog reader that every other view reads
     /// through ([`Engine::build_budget_action`], lv-super ruling 2026-11-27).
     catch_up: bool,
+    /// The typed reasons that started this build. Definition/operator reasons, and a source-schema
+    /// reason whose old and new plans fail `same_reads`, distinguish an explicit replacement from
+    /// a routine unknown-rows replacement.
+    build_reasons: RebuildReasons,
+    /// Stable internal label for the build-kind witness in engine logs (`replace`, `rejoin`, or
+    /// `lag-catch-up`). It is deliberately not a public `/stats` field.
+    build_kind: &'static str,
     hash: String,
     /// The declarations the build was started with ([`Slot::decl_hash`]): a build that was under
     /// way while the user appended a declaration created its shadow table without it, so the swap
@@ -679,6 +698,16 @@ struct Slot {
     /// [`Engine::take_answers`] acts on it. An asked target is not asked again and schedules
     /// nothing: the answer itself wakes the loop.
     asked: BTreeMap<String, Option<Result<()>>>,
+    /// The earliest `retry_at` of the [`Self::down`] entries [`Engine::retry_down`] may act on
+    /// ([`Slot::down_retryable`]), or `None` when there are none: the down arm of
+    /// [`Engine::flush_deadline`], which runs at every item boundary of the binlog stream, reads
+    /// this field instead of walking `down`. A MAINTAINED value: every change of what it is made
+    /// of — a `down` entry inserted, removed or given a new `retry_at`, a target asked or answered
+    /// ([`Self::asked`]), a lag entry of the live version inserted or removed, the live version or
+    /// the definition's `targets` replaced — is followed by [`Slot::sync_down_due`] before the
+    /// engine gives the read loop back, and `flush_deadline` checks it against the walk in debug
+    /// builds.
+    down_due: Option<Instant>,
     /// Latest plan of the current definition (its mode stays visible in state `error`).
     last_plan: Option<Arc<ViewPlan>>,
     /// As [`Version::catalog_head`], for `last_plan`.
@@ -857,6 +886,9 @@ struct RouteT {
     slot: usize,
     next: bool,
     kind: RouteKind,
+    /// The table is one a kept hop answer of this version depends on
+    /// ([`crate::lookback::hop_chain_tables`]): its row events make those answers stale.
+    hops: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2298,6 +2330,10 @@ struct Refreshed {
     partial: Vec<UnitSet>,
     /// Global view recomputed.
     all: bool,
+    /// Whether `all` was answered by a bounded cursor sweep (or the one-row global read), rather
+    /// than an unbounded whole-view read. Lag handback uses this to distinguish a refresh it can
+    /// pay from an unknown debt that needs the explicit operator path.
+    all_bounded: bool,
     /// Targets whose writes failed.
     failed: Vec<(String, anyhow::Error)>,
     /// Queries and rows written, for the view's statistics.
@@ -2417,6 +2453,64 @@ struct PendingRefresh {
 }
 
 impl Slot {
+    /// Whether an incremental target is waiting for an explicit definition, schema or operator
+    /// path because its whole-view lag debt is unknown. The lag entry keeps the replay floor.
+    ///
+    /// Cost (guard R3): one flag read per lag entry. The lag map is keyed by targets of the view
+    /// (every entry is made for a target a round, build or retry of the view wrote or left out,
+    /// and `build::still_owed` keeps only those the definition still lists), so this is
+    /// O(targets of the view), fixed by its definition, never by rows or pending keys. Its one
+    /// caller, `live_end` (src/engine/refresh.rs), asks it only after a successful round that
+    /// carries a rebuild: never per binlog event, and not on the rounds that carry none.
+    fn has_unknown_lag(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|l| l.lag.values().any(|g| g.unknown))
+    }
+
+    /// Whether the down target `t` is one [`Engine::retry_down`] may ask once its backoff has
+    /// passed: the definition still lists it, it is not asked already (#789: the answer wakes the
+    /// loop), and the live version keeps no lag entry for it (that entry's own `retry_at` schedules
+    /// its next attempt, and `retry_down` leaves it alone: #419). The one rule of both
+    /// `retry_down` and the deadline that wakes the loop for it ([`Slot::down_due`]).
+    ///
+    /// Cost: one scan of `targets` (the definition's list) and two map lookups keyed by target.
+    fn down_retryable(&self, t: &str) -> bool {
+        self.targets.iter().any(|x| x == t)
+            && !self.asked.contains_key(t)
+            && !self.live.as_ref().is_some_and(|l| l.lag.contains_key(t))
+    }
+
+    /// [`Slot::down_due`] as the `down` map says it now: the walk the maintained field stands for.
+    ///
+    /// Cost (guard R3): one pass over `down` with [`Slot::down_retryable`] per entry — O(down x
+    /// targets of the view), both fixed by the definition — and no allocation. It runs in
+    /// [`Slot::sync_down_due`], where those maps change (a build's report, a retry's fold, a
+    /// refresh, a target-down report, a connect asked or answered, a definition reload): never per
+    /// binlog item. [`Engine::flush_deadline`] calls it only inside its `debug_assert`.
+    fn down_due_now(&self) -> Option<Instant> {
+        self.down
+            .iter()
+            .filter(|(t, _)| self.down_retryable(t))
+            .map(|(_, d)| d.retry_at)
+            .min()
+    }
+
+    /// Brings [`Slot::down_due`] up to date after a change of what it is made of (see the field).
+    /// Cost: [`Slot::down_due_now`]'s.
+    fn sync_down_due(&mut self) {
+        self.down_due = self.down_due_now();
+    }
+
+    /// The down arm's deadline for [`Engine::flush_deadline`]: one field read, O(1) whatever
+    /// `down` and `targets` hold, with no allocation. The test-only counter is what
+    /// `down_deadline_work_is_constant_at_two_sizes` counts the reads with.
+    fn down_deadline(&self) -> Option<Instant> {
+        #[cfg(test)]
+        crate::metrics::work::down_deadline_read();
+        self.down_due
+    }
+
     /// The definition read check a build of this slot carries ([`ReadCheck`]): a build that
     /// replaces the view's version (`new_version`) carries it until one of them has run it, so a
     /// first build that failed before the check (its connection lost at the probe) leaves it to

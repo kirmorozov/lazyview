@@ -854,6 +854,18 @@ impl Engine {
                     continue 'reconnect;
                 }
             };
+            // The failover verdict of the node this stream reached: one line per stream start,
+            // never a stop or a retry. A promoted node that still names its old standby holds the
+            // stream, and this line is where an operator reads that and its fix.
+            if let Reader::Postgres(p) = &reader {
+                let verdict = tokio::time::timeout(
+                    BINLOG_CONNECT_TIMEOUT,
+                    p.failover_readiness(&self.cfg.publication),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {BINLOG_CONNECT_TIMEOUT:?}")));
+                crate::pgsrc::ha::log_at_connect(&verdict, p.slot_name());
+            }
             // The gauge is published BEFORE the line, as its twin at the round end is (#437): this
             // line is what a scenario or an operator waits for to learn the dump is open, and the
             // `SELECT UNIX_TIMESTAMP()` below is a whole round trip to the source — long enough on
@@ -3453,22 +3465,34 @@ impl Engine {
         Ok(())
     }
 
-    /// Routes that need no row image: any row marks the version stale.
+    /// What a row event of the routed table means before any row is read: an `Any` route marks
+    /// its version stale, and a route of a table a kept hop answer depends on (`RouteT::hops`)
+    /// tells that version's answers they are stale (#330). Called once per rows event, ahead of
+    /// every way its rows may go (fed, staged for XA, refused as unreadable or short): a version
+    /// without hops pays one flag test per route.
     ///
-    /// Cost (guard R3): one scan of this table's `route` slice per non-row event, bounded by the
+    /// Cost (guard R3): one scan of this table's `route` slice per rows event, bounded by the
     /// views reading that table (O(routes of this table)). The slice is the `TableRef` entry of
     /// `Engine::routes`, rebuilt in `routes.rs` when definitions or plans change; it contains no
-    /// views on other tables. Each `Any` route does one version lookup and, for a UNION, at most one
-    /// branch-buffer grow per analyzer branch. Ordinary incremental routes use O(1) reason marking
-    /// (Copy enum + u64 bit OR). No row collection is walked or allocated here; `first_dirty` reads
-    /// the clock only while it is unset. `since.clone()` allocates only when that version has no
-    /// position yet, at most one Position per visited route; no SQL is issued here.
+    /// views on other tables. Each `Any` or hop route does one version lookup (`version_parts`, one
+    /// slot index and Option read) and, for a UNION, at most one branch-buffer grow per analyzer
+    /// branch. A hop route pays O(1) to mark its version's answers stale. Ordinary incremental
+    /// routes use O(1) reason marking (Copy enum + u64 bit OR). No row collection is walked or
+    /// allocated here; `first_dirty` reads the clock only while it is unset. `since.clone()`
+    /// allocates only when that version has no position yet, at most one Position per visited
+    /// route; no SQL is issued here.
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
         for (_, r) in route_scan(route) {
-            if r.kind != RouteKind::Any {
+            if !r.hops && r.kind != RouteKind::Any {
                 continue;
             }
-            if let Some((plan, d, s)) = self.version_of(*r) {
+            if let Some((plan, d, s, recent)) = self.version_parts(*r) {
+                if r.hops {
+                    recent.chain_changed();
+                }
+                if r.kind != RouteKind::Any {
+                    continue;
+                }
                 if let Some(branches) = &plan.branches {
                     // UNION routes are branch-scoped at construction. This defensive arm is only
                     // for a non-row event with no branch coordinate: answer it with branch-local
@@ -4015,6 +4039,7 @@ impl Engine {
                 slot,
                 next,
                 kind: RouteKind::Any,
+                hops: false,
             }) else {
                 continue;
             };
@@ -5831,8 +5856,9 @@ pub(super) mod tests {
 #[cfg(all(test, feature = "service"))]
 mod live {
     use super::*;
-    use crate::analyze::parse_definition;
+    use crate::analyze::parse_definition_in;
     use crate::catalog::TableInfo;
+    use crate::dialect::Family;
     use crate::engine::slots::tests::{next, pos, slot};
     use crate::engine::*;
     use crate::livetest::{servers, Db, Server};
@@ -5903,8 +5929,13 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"))
-            .expect("the leg's view definition");
+        // The view is written in its source's family: a PostgreSQL catalog plans only a
+        // PostgreSQL-family definition.
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"),
+        )
+        .expect("the leg's view definition");
         let plan = Arc::new(crate::analyzer::plan(&def, &s, &cat).expect("the leg's plan"));
         assert_eq!(
             plan.tables,
@@ -6082,7 +6113,7 @@ mod live {
         // source's content. The build's rows came from the snapshot; this is what the mark buys.
         // Read here, before the teardown drops the leg's schema out from under it.
         let sweep_sql = layout
-            .source_sql_family(crate::dialect::Family::Postgres, &plan, None)
+            .source_sql_family(Family::Postgres, &plan, None)
             .expect("the plan's PostgreSQL read");
         let sweep_client = session(server, &s).await;
         let swept: Vec<String> = sweep_client
@@ -6230,8 +6261,11 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"))
-            .expect("the leg's second definition");
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"),
+        )
+        .expect("the leg's second definition");
         let plan = crate::analyzer::plan(&def, &s, &cat).expect("the leg's second plan");
         assert_eq!(plan.tables, vec![(s, tbl.to_string())]);
         db.cleanup().await;

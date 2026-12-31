@@ -835,8 +835,8 @@ fn selftest_a_missing_metric_is_an_error() {
 fn selftest_soak_waits_judge_each_view_by_its_mode() {
     let view = |mode: &str, since: serde_json::Value| {
         serde_json::json!({
-            "mode": mode, "whole_view_refreshes": 0, "last_whole_view_refresh": null,
-            "ids_pending": 0, "cascade_cached_rows": 0, "since": since,
+            "mode": mode, "whole_view_refreshes": 0, "builds": 0, "rebuild_reasons": {},
+            "last_whole_view_refresh": null, "ids_pending": 0, "cascade_cached_rows": 0, "since": since,
         })
     };
     let doc = |read: &str, views: serde_json::Value| {
