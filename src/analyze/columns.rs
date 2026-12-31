@@ -410,8 +410,13 @@ pub(crate) fn virtual_expansion(
     // counted first, memoized per column, and the count stops at the first reference past the
     // budget (or at an unreadable nested column), so a huge expression is refused after about
     // VIRTUAL_BUDGET visits, not after its whole text. Cost of one call: each distinct column the
-    // walk enters is parsed and folded once (O(L + E) of its text and nodes), and its visit covers
-    // the nodes up to the stop; ident_name allocates one String per identifier.
+    // walk enters is parsed and folded once (O(L + E) of its text and nodes). That walk,
+    // visit_expressions_with_argument_kinds, makes O(E) node visits up to the stop, one expected
+    // O(1) keyword-set hash op per node (ast.rs:558), and one insert per time-unit keyword argument
+    // (ast.rs:498-519; K <= E) into one set per walk that grows with K. Allocations: function_name
+    // makes two Strings per function node, ident_name one per identifier the callback sees and one
+    // per unquoted time-unit-slot identifier; the FUNCTION_ARGUMENT_KINDS and TIME_UNITS scans are
+    // constant-size.
     fn size(
         t: &TableInfo,
         c: usize,

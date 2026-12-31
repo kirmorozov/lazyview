@@ -292,10 +292,12 @@ fn virtual_constant_fan_out_is_refused_by_the_budget() {
 
 /// Guard R3 (#1070): the sizing walk stops at the budget. A flat expression of 10 000 base-column
 /// references is refused after about `VIRTUAL_BUDGET` visits of its nodes, not after all of them
-/// (the count is the walk's own, `SIZE_VISITS`).
+/// (the counts are the walk's own: `SIZE_VISITS` for the callback, `ARGUMENT_NODE_CHECKS` for every
+/// node the argument-kind visitor checks, keyword arguments included).
 #[test]
 fn virtual_sizing_stops_at_the_budget() {
     use crate::analyze::{virtual_expansion, SIZE_VISITS};
+    use crate::analyzer::ARGUMENT_NODE_CHECKS;
     use crate::catalog::Generated;
     let refs = 10_000;
     let expr = format!("greatest({})", vec!["`a`"; refs].join(","));
@@ -312,11 +314,57 @@ fn virtual_sizing_stops_at_the_budget() {
         &[0],
     );
     SIZE_VISITS.with(|v| v.set(0));
+    ARGUMENT_NODE_CHECKS.with(|v| v.set(0));
     let r = virtual_expansion("v", &t, 2, Family::Mysql);
     let visits = SIZE_VISITS.with(|v| v.get());
+    let checks = ARGUMENT_NODE_CHECKS.with(|v| v.get());
     assert_eq!(
         r.unwrap_err(),
         "VIRTUAL generated column `vh`.`h` expands to more than 256 references (budget 256): its nested VIRTUAL columns are copied per reference"
     );
     assert!(visits <= 2 * 256, "{visits} visits for {refs} references");
+    assert!(
+        checks <= 2 * 256,
+        "{checks} node checks for {refs} references"
+    );
+}
+
+/// Guard R3 (#1070): the whole sizing walk is linear in its nodes, keyword arguments included. Each
+/// `TIMESTAMPDIFF(DAY, 1, 2)` term is four nodes, and its unit keyword is offered to no callback,
+/// so only the visitor's own checks (`ARGUMENT_NODE_CHECKS`) count it. Four times the terms must
+/// cost at most four times the checks.
+#[test]
+fn virtual_sizing_keyword_walk_is_linear_in_nodes() {
+    use crate::analyze::virtual_expansion;
+    use crate::analyzer::ARGUMENT_NODE_CHECKS;
+    use crate::catalog::Generated;
+    let checks = |terms: usize| {
+        let calls = vec!["timestampdiff(DAY, 1, 2)"; terms].join(",");
+        let col = |n: &str, dt: &str, ct: &str| Column::new(n, dt, ct, None, None, None, false);
+        let mut h = col("h", "bigint", "bigint");
+        h.generated = Some(Generated {
+            expr: format!("greatest(`a`,{calls})"),
+            stored: false,
+            deps: Some(vec![1]),
+        });
+        let (_, t) = typed(
+            "vh",
+            vec![col("id", "int", "int"), col("a", "bigint", "bigint"), h],
+            &[0],
+        );
+        ARGUMENT_NODE_CHECKS.with(|v| v.set(0));
+        // The count is the sizing walk's: the expansion that follows it is refused here, because
+        // the unknown kind of TIMESTAMPDIFF terms has no exact conversion, and that is not counted.
+        let _ = virtual_expansion("v", &t, 2, Family::Mysql);
+        ARGUMENT_NODE_CHECKS.with(|v| v.get())
+    };
+    let (small, large) = (checks(256), checks(1024));
+    assert!(
+        small >= 4 * 256,
+        "{small} node checks for 256 keyword terms"
+    );
+    assert!(
+        large <= 4 * small,
+        "{small} node checks for 256 keyword terms, {large} for 1024"
+    );
 }
