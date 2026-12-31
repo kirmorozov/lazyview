@@ -2970,8 +2970,12 @@ fn to_datums(layout: &Layout, r: &[Value]) -> Vec<Datum> {
 ///   (`-0 <=> 0`), so a row whose zero only changed its sign is unchanged (the sign flip alone is
 ///   not written: the value is equal).
 ///
-/// Everything else as [`Datum::from_value`] reads it. Cost: one match per value, and for a
-/// DECIMAL one pass over its text, allocating only for a text that is not its value's.
+/// Everything else as [`Datum::from_value`] reads it. Cost: one match per value. For a DECIMAL
+/// text of B bytes, at most four linear scans over it (the point, the digit check, the leading
+/// and the trailing zeros): O(B). One allocation and copy of at most B bytes, only when the text
+/// is not already its value's text. B is bounded by the column type: MySQL `DECIMAL(65,30)` has at
+/// most 67 bytes; PostgreSQL `numeric(p,s)` at most p + 2; unconstrained `numeric` at most 147,457
+/// (PostgreSQL's 131,072 digits before the point and 16,383 after, plus sign and point).
 fn compared(data_type: &str, v: Value) -> Datum {
     match (data_type, v) {
         ("decimal", Value::Bytes(b)) => Datum::Bytes(decimal_value(&b).unwrap_or(b)),
