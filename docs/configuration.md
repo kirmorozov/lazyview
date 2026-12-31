@@ -288,11 +288,14 @@ The endpoints are described in [operations](operations.md#health-endpoints).
   and its body does not repeat the token. Set it when `/metrics` is reachable from outside the host:
   the metrics name your views, tables and error counts.
 
+**Upgrading from 0.1.0 to 0.2.0:** the endpoint moves from `0.0.0.0:8080` to loopback, so a
+container scraped from outside must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` to keep serving the
+endpoints (`deploy/k8s/base/config.env` and the Helm chart's `config` already do; the image itself
+sets nothing, so a bare `docker run` needs the line); per-release changes:
+[upgrading](upgrading.md), endpoints: [operations](operations.md#health-endpoints).
+
 Before 0.2.0 the default was `0.0.0.0:8080` — v0.1.0 itself bound that address. An endpoint that
 describes the workload should not be published by default, so from 0.2.0 it binds loopback.
-Anything that scraped it from outside the container or the pod must set
-`LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the Helm chart already does, through
-`config.LAZYVIEW_HEALTH_ADDR`, and so does `deploy/k8s/base/config.env`).
 
 ## OpenTelemetry
 

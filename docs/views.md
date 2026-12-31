@@ -9,6 +9,59 @@ service only reads it, so every change of a definition is a write of yours — w
 what the database's audit log then attributes
 ([definitions in a schema of their own](server-setup.md#definitions-in-a-schema-of-their-own)).
 
+### Example session
+
+With the source table prepared, any client with the appropriate grants can define a view. Each row is one
+view; an unqualified name means lazyview's own schema, so sources from another schema are qualified. This
+MySQL 8.4 session uses neutral names:
+
+```sql
+-- source setup, as an admin
+CREATE DATABASE IF NOT EXISTS app;
+CREATE TABLE app.items (id INT PRIMARY KEY, category VARCHAR(50), amount DECIMAL(10,2));
+INSERT INTO app.items VALUES (1, 'a', 10), (2, 'b', 5), (3, 'a', 7);
+
+-- definition, after lazyview setup has created _lazyview
+INSERT INTO lazyview._lazyview (definition) VALUES
+ ('CREATE VIEW category_totals AS
+   SELECT category, SUM(amount) AS total, COUNT(*) AS n FROM app.items GROUP BY category');
+
+SELECT * FROM lazyview._lazyview_overview;
+SELECT * FROM lazyview.category_totals;
+```
+
+```text
+mysql> SELECT * FROM app.items;
++----+----------+--------+
+| id | category | amount |
++----+----------+--------+
+|  1 | a        | 10.00  |
+|  2 | b        |  5.00  |
+|  3 | a        |  7.00  |
++----+----------+--------+
+mysql> SELECT * FROM lazyview.category_totals;        -- lazyview built this table
++----------+-------+---+
+| category | total | n |
++----------+-------+---+
+| a        | 17.00 | 2 |
+| b        |  5.00 | 1 |
++----------+-------+---+
+mysql> UPDATE app.items SET amount = 12 WHERE id = 1;  -- one row of the source changes
+mysql> SELECT * FROM lazyview.category_totals;          -- the view followed it, unprompted
++----------+-------+---+
+| category | total | n |
++----------+-------+---+
+| a        | 19.00 | 2 |
+| b        |  5.00 | 1 |
++----------+-------+---+
+```
+
+`_lazyview_overview` shows each view's `state` (`building`/`ready`/`waiting`/`error`, or `NULL` before
+the first pickup — `last_error` says why), `mode` (`incremental`/`full`/`unknown`) and `detail`; see
+[incremental or full](#incremental-or-full). When every view has a table the log says
+`ready: N view(s) live` ([logs](operations.md#logs)). Change a definition and the old table stays readable
+until the new one is ready; delete the row and the table is dropped ([changes while running](#changes-while-running)).
+
 ```sql
 -- a name and a plain SELECT
 INSERT INTO _lazyview (name, definition) VALUES
