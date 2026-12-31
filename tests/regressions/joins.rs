@@ -869,7 +869,10 @@ async fn held_as_defined(
             None => oracle::fetch(c, &format!("SELECT {} FROM {}", r.mysql, r.view)).await?,
         };
         if let Some(d) = oracle::diff_tables(&e, &a, 15) {
-            bail!("check '{what}': view `{}` differs from its definition:\n{d}", r.view);
+            bail!(
+                "check '{what}': view `{}` differs from its definition:\n{d}",
+                r.view
+            );
         }
     }
     Ok(())
@@ -971,7 +974,10 @@ fn reg_keyless_rewrite_keeps_rows_a_second_recompute_leaves() {
             "reg_keyless_twice",
             &specs,
             &reads,
-            &[(both, "a traced change and a change through another view, one batch")],
+            &[(
+                both,
+                "a traced change and a change through another view, one batch",
+            )],
         )
         .await
     });

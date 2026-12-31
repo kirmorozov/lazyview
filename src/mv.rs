@@ -371,9 +371,7 @@ impl Layout {
     /// [`crate::dialect::mysql::epoch_to_utc`].
     pub fn normalize(&self, mut row: Vec<Value>) -> Vec<Value> {
         crate::dialect::mysql::normalize_row(
-            self.cols
-                .iter()
-                .map(|c| (c.data_type.as_str(), c.column_type.as_str())),
+            self.cols.iter().map(|c| c.data_type.as_str()),
             self.epoch.iter().copied(),
             &mut row,
             crate::dialect::mysql::epoch_to_utc,
@@ -1534,11 +1532,10 @@ fn is_text_type(data_type: &str) -> bool {
 /// session keeps the hour-widening of [`crate::accumulate::UnitChunk::filter_typed`], whose
 /// null-key form (`IS NULL`, never `<=> ?`) this shares. Every other column compares by value,
 /// which is as exact as the diff only because the diff compares values the same way ([`compared`]):
-/// a DECIMAL at its column's scale ([`crate::dialect::mysql::decimal_at_scale`]: the `0` the server
-/// sent for `IF(c IS NULL, 0, c)` and the `0.00` the column holds are one value on both sides), a
-/// float zero as `0` whatever its sign. Where the two ever disagree, the row loss of a keyless
-/// rewrite follows (its new rows go in first, then this delete takes them with the old ones), and
-/// [`row_deletes`]' cap bounds it.
+/// a DECIMAL by its value (the `0` the server sent for `IF(c IS NULL, 0, c)` and the `0.00` the
+/// column holds are one value on both sides), a float zero as `0` whatever its sign. Where the two
+/// ever disagree, the row loss of a keyless rewrite follows (its new rows go in first, then this
+/// delete takes them with the old ones), and [`row_deletes`]' cap bounds it.
 fn exact_conj(layout: &Layout, positions: &[usize], datums: &[Datum]) -> (String, Vec<Value>) {
     let mut parts: Vec<String> = Vec::with_capacity(positions.len());
     let mut params: Vec<Value> = Vec::new();
@@ -2615,18 +2612,14 @@ fn target_unit_cols(layout: &Layout) -> (Vec<String>, Vec<UnitRead>) {
     (cols, read)
 }
 
-/// The data type and the column type of each unit column, in the unit order: what [`unit_datums`]
-/// normalizes a cursor's row by (as [`Layout::normalize`] does a row), the same names
-/// [`Layout::unit_kinds`] classifies. Both cursors read the same unit columns, so one list serves
-/// the source's expressions and the target's columns.
-fn unit_types(layout: &Layout) -> Vec<(String, String)> {
+/// The data type of each unit column, in the unit order: what [`unit_datums`] normalizes and
+/// compares a cursor's row by, the same names [`Layout::unit_kinds`] classifies. Both cursors read
+/// the same unit columns, so one list serves the source's expressions and the target's columns.
+fn unit_types(layout: &Layout) -> Vec<String> {
     layout
         .unit_pos
         .iter()
-        .map(|&p| {
-            let c = &layout.cols[p];
-            (c.data_type.clone(), c.column_type.clone())
-        })
+        .map(|&p| layout.cols[p].data_type.clone())
         .collect()
 }
 
@@ -2656,15 +2649,15 @@ pub(crate) fn chunk_units_sql(
 /// The unit key of one row of a units cursor ([`units_sql`], [`target_units_sql`], the existence
 /// read of [`vanished`]): the same [`Datum`]s [`to_datums`] gives for those columns of a
 /// [`read_source`] or [`read_old`] row, so a chunk the cursor handed out matches the rows of its
-/// unit on both sides. `types` are the unit columns' types ([`unit_types`]): [`to_datums`]
+/// unit on both sides. `types` are the unit columns' data types ([`unit_types`]): [`to_datums`]
 /// sees them through [`crate::dialect::mysql::normalize_row`], which a cursor's row goes through
 /// here too (a BIT comes back as the integer the row holds, a TIME as the text every server
-/// accepts as its parameter, a DECIMAL at its column's scale), and the epoch and JSON entries
-/// then read as they do there.
-fn unit_datums(read: &[UnitRead], types: &[(String, String)], vals: Vec<Value>) -> Key {
+/// accepts as its parameter), and the epoch, JSON and other entries then compare as they do
+/// there ([`compared`]: a DECIMAL by its value, a float zero as `0`).
+fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
     let mut row = vals;
     crate::dialect::mysql::normalize_row(
-        types.iter().map(|(d, c)| (d.as_str(), c.as_str())),
+        types.iter().map(String::as_str),
         read.iter()
             .enumerate()
             .filter(|(_, r)| **r == UnitRead::Epoch)
@@ -2673,15 +2666,16 @@ fn unit_datums(read: &[UnitRead], types: &[(String, String)], vals: Vec<Value>) 
         crate::dialect::mysql::epoch_to_utc,
     );
     read.iter()
+        .zip(types)
         .zip(row)
-        .map(|(r, v)| match r {
+        .map(|((r, t), v)| match r {
             // (The epoch is the UTC datetime `normalize_row` made of it, as in `to_datums`.)
-            UnitRead::Epoch => compared(v),
+            UnitRead::Epoch => Datum::from_value(v),
             UnitRead::Json => match v {
                 Value::Bytes(b) => Datum::Bytes(json_canonical(&b)),
-                v => compared(v),
+                v => Datum::from_value(v),
             },
-            UnitRead::Raw => compared(v),
+            UnitRead::Raw => compared(t, v),
         })
         .collect()
 }
@@ -2703,8 +2697,8 @@ pub struct UnitStream<'a> {
     res: QueryResult<'a, 'static, BinaryProtocol>,
     /// How each column of the statement is read, in the plan's unit order (see [`units_sql`]).
     read: Vec<UnitRead>,
-    /// The unit columns' type names and column types, in the same order (see [`unit_datums`]).
-    types: Vec<(String, String)>,
+    /// The unit columns' data types, in the same order (see [`unit_datums`]).
+    types: Vec<String>,
     /// Unit keys per chunk, clamped by [`source_units`] to what a chunk filter can bind.
     chunk: usize,
     /// Keys handed out so far.
@@ -2955,23 +2949,74 @@ fn to_datums(layout: &Layout, r: &[Value]) -> Vec<Datum> {
         .zip(&layout.cols)
         .map(|(v, c)| match v {
             Value::Bytes(b) if c.data_type == "json" => Datum::Bytes(json_canonical(b)),
-            v => compared(v.clone()),
+            v => compared(&c.data_type, v.clone()),
         })
         .collect()
 }
 
-/// A value as the diff compares it: as the server does in the exact match of a keyless delete
-/// ([`exact_conj`]'s `<=>`), which runs after the chunk's new rows are in, so a value the diff
-/// tells apart from an old one must not be the old one to the server. A DECIMAL is already at its
-/// column's scale ([`Layout::normalize`]); a FLOAT or DOUBLE zero compares as `0`: the server holds
-/// `-0` and `0` apart but deems them equal (`-0 <=> 0`), so a row whose zero only changed its sign
-/// is unchanged (a sign flip alone is not written: the value is equal), and a delete of the old
-/// zero cannot take a new row's. Everything else as [`Datum::from_value`] reads it.
-fn compared(v: Value) -> Datum {
-    match Datum::from_value(v) {
-        Datum::Float(b) if f64::from_bits(b) == 0.0 => Datum::Float(0f64.to_bits()),
-        d => d,
+/// A value of a column of type `data_type` as the diff compares it: as the server does in the
+/// exact match of a keyless delete ([`exact_conj`]'s `<=>`), which runs after the chunk's new rows
+/// are in, so a value the diff tells apart from an old one must not be the old one to the server
+/// (and its rows go with it, #399's order). Both sides of a diff come through here, the rows the
+/// source sends and those a target reads back, on either family.
+///
+/// * A DECIMAL by its value ([`decimal_value`]): the server sends a DECIMAL expression's value in
+///   the text of the operand it took, not at the expression's scale — `IF(c IS NULL, 0, c)` and
+///   `CASE WHEN c IS NULL THEN 0 ELSE c END` send `0` for a `DECIMAL(20,6)` the column holds as
+///   `0.000000` (`IFNULL` and `COALESCE` send `0.000000`; measured on mysql 8.4.13). The value
+///   never has more fraction digits than its type's scale (the server sizes the type to its
+///   operands), so two texts of one value are the one value the column holds.
+/// * A FLOAT or DOUBLE zero as `0`: the server holds `-0` and `0` apart but deems them equal
+///   (`-0 <=> 0`), so a row whose zero only changed its sign is unchanged (the sign flip alone is
+///   not written: the value is equal).
+///
+/// Everything else as [`Datum::from_value`] reads it. Cost: one match per value, and for a
+/// DECIMAL one pass over its text, allocating only for a text that is not its value's.
+fn compared(data_type: &str, v: Value) -> Datum {
+    match (data_type, v) {
+        ("decimal", Value::Bytes(b)) => Datum::Bytes(decimal_value(&b).unwrap_or(b)),
+        (_, v) => match Datum::from_value(v) {
+            Datum::Float(b) if f64::from_bits(b) == 0.0 => Datum::Float(0f64.to_bits()),
+            d => d,
+        },
     }
+}
+
+/// The text of a DECIMAL's value: no trailing zero in the fraction, no fraction left empty, no
+/// leading zero but the one before the point, no sign on a zero (`0.000000`, `0` and `-0.00` are
+/// `0`; `2.500000` is `2.5`; `-0.50` is `-0.5`). `None`: the text is that already, or is not a plain
+/// decimal text (kept as it is). The same notation on both families (PostgreSQL prints `numeric`
+/// as MySQL prints DECIMAL).
+fn decimal_value(text: &[u8]) -> Option<Vec<u8>> {
+    let (neg, body) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, text),
+    };
+    let (int, frac) = match body.iter().position(|&b| b == b'.') {
+        Some(i) => (&body[..i], &body[i + 1..]),
+        None => (body, &body[body.len()..]),
+    };
+    if int.is_empty() || !int.iter().chain(frac).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let int = &int[int.iter().position(|&b| b != b'0').unwrap_or(int.len() - 1)..];
+    let frac = &frac[..frac.iter().rposition(|&b| b != b'0').map_or(0, |i| i + 1)];
+    let sign = neg && !(int == b"0" && frac.is_empty());
+    let point = !frac.is_empty();
+    // The value's text only drops characters of the text, so one of the same length is the text.
+    if usize::from(sign) + int.len() + usize::from(point) + frac.len() == text.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    if sign {
+        out.push(b'-');
+    }
+    out.extend_from_slice(int);
+    if point {
+        out.push(b'.');
+        out.extend_from_slice(frac);
+    }
+    Some(out)
 }
 
 /// Rows of one or more units, grouped by unit key: `(datums, original values)` per row.
@@ -6310,6 +6355,55 @@ mod tests {
         );
         let other = LockConflict::attach(&sql, server(1062));
         assert!(other.downcast_ref::<LockConflict>().is_none());
+    }
+
+    /// The diff compares a value as the server's `<=>` does (see [`compared`]): the `0` MySQL sends
+    /// for `IF(c IS NULL, 0, c)` and the `0.000000` its `DECIMAL(20,6)` column holds are one value
+    /// (measured on mysql 8.4.13, 2026-12-31: `SELECT IF(c IS NULL, 0, c), IFNULL(c, 0)` gives `0 |
+    /// 0.000000`), as are `-0` and `0` of a DOUBLE (`-0 <=> 0` holds); values that differ stay apart,
+    /// and only a DECIMAL column's text is read as a number.
+    #[test]
+    fn the_diff_compares_values_as_the_server_does() {
+        let text = |t: &str| Value::Bytes(t.as_bytes().to_vec());
+        let dec = |t: &str| compared("decimal", text(t));
+        for (a, b) in [
+            ("0", "0.000000"),
+            ("0.0", "0.00"),
+            ("-0", "0.00"),
+            ("-0.000", "0"),
+            ("2.5", "2.500000"),
+            ("-0.50", "-0.5"),
+            ("12", "12.00"),
+            ("0012.10", "12.1"),
+        ] {
+            assert_eq!(dec(a), dec(b), "{a} and {b} are one DECIMAL value");
+        }
+        for (a, b) in [("0", "0.01"), ("2.5", "25"), ("-1", "1"), ("10", "1"), ("1.05", "1.5")] {
+            assert_ne!(dec(a), dec(b), "{a} and {b} differ");
+        }
+        assert_eq!(dec("0.000000"), Datum::Bytes(b"0".to_vec()));
+        assert_eq!(dec("-0.50"), Datum::Bytes(b"-0.5".to_vec()));
+        assert_eq!(decimal_value(b"2.5"), None, "already the value's text: nothing allocated");
+        for kept in ["1e5", "", "-", ".5", "abc"] {
+            assert_eq!(dec(kept), Datum::Bytes(kept.as_bytes().to_vec()), "{kept:?} kept as it is");
+        }
+        assert_ne!(
+            compared("varchar", text("0")),
+            compared("varchar", text("0.00")),
+            "text is compared as its bytes"
+        );
+        assert_eq!(
+            compared("double", Value::Double(-0.0)),
+            compared("double", Value::Double(0.0))
+        );
+        assert_eq!(
+            compared("float", Value::Float(-0.0)),
+            compared("float", Value::Float(0.0))
+        );
+        assert_ne!(
+            compared("double", Value::Double(-1.5)),
+            compared("double", Value::Double(1.5))
+        );
     }
 
     /// The plan of the keyless surplus deletes (#399): the values no new row carries share one
