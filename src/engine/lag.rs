@@ -219,6 +219,7 @@ impl Lag {
         self.posted = UnitSet::default();
         self.posted_partial = Vec::new();
         self.posted_all = false;
+        self.posted_all_bounded = false;
         self.branch_posted.clear();
     }
 
@@ -284,33 +285,64 @@ impl Lag {
     }
 
     /// The streamed build ([`Engine::lag_build`]) swapped the whole view onto this target: that is
-    /// what pays the entry's whole-view debt, and it is the ONLY way an entry's `all` is ever paid —
-    /// a single lagging target never goes through `refresh`'s `dirty.all` arm, which reads the whole
-    /// source into memory (guard R1, owner rule 2026-11-26).
+    /// what pays the entry's whole-view debt. A rebuild computes the view from its sources, so the
+    /// fill covers everything the entry owed when its read started; the `posted*` marks are what
+    /// arrived after that read.
     ///
-    /// A rebuild computes the view from its sources, so the fill covers everything the entry owed
-    /// when its read started — the units and partial keys as much as the whole view. What the flushes
-    /// fed **after** that moment is what the `posted*` marks hold: [`Engine::take_answers`] cleared
-    /// them with [`Self::clear_posted`] when the build began.
-    ///
-    /// `Some`: the debt is over and the target is back in the flush; these changes are the live
-    /// version's to write. `None`: keys are still owed, so the entry stays.
-    ///
-    /// A whole-view ask among those marks ends the debt too (#855). A change of a single-row view is
-    /// such an ask, so under a source that writes on there is one in every build, and a debt that it
-    /// keeps alive is paid for ever. It goes to the live version with everything else
-    /// ([`Self::hand_back`]). Without one, what is left is a list of keys, and the target's own retry
-    /// writes them: a long build must not make the healthy targets write again what they have.
+    /// `Some`: the debt is over and the target can be readmitted; the returned changes belong to the
+    /// live version. `None`: known keys are still owed, or an incremental whole-view ask is unknown.
+    /// In the latter case `unknown` is set and the entry, its posted marks and its floor stay here;
+    /// the caller puts the target in an explicit error state instead of manufacturing a rebuild.
     pub(super) fn pay_whole_view(&mut self, mode: &Mode) -> Option<ViewDirty> {
-        if !self.all {
+        self.pay_whole_view_inner(mode, false)
+    }
+
+    /// The explicit replacement path for an unknown lag debt. A definition change, a read-changing
+    /// source-schema change, or an operator rebuild is allowed to consume it. Changes posted during
+    /// that build are handed back; a whole-view ask is kept as `all`, never converted into another
+    /// incremental rebuild.
+    pub(super) fn pay_replaced_whole_view(&mut self, mode: &Mode) -> Option<ViewDirty> {
+        self.pay_whole_view_inner(mode, true)
+    }
+
+    fn pay_whole_view_inner(&mut self, mode: &Mode, replacing: bool) -> Option<ViewDirty> {
+        if !self.all && !self.unknown {
             return None;
         }
         self.settle();
         // The fill covered the whole view, so the key-side shed is no longer a live decision: if this
         // target falls behind again, its kept keys are a debt again and the bound may act on them.
         self.keys_shed = false;
+        if replacing {
+            let out = ViewDirty {
+                units: std::mem::take(&mut self.posted),
+                partial: std::mem::take(&mut self.posted_partial),
+                // This replacement is the explicit path for an unknown ask. If the ask arrived
+                // during its read, keep it as a whole-view refresh debt in the live buffer.
+                all: self.posted_all,
+                ..Default::default()
+            };
+            self.all = false;
+            self.posted_all = false;
+            self.posted_all_bounded = false;
+            self.unknown = false;
+            self.answered();
+            return Some(out);
+        }
+        if self.unknown || !self.all {
+            return None;
+        }
         if self.posted_all {
-            // The live version's rebuild covers the UNION branch marks as well.
+            // Global and Full views can pay their own whole-view ask. An incremental ask can be
+            // handed back only when the refresh that posted it was bounded by a cursor sweep (or
+            // was the one-row global read); otherwise keep its debt and floor for the operator.
+            let payable = matches!(mode, Mode::Global | Mode::Full(_)) || self.posted_all_bounded;
+            if !payable {
+                self.unknown = true;
+                return None;
+            }
+            // The whole-view ask handed back covers the UNION branch marks too;
+            // there is no rebuild any more.
             self.branch_dirty.clear();
             self.branch_posted.clear();
             return Some(self.hand_back(mode));
@@ -335,24 +367,16 @@ impl Lag {
 
     /// Ends this debt. What the flushes fed while its last payment was under way (the `posted*` marks)
     /// becomes the live version's to write, like every change of a target that is not behind.
-    ///
-    /// A whole-view ask goes back in the form the view's own mode pays within bounds: the one row of a
-    /// single-row view, the next rebuild of a full-mode view, and for any other view a rebuild, which is
-    /// streamed. Never `all` for that last one: `refresh` can only pay it a chunk at a time where a
-    /// cursor can walk the view ([`crate::engine::sweep::whole_read_reason`]), and reads the view whole
-    /// where none can (guard R1).
-    fn hand_back(&mut self, mode: &Mode) -> ViewDirty {
-        let by_row_or_build = matches!(mode, Mode::Global | Mode::Full(_));
-        let rebuild = self.posted_all && !by_row_or_build;
+    /// Global, Full and bounded incremental sweeps hand back their whole-view ask. An unbounded
+    /// incremental read is marked `unknown` by `pay_whole_view_inner` and never reaches this
+    /// function.
+    fn hand_back(&mut self, _mode: &Mode) -> ViewDirty {
         let mut out = ViewDirty {
             units: std::mem::take(&mut self.posted),
             partial: std::mem::take(&mut self.posted_partial),
-            all: self.posted_all && by_row_or_build,
+            all: self.posted_all,
             ..Default::default()
         };
-        if rebuild {
-            out.mark_rebuild(RebuildReason::LagHandback);
-        }
         out.rebalance();
         out
     }
@@ -731,7 +755,13 @@ where
         // this refresh; post the same sets so the fold of that claim keeps them owed. The marks
         // OVERLAP the debt by construction, which is why [`Engine::lag_held_bytes`] takes the larger
         // of the two per entry and never their sum.
-        g.posted_all |= r.all;
+        if r.all {
+            // A later whole-view read subsumes the earlier posted debt. Its own boundedness is
+            // therefore the one that matters: a bounded sweep can pay the collapsed `posted_all`,
+            // while a later unbounded read makes it unknown again.
+            g.posted_all_bounded = r.all_bounded;
+            g.posted_all = true;
+        }
         if carried {
             let f = fed.get_or_insert_with(|| Fed::moved(&mut r.units, &mut r.partial));
             g.feed(f, owed);
@@ -786,6 +816,9 @@ pub(super) fn owe_excluded_target(
     if l.lag.get(t).is_some_and(|g| g.shed) {
         return false;
     }
+    // `dirty.all` is bounded when this plan has unit cursors. The current outage may prevent a
+    // live sweep, but it does not make the shape unbounded for a later handback.
+    let sweepable = crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
     l.lag.entry(t.to_string()).or_insert_with(|| Lag {
         units: UnitSet::default(),
         partial: Vec::new(),
@@ -798,6 +831,8 @@ pub(super) fn owe_excluded_target(
         posted: UnitSet::default(),
         posted_partial: Vec::new(),
         posted_all: false,
+        posted_all_bounded: false,
+        unknown: false,
         fed: Default::default(),
         branch_dirty: BTreeMap::new(),
         branch_posted: BTreeMap::new(),
@@ -814,6 +849,9 @@ pub(super) fn owe_excluded_target(
             }
             g.all = true;
             if *posted {
+                // This debt came from a rebuild or another untraceable round, not from a completed
+                // bounded sweep. It is not proof that a later incremental handback is payable.
+                g.posted_all_bounded = false;
                 g.posted_all = true;
             }
         }
@@ -830,10 +868,93 @@ pub(super) fn owe_excluded_target(
             // claim — `lag_subtract` re-adds exactly what was posted.
             g.posted.extend((*units).clone());
             extend_partial(&mut g.posted_partial, partial.to_vec());
-            g.posted_all |= *all;
+            if *all {
+                g.posted_all_bounded = sweepable;
+                g.posted_all = true;
+            }
         }
     }
     true
+}
+
+/// The lag entry of a maintained incremental target `t` that went down before it had one (#1051):
+/// without it the target would fall through to a whole-view Rejoin. Nothing when it has one.
+///
+/// The entry holds NO key set of its own (guard R3 on #1086). The live buffer it is owed has not
+/// been written to any target yet, and from now on the entry keeps `t` out of the live rounds
+/// (`live_begin`'s `hard` list), so the round that writes that buffer hands its sets to this entry
+/// by reference: one shared [`Fed`] for every target that is down ([`hand_kept_keys`], #910). A
+/// whole-view seed (`all`) holds no key set either ([`Lag::owe_whole_view`]'s rule), and a version
+/// that replaces this one turns the entry into a whole-view debt (`build::still_owed`).
+/// A retry that comes due before that round carries nothing, and `lag_end`'s #214 rule keeps a
+/// target with `failures` above zero behind instead of readmitting it on an empty claim.
+///
+/// The buffer is read only for what kind of debt it is: known units, a whole view a cursor can
+/// sweep (`bounded_all`), or a debt that is neither (`unknown`), which waits for an explicit
+/// definition/schema change or operator rebuild with its floor (`since`) held. An empty buffer is
+/// known units with none in them yet, never `unknown`: it is what every failed swap of a rebuild
+/// meets (the round before the swap wrote the buffer), and an `unknown` entry is never retried
+/// (`lag_due`), so the target kept every key handed to it and never wrote one (chaos
+/// `chaos_tgt_blackhole_mid_swap_incremental` on #1086).
+///
+/// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
+/// one target, or the lag retry that reports it down), never per binlog event and never per
+/// refresh: one lookup and one insert in `lag` (keyed by the view's targets), the O(1) plan and
+/// layout checks of [`crate::engine::sweep::whole_read_reason`], one O(1) `is_empty` per entry
+/// of the buffer's plan-sized vectors `images` (one per alias) and `derive` (one per derivation
+/// site), and three more on `marks`, `holds` and `name_pending`. No key of the buffer is read or
+/// copied; what is allocated is the target's name and the floor's copy, whatever the buffer holds.
+pub(super) fn seed_down_target(
+    l: &mut Version,
+    t: &str,
+    failures: u32,
+    retry_at: Instant,
+    now: Instant,
+    boundary: &Position,
+) {
+    if l.lag.contains_key(t) {
+        return;
+    }
+    let sweepable = crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
+    let d = &l.dirty;
+    // Changes the buffer holds that are not yet unit keys: images to look up, rows to derive,
+    // cascade marks and holds, names still pending.
+    let unresolved = !(d.images.iter().all(KeySet::is_empty)
+        && d.derive.iter().all(KeySet::is_empty)
+        && d.marks.is_empty()
+        && d.holds.is_empty()
+        && d.name_pending.is_empty());
+    // Known units, none at all included: the keys reach the entry by the round that writes them.
+    let traceable = !unresolved && !d.all && !d.rebuild;
+    let bounded_all = d.all && !d.rebuild && sweepable;
+    let unknown = d.rebuild || (!traceable && !bounded_all);
+    let whole = !traceable;
+    let since = l.since.clone().unwrap_or_else(|| boundary.clone());
+    l.lag.insert(
+        t.to_string(),
+        Lag {
+            units: UnitSet::default(),
+            partial: Vec::new(),
+            all: whole,
+            since,
+            failures,
+            lock_waits: 0,
+            retry_at,
+            down: true,
+            held_since: now,
+            last_try: false,
+            shed: false,
+            keys_shed: false,
+            posted: UnitSet::default(),
+            posted_partial: Vec::new(),
+            posted_all: whole,
+            posted_all_bounded: bounded_all,
+            unknown,
+            fed: Default::default(),
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
+        },
+    );
 }
 
 /// A UNION retry's claim ([`Engine::lag_due`]): at most `chunk` keyed entries of each owed branch
@@ -1984,6 +2105,7 @@ fn route_kept_overflow(
             l.lag.insert(t, g);
         }
     }
+    slots[i].sync_down_due();
 }
 
 impl Engine {
@@ -2355,6 +2477,7 @@ impl Engine {
             )
             .await;
         self.lag_end(g, r).await;
+        self.slots[i].sync_down_due();
     }
 
     /// #580: a due catch-up of slot `i` is not started at all while this instance cannot prove its
@@ -2398,6 +2521,15 @@ impl Engine {
     /// One flush cannot pick the same target twice: its retry is awaited before the next one
     /// begins.
     pub(super) fn lag_due(&mut self, i: usize, take: bool) -> Vec<LagRetry> {
+        let due = self.claim_lag_due(i, take);
+        // The entries a due behind flag seeded, and the groups `take` moved out of the map.
+        self.slots[i].sync_down_due();
+        due
+    }
+
+    /// [`Self::lag_due`]'s claims, every return of it: the caller brings [`Slot::down_due`] up to
+    /// date once it returns.
+    fn claim_lag_due(&mut self, i: usize, take: bool) -> Vec<LagRetry> {
         // A routine rebuild is being swapped in: its changes wait for it (see `finish_next`),
         // and with them its retries (as in `live_begin`).
         if self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
@@ -2469,6 +2601,8 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    posted_all_bounded: false,
+                    unknown: false,
                     fed: Default::default(),
                     branch_dirty: BTreeMap::new(),
                     branch_posted: BTreeMap::new(),
@@ -2486,7 +2620,9 @@ impl Engine {
                 // (owner rule). It stays behind, at the capped backoff, until an operator acts, and
                 // `hand_kept_keys` hands it nothing in the meantime.
                 // One asked for a connect has its attempt under way (#789).
-                .filter(|(t, g)| !g.shed && g.retry_at <= now && !asked.contains_key(t.as_str()))
+                .filter(|(t, g)| {
+                    !g.shed && !g.unknown && g.retry_at <= now && !asked.contains_key(t.as_str())
+                })
                 .map(|(t, _)| t.clone())
                 .collect(),
             None => return Vec::new(),
@@ -2657,6 +2793,7 @@ impl Engine {
         g.posted = UnitSet::default();
         g.posted_partial = Vec::new();
         g.posted_all = false;
+        g.posted_all_bounded = false;
         g.fed.clear();
         g.shed = true;
         if held > 0 {
@@ -2770,6 +2907,8 @@ impl Engine {
         g.units.extend(std::mem::take(&mut g.posted));
         extend_partial(&mut g.partial, std::mem::take(&mut g.posted_partial));
         g.all |= std::mem::take(&mut g.posted_all);
+        // The following streamed build starts after this fold and reads that whole-view debt.
+        g.posted_all_bounded = false;
         g.units.is_empty() && g.partial.iter().all(UnitSet::is_empty) && !g.all
     }
 
@@ -2828,6 +2967,8 @@ impl Engine {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
+            unknown: false,
             fed: Default::default(),
             branch_dirty: BTreeMap::new(),
             branch_posted: BTreeMap::new(),
@@ -2836,6 +2977,7 @@ impl Engine {
             shed: false,
             keys_shed: false,
         });
+        self.slots[i].sync_down_due();
         true
     }
 
@@ -2868,6 +3010,11 @@ impl Engine {
     /// of a concurrent retry added to it — [`Self::note_refresh`] gives a target that is behind
     /// the units this flush applied elsewhere — is kept with it, and put back last: `l` borrows
     /// the slot, and `target_down` and `rebuild_routes` need `self` to itself.
+    ///
+    /// The group goes back to the map (or is dropped) and a `down` entry may be readmitted on any of
+    /// its arms, so each caller brings [`Slot::down_due`] up to date once it returns: an async
+    /// wrapper that did it here would hold this fold's future inside its own, past the large-future
+    /// bound (clippy.toml).
     pub(super) async fn lag_end(&mut self, mut retry: LagRetry, r: Result<Refreshed>) {
         let i = retry.i;
         // The gap-window fallback this retry's feed decided, charged as `live_end` charges it for
@@ -3291,6 +3438,7 @@ impl Engine {
                 }
             }
             self.lag_end(g, r).await;
+            self.slots[i].sync_down_due();
         }
         // A retry whose task ended without a message (it panicked): free the target so its
         // `retry_at` schedules a new attempt. A finished handle whose result is in `lag_held` is
@@ -3366,6 +3514,7 @@ impl Engine {
                     ))
                     .await;
                     self.lag_end(g, result).await;
+                    self.slots[i].sync_down_due();
                     continue;
                 }
                 // The claim gets its identity here, with the task: the fold of this retry's
@@ -3489,6 +3638,7 @@ impl Engine {
     /// `lag_wake` once per idle wake.
     pub(super) fn lag_schedules(&self, i: usize, t: &str, g: &Lag) -> bool {
         !g.shed
+            && !g.unknown
             && !self.slots[i].asked.contains_key(t)
             && !self.lag_retries.get(i).is_some_and(|m| m.contains_key(t))
     }
@@ -4177,6 +4327,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
+            unknown: false,
             fed: Default::default(),
             branch_dirty: BTreeMap::new(),
             branch_posted: BTreeMap::new(),
@@ -4902,26 +5054,133 @@ pub(super) mod tests {
         );
     }
 
-    /// #855: a whole-view ask that came while the build ran ends the debt as well, and is handed to the
-    /// live version with the rest of what came. Each mode gets it in the form it pays within bounds: a
-    /// rebuild for a view maintained by key, so a lagging target never makes `refresh` read such a view
-    /// whole (guard R1).
+    /// A whole-view ask that came while the build ran is never converted into an incremental
+    /// rebuild. Global, Full and bounded incremental sweeps hand their ask back as `all`; an
+    /// unbounded incremental ask is covered by the explicit-unknown test below.
     #[test]
     pub(crate) fn a_whole_view_ask_during_the_build_does_not_keep_the_debt() {
-        for (mode, all) in [
-            (Mode::Global, true),
-            (Mode::Full("a test".into()), true),
-            (Mode::Spj, false),
-            (Mode::Grouped, false),
+        for mode in [
+            Mode::Global,
+            Mode::Full("a test".into()),
+            Mode::Spj,
+            Mode::Grouped,
         ] {
             let mut g = lag(("binlog.000003", 100), false);
             (g.all, g.posted_all) = (true, true);
+            g.posted_all_bounded = matches!(mode, Mode::Spj | Mode::Grouped);
             g.posted.insert_int(21);
-            let Some(back) = g.pay_whole_view(&mode) else {
-                panic!("{mode:?}: the target was written, and is still owed the whole view");
-            };
-            assert_eq!((back.all, back.rebuild), (all, !all), "{mode:?}");
+            let back = g
+                .pay_whole_view(&mode)
+                .expect("a payable whole-view ask is handed back");
+            assert!(!back.rebuild, "{mode:?}: a handback rebuilt");
+            assert!(back.all, "{mode:?}: the bounded ask stays whole-view");
             assert_eq!(back.units.len(), 1, "{mode:?}: nothing that came is lost");
+        }
+    }
+
+    /// The refresh result's boundedness survives the Lag feed. A completed cursor sweep can be
+    /// handed back as `all`; an unbounded whole read keeps the debt for the operator instead.
+    #[test]
+    fn posted_whole_view_boundedness_survives_the_lag_feed() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        for (first, second, payable) in [
+            (false, false, false),
+            (true, true, true),
+            (false, true, true),
+            (true, false, false),
+        ] {
+            let mut l = live(&p, false, None);
+            l.lag
+                .insert("t1".to_string(), lag(("binlog.000003", 100), false));
+            for bounded in [first, second] {
+                let mut r = Refreshed {
+                    all: true,
+                    all_bounded: bounded,
+                    ..Default::default()
+                };
+                hand_kept_keys(&mut l, &mut r, &["t1".to_string()], usize::MAX);
+            }
+            let g = l.lag.get_mut("t1").expect("the feed kept its entry");
+            assert_eq!(g.posted_all_bounded, second);
+            let back = g.pay_whole_view(&Mode::Spj);
+            assert_eq!(back.is_some(), payable, "sequence={first}->{second}");
+            if payable {
+                assert!(back.expect("payable handback").all);
+            } else {
+                assert!(
+                    g.unknown,
+                    "sequence={first}->{second}: unknown state is explicit"
+                );
+                assert!(
+                    g.all && g.posted_all,
+                    "sequence={first}->{second}: debt remains"
+                );
+            }
+        }
+    }
+
+    /// Excluded-target debt uses the same proof as a refresh: a plan with unit cursors is bounded,
+    /// while a layout that cannot bind those cursors is not.
+    #[test]
+    fn excluded_whole_view_debt_uses_the_plan_sweep_bound() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let units = UnitSet::default();
+        let debt = RoundDebt::Units {
+            units: &units,
+            partial: &[],
+            all: true,
+        };
+        let mut bounded = live(&p, false, None);
+        bounded.layout.unit_pos = vec![0; p.unit_exprs.len()];
+        assert!(owe_excluded_target(
+            &mut bounded,
+            "t1",
+            &debt,
+            &pos("binlog.000003", 42),
+            Instant::now(),
+        ));
+        let g = bounded.lag.get_mut("t1").expect("the debt was recorded");
+        assert!(g.posted_all_bounded);
+        assert!(g.pay_whole_view(&Mode::Spj).is_some());
+
+        let mut unbounded = live(&p, false, None);
+        assert!(owe_excluded_target(
+            &mut unbounded,
+            "t1",
+            &debt,
+            &pos("binlog.000003", 42),
+            Instant::now(),
+        ));
+        let g = unbounded.lag.get_mut("t1").expect("the debt was recorded");
+        assert!(!g.posted_all_bounded);
+        assert!(g.pay_whole_view(&Mode::Spj).is_none());
+        assert!(g.unknown && g.all && g.posted_all);
+    }
+
+    /// An unenumerable incremental handback keeps its debt and floor until an explicit replacement
+    /// consumes it. The replacement returns the posted units and preserves a later whole-view ask as
+    /// `all`, never as a new incremental rebuild.
+    #[test]
+    fn unknown_incremental_handback_waits_for_an_explicit_replacement() {
+        for mode in [Mode::Spj, Mode::Grouped] {
+            let mut g = lag(("binlog.000003", 100), false);
+            (g.all, g.posted_all) = (true, true);
+            g.posted.insert_int(21);
+            assert!(g.pay_whole_view(&mode).is_none(), "{mode:?}");
+            assert!(g.unknown, "{mode:?}: the unknown state is explicit");
+            assert!(g.all && g.posted_all, "{mode:?}: debt and floor remain");
+            assert_eq!(g.posted.len(), 1, "{mode:?}: posted units remain");
+
+            let back = g
+                .pay_replaced_whole_view(&mode)
+                .expect("the explicit replacement consumes the debt");
+            assert!(
+                !back.rebuild,
+                "{mode:?}: no replacement rebuild was manufactured"
+            );
+            assert!(back.all, "{mode:?}: a later whole-view ask is not dropped");
+            assert_eq!(back.units.len(), 1, "{mode:?}: posted units survive");
+            assert!(!g.unknown && !g.all && !g.posted_all, "{mode:?}");
         }
     }
 
@@ -5910,6 +6169,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all,
+            posted_all_bounded: false,
+            unknown: false,
             fed: Default::default(),
             branch_dirty: BTreeMap::new(),
             branch_posted: BTreeMap::new(),
@@ -5981,6 +6242,8 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                posted_all_bounded: false,
+                unknown: false,
                 fed: Default::default(),
                 branch_dirty: BTreeMap::new(),
                 branch_posted: BTreeMap::new(),
@@ -6007,6 +6270,8 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: true,
+                posted_all_bounded: false,
+                unknown: false,
                 fed: Default::default(),
                 branch_dirty: BTreeMap::new(),
                 branch_posted: BTreeMap::new(),
@@ -6034,6 +6299,8 @@ pub(super) mod tests {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                posted_all_bounded: false,
+                unknown: false,
                 fed: Default::default(),
                 branch_dirty: BTreeMap::new(),
                 branch_posted: BTreeMap::new(),
@@ -6118,6 +6385,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
+            unknown: false,
             fed: Default::default(),
             branch_dirty: BTreeMap::new(),
             branch_posted: BTreeMap::new(),
@@ -6240,6 +6509,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
+            unknown: false,
             fed: Default::default(),
             branch_dirty: BTreeMap::new(),
             branch_posted: BTreeMap::new(),
@@ -6599,6 +6870,87 @@ pub(super) mod tests {
         }
     }
 
+    /// #1051, guard R3 on #1086: a maintained incremental target that goes down before it has a lag
+    /// entry is seeded with NO copy of the live buffer ([`seed_down_target`]), and the round that
+    /// writes the buffer hands it to every down target by reference ([`hand_kept_keys`], #910). One
+    /// and three down targets at 1 000 and 100 000 pending unit keys, counted with the allocator and
+    /// the unit-copy counter:
+    ///
+    /// * the seed allocates the same at both buffer sizes, and the two extra down targets add the
+    ///   same constant (their names and floors) at both sizes, far below one copy of the buffer;
+    /// * the hand-off copies no key and allocates the same at both sizes: the buffer's sets move
+    ///   into one shared `Fed`, and each down target takes a reference;
+    /// * every down target is owed every key of the buffer, as known units and not the whole view.
+    #[test]
+    pub(crate) fn a_down_target_is_seeded_without_a_copy_of_the_live_buffer() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let at = pos("binlog.000003", 42);
+        // ((seed allocations, seed bytes), (hand-off allocations, hand-off bytes), keys copied).
+        let run = |size: usize, down: usize| {
+            let mut l = live(&p, false, Some(at.clone()));
+            for i in 0..size as i64 {
+                l.dirty.insert_unit_int(i);
+            }
+            let names: Vec<String> = (0..down).map(|d| format!("t{d}")).collect();
+            let now = Instant::now();
+            let ((), seed_allocs, seed_bytes) = crate::alloc_measure::count_bytes(|| {
+                for t in &names {
+                    seed_down_target(&mut l, t, 1, now, now, &at);
+                }
+            });
+            for t in &names {
+                let g = &l.lag[t];
+                assert!(g.down && !g.all && !g.unknown, "{t}: owed known units");
+                assert_eq!((g.failures, &g.since), (1, &at), "{t}");
+                assert_eq!(g.owed_len(), 0, "{t}: the seed holds no key");
+            }
+            // The round that writes the buffer, with the down targets left out of it.
+            let mut dirty = l.dirty.take();
+            let mut r = Refreshed {
+                units: std::mem::take(&mut dirty.units),
+                partial: std::mem::take(&mut dirty.partial),
+                ..Default::default()
+            };
+            crate::metrics::work::take_unit_copies();
+            let (over, hand_allocs, hand_bytes) = crate::alloc_measure::count_bytes(|| {
+                hand_kept_keys(&mut l, &mut r, &names, usize::MAX)
+            });
+            assert!(over.is_empty());
+            let copied = crate::metrics::work::take_unit_copies();
+            for t in &names {
+                assert_eq!(
+                    l.lag[t].owed_len(),
+                    size,
+                    "{t}: owed every key of the buffer"
+                );
+            }
+            println!(
+                "seed_down_target: {size} pending keys, {down} down targets: seed {seed_allocs} \
+                 allocations / {seed_bytes} B, hand-off {hand_allocs} allocations / \
+                 {hand_bytes} B, {copied} keys copied"
+            );
+            ((seed_allocs, seed_bytes), (hand_allocs, hand_bytes), copied)
+        };
+        let small = [run(1_000, 1), run(1_000, 3)];
+        let large = [run(100_000, 1), run(100_000, 3)];
+        assert_eq!(small, large, "nothing grows with the pending keys");
+        let [(seed_one, hand_one, _), (seed_three, hand_three, _)] = large;
+        assert_eq!(large.map(|(_, _, copied)| copied), [0, 0], "no key copied");
+        // One copy of the large buffer's keys, the least a per-target copy would have cost.
+        let copy = 100_000 * INT_KEY_BYTES;
+        let per_target = (seed_three.1 - seed_one.1) / 2;
+        assert!(
+            per_target * 1_000 < copy && seed_three.1 * 10 < copy,
+            "a down target's seed is its name and floor, not the buffer: {per_target} B each, \
+             {} B for three",
+            seed_three.1
+        );
+        assert!(
+            (hand_three.1 - hand_one.1) * 1_000 < copy,
+            "a down target takes a reference to the round's sets: {hand_one:?} -> {hand_three:?}"
+        );
+    }
+
     /// #910, guard R3: what a behind target holds of refreshes it was handed by reference is counted
     /// at their size, and the same keys refreshed again count again until they are folded into its
     /// own sets. A target whose unfolded refreshes pass its share has them folded at the hand-off, so
@@ -6752,6 +7104,8 @@ pub(super) mod tests {
             posted: UnitSet::default(),
             posted_partial: Vec::new(),
             posted_all: false,
+            posted_all_bounded: false,
+            unknown: false,
             fed: Default::default(),
             branch_dirty: BTreeMap::new(),
             branch_posted: BTreeMap::new(),

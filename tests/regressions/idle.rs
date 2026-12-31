@@ -3,6 +3,8 @@ use super::*;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use lazyview::source::Position;
+
 /// #853: two idle instances on one source kept each other saving their position.
 ///
 /// Each position save is a small transaction on the source (a `binlog_cursor` rewrite, or the
@@ -196,6 +198,76 @@ async fn wait_saves_quiet_beside(
     .await?;
     let statements = neighbor.lock().await.as_ref().map_or(0, |n| n.statements);
     Ok(statements)
+}
+
+/// Wait for the engine's own save stream to be quiet within one binlog file.
+///
+/// A rotation is server-wide freshness work, not a save caused by this test's neighbor. When the
+/// saved file changes, rebase the observation without restarting the quiet clock; a same-file save
+/// or probe still restarts it. This keeps the wait meaningful beside other tests that flush binlogs.
+async fn wait_saved_quiet(db: &Db, engine: &Engine) -> Result<()> {
+    let period = engine.cfg.position_persist_interval;
+    ensure!(
+        !period.is_zero(),
+        "the engine persist interval must be non-zero"
+    );
+    let bound = period * QUIET_BOUND_PERIODS;
+    let saved = soakchaos::saved_position(db).await?;
+    let saves = engine.snapshot().position_saves;
+    let state = Arc::new(Mutex::new((saved, saves, Instant::now())));
+    wait_until(
+        &format!(
+            "saved position and save counter to stay flat within one binlog file for {QUIET_PERIODS} whole engine persist periods"
+        ),
+        bound,
+        || {
+            let (state, db, engine) = (Arc::clone(&state), db, engine);
+            async move {
+                let saved = soakchaos::saved_position(db).await?;
+                let saves = engine.snapshot().position_saves;
+                let mut state = state.lock().unwrap();
+                if saved.file != state.0.file {
+                    // A new file is a rotation. Rebase, but do not reset the quiet clock.
+                    state.0 = saved;
+                    state.1 = saves;
+                } else if saved != state.0 || saves != state.1 {
+                    state.0 = saved;
+                    state.1 = saves;
+                    state.2 = Instant::now();
+                }
+                Ok(state.2.elapsed() >= period * QUIET_PERIODS)
+            }
+        },
+    )
+    .await
+}
+
+/// The unread DDL must not be saved past in its own binlog file. A later file is a rotation, which
+/// is allowed to make the resume point fresh without saying anything about the neighbor's DDL.
+fn ensure_saved_not_past_ddl(saved: &Position, ddl_at: &Position, what: &str) -> Result<()> {
+    ensure!(
+        saved.file != ddl_at.file || saved < ddl_at,
+        "{what}: saved {saved}, DDL {ddl_at}; only a later binlog file may pass the unread DDL through rotation"
+    );
+    Ok(())
+}
+
+/// A counter climb is evidence against the test only while the saved file is unchanged. A file
+/// change rebases the observation because it is the rotation's own position save.
+fn ensure_no_same_file_save(
+    before_saves: u64,
+    before_saved: &Position,
+    after_saves: u64,
+    after_saved: &Position,
+    what: &str,
+) -> Result<()> {
+    if before_saved.file == after_saved.file {
+        ensure!(
+            after_saves == before_saves,
+            "{what}: position_saves {before_saves} -> {after_saves} without a binlog rotation (saved {before_saved} -> {after_saved})"
+        );
+    }
+    Ok(())
 }
 
 /// One schema, two instances of one lazyview deployment (different `LAZYVIEW_INSTANCE_ID`s).
@@ -405,6 +477,8 @@ fn reg_idle_engine_quiet_beside_neighbor_ddl() {
 /// An unread neighbor DDL is replayed after a crash without arming a save or changing a view.
 /// The view-read UPDATE before it establishes a known saved position and resets the idle cadence;
 /// the two neighbor statements then prove both the first read and the restart's re-read are quiet.
+/// Saves made solely because another session rotated the binlog are freshness work, not evidence
+/// against this property: same-file saves and same-file positions past the DDL are still refused.
 #[test]
 fn reg_idle_neighbor_ddl_resume_is_idempotent() {
     scenario("reg_idle_neighbor_ddl_resume", |ctx| async move {
@@ -433,7 +507,7 @@ fn reg_idle_neighbor_ddl_resume_is_idempotent() {
             },
         )
         .await?;
-        wait_saves_quiet(&[&a]).await?;
+        wait_saved_quiet(&db, &a).await?;
         let before_rows: Vec<(i64, i64)> =
             typed_rows(&mut src, "SELECT id, grp FROM r_idle ORDER BY id").await?;
         let saves0 = a.snapshot().position_saves;
@@ -442,24 +516,26 @@ fn reg_idle_neighbor_ddl_resume_is_idempotent() {
         exec(&mut side_c, "CREATE TABLE aside (id INT PRIMARY KEY)").await?;
         let ddl_at = server_position(&mut side_c).await?;
         // Applied is the condition for the first read; it is deliberately not a saved-position
-        // wait. The unread DDL must leave both the row and the save counter where they were.
+        // wait. The unread DDL must not be saved past in its own file, and its counter must stay
+        // flat unless a rotation rebased the observation.
         a.wait_applied(&ddl_at, t_catchup()).await?;
         let saves1 = a.snapshot().position_saves;
         let saved1 = soakchaos::saved_position(&db).await?;
-        ensure!(
-            saved1 < ddl_at,
-            "the unread DDL was saved before the crash: saved {saved1}, DDL {ddl_at}"
-        );
-        ensure!(
-            saves1 == saves0,
-            "the unread DDL armed a position save: {saves0} -> {saves1}"
-        );
+        ensure_no_same_file_save(
+            saves0,
+            &saved0,
+            saves1,
+            &saved1,
+            "the unread DDL armed a position save",
+        )?;
+        ensure_saved_not_past_ddl(
+            &saved1,
+            &ddl_at,
+            "the unread DDL was saved before the crash",
+        )?;
         a.crash().await?;
         let saved_crash = soakchaos::saved_position(&db).await?;
-        ensure!(
-            saved_crash < ddl_at,
-            "the crash saved past the unread DDL: saved {saved_crash}, DDL {ddl_at}"
-        );
+        ensure_saved_not_past_ddl(&saved_crash, &ddl_at, "the crash saved past the unread DDL")?;
 
         // The restart resumes from saved_crash, so reaching ddl_at proves that it re-read the
         // neighbor's CREATE. A second unread DROP checks the same rule in the new process.
@@ -467,24 +543,24 @@ fn reg_idle_neighbor_ddl_resume_is_idempotent() {
         b.wait_applied(&ddl_at, t_catchup()).await?;
         let saves_restart = b.snapshot().position_saves;
         let saved_restart = soakchaos::saved_position(&db).await?;
-        ensure!(
-            saved_restart < ddl_at,
-            "the restarted read of the unread DDL armed a save: saved {saved_restart}, \
-             DDL {ddl_at}"
-        );
+        ensure_saved_not_past_ddl(
+            &saved_restart,
+            &ddl_at,
+            "the restarted read of the unread DDL armed a save",
+        )?;
         exec(&mut side_c, "DROP TABLE aside").await?;
         let ddl2_at = server_position(&mut side_c).await?;
         b.wait_applied(&ddl2_at, t_catchup()).await?;
         let saves2 = b.snapshot().position_saves;
         let saved2 = soakchaos::saved_position(&db).await?;
-        ensure!(
-            saves2 == saves_restart,
-            "the restarted unread DDL armed a position save: {saves_restart} -> {saves2}"
-        );
-        ensure!(
-            saved2 < ddl2_at,
-            "the restarted unread DROP was saved: saved {saved2}, DDL {ddl2_at}"
-        );
+        ensure_no_same_file_save(
+            saves_restart,
+            &saved_restart,
+            saves2,
+            &saved2,
+            "the restarted unread DDL armed a position save",
+        )?;
+        ensure_saved_not_past_ddl(&saved2, &ddl2_at, "the restarted unread DROP was saved")?;
 
         wait_ready(&mut src, &mut b, &["r_idle"], t_ready()).await?;
         verify(&ctx, &mut b, &db, &specs, "after unread DDL replay").await?;

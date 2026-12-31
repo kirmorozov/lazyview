@@ -454,7 +454,7 @@ pub struct HeldGauge {
 /// Test-only counts of the work the code that holds bytes does, counted AT the site that does it —
 /// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614). A timer says this host was
 /// fast on the day it ran; these counts say what the code touches, whatever the size of what it
-/// could touch. The first six count work that must not grow with what is held; the last records an
+/// could touch. The first eight count work that must not grow with what is held; the last records an
 /// executor decision for the overflow-path test:
 ///
 /// * [`load`]: one read of a kind's aggregate ([`HeldGauge::held`]), which the keep site of a
@@ -467,6 +467,10 @@ pub struct HeldGauge {
 /// * [`replan_deadline_ask`]: one earliest re-plan deadline read by the per-item flush check
 ///   (`crate::engine::ReplanQueue::earliest`) — the cached minimum is one field read, not every
 ///   scheduled re-plan (pinned by `replan_deadline_work_is_constant_at_two_sizes`);
+/// * [`down_deadline_read`]: one earliest down-target retry read by the same check
+///   (`crate::engine::Slot::down_deadline`) — the maintained minimum is one field read, not a walk
+///   over the slot's down targets and its target list (pinned by
+///   `down_deadline_work_is_constant_at_two_sizes`);
 /// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
 ///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
 ///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`);
@@ -491,6 +495,7 @@ pub(crate) mod work {
         static LOADS: Cell<u64> = const { Cell::new(0) };
         static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
         static REPLAN_DEADLINE_ASKS: Cell<u64> = const { Cell::new(0) };
+        static DOWN_DEADLINE_READS: Cell<u64> = const { Cell::new(0) };
         static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
         static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
         static UNIT_COPIES: Cell<u64> = const { Cell::new(0) };
@@ -528,6 +533,17 @@ pub(crate) mod work {
     /// The re-plan deadline reads made on this thread since the last call.
     pub(crate) fn take_replan_deadline_asks() -> u64 {
         REPLAN_DEADLINE_ASKS.with(|v| v.replace(0))
+    }
+
+    /// One down-target deadline read by the per-item flush check. The maintained minimum is one
+    /// field read; the walk it replaced visited every down entry of the slot.
+    pub(crate) fn down_deadline_read() {
+        DOWN_DEADLINE_READS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The down-target deadline reads made on this thread since the last call.
+    pub(crate) fn take_down_deadline_reads() -> u64 {
+        DOWN_DEADLINE_READS.with(|v| v.replace(0))
     }
 
     /// One trip through [`held_gauge`]: its mutex and the scan of the registered kinds.

@@ -2455,6 +2455,114 @@ fn reg_catchup_failed_target_is_taken_down() {
     });
 }
 
+/// #1086's chaos red (`chaos_tgt_blackhole_mid_swap_incremental`) without the network fault, in
+/// both supervisor modes: a maintained incremental target fails its part of a requested rebuild at
+/// the swap (a view that is not lazyview's holds the name the swap renames the old table to, so the
+/// RENAME is refused on every try), the rebuilt version goes live on the other target, rows are
+/// written, and the name is freed again. The target must then hold every row. Its seed was an
+/// `unknown` debt (the live buffer is empty at a swap) that no retry takes, so it kept the keys
+/// handed to it and wrote none.
+#[test]
+fn reg_down_at_rebuild_swap_catches_up() {
+    scenario("reg_swap_down", |ctx| async move {
+        use std::collections::HashMap;
+        for (leg, mode) in [("off", "off"), ("on", SUPERVISED.1)] {
+            let tag = format!("reg_swap_down_{leg}");
+            let db = ctx.new_db(&tag).await?;
+            let t1 = ctx.new_db(&format!("{tag}_t1")).await?;
+            let mut c = db.conn().await?;
+            exec_all(&mut c, DDL).await?;
+            ensure_lazyview_table(&mut c).await?;
+            let spec = ViewSpec::new(
+                "r_swap_down",
+                Kind::Incremental,
+                "SELECT id, customer_id, status FROM orders",
+            )
+            .with_targets("source,t1");
+            let mut ov = target_env(&[("t1", t1.dsn.as_str())]);
+            ov.push((SUPERVISED.0.to_string(), mode.to_string()));
+            let mut eng = ctx.start_engine(&db, &ov_refs(&ov))?;
+            add_views(&mut c, std::slice::from_ref(&spec)).await?;
+            wait_ready(&mut c, &mut eng, &["r_swap_down"], t_ready()).await?;
+            let targets: HashMap<String, Db> = [("t1".to_string(), t1.clone())].into();
+            let specs = vec![spec.clone()];
+            let what = format!("{leg}: built on both targets");
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                &what,
+            )
+            .await?;
+            let mut tc = t1.conn().await?;
+            exec(&mut tc, "CREATE VIEW r_swap_down__lv_old AS SELECT 1 AS x").await?;
+            request_rebuild(&mut c, "r_swap_down").await?;
+            // The state row of `t1` names the failed swap: that report is what seeds its entry.
+            wait_until(
+                &format!("{leg}: the rebuild's swap on t1 to be reported failed"),
+                t_ready(),
+                || {
+                    let db = db.clone();
+                    async move {
+                        let mut c = db.conn().await?;
+                        let rows = view_state(&mut c, "r_swap_down").await?;
+                        Ok(rows.iter().any(|r| {
+                            r.target.as_deref() == Some("t1")
+                                && r.last_error.as_deref().is_some_and(|e| e.contains("swap"))
+                        }))
+                    }
+                },
+            )
+            .await?;
+            exec(
+                &mut c,
+                "INSERT INTO orders VALUES (40, 1, 'after'), (41, 2, 'after'), (42, 3, 'after')",
+            )
+            .await?;
+            exec(&mut c, "UPDATE orders SET status = 'moved' WHERE id = 10").await?;
+            let healthy = vec![spec.clone().with_targets("source")];
+            eventually_equal(
+                &ctx,
+                &mut eng,
+                &db,
+                &HashMap::new(),
+                &healthy,
+                t_catchup(),
+                &format!("{leg}: the rebuilt version serves the new rows on source"),
+            )
+            .await?;
+            exec(&mut tc, "DROP VIEW r_swap_down__lv_old").await?;
+            eventually_equal(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &specs,
+                t_catchup(),
+                &format!("{leg}: t1 holds every row once its swap can run"),
+            )
+            .await?;
+            wait_ready_tolerant(&mut c, &mut eng, &["r_swap_down"], t_ready()).await?;
+            let what = format!("{leg}: after t1 caught up");
+            verify_targets(
+                &ctx,
+                &mut eng,
+                &db,
+                &targets,
+                &HashMap::new(),
+                &specs,
+                &what,
+            )
+            .await?;
+            eng.stop().await?;
+        }
+        Ok(())
+    });
+}
+
 /// A catch-up that failed with a transient source fault: the round heals the query link (the fault
 /// says the session is gone, and `binlog::is_transient` is what decides — the hook raises a real
 /// `io::Error` so the engine classifies it, not the test), gives the version back the changes the

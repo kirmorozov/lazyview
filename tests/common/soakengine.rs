@@ -34,6 +34,10 @@ pub struct ViewNow {
     /// `full` or `incremental`, as the engine keeps the view.
     pub mode: String,
     pub whole_view_refreshes: u64,
+    /// Target-only and first builds, kept apart from live-version replacements.
+    pub builds: u64,
+    /// Typed causes of the live-version replacements, keyed by stable reason code.
+    pub rebuild_reasons: BTreeMap<String, u64>,
     pub last_whole_view_refresh: Option<(String, u64)>,
     pub ids_pending: u64,
     pub cascade_cached_rows: u64,
@@ -177,6 +181,20 @@ impl ViewsNow {
                     .with_context(|| format!("/stats has no `mode` for {name}"))?
                     .to_string(),
                 whole_view_refreshes: num(v, "whole_view_refreshes")?,
+                builds: num(v, "builds")?,
+                rebuild_reasons: v["rebuild_reasons"]
+                    .as_object()
+                    .with_context(|| format!("/stats has no rebuild_reasons for {name}"))?
+                    .iter()
+                    .map(|(reason, count)| {
+                        Ok((
+                            reason.clone(),
+                            count.as_u64().with_context(|| {
+                                format!("/stats has a non-number rebuild reason {name}/{reason}")
+                            })?,
+                        ))
+                    })
+                    .collect::<Result<BTreeMap<_, _>>>()?,
                 last_whole_view_refresh: last,
                 ids_pending: num(v, "ids_pending")?,
                 cascade_cached_rows: num(v, "cascade_cached_rows")?,

@@ -30,7 +30,7 @@ use super::soakcheck::{
     counter, counters_since, quiesce_and_check, unix_now, view_rows, Attribution, Check, CheckRow,
     Lag, Ledger, MemRow, SourceLoss, ONE_LIFE_FROM_MIN,
 };
-use super::soakengine::{FullViews, Life, SoakEngine, Standing};
+use super::soakengine::{FullViews, Life, SoakEngine, Standing, ViewNow};
 use super::soakwork::PacedWriters;
 use super::workload::names;
 use super::*;
@@ -693,15 +693,20 @@ pub async fn run_event<E: SoakEngine>(
                 c.disconnect().await.ok();
                 wait_startup_drained(&mut ev, run.src).await?;
                 let before = ev.reading().await?.counters;
+                let before_views = ev.views().await?;
+                let before_view = before_views
+                    .view(run.src, &blocked)
+                    .cloned()
+                    .with_context(|| format!("{blocked} was not flushed at the outage baseline"))?;
                 let mut block = run.src.conn().await?;
                 install_block(&mut block, &blocked).await?;
                 let log = ev.log_path().to_path_buf();
                 let log_from = std::fs::metadata(&log).map_or(0, |m| m.len());
-                Ok::<_, anyhow::Error>((before, block, log, log_from))
+                Ok::<_, anyhow::Error>((before, before_view, block, log, log_from))
             }
             .await;
             run.writers.resume();
-            let (before, mut block, outage_log, outage_log_from) = match baseline {
+            let (before, before_view, mut block, outage_log, outage_log_from) = match baseline {
                 Ok(v) => v,
                 Err(e) => return Err(e),
             };
@@ -750,18 +755,31 @@ pub async fn run_event<E: SoakEngine>(
             // failure. `/stats` lists only what an engine has flushed itself (`engine.rs:230`), and
             // this engine lived for one outage, so the event reads its own view rather than the
             // whole table: the strict "flushed but not listed in /stats" rule of §4 stays with the
-            // checks, which run on the run's engine after real traffic.
-            let refreshers: Vec<String> = match ev.views().await?.view(run.src, &blocked) {
+            // checks, which run on the run's engine after real traffic. The per-view counter is
+            // cumulative since this engine started, so compare it with the baseline taken after
+            // startup drained; an earlier approved DDL must not be charged to this outage.
+            let after_views = ev.views().await?;
+            let refreshers: Vec<String> = match after_views.view(run.src, &blocked) {
                 None => {
                     problems.push(format!(
                         "{blocked} was never flushed on the engine that saw the outage"
                     ));
                     Vec::new()
                 }
-                Some(vs) if vs.whole_view_refreshes > 0 => {
-                    vec![format!("{blocked}@source = {}", vs.whole_view_refreshes)]
+                Some(vs) => {
+                    let observation = build_observation(&before_view, vs);
+                    extra.push(format!(
+                        "blocked {blocked} build observation: {observation}"
+                    ));
+                    if vs.whole_view_refreshes > before_view.whole_view_refreshes {
+                        vec![format!(
+                            "{blocked}@source = {} ({observation})",
+                            vs.whole_view_refreshes - before_view.whole_view_refreshes
+                        )]
+                    } else {
+                        Vec::new()
+                    }
                 }
-                Some(_) => Vec::new(),
             };
             if !refreshers.is_empty() {
                 problems.push(format!(
@@ -775,6 +793,28 @@ pub async fn run_event<E: SoakEngine>(
             // only after the engine has stopped, so its last housekeeping report is included and
             // no partial line can be mistaken for a crossing.
             ev.stop().await?;
+            let build_kinds = build_kinds_in_window(&outage_log, outage_log_from, &blocked)?;
+            let kind_note = build_kinds
+                .iter()
+                .map(|(kind, count)| format!("{kind}={count}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let kind_note = if kind_note.is_empty() {
+                "none".to_string()
+            } else {
+                kind_note
+            };
+            extra.push(format!("blocked {blocked} build kinds: {kind_note}"));
+            let rebuilt_kinds = ["replace", "rejoin"]
+                .into_iter()
+                .filter(|kind| build_kinds.get(*kind).copied().unwrap_or(0) > 0)
+                .collect::<Vec<_>>();
+            if !rebuilt_kinds.is_empty() {
+                problems.push(format!(
+                    "an incremental view was rebuilt instead of kept: {} ({kind_note})",
+                    rebuilt_kinds.join(",")
+                ));
+            }
             let hold = hold_crossings(&outage_log, outage_log_from, &blocked, &blocked_targets)?;
             if let Some(p) = hold.problem(crossings) {
                 problems.push(format!("{p} ({blocked}: {hold})"));
@@ -1390,6 +1430,39 @@ async fn wait_down<E: SoakEngine>(block: &mut Conn, view: &str, eng: &mut E) -> 
     }
 }
 
+/// A build observation for the target-down event: the per-view counters alone cannot distinguish a
+/// target-only Rejoin/LagCatchUp from a live Replace. Keep the build count, typed reasons and the
+/// legacy last-refresh reason beside the baseline and the observation.
+fn build_observation(before: &ViewNow, after: &ViewNow) -> String {
+    let reasons = after
+        .rebuild_reasons
+        .iter()
+        .filter_map(|(reason, count)| {
+            let old = before.rebuild_reasons.get(reason).copied().unwrap_or(0);
+            (*count != old).then(|| format!("{reason}+{}", count.saturating_sub(old)))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let last = after
+        .last_whole_view_refresh
+        .as_ref()
+        .map(|(reason, _)| reason.as_str())
+        .unwrap_or("none");
+    format!(
+        "builds {} -> {}, whole_view_refreshes {} -> {}, rebuild_reasons [{}] (last {})",
+        before.builds,
+        after.builds,
+        before.whole_view_refreshes,
+        after.whole_view_refreshes,
+        if reasons.is_empty() {
+            "none"
+        } else {
+            reasons.as_str()
+        },
+        last
+    )
+}
+
 /// The ids of the event's own rows, above anything the paced writers reach: they count up from the
 /// seed data (`soakwork.rs:507` `SoakIds`), while the soak writes at `LAZYVIEW_TEST_SOAK_TPS` for
 /// at most 72 h (§5), which is orders of magnitude below `i64::from(i32::MAX)`.
@@ -1649,6 +1722,23 @@ fn log_field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
             .strip_prefix(&prefix)
             .map(|value| value.trim_end_matches([',', ';', '\r']))
     })
+}
+
+/// Count the completed builds of `view` by their internal kind in the outage log window. Only the
+/// info-level `rebuilt`/`live` completion records carry `build_kind`; build-start and partial lines
+/// therefore cannot inflate the observation.
+fn build_kinds_in_window(path: &Path, from: u64, view: &str) -> Result<BTreeMap<String, u64>> {
+    let mut at = from;
+    let mut kinds = BTreeMap::new();
+    while let Some(line) = engineproc::first_line_with(path, "lazyview::engine::build:", &mut at) {
+        if log_field(&line, "view") != Some(view) {
+            continue;
+        }
+        if let Some(kind) = log_field(&line, "build_kind") {
+            *kinds.entry(kind.to_string()).or_default() += 1;
+        }
+    }
+    Ok(kinds)
 }
 
 /// The engine log's lines, once, for a witness that asks the same question of several views (one
@@ -1979,7 +2069,9 @@ async fn wait_server_up(db: &Db) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hold_crossings, plan, reads_column, Builds, Chaos, BUILDS_TO_SETTLE};
+    use super::{
+        build_kinds_in_window, hold_crossings, plan, reads_column, Builds, Chaos, BUILDS_TO_SETTLE,
+    };
     use crate::common::{Kind, ViewSpec};
 
     /// The count behind [`super::wait_settled`]: only lines written from the given moment on, only
@@ -2048,6 +2140,39 @@ mod tests {
         log.write_all(b" targets=source\n").unwrap();
         b.read().unwrap();
         assert_eq!(b.to_string(), "w_a 6x, w_b 1x, w_full 6x");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn build_kinds_are_counted_only_in_the_outage_window() {
+        use std::io::Write as _;
+        let dir = crate::common::logs_root();
+        std::fs::create_dir_all(&dir).unwrap();
+        let run_id = rand::random::<u64>();
+        let path = dir.join(format!("build-kinds-{}-{run_id}.log", std::process::id()));
+        let mut log = std::fs::File::create(&path).unwrap();
+        let line = |what: &str, view: &str, kind: &str| {
+            format!("2026-12-17T06:30:31Z  INFO lazyview::engine::build: {what} view={view} build_kind={kind}\n")
+        };
+        log.write_all(line("rebuilt", "w_a", "replace").as_bytes())
+            .unwrap();
+        let from = std::fs::metadata(&path).unwrap().len();
+        log.write_all(line("live", "w_a", "lag-catch-up").as_bytes())
+            .unwrap();
+        log.write_all(line("live", "w_b", "rejoin").as_bytes())
+            .unwrap();
+        log.write_all(
+            b"2026-12-17T06:30:32Z  INFO lazyview::engine::build: live view=w_a build_kind=replace",
+        )
+        .unwrap();
+
+        let all = build_kinds_in_window(&path, 0, "w_a").unwrap();
+        assert_eq!(all.get("replace"), Some(&1));
+        assert_eq!(all.get("lag-catch-up"), Some(&1));
+        assert!(!all.contains_key("rejoin"));
+        let window = build_kinds_in_window(&path, from, "w_a").unwrap();
+        assert_eq!(window.get("lag-catch-up"), Some(&1));
+        assert!(!window.contains_key("replace"));
         std::fs::remove_file(&path).ok();
     }
 
