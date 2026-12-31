@@ -258,12 +258,14 @@ When a retry wins, the write logs the INFO message
 `writing to target {}: a lock conflict cleared on retry {attempt} of {} ({cause})`. It is
 rate-limited per operation and engine to one line per minute and counts the cleared conflicts in
 `lock_conflicts_retried`. The per-view
-`/stats` field and its `lazyview_view_lock_conflicts_retried_total` series cover the view's
-supervised writes; the engine-wide `lazyview_lock_conflicts_retried_total` also covers other
-engine retry helpers, including the commit-order fence write. If the retries are spent, the
-failed-write WARN is `write failed: {e:#}; retrying`, or `lagged target refresh failed: {e:#}` for
-a target that is already behind; the owed work stays buffered for the target's backoff retry. On
-MySQL, the error chain names the statement that met 1205 or 1213 (`mv::LockConflict`), as the
+`/stats` field and its `lazyview_view_lock_conflicts_retried_total` series cover the non-UNION live
+refresh's supervised writes (src/engine/refresh.rs:2379-2382; src/engine/union.rs:159-172); the
+engine-wide `lazyview_lock_conflicts_retried_total` also covers other engine retry helpers,
+including the commit-order fence write. If the retries are spent, the failed-write WARN is
+`write failed: {e:#}; retrying` (or `write failed: {e:#}; retrying the branch` for a branch-scoped
+refresh; src/engine/refresh.rs:922), or `lagged target refresh failed: {e:#}` for a target that is
+already behind; the owed work stays buffered for the target's backoff retry. On MySQL write
+statements, the error chain names the statement that met 1205 or 1213 (`mv::LockConflict`; src/mv.rs:1243-1266), as the
 first 300 characters with the tail of a longer statement replaced by `{}… ({} bytes)`. Row values
 never appear in it, since they are bound; key values an integer unit's filter inlines (`42,43`, or
 a `BETWEEN` range) do. PostgreSQL lock-conflict failures instead carry the server's own words and
@@ -277,9 +279,10 @@ overlapping rows at once (#1005; `Supervisor::run` in
 target's own index order ([internals](internals.md), #331), so a persistent conflict usually names
 someone else's transaction on the target table — your own writes to it, a bulk load, a DDL — or one
 of the cases where that order is only an approximation: text beyond Latin-1, a case-sensitive
-collation outside the UCA, or a PostgreSQL target's database collation. The retry absorbs an
-answered conflict and the write converges, so the INFO line is not a failure; a WARN that comes
-back on every flush, or a statement you did not expect, is worth an issue. A `lock_not_available`
+collation outside the UCA, or a PostgreSQL target's database collation. When a retry clears an
+answered conflict, the write converges, so the INFO line is not a failure
+(src/supervisor.rs:1915-1932); a WARN that comes back on every flush, or a statement you did not
+expect, is worth an issue. A `lock_not_available`
 (55P03), like MySQL 1205, is still reported as contention (`Lag::lock_waits`, #763) when the retry
 cannot clear it; a lock-wait expiry is busy, not a target that went down.
 
@@ -321,12 +324,18 @@ has what that costs; it does not move on a view that converges, and it is the nu
 `LAZYVIEW_PLAN_TIMEOUT_MS`), `stats_batches_dropped` (flush batches of per-view statistics dropped
 because the aggregator lagged; see [per-view update statistics](#per-view-update-statistics)), and
 for [concurrent refreshes](configuration.md#concurrent-refreshes)
-`supervisor_overload_errors` (ops that failed with an overload error), `supervisor_retries`,
-`supervisor_zombie_kills` (writes that timed out or lost their connection while a statement was
-open, and had to be killed), `supervisor_cpu_offloads` (diffs run off the async threads),
+`supervisor_overload_errors` (failed tries that met an overload error; src/supervisor.rs:1851-1867),
+`supervisor_retries` (retry decisions after those failures, including handoff to the target's own
+retry; src/supervisor.rs:1862-1876),
+`supervisor_zombie_kills` (writes parked for a zombie fence, counted once when listed rather than
+when a kill is confirmed; src/supervisor.rs:731-737),
+`supervisor_cpu_offloads` (row preparation and diffs run off the async threads;
+src/supervisor.rs:2259-2267, src/supervisor.rs:2727-2734),
 `supervisor_cpu_offload_wait_ns` and `supervisor_cpu_offload_waits` (time and count of CPU-permit
 acquisitions before an offloaded diff or prepare), and `lock_conflicts_retried`
-(server-answered lock conflicts cleared by a same-connection retry; see below). The binlog keeps
+(server-answered lock conflicts cleared by a retry; the retry after an answered target-write or
+commit-order-fence conflict keeps that connection; src/supervisor.rs:1905-1932,2383-2449;
+src/engine/source_session.rs:221-235; see below). The binlog keeps
 being read while a flush runs, within the read-ahead queue's event and byte bounds
 ([performance](performance.md#memory-what-is-bounded-and-by-what)): `flushes_overlapped` counts
 the flushes during which it was read, `binlog_backpressure` those during which the queue was full

@@ -44,7 +44,7 @@
 mod common;
 
 use std::future::Ready;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -57,6 +57,7 @@ use lazyview::pgsrc::slot::{self, cursor_text, slot_name, Slot, SlotState};
 use lazyview::pgsrc::stream::{Config, DecodedRow, PgItem, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport;
 use lazyview::source::{FenceVerdict, Flavor};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::Client;
 
 /// The bound on one `next_item`: the keepalives arrive about twice a second on these DSNs, so a
@@ -65,6 +66,14 @@ const RECV_WAIT: Duration = Duration::from_secs(20);
 /// The bound on the server-side effects this leg waits for (a slot's `confirmed_flush_lsn` after an
 /// ack, which needs the walsender to process the status update).
 const SERVER_WAIT: Duration = Duration::from_secs(30);
+
+/// A developer runner can offer more libtest threads than the test server has replication slots.
+/// Four permits match the CI runner's concurrency and leave six of the server's ten slots and
+/// walsenders for other users. Every live test holds one permit for its whole `Src` fixture, so the
+/// bound is independent of the runner's core count and has no production-runtime cost.
+const MAX_PARALLEL_SLOT_USERS: usize = 4;
+static SLOT_USERS: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(MAX_PARALLEL_SLOT_USERS)));
 
 /// One run's source: a published table to change, an instance id whose slot this is, and the sessions
 /// to change it and to ask about it. Every leg gets a fresh suffix, so two legs of this binary — or a
@@ -84,6 +93,8 @@ struct Src {
     /// `slot_name(&instance)`: the name the reader will use — asserted against the server rather than
     /// trusted from the same function that built it.
     slot: String,
+    /// Keeps this fixture within the process-local bound on parallel slot users.
+    _slot_user: OwnedSemaphorePermit,
 }
 
 impl Src {
@@ -92,6 +103,10 @@ impl Src {
     /// about, so each one says which arm of the reader may reach it.
     async fn new(test: &str, tag: &str) -> Option<Self> {
         let servers = pg::servers_or_skip(test)?;
+        let slot_user = Arc::clone(&SLOT_USERS)
+            .acquire_owned()
+            .await
+            .expect("the stream fixture's slot permit is never closed");
         let dsn = format!(
             "{}?options=-c%20wal_sender_timeout%3D1s",
             servers[0].base_dsn
@@ -118,6 +133,7 @@ impl Src {
             instance,
             publication,
             table,
+            _slot_user: slot_user,
         })
     }
 
