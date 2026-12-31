@@ -8,7 +8,7 @@ use sqlparser::ast::Expr;
 
 use crate::analyze::follow;
 use crate::analyze::{definition_hash, int_sql, quote_ident, ConstFilter, Edge, Mode, ViewPlan};
-use crate::catalog::{ColKind, Column, FkAction, TableRef};
+use crate::catalog::{is_integer_type, ColKind, Column, FkAction, TableRef};
 use crate::datum::Datum;
 use crate::dialect::text::{keys_place, Template};
 
@@ -101,7 +101,7 @@ pub struct Hop {
     /// `select` as one branch of a statement that asks for several links, each labelled.
     pub labelled: Template,
     /// The family of the plan's statements: `partner` is its text, and the key filter a reader
-    /// fills in is written in it ([`crate::accumulate::UnitChunk::filter_in`]).
+    /// fills in is written in it.
     pub family: crate::dialect::Family,
 }
 
@@ -427,14 +427,6 @@ fn hop(p: &ViewPlan, y: usize) -> Result<Hop, String> {
 /// values): the same decoded kind (the binlog decoder's [`ColKind`], `unsigned` included),
 /// never JSON, the BLOB family or the spatial / opaque types.
 fn same_link_type(a: &Column, b: &Column) -> bool {
-    const INTS: [&str; 6] = [
-        "tinyint",
-        "smallint",
-        "mediumint",
-        "int",
-        "integer",
-        "bigint",
-    ];
     // The decoded kind decides: a signed and an unsigned integer are different kinds, so an
     // `int` vs `int unsigned` pair is not one type class.
     if a.kind != b.kind {
@@ -447,7 +439,7 @@ fn same_link_type(a: &Column, b: &Column) -> bool {
         return false;
     }
     let int = |c: &Column| match &c.kind {
-        ColKind::Plain => INTS.iter().any(|t| c.data_type.eq_ignore_ascii_case(t)),
+        ColKind::Plain => is_integer_type(&c.data_type),
         ColKind::Unsigned(_) => true,
         _ => false,
     };

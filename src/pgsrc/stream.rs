@@ -1235,6 +1235,19 @@ impl PgReader {
         self.slot.name()
     }
 
+    /// The failover verdict of this stream's slot and `publication` ([`super::ha::readiness`]),
+    /// read on the catalog session with the major the connect read: its fixed number of reads,
+    /// once per call.
+    pub async fn failover_readiness(&self, publication: &str) -> Result<super::ha::Readiness> {
+        super::ha::readiness(
+            self.slot.client(),
+            self.slot.name(),
+            publication,
+            self.stream.major(),
+        )
+        .await
+    }
+
     /// Tells the server how far the consumer has durably read: a [`PgItem::Commit`]'s `end`, never a
     /// `Begin`'s `final_lsn` — the WAL of a transaction that was not finished has to stay. Fire and
     /// forget, as the protocol means it: the proof is the slot's `confirmed_flush_lsn`, which

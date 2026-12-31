@@ -9,7 +9,7 @@ use crate::engine::connect::{server_code, server_gone, ReadTimedOut, SourceConne
 use crate::engine::stream::{name_chunk_per, MAX_FILTER_PARAMS};
 use crate::engine::Version;
 use crate::engine::*;
-use crate::lookback::{HeldKey, Lookback};
+use crate::lookback::{add_shared_ids, HeldImages, HeldKey, HopAnswers, HopServe, Lookback};
 use crate::meta::SOURCE_TARGET;
 use crate::metrics::Metrics;
 use crate::mv::Layout;
@@ -748,6 +748,10 @@ impl Engine {
 pub(super) type RowsFut<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<Value>>>> + Send + 'a>>;
 
+/// A source statement consumed row by row, without collecting its result set.
+pub(super) type SourceRowsFut<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+
 /// The driver-row count of a materialized read whose bounded batches went to its sink.
 pub(super) type MvFut<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize>> + Send + 'a>>;
@@ -787,10 +791,32 @@ pub(super) trait Reads {
     /// One statement on a source session, counted as a lookup query of whoever runs it (and beat
     /// by the loop, which owns the liveness gauge — see [`Reads for Engine`]).
     fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_>;
+    /// One statement consumed row by row. The default keeps the existing buffered implementation
+    /// for readers that cannot keep hop answers; the engine overrides it with a real stream.
+    fn source_rows<'a>(
+        &'a mut self,
+        sql: String,
+        params: Vec<Value>,
+        on_row: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
+    ) -> SourceRowsFut<'a> {
+        let rows = self.source(sql, params);
+        Box::pin(async move {
+            let rows = rows.await?;
+            for row in rows {
+                on_row(row);
+            }
+            Ok(())
+        })
+    }
     /// The binlog position every change the lookups above could see is in the binlog before.
     fn snapshot(&mut self) -> PosFut<'_>;
     /// The chunk bound of the lookup statements (`Config::query_chunk`).
     fn query_chunk(&self) -> usize;
+    /// Whether this reader's lookbacks are marked when a hop's chain changes. Catch-up readers
+    /// answer `false`: they neither keep nor serve hop answers.
+    fn keeps_hop_answers(&self) -> bool {
+        false
+    }
 }
 
 impl Reads for Engine {
@@ -830,12 +856,35 @@ impl Reads for Engine {
         })
     }
 
+    fn source_rows<'a>(
+        &'a mut self,
+        sql: String,
+        params: Vec<Value>,
+        on_row: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
+    ) -> SourceRowsFut<'a> {
+        let metrics = self.metrics.clone();
+        self.metrics.beat();
+        Box::pin(async move {
+            let fresh = self.caps.fresh_snapshot;
+            self.read_statement(async move |c| {
+                c.exec_source_rows(sql, params, fresh, on_row).await
+            })
+            .await?;
+            Metrics::add(&metrics.lookup_queries, 1);
+            Ok(())
+        })
+    }
+
     fn snapshot(&mut self) -> PosFut<'_> {
         Box::pin(async move { self.src.current_position().await })
     }
 
     fn query_chunk(&self) -> usize {
         self.cfg.query_chunk
+    }
+
+    fn keeps_hop_answers(&self) -> bool {
+        true
     }
 }
 
@@ -868,9 +917,28 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
     boundary: &Position,
 ) -> Result<()> {
     let fresh = |a: usize| images.get(a).is_some_and(|s| !s.is_empty());
+    let keeps = r.keeps_hop_answers();
     for a in (0..plan.aliases.len()).filter(|&a| fresh(a)) {
         if plan.lineage_of(a).is_some() {
-            lineage_lookup(r, plan, layout, a, &images[a], targets, table, units).await?;
+            // Old rows always come from the materialized table. Current rows come from the
+            // version's hop answers when one is kept, and from the source otherwise.
+            let served = if keeps && recent.hop_answers(plan).hop(a).is_some() {
+                hop_lookup(r, recent.hop_answers(plan), a, &images[a], units).await?
+            } else {
+                false
+            };
+            let current = !served;
+            lineage_lookup(
+                r,
+                plan,
+                layout,
+                a,
+                &images[a],
+                (targets, table),
+                current,
+                units,
+            )
+            .await?;
         }
     }
     let plain: Vec<usize> = plain_lookups(plan).collect();
@@ -878,7 +946,14 @@ pub(super) async fn lookups<R: Reads + ?Sized>(
         // One statement per fresh alias, and the single-alias path neither remembers nor prunes:
         // there is no combination whose visibility a snapshot would have to cover.
         for &a in plain.iter().filter(|&&a| fresh(a)) {
-            lookup(r, plan, &[(a, &images[a], &[][..])], units).await?;
+            let served = if keeps && recent.hop_answers(plan).hop(a).is_some() {
+                hop_lookup(r, recent.hop_answers(plan), a, &images[a], units).await?
+            } else {
+                false
+            };
+            if !served {
+                lookup(r, plan, &[(a, &images[a], &[][..])], units).await?;
+            }
         }
         return Ok(());
     }
@@ -1073,7 +1148,8 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
 }
 
 /// Lineage lookup of alias `alias` on any [`Reads`]: the materialized rows that hold the old keys
-/// and the current source rows that hold them (see [`Engine::lineage_lookup`]).
+/// and, with `current`, the current source rows that hold them. Without `current`, the hop answers
+/// have already supplied the current units (see [`Engine::lineage_lookup`]).
 #[allow(clippy::too_many_arguments)] // lineage_lookup: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     r: &mut R,
@@ -1081,8 +1157,8 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     layout: &Layout,
     alias: usize,
     keys: &KeySet,
-    targets: &[String],
-    table: &str,
+    (targets, table): (&[String], &str),
+    current: bool,
     units: &mut UnitSet,
 ) -> Result<()> {
     let k = plan
@@ -1096,7 +1172,8 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         .query_chunk()
         .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
         .max(1);
-    for chunk in set.chunks(per) {
+    // One chunk alive at a time: each is built when the previous one has been read.
+    for chunk in set.into_chunks(per) {
         // Old rows: the materialized rows that contain them.
         let mut sink = unit_sink(units);
         r.mv_read(
@@ -1111,11 +1188,91 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         )
         .await?;
         drop(sink);
-        // New rows: the current rows that contain them.
-        let (f, p) = chunk.filter(&k.exprs);
-        let rows = r.source(plan.key_lookup_sql(&f), p).await?;
-        units_add_source_rows(units, rows);
+        if current {
+            // New rows: the current rows that contain them.
+            let (f, p) = chunk.filter(&k.exprs);
+            let rows = r.source(plan.key_lookup_sql(&f), p).await?;
+            units_add_source_rows(units, rows);
+        }
     }
+    Ok(())
+}
+
+/// The units of `alias`'s changed rows from the version's hop answers (#330): each image's link
+/// value served from the answer kept for it, and the links no answer is kept for asked together,
+/// one statement per chunk of `query_chunk` links, over the hop's chain tables alone
+/// ([`crate::exec::Dedup::hop_sql`], the dedup core's statement). `false`: an image carries no
+/// such link (the plan says never) and nothing was asked; the caller's own statement answers.
+///
+/// Cost: per image, one projection of its link columns into a reused buffer and one O(1) hash
+/// lookup. A hit then does O(U) inserts into `UnitSet`, where U = `ids.len()` is the number of
+/// answer ids cached for this image's projected link and returned by `serve`. Each tuple id
+/// contributes one `Arc` refcount clone, never a payload copy; neither other images nor the whole
+/// cache are walked. A miss is counted in a temporary [`HeldImages`] set of at most `query_chunk`
+/// links; `take_chunk` borrows no whole window and returns one owned statement chunk, and the source
+/// rows are streamed. The ordinary combination path keeps using the new [`LookupInput`]/`LookupRun`
+/// slices unchanged.
+async fn hop_lookup<R: Reads + ?Sized>(
+    r: &mut R,
+    answers: &mut HopAnswers,
+    alias: usize,
+    images: &KeySet,
+    units: &mut UnitSet,
+) -> Result<bool> {
+    let Some(hop) = answers.hop(alias).cloned() else {
+        return Ok(false);
+    };
+    let per = r.query_chunk().max(1);
+    let mut link: Vec<Datum> = Vec::new();
+    let mut missing = HeldImages::default();
+    for image in images {
+        match answers.serve(alias, image, &mut link) {
+            HopServe::Hit(ids) => add_shared_ids(units, ids),
+            HopServe::Miss => {
+                let key: Key = link.as_slice().into();
+                if !missing.contains(&key) {
+                    let shared: HeldKey = std::sync::Arc::new(key);
+                    missing.add(shared.as_ref(), || shared.clone());
+                }
+                if missing.len() == per {
+                    let chunk = missing.take_chunk(per);
+                    hop_chunk(r, answers, &hop, alias, &chunk, units).await?;
+                }
+            }
+            HopServe::NoLink => return Ok(false),
+        }
+    }
+    if missing.len() > 0 {
+        let chunk = missing.take_chunk(per);
+        hop_chunk(r, answers, &hop, alias, &chunk, units).await?;
+    }
+    Ok(true)
+}
+
+/// One bounded hop statement: parse and answer each streamed row directly into `HopFill`.
+async fn hop_chunk<R: Reads + ?Sized>(
+    r: &mut R,
+    answers: &mut HopAnswers,
+    hop: &crate::access::Hop,
+    alias: usize,
+    chunk: &[Key],
+    units: &mut UnitSet,
+) -> Result<()> {
+    let (sql, params) = crate::exec::Dedup::hop_sql(hop, chunk)?;
+    let parser = crate::exec::HopStatement::row_parser(chunk, hop.partner.len());
+    let mut fill = answers.fill(alias, chunk);
+    let result = r
+        .source_rows(sql, params, &mut |row| {
+            if let Some((link, id)) = parser.row(row) {
+                fill.row(link, id, units);
+            }
+        })
+        .await;
+    if let Err(e) = result {
+        fill.abort();
+        return Err(e);
+    }
+    fill.finish();
     Ok(())
 }
 
@@ -1158,25 +1315,30 @@ pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<Vec<Value>>) 
 /// the chunk bound of its statement. What [`Engine::name_lookups`] and the catch-up task's name
 /// lookups walk is this; each runs the read on its own session (the engine's targets inside a
 /// possible replay window, the task's own sessions outside one).
+///
+/// Cost (guard R3): one pass over `pending` to group it (each old key cloned once into its route's
+/// set), then per item O(chunk log chunk) for an integer chunk (its sort, bounded by the chunk)
+/// and O(chunk) for another: the chunks are built one at a time, each when the previous one has
+/// been read ([`UnitSet::into_chunks`]), so one chunk is alive at a time, never all of them, and
+/// no key is copied or sorted outside its chunk.
 pub(super) fn name_lookup_chunks<'a>(
     plan: &'a ViewPlan,
     pending: &NamePendingSet,
     query_chunk: usize,
-) -> Vec<(UnitChunk, &'a [String])> {
+) -> impl Iterator<Item = (UnitChunk, &'a [String])> + 'a {
     // Group by route so a flush with many windows pays one chunked read per route, not per key.
     let mut by_route: BTreeMap<usize, UnitSet> = BTreeMap::new();
     for (ci, old) in pending {
         by_route.entry(*ci).or_default().insert(old.clone());
     }
-    let mut out = Vec::new();
-    for (ci, set) in by_route {
-        let Some(cols) = plan.cascades[ci].name_cols.as_ref() else {
-            continue;
-        };
-        let per = name_chunk_per(query_chunk, cols.len());
-        out.extend(set.chunks(per).into_iter().map(|c| (c, cols.as_slice())));
-    }
-    out
+    by_route
+        .into_iter()
+        .filter_map(move |(ci, set)| {
+            let cols = plan.cascades[ci].name_cols.as_deref()?;
+            let per = name_chunk_per(query_chunk, cols.len());
+            Some(set.into_chunks(per).map(move |c| (c, cols)))
+        })
+        .flatten()
 }
 
 /// One alias of a combination lookup: its images in chunks of `per`, the new ones first (chunks
@@ -1432,6 +1594,212 @@ impl Iterator for LookupRun<'_> {
 pub(super) mod tests {
     use super::*;
     use crate::lookback::work;
+
+    /// The hop miss path uses `HeldImages` for one statement chunk at 1,000 and 10,000 changed
+    /// images. Adding and taking each distinct image is two counted visits at both sizes.
+    #[test]
+    fn hop_missing_chunks_bound_live_images_at_two_sizes() {
+        const PER: usize = 1_000;
+        for n in [1_000usize, 10_000] {
+            work::take_visits();
+            let mut missing = HeldImages::default();
+            let mut largest = 0;
+            let mut chunks = 0;
+            for i in 0..n {
+                let key = Key::from([Datum::Int(i as i64)]);
+                if !missing.contains(&key) {
+                    let shared: HeldKey = std::sync::Arc::new(key);
+                    missing.add(shared.as_ref(), || shared.clone());
+                }
+                if missing.len() == PER {
+                    let chunk = missing.take_chunk(PER);
+                    assert!(chunk.len() <= PER);
+                    largest = largest.max(chunk.len());
+                    chunks += 1;
+                }
+                largest = largest.max(missing.len());
+            }
+            if missing.len() > 0 {
+                let chunk = missing.take_chunk(PER);
+                assert!(chunk.len() <= PER);
+                largest = largest.max(chunk.len());
+                chunks += 1;
+            }
+            assert!(largest <= PER, "live images {largest} exceed {PER} at {n}");
+            assert_eq!(chunks, n.div_ceil(PER));
+            assert_eq!(work::take_visits(), 2 * n as u64, "visits at {n}");
+            println!(
+                "images={n}: largest chunk={largest}, statements={chunks}, visits={}",
+                2 * n
+            );
+        }
+    }
+
+    /// A [`Reads`] that answers every statement with nothing and counts, at each materialized
+    /// read, the keys read and the unit chunks alive: built so far ([`accumulate::chunk_work`])
+    /// and not read yet (a lookup drops each chunk once it has read it); and, over the whole
+    /// lookup, the integer keys copied outside the chunk being built ([`crate::intset::copy_work`]).
+    struct ChunkReads {
+        per: usize,
+        reads: u64,
+        keys: usize,
+        most_live: u64,
+    }
+
+    impl ChunkReads {
+        fn new(per: usize) -> ChunkReads {
+            accumulate::chunk_work::take();
+            crate::intset::copy_work::take();
+            ChunkReads {
+                per,
+                reads: 0,
+                keys: 0,
+                most_live: 0,
+            }
+        }
+
+        /// (keys read, reads, most chunks alive at one read, integer keys copied outside a chunk).
+        fn counts(&self) -> (usize, u64, u64, u64) {
+            (
+                self.keys,
+                self.reads,
+                self.most_live,
+                crate::intset::copy_work::take(),
+            )
+        }
+    }
+
+    impl Reads for ChunkReads {
+        fn mv_read<'a>(
+            &'a mut self,
+            _: &'a Layout,
+            _: &'a [String],
+            _: &'a str,
+            filter: target::MvFilter<'a>,
+            _: &'a mut target::MaterializedSink<'a>,
+        ) -> MvFut<'a> {
+            let target::MvFilter::Keys { chunk, .. } = filter else {
+                panic!("a chunked lookup reads by keys");
+            };
+            assert!(chunk.len() <= self.per, "a chunk of {} keys", chunk.len());
+            self.keys += chunk.len();
+            let live = accumulate::chunk_work::get() - self.reads;
+            self.most_live = self.most_live.max(live);
+            self.reads += 1;
+            Box::pin(async { Ok(0) })
+        }
+
+        fn source(&mut self, _: String, _: Vec<Value>) -> RowsFut<'_> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn snapshot(&mut self) -> PosFut<'_> {
+            unreachable!("a chunked lookup asks for no position")
+        }
+
+        fn query_chunk(&self) -> usize {
+            self.per
+        }
+    }
+
+    /// Bounded memory (guard R3): both chunked lookups — [`lineage_lookup`] over tuple keys and
+    /// over single-column integer keys, and [`name_lookups`] over integer keys — hold ONE unit
+    /// chunk alive at every read and copy no key outside the chunk being built (no whole-set
+    /// sorted copy of the integer keys), counted at 10 and 100,000 keys; each reads every key
+    /// once, in `⌈keys / 3⌉` reads of at most 3 keys. Every count is printed before any is
+    /// checked, so a failing run shows them at both sizes.
+    #[tokio::test]
+    async fn chunked_lookups_hold_one_live_chunk_at_two_sizes() {
+        const PER: usize = 3;
+        let layout = crate::engine::slots::tests::layout();
+        let tuple = crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id, v.val FROM items i \
+             JOIN item_values v ON v.key_id = i.kind_id",
+        );
+        // The view of the analyzer's `spj_lineage_keys`, over its catalog.
+        let single = crate::analyze::plan_block(
+            &crate::analyze::parse_definition(
+                "CREATE VIEW v AS SELECT o.id, c.name, r.name AS region FROM orders o \
+                 JOIN customers c ON c.id = o.customer_id \
+                 LEFT JOIN regions r ON r.id = c.region_id",
+            )
+            .unwrap(),
+            "db",
+            &crate::catalog::test_catalog::catalog(),
+        )
+        .unwrap();
+        // `v` joins on a non-unit column, so it is traced by its two-column row key; `c` by its
+        // one integer column.
+        let alias = 1;
+        for (plan, cols) in [(&tuple, 2), (&single, 1)] {
+            assert_eq!(
+                plan.lineage_of(alias).map(|k| k.cols.len()),
+                Some(cols),
+                "the lineage key has {cols} column(s): {:?}",
+                plan.lineage
+            );
+        }
+        let named = accumulate::tests::name_plan();
+        let route = accumulate::tests::name_route(&named);
+        let metrics = Metrics::default();
+        let targets: &[String] = &[];
+        let mut got = Vec::new();
+        for n in [10usize, 100_000] {
+            let want = (n, n.div_ceil(PER) as u64, 1, 0);
+            let mut units = UnitSet::default();
+
+            for (lookup, plan, cols) in [("lineage tuple", &tuple, 2), ("lineage int", &single, 1)]
+            {
+                let keys: KeySet = (0..n)
+                    .map(|i| {
+                        let mut k = vec![Datum::Int(i as i64)];
+                        k.resize(cols, Datum::Int(0));
+                        k.into_boxed_slice()
+                    })
+                    .collect();
+                let mut r = ChunkReads::new(PER);
+                lineage_lookup(
+                    &mut r,
+                    plan,
+                    &layout,
+                    alias,
+                    &keys,
+                    (targets, "t"),
+                    true,
+                    &mut units,
+                )
+                .await
+                .unwrap();
+                got.push((lookup, n, r.counts(), want));
+            }
+
+            let pending: NamePendingSet = (0..n)
+                .map(|i| (route, Key::from([Datum::Int(i as i64)])))
+                .collect();
+            let mut r = ChunkReads::new(PER);
+            name_lookups(
+                &mut r,
+                &metrics,
+                &named,
+                &layout,
+                &pending,
+                (targets, "t"),
+                &mut units,
+            )
+            .await
+            .unwrap();
+            got.push(("name", n, r.counts(), want));
+        }
+        for (lookup, n, counts, _) in &got {
+            println!(
+                "{lookup} lookup keys={n}: (keys read, reads, most live chunks, keys copied) \
+                 = {counts:?}"
+            );
+        }
+        for (lookup, n, counts, want) in got {
+            assert_eq!(counts, want, "{lookup} lookup at {n} keys");
+        }
+    }
 
     /// Counted at N and 10N pending keys: the reusable chunk is the only key Vec, and its live
     /// capacity stays at most `per` at both sizes. Every key is visited exactly once.

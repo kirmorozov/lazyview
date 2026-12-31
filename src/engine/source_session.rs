@@ -345,6 +345,30 @@ impl SourceConnection {
         }
     }
 
+    /// One statement of a hop, each row handed to `on_row` as it arrives rather than collected:
+    /// the neutral rows of [`Self::exec_source`]. MySQL family: [`mv::exec_source_rows`], each row
+    /// unwrapped. PostgreSQL: [`crate::pgsrc::read::query_each`] (`fresh` means nothing there).
+    pub(super) async fn exec_source_rows<F>(
+        &mut self,
+        sql: String,
+        params: Vec<Value>,
+        fresh: bool,
+        mut on_row: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<Value>),
+    {
+        match self {
+            SourceConnection::Mysql(c) => {
+                mv::exec_source_rows(c, sql, params, fresh, |row: Row| on_row(row.unwrap())).await
+            }
+            SourceConnection::Postgres(c) => {
+                let (client, reads) = c.reader();
+                crate::pgsrc::read::query_each(client, reads, &sql, &params, on_row).await
+            }
+        }
+    }
+
     /// Which units of a target chunk the source no longer has ([`mv::vanished`]). PostgreSQL (E3b):
     /// the same statement ([`mv::vanished_statement`]) on this session, its answers keyed by the
     /// stream's decoder (the unit columns lead each row).

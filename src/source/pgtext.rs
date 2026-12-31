@@ -6,7 +6,7 @@
 //! Two halves of the crate read PostgreSQL's own text, and they are on opposite sides of the
 //! `service` line:
 //!
-//! - the **target's diff read** (`cell_value` in `src/target/postgres.rs`) reads back the rows the
+//! - the **target's diff read** (`CellRead` in `src/target/postgres.rs`) reads back the rows the
 //!   target wrote, and
 //! - the **source's row decode** ([`crate::datum::Datum::from_pg_text`], PR S2h `pgsrc-pgdatum`)
 //!   reads the cells of a pgoutput tuple, which are the same text — pgoutput sends every value
@@ -121,14 +121,7 @@ pub(crate) fn parse_date_text(text: &str) -> Option<Value> {
                 s.parse().ok()?,
                 match frac {
                     None => 0,
-                    Some(f) => {
-                        let mut six = f.to_owned();
-                        while six.len() < 6 {
-                            six.push('0');
-                        }
-                        six.truncate(6);
-                        six.parse().ok()?
-                    }
+                    Some(f) => micros(f)?,
                 },
             )
         }
@@ -159,14 +152,7 @@ pub(crate) fn parse_time_text(text: &str) -> Option<Value> {
     let s = sec.split('.').next()?.parse().ok()?;
     let us = match sec.split_once('.') {
         None => 0,
-        Some((_, f)) => {
-            let mut six = f.to_owned();
-            while six.len() < 6 {
-                six.push('0');
-            }
-            six.truncate(6);
-            six.parse().ok()?
-        }
+        Some((_, f)) => micros(f)?,
     };
     Some(Value::Time(
         neg,
@@ -176,6 +162,24 @@ pub(crate) fn parse_time_text(text: &str) -> Option<Value> {
         s,
         us,
     ))
+}
+
+/// A fraction of a second as microseconds (`5` -> 500000, `000001` -> 1): its first six digits,
+/// zero-padded on the right, the rest ignored (PostgreSQL prints at most six). Anything but an
+/// ASCII digit among those six is `None`, so the caller keeps the text visible. Per cell it walks
+/// at most six bytes and allocates nothing: both parsers above run once per cell of a row.
+fn micros(frac: &str) -> Option<u32> {
+    let mut digits = frac.bytes();
+    let mut us = 0u32;
+    for _ in 0..6 {
+        let digit = match digits.next() {
+            Some(b) if b.is_ascii_digit() => u32::from(b - b'0'),
+            Some(_) => return None,
+            None => 0,
+        };
+        us = us * 10 + digit;
+    }
+    Some(us)
 }
 
 #[cfg(test)]
@@ -207,5 +211,25 @@ mod tests {
         assert_eq!(parse_bytea("\\x"), Value::Bytes(Vec::new()));
         assert_eq!(parse_bytea("\\x5c00"), Value::Bytes(vec![0x5c, 0]));
         assert_eq!(parse_bytea("\\x5"), bytes("\\x5"));
+    }
+
+    /// The fraction both clock parsers share: short ones pad, long ones cut at six digits, and a
+    /// non-digit among the six (a multi-byte one included) refuses the value instead of guessing.
+    #[test]
+    fn a_fraction_reads_as_microseconds() {
+        assert_eq!(micros(""), Some(0));
+        assert_eq!(micros("5"), Some(500_000));
+        assert_eq!(micros("000001"), Some(1));
+        assert_eq!(micros("1234567"), Some(123_456));
+        assert_eq!(micros("12a"), None);
+        assert_eq!(micros("12345\u{e9}"), None);
+        assert_eq!(
+            parse_date_text("2024-02-29 23:59:58.5+00"),
+            Some(Value::Date(2024, 2, 29, 23, 59, 58, 500_000))
+        );
+        assert_eq!(
+            parse_time_text("-838:59:59.000001"),
+            Some(Value::Time(true, 34, 22, 59, 59, 1))
+        );
     }
 }

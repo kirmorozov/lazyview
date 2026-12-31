@@ -66,6 +66,23 @@ pub struct Column {
     pub generated: Option<Generated>,
 }
 
+const INTEGER_TYPES: &[&str] = &[
+    "tinyint",
+    "smallint",
+    "mediumint",
+    "int",
+    "integer",
+    "bigint",
+];
+
+/// Whether a catalog data type belongs to the integer family. The comparison is ASCII-case-
+/// insensitive for hand-built link columns; [`Column::new`] stores lower-case names.
+pub(crate) fn is_integer_type(data_type: &str) -> bool {
+    INTEGER_TYPES
+        .iter()
+        .any(|t| data_type.eq_ignore_ascii_case(t))
+}
+
 /// A generated column's definition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Generated {
@@ -119,9 +136,7 @@ impl Column {
             .unwrap_or(true);
         let param = match (&kind, dt.as_str()) {
             (ColKind::Unsigned(_), _) => Param::Unsigned,
-            (_, "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint") => {
-                Param::Signed
-            }
+            (_, ty) if is_integer_type(ty) => Param::Signed,
             (_, "decimal" | "numeric") => Param::Decimal,
             (_, "date") => Param::Date,
             (_, "datetime") => Param::DateTime,
@@ -173,9 +188,7 @@ impl Column {
 
     pub fn family(&self) -> TypeFamily {
         match self.data_type.as_str() {
-            "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
-                TypeFamily::Integer
-            }
+            _ if is_integer_type(&self.data_type) => TypeFamily::Integer,
             "decimal" | "numeric" => TypeFamily::Decimal,
             "float" | "double" | "real" => TypeFamily::Float,
             "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum"
@@ -443,9 +456,7 @@ pub fn col_kind(data_type: &str, column_type: &str) -> ColKind {
     let dt = data_type.to_ascii_lowercase();
     let ct = column_type.to_ascii_lowercase();
     match dt.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
-            if ct.contains("unsigned") =>
-        {
+        _ if is_integer_type(&dt) && ct.contains("unsigned") => {
             ColKind::Unsigned(match dt.as_str() {
                 "tinyint" => 8,
                 "smallint" => 16,
@@ -454,6 +465,7 @@ pub fn col_kind(data_type: &str, column_type: &str) -> ColKind {
                 _ => 64,
             })
         }
+        _ if is_integer_type(&dt) => ColKind::Plain,
         "enum" => ColKind::Enum(parse_labels(column_type)),
         "set" => ColKind::Set(parse_labels(column_type)),
         "timestamp" => ColKind::Timestamp,
@@ -461,9 +473,8 @@ pub fn col_kind(data_type: &str, column_type: &str) -> ColKind {
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => ColKind::Binary,
         "json" => ColKind::Json,
         "year" | "float" | "double" | "real" => ColKind::Inexact,
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "decimal"
-        | "numeric" | "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
-        | "date" | "datetime" | "time" => ColKind::Plain,
+        "decimal" | "numeric" | "char" | "varchar" | "tinytext" | "text" | "mediumtext"
+        | "longtext" | "date" | "datetime" | "time" => ColKind::Plain,
         _ => ColKind::Opaque,
     }
 }

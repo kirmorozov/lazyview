@@ -174,7 +174,13 @@ impl Engine {
             .filter_map(|(i, s)| {
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen && l.plan.branches.is_none() && !self.panic_halted(i))
+                    // #1089: a version waiting for its own resume position is fed nothing yet.
+                    .filter(|l| {
+                        !l.frozen
+                            && l.resume_at.is_none()
+                            && l.plan.branches.is_none()
+                            && !self.panic_halted(i)
+                    })
                     .map(|l| (s.def_id, l.plan.clone()))
             })
             .collect();
@@ -202,6 +208,18 @@ impl Engine {
         // and swap) needs the version's freshly built one moved in too. A cache that still
         // seeds keeps its target held (fed nothing) until its install/drain delivers it.
         self.move_core_caches(&synced);
+        // A version's hop answers are good only while its routes tell it of every change of a
+        // chain table (#330, `RouteT::hops`). A rebuild may change what feeds a version (a swap,
+        // a re-plan, the core taking its rows or giving them back), so they start over. Rebuilds
+        // follow DDL, swaps and target changes, never a row event.
+        for s in &mut self.slots {
+            if let Some(l) = s.live.as_mut() {
+                l.recent.drop_hops();
+            }
+            if let Some(n) = s.next.as_mut() {
+                n.recent.drop_hops();
+            }
+        }
         let mut routes: HashMap<TableRef, Vec<RouteT>> = HashMap::new();
         // Short-image guards (review C-02) built with the routes: `units` of a table's
         // accumulator is pushed exactly where its `routes` entry is, keeping them aligned.
@@ -212,7 +230,7 @@ impl Engine {
             let versions = [
                 s.live
                     .as_ref()
-                    .filter(|l| !l.frozen && !self.panic_halted(si))
+                    .filter(|l| !l.frozen && l.resume_at.is_none() && !self.panic_halted(si))
                     .map(|l| (false, &l.plan)),
                 s.next
                     .as_ref()
@@ -229,6 +247,8 @@ impl Engine {
                     // The route kind carries the branch so feed_rows can select both the branch
                     // plan and its nested dirty buffer. A table read by two branches therefore
                     // produces two constant-time feeds and no whole-view fan-out.
+                    // A branch keeps no hop answers (`lookback::hop_uses`), so none of its
+                    // routes marks a chain table (`RouteT::hops`).
                     for (b, bp) in branches.plans.iter().enumerate() {
                         match &bp.mode {
                             Mode::Spj | Mode::Grouped => {
@@ -238,6 +258,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind: RouteKind::UnionAlias(b, ai),
+                                        hops: false,
                                     });
                                     let nd = needs.entry(t).or_default();
                                     nd.read_alias(bp, ai);
@@ -256,6 +277,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind: RouteKind::UnionGlobal(b, ai),
+                                        hops: false,
                                     });
                                     let nd = needs.entry(t).or_default();
                                     nd.read_alias(bp, ai);
@@ -281,6 +303,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind,
+                                        hops: false,
                                     });
                                     nd.units.push(None);
                                 }
@@ -305,6 +328,7 @@ impl Engine {
                                     slot: si,
                                     next,
                                     kind: RouteKind::UnionCascade(b, ci),
+                                    hops: false,
                                 });
                             }
                             if c.map.is_some() {
@@ -320,6 +344,7 @@ impl Engine {
                                     slot: si,
                                     next,
                                     kind: RouteKind::UnionMapChild(b, ci),
+                                    hops: false,
                                 });
                             }
                         }
@@ -352,16 +377,23 @@ impl Engine {
                     // and seeds the map afresh).
                     stolen_cache.push(si);
                 }
+                // The tables whose rows change what this version's kept hop answers name: each of
+                // their routes carries the mark (`mark_any` reads it per event).
+                let chain = if plan.is_incremental() {
+                    crate::lookback::hop_chain_tables(plan)
+                } else {
+                    std::collections::HashSet::new()
+                };
                 if plan.is_incremental() || matches!(plan.mode, Mode::Global) {
                     for (ai, a) in plan.aliases.iter().enumerate() {
-                        routes
-                            .entry((a.table.schema.clone(), a.table.name.clone()))
-                            .or_default()
-                            .push(RouteT {
-                                slot: si,
-                                next,
-                                kind: RouteKind::Alias(ai),
-                            });
+                        let t = (a.table.schema.clone(), a.table.name.clone());
+                        let hops = chain.contains(&t);
+                        routes.entry(t).or_default().push(RouteT {
+                            slot: si,
+                            next,
+                            kind: RouteKind::Alias(ai),
+                            hops,
+                        });
                         let nd = needs
                             .entry((a.table.schema.clone(), a.table.name.clone()))
                             .or_default();
@@ -395,6 +427,7 @@ impl Engine {
                             slot: si,
                             next,
                             kind,
+                            hops: chain.contains(t),
                         });
                         // A whole-view route reads no unit out of an image.
                         nd.units.push(None);
@@ -402,14 +435,14 @@ impl Engine {
                 }
                 // (A traced cascade is found through the parent's alias route.)
                 for (ci, c) in plan.cascades.iter().enumerate().filter(|(_, c)| !c.traced) {
-                    routes
-                        .entry((c.parent.schema.clone(), c.parent.name.clone()))
-                        .or_default()
-                        .push(RouteT {
-                            slot: si,
-                            next,
-                            kind: RouteKind::Cascade(ci),
-                        });
+                    let t = (c.parent.schema.clone(), c.parent.name.clone());
+                    let hops = chain.contains(&t);
+                    routes.entry(t).or_default().push(RouteT {
+                        slot: si,
+                        next,
+                        kind: RouteKind::Cascade(ci),
+                        hops,
+                    });
                     let nd = needs
                         .entry((c.parent.schema.clone(), c.parent.name.clone()))
                         .or_default();
@@ -430,6 +463,7 @@ impl Engine {
                         slot: si,
                         next,
                         kind: RouteKind::MapChild(ci),
+                        hops: chain.contains(&c.child),
                     });
                     let nd = needs.entry(c.child.clone()).or_default();
                     nd.read_shape(&c.child_table.columns);
@@ -592,12 +626,88 @@ impl Engine {
         }
     }
 
+    /// #1089: records, for every target of definition `id`'s live version, that its table holds
+    /// every change logged before `at` ([`crate::meta::set_resume_at`]), when the view's own holds allow
+    /// that claim: none of the pins the position save waits for on this view (its live buffer, a
+    /// stale table, a build, a target behind, the dedup core's buffer, images kept for lookups —
+    /// [`crate::engine::lag::floor_pins_of`] with the images held, the save's own reading) is below
+    /// `at`. `false` when it does not hold, when leadership is unproven, or when a write fails:
+    /// nothing is recorded, and a restart replays from the saved position as before.
+    ///
+    /// Cost: one floor walk over this one slot, and one `UPDATE` by primary key per target. Called
+    /// only for a view swapped in place by a source DDL while the save is held below that DDL —
+    /// never per row or per event.
+    pub(super) async fn record_resume_at(&mut self, id: u64, at: &Position) -> bool {
+        if self.leader_holds_writes() {
+            return false;
+        }
+        let Some(i) = self.idx_of(id) else {
+            return false;
+        };
+        let s = &self.slots[i];
+        let Some(l) = s.live.as_ref() else {
+            return false;
+        };
+        if !holds_everything_before(s, |d| self.dedup.pinned_ref(d), at) {
+            return false;
+        }
+        let (name, targets, text) = (l.name.clone(), l.targets.clone(), at.to_string());
+        for t in &targets {
+            let saved = self
+                .meta
+                .run(async |c| crate::meta::set_resume_at(c, &name, t, Some(&text)).await)
+                .await;
+            if let Err(e) = saved {
+                debug!(view = %name, target = %t, "recording where the view's table resumes failed: {e:#}");
+                return false;
+            }
+        }
+        self.resume_recorded.insert(id);
+        true
+    }
+
+    /// #1089: feeds again every resumed version whose own resume position ([`Version::resume_at`])
+    /// the stream has read up to, `at` being the boundary there (or the start of the statement
+    /// about to be handled), and moves [`Engine::resume_wait`] to the lowest one still waiting
+    /// ([`unmute_due_in`]); rebuilds the routes once when a version is fed.
+    ///
+    /// Cost (guard R3): per call (each boundary, [`Engine::after_boundary`], and each DDL
+    /// statement, [`Engine::on_tables_changed`]) one `Option` test, and one `Position` compare
+    /// while a version waits. The walk of [`feed_resumed`] over all S slots (S = the engine's
+    /// slots, one per enabled view definition: set by the definitions, never by the stream) runs
+    /// only when `resume_wait` is at or below `at`, and every such walk feeds a version, because
+    /// `resume_wait` is always the lowest `resume_at` still set ([`waiting_min`], checked in debug
+    /// builds; [`Engine::reset_resume_wait`] keeps it so when a waiting version leaves). A
+    /// version's `resume_at` is set only by [`Engine::try_resume`] while a restart loads its slots
+    /// (the records it reads are dropped right after), is cleared by the walk that feeds it, and
+    /// no version gets it back. So a run makes at most W walks, W = the views resumed with a
+    /// resume position at its start (W <= S), plus one route rebuild per walk: never per event or
+    /// per row.
+    pub(super) fn unmute_due(&mut self, at: &Position) {
+        if unmute_due_in(&mut self.slots, &mut self.resume_wait, at) {
+            self.rebuild_routes();
+        }
+    }
+
+    /// #1089: sets [`Engine::resume_wait`] again from the slots ([`waiting_min`]) once a version
+    /// still waiting for its resume position has left them (a new version swapped in over it, or
+    /// its definition removed), so it stays the lowest `resume_at` still set and no walk of
+    /// [`Engine::unmute_due`] runs for a version that is gone. Cost: one walk over the S slots,
+    /// only when a waiting version leaves: at most once per view resumed with a resume position,
+    /// per run.
+    pub(super) fn reset_resume_wait(&mut self) {
+        self.resume_wait = waiting_min(&self.slots);
+    }
+
     pub(super) async fn on_tables_changed(
         &mut self,
         tables: &[TableRef],
         rows_kept: bool,
         since: &Position,
     ) -> anyhow::Result<()> {
+        // #1089: a version waiting for its own resume position is fed from there on; one the
+        // stream has not read up to yet holds this statement already (it is history for it).
+        self.unmute_due(since);
         self.shapes.clear();
         // The tables of this DDL whose rows since the last swap provably decoded with the layout
         // they had (no TABLE_MAP read in the read-ahead window); the window ends here.
@@ -633,6 +743,12 @@ impl Engine {
         let hit = |x: &TableRef| hit_parts(&x.0, &x.1);
         let mut todo: Vec<(u64, bool)> = Vec::new();
         for s in self.slots.iter() {
+            // #1089: a resumed version still waiting for its own resume position holds this
+            // statement already: nothing of it is re-planned (its tables, `wanted` included, are
+            // history up to there). A build in flight beside it is judged as before.
+            if s.next.is_none() && s.live.as_ref().is_some_and(|l| l.resume_at.is_some()) {
+                continue;
+            }
             if (s.error.is_some() || s.waiting.is_some())
                 && s.next.is_none()
                 && s.wanted.iter().any(hit)
@@ -648,7 +764,12 @@ impl Engine {
                         .iter()
                         .any(|c| hit_parts(&c.parent.schema, &c.parent.name))
             };
-            let affected = s.live.as_ref().map(|l| reads(&l.plan)).unwrap_or(false)
+            let affected = s
+                .live
+                .as_ref()
+                .filter(|l| l.resume_at.is_none())
+                .map(|l| reads(&l.plan))
+                .unwrap_or(false)
                 || s.next.as_ref().map(|n| reads(&n.plan)).unwrap_or(false)
                 || s.wanted.iter().any(hit);
             if affected {
@@ -673,6 +794,8 @@ impl Engine {
         // is the same loop as #853 seen through DDL instead of rows.
         if !todo.is_empty() {
             self.txn_view_seen = true;
+            // #1091: the save that first passes this DDL carries a set past it.
+            self.mark_past_ddl();
         }
         let mut swapped = Vec::new();
         for (id, freeze) in todo {
@@ -706,6 +829,11 @@ impl Engine {
             self.persist_needed = true;
             on_heap(|| self.flush()).await?;
             self.persist_position(true).await?;
+            // #1089: another view holds the save below the DDL (a rebuild this DDL started, a
+            // full-mode view's deferred change, a target behind). A restart would then replay the
+            // DDL into a plan read after it and rebuild the swapped views, so each one that holds
+            // every change before the DDL itself records that, and a restart resumes it there.
+            let held = self.persisted_at < durable_at;
             for id in swapped {
                 let Some(name) = self
                     .slots
@@ -715,7 +843,7 @@ impl Engine {
                 else {
                     continue;
                 };
-                if self.persisted_at >= durable_at {
+                if !held || self.record_resume_at(id, &durable_at).await {
                     info!(
                         view = %name,
                         "source schema changed; the view reads the same columns: new column positions, no rebuild"
@@ -733,6 +861,122 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// #1089: whether slot `s` holds every change logged before `at` in its own table: no pin the
+/// position save waits for on this view (its live buffer, a stale table, a build in flight, the
+/// dedup core's buffer, the images kept for lookups — [`crate::engine::lag::floor_pins_of`] with
+/// the images held, as the save reads it) is below `at`, and no target of it is behind, down or
+/// owed the whole view. A view in error holds nothing, so it is never claimed to. One walk over
+/// this one slot's pins.
+pub(super) fn holds_everything_before<'a>(
+    s: &'a Slot,
+    pinned: impl FnMut(u64) -> Option<std::borrow::Cow<'a, Position>>,
+    at: &Position,
+) -> bool {
+    // A target behind, reported down or owed the whole view (a shed lag entry, which pins
+    // nothing: its keys are gone) is a table that does not hold every change: no claim at all.
+    let Some(l) = s.live.as_ref() else {
+        return false;
+    };
+    if s.error.is_some() || !s.down.is_empty() || !l.lag.is_empty() || !l.behind.is_empty() {
+        return false;
+    }
+    let mut below = false;
+    crate::engine::lag::floor_pins_of(std::slice::from_ref(s), pinned, true, |_, p| {
+        below |= !p.file.is_empty() && p.as_ref() < at;
+    });
+    !below
+}
+
+/// #1089: [`Engine::unmute_due`] over the slots and its aggregate `wait` ([`Engine::resume_wait`]):
+/// returns whether a version was fed. One `Option` test, and one `Position` compare while a
+/// version waits; the walk of [`feed_resumed`] only when `wait` is at or below `at`. Debug builds
+/// check that `wait` is the lowest `resume_at` still set ([`waiting_min`]): with it, every walk
+/// feeds the version that waits there.
+pub(super) fn unmute_due_in(
+    slots: &mut [Slot],
+    wait: &mut Option<Position>,
+    at: &Position,
+) -> bool {
+    debug_assert_eq!(
+        *wait,
+        waiting_min(slots),
+        "resume_wait is the lowest resume_at still set"
+    );
+    if wait.as_ref().is_none_or(|w| w > at) {
+        return false;
+    }
+    let (fed, next) = feed_resumed(slots, at);
+    *wait = next;
+    fed
+}
+
+/// #1089: the lowest [`Version::resume_at`] still set over the slots, recounted: what
+/// [`Engine::resume_wait`] holds whenever [`unmute_due_in`] reads it (debug builds check it), and
+/// what [`Engine::reset_resume_wait`] sets. One walk over the slots, not counted by
+/// `resume_walk`.
+pub(super) fn waiting_min(slots: &[Slot]) -> Option<Position> {
+    slots
+        .iter()
+        .filter_map(|s| s.live.as_ref()?.resume_at.as_ref())
+        .min()
+        .cloned()
+}
+
+/// Test-only count of [`feed_resumed`]'s walks and of the slots they read: what pins
+/// [`Engine::unmute_due`]'s cost, counted, never timed. [`waiting_min`], the debug check's
+/// recount, does not count.
+#[cfg(test)]
+pub(super) mod resume_walk {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WALKED: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    pub(super) fn visit(slots: usize) {
+        WALKED.with(|w| {
+            let (walks, read) = w.get();
+            w.set((walks + 1, read + slots as u64));
+        });
+    }
+
+    /// The walks, and the slots they read, on this thread since the last call.
+    pub(super) fn take() -> (u64, u64) {
+        WALKED.with(|w| w.replace((0, 0)))
+    }
+}
+
+/// #1089: [`Engine::unmute_due`]'s walk over the slots: every live version whose
+/// [`Version::resume_at`] is at or below `at` loses it (the stream has read up to where its table
+/// resumes) and is said once; returns whether any did, and the lowest `resume_at` still waiting.
+/// Cost: one pass over the S slots, a `Position` compare per waiting version and a clone of the
+/// new lowest; run only as [`Engine::unmute_due`] says (at most once per view resumed with a
+/// resume position, per run).
+pub(super) fn feed_resumed(slots: &mut [Slot], at: &Position) -> (bool, Option<Position>) {
+    #[cfg(test)]
+    resume_walk::visit(slots.len());
+    let mut wait: Option<Position> = None;
+    let mut fed = false;
+    for l in slots.iter_mut().filter_map(|s| s.live.as_mut()) {
+        match &l.resume_at {
+            Some(r) if r <= at => {
+                info!(
+                    view = %l.name,
+                    position = %r,
+                    "the stream has read up to where the view's table resumes: the view is fed from here"
+                );
+                l.resume_at = None;
+                fed = true;
+            }
+            Some(r) if wait.as_ref().is_none_or(|w| r < w) => {
+                wait = Some(r.clone());
+            }
+            _ => {}
+        }
+    }
+    (fed, wait)
 }
 
 #[cfg(test)]
@@ -844,11 +1088,13 @@ pub(super) mod tests {
                 slot: 0,
                 next: false,
                 kind: RouteKind::Any,
+                hops: false,
             },
             RouteT {
                 slot: 1,
                 next: false,
                 kind: RouteKind::Any,
+                hops: false,
             },
         ];
         let mut counts = Vec::new();
@@ -863,6 +1109,7 @@ pub(super) mod tests {
                         slot: i + 2,
                         next: false,
                         kind: RouteKind::Any,
+                        hops: false,
                     }]),
                 );
             }
@@ -879,5 +1126,150 @@ pub(super) mod tests {
             );
         }
         assert_eq!(counts, vec![(2, 2), (2, 2)]);
+    }
+
+    /// #1089: a view swapped in place by a DDL claims its table holds every change before the DDL
+    /// only when none of its own holds is below it: a change in its buffer, a stale table, a build
+    /// in flight from before the DDL or a target behind each keep the claim from being recorded; a
+    /// view in error claims nothing.
+    #[test]
+    fn a_resume_position_is_claimed_only_when_the_views_own_holds_are_past_it() {
+        use crate::engine::slots::tests::*;
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let ddl_end = pos("binlog.000003", 500);
+        let clear = slot(Some(live(&p, false, None)), None);
+        assert!(holds_everything_before(&clear, |_| None, &ddl_end));
+        let later = slot(Some(live(&p, false, Some(pos("binlog.000003", 900)))), None);
+        assert!(holds_everything_before(&later, |_| None, &ddl_end));
+        let owed = slot(Some(live(&p, false, Some(pos("binlog.000003", 400)))), None);
+        assert!(!holds_everything_before(&owed, |_| None, &ddl_end));
+        let mut stale = slot(Some(live(&p, false, None)), None);
+        stale.stale_since = Some(pos("binlog.000003", 450));
+        assert!(!holds_everything_before(&stale, |_| None, &ddl_end));
+        // A re-plan's build (another plan than the live one's) holds the floor at its read.
+        let replan = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let building = slot(
+            Some(live(&p, false, None)),
+            Some(next(&replan, pos("binlog.000002", 10), None)),
+        );
+        assert!(!holds_everything_before(&building, |_| None, &ddl_end));
+        let core_owed = pos("binlog.000003", 100);
+        assert!(!holds_everything_before(
+            &clear,
+            |_| Some(std::borrow::Cow::Borrowed(&core_owed)),
+            &ddl_end
+        ));
+        let mut slow = live(&p, false, None);
+        slow.behind
+            .insert("t1".to_string(), std::time::Instant::now());
+        assert!(!holds_everything_before(
+            &slot(Some(slow), None),
+            |_| None,
+            &ddl_end
+        ));
+        let mut failed = slot(Some(live(&p, false, None)), None);
+        failed.error = Some("down".to_string());
+        assert!(!holds_everything_before(&failed, |_| None, &ddl_end));
+        assert!(!holds_everything_before(
+            &slot(None, None),
+            |_| None,
+            &ddl_end
+        ));
+    }
+
+    /// #1089: a resumed version waits for its own resume position and is fed once the stream has
+    /// read up to it — at that boundary exactly, not one before — while the ones further on keep
+    /// waiting and name the next position to look at.
+    #[test]
+    fn a_resumed_version_is_fed_from_its_own_resume_position() {
+        use crate::engine::slots::tests::*;
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let waiting = |at: Position| {
+            let mut l = live(&p, false, None);
+            l.resume_at = Some(at);
+            slot(Some(l), None)
+        };
+        let mut slots = vec![
+            waiting(pos("binlog.000003", 500)),
+            waiting(pos("binlog.000004", 20)),
+            slot(Some(live(&p, false, None)), None),
+        ];
+        let resume_of = |slots: &[Slot]| -> Vec<Option<Position>> {
+            slots
+                .iter()
+                .map(|s| s.live.as_ref().and_then(|l| l.resume_at.clone()))
+                .collect()
+        };
+        assert_eq!(
+            feed_resumed(&mut slots, &pos("binlog.000003", 499)),
+            (false, Some(pos("binlog.000003", 500)))
+        );
+        assert_eq!(
+            feed_resumed(&mut slots, &pos("binlog.000003", 500)),
+            (true, Some(pos("binlog.000004", 20)))
+        );
+        assert_eq!(
+            resume_of(&slots),
+            vec![None, Some(pos("binlog.000004", 20)), None]
+        );
+        assert_eq!(
+            feed_resumed(&mut slots, &pos("binlog.000005", 4)),
+            (true, None)
+        );
+        assert_eq!(resume_of(&slots), vec![None, None, None]);
+        assert_eq!(
+            feed_resumed(&mut slots, &pos("binlog.000005", 4)),
+            (false, None)
+        );
+    }
+
+    /// #1089, guard R3: the slot walk of `unmute_due` is paid once per version fed, never per
+    /// boundary. Streaming E boundaries past W versions waiting at distinct positions among S
+    /// slots walks exactly W times, S slots each, at W/S = 1/10 and 10/100 and at E = 1 000 and
+    /// 10 000 alike (counted, never timed); every other boundary is the one compare. The debug
+    /// check in `unmute_due_in` holds the aggregate to the recounted lowest at every boundary.
+    #[test]
+    fn the_resume_walk_runs_once_per_version_fed_not_per_boundary() {
+        use crate::engine::slots::tests::*;
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        for (waiting, size) in [(1u64, 10u64), (10, 100)] {
+            for events in [1_000u64, 10_000] {
+                // The waiting versions resume at evenly spread positions among the boundaries.
+                let mut slots: Vec<Slot> = (0..size)
+                    .map(|k| {
+                        let mut l = live(&p, false, None);
+                        if k < waiting {
+                            let at = (k + 1) * events / (waiting + 1);
+                            l.resume_at = Some(pos("binlog.000001", at));
+                        }
+                        slot(Some(l), None)
+                    })
+                    .collect();
+                let mut wait = waiting_min(&slots);
+                resume_walk::take();
+                let mut fed = 0;
+                for e in 1..=events {
+                    fed += u64::from(unmute_due_in(
+                        &mut slots,
+                        &mut wait,
+                        &pos("binlog.000001", e),
+                    ));
+                }
+                let case = format!("{waiting} waiting, {size} slots, {events} boundaries");
+                assert_eq!(wait, None, "{case}");
+                assert!(
+                    slots
+                        .iter()
+                        .all(|s| s.live.as_ref().is_some_and(|l| l.resume_at.is_none())),
+                    "{case}"
+                );
+                assert_eq!(fed, waiting, "{case}");
+                assert_eq!(
+                    resume_walk::take(),
+                    (waiting, waiting * size),
+                    "walks and slots read at {case}"
+                );
+            }
+        }
     }
 }

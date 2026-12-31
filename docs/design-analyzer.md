@@ -1,16 +1,19 @@
 # Query analyzer: design
 
-Status: phases A and B done and wired (`analyze::plan` delegates to `analyzer::plan`; the old
-planner body is the block planner `analyze::plan_block`); JSON columns are plain
-group keys since the engine's typed unit filters and JSON-aware comparison. Internal views are
-**shelved by owner decision** (their design made every refresh of the parent wait on one more MV —
-a second hop per event, §4); UNION ALL branch plans wait for the engine. Views that would need
-either are Full with a reason naming the construct (§3.3). Owner rule: **a view is maintained
-incrementally unless it is mathematically impossible to trace a source change to the output rows it
-affects.** Every Full fallback names the construct and states why no trace exists. The owner's
-hot-path rule is that **the hot path (binlog event → view refresh) does the minimal necessary work,
-ideally close to O(1) per event** — it is NOT "nothing may add work to the hot path": a construct
-that needs per-event work is admissible when that work is the minimum and near O(1).
+Status: phases A and B are done and wired for ordinary SELECT plans (`analyze::plan` delegates to
+`analyzer::plan`; the old planner body is the block planner `analyze::plan_block`). A plain top-level
+`UNION ALL` chain now uses branch plans (`plan_engine` enables them and `src/engine/union.rs`
+maintains them). JSON columns are plain group keys since the engine's typed unit filters and
+JSON-aware comparison. Internal views are **shelved by owner decision** (their design made every
+refresh of the parent wait on one more MV — a second hop per event, §4). `UNION ALL` is supported
+as a plain top-level branch plan (an individual deterministic branch may itself be Full); referenced nested or
+otherwise unsplittable shapes and the other set operations remain Full with a reason naming the
+construct (§3.3). Owner rule: **a view is maintained incrementally unless it is mathematically
+impossible to trace a source change to the output rows it affects.** Every Full fallback names the
+construct and states why no trace exists. The owner's hot-path rule is that **the hot path (binlog
+event → view refresh) does the minimal necessary work, ideally close to O(1) per event** — it is NOT
+"nothing may add work to the hot path": a construct that needs per-event work is admissible when
+that work is the minimum and near O(1).
 
 ## 1. Tracing model
 
@@ -28,17 +31,18 @@ traced to units by one of:
 | **forward key query** | current state is enough when the traced attribute belongs to the outer row (semi/anti-joins, §3.4) | same |
 | **all units** | the change can affect every output row (cross join, global predicate) | same |
 
-Lineage columns (hidden, INVISIBLE, indexed `KEY _lv_a<i>`) carry the primary key of each
+Lineage columns (hidden, INVISIBLE, indexed `KEY _lv_a<i>`) carry the row key of each
 lookup-resolved alias, `_lv_a<i>_pk<j>`, after the hidden unit columns `_lv_u<k>` (shape shipped
-by engine worker A: `ViewPlan.lineage: Vec<LineageKey { alias, cols, exprs }>`). Extensions:
-aliases without a PK carry **value lineage** `_lv_a<i>_v<j>` (their referenced columns, exact
-kinds only, NULL-safe matching); UNION ALL rows carry `_lv_branch` with globally numbered aliases;
-lineage of NULL-extended rows is NULL for the missing side (filters must be NULL-safe: a NULL
-component matches as an `IS NULL` literal, never as a prepared `<=> ?` bound to NULL, which MySQL-family
-servers run on a NULLable UNIQUE index as a one-row lookup).
-Lineage is by key, so it survives intermediate updates inside a batch, PK changes (old and new
-keys are both traced) and duplicates (one lineage value, many MV rows, refreshed as one unit).
-The overview reports, per view and alias, `direct` / `lineage` / `forward` / `all`.
+by engine worker A: `ViewPlan.lineage: Vec<LineageKey { alias, cols, exprs }>`). The row key is the
+primary key or a `UNIQUE NOT NULL` key; an alias without one uses the whole row when its values
+compare exactly. A plain top-level `UNION ALL` layout instead has `_lv_branch` and branch-scoped
+hidden `_lv_b<branch>_u<i>` / `_lv_b<branch>_a<alias>_pk<j>` columns. Lineage of NULL-extended rows
+is NULL for the missing side (filters must be NULL-safe: a NULL component matches as an `IS NULL`
+literal, never as a prepared `<=> ?` bound to NULL, which MySQL-family servers run on a NULLable
+UNIQUE index as a one-row lookup). Lineage is by key, so it survives intermediate updates inside a
+batch, PK changes (old and new keys are both traced) and duplicates (one lineage value, many MV rows,
+refreshed as one unit). The overview's access plan reports `direct` / `partial` / `lineage` / `hop` /
+`untraced` / `whole` per occurrence.
 
 Before any trace, a side of the change is dropped when it fails one of the alias's **constant
 filters** (`ViewPlan.alias_filters`, `analyze::const_filters`): conjuncts `col = lit`, `lit = col`,
@@ -57,15 +61,18 @@ value then gives images only to the aliases of the changed row's key.
 
 ```
 ParsedDef ─build─► IR ─normalize─► IR' ─classify─► Strategy tree ─lower─► Outcome
-                (scopes, names)  (rewrites)      (per subtree)        ViewPlan(s) + internal views
+                (scopes, names)  (rewrites)      (per subtree)        ViewPlan(s), branch plans,
+                                                                       or internal views
 ```
 
-* `src/analyzer/ir.rs` — logical plan with resolved names: `Rel = Base(TableRef, TableInfo) |
-  Block | SetOp{op, all, inputs} | Recursive | Values`. A `Block` is the canonical SQL pipeline
-  `Join(kind, cond)* → Filter → Aggregate → Having → Window → Distinct → Order/Limit → Project`
-  over FROM items; every item has a block-unique alias, an origin (`table`, `cte <name>`,
-  `derived`, `subquery`), and output columns `(name, expr, NameKind)`. Expressions stay
-  sqlparser `Expr`s; column references are resolved through a scope chain.
+* `src/analyzer/ir.rs` — logical plan with resolved names: `Rel = Block(Box<Block>) | Opaque { why }`.
+  A `Block` keeps a sqlparser `Select` and the canonical pipeline metadata
+  `Join(kind, cond)* → Filter → Aggregate → Having → Window → Distinct → Order/Limit → Project`;
+  every FROM item has a block-unique alias, a position, an origin (`table`, `cte <name>`, `derived`)
+  and a `Source` (`Table(TableRef, Arc<TableInfo>)` or `Derived(Rel)`). Outputs keep `(name, expr,
+  original)`; expressions stay sqlparser `Expr`s and column references are resolved through a scope
+  chain. Set operations, recursive CTEs, VALUES and other relations the normalizer cannot inspect
+  are `Opaque` with a reason.
 * `build.rs` — name resolution exactly as MySQL/MariaDB do it: a WITH clause opens a scope for
   its later CTEs and its body (a non-recursive CTE is *not* visible in its own body, so
   `WITH orders AS (SELECT … FROM orders)` reads the base table); qualified names never hit CTEs;
@@ -77,21 +84,24 @@ ParsedDef ─build─► IR ─normalize─► IR' ─classify─► Strategy tr
   semi-join→join or semi-join alias (markers), scalar subquery→LEFT JOIN, ORDER BY drop,
   wildcard expansion. Predicate pushdown falls out of merging (outer predicates land in the flat
   WHERE); for merge-up, group-key-only conjuncts go to WHERE, the rest to HAVING.
-* `joins.rs` (RIGHT→LEFT, STRAIGHT_JOIN, NATURAL→USING, nested inner joins flattened), `scope.rs`
+* `joins.rs` (a leading RIGHT→LEFT, STRAIGHT_JOIN, NATURAL→USING with common columns, nested inner
+  joins flattened), `scope.rs`
   (WITH scoping, `referenced_tables`), `names.rs` (§5), `source.rs` (spans into the text as
   written), `internal.rs` (§4), `union.rs` (branch plans), `ast.rs` (helpers).
 * `lower.rs` — renders a flat block back to a sqlparser `Select` + synthetic `ParsedDef` and hands
   it to the **block planner** `analyze::plan_block` (units, equality classes, null-side rules,
   lineage, cascades, unit reduction by FDs, windows, top-N), then attaches semi-join aliases.
   There is exactly one implementation of those rules, so a merged CTE is planned *identically*
-  to its hand-inlined form. Full plans are always built from the user's statement as written
-  (`full_select`, watched tables from the scoped resolution, subquery tables included).
+  to its hand-inlined form. Full plans for an ordinary definition are built from the user's
+  statement as written (`full_select`, watched tables from the scoped resolution, subquery tables
+  included); a UNION ALL full branch is planned from that branch's SELECT with its output names
+  applied.
 
 **Per-family scoping** (`src/dialect/mod.rs`'s `Scoping`, read once per plan through
 `dialect::scoping(family)`). What a server allows where a name may be resolved is the family's
 answer, not MySQL's: the bundle carries `group_by_output_alias`, `having_output_alias`,
-`functional_dependency_on_pk`, `lateral`, `distinct_on` (`string_agg` and `jsonb_units` sit off on
-both families until their own PRs). Every flag follows the rule
+`functional_dependency_on_pk`, `lateral`, `distinct_on`; `string_agg` is off on both families, while
+`jsonb_units` is off on MySQL and on for PostgreSQL (PR S4e). Every flag follows the rule
 `dialect::postgres::NONDETERMINISTIC` states for the vocabularies: it says what is *safe* to
 assume, so an off flag is conservative in one direction only — it refuses a construct the server
 would run, or leaves a name exactly as the server reads it; it never plans a view the server would
@@ -108,17 +118,18 @@ Four rules ask the bundle (#57 S4d):
   `functional_dependency_on_pk`; the boundary of what it trusts is §9's key row).
 * `LATERAL`, refused by `build.rs`'s `lateral_refusal` on both families even though the servers run
   it (MySQL from 8.0.14, as §3's row says; PostgreSQL as always), so the refusal is lazyview's v1
-  choice and waits for phase D's per-outer-row units (§3, §8).
+  choice.
 * `SELECT DISTINCT ON (…)`, refused by the PostgreSQL parse profile
   `dialect::postgres::tokenize_view` — a construct that server runs too, so as with `LATERAL` the
   refusal is lazyview's own and not the server's limit (the live legs named below run both of them,
   which is how that is known).
 
 A definition carries the server family whose SQL it is (`ParsedDef::family`), and its plan carries
-the same one (`ViewPlan::family`). `parse_definition` gives every definition the MySQL family,
-since a `postgres://` source DSN is refused at config until #57 lands the rest of the source path.
-So the PostgreSQL answers reach a plan only in tests that set the family of a parsed definition
-(`plan_for`, [`src/analyzer/tests.rs`](../src/analyzer/tests.rs)): the lib tests of `src/analyzer/tests/group_scope.rs` prove both directions of each rule by asking
+the same one (`ViewPlan::family`). The production `parse_definition` entry point gives definitions
+the MySQL family; a `postgres://` source is not user-facing on main (it is development/test-hook
+only). So the PostgreSQL answers are exercised through family-aware test entry points that set the
+family of a parsed definition (`plan_for`, [`src/analyzer/tests.rs`](../src/analyzer/tests.rs)):
+the lib tests of `src/analyzer/tests/group_scope.rs` prove both directions of each rule by asking
 with the other family's bundle and pin `Scoping::MYSQL` byte for byte (a MySQL-family plan is what
 those answers have always produced, so a change to that bundle is a MySQL plan change with its own
 guard), and the live legs of `src/pgsrc/group_scope.rs` measure the PostgreSQL answers on pg17,
@@ -126,15 +137,20 @@ pg18 and pg19 (CI's `integration-pgsrc` leg "GROUP BY scoping live SQL leg",
 `scripts/pgsrc-legs.d/20-group-scope-live-sql.sh`).
 
 Contract: `analyzer::analyze(def, schema, tables, opts) -> Outcome` with `Outcome::Plan`,
-`Outcome::NeedsInternal(Vec<InternalView>)` or `Outcome::Branches`; `analyzer::plan()` (what
-`analyze::plan` calls) runs it with internal views and branch plans disabled and turns those
-outcomes into Full plans: an internal-view outcome's reason names the construct and the limit
-(internal views are shelved, §4), a branch-plan outcome's ends in `(needs branch plans)`.
-`ViewPlan` stays the executor contract. For an incremental view, `query` holds the flat SELECT as a
-tree, `units` the unit expressions, `lookup_where` the WHERE of weak lookups, and `semis` the
-semi-/anti-join subqueries. `src/analyze/follow.rs` derives the row, key and changed-row lookup
-statements from the plan's trees. `src/dialect/text.rs` turns those trees into templates when the
-plan or its column-type-dependent layout is finished; a refresh fills key filters and changed rows.
+`Outcome::NeedsInternal(Vec<InternalView>)` or `Outcome::Branches`. `analyzer::plan()` uses the
+default options with internal views and branch plans disabled, so those unsupported shapes become
+Full plans with their reasons (internal views are shelved, §4; nested branch plans end in
+`(needs branch plans)`). The engine-facing `analyze::plan` calls `plan_engine`: ordinary definitions
+delegate to `analyzer::plan`, while a top-level set operation enables `branch_plans` and wraps
+`Outcome::Branches` in a synthetic `ViewPlan`. Internal views remain disabled.
+`ViewPlan` stays the executor contract. For an ordinary incremental view, `query` holds the flat
+SELECT as a tree, `units` the unit expressions, `lookup_where` the WHERE of weak lookups, and `semis`
+the semi-/anti-join subqueries; a synthetic UNION plan additionally carries its branch plans.
+`ViewPlan.unique_proof` is a separate `QueryProof` over visible output positions, copied to
+`Layout.unique_proof`; it is not `unit_unique` or the join/lineage `rows_identified` answer.
+`src/analyze/follow.rs` derives the row, key and changed-row lookup statements from the plan's trees.
+`src/dialect/text.rs` turns those trees into templates when the plan or its column-type-dependent
+layout is finished; a refresh fills key filters and changed rows.
 
 ## 3. Taxonomy
 
@@ -155,7 +171,7 @@ plan or its column-type-dependent layout is finished; a refresh fills key filter
 | aggregated / DISTINCT CTE as the only FROM item of a filter/project block | **merge-up**: one Grouped/Global block; outer predicates on group keys → WHERE, others → HAVING | `σp(γG(Q)) = γG(σp Q)` for `p` over G; `π` over aggregates is HAVING/projection |
 | aggregated / DISTINCT CTE joined on the other tables' keys | **pull-up**: one grouped block over the CTE's tables joined to the others, grouped by the CTE's keys plus the other tables' used columns; aggregate conditions → HAVING | each group joins ≤ 1 row per table (its whole PK equals group keys or bound columns, same type family, no TIMESTAMP), the same row for every base row of the group (Yan & Larson) |
 | aggregated / DISTINCT CTE joined otherwise | Full ``GROUP BY in CTE `t` joined to other tables``; would need an **internal grouped view** `_lv_int_<h>` (key = GROUP BY columns, unique) + outer as a chained view; joins on the key give direct units (shelved, §4) | the internal view is exact; the outer is a view over a table |
-| LATERAL derived table (MySQL ≥ 8.0.14) | phase D: per-outer-row units (unit = outer key) | — |
+| LATERAL derived table (MySQL ≥ 8.0.14) | Full `LATERAL derived table …` | — |
 
 ### 3.2 Block shapes
 
@@ -164,8 +180,8 @@ plan or its column-type-dependent layout is finished; a refresh fills key filter
 | DISTINCT | GROUP BY all output columns; if the tuple contains a source key that determines it (anchor PK, key-preserving joins) the unit is reduced to that key (FD); DISTINCT over a global aggregate or over a full GROUP BY key is dropped | unit = tuple or key; presence = group non-empty | DISTINCT and GROUP BY use the same equality (NULL = NULL, collation-aware); with ci collations the representative of equal values is server-chosen in both |
 | GROUP BY with ≥ 2 lookup-resolved aliases, a NULL-side group key, or an inexact group key | ≥ 2 lookup aliases: incremental (the engine's remembered before-images); NULL-side key: Full `group key on the NULL side of a LEFT JOIN`; inexact key: Full with its reason. Exact for all three would need a **tuple-lineage internal view** `J = π(group exprs, agg args, lineage) σ FROM` + the grouped view over `J` (shelved, §4) | V's only alias is J; J's binlog rows carry the group key → direct units; J traces its aliases by lineage | γ over the materialized join equals γ over the join; J is maintained like any SPJ view |
 | COUNT(DISTINCT), GROUP_CONCAT(… ORDER BY), HAVING over aggregates | already per group | group key | a refresh recomputes whole groups |
-| UNION ALL (also in CTEs) | **branch plan**: each branch is planned by the block planner; rows tagged `_lv_branch`; one source row may feed several branches (all traced) | (branch, branch unit); per-branch lineage | ⊎ is per-branch; refreshing (b, u) rewrites exactly branch b's rows of u; multiplicities exact |
-| UNION / mixed | Full (construct name). MySQL precedence: a DISTINCT union absorbs every branch to its left → `DISTINCT(A⊎…⊎C) ⊎ D`; the DISTINCT part would need an internal UNION ALL view + grouped view over it (shelved, §4) | tuple | UNION = δ(⊎) |
+| plain top-level UNION ALL chain | **branch plan** (wired on main): each branch is planned separately; rows tagged `_lv_branch`; one source row may feed several branches (all traced). An individual deterministic branch may itself be Full and is refreshed as that branch | (branch, branch unit); per-branch lineage | ⊎ is per-branch; refreshing (b, u) rewrites exactly branch b's rows of u; multiplicities exact. A referenced `UNION ALL` in a CTE/derived table or another shape the top-level planner cannot split stays Full with its reason |
+| UNION / mixed | Full (construct name), except the plain top-level UNION ALL chain above. MySQL precedence: a DISTINCT union absorbs every branch to its left → `DISTINCT(A⊎…⊎C) ⊎ D`; the DISTINCT part would need an internal UNION ALL view + grouped view over it (shelved, §4) | tuple | UNION = δ(⊎) |
 | INTERSECT / EXCEPT (8.0.31+, MariaDB) | Full (construct name); would need an internal UNION ALL view with branch counts + grouped view (`HAVING SUM(b=1)>0 AND SUM(b=2)>0` / `=0`) (shelved, §4) | tuple | set semantics by counting |
 | IN / EXISTS with a unique subquery key (its PK, key-preserving join) | **semi-join → inner join**, merged, when every key column equals an outer column of the same type family (for strings the same charset and collation; no TIMESTAMP on either side, G4) or, for an integer key, an integer expression (G1); otherwise a semi-join alias | normal alias | ⋉ = ⋈ when each outer row matches ≤ 1 inner row; IN's NULL logic ≡ `=`. A string key against a number (`'1'`, `'01'`, `'1.0'` all equal 1) or under a weaker `COLLATE` matches several key rows; so does a TIMESTAMP key under a time zone with DST (two instants of the fall-back hour show one local time) |
 | IN / EXISTS / NOT EXISTS whose correlation equals the unit | **semi-join alias**: predicate kept in the refresh, subquery table traced by direct units | unit | the predicate of unit u reads only subquery rows with key u |
@@ -178,14 +194,14 @@ plan or its column-type-dependent layout is finished; a refresh fills key filter
 | window functions with PARTITION BY | **partitioned units**: unit = the PARTITION BY columns common to all windows (named windows resolved), reduced by keys like GROUP BY (a member the rest of the key determines adds nothing to the unit), not unique; filter before windowing keeps whole partitions | partition key; per-alias lineage (rows are 1:1 with source tuples) | window values of a partition depend only on its rows |
 | window without PARTITION BY | one unit (Global), **bounded recompute** (one query, diff; no swap) | — | the result is one partition |
 | named windows `… OVER w … WINDOW w AS (…)` | resolved like inline windows (partition from the named spec, also through `OVER (w ORDER BY …)`); the WINDOW clause stays in the plan's SELECT | as above | syntax |
-| top-N `ORDER BY … LIMIT n` | **bounded recompute**; the ORDER BY columns (plain, in expressions, aggregate inputs, of joined aliases) are read columns even when not projected, so an UPDATE of one reaches the recompute (L1): one unit (Global), the refresh query keeps `ORDER BY … LIMIT` (`order_limit_sql`). The ORDER BY goes through derived-table / CTE merges like the projection (L5). A subquery in it is traced: each table it reads becomes a recompute alias with the columns it names; the view's columns it correlates on are read columns (ORDER BY without LIMIT decides nothing and is not traced). Phase D: an internal `top-(n+B)` buffer view, changes ranked strictly below its last key skipped | one unit | the refresh recomputes the whole top-n; with ties at the boundary the definition itself picks rows arbitrarily (tests use a total ORDER BY) |
+| top-N `ORDER BY … LIMIT n` over a plain SELECT (a set operation stays Full) | **bounded recompute**; the ORDER BY columns (plain, in expressions, aggregate inputs, of joined aliases) are read columns even when not projected, so an UPDATE of one reaches the recompute (L1): one unit (Global), the refresh query keeps `ORDER BY … LIMIT` (`order_limit_sql`). The ORDER BY goes through derived-table / CTE merges like the projection (L5). A subquery in it is traced: each table it reads becomes a recompute alias with the columns it names; the view's columns it correlates on are read columns (ORDER BY without LIMIT decides nothing and is not traced) | one unit | the refresh recomputes the whole top-n; with ties at the boundary the definition itself picks rows arbitrarily (tests use a total ORDER BY) |
 | filter on a window result (top-N per partition) | Full ``… with a window function``; would need the window block as an internal partitioned view + outer filter as chained view (unit = partition key) (shelved, §4) | partition key | composition |
 | RIGHT JOIN at the start, STRAIGHT_JOIN, NATURAL JOIN, parenthesized inner joins | rewritten to LEFT JOIN / JOIN / USING (common columns) / one chain | normal | syntax; inner joins associate |
 | `SELECT *` over USING / NATURAL joins of base tables (A4) | `*` expanded as the server does before any rewrite (`analyze::expand_star_over_using`): per join, the shared columns once, first, then the left side's remaining columns, then the right table's; a RIGHT JOIN is the mirrored LEFT JOIN (shared columns and the rest of the right table first); applied along the chain | normal | the servers define `*` exactly so (`COALESCE` of the shared columns equals the preserved side's value) |
 | LEFT JOIN with WHERE keeping NULL-extended rows (`IS NULL`, `COALESCE`, `OR`) | lookups of the NULL-side alias drop the conjuncts that are not NULL-rejecting on it (superset), refresh re-evaluates them | normal | dropping conjuncts can only add units |
-| child of a cascading / SET NULL foreign key (`CascadeRoute`) | **unit route** when the child's unit columns are the FK columns (units from the parent's image); otherwise **traced** when the view reads the parent through a unit or lineage alias `x` and every alias `y` of the child is joined so that *y's row present ⇒ x holds its parent*: the key equality follows from the WHERE / inner-join equalities plus y's own LEFT JOIN condition, or x is on the NULL side with a join condition that is exactly the FK equality (the constraint guarantees the match). A NULL-side parent with any further conjunct (`… AND p.active = 1`, A1), a parent joined through a third alias, or a weak (NULL-kept) parent alias keeps child rows without parent lineage: **rebuild route** with `CascadeRoute.untraced` naming the conjunct. The parent alias may also be a partial-unit alias (its own change refreshes every unit holding it). Otherwise the route is **derived** when every alias of the child is bounded by the parent's row (`cascade_derivations`): partial unit keys from the parent's key where the alias's partial unit is the FK, or a pin: the alias's constant filters on a single-column FK, where a parent key outside the pinned values reaches nothing and a pinned one finds its units through a hidden presence column of the MV (`ViewPlan::presence`: `COUNT(CASE WHEN fk = v THEN 1 END)` per group, or the FK value per select/join row; the old key by an MV lookup, a key update's new key by a source key query). A pin is exact only where the alias's rows cannot keep a unit out of the MV (no HAVING, or inner-joined and pinned to one value; select/join: no NULL-kept WHERE), else the route stays untraced. Derived routes never rebuild (only a parent image lacking columns does, with a warning). Whatever the route, when every alias of the child pins a single-column FK and the cascade continues into no untraced level, `CascadeRoute::reach` holds the pinned values: a parent key outside them (old key, and the new key of a CASCADE update; SET NULL leaves NULL) is no alias's row's FK, so the parent row is skipped; an untraced route's reason names the keys that still rebuild. Every route still untraced after that gets a **cascade map** (`CascadeRoute::map`, `MapPlan`; the kept rows live in the in-memory cascade cache, `src/cascade.rs`) when the child table has a primary or NOT NULL unique key and the foreign key is compared by equality: the child's key (its primary key, else its shortest NOT NULL unique key), its FK columns and the stored columns its routes take values from (images, units, partial units, filter columns, the columns of the cascades out of the child, the FK columns of the cascades into it), kept for the rows its aliases' filters keep; seeded from the source at the build and at the startup, kept current from the child's own row events (changes logged while a build seeds are replayed in binlog order when the seed is installed). A parent delete or key update takes the rows under the old key and replays them through every route of the child table (`accumulate::replay`), chains level by level, as the change the storage engine made: no rebuild; a route replayed from before the startup seed counts `cascade_gaps` and warns at most once a minute (no recovery, the rows heal on their next change). Not for a child without such a key, or with a foreign key compared by collation or type conversion: those routes stay rebuild routes, the reason says why. Unit, traced and derived routes all need every further cascade out of the child (chains) to be joined that way; a cycle (self-referential key, A3; mutual keys) is never traced. A semi-join subquery table that is such a child gets routes too (C3): a unit route where the subquery is correlated on the unit through the FK columns (`EXISTS (SELECT 1 FROM kids k WHERE k.par_id = p.id …)`), else the view is Full ``EXISTS subquery over `kids`: the units a cascade from `pars` changes are not known`` (no rebuild route for an incremental view) | parent's own route / partial keys / rebuild, or the kept child rows of a cascade map | a cascaded child row sits only in rows found through its parent; the engine sees no event for it (a mapped route instead keeps the child's rows in the cascade cache and replays them as the storage engine's changes) |
-| table without PK as anchor | **value units**: unit = its referenced columns (exact kinds), duplicates counted by the refresh | value lineage | equal rows are interchangeable; the refresh rewrites the multiset |
-| SQL view as a source | inlined like a derived table (needs `VIEW_DEFINITION` in the catalog) | as merged | a view is a named derived table |
+| child of a cascading / SET NULL foreign key (`CascadeRoute`) | **unit route** when the child's unit columns are the FK columns (units from the parent's image); otherwise **traced** when the view reads the parent through a unit or lineage alias `x` and every alias `y` of the child is joined so that *y's row present ⇒ x holds its parent*: the key equality follows from the WHERE / inner-join equalities plus y's own LEFT JOIN condition, or x is on the NULL side with a join condition that is exactly the FK equality (the constraint guarantees the match). A NULL-side parent with any further conjunct (`… AND p.active = 1`, A1), a parent joined through a third alias, or a weak (NULL-kept) parent alias keeps child rows without parent lineage: **rebuild route** with `CascadeRoute.untraced` naming the conjunct. The parent alias may also be a partial-unit alias (its own change refreshes every unit holding it). Otherwise the route is **derived** when every alias of the child is bounded by the parent's row (`cascade_derivations`): partial unit keys from the parent's key where the alias's partial unit is the FK, or a pin: the alias's constant filters on a single-column FK, where a parent key outside the pinned values reaches nothing and a pinned one finds its units through a hidden presence column of the MV (`ViewPlan::presence`: `COUNT(CASE WHEN fk = v THEN 1 END)` per group, or the FK value per select/join row; the old key by an MV lookup, a key update's new key by a source key query). A pin is exact only where the alias's rows cannot keep a unit out of the MV (no HAVING, or inner-joined and pinned to one value; select/join: no NULL-kept WHERE), else the route stays untraced. Derived routes never rebuild (only a parent image lacking columns does, with a warning). Whatever the route, when every alias of the child pins a single-column FK and the cascade continues into no untraced level, `CascadeRoute::reach` holds the pinned values: a parent key outside them (old key, and the new key of a CASCADE update; SET NULL leaves NULL) is no alias's row's FK, so the parent row is skipped; an untraced route's reason names the keys that still rebuild. Every route still untraced after that gets a **cascade map** (`CascadeRoute::map`, `MapPlan`; the kept rows live in the in-memory cascade cache, `src/cascade.rs`) when the child table has a primary or NOT NULL unique key and the foreign key is compared by equality: the child's key (its primary key, else its shortest NOT NULL unique key), its FK columns and the stored columns its routes take values from (images, units, partial units, filter columns, the columns of the cascades out of the child, the FK columns of the cascades into it), kept for the rows its aliases' filters keep; seeded from the source at the build and at the startup, kept current from the child's own row events (changes logged while a build seeds are replayed in binlog order when the seed is installed). A parent delete or key update takes the rows under the old key and replays them through every route of the child table (`accumulate::replay`), chains level by level, as the change the storage engine made: no rebuild; a route replayed from before the startup seed counts `cascade_gaps` and warns at most once a minute (no recovery, the rows heal on their next change). Not for a child without such a key, or with a foreign key compared by collation or type conversion: those routes stay rebuild routes, the reason says why. Unit, traced and derived routes all need every further cascade out of the child (chains) to be joined that way; a cycle (self-referential key, A3; mutual keys) is never traced. A semi-join subquery table that is such a child gets routes too (C3): a unit route where the subquery is correlated on the unit through the FK columns (`EXISTS (SELECT 1 FROM kids k WHERE k.par_id = p.id …)`), else the view is Full ``EXISTS subquery over `kids`: the units a cascade from `pars` changes are not known`` (no rebuild route for an incremental view) | parent's own route / partial keys / rebuild, or the kept child rows of a cascade map | a storage-engine cascaded child row has no binlog event and sits only in rows found through its parent; a SQL-layer cascade can log the child rows instead (a mapped route keeps the child's rows in the cascade cache and replays them as the storage engine's changes) |
+| table without PK as anchor | **value units**: unit = its referenced columns (exact kinds), duplicates counted by the refresh | whole-row lineage in `_lv_a<i>_pk<j>` when every value compares exactly | equal rows are interchangeable; the refresh rewrites the multiset |
+| SQL view as a source | Full ``reads SQL view `v` ``: lazyview watches the expanded base tables and maintains the view in full mode | base tables | a SQL view has no binlog rows of its own, so its base tables are the traceable sources |
 | BIT unit keys | plain units (BIT values compare exactly through typed placeholders) | unit | measured on all six servers (`edge_bit_group`) |
 | JSON unit keys | a JSON **column** is a plain unit: the engine binds its values as `CAST(? AS JSON)` on MySQL (typed unit filters, `UnitKind::Json` from the probed MV column type; engine A, main 882ee55) and compares JSON columns by the value the server stores (main 6e142a7); MariaDB JSON is LONGTEXT: text units. A JSON value **computed by a function** (`JSON_EXTRACT`, `->`, `CAST(… AS JSON)`) is Full ``group key `JSON_EXTRACT(meta, '$.lang')` is a JSON value computed by a function (MariaDB compares it as JSON, its unit filter as text): …``: measured on MariaDB 13.0, `JSON_EXTRACT(meta, '$.lang') = '"de"'` matches no row (the JSON side compares as `de`), so a refreshed group came back empty. Its text (`->>`, `JSON_UNQUOTE`) is a plain unit everywhere. A JSON **value** in a **composite** unit (with other group keys, also DISTINCT and PARTITION BY; decided on the value's type: a JSON column, a value computed as JSON (`CAST(… AS JSON)` and `CONVERT(…, JSON)` alike), or IFNULL / COALESCE / NULLIF / IF / CASE choosing one; not `->>`, JSON_UNQUOTE, JSON_VALUE, JSON_LENGTH, `CAST(… AS CHAR)`) is Full ``JSON value `doc` in a composite group key: MySQL compares JSON by representation in multi-row IN lists`` (G5: `(g, doc) IN ((?, ?))` compares by value, a list of two or more tuples, the engine's filter for several units, by representation); a GROUP BY unit the keys reduce to columns without JSON (`GROUP BY id, doc`, also through `=` or one-element `IN (y)` joins on keys) is not affected; window units are reduced by keys like GROUP BY, so `PARTITION BY id, doc` next to the key `id` is not affected | unit | MySQL groups JSON-equal values and compares the bound JSON the same way; the MV keeps the server's representative text of each group |
 | opaque (UUID, INET6) unit keys | Full ``UUID column `devices`.`id` decides which rows match, but its binlog value cannot be compared with its SQL value``; a SQL surrogate (`HEX(k)`, `CAST(k AS CHAR)`) as the downstream unit would need an internal view (shelved, §4) | surrogate | SQL computes both sides of the comparison |
@@ -197,7 +213,7 @@ plan or its column-type-dependent layout is finished; a refresh fills key filter
 | non-deterministic function (`NOW`, `RAND`, `UUID`, `CURRENT_USER`, …), also in the ORDER BY of a top-N view (it decides the rows) | `non-deterministic function NOW` (`… in the ORDER BY of a top-N view`) | the output changes without any source change: there is no event to trace |
 | LIMIT without ORDER BY (top level or in a CTE) | `LIMIT without ORDER BY` | the result is not a function of the data, so there is no target to converge to |
 | WITH RECURSIVE (used) | ``recursive CTE `t` `` | an output row depends on an unbounded chain of source rows; no finite key relation maps a changed row to the closure rows it supports. A DRed delete-and-rederive operator would be needed (future) |
-| MATCH … AGAINST in natural-language mode | `MATCH ... AGAINST` | relevance uses table-wide statistics: any row change can change every row's score (boolean mode is row-local and becomes incremental) |
+| `MATCH … AGAINST` (all modes today) | `MATCH ... AGAINST` | the analyzer does not plan either mode; natural-language relevance uses table-wide statistics, and boolean mode has no separate incremental path |
 | user / system variables | error (servers reject them in views) | — |
 | `\|\|` | error: ``\`\|\|\` is OR on the server (sql_mode without PIPES_AS_CONCAT) but concatenation to the parser: write OR or CONCAT()`` | the two readings differ; the definition is refused as written |
 | sequences, advisory locks, `LOAD_FILE`, `RANDOM_BYTES`, `SYS_GUID`, replication waits | `non-deterministic function NEXTVAL` | as for `NOW()`: a value or side effect per evaluation |
@@ -207,10 +223,12 @@ plan or its column-type-dependent layout is finished; a refresh fills key filter
 | `SELECT *` over a USING / NATURAL join through a derived table or a comma join (A4, rest) | `SELECT * over a USING or NATURAL join (shared columns are coalesced): list the columns` | the chain expansion below covers only base tables in one join chain; elsewhere neither the per-table expansion (duplicate columns) nor an empty projection is a valid view |
 | cross join with a changing table | stays `table … contributes to every row` (an *all units* trace: every output row contains that row) | the minimal affected set is the whole view |
 
-Everything else is traceable in principle, but only through a piece that does not exist: an
-internal view (shelved by owner decision, §4) or a branch plan (waits for the engine). Those views
-are Full with a reason that names the construct and the limit; only the branch-plan reasons name
-the missing piece:
+Everything else is traceable in principle, but only through a piece that does not exist for that
+shape: an internal view (shelved by owner decision, §4), or a branch plan for a referenced
+nested/unsupported `UNION ALL` shape (the plain top-level branch plan is already implemented). Those
+views are Full
+with a reason that names the construct and the limit; only the branch-plan reasons name the missing
+piece:
 
 | construct (today Full) | reason | what would trace it |
 |---|---|---|
@@ -218,11 +236,11 @@ the missing piece:
 | group key on the NULL side of a LEFT JOIN; NULL-side DISTINCT | `group key on the NULL side of a LEFT JOIN` | tuple lineage J (shelved) |
 | multi-table derived table / CTE, or a subquery inside one, on the NULL side of a LEFT JOIN | ``derived table `d` joins several tables on the NULL side of a LEFT JOIN``, ``IN subquery in a derived table or CTE on the NULL side of a LEFT JOIN`` | an internal SPJ view joined as one table (shelved) |
 | parenthesized join that cannot be flattened (an inner join on the NULL side of a LEFT JOIN, a LEFT JOIN inside parentheses) | ``parenthesized join (…) that cannot be flattened into the FROM chain`` | an internal SPJ view (shelved) |
-| UNION ALL | `UNION ALL … (needs branch plans)` | branch plans |
+| referenced `UNION ALL` in a CTE/derived table or another shape the top-level planner cannot split | `UNION ALL … (needs branch plans)` (or the more specific branch refusal) | plain top-level branch plans are implemented; other shapes still need an internal view or a new branch shape |
 | UNION (distinct), INTERSECT, EXCEPT | construct name | internal views (shelved; §3.2 rows) |
 | ORDER BY … LIMIT over a set operation (C4) | ``ORDER BY … LIMIT over a UNION ALL`` | an internal view of the union, bounded recompute over it (shelved) |
 | correlated / uncorrelated aggregate scalar subquery (C6) | ``correlated aggregate subquery in the SELECT list`` / ``uncorrelated aggregate subquery in the WHERE clause`` | an internal grouped view joined on the correlation key, one value for all rows when uncorrelated (shelved) |
-| a server SQL view as a source (C5) | ``reads SQL view `v` `` | inline its `VIEW_DEFINITION` like a derived table (phase D) |
+| a server SQL view as a source (C5) | ``reads SQL view `v` `` | the expanded base tables are watched; the view stays Full |
 
 **Known limits** (pre-existing, conservative: the view is Full or less direct than it could be,
 never wrong; tracked for the per-source-table key-map rewrite; each is pinned by a test that flips
@@ -329,19 +347,19 @@ pushdown (MySQL 8.0.22+, MariaDB 10.2+) only affects rebuild speed. Naming diffe
   as LEFT JOINs, join syntax; analyzer side of internal views (`analyze()` with `Options`,
   `Outcome::NeedsInternal`: aggregated / window / top-N CTEs, tuple lineage; kept, never enabled:
   shelved, §4) and of UNION ALL branch plans (`Outcome::Branches`); tests.
-* **B** (done and wired, except JSON keys): `analyze::plan` / `referenced_tables` delegate;
-  block-planner additions that need no engine change: partitioned windows, bounded recompute
-  (top-N, windows without PARTITION BY), semi/anti-join forward-key lookups (EXISTS template
-  per alias, `AliasPlan.semi`; NOT IN with its NULL branches), NULL-side lookup weakening (weak
-  aliases filter with `lookup_where` and carry no lineage), value units for PK-less
-  anchors, BIT units, DISTINCT/GROUP BY unit reduction by FD closure (`reduce_unit`),
-  RIGHT/NATURAL/STRAIGHT, JSON group keys (typed unit filters and JSON-aware comparison on main).
-* **C** (engine, other owners; spec sent to the coordinator): branch plans for UNION ALL (one
-  slot, N plans sharing the table, `_lv_branch` in unit filters), NULL-safe lineage filters,
-  `detail` from the plan, `VIEW_DEFINITION` in the catalog. Internal views (§4):
+* **B** (done and wired): `analyze::plan` / `referenced_tables` delegate; block-planner additions
+  that need no engine change: partitioned windows, bounded recompute (top-N, windows without
+  PARTITION BY), semi/anti-join forward-key lookups (EXISTS template per alias, `AliasPlan.semi`;
+  NOT IN with its NULL branches), NULL-side lookup weakening (weak aliases filter with
+  `lookup_where` and carry no lineage), value units for PK-less anchors, BIT units,
+  DISTINCT/GROUP BY unit reduction by FD closure (`reduce_unit`), leading RIGHT/NATURAL with common
+  columns/STRAIGHT, and JSON group keys (typed unit filters and JSON-aware comparison on main).
+* **C** (engine work present on main): top-level UNION ALL branch plans (one slot, N plans sharing
+  the table, `_lv_branch` in unit filters), NULL-safe lineage filters, `detail` from the plan
+  (`union all: <branch modes>`), and `VIEW_DEFINITION` reading/validation. Internal views (§4) are
   shelved by owner decision.
-* **D**: LATERAL, DRed for recursion. The top-N buffer, INTERSECT/EXCEPT and surrogate keys were
-  internal views: shelved with them.
+* **D**: DRed for recursion. INTERSECT/EXCEPT and surrogate keys were internal views: shelved with
+  them.
 
 ## 9. Server schema & metadata
 
@@ -350,18 +368,18 @@ should take. Risk: **W** = wrong results possible, **M** = missed incremental op
 
 | item | today | risk | decision |
 |---|---|---|---|
-| columns: type, charset/collation, octet length, INVISIBLE | `catalog.rs` (`information_schema.COLUMNS`) → exact kinds, type families, typed placeholders | — | keep |
-| PRIMARY KEY | `KEY_COLUMN_USAGE` `PRIMARY` → `TableInfo.pk` (lineage, semi→join, pull-up, unit reduction) | — | keep |
-| cascading FKs, SQL-view sources | `REFERENTIAL_CONSTRAINTS`; `VIEWS.VIEW_DEFINITION` (SQL-view sources stay Full) | — | keep; inline SQL views later (phase D) |
-| stored / loadable functions | `parse_and_plan` in [`src/engine/plan.rs`](../src/engine/plan.rs) reads `ROUTINES`, `mysql.func` and rejects the view | — | keep (their reads are invisible) |
-| output names and types | `mv::probe` creates a temporary VIEW of the planned SELECT and reads its `COLUMNS` | M | probe names come from the *rewritten* SELECT (our `names.rs` prediction); see canonical form |
-| UNIQUE keys other than the PK | **loaded** (`TableInfo.unique_keys`: `STATISTICS NON_UNIQUE = 0`, whole columns only, every column NOT NULL; `TableInfo::keys()` / `row_key()`) and used as row keys: unit of a PK-less anchor, lineage of a PK-less lookup alias, FD closure in `reduce_unit` (DISTINCT / GROUP BY reduction), the parent key a cascading FK may reference | — | done: the block planner, and in `normalize.rs` semi→join, pull-up, scalar subquery→LEFT JOIN and the NULL-side merge guard take any whole key (the PK or a UNIQUE NOT NULL key). The one place that deliberately does **not** is the `GROUP BY` functional-dependency merge (`normalize.rs`'s `determined_outputs`, behind `Scoping::functional_dependency_on_pk`, §2): it reads `TableInfo::pk` and nothing else, because that is as far as the PostgreSQL server's own `GROUP BY` rule reaches — measured on pg17–pg19, a `UNIQUE NOT NULL` key beside the PK, a nullable `UNIQUE`, half a composite key, a plain non-key column and another table's key in a join all answer `42803` there — so trusting `unique_keys` at that seam would plan a `GROUP BY` the server refuses (an item without a primary key, and an internal view's synthesized key, determine nothing). The MySQL family answers the flag off: its `ONLY_FULL_GROUP_BY` does know the rule, but no MySQL plan has ever assumed it and turning it on there shifts MySQL plans, so that is a plan-shift-guarded decision of its own |
+| columns: type, charset/collation, octet length, INVISIBLE | family catalog (`catalog.rs` / `information_schema.COLUMNS` on MySQL, `pgsrc/catalog.rs` / `pg_catalog` on PostgreSQL) → exact kinds, type families, typed placeholders | — | keep |
+| PRIMARY KEY | family key catalog (`KEY_COLUMN_USAGE` on MySQL, `pg_index` / `pg_constraint` on PostgreSQL) → `TableInfo.pk` (lineage, semi→join, pull-up, unit reduction) | — | keep |
+| cascading FKs, SQL-view sources | `REFERENTIAL_CONSTRAINTS` / `pg_constraint`; `VIEWS.VIEW_DEFINITION` / `pg_get_viewdef` (SQL-view sources stay Full) | — | keep; SQL-view sources stay Full and watch their expanded base tables |
+| stored / loadable functions | `parse_and_plan` in [`src/engine/plan.rs`](../src/engine/plan.rs) reads `information_schema.ROUTINES` and rejects a stored function; the per-family allow-list keeps an unknown UDF Full | — | keep (their reads are invisible) |
+| output names and types | MySQL `mv::probe` creates temporary VIEWs of the planned SELECT and reads `COLUMNS`; PostgreSQL reads `pg_catalog` and uses the same `layout_from`; UNION ALL probes the whole union and its generated branch SELECTs | M | ordinary MySQL probe names come from the *rewritten* SELECT (our `names.rs` prediction); UNION ALL visible names/types come from the whole-union probe, with branch names taken from the first branch; see canonical form |
+| UNIQUE keys other than the PK | **loaded** (`TableInfo.unique_keys`: family key catalogs (`STATISTICS NON_UNIQUE = 0` on MySQL, `pg_index` / `pg_constraint` on PostgreSQL), whole columns only, every column NOT NULL; `TableInfo::keys()` / `row_key()`) and used as row keys: unit of a PK-less anchor, lineage of a PK-less lookup alias, FD closure in `reduce_unit` (DISTINCT / GROUP BY reduction), the parent key a cascading FK may reference | — | done: the block planner, and in `normalize.rs` semi→join, pull-up, scalar subquery→LEFT JOIN and the NULL-side merge guard take any whole key (the PK or a UNIQUE NOT NULL key). The one place that deliberately does **not** is the `GROUP BY` functional-dependency merge (`normalize.rs`'s `determined_outputs`, behind `Scoping::functional_dependency_on_pk`, §2): it reads `TableInfo::pk` and nothing else, because that is as far as the PostgreSQL server's own `GROUP BY` rule reaches — measured on pg17–pg19, a `UNIQUE NOT NULL` key beside the PK, a nullable `UNIQUE`, half a composite key, a plain non-key column and another table's key in a join all answer `42803` there — so trusting `unique_keys` at that seam would plan a `GROUP BY` the server refuses (an item without a primary key, and an internal view's synthesized key, determine nothing). The MySQL family answers the flag off: its `ONLY_FULL_GROUP_BY` does know the rule, but no MySQL plan has ever assumed it and turning it on there shifts MySQL plans, so that is a plan-shift-guarded decision of its own |
 | NOT NULL | **loaded** (`Column.nullable`), used for the UNIQUE-key rule above | — | done: `x NOT IN (SELECT k …)` with x a NOT NULL column of a table not on the NULL side of a LEFT JOIN and k a NOT NULL column of the subquery is `NOT EXISTS (… AND k = x)` (no all-units trace for NULL keys, direct units where k = x is the unit) |
 | generated columns | **loaded** (`Column.generated { expr, stored, deps }`, base columns parsed from `GENERATION_EXPRESSION`; unparsable → all columns). The block planner **inlines every reference to a VIRTUAL column as its expression** over the alias-qualified base columns (`analyze::virtual_expansion`; a bare projection item keeps the column's name), so no plan ever reads a VIRTUAL value from a row image: measured on MariaDB 13.0 / 13.2, a unit lookup over `GROUP BY g` with `g` VIRTUAL took the image's value and missed the group (MySQL 8.4 / 26.7, Percona and MariaDB 10.11 happened to pass). The expression is **converted to the declared type as the server reads the column** (B1; `virtual_conversion`, measured on all eight servers): integers clipped *before* the CAST (F1, F2): `CAST(LEAST(GREATEST(CAST(e AS DECIMAL(65,0)), min), max) AS SIGNED)` for an exact number or a string (half away from zero like the column; `CAST(… AS SIGNED)` alone would wrap an unsigned value >= 2^63), `CAST(LEAST(GREATEST(e, min), max) AS SIGNED)` for a DOUBLE (half to even like the column; MySQL raises ERROR 1690 for an out-of-range function result inside a CAST), `CAST(e AS DECIMAL(p,s))`, `CAST(e AS DOUBLE)`, DATE from a DATETIME `CAST(CAST(e AS DATETIME) AS DATE)` (MySQL rounds, MariaDB truncates, both like the column), `CAST(e AS DATETIME(n))` / `TIME(n)`, strings `LEFT(CONVERT(e USING cs), n) COLLATE co` (CHAR trims trailing spaces); the kind of `e` is inferred from its columns, literals and operators. Nested VIRTUAL columns expand through their own conversion, everywhere identically (MySQL's ONLY_FULL_GROUP_BY compares the texts), before window partitions and units are derived, and inside semi-join subqueries (B2). Each column's inlined form is measured before it is built (memoized per column) and refused past 256 base-column references (nested columns are copied per reference: fan-out^depth, F4): ``VIRTUAL generated column `vg`.`h6` expands to 262144 base-column references (budget 256): …``. No exact form (FLOAT, BIGINT UNSIGNED from a DOUBLE, a number into a string, DATE from a string, TEXT / TINYTEXT, ENUM, SET, BIT, YEAR, TIMESTAMP, JSON, binary types, an expression of unknown kind, or a string column next to an explicit `COLLATE`) is Full naming the column and its type. MySQL / Percona print `GENERATION_EXPRESSION` string-escaped (`_utf8mb4\'$.a\'`): unescaped before parsing (B3). An unreadable expression is Full with ``VIRTUAL generated column `t`.`g` with an expression the parser cannot read: …``. A referenced STORED column also marks its base columns referenced | — | done |
-| canonical definition (probe `VIEW_DEFINITION`) | analyzer side done: `analyzer::validate(def, canonical, schema, tables)` checks the base tables and the column count against the server's canonical text (unreadable printing: not checked); engine A calls it after `mv::probe` (wiring after PR #1) | **W** (resolution bugs undetected) | **validator, not input**: read it after the probe of the statement as written, parse it, and compare base tables, referenced columns per table and output names with the analyzer's resolution; a mismatch fails the definition with an error naming the difference. Not the input: its printing differs per flavor and version (`count(0)`, charset introducers, `(not(exists(…)))`, comments kept by 8.4), and Full plans, names and errors must stay the user's text |
-| session sql_mode | `mv::init_session` keeps the server's mode minus strict / zero-date flags; the parser assumes the default mode | **W** | `ANSI_QUOTES` (`"x"` is a column to the server, a string to us: its changes are never traced), `PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`, `NO_BACKSLASH_ESCAPES` (tokens), MariaDB `ORACLE`/`MSSQL`/… change the parse. Recommended: strip these flags in `init_session` like the strict ones (server and parser then agree by construction; documented in docs/views.md); otherwise read `@@SESSION.sql_mode` when planning and fail the definition naming the flag. `IGNORE_SPACE`, `ONLY_FULL_GROUP_BY`, `REAL_AS_FLOAT` do not change our parse. Already in the default mode sqlparser 0.63 parses `||` as concatenation (at multiplication precedence) where the servers read OR: refuse `||` with an error asking for `OR` / `CONCAT()` |
+| canonical definition (probe `VIEW_DEFINITION`) | analyzer side done: `analyzer::validate(def, canonical, schema, tables)` checks the base tables and the column count against the server's canonical text (unreadable printing: not checked); the engine calls `check_reading` after probing (`src/engine/build.rs`) | **W** (resolution bugs undetected) | **validator, not input**: read it after the probe of the statement as written, parse it, and compare base tables, referenced columns per table and output names with the analyzer's resolution; a mismatch fails the definition with an error naming the difference. Not the input: its printing differs per flavor and version (`count(0)`, charset introducers, `(not(exists(…)))`, comments kept by 8.4), and Full plans, names and errors must stay the user's text |
+| session sql_mode (MySQL family) | `mv::init_session` keeps the server's mode minus strict / zero-date flags; the parser assumes the default mode | **W** | `ANSI_QUOTES` (`"x"` is a column to the server, a string to us: its changes are never traced), `PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`, `NO_BACKSLASH_ESCAPES` (tokens), MariaDB `ORACLE`/`MSSQL`/… change the parse. `IGNORE_SPACE`, `ONLY_FULL_GROUP_BY`, `REAL_AS_FLOAT` do not change our parse. The parser refuses `||`: write `OR` or `CONCAT()` |
 | `lower_case_table_names` | **read at connect** (`source::ServerInfo::lower_case_table_names`, the `server_info` probe) and combined with the flavor's `SourceCaps::cte_names_fold_case` into `dialect::NameCase`, which the engine sets on every parsed definition (`ParsedDef::names`). CTE and alias lookups follow it: CTE names (`analyzer::scope::Scope::lookup`), qualifier -> alias in the analyzer's `Resolver`, alias renames (`normalize::rename_refs`), the block planner's `analyze::expr::Scope::resolve`, wildcard counts, and the read check (`analyzer::validate`, which compares only the CTE bodies each text reads: MySQL drops an unreferenced CTE from `VIEW_DEFINITION`, MariaDB keeps it). Base-table names are matched as written: base-table resolution uses `object_table_ref` followed by an exact `HashMap::get` (`src/analyzer/build.rs`), and `src/analyzer/ast.rs` keeps the written identifier; the `lower_case_table_names=1/2` schema/table canonicalization is not implemented. Measured with lctn=0: MySQL 8.4 / MariaDB 10.11 keep aliases `O` / `o` apart; MySQL 8.4 / 9.7 read `orders` in `WITH Orders AS (…) SELECT id FROM orders` as the base table, MariaDB 10.6 / 10.11 / 11.4 as the CTE (#979, #980). Columns stay case-insensitive. Fresh aliases the analyzer invents still avoid case-insensitive collisions (safe on every rule) | — (lctn 0) / **W** for table-name canonicalization under 1/2 | 1/2: canonicalize schema/table names to the stored `TABLE_NAME` (else binlog events for `orders` never match a definition writing `Orders`) is still open; it needs a test server with `lower_case_table_names = 1` (the matrix runs 0) |
-| flavor-specific functions | one `MySqlDialect`, one non-deterministic list | **W** | add `NEXTVAL`/`LASTVAL`/`SETVAL`/`NEXT VALUE FOR` (MariaDB sequences), `LOAD_FILE`, `GET_LOCK`/`RELEASE_LOCK`/`IS_FREE_LOCK`/`IS_USED_LOCK` to the non-deterministic set; reject sequences as sources. MariaDB JSON is LONGTEXT (text units, correct) |
+| flavor-specific functions | per-family `NONDETERMINISTIC` and `DETERMINISTIC` tables; PostgreSQL measured overload volatility through `pg_types` | **W** for an unknown name or mixed-volatility overload | unknown names are Full (`unknown function`), never accepted by absence; add missing built-ins conservatively. MariaDB JSON is LONGTEXT (text units, correct) |
 | session variables (`group_concat_max_len`, `div_precision_increment`, `time_zone`, `lc_time_names`, `default_week_format`) | the service's session values | — | they change values, not traces; MV and oracle agree when sessions agree; document |
 | CHECK constraints, other FDs | not loaded | M | skip |
 
@@ -380,16 +398,19 @@ the viewplan executor ([views.md](views.md#access-plan)). The `building` line ke
 | type | fields | source in `ViewPlan` |
 |---|---|---|
 | `AccessPlan` | `view`, `hash`, `id`, `route`, `occurrences`, `cascades`, `fingerprint` | `(schema, name)`, `hash`; `fingerprint` = `definition_hash` of the EXPLAIN text without its header (16 hex) |
-| `TargetId` / `IdPart` | `parts`, `unique`; `expr`, `output` | `unit_exprs` / `unit_in_projection` (`None` = the hidden column `_lv_u<i>`), `unit_unique` |
+| `TargetId` / `IdPart` | `parts`, `unique`; `expr`, `output` | `unit_exprs` / `unit_in_projection` (`None` = the hidden unit column, `_lv_u<i>` ordinarily or the branch-scoped name for UNION ALL), `unit_unique` |
 | `Route` | `Dedup`, `ViewPlan { reason }`, `Recompute`, `Full { reason }` | static, by traceability (rule below) |
-| `Occurrence` | `table`, `alias`, `read_columns`, `filters`, `path` | per `aliases[i]` (Spj/Grouped/Global, same index) or per `tables[i]` (Full): `AliasPlan.table`/`.name`, `.referenced` (`None` = any column), `filters_of(i)` (integers, NULL never passes) |
-| `Path` | `Direct { cols }`, `Partial { set, positions, cols }`, `Lineage { cols }`, `Hop(Hop)`, `Untraced { reason }`, `Whole` | `direct_unit`; `partial_of(i)` + `partial.sets[set]`; then the hop (below): the id through the occurrence's link tables, for a lookup / lineage alias joined to the id's aliases by equalities; `lineage_of(i)` (the materialized key columns, kept when the hop is refused); else untraced; `Whole` for the `Recompute`/`Full` routes |
-| `Hop` | `link_cols`, `partner`, `positions`, `aliases`, `select` | the occurrence's columns on the chain's edges; the matching chain columns as `alias`.`col`; the id positions the chain reaches; the chain's aliases (without the occurrence); the parameterized SELECT mapping the partner values to the id values — the key filter on the partners is appended by the executor |
+| `Occurrence` | `table`, `alias`, `read_columns`, `filters`, `path` | per `aliases[i]` (Spj/Grouped/Global, same index) or per `tables[i]` (Full): `AliasPlan.table`/`.name`, `.referenced` (`None` = any column), `filters_of(i)` (integers, NULL never passes). A UNION occurrence is prefixed `b<branch>:` |
+| `Path` | `Direct { cols }`, `Partial { set, positions, cols }`, `Lineage { cols, reason }`, `Hop(Hop)`, `Untraced { reason }`, `Whole` | `direct_unit`; `partial_of(i)` + `partial.sets[set]`; then the hop (below): the id through the occurrence's link tables, for a lookup / lineage alias joined to the id's aliases by equalities; `lineage_of(i)` (the materialized key columns, kept when the hop is refused); else untraced; `Whole` for the `Recompute`/`Full` routes |
+| `Hop` | `link_cols`, `partner`, `partner_cols`, `positions`, `aliases`, `select`, `labelled`, `family` | the occurrence's columns on the chain's edges; the matching chain columns as `alias`.`col` and their `(alias, column)` ordinals; the id positions the chain reaches; the chain's aliases (without the occurrence); the parameterized SELECT mapping the partner values to the id values and its labelled form; `family` is the plan's statement family — the key filter on the partners is appended by the executor |
 | `CascadeAccess` | `parent`, `parent_cols`, `child`, `child_cols`, `on_delete`, `on_update`, `via`, `reach` | one per `cascades[i]`, same index |
 | `Via` | `Direct { parent_cols }`, `Traced`, `Derived { partial, presence }`, `Map { key, cols }`, `Untraced { reason }` | `unit_from_parent` / `traced` / `derived` (`pinned` → `presence` names) / `map` / else untraced (default: `` `parent` cascades into `schema`.`child` ``) |
 
 ### Route rule (static, by traceability)
 
+- A synthetic `ViewPlan.branches` (plain top-level UNION ALL) → `viewplan (branch plans)`; its
+  occurrences are branch-qualified, its branch plans carry the branch units, and there is no single
+  ordinary dedup-core route or single ordinary unit/`TargetId`.
 - `Mode::Full(reason)` → `full (reason)`; `Mode::Global` → `recompute`, every occurrence `Whole`.
 - Spj / Grouped: the first occurrence whose path is `Lineage` or `Untraced` makes the route
   ``viewplan (`alias` (`table`): <why>)`` (lineage: `lineage only: <hop refusal>` — the hop was
@@ -448,50 +469,34 @@ cascade <schema>.<parent> -> <schema>.<child> (<parent col ordinals>) on delete 
         | map key (<ordinals>) | untraced (<reason>)
 ```
 
-Column sets print 0-based ordinals in step 5; the three places the plan stores names instead
-(the materialized lineage columns, `Lineage.cols`, the hop's `partner` columns and the derived
+Column sets print 0-based ordinals in step 5; the places the plan stores names instead (the
+materialized lineage columns, `Lineage.cols`, the hop's `partner` columns and the derived
 `presence` names) print those names. Values are typed integer literals. The `fp` hashes only
 the id, occurrence and cascade lines: it changes when any of them changes, and only then.
 
 ### Embedding
 
-An embedding program that plans its own statements through this analyzer does not wrap them in a
-synthetic `CREATE VIEW` and does not strip its own key filter before planning: the analyzer's and
-the access layer's own entry points do both.
+The public building blocks on main are the analyzer and the access projection; the access layer
+does not have a separate SQL-string wrapper, so use the planner entry points below.
 
-* `analyze::parse_select(sql, name)` (`src/analyze/parse.rs`) parses a bare SELECT as the
-  definition of a view called `name`: the same checks and the same plan as
+* `analyze::parse_select(sql, name)` / `parse_select_in` (`src/analyze/parse.rs`) parses a bare
+  SELECT as the definition of a view called `name`: the same checks and the same plan as
   `CREATE VIEW name AS <sql>`, with `hash` the definition hash of `sql` itself. A `CREATE`
   statement is refused (``expected a SELECT statement, found CREATE``), and so is anything after
   the one definition (a trailing `WITH … CHECK OPTION` and semicolon aside).
+* `analyze::plan` / `plan_block` (`src/analyze/build.rs`) plans a `ParsedDef` with a catalog
+  `tables` map containing every table returned by `ParsedDef::tables` (or `referenced_tables`).
+  `AccessPlan::of(&ViewPlan)` (`src/access.rs`) then returns the public access projection. Planner
+  failures are `Err`; an untraceable statement is a `ViewPlan` whose route is `Full { reason }`.
+* Setting `ParsedDef::id_outputs` directly chooses the target id columns in that order. A name
+  matches a `CREATE VIEW` column-list name, an output alias, or the column name of an unaliased
+  column reference, case-insensitively. Each named column must be a `GROUP BY` key of a grouped
+  SELECT, or a `PARTITION BY` key shared by every window of a windowed one; a single-row aggregate
+  has no id to name. A chosen id is the caller's: it is not reduced and is not known to be unique
+  (`TargetId::unique` stays false). `AccessPlan.id.parts[i].output` is the projection index that
+  already yields part `i` (`None` means the hidden unit column).
 * `analyze::set_reserved(names, prefixes)` (`src/analyze/vocab.rs`) registers the embedding
   program's own tables — exact names and name prefixes, compared case-insensitively — refused as
   view sources like lazyview's metadata tables (``reserved table `x` cannot be a view source``).
   It is one process-wide `OnceLock`: only the first call takes effect, and its answer says whether
   this call was that one. lazyview itself never calls it.
-* `access::plan_access(sql, id, default_schema, tables)` (`src/access.rs`) plans a bare SELECT or a
-  `CREATE VIEW` with the target id `id` — with `IdSpec::Unit` it plans what lazyview itself plans
-  for that definition — and returns `Planned { plan, access }`: the comprehensive `ViewPlan` and
-  its `AccessPlan` (`AccessPlan::of` of that same plan). `tables` must hold every table
-  `access::access_tables(sql, id, default_schema)` lists — the same list as `referenced_tables` of
-  the statement's query, keys marker removed. Every failure is an `Err`, never a panic; a statement
-  the planner cannot trace is an `Ok` whose route is `Full { reason }`, as a refused view's is.
-* `IdSpec::Unit` keeps the view's own unit. `IdSpec::Outputs { names }` (in
-  `ParsedDef::id_outputs`) makes the named output columns the target id, in that order:
-  `AccessPlan.id.parts[i].output` is the projection index that already yields part `i` (`None`: the
-  hidden column `_lv_u<i>`), and a partial or hop position indexes into `names`. A name matches a
-  `CREATE VIEW` column-list name, an output alias, or the column name of an unaliased column
-  reference, case-insensitively; no match is ``id output `x` is not an output column of the
-  SELECT``, two of them ``id output `x` names 2 output columns``. Each named column must be a
-  `GROUP BY` key of a grouped SELECT, or a `PARTITION BY` key shared by every window of a windowed
-  one (``id output `x` is not a GROUP BY or shared PARTITION BY key``), and a single-row aggregate
-  has no id to name (``a single-row aggregate has no id outputs``). A chosen id is the caller's: it
-  is not reduced and it is not known to be unique (`TargetId::unique` stays false).
-* `IdSpec::Outputs { keys_marker: Some(m) }` is for an executor that appends its own key filter:
-  the top-level `WHERE` conjunct `<expr> IN (<m>)` is removed before planning and `query_sql` is
-  re-rendered from the remaining query. `<expr>` must be a column equal to an id part on every row
-  — held by the alias's direct unit or partial columns — or the plan is refused
-  (``the keys marker filters `<expr>`, which is not an id column``; a `Full` plan, which has no id
-  columns, is not asked). A marker that is no such conjunct is ``keys marker `<m>` not found as
-  `<expr> IN (<m>)` in the WHERE``, and a statement whose body is not a plain SELECT cannot carry
-  one (``the keys marker needs a plain SELECT``).

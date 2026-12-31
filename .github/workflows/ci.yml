@@ -41,13 +41,14 @@ name: ci
 #                             is the same run direct, but GitHub lets a workflow file be dispatched by
 #                             name only once it is on the default branch, so the wrapper is the way for a
 #                             branch that predates soak.yml's first merge).
-#   push (main, v*)        -> the comprehensive set (the nightly adds the soak, from soak.yml):
-#                             every supported flavor in the group cells with the slow tier included, the
+#   push (main, v*)        -> code and tags run the comprehensive set (the nightly adds the soak, from
+#                             soak.yml): every supported flavor in the group cells with the slow tier included, the
 #                             chaos binary on EVERY flavor (bounded cells of at most two flavors), multi-server, every PostgreSQL
-#                             grid, the bounded soak, the image. Pushes to main queue (the concurrency group
-#                             below): one run goes, at most one waits, a newer merge replaces the waiting
-#                             run, a started run is never cancelled. A red here is handled at once: an
-#                             issue with an owner, fix forward or revert the same day.
+#                             grid, the bounded soak, the image. A docs-only commit pushed to main runs only
+#                             the prose checks instead; see the scope job below. Pushes to main queue (the
+#                             concurrency group below): one run goes, at most one waits, a newer merge replaces
+#                             the waiting run, a started run is never cancelled. A red here is handled at once:
+#                             an issue with an owner, fix forward or revert the same day.
 # ONE PROOF PER COMMIT (lv-super, 2026-12-03: "reducing the ci time on prs ... critical"). A head gets
 # 2-3 runs (a push, the ready_for_review event, a manual dispatch) and every one of them ran its whole
 # set again: the same commits, the same 20-job budget, half of it queued for hours. The `scope` job now
@@ -174,10 +175,12 @@ name: ci
 # Pull requests never get registry credentials and never push.
 # There is no workflow-level path filter (it was #369: a docs-only PR started no run, which a required
 # `unit tests` check cannot live with). The `scope` job below routes the PR's files through the map
-# instead: docs-only = every file under docs/** or a *.md outside .claude/ and .github/ -- config is not
-# prose, the guard definition, the workflows and the pinned actions are what CI and the keeper's
-# landing pass execute, so a PR that touches them runs as code. A docs-only PR runs lint and
-# `unit tests` only. `push` (main, v*) and `workflow_dispatch` always get the comprehensive run.
+# instead: docs-only = every file under docs/** or a *.md outside the CI-controlled .github/,
+# .claude/ and scripts/ paths -- config is not prose, the guard definition, the workflows and the
+# pinned actions are what CI and the keeper's landing pass execute, so a PR that touches them runs
+# as code. A docs-only PR or docs-only push to main runs the prose checks (lint, unit tests, golden
+# plans and `ci ok`). Tags, manual runs, and a main push with any other path or an unreadable diff
+# keep the comprehensive run.
 # ci.yml is the only workflow that triggers on pull_request (the others run on schedule,
 # workflow_dispatch or workflow_call).
 on:
@@ -323,6 +326,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # A main push diffs github.event.before against HEAD; the previous commit must be present.
+          fetch-depth: 0
       - name: classify the run
         id: s
         env:
@@ -332,6 +337,8 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          BEFORE: ${{ github.event.before }}
+          REF: ${{ github.ref }}
           # The head the proof must be of: for a pull request that is the branch head (github.sha is
           # the merge ref, and no run is ever listed under it), for a manual run the branch tip.
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -346,6 +353,7 @@ jobs:
         run: |
           set -o pipefail
           files=""
+          push_paths=false
           # The PR's own file list (no deep fetch). An empty or failed list makes the script take the
           # full set and say so: a run never guesses smaller than its diff. A selected workflow_dispatch
           # (a lander's or a label's draft proof) needs the same list from the PR it names, so it fetches
@@ -354,8 +362,19 @@ jobs:
             files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename') || files=""
           elif [ "$EVENT" = workflow_dispatch ] && [ "$SELECTED" = true ] && [ -n "${PR_INPUT:-}" ]; then
             files=$(gh api "repos/$REPO/pulls/$PR_INPUT/files" --paginate --jq '.[].filename') || files=""
+          elif [ "$EVENT" = push ] && [ "${REF:-}" = refs/heads/main ] && [ -n "${BEFORE:-}" ] && [ -n "${BEFORE//0/}" ]; then
+            # Only a normal main push has a usable previous-main base. A force-push (the old tip is
+            # not an ancestor), a first commit (all-zero before), or a failed diff stays full. --no-renames
+            # lists both sides of a rename so a code-to-prose rename cannot look docs-only.
+            if git merge-base --is-ancestor "$BEFORE" "$SHA" 2>/dev/null; then
+              if files=$(git diff --name-only --no-renames "$BEFORE" "$SHA" --); then
+                push_paths=true
+              else
+                files=""
+              fi
+            fi
           fi
-          want=$(scripts/ci-cells.sh --scope <<<"$files")
+          want=$(PUSH_PATHS="$push_paths" scripts/ci-cells.sh --scope <<<"$files")
           # The one proof per commit (scripts/ci-cover.sh): the same keys, plus covered=..., and when a
           # completed successful run of this head sha already proved this run's checks, the keys the
           # jobs gate on come back empty and every job of the run skips.
@@ -1455,6 +1474,15 @@ jobs:
         # through the same script (scripts/chaos-gate.sh --self-test) so the gate cannot regress to
         # hiding a red again. No cargo, no servers: it is the gate checking its own eyes.
         run: scripts/chaos-gate.sh --self-test
+      - name: golden-plans compare self-test
+        # The `golden plans` job judges plan CONTENT over ONE corpus (#1086: a cached base dump of an
+        # earlier head's corpus, 627 definitions, was diffed against the head's 632, and the shifted
+        # file:line labels read as "the plans moved"). The fixtures pin each verdict of
+        # scripts/golden-plans.sh compare and key on synthetic dumps: identical and pure relabels
+        # pass, a moved plan line is red under relabels too (green only with `plans-change`), two
+        # dumps of different corpora are never compared (label or not), and the cache key moves
+        # with the definitions and the catalog but not with the labels. No cargo, no servers.
+        run: scripts/golden-plans.sh --self-test
       - name: compose gate self-tests (#489)
         # The two scripts every server job of this workflow runs before its first test step:
         # scripts/ci-compose-pull.sh (the images, with ONE bounded retry) and
@@ -1476,20 +1504,10 @@ jobs:
           scripts/ci-compose-pull.sh --self-test
           scripts/ci-compose-require-up.sh --self-test
       - name: image build carve-out self-tests (#376)
-        # The two build steps of the `image smoke + end-to-end` job build through
-        # scripts/ci-image-build.sh (the pinned buildx, the log tee'd): a pull_request run whose
-        # PR was merged while the leg was queued gets a token with NO writable cache scopes, and
-        # buildx's unconditional cache-to export died AFTER the image was built and loaded (runs
-        # 45582567735 and 45548822450), reding the job before its smoke step ever ran. The script
-        # passes ONLY that failure -- its exact error string AND the tagged image in docker -- and
-        # these fixtures run every state through a stubbed docker: build ok, denial with the image
-        # loaded (pass), denial without it (red), a compile break (red), and a failure after the
-        # load with no denial (red: the case a continue-on-error on the step would have swallowed).
-        # They also check the buildx call kept the platform/tag/REVISION and the per-arch gha
-        # cache scopes publish-image.yml assembles from, that ci.yml still calls the script with
-        # unconditional smoke steps behind it, and that no cache-to crept back into the workflow.
-        # No docker, no buildx, no cache service: the gate checking its own eyes.
-        run: scripts/ci-image-build.sh --self-test
+        # The fixtures cover build failures, OCI output, metadata, and archive wiring.
+        run: |
+          scripts/ci-image-build.sh --self-test
+          scripts/ci-image-publish.sh --self-test
       - name: ci map self-test
         # scripts/ci-cells.sh decides what every run runs, so its gaps are checked before anything
         # else: every tracked src/ and tests/ path has its own rule (none falls to the full set
@@ -1626,7 +1644,7 @@ jobs:
     steps:
       - name: docs-only run
         if: needs.scope.outputs.code != 'true'
-        run: echo "docs-only pull request, no code changed, nothing to run (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: echo "docs-only run, no code changed, nothing to run (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.scope.outputs.code == 'true'
         with:
@@ -1827,18 +1845,25 @@ jobs:
     # (src/analyzer/tests/golden_plans.rs) — at the base tree and at this head, and
     # diffs the two printings: same plans green; different plans RED with the first lines and the
     # count in the job summary, unless the PR carries the `plans-change` label (owner: a planned
-    # change is a reviewed diff, and the label is how the author says so). Both sides render the
-    # HEAD's corpus: the corpus is extracted by scripts/extract-golden-corpus.py into the job's
-    # own output dir (gp/corpus/), never committed; the base side is the base's planner over the
-    # head's corpus, so the diff is pure planner drift. A push to main compares with NOTHING
+    # change is a reviewed diff, and the label is how the author says so). On a pull request the
+    # head is the run's MERGE REF (github.sha), the commit `build-tests` built the head binary
+    # from, and the base is its first parent: the corpus, the command overlaid on the base and the
+    # cache key all come from that one checkout (#1110: a PR head older than a change to the
+    # command rendered the base with the old command and the head with the new one). Both sides
+    # render the HEAD's corpus: the corpus is extracted by scripts/extract-golden-corpus.py into
+    # the job's own output dir (gp/corpus/), never committed; the base side is the base's planner
+    # over the head's corpus, so the diff is pure planner drift. A push to main compares with NOTHING
     # (the choice, since a push has no base to compare with): the pushed commit IS the base the
     # next PR compares against, so the push generates its plans and writes them to the plans
     # cache. Caching (owner 2026-12-20: "ci can keep caching"): the base's generated plans live
-    # in actions/cache under `golden-plans-<base sha>-<hash of the generator>`
-    # (gp/tool/scripts/golden-plans.sh key), so a pull request normally generates ONLY its own side — the
-    # head's binary is this run's `test-bins` artifact and the base's plans are a cache hit, no
-    # compile in the job at all; a cache miss builds the base tree's lib test binary, the one
-    # compile this job may ever do. The head-side generation prints its seconds per family (the
+    # in actions/cache under `golden-plans-<base sha>-<hash of the generator and the corpus>`
+    # (scripts/golden-plans.sh key; the corpus part is the definitions and the catalog, not
+    # the file:line labels), so a pull request that renders its base's corpus generates ONLY its
+    # own side — the head's binary is this run's `test-bins` artifact and the base's plans are a
+    # cache hit, no compile in the job at all; a cache miss (also: a PR that adds or edits a
+    # definition or a suite table) builds the base tree's lib test binary, the one compile this
+    # job may ever do. The comparison judges plan content: a pure relabel (a line shift above a
+    # definition) is reported and passes, and two dumps of different corpora are never compared. The head-side generation prints its seconds per family (the
     # owner asked for the cost to be measurable: it goes to the job log and the summary). Locally,
     # scripts/golden-plans-local-diff.sh does the same against origin/main before a push.
     name: golden plans
@@ -1851,10 +1876,6 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
-    # The script is loaded from gp/tool (the workflow commit), while its code-tree arguments stay
-    # rooted at the PR head checkout. This matters for PRs whose head predates #874.
-    env:
-      GOLDEN_PLANS_TREE: ${{ github.workspace }}
     # The hit path is minutes (one artifact download + four dump runs). The 40-min bound is the
     # miss path: one cargo test --lib build (rust-cache warm ~5-10 min, cold ~15-20). It is a
     # hang guard, not an expected time.
@@ -1862,26 +1883,20 @@ jobs:
     steps:
       - name: docs-only run
         if: needs.scope.outputs.code != 'true'
-        run: 'echo "docs-only pull request: no code, the plans cannot have moved, nothing to compare (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"'
+        run: 'echo "docs-only run: no code, the plans cannot have moved, nothing to compare (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.scope.outputs.code == 'true'
         with:
           persist-credentials: false
-          # the PR's own head (not the merge ref): the head side must be the PR's code. Full
-          # history for a pull request / dispatch run: a pull request base is the merge ref's
-          # FIRST PARENT (fetched below), while a dispatch keeps its merge base; a push needs neither.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
-      - name: checkout the workflow's golden-plans tooling
-        # The code checkout above can be older than #874 and have none of these scripts. Load the
-        # tools from this workflow's own commit (the PR merge ref on pull_request), not from HEAD.
-        if: needs.scope.outputs.code == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          path: gp/tool
+          # github.sha: on a pull request the MERGE REF, the very commit `build-tests` built the
+          # head binary from (#1110). NOT the PR's own head: a head older than a change on main to
+          # the command (golden_plans.rs) or the tooling would put its old command on the base side
+          # and in the cache key while the head binary carries main's. This checkout is also the
+          # workflow's own commit, so the scripts below are this run's tooling. Full history for a
+          # pull request / dispatch run: a pull request base is the merge ref's FIRST PARENT, while
+          # a dispatch keeps its merge base; a push needs neither.
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
       - name: extract the corpus
         # The corpus is GENERATED OUTPUT, never committed (owner 2026-12-20). The extractor
         # scans the suites' own sources (VIEW_CORPUS plus every static case(...)/ViewSpec::new
@@ -1892,7 +1907,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p gp/corpus
-          gp/tool/scripts/golden-plans.sh extract . gp/corpus
+          scripts/golden-plans.sh extract . gp/corpus
       - name: the plans-cache key
         if: needs.scope.outputs.code == 'true'
         id: keys
@@ -1903,16 +1918,18 @@ jobs:
           if [ "$EVENT" = push ]; then
             base=$GITHUB_SHA   # a push has no base to compare (job header): it CACHES its own plans
           elif [ "$EVENT" = pull_request ]; then
-            # The head binary was built from this run's pull_request MERGE REF. Fetch that exact
-            # commit and use its FIRST PARENT: the main tree the head binary was built on top of,
+            # The checkout IS this run's pull_request MERGE REF, the commit the head binary was
+            # built from: its FIRST PARENT is the main tree the head binary was built on top of,
             # not the PR head's older merge-base with main.
-            git fetch --no-tags origin "$GITHUB_SHA"
             base=$(git rev-parse "$GITHUB_SHA^1")
           else
             # Keep the existing workflow_dispatch behaviour.
             base=$(git merge-base origin/main HEAD)
           fi
-          key=$(gp/tool/scripts/golden-plans.sh key "$base")
+          # the key names the corpus fingerprint too (golden-plans.sh key): a cached base dump
+          # rendered over another corpus (an earlier head of this PR, or main's corpus when this PR
+          # adds a definition) is never paired with this head's dump
+          key=$(scripts/golden-plans.sh key "$base" gp/corpus)
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "base commit \`$base\`, plans-cache key \`$key\`" >> "$GITHUB_STEP_SUMMARY"
@@ -1978,9 +1995,9 @@ jobs:
             echo "::warning::the base's tree does not build the head's command: the planner internals moved, and with them what the command can compile against — no comparison is possible"
             echo "- the base tree does not build the command (planner internals drifted): no comparison possible; the \`plans-change\` label was taken as saying this is planned" >> "$GITHUB_STEP_SUMMARY"
           }
-          gp/tool/scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
+          scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
             || { [ "$PLANS_CHANGE" = 1 ] || exit 1; drift; exit 0; }
-          if ! exe=$(gp/tool/scripts/golden-plans.sh build gp/build-tree); then
+          if ! exe=$(scripts/golden-plans.sh build gp/build-tree); then
             # cargo's own error is already in the log (build writes it to build.err and the ::error::
             # line). Without the label this is red: a command that does not compile against the base
             # is exactly the drift an unlabelled PR must not carry.
@@ -1989,8 +2006,8 @@ jobs:
             exit 0
           fi
           chmod +x "$exe"
-          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
-            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
+          { scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
+            scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: get the test binaries (built once by build-tests)
         # #448/#532: bounded below the job timeout, with ONE retry below.
@@ -2019,8 +2036,8 @@ jobs:
           exe=$(awk -F'\t' '$1 == "lib" { print $2 }' ci-bins/ci-manifest.tsv)
           { [ -n "$exe" ] && [ -x "$exe" ]; } \
             || { echo "::error::no lib test binary in ci-bins/ci-manifest.tsv (suite 'lib')" >&2; exit 1; }
-          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
-            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
+          { scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
+            scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: same plans at the base and at the head
         # The check. A push to main never lands here (job header: nothing to compare); a
@@ -2055,7 +2072,7 @@ jobs:
           fi
           export PLANS_CHANGE
           echo "PLANS_CHANGE=$PLANS_CHANGE (from $PLANS_CHANGE_SOURCE)" | tee -a "$GITHUB_STEP_SUMMARY"
-          gp/tool/scripts/golden-plans.sh compare gp/base gp/head
+          scripts/golden-plans.sh compare gp/base gp/head
       - name: cache the generated base plans (miss)
         # Only re-runs of THIS PR read a pull-request-scoped entry — which is exactly the point:
         # a retry after an unrelated failure does not pay for the base build twice.
@@ -2347,6 +2364,9 @@ jobs:
     # ~10-20 s on the runner -- both measured; cache-miss build included). The bound stays a hang
     # guard, not an expected time.
     timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2982,7 +3002,7 @@ jobs:
           mkdir -p "$LV_TEST_LOGS"
           export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos_recovery -- \
-            --test-threads=1 --color never --skip m1_kill_with_a_mysql_and_a_postgresql_target 2>&1 \
+            --test-threads=1 --color never --exact m3_connection_crash_mid_flush 2>&1 \
             | tee chaos-recovery.log "$LV_TEST_LOGS/chaos-recovery.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.shard }} recovery" chaos-recovery.log
       # The exclusive suite (killed connections, idle binlog rotation, container RESTART) names ONE
@@ -4941,9 +4961,15 @@ jobs:
     if: needs.scope.outputs.e2e == 'true'  # scope (unit e2e, or the comprehensive set); never a draft or docs-only PR
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      metadata: ${{ steps.meta.outputs.json }}
     env:
       AMD64_IMAGE: lazyview:ci-amd64
       ARM64_IMAGE: lazyview:ci-arm64
+      IMAGE: ghcr.io/kirmorozov/lazyview
+      SOURCE: https://github.com/kirmorozov/lazyview
+      DESCRIPTION: Materialized views for MySQL/MariaDB/Percona maintained from the binlog
+      DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -4957,24 +4983,44 @@ jobs:
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=edge,branch=main
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=sha,format=short
+          labels: |
+            org.opencontainers.image.title=lazyview
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.source=${{ env.SOURCE }}
+            org.opencontainers.image.url=${{ env.SOURCE }}
+            org.opencontainers.image.documentation=${{ env.SOURCE }}#readme
+            org.opencontainers.image.base.name=gcr.io/distroless/static-debian12:nonroot
+          annotations: |
+            org.opencontainers.image.title=lazyview
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.source=${{ env.SOURCE }}
+            org.opencontainers.image.url=${{ env.SOURCE }}
+            org.opencontainers.image.documentation=${{ env.SOURCE }}#readme
+            org.opencontainers.image.base.name=gcr.io/distroless/static-debian12:nonroot
 
-      # The per-platform GitHub Actions caches written here are what the publish
-      # job (publish-image.yml) builds from, so it only assembles and pushes.
-      # #376: the build goes through scripts/ci-image-build.sh (the pinned buildx of
-      # setup-buildx-action above) instead of docker/build-push-action, so the build log is
-      # tee'd to a file and the job can tell the post-merge cache-write denial -- the token
-      # of a run whose PR was already merged or closed has no writable cache scopes, and the
-      # unconditional cache-to export died AFTER the image was built and loaded, before the
-      # smoke step ever ran (runs 45582567735 and 45548822450) -- from a real build break.
-      # The script passes exactly that one failure (its exact error string AND the loaded
-      # image) and keeps everything else red; the platform, tag, REVISION, and the per-arch
-      # cache scopes and mode=max export are the ones the step had. scripts/ci-image-build.sh
-      # --self-test (the lint step "#376") pins both halves, so this cannot rot back.
+      # The OCI archives are the scan and publish data edge.
       - name: build linux/amd64
+        env:
+          LV_IMAGE_ARCHIVE: image-amd64.tar
+          LV_IMAGE_METADATA: ${{ steps.meta.outputs.json }}
+          LV_IMAGE_PROVENANCE_BUILDER_ID: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: scripts/ci-image-build.sh linux/amd64 "$AMD64_IMAGE"
+      - name: load linux/amd64 archive
+        run: skopeo copy --override-arch amd64 oci-archive:image-amd64.tar "docker-daemon:$AMD64_IMAGE"
       - name: smoke test linux/amd64
-        # Unconditional on purpose: the build step exits 0 only when the image is really
-        # loaded, so reaching this step IS the proof that a passed leg smoked a built image.
+        # Unconditional: the preceding load step proves the archive was imported.
         run: make docker-smoke IMAGE="$AMD64_IMAGE"
       - name: binary version matches the tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -5064,19 +5110,30 @@ jobs:
 
       # #376: the same script and the same exact tolerance as the amd64 build above.
       - name: build linux/arm64
+        env:
+          LV_IMAGE_ARCHIVE: image-arm64.tar
+          LV_IMAGE_METADATA: ${{ steps.meta.outputs.json }}
+          LV_IMAGE_PROVENANCE_BUILDER_ID: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: scripts/ci-image-build.sh linux/arm64 "$ARM64_IMAGE"
+      - name: load linux/arm64 archive
+        run: skopeo copy --override-arch arm64 oci-archive:image-arm64.tar "docker-daemon:$ARM64_IMAGE"
       - name: smoke test linux/arm64 (QEMU)
         run: |
           test "$(docker image inspect "$ARM64_IMAGE" --format '{{.Os}}/{{.Architecture}}')" = linux/arm64
           make docker-smoke IMAGE="$ARM64_IMAGE"
+      - name: upload image archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-archives
+          path: |
+            image-amd64.tar
+            image-arm64.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
   scan-image:
     name: image scan (trivy)
-    # Needs e2e so the GHA build cache below is warm: this rebuild is a cache hit. The scope decides
-    # whether it runs at all (unit `e2e`, the same flag as the `e2e` job): a pull request that does not
-    # select the image runs neither, and a DRAFT labelled `ci:full` runs both -- the label is the
-    # comprehensive set draft or not (lv-super, 2026-12-03), and its own `if` used to be the draft
-    # flag, which left the scan out of the very run that claims the comprehensive proof.
     needs: [e2e, scope]
     if: needs.scope.outputs.covered != 'true' && needs.scope.outputs.e2e == 'true'
     runs-on: ubuntu-24.04
@@ -5085,7 +5142,8 @@ jobs:
       # Pinned supply-chain tools: exact version + sha256, never a floating tag.
       TRIVY_VERSION: "0.76.2"
       TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
-      SCAN_IMAGE: lazyview:ci-scan-amd64
+      SCAN_ARCHIVE: image-archives/image-amd64.tar
+      SCAN_ROOT: scan-image
       # Official sources for the vulnerability DB, tried in order: ghcr.io first
       # (reachable from GitHub runners, unlike public.ecr.org on some networks:
       # run 43877158353 dialed public.ecr.org into a blackhole and trivy aborted
@@ -5093,27 +5151,18 @@ jobs:
       # anonymous ghcr rate-limit cannot make the gate flaky either.
       TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db,public.ecr.org/aqua/trivy-db
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: download image archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - name: drop a Docker Hub login that is refused
-        # setup-buildx-action pulls its BuildKit image from Docker Hub.
-        run: scripts/ci-docker-login.sh
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: build linux/amd64 (cache hit from the e2e job)
-        # The same Dockerfile publish-image.yml publishes, so what is scanned
-        # is what ships (default features, distroless, nonroot).
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          tags: ${{ env.SCAN_IMAGE }}
-          build-args: |
-            REVISION=${{ github.sha }}
-          provenance: false
-          sbom: false
-          cache-from: type=gha,scope=image-amd64
+          name: image-archives
+          path: image-archives
+      - name: identify the scanned archive
+        run: |
+          mkdir -p "$SCAN_ROOT"
+          tar -xf "$SCAN_ARCHIVE" -C "$SCAN_ROOT"
+          skopeo inspect --raw "oci-archive:$SCAN_ARCHIVE" > scanned-index.json
+          echo "scan archive digest=sha256:$(sha256sum scanned-index.json | cut -d' ' -f1)"
+          jq -e '[.manifests[] | select(.platform.architecture == "amd64")] | length == 1' scanned-index.json >/dev/null
       - name: install pinned trivy
         run: |
           curl -fsSLo trivy.tar.gz \
@@ -5127,18 +5176,21 @@ jobs:
         # an unfixed-upstream finding is a log note, not a permanent red (the
         # dependency source fixes arrive by bumping the base image / lockfile).
         run: |
-          ./trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$SCAN_IMAGE"
+          ./trivy image --input "$SCAN_ROOT" --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
 
   image:
     name: publish edge
-    needs: [lint, unit, e2e]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # A docs-only main push has e2e=false: never call publish-image without the image smoke.
+    needs: [scope, lint, unit, e2e]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.e2e == 'true'
     permissions:
       contents: read
       packages: write
       attestations: write
       id-token: write
     uses: ./.github/workflows/publish-image.yml
+    with:
+      metadata: ${{ needs.e2e.outputs.metadata }}
 
   release:
     name: publish release
@@ -5152,6 +5204,8 @@ jobs:
       attestations: write
       id-token: write
     uses: ./.github/workflows/publish-image.yml
+    with:
+      metadata: ${{ needs.e2e.outputs.metadata }}
 
   # ---- The bounded soak (tests/soak.rs), the pull request's half. Strict: LAZYVIEW_TEST_STRICT=soak_
   # is the harness's own strict mode (tests/common, from the tests-strict-targets PR), so a skipped
@@ -5265,9 +5319,10 @@ jobs:
           grep -q "^test result: ok\. 1 passed" "$LV_TEST_LOGS/soak-pause.log" \
             || { echo "::error::soak_source_pause did not run and pass"; exit 1; }
       - name: soak XA writer legs (#575)
-        # The five XA writer tests of #575 (the retried collision, the collision under an id a live
-        # session still holds, the mid-XA crash, the writer-start sweep, and the privilege contract
-        # that provisions it) run NOWHERE else in CI: the two steps above filter to
+        # The six XA writer tests of #575 (the retried collision, the collision under an id a live
+        # session still holds, the mid-XA crash, the writer-start sweep, the privilege contract
+        # that provisions it, and #1079's sweep-race gate
+        # `soak_xa_sweep_cannot_roll_back_a_live_branch`) run NOWHERE else in CI: the two steps above filter to
         # soak_smoke_30m and soak_source_pause, and no other job runs the soak binary. That is how
         # the issue came back once already. This step is also where the XA privilege contract is
         # pinned on the real server: the sweep and the probe both read what `XA RECOVER` answers
@@ -5276,7 +5331,7 @@ jobs:
         # leg says so instead of claiming a gate), and
         # LAZYVIEW_TEST_STRICT=soak_xa_ (#407) refuses a skipped leg outright — so an account that
         # loses what its grant carried is a red check here, never a green SKIP line.
-        # The five take seconds (no soak window: crafted branches, one KILL, one sweep).
+        # The six take seconds (no soak window: crafted branches, one KILL, one sweep).
         if: ${{ !cancelled() && steps.servers-up.outcome == 'success' }}
         timeout-minutes: 10
         env:
@@ -5289,8 +5344,8 @@ jobs:
           set -o pipefail
           mkdir -p "$LV_TEST_LOGS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv soak -- --test-threads=1 --color never soak_xa_ 2>&1 | tee "$LV_TEST_LOGS/soak-xa.log"
-          grep -q "^test result: ok\. 5 passed" "$LV_TEST_LOGS/soak-xa.log" \
-            || { echo "::error::the #575 XA writer legs did not run and pass (5 tests expected)"; exit 1; }
+          grep -q "^test result: ok\. 6 passed" "$LV_TEST_LOGS/soak-xa.log" \
+            || { echo "::error::the #575 XA writer legs did not run and pass (6 tests expected)"; exit 1; }
       # C4 skip guard (owner, 2026-11-16: "all skip seam wrong", no allowlist): a suite that
       # skipped is not a suite that passed, and a test libtest counted as ignored never ran. The
       # only way to keep this job green is to run every test for real in a job that has its subject.

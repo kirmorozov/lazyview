@@ -91,6 +91,31 @@ fn adopt_same_reads(
     Ok(plan)
 }
 
+/// Whether a completed build is an explicit replacement of the old live version.
+///
+/// A source-schema reason alone is not enough: the shape checks can report an unrelated column
+/// count change, and a DDL re-plan can fall back when an in-place swap is unavailable. In that
+/// case `old` and `new` must fail [`plan_swap::same_reads`], the predicate used by the in-place
+/// path, before the schema reason makes the replacement explicit. Definition and operator
+/// requests are explicit without that comparison. Partial builds never replace the live version.
+fn explicit_replacement(
+    partial: bool,
+    reasons: RebuildReasons,
+    old: Option<&ViewPlan>,
+    new: &ViewPlan,
+) -> bool {
+    if partial {
+        return false;
+    }
+    if reasons.contains(RebuildReason::DefinitionChange)
+        || reasons.contains(RebuildReason::OperatorRequest)
+    {
+        return true;
+    }
+    reasons.contains(RebuildReason::SourceSchemaChange)
+        && old.is_some_and(|old| plan_swap::same_reads(old, new).is_err())
+}
+
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
     /// the same leadership gate as every other write (lv-super ruling 1, A-06): a replaced or
@@ -111,6 +136,27 @@ impl Engine {
     /// the unchanged live version). Each target is prepared independently by the build: one
     /// that is unreachable, or holds a table lazyview does not own, is reported back and retried
     /// later while the view is built on the others.
+    /// #1089: clears the `_lazyview_state.resume_at` record of every target of slot `idx`
+    /// ([`crate::meta::set_resume_at`]). One `UPDATE` per target, only for a definition that has a
+    /// record ([`Engine::resume_recorded`]) and only when a build of it starts. A failed write
+    /// leaves the record, which stays true of any later table of the view (a build reads the
+    /// source after the position was recorded), so it is said at DEBUG and not retried.
+    pub(super) async fn clear_resume_at(&mut self, idx: usize) {
+        let (name, targets) = (
+            self.slots[idx].name.clone(),
+            self.slots[idx].targets.clone(),
+        );
+        for t in &targets {
+            let cleared = self
+                .meta
+                .run(async |c| crate::meta::set_resume_at(c, &name, t, None).await)
+                .await;
+            if let Err(e) = cleared {
+                debug!(view = %name, target = %t, "clearing where the view's table resumes failed: {e:#}");
+            }
+        }
+    }
+
     pub(super) async fn start_next(
         &mut self,
         idx: usize,
@@ -125,7 +171,17 @@ impl Engine {
         if self.panic_halted(idx) {
             return;
         }
+        // #1089: the table a recorded resume position describes is being replaced; the record goes
+        // with it (a table built from now on holds everything before it anyway: its read is later).
+        if self.resume_recorded.remove(&self.slots[idx].def_id) {
+            self.clear_resume_at(idx).await;
+        }
         let replacing = matches!(kind, BuildKind::Replace);
+        let build_kind = match &kind {
+            BuildKind::Replace => "replace",
+            BuildKind::Rejoin => "rejoin",
+            BuildKind::LagCatchUp => "lag-catch-up",
+        };
         // Starting a replacement can abort the build already in this slot. Keep the causes owed by
         // either version alongside the new request: the new build may be the one that reports the
         // routine rebuild, and dropping the sidecar would make that rebuild invisible again. A
@@ -154,6 +210,7 @@ impl Engine {
         }
         // This build connects to its targets itself: what one answered before says nothing after it.
         self.slots[idx].asked.retain(|t, _| !targets.contains(t));
+        self.slots[idx].sync_down_due();
         let def_id = self.slots[idx].def_id;
         let hash = self.slots[idx].hash.clone();
         // #278 (E4): what the shadow table was built with, so the swap can tell whether an
@@ -362,12 +419,10 @@ impl Engine {
                 "affected ids unknown (cascading foreign key, lookup overflow or untraced change)"
             }
         };
-        // A lag catch-up adds a target to the live version: nothing is replaced and no row
-        // changed, so it is a build (`stats::built`'s `false`), not a whole refresh. Both other
-        // kinds keep main's counting exactly. Only Replace has typed dirty-buffer causes; a
-        // rejoin is not being mislabeled with an unrelated incremental rebuild reason.
-        let replaces_live =
-            !matches!(kind, BuildKind::LagCatchUp) && self.slots[idx].live.is_some();
+        // Only a live-version Replace is a whole-view refresh. LagCatchUp and Rejoin build onto
+        // the unchanged live version (or add a target to it), so they are target-only builds and
+        // are accounted separately from a replacement of that version.
+        let replaces_live = matches!(kind, BuildKind::Replace) && self.slots[idx].live.is_some();
         let counted_reasons = if replacing {
             reasons
         } else {
@@ -394,6 +449,8 @@ impl Engine {
             done: None,
             partial,
             catch_up: matches!(kind, BuildKind::LagCatchUp),
+            build_reasons: reasons,
+            build_kind,
             hash,
             decl_hash,
             refused: Vec::new(),
@@ -1708,6 +1765,29 @@ impl Engine {
             .cloned()
             .collect();
         let mut back = ViewDirty::for_aliases(n.plan.aliases.len());
+        // R1(d): `SourceSchemaChange` alone is not proof that the reads changed. On this head
+        // `git grep` finds exactly three constructor call sites:
+        // - `src/engine/plan.rs:742`: `check_shapes` schedules it when a routed plan's expected
+        //   column count differs from the current catalog count;
+        // - `src/engine/stream.rs:2230`: the core shape check schedules it when the wanted count
+        //   differs from the current catalog count;
+        // - `src/engine/routes.rs:789`: a freezing DDL re-plan schedules it when `swap_in_place`
+        //   did not succeed. The successful same-reads arm at routes.rs:778-781 pushes the id to
+        //   `swapped` and continues before this constructor.
+        // The first two compare counts, and the third can also fall back when an in-place swap is
+        // unavailable; none proves a read change by itself. `explicit_replacement` therefore
+        // compares the old live plan with the new one using the same `plan_swap::same_reads`
+        // predicate as `swap_in_place`: only its error makes a schema-only replacement explicit.
+        // An added unrelated column/index, or a fallback re-plan with identical reads, uses
+        // `pay_whole_view`, not `pay_replaced_whole_view`. DefinitionChange and OperatorRequest
+        // remain explicit on their own. This comparison is once per non-partial schema build,
+        // never per row or per event.
+        let explicit_replace = explicit_replacement(
+            n.partial,
+            n.build_reasons,
+            self.slots[i].live.as_ref().map(|l| l.plan.as_ref()),
+            n.plan.as_ref(),
+        );
         for t in &swapped {
             // Its new table is in place, so the target answers: the flush may write to it again.
             if let Some(sup) = &self.sup {
@@ -1727,21 +1807,49 @@ impl Engine {
             // The table this target holds now was built for it, so what the previous one owed says
             // nothing about it: the record is the next pass's to write, from this table.
             self.set_decl_owed(i, t, &[]).await;
-            self.slots[i].down.remove(t);
             // A target the build swapped in holds the WHOLE view as of the build's read position,
             // which is what pays the `all` debt of [`Self::lag_build`]'s entry — the only way that
             // debt is ever paid (guard R1). The accounting is `lag_end`'s, not a delete: what the
             // flushes fed to the entry while the build ran is not lost ([`Lag::pay_whole_view`]).
-            let (paid, was_down) = self.slots[i]
+            let (paid, was_down, unknown, was_unknown) = self.slots[i]
                 .live
                 .as_mut()
                 .filter(|l| l.name == n.name)
                 .and_then(|l| l.lag.get_mut(t))
-                .map(|g| (g.pay_whole_view(&n.plan.mode), g.down))
-                .unwrap_or((None, false));
-            if let Some(handed) = paid {
+                .map(|g| {
+                    let was_unknown = g.unknown;
+                    let paid = if explicit_replace {
+                        g.pay_replaced_whole_view(&n.plan.mode)
+                    } else {
+                        g.pay_whole_view(&n.plan.mode)
+                    };
+                    (paid, g.down, g.unknown, was_unknown)
+                })
+                .unwrap_or((None, false, false, false));
+            if !unknown {
+                // Preserve the existing readmission accounting for a known, still-owed unit set.
+                // Only an unknown whole-view handback keeps the Down entry until the operator path.
+                self.slots[i].down.remove(t);
+            }
+            if unknown {
+                let msg = "the whole-view change during the lag catch-up is not enumerable; the target stays in error until a definition/schema change or UPDATE _lazyview SET rebuild = rebuild + 1";
+                if !was_unknown {
+                    error!(view = %n.name, target = %t, "{msg}");
+                }
+                self.set_state(
+                    &n.name,
+                    t,
+                    def_id,
+                    &n.hash,
+                    Some(&n.plan),
+                    "error",
+                    Some(msg),
+                )
+                .await;
+            } else if let Some(handed) = paid {
                 back.merge(handed);
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
+                self.slots[i].down.remove(t);
                 // The counter before the line (#437's rule): `target caught up` is the witness a
                 // scenario waits for and then reads `target_catchups` beside, and a reader who
                 // goes to `/metrics` after the line must find the number already moved.
@@ -1853,9 +1961,9 @@ impl Engine {
             }
         }
         if was_live_same_plan && !n.partial {
-            debug!(view = %n.name, "rebuilt");
+            info!(view = %n.name, build_kind = %n.build_kind, "rebuilt");
         } else {
-            info!(view = %n.name, targets = %swapped.join(","), "live");
+            info!(view = %n.name, targets = %swapped.join(","), build_kind = %n.build_kind, "live");
         }
         // Changes that arrived after the buffered ones were applied (swap retries).
         let mut live_dirty = ViewDirty {
@@ -1883,7 +1991,10 @@ impl Engine {
         // from here on, for all its targets. The build's read shows every change before `started`, so
         // that is the position to hold until the round that writes these has written them. A build of a
         // whole new version takes the entries with it ([`still_owed`]).
-        if n.partial && !back.is_empty() {
+        if !back.is_empty() {
+            // Posted changes belong to the new live buffer for both a partial catch-up and an
+            // explicit replacement. In particular, an unknown whole-view ask is not dropped when
+            // the replacement consumes the old Lag entry.
             live_dirty.merge(back);
             lower_since(&mut since, Some(n.started.clone()));
         }
@@ -1918,7 +2029,10 @@ impl Engine {
             None => {
                 let empty = live_dirty.is_empty();
                 let s = &mut self.slots[i];
-                let old = s.live.take().map(|l| l.lag).unwrap_or_default();
+                let old = s.live.take();
+                // #1089: a version still waiting for its resume position leaves with this swap.
+                let waited = old.as_ref().is_some_and(|l| l.resume_at.is_some());
+                let old = old.map(|l| l.lag).unwrap_or_default();
                 let lag = still_owed(old, &swapped, &s.targets);
                 let table_from = table_from_build(&n.started, n.catalog_head.as_ref());
                 self.slots[i].live = Some(Version {
@@ -1938,9 +2052,15 @@ impl Engine {
                     catalog_head: n.catalog_head,
                     table_heads: HashMap::new(),
                     table_from,
+                    resume_at: None,
                 });
+                if waited {
+                    self.reset_resume_wait();
+                }
             }
         }
+        // The `down` and lag entries the catch-up above settled, and the version swapped in.
+        self.slots[i].sync_down_due();
         self.slots[i].stats.carried(carried.0, carried.1);
         // #278: the layout the build started with knew the records of that moment only.
         self.slots[i].sync_declared_keys();
@@ -2129,6 +2249,7 @@ impl Engine {
                     .expect("the entry was here")
                     .lag
                     .insert(t.to_string(), entry);
+                self.slots[i].sync_down_due();
                 return;
             }
             self.slots[i]
@@ -2170,6 +2291,7 @@ impl Engine {
         let bound = self.cfg.target_timeout;
         let (def_id, target) = (self.slots[i].def_id, t.to_string());
         self.slots[i].asked.insert(target.clone(), None);
+        self.slots[i].sync_down_due();
         tokio::spawn(async move {
             // A panic is an answer too: nothing else would ever free the target to be asked again.
             let dial = AssertUnwindSafe(dial_target(&target, &opts, kind, None, &metrics));
@@ -2208,6 +2330,7 @@ impl Engine {
             }
             _ => true,
         });
+        s.sync_down_due();
         let Some((plan, name)) = s.live.as_ref().map(|l| (l.plan.clone(), l.name.clone())) else {
             return;
         };
@@ -2221,7 +2344,9 @@ impl Engine {
         if self.replan.contains_key(&self.slots[i].def_id) {
             return;
         }
-        let Some((kind, targets)) = next_answered(&mut self.slots[i]) else {
+        let answered = next_answered(&mut self.slots[i]);
+        self.slots[i].sync_down_due();
+        let Some((kind, targets)) = answered else {
             return;
         };
         if matches!(kind, BuildKind::LagCatchUp) {
@@ -2306,8 +2431,8 @@ fn still_owed(
     swapped: &[String],
     targets: &[String],
 ) -> BTreeMap<String, Lag> {
-    lag.retain(|t, _| !swapped.contains(t) && targets.contains(t));
-    for g in lag.values_mut().filter(|g| !g.shed) {
+    lag.retain(|t, g| (g.unknown || !swapped.contains(t)) && targets.contains(t));
+    for g in lag.values_mut().filter(|g| !g.shed && !g.unknown) {
         g.owe_whole_view();
     }
     lag
@@ -2319,9 +2444,19 @@ fn still_owed(
 fn whole_view_owed(s: &Slot, t: &str) -> Option<BuildKind> {
     let l = s.live.as_ref()?;
     match l.lag.get(t) {
+        // An unknown incremental handback waits for a real definition/schema change or an
+        // operator rebuild. It is not permission for another automatic catch-up or Rejoin.
+        Some(g) if g.unknown => None,
         Some(g) => (g.all && !g.shed).then_some(BuildKind::LagCatchUp),
         None => {
-            let never_built = s.down.contains_key(t) || !l.targets.iter().any(|x| x == t);
+            // `Down` alone does not make a target never built. A previously maintained
+            // incremental target has to recover from its Lag/live buffer; only a genuinely new
+            // target (or the existing Full/Global down path) may be rejoined as a whole build.
+            let maintained_down = s
+                .down
+                .get(t)
+                .is_some_and(|d| d.maintained && l.plan.is_incremental());
+            let never_built = !l.targets.iter().any(|x| x == t) && !maintained_down;
             (never_built && s.targets.iter().any(|x| x == t)).then_some(BuildKind::Rejoin)
         }
     }
@@ -3285,6 +3420,9 @@ pub(super) async fn build_task(
                 // declares, and what the record says it built (#624: the record alone lags a pass
                 // that has built a declared index and not been folded yet, and the declared index
                 // was carried as the operator's).
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: a build (`build_task`), once.
                 let owned = target::decls::owned_names(
                     &name,
                     &spec.decls,
@@ -3338,6 +3476,9 @@ pub(super) async fn build_task(
                     );
                     carry_all.push((spec.target.clone(), carry.clone()));
                 }
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: a build (`build_task`), once.
                 let declared = target::decls::apply_shadow(
                     c,
                     srv,
@@ -3550,13 +3691,77 @@ pub(super) mod tests {
         }
     }
 
+    /// The integration regression `reg_source_ddl_with_same_reads_needs_no_rebuild`
+    /// (`tests/regressions/availability.rs:713`) covers added indexes/columns and asserts zero
+    /// rebuilds at lines 823-827. This unit test covers the other route: a fallback re-plan can
+    /// still carry `SourceSchemaChange`, so the explicit decision itself must use `same_reads`.
+    #[test]
+    fn source_schema_replacement_requires_changed_reads() {
+        fn planned(edit: impl Fn(&mut crate::catalog::TableInfo)) -> ViewPlan {
+            let mut catalog = crate::catalog::test_catalog::linked_catalog();
+            let key = ("db".to_string(), "items".to_string());
+            let mut items = (*catalog[&key]).clone();
+            edit(&mut items);
+            catalog.insert(key, Arc::new(items));
+            let def = crate::analyze::parse_definition(
+                "CREATE VIEW v AS SELECT i.id, i.kind_id FROM items i",
+            )
+            .unwrap();
+            crate::analyze::plan_block(&def, "db", &catalog).unwrap()
+        }
+
+        let old = planned(|_| {});
+        let same = planned(|t| {
+            t.columns
+                .push(crate::catalog::Column::simple("unrelated", "int"));
+        });
+        let changed = planned(|t| {
+            t.columns[1] = crate::catalog::Column::simple("kind_id", "bigint");
+        });
+        let reasons = RebuildReasons::one(RebuildReason::SourceSchemaChange);
+        assert!(
+            plan_swap::same_reads(&old, &same).is_ok(),
+            "an unread added column must remain a same-reads DDL"
+        );
+        assert!(
+            !explicit_replacement(false, reasons, Some(&old), &same),
+            "a same-reads schema re-plan must not consume unknown lag debt"
+        );
+        assert!(
+            plan_swap::same_reads(&old, &changed).is_err(),
+            "a retyped read column must change the reads"
+        );
+        assert!(
+            explicit_replacement(false, reasons, Some(&old), &changed),
+            "a read-changing schema replacement remains explicit"
+        );
+        assert!(explicit_replacement(
+            false,
+            RebuildReasons::one(RebuildReason::DefinitionChange),
+            Some(&old),
+            &same
+        ));
+        assert!(explicit_replacement(
+            false,
+            RebuildReasons::one(RebuildReason::OperatorRequest),
+            Some(&old),
+            &same
+        ));
+        assert!(
+            !explicit_replacement(true, reasons, Some(&old), &changed),
+            "a partial build is not a replacement"
+        );
+    }
+
     /// A re-plan whose only difference is the derived proof takes the in-place swap branch, not
     /// the rebuild branch, and both the installed plan and its live layout carry the new proof.
     #[test]
     fn proof_only_replan_adopts_the_new_proof_without_rebuild() {
         let old = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
         let mut new = (*old).clone();
-        new.unique_proof = crate::analyze::QueryProof::new(vec![vec![0]]);
+        // The old plan proves `id` (R3: the key of the one table it reads); the new one differs in
+        // the proof alone.
+        new.unique_proof = crate::analyze::QueryProof::default();
         assert_ne!(old.unique_proof, new.unique_proof);
         let mut live = live(&old, false, None);
         live.layout.unique_proof = old.unique_proof.clone();
@@ -3787,6 +3992,98 @@ pub(super) mod tests {
         );
         let left: Vec<&String> = s.asked.keys().collect();
         assert_eq!(left, ["t5"], "only the connect that is out is left");
+    }
+
+    /// A down target that already had a live incremental table is not a never-built target. It
+    /// recovers through its Lag/live buffer, while a genuinely new target can still use Rejoin.
+    #[test]
+    fn a_maintained_down_target_does_not_choose_rejoin() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut l = live(&p, false, None);
+        l.targets.clear();
+        let mut s = slot(Some(l), None);
+        s.targets = vec!["t1".to_string()];
+        s.down.insert(
+            "t1".to_string(),
+            Down {
+                failures: 1,
+                retry_at: Instant::now(),
+                maintained: true,
+            },
+        );
+        assert!(whole_view_owed(&s, "t1").is_none());
+        s.down.get_mut("t1").unwrap().maintained = false;
+        assert!(matches!(whole_view_owed(&s, "t1"), Some(BuildKind::Rejoin)));
+
+        let mut g = lag(("binlog.000002", 7), true);
+        g.all = true;
+        g.unknown = true;
+        s.live.as_mut().unwrap().lag.insert("t1".to_string(), g);
+        assert!(whole_view_owed(&s, "t1").is_none());
+    }
+
+    /// An unknown lag entry survives a non-explicit replacement with its posted units and floor;
+    /// only the explicit replacement path is allowed to consume it.
+    #[test]
+    fn an_unknown_lag_survives_a_replacement() {
+        let mut g = lag(("binlog.000002", 7), true);
+        g.all = true;
+        g.posted_all = true;
+        g.unknown = true;
+        g.posted.insert_int(21);
+        let mut old = BTreeMap::new();
+        old.insert("t1".to_string(), g);
+        let owed = still_owed(old, &["t1".to_string()], &["t1".to_string()]);
+        let g = &owed["t1"];
+        assert!(g.unknown && g.all && g.posted_all);
+        assert_eq!(g.posted.len(), 1);
+        assert_eq!(g.since, pos("binlog.000002", 7));
+    }
+
+    /// #1086's chaos red (`chaos_tgt_blackhole_mid_swap_incremental`) at the decision it came from:
+    /// a rebuild's swap fails on a maintained incremental target while the live buffer is empty
+    /// (the round before the swap wrote it), the rebuilt version replaces the live one without that
+    /// target, and the target answers again. Its seed is known units, none yet, not an `unknown`
+    /// debt: the replacement turns it into the whole view it is owed (`still_owed`, #846), and its
+    /// answer builds that as a lag catch-up. An `unknown` seed was retried by neither `lag_due` nor
+    /// `whole_view_owed`, so the target kept every key handed to it and never wrote one.
+    #[test]
+    fn a_target_down_at_a_swap_with_an_empty_buffer_is_caught_up() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let at = pos("binlog.000003", 42);
+        let mut l = live(&p, false, Some(at.clone()));
+        assert!(
+            l.dirty.is_empty(),
+            "the round before the swap wrote the buffer"
+        );
+        let now = Instant::now();
+        seed_down_target(&mut l, "t1", 1, now, now, &at);
+        let g = &l.lag["t1"];
+        assert!(
+            g.down && !g.unknown && !g.all,
+            "an empty buffer owes known units, none yet: unknown={} all={}",
+            g.unknown,
+            g.all
+        );
+        // The rebuilt version swapped in on t2 only; t1 keeps the table of the version before.
+        let targets = ["t1".to_string(), "t2".to_string()];
+        let owed = still_owed(std::mem::take(&mut l.lag), &targets[1..], &targets);
+        let g = &owed["t1"];
+        assert!(
+            g.all && !g.unknown,
+            "the replaced version's target owes the whole view: unknown={} all={}",
+            g.unknown,
+            g.all
+        );
+        let mut rebuilt = live(&p, false, None);
+        rebuilt.targets = vec!["t2".to_string()];
+        rebuilt.lag = owed;
+        let mut s = slot(Some(rebuilt), None);
+        s.targets = targets.to_vec();
+        assert!(
+            matches!(whole_view_owed(&s, "t1"), Some(BuildKind::LagCatchUp)),
+            "the target's answer builds what it is owed"
+        );
     }
 
     /// A build whose task is over without its report is abandoned — but only once the report has
