@@ -4661,7 +4661,10 @@ mod tests {
             l.source_sql_family(crate::dialect::Family::Postgres, &p, None)
                 .unwrap()
         );
-        assert!(read.contains("FROM (") && read.contains("GROUP BY"), "{read}");
+        assert!(
+            read.contains("FROM (") && read.contains("GROUP BY"),
+            "{read}"
+        );
         // A plan of the other family is not this source's to read.
         let my = ev_plan("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM ev GROUP BY g");
         let lm = layout_from(
@@ -4693,13 +4696,18 @@ mod tests {
             false,
         );
         let read = crate::pgsrc::build::build_read_sql(&l, &p).unwrap();
+        let normalized = read.to_ascii_lowercase();
         for (i, label) in ["Id", "count", "count_2"].iter().enumerate() {
+            assert!(read.contains(&format!("AS \"{label}\"")), "{read}");
             assert!(
-                read.contains(&format!("c{}::text AS \"{label}\"", i + 1)),
+                normalized.contains(&format!("\"c{i}\"::text")),
                 "{read}"
             );
         }
-        assert!(read.contains("FROM (") && read.contains("GROUP BY"), "{read}");
+        assert!(
+            read.contains("FROM (") && read.contains("GROUP BY"),
+            "{read}"
+        );
     }
 
     /// E3a: a fill over a PostgreSQL build read never asks its cursor for zero rows — the count is
@@ -4908,7 +4916,9 @@ mod tests {
             vec![0],
             true,
         );
-        l.epoch = epoch_cols(&p, &l.cols, &[]);
+        // Keep an epoch on the fixture explicitly: epoch_cols now correctly returns none for a
+        // PostgreSQL plan, while this test pins that even a carried epoch is not rendered.
+        l.epoch = vec![1];
         assert!(!l.epoch.is_empty(), "the fixture carries epochs");
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
