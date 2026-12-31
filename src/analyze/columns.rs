@@ -379,8 +379,8 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
 /// so the budget also bounds the nested expansions).
 const VIRTUAL_BUDGET: usize = 256;
 
-/// Expression nodes the sizing walk visited on this thread. Tests count them: the walk stops at
-/// the budget, so a huge expression is refused after about `VIRTUAL_BUDGET` references.
+// Expression nodes the sizing walk visited on this thread. Tests count them: the walk stops at
+// the budget, so a huge expression is refused after about `VIRTUAL_BUDGET` references.
 #[cfg(test)]
 thread_local! {
     pub(crate) static SIZE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
