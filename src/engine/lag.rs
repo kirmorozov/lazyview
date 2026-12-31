@@ -2442,12 +2442,7 @@ impl Engine {
         self.lag_due_filtered(i, take, None)
     }
 
-    fn lag_due_filtered(
-        &mut self,
-        i: usize,
-        take: bool,
-        only: Option<&[String]>,
-    ) -> Vec<LagRetry> {
+    fn lag_due_filtered(&mut self, i: usize, take: bool, only: Option<&[String]>) -> Vec<LagRetry> {
         let due = self.claim_lag_due(i, take, only);
         // The entries a due behind flag seeded, and the groups `take` moved out of the map.
         self.slots[i].sync_down_due();
@@ -2456,12 +2451,7 @@ impl Engine {
 
     /// [`Self::lag_due`]'s claims, every return of it: the caller brings [`Slot::down_due`] up to
     /// date once it returns.
-    fn claim_lag_due(
-        &mut self,
-        i: usize,
-        take: bool,
-        only: Option<&[String]>,
-    ) -> Vec<LagRetry> {
+    fn claim_lag_due(&mut self, i: usize, take: bool, only: Option<&[String]>) -> Vec<LagRetry> {
         // A routine rebuild is being swapped in: its changes wait for it (see `finish_next`),
         // and with them its retries (as in `live_begin`).
         if self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {

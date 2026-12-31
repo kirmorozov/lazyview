@@ -527,8 +527,7 @@ impl Engine {
         }
         // A due seed keeps its behind flag until this round hands its keys over. Remember exactly
         // those targets so the sequential path can retry just them immediately after the hand-off.
-        let seeded: Vec<String> = self
-            .slots[i]
+        let seeded: Vec<String> = self.slots[i]
             .live
             .as_ref()
             .map(|l| {
