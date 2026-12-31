@@ -6,8 +6,8 @@
 //! operator and a test can both grep: **"promote now and this consumer continues"** — is the
 //! PostgreSQL source configured so that a failover right now loses neither a change nor a
 //! duplicate? `ready`, `degraded (names what)`, or `unsupported (major/platform, names the stop
-//! path)`. It is the verdict [`lazyview check`] will print and the connect-time probe will call
-//! (S2e's pattern: once per connection, never per event), built from exactly the §5 query set:
+//! path)`. It is the verdict [`lazyview check`] will print and every stream start logs as one line
+//! ([`log_at_connect`]: once per connection, never per event), built from exactly the §5 query set:
 //! `pg_replication_slots` once, `SELECT setting FROM pg_settings` for the GUCs,
 //! `pg_control_system()`, `pg_publication_tables`, and one catalog probe for the platform
 //! (about five one-shot reads per invocation, zero per replication event, zero allocation on the
@@ -46,6 +46,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use tokio_postgres::GenericClient;
+use tracing::{error, info, warn};
 
 use super::slot::{failover_fix, parse_cursor};
 use super::transport::{check_slot_name, MIN_SOURCE_MAJOR};
@@ -306,7 +307,7 @@ fn slots_sql(major: u32) -> String {
         ]);
     }
     format!(
-        "SELECT {}, pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::text \
+        "SELECT {}, pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn)::text \
          FROM pg_catalog.pg_replication_slots WHERE slot_name::text = ANY($1) \
          ORDER BY slot_name::text",
         cols.join(", ")
@@ -688,6 +689,23 @@ pub fn judge(facts: &Facts, slot: &str, publication: &str, major: u32) -> Readin
         }
     } else {
         degraded(reasons, fixes, facts)
+    }
+}
+
+/// The one line a stream connect logs about failover: `ready` at INFO, `degraded` at ERROR with its
+/// fixes, `unsupported` at WARN with its stop path, and a verdict that could not be read at WARN.
+/// A line, never a stop: the stream goes on whatever it says.
+pub fn log_at_connect(answer: &Result<Readiness>, slot: &str) {
+    match answer {
+        Ok(r) => match r.verdict {
+            Verdict::Ready => info!(slot, "{}", r.line),
+            Verdict::Degraded => error!(slot, "{}; fixes: {}", r.line, r.fixes.join(" | ")),
+            Verdict::Unsupported => warn!(slot, "{}", r.line),
+        },
+        Err(e) => warn!(
+            slot,
+            "failover: not judged (the readiness reads failed: {e:#})"
+        ),
     }
 }
 
@@ -1093,7 +1111,7 @@ mod tests {
                 "inactive_since::text",
                 "invalidation_reason",
                 "wal_status",
-                "pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::text",
+                "pg_catalog.pg_wal_lsn_diff(pg_catalog.pg_current_wal_lsn(), restart_lsn)::text",
             ] {
                 assert!(
                     sql.contains(needed),
@@ -1300,6 +1318,97 @@ mod tests {
                 want,
                 "`{name}` did not come back as one quoted identifier"
             );
+        }
+    }
+
+    /// Each event one call logged: its level and its message.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    struct Message<'a>(&'a mut String);
+
+    impl tracing::field::Visit for Message<'_> {
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            if f.name() == "message" {
+                self.0.push_str(&format!("{v:?}"));
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logged {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut text = String::new();
+            event.record(&mut Message(&mut text));
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), text));
+        }
+    }
+
+    fn logged_at_connect(answer: &Result<Readiness>) -> Vec<(tracing::Level, String)> {
+        use tracing_subscriber::layer::SubscriberExt;
+        let logged = Logged::default();
+        tracing::subscriber::with_default(
+            tracing_subscriber::registry::Registry::default().with(logged.clone()),
+            || {
+                // A callsite first seen with no subscriber may have cached "never".
+                tracing::callsite::rebuild_interest_cache();
+                log_at_connect(answer, SLOT);
+            },
+        );
+        let lines = logged.0.lock().unwrap().clone();
+        lines
+    }
+
+    /// One line per connect, at the verdict's level: ready at INFO, degraded at ERROR with its
+    /// fixes (here the stale guard a promoted node keeps), unsupported at WARN with its stop path,
+    /// and a verdict that could not be read at WARN.
+    #[test]
+    fn connect_logs_one_readiness_line_per_verdict() {
+        use tracing::Level;
+        let mut stale_guard = ready_facts();
+        stale_guard.slots = vec![logical_row(Some(true))];
+        let mut cloud = ready_facts();
+        cloud.platform = Platform::CloudSql;
+        let cases: [(Result<Readiness>, Level, &[&str]); 4] = [
+            (
+                Ok(judge_ready(&ready_facts())),
+                Level::INFO,
+                &["failover: ready"],
+            ),
+            (
+                Ok(judge_ready(&stale_guard)),
+                Level::ERROR,
+                &[
+                    "failover: degraded (the physical slot `lvsrc_physical` named by \
+                     synchronized_standby_slots is absent); fixes: ",
+                    "pg_create_physical_replication_slot('lvsrc_physical')",
+                ],
+            ),
+            (
+                Ok(judge_ready(&cloud)),
+                Level::WARN,
+                &["failover: unsupported (Cloud SQL", "stop path: "],
+            ),
+            (
+                Err(anyhow::anyhow!("connection reset")),
+                Level::WARN,
+                &["failover: not judged", "connection reset"],
+            ),
+        ];
+        for (answer, level, needles) in &cases {
+            let lines = logged_at_connect(answer);
+            assert_eq!(lines.len(), 1, "one line per connect: {lines:?}");
+            let (got, text) = &lines[0];
+            assert_eq!(got, level, "{text}");
+            for needle in *needles {
+                assert!(text.contains(needle), "`{needle}` is not in: {text}");
+            }
         }
     }
 }

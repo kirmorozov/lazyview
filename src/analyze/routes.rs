@@ -11,6 +11,8 @@ pub(crate) struct PinContext<'a> {
     pub(crate) grouped: bool,
     pub(crate) having: bool,
     pub(crate) null_side: &'a [usize],
+    /// The plan's family: the text of a presence's FK column is its SQL ([`Presence::fk`]).
+    pub(crate) family: crate::dialect::Family,
 }
 
 /// For a cascade the parent's row neither gives units for nor traces through its own alias:
@@ -33,7 +35,7 @@ pub(crate) fn cascade_derivations(
     c: &mut CascadeRoute,
     ctx: &PinContext,
     presence: &mut Vec<Presence>,
-) {
+) -> std::result::Result<(), crate::dialect::rewrite::Unsupported> {
     let to_parent = |col: usize| -> Option<usize> {
         let j = c.child_cols.iter().position(|&x| x == col)?;
         let pc = c.parent_cols[j];
@@ -67,7 +69,7 @@ pub(crate) fn cascade_derivations(
             continue;
         }
         let ([fk], [pc]) = (c.child_cols.as_slice(), c.parent_cols.as_slice()) else {
-            return;
+            return Ok(());
         };
         let Some(f) = ctx
             .filters
@@ -76,7 +78,7 @@ pub(crate) fn cascade_derivations(
             .flatten()
             .find(|f| f.col == *fk)
         else {
-            return;
+            return Ok(());
         };
         let exact = if ctx.grouped {
             !ctx.having || (!ctx.null_side.contains(&ai) && f.values.len() == 1)
@@ -84,7 +86,7 @@ pub(crate) fn cascade_derivations(
             !a.lookup_where
         };
         if !exact || !filter_column(&c.parent.columns[*pc]) {
-            return;
+            return Ok(());
         }
         let fk_col =
             Expr::CompoundIdentifier(vec![qident(&a.name), qident(&a.table.columns[*fk].name)]);
@@ -104,7 +106,7 @@ pub(crate) fn cascade_derivations(
                 } else {
                     fk_col.clone()
                 },
-                fk: fk_col.to_string(),
+                fk: crate::dialect::text::print(ctx.family, &fk_col)?,
                 counts: ctx.grouped.then(|| v.clone()),
             });
             values.push((v.clone(), k));
@@ -115,13 +117,14 @@ pub(crate) fn cascade_derivations(
         });
     }
     if parts.is_empty() && pins.is_empty() {
-        return;
+        return Ok(());
     }
     presence.extend(added);
     c.derived = true;
     c.untraced = None;
     c.partial_from_parent = parts;
     c.pinned = pins;
+    Ok(())
 }
 
 /// Where every alias of a cascade's child pins its single-column FK with constant filters, the

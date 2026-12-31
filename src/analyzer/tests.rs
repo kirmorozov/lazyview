@@ -42,7 +42,8 @@ fn plan_for(
     let mut def = def.clone();
     def.text_family = def.family;
     def.family = family;
-    analyzer_plan(&def, default_schema, tables)
+    let tables = crate::catalog::test_catalog::in_family(tables, family);
+    analyzer_plan(&def, default_schema, &tables)
 }
 
 /// `def` planned after reading its source text on `family`'s profile. The differential tests use
@@ -62,7 +63,8 @@ fn plan_for_reparse(
         def.text_family = family;
     }
     def.family = family;
-    analyzer_plan(&def, default_schema, tables)
+    let tables = crate::catalog::test_catalog::in_family(tables, family);
+    analyzer_plan(&def, default_schema, &tables)
 }
 
 /// The plan shapes compared by the family differential tests, with call-name case canonicalized.
@@ -86,6 +88,11 @@ fn canonical_shape(shape: &str) -> Vec<String> {
         .enumerate()
         .map(|(i, t)| {
             let mut token = t.token.clone();
+            // The two families quote a name differently (`` `x` `` / `"x"`, which the MySQL
+            // tokenizer reads as a string): one quoted name.
+            if let sqlparser::tokenizer::Token::DoubleQuotedString(s) = &token {
+                token = sqlparser::tokenizer::Token::make_word(s, Some('`'));
+            }
             if let sqlparser::tokenizer::Token::Word(w) = &mut token {
                 if w.quote_style.is_none()
                     && tokens.get(i + 1).is_some_and(|next| {

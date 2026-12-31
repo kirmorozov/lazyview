@@ -262,6 +262,8 @@ pub struct ReplicationStream {
     /// rendered with ([`super::resume::ClusterIdentity::cursor_text`]). `None` only after that take:
     /// a stream start asks once, on the session it streams on.
     facts: Option<super::resume::ServerFacts>,
+    /// The server's major, from the `server_version_num` the floor check read at connect.
+    major: u32,
 }
 
 impl ReplicationStream {
@@ -315,7 +317,7 @@ impl ReplicationStream {
             cfg = cfg.with_start_lsn(Lsn::from_u64(at));
         }
         let timeout = options.connect_timeout;
-        let (ws, facts) = tokio::time::timeout(timeout, async move {
+        let (ws, facts, major) = tokio::time::timeout(timeout, async move {
             // Everything the session needs to be usable — dial, TLS handshake, startup,
             // authentication — happens inside this call, so an unreachable host, a refused
             // handshake and a bad password all fail here, next to the connect that caused them
@@ -335,7 +337,7 @@ impl ReplicationStream {
             // reading of a stream start: the caller gates the resume with these facts and the
             // stream then saves every position with them ([`super::resume::ClusterIdentity`]).
             let facts = super::resume::facts_of(&mut ws).await?;
-            Ok::<_, anyhow::Error>((ws, facts))
+            Ok::<_, anyhow::Error>((ws, facts, version / 10000))
         })
         .await
         .map_err(|_| anyhow!("opening the walsender session: timed out after {timeout:?}"))??;
@@ -344,7 +346,13 @@ impl ReplicationStream {
             slot: slot.to_string(),
             started: false,
             facts: Some(facts),
+            major,
         })
+    }
+
+    /// The server's major version, as the connect's floor check read it.
+    pub(crate) fn major(&self) -> u32 {
+        self.major
     }
 
     /// The identity facts of the server this session is connected to, read by the connect that
