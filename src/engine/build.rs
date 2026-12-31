@@ -3286,6 +3286,9 @@ pub(super) async fn build_task(
                 // declares, and what the record says it built (#624: the record alone lags a pass
                 // that has built a declared index and not been folded yet, and the declared index
                 // was carried as the operator's).
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: a build (`build_task`), once.
                 let owned = target::decls::owned_names(
                     &name,
                     &spec.decls,
@@ -3339,6 +3342,9 @@ pub(super) async fn build_task(
                     );
                     carry_all.push((spec.target.clone(), carry.clone()));
                 }
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: a build (`build_task`), once.
                 let declared = target::decls::apply_shadow(
                     c,
                     srv,
@@ -3618,7 +3624,9 @@ pub(super) mod tests {
     fn proof_only_replan_adopts_the_new_proof_without_rebuild() {
         let old = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
         let mut new = (*old).clone();
-        new.unique_proof = crate::analyze::QueryProof::new(vec![vec![0]]);
+        // The old plan proves `id` (R3: the key of the one table it reads); the new one differs in
+        // the proof alone.
+        new.unique_proof = crate::analyze::QueryProof::default();
         assert_ne!(old.unique_proof, new.unique_proof);
         let mut live = live(&old, false, None);
         live.layout.unique_proof = old.unique_proof.clone();
