@@ -6,13 +6,15 @@
 use sqlparser::ast::{
     DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
     SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableFactor, TableWithJoins, Value,
+    VisitMut, VisitorMut,
 };
+use std::ops::ControlFlow;
 
 use super::*;
 use crate::analyzer::{binary, call, cast, exists, is_in, number, table_factor};
 use crate::dialect::rewrite::Unsupported;
 use crate::dialect::text::{
-    keys_place, nth_place, print, rows as changed_rows, select, template, Cell, Statement, Template,
+    keys_place, nth_place, print, query, rows as changed_rows, select, template, Cell, Statement, Template,
 };
 
 /// The finished statements of a plan that do not depend on the types of its columns (those are
@@ -252,6 +254,173 @@ fn joined(join: &Join, rows: TableFactor) -> Join {
             op => op.clone(),
         },
     }
+}
+
+/// A derived relation with the alias the plan gives its source occurrence.
+fn derived(query: Query, alias: &str) -> TableFactor {
+    TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: qident(alias),
+            columns: vec![],
+            at: None,
+        }),
+        sample: None,
+    }
+}
+
+/// The one current row of a lineage alias, keyed by the place a reader fills. Its key columns are
+/// enough for the row's existence; every other reference is replaced by a scalar read below.
+fn constant_row(v: &ViewPlan, alias: usize) -> TableFactor {
+    let a = &v.aliases[alias];
+    let k = v.lineage_of(alias).expect("constant keys require lineage");
+    let projection = k.keys.iter().cloned().map(SelectItem::UnnamedExpr).collect();
+    let s = select(
+        projection,
+        vec![TableWithJoins {
+            relation: own_table(v, alias),
+            joins: vec![],
+        }],
+        Some(keys_place()),
+    );
+    derived(query(SetExpr::Select(Box::new(s))), &a.name)
+}
+
+/// A current value of one column of the changed row, as an uncorrelated scalar read. The key
+/// filter is filled independently at every occurrence, which makes the value a constant to the
+/// optimizer without changing the view's predicate or its types.
+fn scalar_column(v: &ViewPlan, alias: usize, col: usize) -> Expr {
+    let a = &v.aliases[alias];
+    let s = select(
+        vec![SelectItem::UnnamedExpr(alias_column(a, col))],
+        vec![TableWithJoins {
+            relation: own_table(v, alias),
+            joins: vec![],
+        }],
+        Some(keys_place()),
+    );
+    Expr::Subquery(Box::new(query(SetExpr::Select(Box::new(s)))))
+}
+
+/// Replace references of `alias` in the flat outer expressions by `scalar_column`. Nested queries
+/// are left alone: the caller admits only flat base-table statements, so no outer reference can be
+/// hidden in one. The mutable visitor runs bottom-up, so a newly installed scalar subquery is not
+/// visited again.
+fn replace_columns<N: VisitMut>(node: &mut N, v: &ViewPlan, alias: usize) {
+    let aliases: Vec<(String, std::sync::Arc<crate::catalog::TableInfo>)> = v
+        .aliases
+        .iter()
+        .map(|a| (a.name.clone(), a.table.clone()))
+        .collect();
+    let scope = crate::analyze::expr::Scope {
+        aliases: &aliases,
+        names: Default::default(),
+        family: v.family,
+    };
+    struct Replace<'a, 'b> {
+        scope: &'a crate::analyze::expr::Scope<'b>,
+        plan: &'a ViewPlan,
+        alias: usize,
+        depth: usize,
+    }
+    impl VisitorMut for Replace<'_, '_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth += 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
+            if self.depth == 0 {
+                if let Some((a, c)) = self.scope.resolve(e) {
+                    if a == self.alias {
+                        *e = scalar_column(self.plan, self.alias, c);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = node.visit(&mut Replace {
+        scope: &scope,
+        plan: v,
+        alias,
+        depth: 0,
+    });
+}
+
+/// Whether a FROM clause is just base tables and join predicates, with no derived relation or
+/// subquery whose name resolution the flat rewrite would have to reproduce.
+fn flat_from(from: &[TableWithJoins]) -> bool {
+    let base = |relation: &TableFactor| matches!(relation, TableFactor::Table { .. });
+    from.iter().all(|t| {
+        base(&t.relation)
+            && t.joins.iter().all(|j| {
+                base(&j.relation)
+                    && match crate::analyze::join_constraint(&j.join_operator) {
+                        Some(sqlparser::ast::JoinConstraint::On(e)) => {
+                            !crate::analyzer::has_subquery(e)
+                        }
+                        Some(
+                            sqlparser::ast::JoinConstraint::Using(_)
+                            | sqlparser::ast::JoinConstraint::Natural,
+                        ) => false,
+                        None => true,
+                        Some(_) => false,
+                    }
+            })
+    })
+}
+
+/// The per-key forward lookup of a lineage alias whose equality hop was refused. The original
+/// view predicate is retained; only the changed row's references become constant scalar reads.
+fn constant_key_lookup(v: &ViewPlan, alias: usize) -> Result<Option<Template>, Unsupported> {
+    if v.unit_refs.iter().flatten().any(|(a, _)| *a == alias)
+        || !flat_from(&v.select().from)
+        || v
+            .select()
+            .selection
+            .as_ref()
+            .is_some_and(crate::analyzer::has_subquery)
+    {
+        return Ok(None);
+    }
+    let mut from = v.select().from.clone();
+    match v.aliases[alias].pos {
+        (t, None) => from[t].relation = constant_row(v, alias),
+        (t, Some(j)) => {
+            let join = from[t].joins[j].clone();
+            from[t].joins[j] = joined(&join, constant_row(v, alias));
+        }
+    }
+    for t in &mut from {
+        replace_columns(t, v, alias);
+    }
+    let mut selection = v.select().selection.clone();
+    if let Some(w) = &mut selection {
+        replace_columns(w, v, alias);
+    }
+    Ok(Some(units_of(v, from, selection).template(&[])?))
+}
+
+/// The optional per-key templates, indexed like `ViewPlan.aliases`. Other families and shapes keep
+/// their existing statement path.
+pub(crate) fn constant_key_templates(
+    v: &ViewPlan,
+) -> Result<Vec<Option<Template>>, Unsupported> {
+    (0..v.aliases.len())
+        .map(|a| {
+            if v.family != Family::Mysql || !crate::access::needs_constant_key(v, a) {
+                return Ok(None);
+            }
+            constant_key_lookup(v, a)
+        })
+        .collect()
 }
 
 /// `EXISTS (SELECT 1 FROM <tables> WHERE <on>)` of a semi-join.

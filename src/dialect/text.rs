@@ -421,6 +421,42 @@ impl Template {
     pub fn with_keys(&self, keys: &str) -> String {
         self.fill(keys, |_| 1)
     }
+
+    /// Number of key-filter places in a key-only template.
+    pub(crate) fn key_count(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|piece| matches!(piece, Piece::Keys))
+            .count()
+    }
+
+    /// Fill a key-only template, asking for a fresh key filter at every `keys` place. The closure
+    /// receives the next parameter number, so a family that numbers parameters keeps the order of
+    /// the returned values aligned with the SQL. Such a template has no row or value parameters;
+    /// the lineage forward lookup uses exactly that shape.
+    pub(crate) fn fill_keyed(
+        &self,
+        mut key: impl FnMut(usize) -> (String, Vec<mysql_async::Value>),
+    ) -> (String, Vec<mysql_async::Value>) {
+        let mut out = String::new();
+        let mut params = Vec::new();
+        let mut next = 1;
+        for piece in &self.0 {
+            match piece {
+                Piece::Sql(sql) => out.push_str(sql),
+                Piece::Keys => {
+                    let (filter, values) = key(next);
+                    out.push_str(&filter);
+                    next += values.len();
+                    params.extend(values);
+                }
+                Piece::Nth | Piece::Param | Piece::More(..) | Piece::Row(..) => {
+                    unreachable!("a key-only template contains no other place")
+                }
+            }
+        }
+        (out, params)
+    }
 }
 
 /// The statement for logs and plan dumps, `?` marking the place of its key filter. That `?` is

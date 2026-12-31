@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use super::pg_types::CallTypes;
 use super::*;
-use super::{columns::*, expr::*, follow::Statements, parse::*, plan::*, routes::*, vocab::*};
+use super::{columns::*, expr::*, follow::{self, Statements}, parse::*, plan::*, routes::*, vocab::*};
 use crate::analyzer::and_all;
 use crate::dialect::text;
 
@@ -364,6 +364,7 @@ fn plan_block_impl(
         lookup_where: None,
         semis: Vec::new(),
         sql: Statements::default(),
+        constant_keys: Vec::new(),
         branches: None,
         branch: None,
         alias_filters: Vec::new(),
@@ -1479,10 +1480,12 @@ fn plan_block_impl(
         unit_refs: unit_refs_cols,
         has_explicit_collate,
         sql: Statements::default(),
+        constant_keys: Vec::new(),
         branches: None,
         branch: None,
     };
     plan.sql = Statements::of(&plan)?;
+    plan.constant_keys = follow::constant_key_templates(&plan)?;
     if plan.family != Family::Mysql {
         // What the refreshes read is the whole tree with every hidden column: printed once here,
         // so a form the family cannot say refuses the view now, by name, and never a build.

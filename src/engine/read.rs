@@ -1146,6 +1146,54 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
     Ok(())
 }
 
+/// Independent key branches are capped so a wide plan cannot turn one flush into an unbounded
+/// statement. The parameter budget below is the tighter bound for wide keys.
+const MAX_CONSTANT_KEY_BRANCHES: usize = 32;
+
+/// Split one bounded key chunk into single-key chunks without retaining the whole set. Integer
+/// chunks keep their literal fast path; other whole-key chunks are visited one key at a time.
+fn single_key_chunks(chunk: &UnitChunk) -> Option<Vec<UnitChunk>> {
+    match chunk {
+        UnitChunk::Ints(v) => Some(v.iter().map(|i| UnitChunk::Ints(vec![*i])).collect()),
+        UnitChunk::Partial(..) | UnitChunk::Branch(..) => None,
+        _ => Some(
+            chunk
+                .whole_keys()?
+                .into_iter()
+                .map(|k| UnitChunk::Keys(vec![k]))
+                .collect(),
+        ),
+    }
+}
+
+/// One statement containing independent per-key branches. The special templates are MySQL-only;
+/// `?` parameters therefore remain in branch order when the branches are concatenated.
+fn constant_lookup_sql(
+    template: &crate::dialect::text::Template,
+    chunk: &UnitChunk,
+    exprs: &[String],
+) -> Option<(String, Vec<Value>)> {
+    let chunks = single_key_chunks(chunk)?;
+    if chunks.is_empty() {
+        return None;
+    }
+    let mut sql = String::new();
+    let mut params = Vec::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let (branch, values) = template.fill_keyed(|next| {
+            chunk
+                .filter_in(crate::dialect::Family::Mysql, exprs, &[], next)
+                .unwrap_or_else(|_| unreachable!("the MySQL family spells every key filter"))
+        });
+        if i > 0 {
+            sql.push_str(" UNION DISTINCT ");
+        }
+        sql.push_str(&branch);
+        params.extend(values);
+    }
+    Some((sql, params))
+}
+
 /// Lineage lookup of alias `alias` on any [`Reads`]: the materialized rows that hold the old keys
 /// and, with `current`, the current source rows that hold them. Without `current`, the hop answers
 /// have already supplied the current units (see [`Engine::lineage_lookup`]).
@@ -1167,10 +1215,25 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     for key in keys {
         set.insert(key.clone());
     }
-    let per = r
-        .query_chunk()
-        .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
-        .max(1);
+    let constant = plan
+        .constant_keys
+        .get(alias)
+        .and_then(|t| t.as_ref())
+        .filter(|t| {
+            t.key_count().saturating_mul(k.cols.len().max(1)) <= MAX_FILTER_PARAMS
+        });
+    let per = if let Some(template) = constant {
+        let places = template.key_count().max(1);
+        let width = k.cols.len().max(1);
+        r.query_chunk()
+            .min(MAX_CONSTANT_KEY_BRANCHES)
+            .min((MAX_FILTER_PARAMS / places.saturating_mul(width)).max(1))
+            .max(1)
+    } else {
+        r.query_chunk()
+            .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
+            .max(1)
+    };
     // One chunk alive at a time: each is built when the previous one has been read.
     for chunk in set.into_chunks(per) {
         // Old rows: the materialized rows that contain them.
@@ -1188,10 +1251,17 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         .await?;
         drop(sink);
         if current {
-            // New rows: the current rows that contain them.
-            let (f, p) = chunk.filter(&k.exprs);
-            let rows = r.source(plan.key_lookup_sql(&f), p).await?;
-            units_add_source_rows(units, rows);
+            // New rows: the current rows that contain them. A refused equality hop uses one
+            // key per statement, with each changed-row value made constant for the optimizer.
+            let special = constant.and_then(|template| constant_lookup_sql(template, &chunk, &k.exprs));
+            if let Some((sql, p)) = special {
+                let rows = r.source(sql, p).await?;
+                units_add_source_rows(units, rows);
+            } else {
+                let (f, p) = chunk.filter(&k.exprs);
+                let rows = r.source(plan.key_lookup_sql(&f), p).await?;
+                units_add_source_rows(units, rows);
+            }
         }
     }
     Ok(())

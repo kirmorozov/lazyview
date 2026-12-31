@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use sqlparser::ast::Expr;
+use sqlparser::ast::{Expr, JoinOperator};
 
 use crate::analyze::follow;
 use crate::analyze::{definition_hash, int_sql, quote_ident, ConstFilter, Edge, Mode, ViewPlan};
@@ -268,11 +268,45 @@ fn search(p: &ViewPlan, y: usize) -> Result<Chain, String> {
     if targets.is_empty() {
         return Err("not joined to the id by equalities".into());
     }
+    // A grouped view may reach its units through another alias's LEFT JOIN. Those edges are
+    // valid whenever that alias is present; if it is absent, that path cannot reach a unit. This
+    // is a superset of the paths a changed row can affect, never a missing one. Keep the old
+    // restriction for SPJ and for a unit on the NULL side, where a NULL unit cannot be found by
+    // an equality hop.
+    let null_side: BTreeSet<usize> = p
+        .select()
+        .from
+        .iter()
+        .enumerate()
+        .flat_map(|(t, twj)| {
+            twj.joins.iter().enumerate().filter_map(move |(j, join)| {
+                if !matches!(
+                    join.join_operator,
+                    JoinOperator::Left(_) | JoinOperator::LeftOuter(_)
+                ) {
+                    return None;
+                }
+                p.aliases
+                    .iter()
+                    .position(|a| a.semi.is_none() && a.pos == (t, Some(j)))
+            })
+        })
+        .collect();
+    let preserved_units = p
+        .unit_refs
+        .iter()
+        .flatten()
+        .all(|(a, _)| !null_side.contains(a));
     let usable: Vec<(usize, &Edge)> = p
         .edges
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.only_with.is_none_or(|j| j == y))
+        .filter(|(_, e)| {
+            (!p.select().from.is_empty()
+                && matches!(p.mode, Mode::Grouped)
+                && preserved_units)
+                || e.only_with.is_none_or(|j| j == y)
+        })
         .collect();
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); p.aliases.len()];
     for &(ei, e) in &usable {
@@ -358,6 +392,18 @@ fn chain(
 ) -> Result<(Vec<usize>, Vec<(usize, (usize, usize))>, Vec<usize>), String> {
     let c = search(p, y)?;
     Ok((c.aliases, c.links, c.positions))
+}
+
+/// Whether a lineage alias needs the per-key forward lookup rather than its equality hop. The
+/// hop is deliberately the strict one here: a grouped plan may use the relaxed path below, but
+/// lineage exists only for SPJ plans.
+pub(crate) fn needs_constant_key(p: &ViewPlan, y: usize) -> bool {
+    let a = &p.aliases[y];
+    a.semi.is_none()
+        && a.pos.0 != usize::MAX
+        && a.table.row_key().is_some()
+        && p.lineage_of(y).is_some()
+        && hop(p, y).is_err()
 }
 
 /// The SELECT reads the chain's tables only, not the occurrence's: the executor fills in

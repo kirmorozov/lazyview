@@ -92,6 +92,8 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         // The text of what is compared here.
         unit_exprs: _,
         sql: _,
+        // Derived per-key lookup templates, not a read: the definition and its SQL are compared.
+        constant_keys: _,
         branches: _,
         branch: _,
     } = old;
