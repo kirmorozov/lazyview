@@ -2979,7 +2979,18 @@ fn idx_declared_during_inflight_build() {
             "idx_e4",
             &all,
             &spec,
-            &[("LAZYVIEW_TEST_BUILD_DELAY", "/*long_build*/:20000")],
+            &[("LAZYVIEW_TEST_BUILD_DELAY", "/*long_build*/:5000")],
+        )
+        .await?;
+        // Wait for the admitted build, not for a fixed part of its test hold.
+        settle(
+            &mut eng,
+            &mut sc,
+            "E4",
+            "item_totals",
+            "source",
+            "building",
+            t_ready(),
         )
         .await?;
         // (a) the user appends the declaration while that build is in flight.
@@ -3063,8 +3074,19 @@ fn idx_declared_during_inflight_build() {
         spec.definition = format!("/*long_build*/ CREATE VIEW item_totals AS {SEL_TOTALS};");
         let env = target_env(&[("pg", &pgdb.dsn)]);
         let mut ov = ov_refs(&env);
-        ov.push(("LAZYVIEW_TEST_BUILD_DELAY", "/*long_build*/:20000"));
+        ov.push(("LAZYVIEW_TEST_BUILD_DELAY", "/*long_build*/:5000"));
         let (src, mut eng, mut sc) = open(&ctx, "idx_e4_pg", &all, &spec, &ov).await?;
+        // Wait for the admitted build before the client connection and the declaration append.
+        settle(
+            &mut eng,
+            &mut sc,
+            "E4",
+            "item_totals",
+            "pg",
+            "building",
+            t_ready(),
+        )
+        .await?;
         let cl = pg::connect(&pgdb.dsn).await?;
         // (a) the user appends the declaration while that build is in flight.
         append_statement(

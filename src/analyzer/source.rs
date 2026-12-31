@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 
 use sqlparser::ast::{Query, Select};
-use sqlparser::dialect::MySqlDialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
+
+use crate::dialect::Family;
 
 /// SELECT modifiers that may precede the first projection item.
 const SELECT_MODIFIERS: &[&str] = &[
@@ -42,19 +42,23 @@ const PROJECTION_END: &[&str] = &[
     "LOCK",
 ];
 
-/// Tokens of the SELECT text with locations (no unescaping: literals keep their escapes).
+/// Tokens of the SELECT text with locations (no unescaping: literals keep their escapes), on the
+/// MySQL family's profile ([`tokenize_in`]).
 pub(crate) fn tokenize(sql: &str) -> Option<Vec<TokenWithSpan>> {
-    Tokenizer::new(&MySqlDialect {}, sql)
-        .with_unescape(false)
-        .tokenize_with_location()
-        .ok()
+    tokenize_in(Family::Mysql, sql)
 }
 
-/// Parses `sql` as one query (nothing may follow it).
-pub(crate) fn parse_query(sql: &str) -> Option<(Query, Vec<TokenWithSpan>)> {
-    let tokens = tokenize(sql)?;
-    let mut p = Parser::new(&MySqlDialect {}).with_tokens_with_locations(tokens.clone());
-    let q = p.parse_query().ok()?;
+/// Tokens of a text of `family` with locations ([`crate::dialect::tokenize`]).
+pub(crate) fn tokenize_in(family: Family, sql: &str) -> Option<Vec<TokenWithSpan>> {
+    crate::dialect::tokenize(family, sql)
+}
+
+/// Parses `sql`, a query of `family`, as one query (nothing may follow it).
+pub(crate) fn parse_query_in(family: Family, sql: &str) -> Option<(Query, Vec<TokenWithSpan>)> {
+    let tokens = tokenize_in(family, sql)?;
+    let mut p = crate::dialect::parser(family, tokens.clone());
+    let mut q = p.parse_query().ok()?;
+    crate::dialect::fold_names(family, &mut q);
     while p.peek_token().token == Token::SemiColon {
         p.next_token();
     }
@@ -80,7 +84,7 @@ pub(crate) fn parse_server_text(sql: &str) -> Option<Query> {
             t
         })
         .collect();
-    let mut p = Parser::new(&MySqlDialect {}).with_tokens_with_locations(tokens);
+    let mut p = crate::dialect::parser(Family::Mysql, tokens);
     let q = p.parse_query().ok()?;
     while p.peek_token().token == Token::SemiColon {
         p.next_token();
@@ -90,6 +94,8 @@ pub(crate) fn parse_server_text(sql: &str) -> Option<Query> {
 
 /// Source text lookups for one parsed SELECT text.
 pub(crate) struct Text<'a> {
+    /// The family whose SQL the text is: an item's text is parsed again on its profile.
+    family: Family,
     sql: &'a str,
     tokens: Vec<TokenWithSpan>,
     line_starts: Vec<usize>,
@@ -100,11 +106,18 @@ pub(crate) struct Text<'a> {
 }
 
 impl<'a> Text<'a> {
+    /// The lookups of a MySQL-family text ([`Self::new_in`]).
     pub(crate) fn new(sql: &'a str, tokens: Vec<TokenWithSpan>) -> Text<'a> {
+        Text::new_in(Family::Mysql, sql, tokens)
+    }
+
+    /// The lookups of `sql`, a text of `family` tokenized on its profile as `tokens`.
+    pub(crate) fn new_in(family: Family, sql: &'a str, tokens: Vec<TokenWithSpan>) -> Text<'a> {
         let line_starts = std::iter::once(0)
             .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
         Text {
+            family,
             sql,
             tokens,
             line_starts,
@@ -141,8 +154,9 @@ impl<'a> Text<'a> {
                 .zip(&select.projection)
                 .map(|(text, item)| {
                     let mut p =
-                        Parser::new(&MySqlDialect {}).with_tokens_with_locations(tokenize(text)?);
-                    let parsed = p.parse_select_item().ok()?;
+                        crate::dialect::parser(self.family, tokenize_in(self.family, text)?);
+                    let mut parsed = p.parse_select_item().ok()?;
+                    crate::dialect::fold_names(self.family, &mut parsed);
                     (p.peek_token().token == Token::EOF && parsed.to_string() == item.to_string())
                         .then(|| text.to_string())
                 })

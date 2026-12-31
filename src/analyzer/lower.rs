@@ -82,6 +82,7 @@ pub(crate) fn plan_block(
     }
     let flat = ParsedDef {
         family: def.family,
+        text_family: def.text_family,
         names: def.names,
         schema: def.schema.clone(),
         name: def.name.clone(),
@@ -238,7 +239,7 @@ fn attach_semis(
         s.selection = Some(where_);
     }
     plan.lookup_where = Some(Box::new(lookup_where));
-    plan.sql = Statements::of(plan);
+    plan.sql = Statements::of(plan).map_err(|e| Refused::Reason(e.to_string()))?;
     Ok(())
 }
 

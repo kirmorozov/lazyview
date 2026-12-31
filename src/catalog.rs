@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::datum::Datum;
+pub use crate::dialect::param::Param;
 use crate::source::SourceCaps;
 use anyhow::Result;
 use mysql_async::{Conn, Value};
@@ -38,12 +39,13 @@ pub enum ColKind {
 pub struct Column {
     pub name: String,
     pub kind: ColKind,
-    /// Typed placeholder for a binlog value of this column, so literal rows keep the column's
-    /// type and collation (and joins against them can use indexes). Its parameter is
+    /// How a binlog value of this column is bound as a parameter, so literal rows keep the
+    /// column's type and collation (and joins against them can use indexes): which value it is,
+    /// never one family's spelling of it ([`Param::write`] spells it). Its value is
     /// [`Column::bind`]'s.
-    pub param: String,
-    /// The placeholder decodes the value's bytes from hex text ([`HEX_PARAM`]): string and
-    /// binary columns.
+    pub param: Param,
+    /// The parameter decodes the value's bytes from hex text ([`HEX_PARAM`]): string and binary
+    /// columns ([`Param::hex`]).
     pub hex: bool,
     /// Whether binlog values of this column equal what the server returns for it in queries.
     pub exact: bool,
@@ -62,6 +64,23 @@ pub struct Column {
     pub nullable: bool,
     /// Generated column (`GENERATION_EXPRESSION`): its value follows other columns.
     pub generated: Option<Generated>,
+}
+
+const INTEGER_TYPES: &[&str] = &[
+    "tinyint",
+    "smallint",
+    "mediumint",
+    "int",
+    "integer",
+    "bigint",
+];
+
+/// Whether a catalog data type belongs to the integer family. The comparison is ASCII-case-
+/// insensitive for hand-built link columns; [`Column::new`] stores lower-case names.
+pub(crate) fn is_integer_type(data_type: &str) -> bool {
+    INTEGER_TYPES
+        .iter()
+        .any(|t| data_type.eq_ignore_ascii_case(t))
 }
 
 /// A generated column's definition.
@@ -116,41 +135,40 @@ impl Column {
             })
             .unwrap_or(true);
         let param = match (&kind, dt.as_str()) {
-            (ColKind::Unsigned(_), _) => "CAST(? AS UNSIGNED)".to_string(),
-            (_, "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint") => {
-                "CAST(? AS SIGNED)".to_string()
-            }
-            (_, "decimal" | "numeric") => "CAST(? AS DECIMAL(65,30))".to_string(),
-            (_, "date") => "CAST(? AS DATE)".to_string(),
-            (_, "datetime") => "CAST(? AS DATETIME(6))".to_string(),
-            (_, "time") => "CAST(? AS TIME(6))".to_string(),
-            (ColKind::Timestamp, _) => "FROM_UNIXTIME(?)".to_string(),
-            (ColKind::Bit(_), _) => "CAST(? AS UNSIGNED)".to_string(),
+            (ColKind::Unsigned(_), _) => Param::Unsigned,
+            (_, ty) if is_integer_type(ty) => Param::Signed,
+            (_, "decimal" | "numeric") => Param::Decimal,
+            (_, "date") => Param::Date,
+            (_, "datetime") => Param::DateTime,
+            (_, "time") => Param::Time,
+            (ColKind::Timestamp, _) => Param::Epoch,
+            (ColKind::Bit(_), _) => Param::Unsigned,
             // Fixed-length BINARY(n): keep the declared length so padded values compare equal.
-            (ColKind::Binary, "binary") => match octet_len {
-                Some(n) => format!("CAST({HEX_PARAM} AS BINARY({n}))"),
-                None => HEX_PARAM.to_string(),
+            (ColKind::Binary, "binary") => Param::Bytes(octet_len),
+            (ColKind::Binary, _) => Param::Bytes(None),
+            // The JSON answer belongs to the flavor (F6): the MySQL family types the value,
+            // MariaDB (whose caps say no JSON cast) binds the JSON text as a plain string.
+            (ColKind::Json, _) => Param::Json {
+                typed: caps.json_cast,
             },
-            (ColKind::Binary, _) => HEX_PARAM.to_string(),
-            // The JSON param answer belongs to the flavor (F6): the MySQL family renders the
-            // cast, MariaDB (whose caps say no JSON cast) binds the JSON text as a plain string.
-            (ColKind::Json, _) if caps.json_cast => crate::source::mysql::json_param(),
-            (ColKind::Json, _) => crate::source::maria::json_param(),
             (
                 ColKind::Plain,
                 "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext",
             ) => match (charset, collation) {
-                (Some(cs), Some(co)) => text_param(cs, Some(co)),
-                _ => "?".to_string(),
+                (Some(cs), Some(co)) => Param::Text {
+                    charset: cs.to_string(),
+                    collation: Some(co.to_string()),
+                },
+                _ => Param::Plain,
             },
-            _ => "?".to_string(),
+            _ => Param::Plain,
         };
         let exact = match kind {
             ColKind::Timestamp | ColKind::Json | ColKind::Inexact | ColKind::Opaque => false,
             ColKind::Plain => utf8_like,
             _ => true,
         };
-        let hex = param.contains(HEX_PARAM);
+        let hex = param.hex();
         Column {
             name: name.to_string(),
             kind,
@@ -170,9 +188,7 @@ impl Column {
 
     pub fn family(&self) -> TypeFamily {
         match self.data_type.as_str() {
-            "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
-                TypeFamily::Integer
-            }
+            _ if is_integer_type(&self.data_type) => TypeFamily::Integer,
             "decimal" | "numeric" => TypeFamily::Decimal,
             "float" | "double" | "real" => TypeFamily::Float,
             "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum"
@@ -221,13 +237,9 @@ impl Column {
         }
     }
 
-    /// [`Self::param`] without the collation a bound string carries ([`text_param`]).
-    pub(crate) fn param_without_collate(&self) -> &str {
-        let at = self.param.rfind(" COLLATE ");
-        match at.filter(|_| self.param.starts_with(TEXT_PARAM_PREFIX)) {
-            Some(i) => &self.param[..i],
-            None => &self.param,
-        }
+    /// [`Self::param`] without the collation a bound string carries ([`Param::without_collation`]).
+    pub(crate) fn param_without_collate(&self) -> std::borrow::Cow<'_, Param> {
+        self.param.without_collation()
     }
 
     /// Drops the `COLLATE` of a string param when the column has `default`, the collation that
@@ -236,8 +248,11 @@ impl Column {
     /// definition ("Illegal mix of collations").
     pub fn with_default_collation(mut self, default: Option<&str>) -> Column {
         if let (Some(cs), Some(co), Some(d)) = (&self.charset, &self.collation, default) {
-            if co.eq_ignore_ascii_case(d) && self.param.starts_with(TEXT_PARAM_PREFIX) {
-                self.param = text_param(cs, None);
+            if co.eq_ignore_ascii_case(d) && matches!(self.param, Param::Text { .. }) {
+                self.param = Param::Text {
+                    charset: cs.clone(),
+                    collation: None,
+                };
             }
         }
         self
@@ -254,14 +269,7 @@ impl Column {
 /// with nothing left to owe it. Hex text is ASCII, the same bytes in every character set and on
 /// every server, so the server sizes it by its bytes. It costs twice the value's length in the
 /// statement, and nothing per binlog event: a lookup binds its images once per refresh.
-pub const HEX_PARAM: &str = "UNHEX(?)";
-
-/// The start of a bound string's placeholder ([`text_param`]'s shape). The collation probes of the
-/// flavors (`crate::source::mysql::default_collation`, `crate::source::maria::default_collation`)
-/// ask the server about this same expression, and the lookup that drops a `COLLATE`
-/// ([`Column::param_without_collate`]) recognizes a bound string by this prefix: one text, four
-/// places that have to change together.
-pub(crate) const TEXT_PARAM_PREFIX: &str = "CAST(UNHEX(?) AS CHAR CHARACTER SET ";
+pub const HEX_PARAM: &str = crate::dialect::param::MYSQL_HEX;
 
 /// Upper-case hex text of `b` (what [`HEX_PARAM`] decodes).
 fn hex_text(b: &[u8]) -> Vec<u8> {
@@ -274,21 +282,15 @@ fn hex_text(b: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Typed placeholder for a string value: its bytes in the column's charset (and collation), with
-/// the column's collation when it is not the charset's default. The bytes arrive as hex
-/// ([`HEX_PARAM`]), so no character set ever reads them before the `CAST`. Not
-/// `CONVERT(... USING charset)`: that is a CONVERSION, and MariaDB (10.11 and 13.0, issue #25)
-/// replaced every byte that is not valid in the connection's character set (utf8mb4) with `?` on
-/// the way, so a latin1 `ï` (0xEF) became `?` and the lookup of such a key matched no row: the
-/// view kept its old aggregates and stayed `ready`. `CAST(... AS CHAR CHARACTER SET charset)`
-/// reinterprets the bytes instead, which both server families keep, and yields the same collation
-/// and coercibility; MySQL documents the two forms as equivalent.
-fn text_param(charset: &str, collation: Option<&str>) -> String {
-    match collation {
-        Some(co) => format!("{TEXT_PARAM_PREFIX}{charset}) COLLATE {co}"),
-        None => format!("{TEXT_PARAM_PREFIX}{charset})"),
-    }
-}
+// A string value's parameter ([`Param::Text`]) is its bytes in the column's charset (and
+// collation), with the column's collation when it is not the charset's default. The bytes arrive
+// as hex ([`HEX_PARAM`]), so no character set ever reads them before the `CAST`. Not
+// `CONVERT(... USING charset)`: that is a CONVERSION, and MariaDB (10.11 and 13.0, issue #25)
+// replaced every byte that is not valid in the connection's character set (utf8mb4) with `?` on
+// the way, so a latin1 `ï` (0xEF) became `?` and the lookup of such a key matched no row: the
+// view kept its old aggregates and stayed `ready`. `CAST(... AS CHAR CHARACTER SET charset)`
+// reinterprets the bytes instead, which both server families keep, and yields the same collation
+// and coercibility; MySQL documents the two forms as equivalent.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableInfo {
@@ -446,9 +448,7 @@ pub fn col_kind(data_type: &str, column_type: &str) -> ColKind {
     let dt = data_type.to_ascii_lowercase();
     let ct = column_type.to_ascii_lowercase();
     match dt.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
-            if ct.contains("unsigned") =>
-        {
+        _ if is_integer_type(&dt) && ct.contains("unsigned") => {
             ColKind::Unsigned(match dt.as_str() {
                 "tinyint" => 8,
                 "smallint" => 16,
@@ -457,6 +457,7 @@ pub fn col_kind(data_type: &str, column_type: &str) -> ColKind {
                 _ => 64,
             })
         }
+        _ if is_integer_type(&dt) => ColKind::Plain,
         "enum" => ColKind::Enum(parse_labels(column_type)),
         "set" => ColKind::Set(parse_labels(column_type)),
         "timestamp" => ColKind::Timestamp,
@@ -464,9 +465,8 @@ pub fn col_kind(data_type: &str, column_type: &str) -> ColKind {
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => ColKind::Binary,
         "json" => ColKind::Json,
         "year" | "float" | "double" | "real" => ColKind::Inexact,
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "decimal"
-        | "numeric" | "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext"
-        | "date" | "datetime" | "time" => ColKind::Plain,
+        "decimal" | "numeric" | "char" | "varchar" | "tinytext" | "text" | "mediumtext"
+        | "longtext" | "date" | "datetime" | "time" => ColKind::Plain,
         _ => ColKind::Opaque,
     }
 }
@@ -525,9 +525,43 @@ mod tests;
 /// routes over, and `VIEW_CORPUS` holds the view statements both planners are checked against.
 #[cfg(any(test, feature = "testkit"))]
 pub mod test_catalog {
-    use super::{Column, TableInfo, TableRef};
+    use super::{Column, Param, TableInfo, TableRef};
+    use crate::dialect::Family;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// `tables` as a source of `family` describes them: the MySQL family's as they are. A
+    /// PostgreSQL source's catalog gives every column the parameter of its own type
+    /// ([`Param::Typed`]; bytes stay hex text, `crate::pgsrc::catalog::columns_from_pg_rows`), so a
+    /// planner test that asks the PostgreSQL family of a MySQL-written catalog meets the parameters
+    /// a PostgreSQL plan meets, never a MySQL character set it has no counterpart for.
+    pub fn in_family(
+        tables: &HashMap<TableRef, Arc<TableInfo>>,
+        family: Family,
+    ) -> HashMap<TableRef, Arc<TableInfo>> {
+        if family == Family::Mysql {
+            return tables.clone();
+        }
+        let pg = |c: &Column| {
+            let param = match &c.param {
+                Param::Bytes(_) => Param::Bytes(None),
+                _ => Param::Typed(c.column_type.clone()),
+            };
+            Column {
+                hex: param.hex(),
+                param,
+                ..c.clone()
+            }
+        };
+        tables
+            .iter()
+            .map(|(k, t)| {
+                let mut t = TableInfo::clone(t);
+                t.columns = t.columns.iter().map(pg).collect();
+                (k.clone(), Arc::new(t))
+            })
+            .collect()
+    }
 
     /// A table of hand-built columns, keyed by its `(schema, name)` reference.
     pub fn typed(name: &str, cols: Vec<Column>, pk: &[usize]) -> (TableRef, Arc<TableInfo>) {

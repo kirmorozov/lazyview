@@ -132,7 +132,10 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
             let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
             out.push(("refresh", bound((l.source_sql(Some(&f)), ps))));
             if mv::streamable(p, &l).is_ok() {
-                out.push(("chunk-units", bound(mv::chunk_units_sql(p, &l, &c))));
+                out.push((
+                    "chunk-units",
+                    bound(mv::chunk_units_sql(p, &l, &c).unwrap()),
+                ));
             }
         }
         for set in &p.partial.sets {
@@ -172,12 +175,167 @@ fn statements(p: &ViewPlan) -> Vec<(&'static str, String)> {
                 let links: Vec<Key> = (0..2)
                     .map(|i| (0..hop.partner.len()).map(|j| d(i + j as i64)).collect())
                     .collect();
-                out.push(("hop", bound(Dedup::hop_sql(&hop, &links))));
+                out.push(("hop", bound(Dedup::hop_sql(&hop, &links).unwrap())));
             }
         }
     }
     for c in &p.cascades {
         out.extend(crate::cascade::seed_sql(c).map(|s| ("seed", s)));
+    }
+    out
+}
+
+/// Every placeholder of every statement a flush sends has its value: over the whole corpus, each
+/// statement holds exactly as many `?` as its production binder gives it values (counted as the
+/// MySQL family's tokenizer reads the text, so a `?` inside a string or a name is none), and a
+/// statement sent without values holds none. A template's place that reached the text unfilled
+/// (#989's hop: the key filter's `?` of the plan dump sent as SQL) fails here.
+#[test]
+fn every_placeholder_has_its_value() {
+    let mut tables = Tables::new();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for st in SCRIPT.lines().filter(|l| !l.starts_with("-- ")) {
+        if st.starts_with("CREATE TABLE") {
+            let t = table(st);
+            tables.insert((t.schema.clone(), t.name.clone()), Arc::new(t));
+        } else if st.starts_with("CREATE") {
+            let Ok(p) = planned(st, &tables) else {
+                continue;
+            };
+            for (kind, sql, values) in sends(&p) {
+                let tokens = crate::dialect::tokenize(crate::dialect::Family::Mysql, &sql)
+                    .unwrap_or_else(|| panic!("{kind} does not tokenize: {sql}"));
+                let marks = tokens
+                    .iter()
+                    .filter(|t| matches!(&t.token, sqlparser::tokenizer::Token::Placeholder(m) if m == "?"))
+                    .count();
+                assert_eq!(marks, values, "{kind} of `{st}`: {sql}");
+                *seen.entry(kind).or_default() += usize::from(values > 0);
+            }
+        }
+    }
+    for kind in [
+        "refresh",
+        "chunk-units",
+        "partial",
+        "keys",
+        "lookup",
+        "combination",
+        "derive",
+        "hop",
+    ] {
+        assert!(
+            seen.get(kind).is_some_and(|&n| n > 0),
+            "no {kind} with values: {seen:?}"
+        );
+    }
+}
+
+/// Every statement a flush sends for `p`, with the number of values its production binder gives
+/// it: the filters' parameters, a lookup run's, a derivation's (`Derivation::params`), a hop's.
+fn sends(p: &ViewPlan) -> Vec<(&'static str, String, usize)> {
+    let mut out = Vec::new();
+    if matches!(p.mode, Mode::Full(_)) {
+        out.extend(p.full_select.clone().map(|s| ("full", s, 0)));
+        return out;
+    }
+    for ty in ["int", "timestamp", "json"] {
+        let l = layout(p, ty);
+        out.push(("build", l.source_sql(None), 0));
+        for c in chunks(p.unit_exprs.len()) {
+            let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
+            out.push(("refresh", l.source_sql(Some(&f)), ps.len()));
+            if mv::streamable(p, &l).is_ok() {
+                let (sql, ps) = mv::chunk_units_sql(p, &l, &c).unwrap();
+                out.push(("chunk-units", sql, ps.len()));
+            }
+        }
+        for set in &p.partial.sets {
+            for c in chunks(set.len()) {
+                let c = UnitChunk::partial(set.clone(), c);
+                let (f, ps) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
+                out.push(("partial", l.source_sql(Some(&f)), ps.len()));
+            }
+        }
+        if let Ok((sql, _)) = mv::units_sql(p, &l) {
+            out.push(("units", sql, 0));
+        }
+    }
+    for k in &p.lineage {
+        for c in chunks(k.exprs.len()) {
+            let (f, ps) = c.filter(&k.exprs);
+            out.push(("keys", p.key_lookup_sql(&f), ps.len()));
+        }
+    }
+    for x in &p.presence {
+        out.push(("presence", p.key_lookup_sql(&x.holds(&Datum::Int(7))), 0));
+    }
+    let plain: Vec<usize> = (0..p.aliases.len())
+        .filter(|&a| {
+            let t = &p.aliases[a];
+            t.direct_unit.is_none()
+                && p.lineage_of(a).is_none()
+                && p.partial_of(a).is_none()
+                && !t.image_cols.is_empty()
+                && (t.semi.is_some() || t.pos.0 != usize::MAX)
+        })
+        .collect();
+    for rows in [1i64, 3] {
+        let images: Vec<KeySet> = p
+            .aliases
+            .iter()
+            .map(|t| {
+                (0..rows)
+                    .map(|r| {
+                        (0..t.image_cols.len())
+                            .map(|c| Datum::Int(10 * r + c as i64))
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
+        for m in 1u32..1 << plain.len().min(ALL_WAYS) {
+            let kind = if m.count_ones() == 1 {
+                "lookup"
+            } else {
+                "combination"
+            };
+            let parts: Vec<_> = (plain.iter().enumerate())
+                .filter(|(b, _)| m >> b & 1 == 1)
+                .map(|(_, &a)| (a, &images[a], &[][..]))
+                .collect();
+            for (sql, ps) in LookupRun::new(p, &parts, usize::MAX).unwrap() {
+                out.push((kind, sql, ps.len()));
+            }
+        }
+    }
+    for (site, d) in p.sql.derive.iter().enumerate() {
+        let (Some(Ok(d)), Some((t, _))) = (d, p.site(site)) else {
+            continue;
+        };
+        for n in [1i64, 3] {
+            let keys: Vec<Key> = (0..n)
+                .map(|r| d.cols.iter().map(|_| Datum::Int(r)).collect())
+                .collect();
+            out.push(("derive", d.sql(n as usize), d.params(t, keys.iter()).len()));
+        }
+    }
+    for o in AccessPlan::of(p).occurrences {
+        if let Path::Hop(hop) = o.path {
+            for d in [
+                |i| Datum::Int(i),
+                |i: i64| Datum::Bytes(i.to_string().into()),
+            ] {
+                let links: Vec<Key> = (0..2)
+                    .map(|i| (0..hop.partner.len()).map(|j| d(i + j as i64)).collect())
+                    .collect();
+                let (sql, ps) = Dedup::hop_sql(&hop, &links).unwrap();
+                out.push(("hop", sql, ps.len()));
+            }
+        }
+    }
+    for c in &p.cascades {
+        out.extend(crate::cascade::seed_sql(c).map(|s| ("seed", s, 0)));
     }
     out
 }
@@ -400,4 +558,190 @@ fn table(ddl: &str) -> TableInfo {
     t.unique_keys
         .retain(|k| k.iter().all(|&c| !columns[c].nullable));
     t
+}
+
+/// The PostgreSQL twin of the corpus: tables as `pg_catalog` describes them (the loader's own
+/// assembly, `pgsrc::catalog::columns_from_pg_rows`, so every column carries the parameter and the
+/// generated-column facts a live catalog gives), and views written in PostgreSQL's SQL. The live
+/// legs run the same definitions on pg17/pg18/pg19 (`tests/pgsrc_source_select.rs`).
+const PG_VIEWS: &[&str] = &[
+    "CREATE VIEW v1 AS SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id AND c.region_id = 3",
+    "CREATE VIEW v2 AS SELECT c.name, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.name",
+    "CREATE VIEW v3 AS SELECT o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id GROUP BY o.status",
+    "CREATE VIEW v4 AS SELECT o.status, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id JOIN regions r ON r.id = c.region_id GROUP BY o.status",
+    "CREATE VIEW v5 AS SELECT o.customer_id, i.kind_id, COUNT(*) AS n FROM orders o JOIN items i ON i.owner_id = o.customer_id GROUP BY o.customer_id, i.kind_id",
+    "CREATE VIEW v6 AS SELECT i.kind_id, COUNT(*) AS n FROM items i JOIN item_values iv ON iv.item_id = i.id GROUP BY i.kind_id",
+    "CREATE VIEW v7 AS SELECT \"Id\", \"Label\" FROM \"MixedCase\" WHERE \"Id\" > 0",
+    "CREATE VIEW v8 AS SELECT ID, Label FROM MixedCase WHERE Id > 0",
+    "CREATE VIEW v9 AS SELECT c.id, c.name FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)",
+    "CREATE VIEW v10 AS SELECT id, status FROM orders ORDER BY random() LIMIT 2",
+];
+
+/// The tables of [`PG_VIEWS`], in schema `public`.
+fn pg_tables() -> Tables {
+    use crate::pgsrc::catalog::{attribute_row, columns_from_pg_rows};
+    type Col<'a> = (&'a str, &'a str, bool, Option<&'a str>);
+    let fk = |parent: &str, child: usize, on_delete| ForeignKey {
+        parent: ("public".into(), parent.into()),
+        child_cols: vec![child],
+        parent_cols: vec!["id".into()],
+        on_delete,
+        on_update: FkAction::Restrict,
+    };
+    let table = |name: &str, cols: &[Col], pk: &[usize], cascades: Vec<ForeignKey>| {
+        let rows = cols.iter().map(|&(n, ty, not_null, generated)| {
+            let kind = if generated.is_some() { "s" } else { "" };
+            attribute_row(n, ty, not_null, "", kind, generated)
+        });
+        let mut columns = columns_from_pg_rows(rows.collect());
+        pk.iter().for_each(|&k| columns[k].nullable = false);
+        TableInfo {
+            schema: "public".into(),
+            name: name.into(),
+            columns,
+            pk: pk.to_vec(),
+            unique_keys: Vec::new(),
+            cascades,
+            is_view: false,
+            view_bases: Vec::new(),
+        }
+    };
+    let int = |n| (n, "integer", false, None);
+    let text = |n| (n, "text", false, None);
+    let key = |n| (n, "integer", true, None);
+    [
+        table("regions", &[key("id"), text("name")], &[0], vec![]),
+        table(
+            "customers",
+            &[key("id"), text("name"), int("region_id")],
+            &[0],
+            vec![fk("regions", 2, FkAction::SetNull)],
+        ),
+        table(
+            "orders",
+            &[
+                key("id"),
+                int("customer_id"),
+                text("status"),
+                ("total", "numeric(10,2)", false, None),
+            ],
+            &[0],
+            vec![],
+        ),
+        table(
+            "items",
+            &[key("id"), int("kind_id"), int("owner_id")],
+            &[0],
+            vec![],
+        ),
+        table(
+            "item_values",
+            &[key("item_id"), key("key_id"), text("val")],
+            &[0, 1],
+            vec![fk("items", 0, FkAction::Cascade)],
+        ),
+        table(
+            "gen_t",
+            &[
+                key("id"),
+                int("a"),
+                ("st", "integer", false, Some("(a % 10)")),
+            ],
+            &[0],
+            vec![],
+        ),
+        table("MixedCase", &[key("Id"), text("Label")], &[0], vec![]),
+        table("mixedcase", &[key("id"), text("label")], &[0], vec![]),
+    ]
+    .into_iter()
+    .map(|t| (("public".to_string(), t.name.clone()), Arc::new(t)))
+    .collect()
+}
+
+/// Every statement of every kind a PostgreSQL plan sends is PostgreSQL's own SQL, from the plan's
+/// trees: it tokenizes and parses on the PostgreSQL profile as one statement and prints back as
+/// the same text (the tree, there and back), holds no backtick-quoted name and no `?`, and numbers
+/// its parameters `$1`, `$2`, … in the order they stand, exactly as many as its binder gives
+/// values. All thirteen kinds are seen, and a quoted mixed-case name stays exact while an unquoted
+/// one arrives folded.
+#[test]
+fn every_postgres_statement_is_its_own_sql() {
+    use crate::dialect::Family;
+    use sqlparser::tokenizer::Token;
+    let tables = pg_tables();
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let mut texts: HashMap<&str, String> = HashMap::new();
+    for view in PG_VIEWS {
+        let def = crate::analyze::parse_definition_in(Family::Postgres, view).unwrap();
+        let p = crate::analyzer::plan(&def, "public", &tables)
+            .unwrap_or_else(|e| panic!("{view}: {e:#}"));
+        assert_eq!(p.family, Family::Postgres);
+        let samples = super::samples::samples(&p, &layout(&p, "int"), &[1, 2, 3])
+            .unwrap_or_else(|e| panic!("{view}: {e:#}"));
+        for s in &samples {
+            let shown = format!("{} of `{view}` ({:?}): {}", s.kind, p.mode, s.sql);
+            let tokens = crate::dialect::tokenize(Family::Postgres, &s.sql)
+                .unwrap_or_else(|| panic!("does not tokenize: {shown}"));
+            let mut numbers = Vec::new();
+            for t in &tokens {
+                match &t.token {
+                    Token::Placeholder(m) => numbers.push(
+                        m.strip_prefix('$')
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .unwrap_or_else(|| panic!("the placeholder {m}: {shown}")),
+                    ),
+                    Token::Word(w) => assert_ne!(w.quote_style, Some('`'), "{shown}"),
+                    Token::Char('`') => panic!("a backtick: {shown}"),
+                    _ => {}
+                }
+            }
+            let want: Vec<usize> = (1..=s.values.len()).collect();
+            assert_eq!(numbers, want, "{shown}");
+            let parsed = crate::dialect::parser(Family::Postgres, tokens)
+                .parse_statements()
+                .unwrap_or_else(|e| panic!("{e}: {shown}"));
+            assert_eq!(parsed.len(), 1, "{shown}");
+            if s.kind != "full" {
+                // (The leaves the fillers write as text read back in the parser's own spelling: a
+                // key filter's lists without a space after the comma, a parameter's cast with the
+                // type as the server names it. The rest is the printed tree; the case of a name is
+                // pinned below.)
+                let tight = |t: &str| t.replace(", ", ",").to_lowercase();
+                let back = parsed[0].to_string();
+                assert_eq!(tight(&back), tight(&s.sql), "there and back: {shown}");
+            }
+            *seen.entry(s.kind).or_default() += 1;
+            texts.entry(view).or_default().push_str(&s.sql);
+        }
+    }
+    let kinds = [
+        "full",
+        "build",
+        "refresh",
+        "chunk-units",
+        "partial",
+        "units",
+        "keys",
+        "presence",
+        "lookup",
+        "combination",
+        "derive",
+        "hop",
+        "seed",
+    ];
+    for kind in kinds {
+        assert!(seen.contains_key(kind), "no {kind}: {seen:?}");
+    }
+    let quoted = &texts[PG_VIEWS[6]];
+    assert!(
+        quoted.contains("FROM \"MixedCase\"") && quoted.contains("\"Id\""),
+        "{quoted}"
+    );
+    let folded = &texts[PG_VIEWS[7]];
+    assert!(
+        folded.contains("FROM mixedcase") && folded.contains("label"),
+        "{folded}"
+    );
+    let shouted = ["MixedCase", "Label", "ID"];
+    assert!(shouted.iter().all(|n| !folded.contains(n)), "{folded}");
 }

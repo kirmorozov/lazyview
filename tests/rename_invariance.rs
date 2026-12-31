@@ -14,12 +14,11 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
-use common::rename::{name_idents, Names, Role};
+use common::rename::{name_idents_in, Family, Names, Role};
 use common::rust_literals;
 use common::workload::Gen;
 use common::*;
 use lazyview::Snapshot;
-use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 
 /// Neutral schema: entities in groups, a key-value table and a link table, both children
@@ -415,8 +414,20 @@ fn run_pairs(test: &str, specs: Vec<ViewSpec>, alternate: bool) {
     });
 }
 
-fn parses(sql: &str) -> bool {
-    Parser::parse_sql(&MySqlDialect {}, sql).is_ok()
+fn parses(family: Family, sql: &str) -> bool {
+    Parser::parse_sql(family.dialect(), sql).is_ok()
+}
+
+/// The SQL family a suite file writes its statements in: the PostgreSQL suites (`pgsrc_*.rs`) and
+/// the PostgreSQL harness files (`common/pg.rs`, `common/pg_ha.rs`, `common/pgsrc.rs`) PostgreSQL's,
+/// every other file the MySQL family's.
+fn suite_family(file: &str) -> Family {
+    let stem = file.strip_suffix(".rs").unwrap_or(file);
+    if stem == "pg" || stem.starts_with("pg_") || stem.starts_with("pgsrc") {
+        Family::Postgres
+    } else {
+        Family::Mysql
+    }
 }
 
 /// Statements that read the server's own — a system schema, a catalog relation, a built-in
@@ -444,12 +455,19 @@ const SERVER_OWN_STATEMENTS: &[&str] = &[
     "SELECT rolsuper::pg_catalog.text FROM pg_catalog.pg_roles WHERE rolname::pg_catalog.text = $1",
 ];
 
-/// The renamer, offline, on every complete SQL statement written in the integration suites:
-/// it renames (statements the parser cannot read name nothing that was renamed), the renamed
-/// statement parses, and outside lazyview's metadata no defined name is left unrenamed where a
-/// name stands ([`name_idents`]: a function's name, a cast's type and anything under a
-/// system-schema qualifier hold no name) and mapping the names back gives the statement as written
-/// (up to the letter case and quoting of names).
+/// The renamer, offline, on every complete SQL statement written in the integration suites, each in
+/// the SQL family of its suite ([`suite_family`]): it renames (statements the parser cannot read
+/// name nothing that was renamed), the renamed statement parses, and outside lazyview's metadata no
+/// defined name is left unrenamed where a name stands ([`name_idents_in`]: a function's name, a
+/// cast's type and anything under a system-schema qualifier hold no name) and mapping the names
+/// back gives the statement as written (up to the letter case and quoting of names where the family
+/// says they do not matter: on PostgreSQL the case of a quoted name is part of it).
+///
+/// A PostgreSQL suite also writes MySQL-family statements: the MySQL side of a test that runs one
+/// case on both families (the backtick-quoted, `?`-bound statements of the meta twin) and the
+/// definitions it plans on the MySQL family's profile. PostgreSQL does not read those, so a
+/// statement of a PostgreSQL suite that its family cannot parse and the MySQL family can is renamed
+/// as the MySQL family's; every statement either family reads is checked.
 #[test]
 fn ri_renamer_round_trips_the_suites_statements() {
     let dir = repo_dir().join("tests");
@@ -460,7 +478,7 @@ fn ri_renamer_round_trips_the_suites_statements() {
         .filter(|p| p.extension().is_some_and(|e| e == "rs"))
         .collect();
     files.sort();
-    let sqlish = |s: &str| {
+    let sqlish = |family: Family, s: &str| {
         let u = s.trim_start().to_ascii_uppercase();
         [
             "CREATE TABLE",
@@ -478,44 +496,61 @@ fn ri_renamer_round_trips_the_suites_statements() {
         .iter()
         .any(|k| u.starts_with(k))
             && !s.contains('{')
-            && parses(s)
+            && parses(family, s)
     };
     let mut checked = 0;
     let mut problems = Vec::new();
-    let all: Vec<(String, Vec<String>)> = files
+    let all: Vec<(String, Vec<(Family, String)>)> = files
         .iter()
         .map(|f| {
             let src = std::fs::read_to_string(f).unwrap();
-            (
-                f.file_name().unwrap().to_string_lossy().to_string(),
-                rust_literals(&src)
-                    .into_iter()
-                    .filter(|s| sqlish(s))
-                    .collect(),
-            )
+            let fname = f.file_name().unwrap().to_string_lossy().to_string();
+            let own = suite_family(&fname);
+            let stmts = rust_literals(&src)
+                .into_iter()
+                .filter_map(|s| {
+                    let family = [own, Family::Mysql]
+                        .into_iter()
+                        .find(|&family| sqlish(family, &s))?;
+                    Some((family, s))
+                })
+                .collect();
+            (fname, stmts)
         })
         .collect();
+    let in_postgres = all
+        .iter()
+        .flat_map(|(_, stmts)| stmts)
+        .filter(|(family, _)| *family == Family::Postgres)
+        .count();
+    assert!(
+        in_postgres > 0,
+        "no statement reached the PostgreSQL family"
+    );
     // The server's own statements are in the corpus they guard: `rust_literals` reads this file
     // like any other, so a statement dropped from the list (or from the file) stops being checked,
     // and that is a test defect rather than a passing test.
     for s in SERVER_OWN_STATEMENTS {
         assert!(
-            all.iter().any(|(_, stmts)| stmts.iter().any(|c| c == s)),
+            all.iter()
+                .any(|(_, stmts)| stmts.iter().any(|(_, c)| c == s)),
             "{s:?} never reached the corpus"
         );
     }
     for seed in [1, 2, 3, 4] {
         let mut names = Names::new(seed);
         // Definitions first: a statement may use names another file defines.
-        let ddl = |s: &&String| s.trim_start().to_ascii_uppercase().starts_with("CREATE");
+        let ddl =
+            |s: &&(Family, String)| s.1.trim_start().to_ascii_uppercase().starts_with("CREATE");
         for (_, stmts) in &all {
-            for s in stmts.iter().filter(ddl) {
-                let _ = names.rename_sql(s);
+            for (family, s) in stmts.iter().filter(ddl) {
+                let _ = names.rename_sql_in(*family, s);
             }
         }
         for (fname, stmts) in &all {
-            for s in stmts {
-                let r = match names.rename_sql(s) {
+            for (family, s) in stmts {
+                let family = *family;
+                let r = match names.rename_sql_in(family, s) {
                     Ok(r) => r,
                     Err(e) => {
                         problems.push(format!("{fname} (seed {seed}): {e}"));
@@ -523,9 +558,9 @@ fn ri_renamer_round_trips_the_suites_statements() {
                     }
                 };
                 checked += 1;
-                if !parses(&r.sql) {
+                if !parses(family, &r.sql) {
                     problems.push(format!(
-                        "{fname} (seed {seed}): renamed statement does not parse:\n  {s}\n  {}",
+                        "{fname} (seed {seed}, {family:?}): renamed statement does not parse:\n  {s}\n  {}",
                         r.sql
                     ));
                     continue;
@@ -536,25 +571,25 @@ fn ri_renamer_round_trips_the_suites_statements() {
                         .iter()
                         .map(|(_, n, _)| n.to_ascii_lowercase())
                         .collect();
-                    let left: Vec<String> = name_idents(&r.sql)
+                    let left: Vec<String> = name_idents_in(family, &r.sql)
                         .into_iter()
                         .map(|i| i.value)
                         .filter(|v| names.is_original(v) && !new.contains(&v.to_ascii_lowercase()))
                         .collect();
                     if !left.is_empty() {
                         problems.push(format!(
-                            "{fname} (seed {seed}): {left:?} left unrenamed in\n  {}",
+                            "{fname} (seed {seed}, {family:?}): {left:?} left unrenamed in\n  {}",
                             r.sql
                         ));
                     }
                 }
                 // (Statements on lazyview's metadata keep its column names: `id` there is
                 // `_lazyview.id`, not the column renamed to `id`.)
-                let back = names.canonical(&names.unrename_text(&r.sql));
-                if !r.metadata && back != names.canonical(s) {
+                let back = names.canonical_in(family, &names.unrename_text_in(family, &r.sql));
+                if !r.metadata && back != names.canonical_in(family, s) {
                     problems.push(format!(
-                        "{fname} (seed {seed}): names do not map back:\n  written: {}\n  back:    {}",
-                        names.canonical(s),
+                        "{fname} (seed {seed}, {family:?}): names do not map back:\n  written: {}\n  back:    {}",
+                        names.canonical_in(family, s),
                         back
                     ));
                 }
@@ -568,7 +603,7 @@ fn ri_renamer_round_trips_the_suites_statements() {
             checked += 1;
             match names.rename_sql(&t.definition) {
                 // (The parser does not read MySQL's CHECK OPTION clause.)
-                Ok(r) if parses(&r.sql) || r.sql.contains("CHECK OPTION") => {}
+                Ok(r) if parses(Family::Mysql, &r.sql) || r.sql.contains("CHECK OPTION") => {}
                 Ok(r) => problems.push(format!(
                     "definition of {}: does not parse: {}",
                     t.name, r.sql
@@ -597,6 +632,10 @@ fn ri_renamer_round_trips_the_suites_statements() {
             );
         }
     }
+    eprintln!(
+        "{checked} renamed statements checked over four seeds; {in_postgres} statements of the corpus \
+         in the PostgreSQL family"
+    );
     assert!(checked > 300, "only {checked} statements checked");
     assert!(
         problems.is_empty(),

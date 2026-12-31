@@ -36,7 +36,7 @@ fn catalog() -> HashMap<TableRef, Arc<TableInfo>> {
 fn planned(sql: &str, family: Family) -> ViewPlan {
     let d = parse_definition(&format!("CREATE VIEW v AS {sql}"))
         .unwrap_or_else(|e| panic!("{sql}: {e:#}"));
-    plan_for(&d, "db", &catalog(), family).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    plan_for_reparse(&d, "db", &catalog(), family).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
 }
 
 /// The family's answer as one comparable line: the exact refusal reason, or the refresh SELECT.
@@ -213,8 +213,8 @@ fn a_jsonb_column_in_a_composite_unit_refuses_on_mysql_and_plans_on_postgresql()
         "SELECT id, SUM(grp) OVER (PARTITION BY id, doc) AS s FROM docs",
     ] {
         assert_eq!(
-            shape(sql, Family::Mysql),
-            shape(sql, Family::Postgres),
+            canonical_shape(&shape(sql, Family::Mysql)),
+            canonical_shape(&shape(sql, Family::Postgres)),
             "{sql}: a shape outside the two refusals must not shift"
         );
         assert!(!shape(sql, Family::Mysql).starts_with("FULL:"), "{sql}");
@@ -235,8 +235,8 @@ fn text_over_jsonb_is_a_plain_unit_on_both_families() {
         "SELECT grp, CAST(doc AS CHAR) AS t, COUNT(*) AS n FROM docs GROUP BY grp, t",
     ] {
         assert_eq!(
-            shape(sql, Family::Mysql),
-            shape(sql, Family::Postgres),
+            canonical_shape(&shape(sql, Family::Mysql)),
+            canonical_shape(&shape(sql, Family::Postgres)),
             "{sql}: a text unit over jsonb must not differ between the families"
         );
         assert!(!shape(sql, Family::Mysql).starts_with("FULL:"), "{sql}");
@@ -382,8 +382,8 @@ fn a_jsonb_unit_key_in_a_cte_or_derived_block_carries_its_family() {
          FROM (SELECT grp, doc ->> '$.a' AS a, COUNT(*) AS n FROM docs GROUP BY grp, a) d",
     ] {
         assert_eq!(
-            shape(sql, Family::Mysql),
-            shape(sql, Family::Postgres),
+            canonical_shape(&shape(sql, Family::Mysql)),
+            canonical_shape(&shape(sql, Family::Postgres)),
             "{sql}: a shape outside the two refusals must not shift inside a block either"
         );
         assert!(!shape(sql, Family::Mysql).starts_with("FULL:"), "{sql}");

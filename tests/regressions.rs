@@ -26,6 +26,8 @@ mod pinned;
 mod short_image;
 #[path = "regressions/state.rs"]
 mod state;
+#[path = "regressions/stmt_memory.rs"]
+mod stmt_memory;
 
 use std::time::Duration;
 
@@ -100,7 +102,7 @@ async fn probe(
     table: &str,
     units: usize,
 ) -> Result<Layout> {
-    // (As the server names them: `mv::apply` writes with these names.)
+    // (As the server names them: `mv::apply_prepared` writes with these names.)
     let rows: Vec<(String, String, String, String)> = typed_exec_as_sent(
         c,
         "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(DATA_TYPE AS CHAR), CAST(IS_NULLABLE AS CHAR) \

@@ -260,6 +260,14 @@ pub struct MemoryBudget {
     /// `accumulate::tests` and `chaos_cascade_budget_bounds_and_repairs`, so a change to any factor is
     /// a decision and not a drift.
     pub cascade_hold_bytes: usize,
+    /// The hop answers the viewplan executor keeps per view version (#330, `crate::lookback`'s
+    /// `HopAnswers`): one process-wide pot every version draws from, first come, like the cascade
+    /// cache's, so `views × versions` never scales it. A SUB-SHARE of the dedup core's hold (an
+    /// eighth of it, the units a hop reaches are what that hold keeps for the core's own views),
+    /// capped by the reserve as `lag_build_hold_bytes` is: not one more term of the committed sum.
+    /// A full pot costs bounded work only — the links it could not keep are asked again, one
+    /// statement per chunk — and `lazyview_budget_decisions_total{kind="hop"}` counts those.
+    pub hop_hold_bytes: usize,
 }
 
 impl MemoryBudget {
@@ -295,6 +303,9 @@ impl MemoryBudget {
         // it and what bounds none of the view counts drawing on it;
         // `the_cascade_budget_is_one_process_wide_pot_and_is_priced` is the test of it.
         let cascade = (hold / 2).max(MIN_BYTES);
+        // The hop answers: a sub-share of the dedup hold, capped by the reserve
+        // (`MemoryBudget::hop_hold_bytes`).
+        let hops = (hold / 8).min(reserve).max(MIN_BYTES);
         let as_usize = |b: u64| b.min(usize::MAX as u64) as usize;
         Self {
             source,
@@ -312,6 +323,7 @@ impl MemoryBudget {
             lag_target_bytes: as_usize((hold / LAG_TARGET_SHARE).max(1)),
             dedup_max_bytes: as_usize(hold),
             cascade_hold_bytes: as_usize(cascade),
+            hop_hold_bytes: as_usize(hops),
         }
     }
 
@@ -335,19 +347,7 @@ impl MemoryBudget {
         }
     }
 
-    /// Resolves the total on this machine: the explicit value, else the cgroup limit, else the
-    /// fallback capped at the host's memory (the order in the module docs). Opens each of the three
-    /// files at most once, and asks the host only when nothing before it answered.
-    pub fn resolve(explicit: Option<u64>) -> Self {
-        Self::resolve_from(
-            explicit,
-            &CgroupPaths::default(),
-            &mut read_limit,
-            &mut read_memtotal,
-        )
-    }
-
-    /// `resolve` with the cgroup files injected: `read` answers the limit of a path (`None` for no
+    /// `resolve_from` with the cgroup files injected: `read` answers the limit of a path (`None` for no
     /// file, `max`, the v1 sentinel or anything unparsable). The host is NOT asked, so the total
     /// does not follow the machine a test runs on; [`Self::resolve_from`] injects that answer too.
     pub fn resolve_with(
@@ -358,7 +358,7 @@ impl MemoryBudget {
         Self::resolve_from(explicit, paths, read, &mut || None)
     }
 
-    /// `resolve` with every answer of the machine injected: `read` the limit of a cgroup path,
+    /// `resolve_from` with every answer of the machine injected: `read` the limit of a cgroup path,
     /// `read_memtotal` the host's `MemTotal` in bytes (asked at most once, and only when nothing
     /// before it answered). The seam the unit tests and `Config::from_lookup_with_host_read` use,
     /// so the cap, its source and its WARN are proven against a text, not against the runner.

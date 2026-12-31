@@ -1,6 +1,7 @@
 use super::*;
 use super::{expr::*, parse::*, vocab::*};
 use crate::analyzer::{binary, call, cast, number};
+use crate::catalog::is_integer_type;
 use sqlparser::ast::{DataType, ExactNumberInfo, TimezoneInfo, TrimWhereField};
 
 /// What an expression's value is, as far as converting it to a column type goes.
@@ -33,9 +34,11 @@ impl std::fmt::Display for ValueKind {
 }
 
 fn column_value_kind(c: &crate::catalog::Column) -> ValueKind {
+    if is_integer_type(&c.data_type) {
+        return ValueKind::Num;
+    }
     match c.data_type.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "decimal"
-        | "numeric" => ValueKind::Num,
+        "decimal" | "numeric" => ValueKind::Num,
         "float" | "double" | "real" => ValueKind::Dbl,
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => ValueKind::Str,
         "date" => ValueKind::Date,
@@ -272,7 +275,7 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
         call("LEAST", [call("GREATEST", [e, number(min)]), number(max)])
     };
     Some(match c.data_type.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+        _ if is_integer_type(&c.data_type) => {
             let bits = match c.data_type.as_str() {
                 "tinyint" => 8,
                 "smallint" => 16,
@@ -401,7 +404,8 @@ pub(crate) fn virtual_expansion(
         let n = if depth > 16 {
             None
         } else {
-            parse_sql(&g.expr, |p| p.parse_expr()).and_then(|e| {
+            parse_sql_in(family, &g.expr, |p| p.parse_expr()).and_then(|mut e| {
+                crate::dialect::fold_names(family, &mut e);
                 let mut n = 0usize;
                 let mut ok = true;
                 let _ = crate::analyzer::visit_expressions_with_argument_kinds(
@@ -456,9 +460,22 @@ pub(crate) fn virtual_expansion(
         if g.deps.is_none() || depth > 16 {
             return Err(unreadable());
         }
-        let mut e = parse_sql(&g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
+        let mut e = parse_sql_in(family, &g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
+        crate::dialect::fold_names(family, &mut e);
         let kind = value_kind(&e, t, family);
-        let mut converted = virtual_conversion(col, kind).ok_or_else(|| {
+        // PostgreSQL stores a generated value as its expression assigned to the column's type:
+        // the expression cast to the type as the server names it ([`crate::catalog::Param::Typed`],
+        // the PostgreSQL catalog's parameter of the column). A column without that name (bytea)
+        // has no conversion here.
+        let converted = match (family, &col.param) {
+            (Family::Postgres, crate::catalog::Param::Typed(ty)) => {
+                let name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(ty))]);
+                Some(cast(value_place(), DataType::Custom(name, vec![])))
+            }
+            (Family::Postgres, _) => None,
+            (Family::Mysql, _) => virtual_conversion(col, kind),
+        };
+        let mut converted = converted.ok_or_else(|| {
             format!(
                 "VIRTUAL generated column `{}`.`{}` of type {}: no exact SQL conversion of its expression ({kind}) to that type",
                 t.name, col.name, col.column_type

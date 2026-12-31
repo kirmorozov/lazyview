@@ -148,7 +148,9 @@ impl Engine {
         own_def: Option<u64>,
         pinned: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> Result<(ViewPlan, ReadCheck)> {
-        let mut parsed = analyze::parse_definition(definition)?;
+        // The definition is SQL of the source's family: parsed, named and planned as that
+        // family's server reads it.
+        let mut parsed = analyze::parse_definition_in(self.cfg.source_family, definition)?;
         // Names are matched as this source matches them (its `lower_case_table_names`, its CTE
         // rule): the tables loaded below are the ones the analyzer then resolves (#979, #980).
         parsed.names = self.names;
@@ -645,15 +647,29 @@ impl Engine {
         &mut self,
         r: RouteT,
     ) -> Option<(&ViewPlan, &mut ViewDirty, &mut Option<Position>)> {
+        self.version_parts(r)
+            .map(|(plan, dirty, since, _)| (plan, dirty, since))
+    }
+
+    /// [`Self::version_of`] and the version's lookback.
+    pub(super) fn version_parts(
+        &mut self,
+        r: RouteT,
+    ) -> Option<(
+        &ViewPlan,
+        &mut ViewDirty,
+        &mut Option<Position>,
+        &mut crate::lookback::Lookback,
+    )> {
         let s = self.slots.get_mut(r.slot)?;
         if r.next {
             s.next
                 .as_mut()
-                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since))
+                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since, &mut n.recent))
         } else {
             s.live
                 .as_mut()
-                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since))
+                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since, &mut l.recent))
         }
     }
 
