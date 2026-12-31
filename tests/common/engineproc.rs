@@ -598,6 +598,15 @@ impl Scraped {
         })
     }
 
+    /// The position every view reflects, full-mode views included (`Metrics::views_applied`).
+    pub fn views_applied_position(&self) -> Option<Position> {
+        let s = self.find("lazyview_views_applied_binlog_pos", None)?;
+        Some(Position {
+            file: s.label("file")?.to_string(),
+            pos: s.value as u64,
+        })
+    }
+
     /// `self - earlier` for one counter, saturating (a fresh process's counter below an old one is
     /// what a restart looks like).
     pub fn delta(&self, earlier: &Scraped, name: &str) -> u64 {
@@ -1298,9 +1307,10 @@ impl EngineProc {
         Ok(out)
     }
 
-    /// Captures the source's binlog end and waits until the engine applied it, `rounds` times: the
+    /// Captures the source's binlog end and waits until every view applied it, `rounds` times: the
     /// process-leg twin of `Engine::wait_caught_up_rounds` (the engine's own writes to an upstream
-    /// view advance the binlog, so a chained view needs one more round per chain level). One
+    /// view advance the binlog, so a chained view needs one more round per chain level). The
+    /// every-view position includes full-mode views; the engine-floor position does not. One
     /// `timeout` bounds all rounds.
     pub async fn wait_caught_up_rounds(
         &self,
@@ -1314,9 +1324,11 @@ impl EngineProc {
             let left = deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1));
-            self.wait_scrape(left, &format!("applied position {target}"), |s| {
-                s.applied_position().is_some_and(|p| p >= target)
-            })
+            self.wait_scrape(
+                left,
+                &format!("every-view applied position {target}"),
+                |s| s.views_applied_position().is_some_and(|p| p >= target),
+            )
             .await?;
         }
         Ok(())
