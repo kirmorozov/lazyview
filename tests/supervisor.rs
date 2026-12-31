@@ -3708,14 +3708,20 @@ async fn build_keeps(
     // 1.
     eng.stop().await?;
     run.far.switch(REFUSES);
+    let def_id = definition_id(&mut run.c, view).await?;
+    let marker = format!("lazyview:v1 view={view} def={def_id}");
     let left = format!("CREATE TABLE {shadow} (id INT)");
     match (&run.far_db, &run.pgdb) {
         (Some(db), _) => {
             let mut c = db.conn().await?;
-            exec(&mut c, &left).await?;
+            exec(&mut c, &format!("{left} COMMENT '{marker}'")).await?;
             c.disconnect().await.ok();
         }
-        (_, Some(pgdb)) => pgdb.client().await?.batch_execute(&left).await?,
+        (_, Some(pgdb)) => pgdb
+            .client()
+            .await?
+            .batch_execute(&format!("{left}; COMMENT ON TABLE {shadow} IS '{marker}'"))
+            .await?,
         _ => unreachable!("a leg has one far target"),
     }
     let mut env = run.env.clone();
