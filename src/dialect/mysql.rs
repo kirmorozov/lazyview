@@ -1008,7 +1008,9 @@ mod tests {
     /// or one that is not a plain decimal, is left alone (`None`).
     #[test]
     fn decimals_read_at_their_column_scale() {
-        let at = |t: &str, s: usize| decimal_at_scale(t.as_bytes(), s).map(|v| String::from_utf8(v).unwrap());
+        let at = |t: &str, s: usize| {
+            decimal_at_scale(t.as_bytes(), s).map(|v| String::from_utf8(v).unwrap())
+        };
         assert_eq!(at("0", 6).as_deref(), Some("0.000000"));
         assert_eq!(at("0.0", 6).as_deref(), Some("0.000000"));
         assert_eq!(at("-0", 2).as_deref(), Some("0.00"));
@@ -1020,7 +1022,16 @@ mod tests {
         assert_eq!(at("-2.5", 0).as_deref(), Some("-3"));
         assert_eq!(at("-0.4", 0).as_deref(), Some("0"));
         assert_eq!(at("12", 2).as_deref(), Some("12.00"));
-        for (kept, scale) in [("2.500000", 6), ("-7.25", 2), ("7", 0), ("0.00", 2), ("1e5", 2), ("", 2), ("-", 2), (".5", 1)] {
+        for (kept, scale) in [
+            ("2.500000", 6),
+            ("-7.25", 2),
+            ("7", 0),
+            ("0.00", 2),
+            ("1e5", 2),
+            ("", 2),
+            ("-", 2),
+            (".5", 1),
+        ] {
             assert_eq!(at(kept, scale), None, "{kept:?} at {scale}");
         }
         assert_eq!(decimal_scale("decimal(20,6)"), Some(6));
@@ -1028,14 +1039,30 @@ mod tests {
         assert_eq!(decimal_scale("decimal(10)"), Some(0));
         assert_eq!(decimal_scale("double"), None);
         // In a row, only a DECIMAL column's text changes, to the form its column reads back.
-        let mut row = vec![Value::Bytes(b"0".to_vec()), Value::Bytes(b"0".to_vec()), Value::Int(0)];
+        let mut row = vec![
+            Value::Bytes(b"0".to_vec()),
+            Value::Bytes(b"0".to_vec()),
+            Value::Int(0),
+        ];
         normalize_row(
-            [("decimal", "decimal(10,2)"), ("varchar", "varchar(8)"), ("int", "int")].into_iter(),
+            [
+                ("decimal", "decimal(10,2)"),
+                ("varchar", "varchar(8)"),
+                ("int", "int"),
+            ]
+            .into_iter(),
             std::iter::empty(),
             &mut row,
             |v| v,
         );
-        assert_eq!(row, vec![Value::Bytes(b"0.00".to_vec()), Value::Bytes(b"0".to_vec()), Value::Int(0)]);
+        assert_eq!(
+            row,
+            vec![
+                Value::Bytes(b"0.00".to_vec()),
+                Value::Bytes(b"0".to_vec()),
+                Value::Int(0)
+            ]
+        );
     }
 
     /// JSON texts compare as the server stores them: a DECIMAL's scale and the formatting are

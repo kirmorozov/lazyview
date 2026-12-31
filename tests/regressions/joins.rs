@@ -760,55 +760,162 @@ const KEYLESS_FROM: &str = "FROM dk_item i JOIN dk_link l ON l.item_id = i.id \
                             LEFT JOIN dk_grp g ON g.id = l.grp_id \
                             LEFT JOIN dk_extra x ON x.item_id = i.id AND x.grp_id = l.grp_id";
 
-/// Waits until the engine has applied everything, then compares the rows `actual` reads from a
-/// view with those `expected` reads from its definition, both read the way the table holds the
-/// values (the plain oracle compares the text the server sends, which for these values is not the
-/// text the column holds: the comparison the engine itself must not make).
-async fn same_as_held(
+/// One view of a keyless leg, read the way its table holds the values (the plain oracle compares
+/// the text the server sends, which for these values is not the text the column holds: the
+/// comparison the engine itself must not make): `expected` reads the definition's rows on the
+/// source, `mysql` and `pg` are the column list read from the view's table on the source or on a
+/// PostgreSQL target, in the same order and under the same names.
+struct HeldRead {
+    view: &'static str,
+    expected: String,
+    mysql: &'static str,
+    pg: &'static str,
+}
+
+/// The rows of a PostgreSQL query, every column read as text, under `columns`' names.
+async fn pg_rows(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    columns: &[String],
+) -> Result<oracle::Table> {
+    let rows = client
+        .query(sql, &[])
+        .await
+        .with_context(|| format!("PostgreSQL: {sql}"))?;
+    Ok(oracle::Table {
+        columns: columns.to_vec(),
+        rows: rows
+            .iter()
+            .map(|r| {
+                (0..columns.len())
+                    .map(|i| r.get::<_, Option<String>>(i).map(String::into_bytes))
+                    .collect()
+            })
+            .collect(),
+    })
+}
+
+/// One leg of a keyless rewrite test: the fixture, `specs` started (each view `reads` names on
+/// the PostgreSQL target `pgdb` when the leg has one, the others on the source), then each step's
+/// statements run as one batch and every read compared once the engine has applied everything,
+/// with no whole-view rebuild on the way (the rewrite under test is the unit's recompute).
+async fn keyless_leg(
+    ctx: &Ctx,
+    tag: &str,
+    specs: &[ViewSpec],
+    reads: &[HeldRead],
+    steps: &[(&[&str], &str)],
+    pgdb: Option<&pg::PgDb>,
+) -> Result<()> {
+    let db = ctx.new_db(tag).await?;
+    let mut c = db.conn().await?;
+    exec_all(&mut c, KEYLESS_DDL).await?;
+    let specs: Vec<ViewSpec> = specs
+        .iter()
+        .cloned()
+        .map(|s| match pgdb {
+            Some(_) if reads.iter().any(|r| r.view == s.name) => s.with_targets("pg"),
+            _ => s,
+        })
+        .collect();
+    let env = pgdb
+        .map(|p| target_env(&[("pg", &p.dsn)]))
+        .unwrap_or_default();
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&env)).await?;
+    let on_pg = match pgdb {
+        Some(p) => Some((p.client().await?, p.schema.as_str())),
+        None => None,
+    };
+    held_as_defined(&mut eng, &mut c, reads, on_pg.as_ref(), "initial").await?;
+    for (statements, what) in steps {
+        let before = eng.snapshot();
+        exec_all(&mut c, statements).await?;
+        held_as_defined(&mut eng, &mut c, reads, on_pg.as_ref(), what).await?;
+        let d = eng.snapshot().since(&before);
+        ensure!(
+            d.full_rebuilds == 0,
+            "'{what}' rebuilt a view instead of recomputing its units: {}",
+            fmt_snapshot(&d)
+        );
+    }
+    eng.stop().await
+}
+
+/// Waits until the engine has applied everything, then compares each of `reads` (on the
+/// PostgreSQL target `pg`, its client and schema, when the leg has one).
+async fn held_as_defined(
     eng: &mut Engine,
     c: &mut mysql_async::Conn,
-    expected: &str,
-    actual: &str,
+    reads: &[HeldRead],
+    on_pg: Option<&(tokio_postgres::Client, &str)>,
     what: &str,
 ) -> Result<()> {
     eng.wait_caught_up_progressive(c, t_catchup())
         .await
         .with_context(|| format!("catch-up before check '{what}'"))?;
     eng.check_alive()?;
-    let e = oracle::fetch(c, expected).await?;
-    let a = oracle::fetch(c, actual).await?;
-    if let Some(d) = oracle::diff_tables(&e, &a, 15) {
-        bail!("check '{what}': the view differs from its definition:\n{d}");
+    for r in reads {
+        let e = oracle::fetch(c, &r.expected).await?;
+        let a = match on_pg {
+            Some((client, schema)) => {
+                let sql = format!(
+                    "SELECT {} FROM {}.{}",
+                    r.pg,
+                    pg::qid(schema),
+                    pg::qid(r.view)
+                );
+                pg_rows(client, &sql, &e.columns).await?
+            }
+            None => oracle::fetch(c, &format!("SELECT {} FROM {}", r.mysql, r.view)).await?,
+        };
+        if let Some(d) = oracle::diff_tables(&e, &a, 15) {
+            bail!("check '{what}': view `{}` differs from its definition:\n{d}", r.view);
+        }
     }
     Ok(())
 }
 
-/// [`same_as_held`] for each `(view, definition)` of the DECIMAL test: `pct` read at its column's
-/// scale on the definition's side.
-async fn decimals_as_held(
-    eng: &mut Engine,
-    c: &mut mysql_async::Conn,
-    views: &[(&str, &str)],
-    what: &str,
+/// [`keyless_leg`] on the source, then over a PostgreSQL target when one is published (the
+/// target writes the same diff with the same keyless deletes, `crate::target::postgres`).
+async fn keyless_legs(
+    ctx: &Ctx,
+    tag: &str,
+    specs: &[ViewSpec],
+    reads: &[HeldRead],
+    steps: &[(&[&str], &str)],
 ) -> Result<()> {
-    for (view, select) in views {
-        same_as_held(
-            eng,
-            c,
-            &format!("SELECT id, grp_id, r, CAST(pct AS DECIMAL(10,2)) AS pct FROM ({select}) q"),
-            &format!("SELECT id, grp_id, r, pct FROM {view}"),
-            &format!("{view}: {what}"),
-        )
-        .await?;
+    keyless_leg(ctx, tag, specs, reads, steps, None).await?;
+    let leg = format!("{tag} (postgres target)");
+    if let Some(server) = pg::pg_target_or_note(ctx, &leg, "regressions (postgres target)") {
+        let pgdb = pg::new_pg_db(&server, &format!("{tag}_pg")).await?;
+        pg::leg_ran(&ctx.test, &leg, &server);
+        let r = keyless_leg(ctx, &format!("{tag}_pg"), specs, reads, steps, Some(&pgdb)).await;
+        let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+        r?;
     }
     Ok(())
+}
+
+/// The DECIMAL views' reads: `pct` at its column's scale on the definition's side.
+fn decimal_reads(views: &[(&'static str, &str)]) -> Vec<HeldRead> {
+    views
+        .iter()
+        .map(|&(view, select)| HeldRead {
+            view,
+            expected: format!(
+                "SELECT id, grp_id, r, CAST(pct AS DECIMAL(10,2)) AS pct FROM ({select}) q"
+            ),
+            mysql: "id, grp_id, r, pct",
+            pg: "id::text, grp_id::text, r::text, pct::text",
+        })
+        .collect()
 }
 
 /// A DECIMAL the server sends in a shorter text than its column holds: `IF(x.c IS NULL, 0, x.c)`
 /// and `CASE WHEN x.c IS NULL THEN 0 ELSE x.c END` read `0` on MySQL where the `DECIMAL(10,2)`
 /// column holds `0.00` (`IFNULL` reads `0.00`). A change that reaches the units through a hop
 /// (`g`, joined to the unit through `l`) and leaves those rows as they are must keep them: the
-/// rows of a unit with no `x` row were lost on main@84bdf14f (and 0.2.0).
+/// rows of a unit with no `x` row were lost on main@84bdf14f (and 0.2.0, the reporter's shape B).
 #[test]
 fn reg_keyless_rewrite_keeps_rows_whose_decimal_reads_shorter() {
     scenario("reg_keyless_decimal", |ctx| async move {
@@ -820,68 +927,80 @@ fn reg_keyless_rewrite_keeps_rows_whose_decimal_reads_shorter() {
             "SELECT i.id, l.grp_id, IF(i.kind = 1, g.rate, NULL) AS r, \
              CASE WHEN x.c IS NULL THEN 0 ELSE x.c END AS pct {KEYLESS_FROM}"
         );
-        let specs = vec![
+        let specs = [
             ViewSpec::new("dk_dec_if", Kind::Incremental, &ifs),
             ViewSpec::new("dk_dec_case", Kind::Incremental, &case),
         ];
-        let db = ctx.new_db("reg_keyless_decimal").await?;
-        let mut c = db.conn().await?;
-        exec_all(&mut c, KEYLESS_DDL).await?;
-        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
-        let views = [("dk_dec_if", ifs.as_str()), ("dk_dec_case", case.as_str())];
-        decimals_as_held(&mut eng, &mut c, &views, "initial").await?;
-        let before = eng.snapshot();
-        exec_all(&mut c, &["UPDATE dk_grp SET rate = rate * 2 WHERE id = 10"]).await?;
-        decimals_as_held(
-            &mut eng,
-            &mut c,
-            &views,
-            "a hop change keeps the rows it leaves as they are",
+        let reads = decimal_reads(&[("dk_dec_if", &ifs), ("dk_dec_case", &case)]);
+        let hop: &[&str] = &["UPDATE dk_grp SET rate = rate * 2 WHERE id = 10"];
+        keyless_legs(
+            &ctx,
+            "reg_keyless_decimal",
+            &specs,
+            &reads,
+            &[(hop, "a hop change keeps the rows it leaves as they are")],
         )
-        .await?;
-        let d = eng.snapshot().since(&before);
-        ensure!(
-            d.full_rebuilds == 0,
-            "the hop change rebuilt a view instead of recomputing its units: {}",
-            fmt_snapshot(&d)
+        .await
+    });
+}
+
+/// The reporter's shape A, neutral: a traced change of a unit (its rows change, `r` appears) and,
+/// in the same batch, a change that reaches the view through another view (`dk_scope`, read by the
+/// chained view in place of `dk_grp`): the engine recomputes the unit twice, and the second time
+/// leaves rows as the first wrote them. Those rows, whose `IF(x.c IS NULL, 0, x.c)` reads `0` where
+/// the column holds `0.00`, were lost on main@84bdf14f (all 14 rows of the reporter's product).
+#[test]
+fn reg_keyless_rewrite_keeps_rows_a_second_recompute_leaves() {
+    scenario("reg_keyless_twice", |ctx| async move {
+        let from = KEYLESS_FROM.replace("dk_grp g", "dk_scope g");
+        let chained = format!(
+            "SELECT i.id, l.grp_id, IF(i.kind = 1, g.rate, NULL) AS r, \
+             IF(x.c IS NULL, 0, x.c) AS pct {from}"
         );
-        eng.stop().await
+        let specs = [
+            ViewSpec::new("dk_scope", Kind::Incremental, "SELECT id, rate FROM dk_grp"),
+            ViewSpec::new("dk_twice", Kind::Chained, &chained),
+        ];
+        let reads = decimal_reads(&[("dk_twice", &chained)]);
+        let both: &[&str] = &[
+            "UPDATE dk_item SET kind = 1 WHERE id = 3",
+            "UPDATE dk_grp SET rate = rate * 2 WHERE id = 10",
+        ];
+        keyless_legs(
+            &ctx,
+            "reg_keyless_twice",
+            &specs,
+            &reads,
+            &[(both, "a traced change and a change through another view, one batch")],
+        )
+        .await
     });
 }
 
 /// A FLOAT or DOUBLE zero that only changes its sign: the server holds `-0` apart from `0` but
 /// deems them equal (`-0 <=> 0`), so the rows of a unit whose zero turned `-0` must stay (they
 /// were lost on main@84bdf14f: the new `-0` rows went in, then the delete of the old `0` took them).
-/// Compared as `w + 0e0`, the one value both signs are.
+/// Compared as `w + 0`, the one value both signs are.
 #[test]
 fn reg_keyless_rewrite_keeps_rows_whose_zero_changes_sign() {
     scenario("reg_keyless_zero", |ctx| async move {
         let select = format!("SELECT i.id, l.grp_id, IFNULL(x.w, 0e0) * i.sgn AS w {KEYLESS_FROM}");
-        let specs = vec![ViewSpec::new("dk_zero", Kind::Incremental, &select)];
-        let db = ctx.new_db("reg_keyless_zero").await?;
-        let mut c = db.conn().await?;
-        exec_all(&mut c, KEYLESS_DDL).await?;
-        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
-        let expected = format!("SELECT id, grp_id, w + 0e0 AS w FROM ({select}) q");
-        let actual = "SELECT id, grp_id, w + 0e0 AS w FROM dk_zero";
-        same_as_held(&mut eng, &mut c, &expected, actual, "initial").await?;
-        let before = eng.snapshot();
-        exec_all(&mut c, &["UPDATE dk_item SET sgn = -1 WHERE id = 3"]).await?;
-        same_as_held(
-            &mut eng,
-            &mut c,
-            &expected,
-            actual,
-            "a zero turned -0 keeps its rows",
+        let specs = [ViewSpec::new("dk_zero", Kind::Incremental, &select)];
+        let reads = [HeldRead {
+            view: "dk_zero",
+            expected: format!("SELECT id, grp_id, w + 0e0 AS w FROM ({select}) q"),
+            mysql: "id, grp_id, w + 0e0 AS w",
+            pg: "id::text, grp_id::text, (w + 0)::text",
+        }];
+        let sign: &[&str] = &["UPDATE dk_item SET sgn = -1 WHERE id = 3"];
+        keyless_legs(
+            &ctx,
+            "reg_keyless_zero",
+            &specs,
+            &reads,
+            &[(sign, "a zero turned -0 keeps its rows")],
         )
-        .await?;
-        let d = eng.snapshot().since(&before);
-        ensure!(
-            d.full_rebuilds == 0,
-            "the change rebuilt the view instead of recomputing its unit: {}",
-            fmt_snapshot(&d)
-        );
-        eng.stop().await
+        .await
     });
 }
 
