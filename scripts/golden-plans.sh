@@ -39,9 +39,7 @@
 #       way through.
 #   scripts/golden-plans.sh extract <tree-dir> <out-dir>
 #       run the extractor belonging to this script against <tree-dir>, writing corpus.tsv and
-#       catalog.tsv into <out-dir>. GOLDEN_PLANS_TREE can point at a different code checkout: CI
-#       uses it when the script itself is loaded from gp/tool (the workflow commit), so an old PR
-#       head without the extractor is still scanned. The lib test binary reads the files through
+#       catalog.tsv into <out-dir>. The lib test binary reads the files through
 #       LAZYVIEW_GOLDEN_CORPUS_DIR.
 #   scripts/golden-plans.sh dump <lib-test-exe> <mysql|postgres> <out-file> <corpus-dir>
 #       run the command once, timed; judge the run (libtest result line, the test ran by name, the
@@ -76,16 +74,12 @@
 #       corpora.
 set -euo pipefail
 
-# The script and the code under comparison can live in different checkouts. CI loads this file
-# from gp/tool (the workflow commit) and sets GOLDEN_PLANS_TREE to the PR head checkout. Without
-# the override, preserve the local behaviour: both roots are the script's own repository.
-TOOL_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-if [ -n "${GOLDEN_PLANS_TREE:-}" ]; then
-  TREE_ROOT=$(cd "$GOLDEN_PLANS_TREE" && pwd)
-else
-  TREE_ROOT=$TOOL_ROOT
-fi
-cd "$TREE_ROOT"
+# ONE root: the script's own checkout holds the tooling, the command and the code under comparison.
+# CI runs it from the run's merge ref, the commit the head binary is built from (#1110: the command
+# was taken from an older PR head while the head binary carried main's, so the two sides rendered
+# with different commands).
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$ROOT"
 
 DUMP_TEST=analyzer::tests::golden_plans::golden_plan_corpus_dump
 GEN_FILES=(src/analyzer/tests/golden_plans.rs scripts/golden-plans.sh scripts/extract-golden-corpus.py)
@@ -133,35 +127,13 @@ exe_of_json() {
               and .profile?.test == true and .target?.kind? == ["lib"]) | .executable' "$1" | tail -1
 }
 
-# The cache key describes the command and the tools actually used. Scripts come from the
-# script's own checkout (the workflow commit in CI); the command comes from the code head when
-# it has one, with the workflow's command as the fallback for a head predating #874.
-gen_file() {
-  local f=$1
-  case $f in
-    scripts/*)
-      if [ -f "$TOOL_ROOT/$f" ]; then cat "$TOOL_ROOT/$f"; else printf 'ABSENT %s\n' "$f"; fi
-      ;;
-    *)
-      if [ -f "$f" ]; then
-        cat "$f"
-      elif [ -f "$TOOL_ROOT/$f" ]; then
-        cat "$TOOL_ROOT/$f"
-      else
-        printf 'ABSENT %s\n' "$f"
-      fi
-      ;;
-  esac
-}
-
 case "${1:-}" in
   key)
     sha=${2:?usage: golden-plans.sh key <commit-for-name> <corpus-dir>}
     corpus_dir=${3:?usage: golden-plans.sh key <commit-for-name> <corpus-dir>}
     sha=$(git rev-parse --verify -q "${sha}^{commit}") || die "key: no commit $2"
     fp=$(corpus_fp "$corpus_dir")
-    genhash=$( { for f in "${GEN_FILES[@]}"; do gen_file "$f"; done; echo "corpus $fp"; } \
-                 | sha256sum | cut -c1-16)
+    genhash=$( { cat "${GEN_FILES[@]}"; echo "corpus $fp"; } | sha256sum | cut -c1-16)
     echo "golden-plans-${sha}-${genhash}"
     ;;
   base-tree)
@@ -171,30 +143,20 @@ case "${1:-}" in
     case $dest in ""|.|/|"$PWD") die "base-tree: refuse to overwrite '$dest'";; esac
     rm -rf "$dest"; mkdir -p "$dest"
     git archive "$base" | tar -x -C "$dest"
-    if git cat-file -e "${headref}:src/analyzer/tests/golden_plans.rs" 2>/dev/null; then
-      git archive "$headref" -- "${OVERLAY[@]}" | tar -x -C "$dest"
-      command_from=$headref
-    else
-      # A PR head can predate #874. Its planner is still the code under comparison, but the
-      # golden command is tooling and comes from the workflow checkout instead of failing archive.
-      [ -f "$TOOL_ROOT/src/analyzer/tests/golden_plans.rs" ] \
-        || die "base-tree: $headref has no golden command and the workflow tree has none"
-      mkdir -p "$dest/src/analyzer/tests"
-      cp "$TOOL_ROOT/src/analyzer/tests/golden_plans.rs" "$dest/src/analyzer/tests/golden_plans.rs"
-      command_from="$TOOL_ROOT (workflow fallback)"
-    fi
+    git cat-file -e "${headref}:src/analyzer/tests/golden_plans.rs" 2>/dev/null \
+      || die "base-tree: $headref has no golden command (src/analyzer/tests/golden_plans.rs)"
+    git archive "$headref" -- "${OVERLAY[@]}" | tar -x -C "$dest"
     tests_rs="$dest/src/analyzer/tests.rs"
     [ -f "$tests_rs" ] || die "base-tree: $base has no src/analyzer/tests.rs to hang the command on"
     grep -q '^mod golden_plans;' "$tests_rs" || echo 'mod golden_plans;' >> "$tests_rs"
-    echo "base-tree: $base at $dest, command from $command_from"
+    echo "base-tree: $base at $dest, command from $headref ($(git rev-parse --short "$headref"))"
     ;;
   extract)
     tree=${2:?usage: golden-plans.sh extract <tree-dir> <out-dir>}
     out=${3:?usage: golden-plans.sh extract <tree-dir> <out-dir>}
     tree=$(cd "$tree" && pwd)
-    [ -f "$TOOL_ROOT/scripts/extract-golden-corpus.py" ] || die "extract: $TOOL_ROOT has no extractor"
     mkdir -p "$out"
-    python3 "$TOOL_ROOT/scripts/extract-golden-corpus.py" --root "$tree" "$out"
+    python3 "$ROOT/scripts/extract-golden-corpus.py" --root "$tree" "$out"
     ;;
   dump)
     exe=${2:?}; family=${3:?}; out=${4:?}; corpus_dir=${5:?usage: golden-plans.sh dump <exe> <family> <out-file> <corpus-dir>}
@@ -324,7 +286,7 @@ $(head -20 "$log")"
   --self-test)
     work=$(mktemp -d "${TMPDIR:-/tmp}/golden-plans-selftest.XXXXXX")
     trap 'rm -rf "$work"' EXIT
-    self="$TOOL_ROOT/scripts/golden-plans.sh"
+    self="$ROOT/scripts/golden-plans.sh"
     # a corpus: <dir> <line of the first definition> <type of t.n> [<extra definition>]
     mk_corpus() {
       mkdir -p "$1"
