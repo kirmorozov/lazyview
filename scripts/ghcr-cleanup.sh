@@ -80,14 +80,25 @@ trap cleanup EXIT
 
 # Fetch every page before making a deletion decision. gh api --paginate prints
 # one JSON array per page; jq -s adds those arrays into one package listing.
+# GHCR can repeat a row when its listing changes between page requests. Collapse
+# only identical records for the same ID; conflicting IDs or digests still abort
+# rather than choosing an arbitrary version to delete.
 url=$versions_api
 if [[ $url == *\?* ]]; then url="${url}&per_page=100"; else url="${url}?per_page=100"; fi
 "$GH" api --paginate "$url" >"$work/pages.json"
 "$JQ" -s 'add // []' "$work/pages.json" >"$work/versions.raw.json"
 "$JQ" -e 'type == "array" and all(.[]; (.id | type == "number") and (.name | type == "string") and (.metadata.container.tags | type == "array"))' \
   "$work/versions.raw.json" >/dev/null || die 'unexpected package versions response'
-"$JQ" '[.[] | {id, digest: .name, updated_at, tags: (.metadata.container.tags // [])}]' \
-  "$work/versions.raw.json" >"$work/versions.json"
+"$JQ" '
+  [.[] | {id, digest: .name, updated_at, tags: (.metadata.container.tags // [])}]
+  | group_by(.id)
+  | map(
+      . as $group |
+      if ($group | unique | length) == 1 then $group[0]
+      else error("conflicting package version id " + ($group[0].id | tostring))
+      end
+    )
+' "$work/versions.raw.json" >"$work/versions.json"
 # GitHub timestamps are ISO-8601. Fractional seconds are accepted as well;
 # an absent or malformed timestamp makes the version ineligible for deletion.
 "$JQ" -r '
