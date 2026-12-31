@@ -65,7 +65,7 @@ impl Engine {
             if s.live.as_ref().is_some_and(|l| l.resume_at.is_some()) {
                 self.reset_resume_wait();
             }
-            self.retire_slot(s).await;
+            Box::pin(self.retire_slot(s)).await;
             self.table_ids.clear();
         }
 

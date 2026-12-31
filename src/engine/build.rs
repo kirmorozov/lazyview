@@ -178,6 +178,7 @@ impl Engine {
         let replacing = matches!(kind, BuildKind::Replace);
         let build_kind = match &kind {
             BuildKind::Replace => "replace",
+            BuildKind::Start => "start",
             BuildKind::Rejoin => "rejoin",
             BuildKind::LagCatchUp => "lag-catch-up",
         };
