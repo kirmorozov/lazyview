@@ -1,11 +1,12 @@
-//! A chained view's recompute and the write of the upstream view it reads.
+//! A chained view's recompute and the write of the upstream view it reads: clean cutoffs (#1136).
 //!
-//! One flush refreshes every live view together (`refresh_all_live`: each view's chunk reads and
-//! writes run at once on the shared pools), and a unit write is several autocommit statements
-//! (#389, no target transactions #331). A downstream view D that reads an upstream lazyview table U
-//! can therefore read U while U's write of the same flush is between its statements. For a
-//! keyless U the statements are "insert the new copies, then delete the old ones" (#399), so D
-//! can read a row of U twice: once in its old form and once in its new one.
+//! One flush refreshes the live views of its round together (`refresh_all_live`: chunk reads and
+//! writes on the shared pools), and a unit write is several autocommit statements (#389, no target
+//! transactions #331). For a keyless U the statements are "insert the new copies, then delete the
+//! old ones" (#399), so a downstream view D that read U between them would count a row of U twice:
+//! once in its old form and once in its new one (P-6 finding 1: 21.50 = 6.00 + 8.00 + 7.50). The
+//! engine therefore runs the round in waves: D, whose upstream U is in the same round, reads only
+//! after U's write of the round is complete.
 //!
 //! Only views on the viewplan executor overlap this way. A view on the dedup core is refreshed by
 //! the core's jobs, one job at a time after the live round (`flush_dedup`), so two core views of
@@ -13,12 +14,15 @@
 //! column that is not the view's unit), which the core refuses (`Dedup::core_refusal`): U and D
 //! stay on the viewplan executor and are refreshed in the same live round.
 //!
-//! The overlap is placed, not raced. Two trigger gates on U's table hold its writes: gate 1 the
-//! first window's insert (so that the second window's source changes are committed and read
-//! together, in one later flush), gate 2 the second window's last statement. A table lock on
-//! `customers`, which D reads and U does not, holds D's read until U's write has passed its first
-//! statement. An audit trigger on D's table records every total D writes. Every recorded total
-//! must be one the source had in a committed state.
+//! The test places the overlap, it does not race it. Two trigger gates on U's table hold its
+//! writes: gate 1 the first window's insert (so that the second window's source changes are
+//! committed and read together, in one later flush), gate 2 the second window's last statement. A
+//! table lock on `customers`, which D reads and U does not, holds any read of D in the process
+//! list. While U is held at gate 2, the wait ends on the first of two positive events: D's read
+//! waiting for that lock (D read U mid-write: the test fails at once) or the engine's line that D's
+//! read waits for this round's writes of the views it reads. Then gate 2 and the lock are released.
+//! An audit trigger on D's table records every total D writes. Every recorded total must be one the
+//! source had in a committed state.
 
 use super::*;
 
@@ -101,6 +105,22 @@ const REKEYED: Shape = Shape {
         "UPDATE customers SET note = 'w2' WHERE id = 1",
     ],
 };
+
+/// The engine's DEBUG line that a view of the live round reads only after this round's writes of
+/// the views it reads (`refresh_all_live`'s waves). The harness's default log filter
+/// (`lazyview=debug`) keeps it.
+const WAVE_LINE: &str = "chained view: its read waits for this round's writes of the views it reads";
+
+/// Whether the engine log at `log` holds [`WAVE_LINE`] for D at or after byte `*from`, which moves
+/// past every complete line read, so each poll reads only what was written since the last one.
+fn wave_logged(log: &std::path::Path, from: &mut u64) -> bool {
+    while let Some(line) = engineproc::first_line_with(log, WAVE_LINE, from) {
+        if line.contains("view=r_chain_down") {
+            return true;
+        }
+    }
+    false
+}
 
 /// Sessions of `db`'s server that match `filter` (see [`session_ids`]).
 async fn sessions(db: &Db, filter: &str) -> Result<usize> {
@@ -283,26 +303,46 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
         ],
     )
     .await?;
+    // The engine log from here on: the flush that refreshes U and D together starts after this.
+    let log = eng.log_path.clone();
+    let mut from = std::fs::metadata(&log).map_or(0, |m| m.len());
     exec(&mut h1, "COMMIT").await?;
 
-    // 3. The overlap: U's window-2 write stands before its last statement while D's read of the
-    // same flush waits for `customers`.
+    // 3. The cutoff: U's window-2 write stands before its last statement, and D, refreshed in the
+    // same flush, must not read U now. The wait ends on the first of two positive events, both
+    // while U is held at gate 2: (A) D's read waits for the lock on `customers`, so D read U
+    // mid-write: the test fails at once, the sessions as its evidence; (B) the engine logged that
+    // D's read waits for this round's writes of the views it reads (its wave comes after U's).
     let f2 = at_gate(&g2, s.held_verb);
+    let mut waits = false;
     let r = wait_until(
-        "U's window-2 write held at gate 2 while D's read waits for its table lock",
+        "U's window-2 write held at gate 2 while the engine holds D's read back (the engine log \
+         filter must keep lazyview=debug)",
         t_ready(),
         || {
+            waits = waits || wave_logged(&log, &mut from);
             let (db, f2, fd) = (&db, f2.as_str(), down_read.as_str());
-            async move { Ok(sessions(db, f2).await? > 0 && sessions(db, fd).await? > 0) }
+            async move {
+                if sessions(db, f2).await? == 0 {
+                    return Ok(false);
+                }
+                ensure!(
+                    sessions(db, fd).await? == 0,
+                    "D's read waits for its table lock while U's window-2 write is held at gate 2: \
+                     D read U between the statements of U's write"
+                );
+                Ok(waits)
+            }
         },
     )
     .await;
     with_sessions(&ctx, &db, r).await?;
-    // 4. D reads U now, and writes what it read.
+    // 4. U's write completes, then D reads U and writes what it read.
+    exec(&mut h2, "COMMIT").await?;
     exec(&mut lock, "UNLOCK TABLES").await?;
     let seen_q = format!("SELECT COUNT(*) FROM {seen} WHERE id = 1");
     let r = wait_until(
-        "D's write of what it read while U was held",
+        "D's write of what it read after U's write",
         t_ready(),
         || {
             let (db, q) = (&db, seen_q.as_str());
@@ -319,7 +359,6 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
     )
     .await;
     with_sessions(&ctx, &db, r).await?;
-    exec(&mut h2, "COMMIT").await?;
     verify(&ctx, &mut eng, &db, &specs, "after both windows").await?;
 
     let history: Vec<String> = common::rows(
@@ -360,8 +399,9 @@ fn reg_chain_reads_no_keyless_unit_mid_write() {
     });
 }
 
-/// The same overlap over a keyed U: its row is upserted in place, one statement, so D reads it
-/// either before or after the change, never both.
+/// The same protocol over a keyed U: its row is upserted in place, one statement, so even a read
+/// beside the write would see it before or after the change; under clean cutoffs D still reads only
+/// after it.
 #[test]
 fn reg_chain_reads_a_keyed_upsert_whole() {
     scenario(

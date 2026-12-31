@@ -193,12 +193,11 @@ fi
 # #767 went red: the cell printed a SKIP the filter did not remove, and the gate read the
 # other test's single `filtered out` as the filter being honest.
 # D2 also takes the three chains:: tests (#1136): their subject is ONE live round that refreshes
-# an upstream view and the chained view reading it together (refresh_all_live), which places
-# the downstream read beside the upstream's write. With the supervisor off a flush refreshes one
-# view at a time (the sequential path), so that overlap cannot be placed and each test calls
+# an upstream view and the chained view reading it together (refresh_all_live), whose waves must
+# order the downstream read after the upstream's write. With the supervisor off a flush refreshes
+# one view at a time (the sequential path), so that round cannot be placed and each test calls
 # ctx.skip (tests/regressions/chains.rs). They are filtered here by the same --skip and proved by
-# the same two checks, and run for real in every supervisor-on cell's shard B, where the two red
-# ones are declared in tests/integration-known-red.txt (scoped to those cells).
+# the same two checks, and run for real in every supervisor-on cell's shard B.
 tests=(catchup::reg_one_lag_retry_per_target_at_a_time catchup::reg_retry_in_flight_lets_the_flush_sleep
   chains::reg_chain_reads_no_keyless_unit_mid_write chains::reg_chain_reads_a_keyed_upsert_whole
   chains::reg_chain_reads_no_replaced_key_mid_write)
