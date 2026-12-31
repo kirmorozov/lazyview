@@ -292,7 +292,10 @@ pub fn parse_definition_in(family: Family, def: &str) -> Result<ParsedDef> {
         bail!("the definition contains {statements} statements: {SINGLE_SELECT}");
     }
     let mut parser = crate::dialect::new_parser(family, rest.to_vec())?;
-    let mut query = parser.parse_query().context("parse SELECT")?;
+    let mut query = parser
+        .parse_query()
+        .map_err(crate::dialect::view_definition_error)
+        .context("parse SELECT")?;
     crate::dialect::fold_names(family, &mut query);
     // The servers refuse variables in a view (ERROR 1351) and their values change without a
     // source change.

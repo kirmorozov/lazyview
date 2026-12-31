@@ -16,6 +16,8 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
+use super::parser_with_limit;
+
 /// The PostgreSQL-family parse profile, one instance shared by [`tokenize_view`] and
 /// [`new_parser`].
 static PROFILE: PostgreSqlDialect = PostgreSqlDialect {};
@@ -48,10 +50,10 @@ pub(crate) fn tokenize(sql: &str) -> Option<Vec<TokenWithSpan>> {
         .ok()
 }
 
-/// A query parser over tokens with locations on the PostgreSQL-family profile: the
-/// `Parser::new(&PostgreSqlDialect {})` of the definition parser, so the profile has one home.
+/// A query parser over tokens with locations on the PostgreSQL-family profile, with the shared
+/// view-definition recursion limit applied.
 pub(crate) fn new_parser(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
-    Parser::new(&PROFILE).with_tokens_with_locations(tokens)
+    parser_with_limit(&PROFILE).with_tokens_with_locations(tokens)
 }
 
 /// The construct, if any, that only this family's server has and lazyview does not accept yet,

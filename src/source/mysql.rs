@@ -1244,9 +1244,8 @@ pub(crate) fn unescape_generation_expression(text: &str) -> String {
 pub(crate) fn generated_deps(expr: &str, names: &[String]) -> Option<Vec<usize>> {
     use sqlparser::ast::{visit_expressions, Expr};
     use sqlparser::dialect::MySqlDialect;
-    use sqlparser::parser::Parser;
     use std::ops::ControlFlow;
-    let e = Parser::new(&MySqlDialect {})
+    let e = crate::dialect::parser_with_limit(&MySqlDialect {})
         .try_with_sql(expr)
         .ok()?
         .parse_expr()

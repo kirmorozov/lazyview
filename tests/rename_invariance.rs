@@ -19,7 +19,6 @@ use common::rust_literals;
 use common::workload::Gen;
 use common::*;
 use lazyview::Snapshot;
-use sqlparser::parser::Parser;
 
 /// Neutral schema: entities in groups, a key-value table and a link table, both children
 /// of `entity` through cascading foreign keys.
@@ -415,7 +414,10 @@ fn run_pairs(test: &str, specs: Vec<ViewSpec>, alternate: bool) {
 }
 
 fn parses(family: Family, sql: &str) -> bool {
-    Parser::parse_sql(family.dialect(), sql).is_ok()
+    lazyview::dialect::parser_with_limit(family.dialect())
+        .try_with_sql(sql)
+        .and_then(|mut parser| parser.parse_statements())
+        .is_ok()
 }
 
 /// The SQL family a suite file writes its statements in: the PostgreSQL suites (`pgsrc_*.rs`) and
