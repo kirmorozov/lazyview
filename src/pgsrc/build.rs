@@ -44,9 +44,9 @@
 //!   the panic `Row::get` takes down the run with.
 //!
 //! The value codec is the target's own: each text cell becomes the row value through
-//! [`crate::target::postgres::cell_value`] — no second decoder beside the one the PostgreSQL
+//! [`crate::target::postgres::CellRead`] — no second decoder beside the one the PostgreSQL
 //! target's diff read already proves live. The session runs the four text-form GUCs that make
-//! those texts the forms `cell_value` is written for ([`READ_GUCS`], the first four of
+//! those texts the forms `CellRead` is written for ([`READ_GUCS`], the first four of
 //! `crate::target::postgres::session_setup`, pinned equal by a test below so the two cannot
 //! drift), and a PostgreSQL layout carries no epoch columns (D1), so the read casts every
 //! projection item to `text` instead.
@@ -133,7 +133,7 @@ fn export_create_sql(slot: &str) -> String {
 
 /// The four text-form GUCs the session runs before its snapshot transaction: the first four of
 /// [`crate::target::postgres::session_setup`], which is the crate's one statement of what the
-/// forms [`cell_value`] decodes are (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
+/// forms [`CellRead`] decodes are (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
 /// `extra_float_digits=1`). The fifth — the swap's `lock_timeout` — belongs to a target session
 /// doing DDL and has no meaning for a read. The test below pins the four equal to the target's,
 /// so the read cannot quietly decode forms the session never asked for.
@@ -522,7 +522,7 @@ impl ChunkRows {
 
 /// The build's read itself: the snapshot transaction, the rendered plan as its server-side
 /// cursor, and rows in chunks — each cell arriving as the `text` the read cast it to, read
-/// with `try_get` and turned into a row value by the target's own [`cell_value`].
+/// with `try_get` and turned into a row value by the target's own [`CellRead`].
 ///
 /// The read lives on the session it opened its transaction on, and the transaction is the
 /// snapshot: whoever starts a [`BuildRead`] on a client owns that client until [`BuildRead::finish`]
@@ -617,7 +617,7 @@ impl<'c> BuildRead<'c> {
     /// The next `rows` rows of the read, appended to `into` in layout order; answers how many it
     /// appended. Every cell is the `text` the read cast (asked for as `Option<&str>`, the exact type
     /// and nullability — never `Row::get`), and every cell becomes its row value through the
-    /// target's own decoder ([`CellRead`], [`crate::target::postgres::cell_value`]'s), which the
+    /// target's own decoder ([`CellRead`], one per column of the read), which the
     /// PostgreSQL target's diff read already proves against the same forms. The row's cells are
     /// taken **by position**, the rule the read was built on: the labels the read wrote are
     /// the layout's names for the operator's benefit, never the key anything is looked up by
@@ -975,7 +975,7 @@ mod tests {
     }
 
     /// The drift guard: the four forms this read asks its session for are the target's own
-    /// first four — the forms [`cell_value`] decodes. A fifth `SET` on the target's list may
+    /// first four — the forms [`CellRead`] decodes. A fifth `SET` on the target's list may
     /// join (it is the target's), and these four may never move without this test failing.
     #[test]
     fn the_read_asks_the_session_for_the_targets_own_text_forms() {

@@ -1,7 +1,7 @@
 //! PostgreSQL as a target: the statements and the connection of a `postgres://` target DSN.
 //! The connect level (PR T1) is real: [`PgConn`], its session ([`session_setup`]) and its
 //! [`WriteOpts`]; so are the type map and the text codec of PR T2 ([`pg_type`], [`param_text`],
-//! [`cell_value`]), which decide what a source column becomes here and how a value crosses.
+//! [`CellRead`]), which decide what a source column becomes here and how a value crosses.
 //! The statement functions below are real from the PR that owns them (T3: the DDL, T4: the
 //! upsert, the filter, the diff read and the swap); the ones of the write path are `PgConn`
 //! methods, because a PostgreSQL statement never runs on a MySQL connection, and the
@@ -485,7 +485,7 @@ fn keyset_after_text(
 /// The units are grouped and ordered by the **raw** columns and projected as text: a raw grouping
 /// rides the table's `_lv_unit` index (a text projection would sort the whole table every chunk),
 /// the walk resumes on the raw comparison too, and each projected text is decoded by
-/// [`cell_value`] — the currency [`PgConn::read_old`] reads the target's rows in, so a chunk this
+/// [`CellRead`] — the currency [`PgConn::read_old`] reads the target's rows in, so a chunk this
 /// hands out is a chunk the delete path binds and answers for key for key (T2's text currency).
 /// `NULLS LAST` on every column makes the order total over NULLable units,
 /// the one thing a resume needs to neither repeat nor skip a unit. `after` is the last key the
@@ -544,6 +544,9 @@ pub(crate) struct TargetUnitsPg<'a> {
     after: Option<Vec<Datum>>,
     /// The table has no more units for the cursor.
     done: bool,
+    /// One decoder per unit column, decided once for the whole walk ([`CellRead`]): a cell then
+    /// costs its parse only.
+    cells: Vec<CellRead>,
 }
 
 impl<'a> TargetUnitsPg<'a> {
@@ -555,6 +558,12 @@ impl<'a> TargetUnitsPg<'a> {
         chunk: usize,
         metrics: &'a Metrics,
     ) -> Self {
+        // A unit column holds a NULL only where the unit index is not the primary key (T3.2 — the
+        // same reading [`PgConn::read_old`] applies to its rows).
+        let primary = matches!(
+            unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
+            Some((true, _))
+        );
         Self {
             conn,
             schema: schema.to_string(),
@@ -564,6 +573,11 @@ impl<'a> TargetUnitsPg<'a> {
             limit: crate::mv::chunk_limit(layout.unit_pos.len(), chunk),
             after: None,
             done: false,
+            cells: layout
+                .unit_pos
+                .iter()
+                .map(|&pos| CellRead::of(&layout.cols[pos], !primary))
+                .collect(),
         }
     }
 
@@ -588,37 +602,27 @@ impl<'a> TargetUnitsPg<'a> {
             .await
             .with_context(|| format!("reading the units of {}.{}", self.schema, self.table))?;
         Metrics::add(&self.metrics.mv_queries, 1);
-        // A unit column holds a NULL only where the unit index is not the primary key (T3.2 — the
-        // same reading [`PgConn::read_old`] applies to its rows), and every text is decoded by
-        // [`cell_value`]: the currency of the target's own rows. That is what makes a key this
-        // hands out the key the diff compares and the delete path binds, and for the ordinary
-        // column types the key the source itself answers with (`mv::vanished`), which is what
-        // keeps that read on its fast path; where the two spellings cannot agree (a `jsonb` unit
-        // is the case) the read degrades to `Vanished::Ambiguous` and the chunk is refreshed from
-        // the source instead — still one bounded read of one chunk, never the view.
-        let primary = matches!(
-            unit_index(
-                self.layout,
-                &KeyPlan::for_layout(self.layout, Kind::Postgres)
-            ),
-            Some((true, _))
-        );
+        // Every text is decoded by the unit column's [`CellRead`]: the currency of the target's own
+        // rows. That is what makes a key this hands out the key the diff compares and the delete
+        // path binds, and for the ordinary column types the key the source itself answers with
+        // (`mv::vanished`), which is what keeps that read on its fast path; where the two
+        // spellings cannot agree (a `jsonb` unit is the case) the read degrades to
+        // `Vanished::Ambiguous` and the chunk is refreshed from the source instead — still one
+        // bounded read of one chunk, never the view.
+        // Cost per chunk: `rows` is at most `limit` (the statement's `LIMIT`); per row one key of
+        // `unit_pos.len()` datums (the output); per cell a `&str` borrowed from the driver's row
+        // and [`CellRead::value`]'s parse. No query beyond the one above.
         let mut keys: Vec<Key> = Vec::with_capacity(rows.len());
         for r in &rows {
-            let mut k: Vec<Datum> = Vec::with_capacity(self.layout.unit_pos.len());
-            for (j, &pos) in self.layout.unit_pos.iter().enumerate() {
-                let col = &self.layout.cols[pos];
-                let text = r.try_get::<_, Option<String>>(j).with_context(|| {
+            let mut k: Vec<Datum> = Vec::with_capacity(self.cells.len());
+            for (j, (cell, &pos)) in self.cells.iter().zip(&self.layout.unit_pos).enumerate() {
+                let text = r.try_get::<_, Option<&str>>(j).with_context(|| {
                     format!(
                         "decoding unit column {} ({}) of {}.{}",
-                        pos, col.name, self.schema, self.table
+                        pos, self.layout.cols[pos].name, self.schema, self.table
                     )
                 })?;
-                k.push(Datum::from_value(cell_value(
-                    text.as_deref(),
-                    col,
-                    !primary,
-                )));
+                k.push(Datum::from_value(cell.value(text)));
             }
             keys.push(k.into_boxed_slice());
         }
@@ -2233,18 +2237,19 @@ impl PgConn {
     }
 
     /// The current rows of the units in `chunk` (all rows when `None`), for a diff (T4.4). Every
-    /// column is fetched as `col::text`, the form [`cell_value`] decodes, so the read needs no
+    /// column is fetched as `col::text`, the form [`CellRead`] decodes, so the read needs no
     /// `with-*` type feature either. Not `layout.read_list()` / `normalize`: those are the MySQL
     /// family's SQL (`UNIX_TIMESTAMP`, `src/mv.rs:269-282`). Called by `supervisor::write_once`
     /// on the op's [`PgConn`] from the write pool (T5.1).
     /// Cost per call: one query; SQL/filter construction is O(layout.cols) plus O(chunk keys ×
-    /// unit columns) for `Some(chunk)`. Let `R_old` be the rows selected by that filter. The driver
-    /// rows and rows-plus-output vectors allocate O(R_old × layout.cols) values, with optional
-    /// text/Value allocations per cell; decoding is O(R_old × layout.cols) cell steps, plus the
-    /// primary-key membership scan when present. `Some(chunk)` bounds the filter keys and their
-    /// parameters by the chunk and `MAX_PARAMS`; `None` uses `WHERE TRUE` for the separate
-    /// whole-view fallback, where `R_old` is that fallback's source row count and no chunk bound is
-    /// claimed. The write retry therefore repeats only this operation's `R_old + R_new` input, not
+    /// unit columns) for `Some(chunk)`, and one [`CellRead`] per column (O(layout.cols × unit
+    /// columns) for the NOT NULL reading, once per call). Let `R_old` be the rows selected by that
+    /// filter. The driver rows and rows-plus-output vectors allocate O(R_old × layout.cols)
+    /// values; a cell's text is borrowed from its driver row and its `Value` allocates only its
+    /// own bytes ([`CellRead`]'s cost line); decoding is O(R_old × layout.cols) parses.
+    /// `Some(chunk)` bounds the filter keys and their parameters by the chunk and `MAX_PARAMS`;
+    /// `None` uses `WHERE TRUE` for the separate whole-view fallback, where `R_old` is that
+    /// fallback's source row count and no chunk bound is claimed. The write retry therefore repeats only this operation's `R_old + R_new` input, not
     /// another chunk or the event stream.
     pub(crate) async fn read_old(
         &self,
@@ -2277,20 +2282,26 @@ impl PgConn {
         let rows = self.client.query(sql.as_str(), &binds).await?;
         Metrics::add(&metrics.mv_queries, 1);
         // A column is NOT NULL exactly where the build put one (T3.2), which is what tells a NULL
-        // that can only be the zero date from one that is a real NULL (D5).
+        // that can only be the zero date from one that is a real NULL (D5). Decided once per
+        // column of this read ([`CellRead`]), so a cell costs its parse only.
         let primary = matches!(
             unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
             Some((true, _))
         );
+        let cells: Vec<CellRead> = layout
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| CellRead::of(c, !(primary && layout.unit_pos.contains(&i))))
+            .collect();
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
-            let mut values = Vec::with_capacity(layout.cols.len());
-            for (i, c) in layout.cols.iter().enumerate() {
-                let nullable = !(primary && layout.unit_pos.contains(&i));
-                let value = r.try_get::<_, Option<String>>(i).with_context(|| {
+            let mut values = Vec::with_capacity(cells.len());
+            for (i, (c, cell)) in layout.cols.iter().zip(&cells).enumerate() {
+                let text = r.try_get::<_, Option<&str>>(i).with_context(|| {
                     format!("reading column `{}` of `{schema}.{table}`", c.name)
                 })?;
-                values.push(cell_value(value.as_deref(), c, nullable));
+                values.push(cell.value(text));
             }
             out.push(values);
         }
@@ -2444,7 +2455,7 @@ impl PgConn {
     /// The lookup paths' read of the materialized table (the PostgreSQL arm of
     /// [`crate::target::Conn::read_materialized`], T6): the DISTINCT unit columns of the rows a
     /// chunk of keys, or a pinned cascade child's presence column, selects. Every column comes
-    /// back as `col::text` and [`cell_value`] decodes it, as in [`PgConn::read_old`], so the read
+    /// back as `col::text` and [`CellRead`] decodes it, as in [`PgConn::read_old`], so the read
     /// needs no `with-*` type feature and the values are the ones `crate::mv` compares.
     ///
     /// The read is keyset-paginated over those exact text expressions. Each statement has
@@ -2485,11 +2496,17 @@ impl PgConn {
         };
         let per = crate::mv::chunk_limit(layout.unit_pos.len(), batch).max(1);
         // A unit column is NOT NULL exactly where the build put one (T3.2): what tells a NULL
-        // that can only be the zero date from a real one (D5), as in `read_old`.
+        // that can only be the zero date from a real one (D5), as in `read_old`. One decoder per
+        // unit column for the whole read ([`CellRead`]).
         let primary = matches!(
             unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
             Some((true, _))
         );
+        let cells: Vec<CellRead> = layout
+            .unit_pos
+            .iter()
+            .map(|&p| CellRead::of(&layout.cols[p], !primary))
+            .collect();
         let mut after: Option<Vec<Option<String>>> = None;
         let mut total = 0usize;
         loop {
@@ -2523,30 +2540,33 @@ impl PgConn {
                 return Ok(total);
             }
             let mut out = UnitSet::default();
-            // Keep only the last row's raw text for the next keyset predicate. Decoding is the
-            // old read's cell_value path; the cursor never goes through a lossy Datum round trip.
-            let mut last_raw = None;
+            // Per row: one `Vec<Value>` of `unit_pos.len()` (the unit the set keeps); per cell a
+            // `&str` borrowed from the driver's row and [`CellRead::value`]'s parse. Decoding is
+            // `read_old`'s; the cursor never goes through a lossy Datum round trip.
             for r in &rows {
-                let mut raw = Vec::with_capacity(layout.unit_pos.len());
-                let mut values = Vec::with_capacity(layout.unit_pos.len());
-                for (i, &p) in layout.unit_pos.iter().enumerate() {
-                    let nullable = !(primary && layout.unit_pos.contains(&p));
-                    let column = &layout.cols[p];
-                    let text = r.try_get::<_, Option<String>>(i).with_context(|| {
-                        format!("reading column `{}` of `{schema}.{table}`", column.name)
+                let mut values = Vec::with_capacity(cells.len());
+                for (i, (cell, &p)) in cells.iter().zip(&layout.unit_pos).enumerate() {
+                    let text = r.try_get::<_, Option<&str>>(i).with_context(|| {
+                        format!("reading column `{}` of `{schema}.{table}`", layout.cols[p].name)
                     })?;
-                    raw.push(text.clone());
-                    values.push(cell_value(text.as_deref(), column, nullable));
+                    values.push(cell.value(text));
                 }
                 crate::target::insert_materialized_row(&mut out, values);
-                last_raw = Some(raw);
             }
             total += rows.len();
             sink(out)?;
             if rows.len() < per {
                 return Ok(total);
             }
-            after = last_raw;
+            // The next keyset predicate resumes after the last row's raw text: owned once per
+            // batch, never per row.
+            let last = &rows[rows.len() - 1];
+            after = Some(
+                (0..layout.unit_pos.len())
+                    .map(|i| last.try_get::<_, Option<String>>(i))
+                    .collect::<std::result::Result<_, _>>()
+                    .with_context(|| format!("reading the cursor row of `{schema}.{table}`"))?,
+            );
         }
     }
 }
@@ -3198,7 +3218,7 @@ async fn delete_rows_exact<C: GenericClient>(
 /// Integers are decimal, floats use Rust's `Display` (the shortest form that round-trips, which
 /// `extra_float_digits = 1` makes PostgreSQL agree with bit for bit, D4), `Bytes` goes as itself
 /// for `text`/`numeric`/`jsonb` and as `\x`+hex for `bytea` (the session's `bytea_output`), and
-/// the zero date is written NULL (D5, see [`cell_value`]).
+/// the zero date is written NULL (D5, see [`CellRead`]).
 pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> {
     match v {
         Value::NULL => None,
@@ -3215,7 +3235,7 @@ pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> 
         },
         Value::Date(y, m, d, h, i, s, us) => {
             // D5: a target has no zero date, so it is written NULL and read back as one only in
-            // a column the layout marks NOT NULL (see [`cell_value`]).
+            // a column the layout marks NOT NULL (see [`CellRead`]).
             if *y == 0 || *m == 0 || *d == 0 {
                 return None;
             }
@@ -3243,17 +3263,12 @@ pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> 
     }
 }
 
-/// The inverse of [`param_text`]: one cell of a diff read (the driver yields `None` for a SQL
-/// NULL; a `&str` could not tell an empty `text` value from NULL) into the `Value` shape
-/// [`crate::mv::Layout::normalize`] produces, so `diff` compares the two engines' rows with no
-/// change of its own. A cell that does not parse stays `Bytes` - a surprise stays visible instead
-/// of quietly becoming a NULL.
+/// One cell through a decoder decided for it alone: the tests' shorthand for
+/// `CellRead::of(col, nullable).value(text)`. Every read decides its [`CellRead`]s once per column
+/// instead, so no row loop runs the type map (the per-cell cost line is [`CellRead`]'s).
+#[cfg(test)]
 pub(crate) fn cell_value(text: Option<&str>, col: &MvCol, nullable: bool) -> Value {
-    match text {
-        // A NULL runs no type map: only D5's rule reads the column.
-        None => null_cell(col, nullable),
-        Some(text) => CellForm::of(col).value(text),
-    }
+    CellRead::of(col, nullable).value(text)
 }
 
 /// D5: the writer sends NULL for the zero date, so in a NOT NULL date column a NULL can only mean
@@ -3266,11 +3281,27 @@ fn null_cell(col: &MvCol, nullable: bool) -> Value {
     }
 }
 
-/// [`cell_value`] with its answer to the column decided once: a read that takes many rows of one
-/// layout (the PostgreSQL source's build read, `crate::pgsrc::build::BuildRead`) keeps one per
-/// column. Deciding is [`pg_type`] plus the type's lower case (three `String`s); a cell then costs
-/// its parse and nothing else, and both paths answer through the same [`CellForm::value`] and
-/// [`null_cell`].
+/// The inverse of [`param_text`]: the decoder of one column's cells, each the `::text` a read cast
+/// (the driver yields `None` for a SQL NULL; a `&str` could not tell an empty `text` value from
+/// NULL), into the `Value` shape [`crate::mv::Layout::normalize`] produces, so `diff` compares the
+/// two engines' rows with no change of its own. A cell that does not parse stays `Bytes` - a
+/// surprise stays visible instead of quietly becoming a NULL.
+///
+/// Decided once per column of a read: every row loop that decodes the target's or a PostgreSQL
+/// source's text ([`PgConn::read_old`], [`PgConn::read_materialized`], [`TargetUnitsPg`],
+/// `crate::pgsrc::build::BuildRead`) builds one per column before its first row.
+///
+/// Cost. Once per column per read ([`Self::of`]): [`pg_type`] and the type's lower case, O(type
+/// text) with a few `String`s. Per cell ([`Self::value`]): no query and no collection walked; a
+/// NULL is a copy of [`Self::null`] (no heap); else one parser of `src/source/pgtext.rs` over the
+/// cell's text, O(its bytes) — `Int`/`WideInt`/`Float`/`Bit` and the `Date`/`Time` clocks
+/// (fraction included, `micros`) allocate nothing; the one allocation is the output `Value`'s own
+/// bytes for `Text` (numeric/text/jsonb), a decoded `Bytea`, or a cell that does not parse. The
+/// callers' rows per statement: [`TargetUnitsPg`] at most its `limit` (`LIMIT`, `cfg.query_chunk`
+/// clamped by [`crate::mv::chunk_limit`]), `read_materialized` at most `per` (`LIMIT`, the same
+/// clamp), `read_old` the rows of one [`UnitChunk`]'s keys (or the whole-view fallback's, `None`),
+/// and the build read one `FETCH FORWARD` of the fill's chunk; each holds one output row vector of
+/// its column count per row, and a cell's text is borrowed from the driver's row.
 #[derive(Debug, Clone)]
 pub(crate) struct CellRead {
     form: CellForm,
