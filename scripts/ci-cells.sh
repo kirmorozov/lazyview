@@ -17,8 +17,8 @@
 #                                               so rule 6 refuses any of them there -- which is what keeps
 #                                               the guard from being swapped for a same-named stub
 #   scripts/ci-cells.sh --required BASE HEAD    the blocking check names a ready PR with that diff must pass
-#   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT and
-#                                               LABELS in the environment and the PR's files on stdin
+#   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT,
+#                                               LABELS and PUSH_PATHS in the environment and files on stdin
 #   scripts/ci-cells.sh --binaries RUN          the suites a cell shard runs (RUN: a b c d excl chaos)
 #   scripts/ci-cells.sh --bin-groups            the test-binary archives build-tests packs: "<group>\t<suites>"
 #                                               (one per job group; each job downloads test-bins-<group>)
@@ -64,8 +64,10 @@
 # Events: a DRAFT pull request runs base (or none) UNLESS it is labelled `ci:full`, which runs the full
 # set on EVERY pull_request event, draft included (lv-super 2026-12-03: the author gets the full proof
 # from the PR's own run, with no separate workflow_dispatch for the same commit); a READY one runs what
-# its paths select; a push to main or v* and workflow_dispatch run full. No run of THIS script's file
-# (.github/workflows/ci.yml) runs the 30-minute soak any more: #327 moved `soak-smoke` and the two
+# its paths select; a tag push and workflow_dispatch run full. A main push whose scope job supplies a
+# readable, non-empty diff with PUSH_PATHS=true uses that same map only to recognise the prose-only
+# case: any other path, an empty diff, or PUSH_PATHS=false keeps the comprehensive main run. No run of
+# THIS script's file (.github/workflows/ci.yml) runs the 30-minute soak any more: #327 moved `soak-smoke` and the two
 # advisory cluster legs to .github/workflows/soak.yml, the graph nightly.yml calls on the schedule, so
 # `soak30` is false for every event of ci.yml and a branch proves the smoke with
 # `gh workflow run nightly.yml --ref <branch> -f long_soak=true` (the wrapper forwards that box to
@@ -1143,6 +1145,26 @@ select_units() { # paths as args, else stdin
   normalize "${got[@]}"
 }
 
+# The main-push prose boundary is deliberately narrower than the map's general `none` unit:
+# docs/**, README.md and other Markdown outside the CI-controlled directories. LICENSE and every
+# other non-Markdown path keep the full main verification. Each path must also select `none` by
+# the same first-match map used for a pull request.
+prose_only() { # paths on stdin
+  local p r
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    case $p in
+      docs/*) ;;
+      .github/*|scripts/*) return 1;;
+      *.md) ;;
+      *) return 1;;
+    esac
+    r=$(rule_of "$p")
+    [ "${r#* }" = none ] || return 1
+  done
+  return 0
+}
+
 # Does this set of units run <unit>? `full` is the union of every unit, so it answers every question
 # yes. That is right for a question that only ADDS jobs (--jobs, the cells of one unit), and wrong for
 # a question asked to EXCLUDE something -- which is why the groups side of the latest-LTS test below
@@ -1379,7 +1401,24 @@ scope() {
         u=full
       else u=$(select_units <<<"$files"); fi
       ;;
-    push) u=full;;                                   # main and v*: the full set; the smoke is soak.yml's nightly job
+    push)
+      # The workflow sets PUSH_PATHS only after checking that BEFORE is an ancestor of SHA and reading
+      # BEFORE..SHA. Thus a tag, a first/force-pushed commit, or a failed diff cannot select a small set.
+      # A readable main diff selects the prose set only when every changed path does; code keeps full.
+      if [ "${PUSH_PATHS:-false}" = true ]; then
+        files=$(cat)
+        if [ -z "$files" ]; then
+          echo "::warning title=run scope::the main push's changed-path list is empty or unavailable, so this run takes the full set" >&2
+          u=full
+        elif prose_only <<<"$files"; then
+          u=none
+        else
+          u=full
+        fi
+      else
+        u=full
+      fi
+      ;;
     workflow_dispatch)
       # `selected=true` proves the path-selected set of the PR named by the dispatch, exactly as a ready
       # pull request would -- NOT the comprehensive set, and never the 30-minute soak (rule 6): that is
@@ -1442,7 +1481,7 @@ explain() {
   echo "- pull_request labelled ci:full: the full set, WITHOUT the 30-minute soak (no pull request runs it: rule 6 of the self-test)."
   echo "- pull_request labelled ci:selected: the PATH-SELECTED required set (a ready pull request's set) on the DRAFT, WITHOUT the 30-minute soak — the lander's way to prove the head before readying so ready reuses it."
   echo "- workflow_dispatch: the full set of ci.yml, WITHOUT the 30-minute soak (#327): a branch proves the smoke and the two advisory cluster legs with \`gh workflow run nightly.yml --ref <branch> -f long_soak=true\` (the wrapper forwards that box to soak.yml, whose own \`long_soak\` box runs the legs once the file is on the default branch). With the \`selected\` input (ci-selected-label.yml): the PR's path-selected set on the branch head, no soak — the draft proof."
-  echo "- push to main or v*: the full set, without the soak."
+  echo "- push to a tag: the full set, without the soak. A main push with a readable diff runs the prose set only for an all-prose diff; every other main push keeps the full set."
   echo "- schedule (nightly.yml on main): NOT this file at all. nightly.yml calls .github/workflows/soak.yml — its \`soak-smoke\` (the 30-minute smoke on $SOAK_FLAVORS) plus the two advisory cluster legs (#327: the nightly used to call ci.yml, which forced its token ceiling to grant the publish scopes ci.yml's image/release jobs ask for)."
   echo
   echo "## Units: check names, test binaries, flavors"
@@ -2219,6 +2258,35 @@ PINS
     || die "--scope failed inside the self-test (a plain workflow_dispatch)"
   { grep -qx 'full=true' <<<"$sc" && grep -qx 'soak30=false' <<<"$sc"; } \
     || err "a plain workflow_dispatch lost the comprehensive set, or claimed the 30-minute soak: soak-smoke is soak.yml's job now (#327), so no run of ci.yml can have it (only the selected input changes the tier)"
+  # A main push uses the path map only for a readable, non-empty prose diff. The workflow sets
+  # PUSH_PATHS after checking BEFORE..SHA; tags and missing/zero/non-ancestor bases leave it false.
+  files=$'docs/guide.md\nREADME.md'
+  sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
+    || die "--scope failed inside the self-test (docs-only main push)"
+  { grep -qx 'units=none' <<<"$sc" && grep -qx 'code=false' <<<"$sc" &&
+    grep -qx 'heavy=false' <<<"$sc" && grep -qx 'full=false' <<<"$sc" &&
+    grep -qxF 'cells=[]' <<<"$sc" && grep -qx 'e2e=false' <<<"$sc" &&
+    grep -qx 'soak=false' <<<"$sc" && grep -qx 'cluster=false' <<<"$sc"; } \
+    || err "a docs-only main push did not select only the prose scope"
+  files=$'docs/nested/guide.md\nnotes.md'
+  sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
+    || die "--scope failed inside the self-test (nested prose main push)"
+  grep -qx 'units=none' <<<"$sc" || err "nested docs and a root Markdown file were not recognised as prose"
+  files=$'docs/guide.md\nsrc/engine.rs'
+  sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
+    || die "--scope failed inside the self-test (docs plus code main push)"
+  grep -qx 'full=true' <<<"$sc" || err "a docs-plus-code main push did not keep the full run"
+  for files in 'src/engine.rs' 'scripts/example.md' '.github/workflows/ci.yml' 'LICENSE' 'README'; do
+    sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
+      || die "--scope failed inside the self-test (non-prose main push)"
+    grep -qx 'full=true' <<<"$sc" || err "a non-prose main push [$files] did not keep the full run"
+  done
+  sc=$(EVENT=push PUSH_PATHS=true scope <<<'' 2>/dev/null) \
+    || die "--scope failed inside the self-test (unavailable main push diff)"
+  grep -qx 'full=true' <<<"$sc" || err "an unavailable main push diff did not fail closed to full"
+  sc=$(EVENT=push PUSH_PATHS=false scope <<<'docs/guide.md' 2>/dev/null) \
+    || die "--scope failed inside the self-test (main push without a readable diff)"
+  grep -qx 'full=true' <<<"$sc" || err "a main push without PUSH_PATHS did not keep the full run"
   # 9. --names and --soak30-names: the check names a run of either file reports must come from the map,
   #    so the ids asked for must exist in ci.yml or soak.yml, the 30-minute names must be soak.yml's own
   #    soak-smoke names -- and they must never be a line of any --jobs set, which is what keeps a pull
