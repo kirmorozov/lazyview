@@ -150,13 +150,14 @@ and the table is dropped ([changes while running](docs/views.md#changes-while-ru
   the rows it affects, or does not support that construct yet (`NOW()` and other non-deterministic
   functions, set operations such as `UNION`/`INTERSECT`/`EXCEPT`, a few more, see
   [what makes a view full](docs/views.md#what-makes-a-view-full)). A full view is rebuilt into a
-  shadow table and swapped in, so changes reach it within about `LAZYVIEW_FULL_REFRESH_MS` (60 s)
+  shadow table and swapped in, so changes reach it within about `LAZYVIEW_FULL_REFRESH_MS` (10 min)
   plus one build.
 * Changed definitions and `ALTER`, `TRUNCATE` or `RENAME` of a source table are handled online: a
   new table is built next to the live one and swapped in online (an atomic `RENAME TABLE` on
   MySQL-family targets, a transactional rename on PostgreSQL targets).
-* After a crash or restart, lazyview resumes from the binlog position saved in `_lazyview_status`
-  (details: [internals](docs/internals.md)).
+* After a crash or restart, lazyview resumes from the binlog position saved in `_lazyview_status`;
+  a view kept in full mode is instead built from a whole read at startup (details:
+  [internals](docs/internals.md)).
 
 **Speed** (measured, not a budget; nightly run
 [49808858785](https://github.com/kirmorozov/lazyview/actions/runs/49808858785) of 2026-12-16 on a

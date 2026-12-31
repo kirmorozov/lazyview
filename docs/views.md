@@ -445,9 +445,10 @@ How full mode behaves:
   it; they never restart it. A rebuild that fails is retried with exponential backoff (1 s,
   doubling, at most 64 s between two tries), or right away when a table it reads is altered,
   renamed or created.
-* Rebuilds start at most once per `LAZYVIEW_FULL_REFRESH_MS` (default 60 s), measured from the
-  start of the previous one. Under constant writes a full view is therefore up to about one
-  interval plus one build behind. `0` rebuilds as soon as possible.
+* Routine rebuilds start at most once per `LAZYVIEW_FULL_REFRESH_MS` (default 10 min), measured from
+  the start of the previous one. Under constant writes a full view is therefore up to about one
+  interval plus one build behind. `0` rebuilds as soon as possible. A resume start is different:
+  a full-mode view is built from a whole read rather than resumed.
 * Views are only refreshed when a source table changes, never because time passes. A view that
   filters on `NOW()` is not updated while its tables are idle.
 * A rebuild runs the whole query, so keep full-mode views cheap, or remove the construct that
@@ -724,8 +725,9 @@ This is not a guarantee for:
 * a target that has been shed (its kept debt no longer holds X; it is owed a catch-up build and is
   not current until that build lands); or
 * a `full`-mode view, whose refresh/rebuild schedule is controlled by `LAZYVIEW_FULL_REFRESH_MS`
-  (default 60 s). Do not use X as its freshness proof; inspect `_lazyview_state.refreshed_at` and
-  the target state instead.
+  (default 10 min). Do not use X as its freshness proof; inspect `_lazyview_state.refreshed_at`,
+  the target state, and `/stats` `since` instead. A resume start rebuilds it from a whole read
+  rather than resuming it.
 
 For a chain, X covers only the first level. The upstream view's writes are new transactions on the
 source, logged after the changes that caused them, so a dependent view need not have their effect at

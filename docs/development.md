@@ -876,9 +876,13 @@ What a run is judged on. A check pauses the writers, waits (bounded) for the eng
 source's position, and only then compares every view with its oracle, both reads in one consistent
 snapshot. Routine whole-view rebuilds of a view the engine keeps in `full` mode
 (`_lazyview_state.mode`) happen at most once per `LAZYVIEW_FULL_REFRESH_MS` while its tables change.
-Until that rebuild goes live, its oldest pending change holds the engine's reported and saved positions
-there, so the check's catch-up waits for the rebuild and the oracle comparison includes the full-mode
-view too. The harness allows one failed connect cycle and one timed-out statement, using the engine's
+A maintained full-mode view's own deferred buffer does not hold the engine's reported or saved
+positions while it waits for its refresh slot; a start rebuilds that view from a whole read instead
+of resuming it. During a routine rebuild, the live buffer holds those positions until the swap.
+The harness waits for the position every view reflects (`lazyview_views_applied_binlog_pos` in the
+process form), so its catch-up still waits for the full-mode rebuild and the oracle comparison includes
+that view too.
+The harness allows one failed connect cycle and one timed-out statement, using the engine's
 timeout bounds, plus one full-refresh interval; the post-event settle check uses the same bound.
 
 A view that still disagrees on its re-check ends the run there and then, because a schema that
