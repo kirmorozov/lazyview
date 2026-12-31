@@ -1826,15 +1826,19 @@ jobs:
     # (src/analyzer/tests/golden_plans.rs) — at the base tree and at this head, and
     # diffs the two printings: same plans green; different plans RED with the first lines and the
     # count in the job summary, unless the PR carries the `plans-change` label (owner: a planned
-    # change is a reviewed diff, and the label is how the author says so). Both sides render the
-    # HEAD's corpus: the corpus is extracted by scripts/extract-golden-corpus.py into the job's
-    # own output dir (gp/corpus/), never committed; the base side is the base's planner over the
-    # head's corpus, so the diff is pure planner drift. A push to main compares with NOTHING
+    # change is a reviewed diff, and the label is how the author says so). On a pull request the
+    # head is the run's MERGE REF (github.sha), the commit `build-tests` built the head binary
+    # from, and the base is its first parent: the corpus, the command overlaid on the base and the
+    # cache key all come from that one checkout (#1110: a PR head older than a change to the
+    # command rendered the base with the old command and the head with the new one). Both sides
+    # render the HEAD's corpus: the corpus is extracted by scripts/extract-golden-corpus.py into
+    # the job's own output dir (gp/corpus/), never committed; the base side is the base's planner
+    # over the head's corpus, so the diff is pure planner drift. A push to main compares with NOTHING
     # (the choice, since a push has no base to compare with): the pushed commit IS the base the
     # next PR compares against, so the push generates its plans and writes them to the plans
     # cache. Caching (owner 2026-12-20: "ci can keep caching"): the base's generated plans live
     # in actions/cache under `golden-plans-<base sha>-<hash of the generator and the corpus>`
-    # (gp/tool/scripts/golden-plans.sh key; the corpus part is the definitions and the catalog, not
+    # (scripts/golden-plans.sh key; the corpus part is the definitions and the catalog, not
     # the file:line labels), so a pull request that renders its base's corpus generates ONLY its
     # own side — the head's binary is this run's `test-bins` artifact and the base's plans are a
     # cache hit, no compile in the job at all; a cache miss (also: a PR that adds or edits a
@@ -1853,10 +1857,6 @@ jobs:
       contents: read
       issues: read
       pull-requests: read
-    # The script is loaded from gp/tool (the workflow commit), while its code-tree arguments stay
-    # rooted at the PR head checkout. This matters for PRs whose head predates #874.
-    env:
-      GOLDEN_PLANS_TREE: ${{ github.workspace }}
     # The hit path is minutes (one artifact download + four dump runs). The 40-min bound is the
     # miss path: one cargo test --lib build (rust-cache warm ~5-10 min, cold ~15-20). It is a
     # hang guard, not an expected time.
@@ -1869,21 +1869,15 @@ jobs:
         if: needs.scope.outputs.code == 'true'
         with:
           persist-credentials: false
-          # the PR's own head (not the merge ref): the head side must be the PR's code. Full
-          # history for a pull request / dispatch run: a pull request base is the merge ref's
-          # FIRST PARENT (fetched below), while a dispatch keeps its merge base; a push needs neither.
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
-      - name: checkout the workflow's golden-plans tooling
-        # The code checkout above can be older than #874 and have none of these scripts. Load the
-        # tools from this workflow's own commit (the PR merge ref on pull_request), not from HEAD.
-        if: needs.scope.outputs.code == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          path: gp/tool
+          # github.sha: on a pull request the MERGE REF, the very commit `build-tests` built the
+          # head binary from (#1110). NOT the PR's own head: a head older than a change on main to
+          # the command (golden_plans.rs) or the tooling would put its old command on the base side
+          # and in the cache key while the head binary carries main's. This checkout is also the
+          # workflow's own commit, so the scripts below are this run's tooling. Full history for a
+          # pull request / dispatch run: a pull request base is the merge ref's FIRST PARENT, while
+          # a dispatch keeps its merge base; a push needs neither.
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'push' && '1' || '0' }}
       - name: extract the corpus
         # The corpus is GENERATED OUTPUT, never committed (owner 2026-12-20). The extractor
         # scans the suites' own sources (VIEW_CORPUS plus every static case(...)/ViewSpec::new
@@ -1894,7 +1888,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p gp/corpus
-          gp/tool/scripts/golden-plans.sh extract . gp/corpus
+          scripts/golden-plans.sh extract . gp/corpus
       - name: the plans-cache key
         if: needs.scope.outputs.code == 'true'
         id: keys
@@ -1905,10 +1899,9 @@ jobs:
           if [ "$EVENT" = push ]; then
             base=$GITHUB_SHA   # a push has no base to compare (job header): it CACHES its own plans
           elif [ "$EVENT" = pull_request ]; then
-            # The head binary was built from this run's pull_request MERGE REF. Fetch that exact
-            # commit and use its FIRST PARENT: the main tree the head binary was built on top of,
+            # The checkout IS this run's pull_request MERGE REF, the commit the head binary was
+            # built from: its FIRST PARENT is the main tree the head binary was built on top of,
             # not the PR head's older merge-base with main.
-            git fetch --no-tags origin "$GITHUB_SHA"
             base=$(git rev-parse "$GITHUB_SHA^1")
           else
             # Keep the existing workflow_dispatch behaviour.
@@ -1917,7 +1910,7 @@ jobs:
           # the key names the corpus fingerprint too (golden-plans.sh key): a cached base dump
           # rendered over another corpus (an earlier head of this PR, or main's corpus when this PR
           # adds a definition) is never paired with this head's dump
-          key=$(gp/tool/scripts/golden-plans.sh key "$base" gp/corpus)
+          key=$(scripts/golden-plans.sh key "$base" gp/corpus)
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "base commit \`$base\`, plans-cache key \`$key\`" >> "$GITHUB_STEP_SUMMARY"
@@ -1983,9 +1976,9 @@ jobs:
             echo "::warning::the base's tree does not build the head's command: the planner internals moved, and with them what the command can compile against — no comparison is possible"
             echo "- the base tree does not build the command (planner internals drifted): no comparison possible; the \`plans-change\` label was taken as saying this is planned" >> "$GITHUB_STEP_SUMMARY"
           }
-          gp/tool/scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
+          scripts/golden-plans.sh base-tree gp/build-tree '${{ steps.keys.outputs.base }}' HEAD \
             || { [ "$PLANS_CHANGE" = 1 ] || exit 1; drift; exit 0; }
-          if ! exe=$(gp/tool/scripts/golden-plans.sh build gp/build-tree); then
+          if ! exe=$(scripts/golden-plans.sh build gp/build-tree); then
             # cargo's own error is already in the log (build writes it to build.err and the ::error::
             # line). Without the label this is red: a command that does not compile against the base
             # is exactly the drift an unlabelled PR must not carry.
@@ -1994,8 +1987,8 @@ jobs:
             exit 0
           fi
           chmod +x "$exe"
-          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
-            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
+          { scripts/golden-plans.sh dump "$exe" mysql    gp/base/plans-mysql.txt     gp/corpus
+            scripts/golden-plans.sh dump "$exe" postgres gp/base/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: get the test binaries (built once by build-tests)
         # #448/#532: bounded below the job timeout, with ONE retry below.
@@ -2024,8 +2017,8 @@ jobs:
           exe=$(awk -F'\t' '$1 == "lib" { print $2 }' ci-bins/ci-manifest.tsv)
           { [ -n "$exe" ] && [ -x "$exe" ]; } \
             || { echo "::error::no lib test binary in ci-bins/ci-manifest.tsv (suite 'lib')" >&2; exit 1; }
-          { gp/tool/scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
-            gp/tool/scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
+          { scripts/golden-plans.sh dump "$exe" mysql    gp/head/plans-mysql.txt     gp/corpus
+            scripts/golden-plans.sh dump "$exe" postgres gp/head/plans-postgres.txt gp/corpus; } \
             | tee -a "$GITHUB_STEP_SUMMARY"
       - name: same plans at the base and at the head
         # The check. A push to main never lands here (job header: nothing to compare); a
@@ -2060,7 +2053,7 @@ jobs:
           fi
           export PLANS_CHANGE
           echo "PLANS_CHANGE=$PLANS_CHANGE (from $PLANS_CHANGE_SOURCE)" | tee -a "$GITHUB_STEP_SUMMARY"
-          gp/tool/scripts/golden-plans.sh compare gp/base gp/head
+          scripts/golden-plans.sh compare gp/base gp/head
       - name: cache the generated base plans (miss)
         # Only re-runs of THIS PR read a pull-request-scoped entry — which is exactly the point:
         # a retry after an unrelated failure does not pay for the base build twice.
