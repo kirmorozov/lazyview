@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::analyze::follow::Statements;
+use crate::analyze::follow::{self, Statements};
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, PartialUnits, Pinned, ViewPlan};
 use crate::catalog::{Column, ForeignKey, Generated, TableInfo};
 
@@ -61,6 +61,8 @@ fn eq<T: PartialEq + ?Sized>(what: &str, a: &T, b: &T) -> Result<(), String> {
 pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
     let ViewPlan {
         family,
+        // Source naming rules are derived server metadata, not a view read.
+        names: _,
         schema,
         name,
         hash,
@@ -195,6 +197,10 @@ pub fn adopt(old: &ViewPlan, new: &ViewPlan) -> ViewPlan {
     // The finished lookups name the image columns in their order.
     out.sql = Statements::of(&out)
         .expect("the new plan's statements were printed when it was planned; the order is all");
+    // Image columns keep their old order on an online swap; rebuild the derived templates for
+    // that order before the new plan becomes live.
+    out.constant_keys = follow::constant_key_templates(&out)
+        .expect("the new plan's constant-key templates were printable");
     out
 }
 

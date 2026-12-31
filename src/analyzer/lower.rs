@@ -15,7 +15,7 @@ use super::names::{finish_view_names, ident_name};
 use super::normalize::{
     fill_placeholders, marker_args, marker_name, not_in_as_not_exists, query_of, semi_renamed,
 };
-use crate::analyze::follow::Statements;
+use crate::analyze::follow::{self, Statements};
 use crate::analyze::{self, AliasPlan, Mode, ParsedDef, SemiJoin, ViewPlan};
 use crate::catalog::{TableInfo, TableRef};
 
@@ -240,6 +240,10 @@ fn attach_semis(
     }
     plan.lookup_where = Some(Box::new(lookup_where));
     plan.sql = Statements::of(plan).map_err(|e| Refused::Reason(e.to_string()))?;
+    // Semi-join lowering appends aliases and changes the WHERE clause. Rebuild the derived
+    // per-key templates afterwards so they cannot retain marker calls or old alias indices.
+    plan.constant_keys = follow::constant_key_templates(plan)
+        .map_err(|e| Refused::Reason(e.to_string()))?;
     Ok(())
 }
 

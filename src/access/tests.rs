@@ -50,6 +50,28 @@ fn lineage_alias_is_viewplan() {
 }
 
 #[test]
+fn refused_lineage_has_a_key_only_template() {
+    let p = plan(
+        "SELECT i.id, k.name, l.parent_id FROM items i LEFT JOIN kinds k ON k.id = i.kind_id \
+         LEFT JOIN item_links l ON l.parent_id = k.id",
+    );
+    assert_eq!(p.lineage_of(2).unwrap().cols.len(), 2);
+    let template = p.constant_keys[2]
+        .as_ref()
+        .expect("the refused composite lineage alias has a per-key template");
+    let (sql, params) = template.fill_keyed(|_| {
+        (
+            "(`l`.`child_id`, `l`.`parent_id`) IN ((1, 2))".to_string(),
+            vec![],
+        )
+    });
+    assert!(sql.contains("JOIN (SELECT"), "{sql}");
+    assert!(sql.contains("(`l`.`child_id`, `l`.`parent_id`) IN ((1, 2))"), "{sql}");
+    assert!(!sql.contains("SELECT (SELECT"), "the keyed row was rewritten recursively: {sql}");
+    assert!(params.is_empty());
+}
+
+#[test]
 fn union_all_uses_the_branch_plan_route() {
     let d = parse_definition(
         "CREATE VIEW v AS SELECT i.id, i.owner_id FROM items i WHERE i.kind_id = 1 \
@@ -287,6 +309,7 @@ fn partial_plan() -> ViewPlan {
     let o = cat[&("db".into(), "owners".into())].clone();
     ViewPlan {
         family: crate::dialect::Family::Mysql,
+        names: Default::default(),
         schema: "db".into(),
         name: "v".into(),
         hash: "h".into(),
@@ -475,6 +498,7 @@ fn three_alias_plan(
     };
     ViewPlan {
         family: crate::dialect::Family::Mysql,
+        names: Default::default(),
         schema: "db".into(),
         name: "v".into(),
         hash: "h".into(),

@@ -422,6 +422,15 @@ impl Template {
         self.fill(keys, |_| 1)
     }
 
+    /// Static SQL bytes of a key-only template, excluding the repeated key filters.
+    pub(crate) fn key_only_len(&self) -> usize {
+        self.0.iter().fold(0usize, |n, piece| match piece {
+            Piece::Sql(sql) => n.saturating_add(sql.len()),
+            Piece::Nth => n.saturating_add(1),
+            _ => n,
+        })
+    }
+
     /// Number of key-filter places in a key-only template.
     pub(crate) fn key_count(&self) -> usize {
         self.0

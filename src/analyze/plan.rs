@@ -342,6 +342,8 @@ pub struct UnionBranches {
 pub struct ViewPlan {
     /// The server family the statements of this plan are for: the definition's.
     pub family: crate::dialect::Family,
+    /// Source alias-case rules used when rewriting plan expressions.
+    pub names: crate::dialect::NameCase,
     pub schema: String,
     pub name: String,
     pub hash: String,

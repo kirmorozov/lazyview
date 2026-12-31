@@ -6,7 +6,7 @@
 use sqlparser::ast::{
     DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
     SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableFactor, TableWithJoins, Value,
-    VisitMut, VisitorMut,
+    VisitMut,
 };
 use std::ops::ControlFlow;
 
@@ -316,42 +316,24 @@ fn replace_columns<N: VisitMut>(node: &mut N, v: &ViewPlan, alias: usize) {
         .collect();
     let scope = crate::analyze::expr::Scope {
         aliases: &aliases,
-        names: Default::default(),
+        names: v.names,
         family: v.family,
     };
-    struct Replace<'a, 'b> {
-        scope: &'a crate::analyze::expr::Scope<'b>,
-        plan: &'a ViewPlan,
-        alias: usize,
-        depth: usize,
-    }
-    impl VisitorMut for Replace<'_, '_> {
-        type Break = ();
-        fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.depth += 1;
-            ControlFlow::Continue(())
-        }
-        fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
-            self.depth -= 1;
-            ControlFlow::Continue(())
-        }
-        fn post_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<()> {
-            if self.depth == 0 {
-                if let Some((a, c)) = self.scope.resolve(e) {
-                    if a == self.alias {
-                        *e = scalar_column(self.plan, self.alias, c);
-                    }
+    // The dialect-aware visitor does not mistake function keywords such as TIMESTAMPDIFF for
+    // column identifiers. The flat-shape guards above exclude nested queries, and the mutable
+    // bottom-up visitor does not revisit a scalar subquery installed by the callback.
+    let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+        node,
+        v.family,
+        |e| {
+            if let Some((a, c)) = scope.resolve(e) {
+                if a == alias {
+                    *e = scalar_column(v, alias, c);
                 }
             }
-            ControlFlow::Continue(())
-        }
-    }
-    let _ = node.visit(&mut Replace {
-        scope: &scope,
-        plan: v,
-        alias,
-        depth: 0,
-    });
+            ControlFlow::<()>::Continue(())
+        },
+    );
 }
 
 /// Whether a FROM clause is just base tables and join predicates, with no derived relation or
@@ -391,15 +373,17 @@ fn constant_key_lookup(v: &ViewPlan, alias: usize) -> Result<Option<Template>, U
         return Ok(None);
     }
     let mut from = v.select().from.clone();
+    // Rewrite the original flat relations first. Inserting `constant_row` first would make the
+    // visitor descend into its derived SELECT and rewrite the key projection itself.
+    for t in &mut from {
+        replace_columns(t, v, alias);
+    }
     match v.aliases[alias].pos {
         (t, None) => from[t].relation = constant_row(v, alias),
         (t, Some(j)) => {
             let join = from[t].joins[j].clone();
             from[t].joins[j] = joined(&join, constant_row(v, alias));
         }
-    }
-    for t in &mut from {
-        replace_columns(t, v, alias);
     }
     let mut selection = v.select().selection.clone();
     if let Some(w) = &mut selection {
@@ -810,5 +794,43 @@ impl ViewPlan {
 
     pub(crate) fn lookup_sql(&self, alias: usize, rows: &str) -> String {
         self.lookup_sql_multi(&[(alias, rows.into())]).0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::test_catalog::linked_catalog;
+    use std::sync::Arc;
+
+    #[test]
+    fn time_unit_identifier_is_not_a_column_reference() {
+        let d = crate::analyze::parse_definition(
+            "CREATE VIEW v AS SELECT i.id, k.name, l.parent_id FROM items i \
+             LEFT JOIN kinds k ON k.id = i.kind_id \
+             LEFT JOIN item_links l ON l.parent_id = k.id",
+        )
+        .unwrap();
+        let mut p = crate::analyze::plan_block(&d, "db", &linked_catalog()).unwrap();
+        // Give the lineage alias a real column named like the MySQL time unit. A raw identifier
+        // visitor would rewrite that keyword; the dialect-aware one must not.
+        let mut table = (*p.aliases[2].table).clone();
+        table
+            .columns
+            .push(crate::catalog::Column::simple("second", "int"));
+        p.aliases[2].table = Arc::new(table);
+        let mut e = call(
+            "TIMESTAMPDIFF",
+            [
+                Expr::Identifier(qident("SECOND")),
+                alias_column(&p.aliases[2], 1),
+                alias_column(&p.aliases[2], 0),
+            ],
+        );
+        replace_columns(&mut e, &p, 2);
+        let sql = print(Family::Mysql, &e).unwrap();
+        assert!(sql.contains("TIMESTAMPDIFF(SECOND"), "{sql}");
+        assert!(!sql.contains("TIMESTAMPDIFF((SELECT"), "{sql}");
+        assert!(sql.contains("(SELECT `l`.`parent_id`"), "{sql}");
     }
 }

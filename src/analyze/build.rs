@@ -340,6 +340,7 @@ fn plan_block_impl(
     });
     let full_with = |reason: &str, watched: Vec<TableRef>, columns| ViewPlan {
         family: def.family,
+        names: def.names,
         schema: schema.clone(),
         name: def.name.clone(),
         hash: def.hash.clone(),
@@ -1453,6 +1454,7 @@ fn plan_block_impl(
     }
     let mut plan = ViewPlan {
         family: def.family,
+        names: def.names,
         schema,
         name: def.name.clone(),
         hash: def.hash.clone(),

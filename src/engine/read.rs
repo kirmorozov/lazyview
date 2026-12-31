@@ -1148,7 +1148,23 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
 
 /// Independent key branches are capped so a wide plan cannot turn one flush into an unbounded
 /// statement. The parameter budget below is the tighter bound for wide keys.
-const MAX_CONSTANT_KEY_BRANCHES: usize = 32;
+const MAX_CONSTANT_KEY_BRANCHES: usize = 128;
+/// A hard rendered-statement bound for the per-key union form. The branch estimate below also
+/// keeps wide key expressions from turning this into an unbounded statement.
+const MAX_CONSTANT_SQL_BYTES: usize = 256 * 1024;
+
+/// Conservative rendered size of one key branch, including every repeated key filter.
+fn constant_branch_len(
+    template: &crate::dialect::text::Template,
+    exprs: &[String],
+) -> usize {
+    let filters = exprs.iter().fold(0usize, |n, e| {
+        n.saturating_add(e.len().saturating_add(32))
+    });
+    template
+        .key_only_len()
+        .saturating_add(filters.saturating_mul(template.key_count()))
+}
 
 /// Split one bounded key chunk into single-key chunks without retaining the whole set. Integer
 /// chunks keep their literal fast path; other whole-key chunks are visited one key at a time.
@@ -1191,7 +1207,11 @@ fn constant_lookup_sql(
         sql.push_str(&branch);
         params.extend(values);
     }
-    Some((sql, params))
+    if sql.len() > MAX_CONSTANT_SQL_BYTES {
+        None
+    } else {
+        Some((sql, params))
+    }
 }
 
 /// Lineage lookup of alias `alias` on any [`Reads`]: the materialized rows that hold the old keys
@@ -1221,13 +1241,16 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         .and_then(|t| t.as_ref())
         .filter(|t| {
             t.key_count().saturating_mul(k.cols.len().max(1)) <= MAX_FILTER_PARAMS
+                && constant_branch_len(t, &k.exprs) <= MAX_CONSTANT_SQL_BYTES
         });
     let per = if let Some(template) = constant {
         let places = template.key_count().max(1);
         let width = k.cols.len().max(1);
+        let branch_len = constant_branch_len(template, &k.exprs).max(1);
         r.query_chunk()
             .min(MAX_CONSTANT_KEY_BRANCHES)
             .min((MAX_FILTER_PARAMS / places.saturating_mul(width)).max(1))
+            .min((MAX_CONSTANT_SQL_BYTES / branch_len).max(1))
             .max(1)
     } else {
         r.query_chunk()
@@ -1704,6 +1727,50 @@ pub(super) mod tests {
         }
     }
 
+    /// A source reader that records the statements instead of executing them.
+    struct RecordingReads {
+        per: usize,
+        sql: Vec<String>,
+        params: Vec<Vec<Value>>,
+    }
+
+    impl RecordingReads {
+        fn new(per: usize) -> Self {
+            Self {
+                per,
+                sql: vec![],
+                params: vec![],
+            }
+        }
+    }
+
+    impl Reads for RecordingReads {
+        fn mv_read<'a>(
+            &'a mut self,
+            _: &'a Layout,
+            _: &'a [String],
+            _: &'a str,
+            _: target::MvFilter<'a>,
+            _: &'a mut target::MaterializedSink<'a>,
+        ) -> MvFut<'a> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_> {
+            self.sql.push(sql);
+            self.params.push(params);
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn snapshot(&mut self) -> PosFut<'_> {
+            unreachable!("the regression only asks for source lookups")
+        }
+
+        fn query_chunk(&self) -> usize {
+            self.per
+        }
+    }
+
     /// A [`Reads`] that answers every statement with nothing and counts, at each materialized
     /// read, the keys read and the unit chunks alive: built so far ([`accumulate::chunk_work`])
     /// and not read yet (a lookup drops each chunk once it has read it); and, over the whole
@@ -1769,6 +1836,58 @@ pub(super) mod tests {
         fn query_chunk(&self) -> usize {
             self.per
         }
+    }
+
+    /// A refused equality hop must not turn each changed key into a full source scan. The
+    /// statement is split into independent key branches; the base planner has no special template
+    /// and emits the ordinary key lookup instead, so this is also the red-before regression.
+    #[tokio::test]
+    async fn refused_lineage_lookup_uses_independent_key_branches() {
+        let p = crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id, k.name, l.parent_id FROM items i \
+             LEFT JOIN kinds k ON k.id = i.kind_id \
+             LEFT JOIN item_links l ON l.parent_id = k.id",
+        );
+        // `item_links` is the third occurrence and has a composite row key. Its only path to the
+        // item id is not an equality path, so this is the lineage lookup that needs the special
+        // per-key form.
+        assert!(p.lineage_of(2).is_some(), "fixture: {:?}", p.lineage);
+        assert_eq!(p.lineage_of(2).unwrap().cols.len(), 2);
+        let keys: KeySet = [
+            Key::from([Datum::Int(10), Datum::Int(20)]),
+            Key::from([Datum::Int(30), Datum::Int(40)]),
+        ]
+        .into_iter()
+        .collect();
+        let mut r = RecordingReads::new(8);
+        let mut units = UnitSet::default();
+        lineage_lookup(
+            &mut r,
+            &p,
+            &crate::engine::slots::tests::layout(),
+            2,
+            &keys,
+            (&[], "t"),
+            true,
+            &mut units,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.sql.len(), 1, "statements: {:?}", r.sql);
+        assert_eq!(r.params.len(), 1);
+        // Two key places in each of two branches, two columns per place.
+        assert_eq!(r.params[0].len(), 8, "parameters: {:?}", r.params[0]);
+        assert_eq!(r.sql[0].matches('?').count(), 8);
+        assert!(
+            r.sql[0].contains(" UNION DISTINCT "),
+            "the lookup was not split into independent key branches: {}",
+            r.sql[0]
+        );
+        assert!(
+            r.sql[0].matches("`item_links`").count() >= 2,
+            "the key filter must be repeated inside each branch: {}",
+            r.sql[0]
+        );
     }
 
     /// Bounded memory (guard R3): both chunked lookups — [`lineage_lookup`] over tuple keys and
