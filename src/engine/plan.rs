@@ -204,10 +204,10 @@ impl Engine {
                 bail!("view `{}` cannot read itself", parsed.name);
             }
             // Chained views: an upstream MV must exist on the source to be watched.
-            if let Some(up) = self
-                .slots
-                .iter()
-                .find(|s| Some(s.def_id) != own_def && t.0 == self.schema && s.name == t.1)
+            if let Some(up) = (t.0 == self.schema)
+                .then(|| chain::upstream_slot(&self.slots, own_def, &t.1))
+                .flatten()
+                .map(|u| &self.slots[u])
             {
                 if !up.targets.iter().any(|x| x == SOURCE_TARGET) {
                     bail!("view reads `{}`, which is materialized only on other instances; chained views need the upstream view on target `source`", t.1);

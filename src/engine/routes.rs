@@ -164,6 +164,9 @@ impl Engine {
     /// sets, Arc clones (refcount only), cloned TableRef/refused names, RouteT/NeedAcc vectors and
     /// masks, and core TargetSpec/refusal allocations. This function issues no SQL itself.
     pub(super) fn rebuild_routes(&mut self) {
+        // The chains of the live views (clean cutoffs, #1136), made when the routes are: both say
+        // what each live plan reads, and both carry slot indices. Cost: [`chain::Chains::rebuild`].
+        self.chains.rebuild(&self.slots, &self.schema);
         // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
         // A panicking view is omitted until an explicit rebuild clears the halt; otherwise its
         // error row would keep receiving events and due jobs without a rebuild.

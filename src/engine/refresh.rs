@@ -576,6 +576,23 @@ impl Engine {
         let backing_off = self.slots[i].retry_at.is_some_and(|t| t > Instant::now());
         let now = Instant::now();
         let full_due = self.full_due(&self.slots[i]).is_none_or(|t| t <= now);
+        // Clean cutoffs, rule 3 (#1136): an upstream view still owes its `source` table a write
+        // that runs outside the round (a lag retry or a catch-up), so a read now could fall between
+        // its statements. The round waits, its changes stay buffered exactly as a view backing off
+        // keeps them (below): nothing is taken, `since` keeps the floor, and the upstream's own
+        // binlog events of that write dirty this view again. See [`Engine::upstream_owes_source`].
+        if let Some(u) = self.upstream_owes_source(i) {
+            if let Some(l) = self.slots[i]
+                .live
+                .as_ref()
+                .filter(|l| !l.frozen && !l.dirty.is_empty())
+            {
+                debug!(view = %l.name, upstream = %self.slots[u].name,
+                    "chained view held: its upstream view still owes target `source` a write; \
+                     its changes stay buffered until that write has landed");
+            }
+            return None;
+        }
         let s = &mut self.slots[i];
         let l = s.live.as_mut()?;
         if l.frozen || l.dirty.is_empty() || backing_off {
@@ -789,8 +806,23 @@ impl Engine {
                 self.slots[i].sync_down_due();
                 let mut reasons = RebuildReasons::one(RebuildReason::FullModeCadence);
                 reasons |= dirty.reasons_for_build();
-                self.start_next(i, plan, name, all, BuildKind::Replace, reasons)
-                    .await;
+                if self.chains.ups(i).is_empty() {
+                    self.start_next(i, plan, name, all, BuildKind::Replace, reasons)
+                        .await;
+                } else {
+                    // Clean cutoffs (#1136): a chained view's rebuild reads its upstreams in one
+                    // snapshot, which must not fall inside this round's writes of them: it starts
+                    // after the round's last wave ([`Engine::start_chain_builds`]).
+                    let def_id = self.slots[i].def_id;
+                    self.chains.builds.push(chain::ChainBuild {
+                        i,
+                        def_id,
+                        plan,
+                        name,
+                        targets: all,
+                        reasons,
+                    });
+                }
             } else {
                 // Not due yet: stay stale until the next refresh slot (see flush_deadline).
                 l.dirty.all = true;
@@ -2120,14 +2152,49 @@ impl Engine {
             // folds as the round's failure, as it always did).
             // Cost: one catch_unwind and one on_heap Box per started view run, bounded by
             // `started` (the prepared slot list) and the supervisor's chunk/pools bounds.
-            let outs =
-                futures_util::future::join_all(started.iter_mut().map(|(_, _, p)| async move {
-                    match p {
-                        Ok(p) => Some(view_op("refresh", on_heap(|| run_pending(sup, p))).await),
-                        Err(_) => None,
+            //
+            // Clean cutoffs (#1136): a view whose upstream view is in this round reads only after
+            // that upstream's write of the round is complete, so the runs go in waves, one
+            // `join_all` each, in wave order ([`chain::Chains::waves`]). A round with no such pair is
+            // one wave: the one `join_all` it always was, nothing allocated for waves. Otherwise per
+            // round: the wave assignment (O(S + C + E), [`chain::Chains::waves`]), one pass over
+            // `started` per wave to pick its runs (O(W·S), W = the waves, at most the longest chain
+            // of the round), one result slot per started view, and one DEBUG line per view that
+            // waits (the line the chained-view regressions wait for).
+            let last = self.chains.waves(started.iter().map(|(i, _, _)| *i));
+            let outs = if last == 0 {
+                futures_util::future::join_all(
+                    started.iter_mut().map(|(_, _, p)| run_started(sup, p)),
+                )
+                .await
+            } else {
+                let chains = &self.chains;
+                for (i, st, _) in &started {
+                    let wave = chains.wave_of(*i);
+                    if wave > 0 {
+                        debug!(view = %st.name, wave,
+                            "chained view: its read waits for this round's writes of the views it \
+                             reads");
                     }
-                }))
-                .await;
+                }
+                let mut outs = Vec::with_capacity(started.len());
+                outs.resize_with(started.len(), || None);
+                for wave in 0..=last {
+                    let ran = futures_util::future::join_all(
+                        started
+                            .iter_mut()
+                            .enumerate()
+                            .filter(|(_, (i, _, _))| chains.wave_of(*i) == wave)
+                            .map(|(n, (_, _, p))| async move { (n, run_started(sup, p).await) }),
+                    )
+                    .await;
+                    for (n, out) in ran {
+                        outs[n] = out;
+                    }
+                }
+                outs
+            };
+            self.chains.end_round(started.iter().map(|(i, _, _)| *i));
             self.metrics.beat();
             for (n, ((i, mut st, p), out)) in started.into_iter().zip(outs).enumerate() {
                 let out = match out {
@@ -2211,6 +2278,8 @@ impl Engine {
                 }
             }
         }
+        // After the last wave, before any lag retry starts: see [`Engine::start_chain_builds`].
+        self.start_chain_builds().await;
         Box::pin(self.lag_service()).await;
     }
 
@@ -2396,6 +2465,19 @@ impl Engine {
 fn answered(out: &Result<supervisor::Outcome>, hold_is_error: bool) -> bool {
     out.as_ref()
         .is_ok_and(|o| !(hold_is_error && o.failed.iter().any(|(_, e)| is_leader_hold(e))))
+}
+
+/// One started view's run in a supervised round ([`Engine::refresh_all_live`]): its chunk ops
+/// behind the view's panic boundary (`Some(Err(..))`: it unwound), or `None` when its prepare had
+/// answered with an error, which the round folds as its failure.
+async fn run_started(
+    sup: &Supervisor,
+    p: &mut Result<PendingRefresh>,
+) -> Option<Result<Result<supervisor::Outcome>>> {
+    match p {
+        Ok(p) => Some(view_op("refresh", on_heap(|| run_pending(sup, p))).await),
+        Err(_) => None,
+    }
 }
 
 /// Runs the chunk ops of a prepared refresh on the supervisor's pools.
