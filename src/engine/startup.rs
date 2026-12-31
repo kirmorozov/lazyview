@@ -97,8 +97,9 @@ pub(super) fn retention_warning(hours: Option<&str>) -> Option<String> {
     match hours.and_then(|h| h.trim().parse::<u64>().ok()) {
         Some(h) if h >= 12 => None,
         other => Some(format!(
-            "Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume and \
-             rebuilds all views. Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);",
+            "Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume: \
+             the start stops with an error and the views need a rebuild (LAZYVIEW_START_MODE=rebuild). \
+             Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);",
             other
                 .map(|h| format!("{h} hours"))
                 .unwrap_or_else(|| "not set (binlogs are purged within minutes)".into())
@@ -2486,7 +2487,15 @@ pub(super) mod managed_service_tests {
     pub(crate) fn retention_below_twelve_hours_warns() {
         assert!(retention_warning(Some("12")).is_none());
         assert!(retention_warning(Some(" 24 ")).is_none());
-        assert!(retention_warning(Some("11")).unwrap().contains("11 hours"));
+        let warning = retention_warning(Some("11")).unwrap();
+        assert!(warning.contains("11 hours"));
+        assert!(warning.contains("cannot resume"));
+        assert!(warning.contains("start stops with an error"));
+        assert!(warning.contains("views need a rebuild"));
+        assert!(warning.contains("LAZYVIEW_START_MODE=rebuild"));
+        assert!(warning.contains("CALL mysql.rds_set_configuration('binlog retention hours', 24)"));
+        assert!(!warning.contains("rebuilds all views"));
+        assert!(!warning.contains('\n'));
         assert!(retention_warning(Some("0")).unwrap().contains("0 hours"));
         for unset in [None, Some(""), Some("NULL"), Some("x")] {
             assert!(
