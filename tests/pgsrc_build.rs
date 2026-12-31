@@ -180,7 +180,10 @@ async fn run_build_read(
         }
         rows.extend(chunk.iter().cloned());
         read.recycle(&mut chunk);
-        anyhow::ensure!(chunk.is_empty(), "recycle takes back every row of the chunk");
+        anyhow::ensure!(
+            chunk.is_empty(),
+            "recycle takes back every row of the chunk"
+        );
     }
     read.finish().await.context("finishing the build read")?;
     Ok((names, rows))
