@@ -879,7 +879,9 @@ async fn held_as_defined(
 }
 
 /// [`keyless_leg`] on the source, then over a PostgreSQL target when one is published (the
-/// target writes the same diff with the same keyless deletes, `crate::target::postgres`).
+/// target writes the same diff with the same keyless deletes, `crate::target::postgres`). The
+/// target leg runs whatever the source leg found, and the test reports both: each is its own
+/// evidence of the target's writes.
 async fn keyless_legs(
     ctx: &Ctx,
     tag: &str,
@@ -887,16 +889,24 @@ async fn keyless_legs(
     reads: &[HeldRead],
     steps: &[(&[&str], &str)],
 ) -> Result<()> {
-    keyless_leg(ctx, tag, specs, reads, steps, None).await?;
+    let source = keyless_leg(ctx, tag, specs, reads, steps, None).await;
     let leg = format!("{tag} (postgres target)");
-    if let Some(server) = pg::pg_target_or_note(ctx, &leg, "regressions (postgres target)") {
-        let pgdb = pg::new_pg_db(&server, &format!("{tag}_pg")).await?;
-        pg::leg_ran(&ctx.test, &leg, &server);
-        let r = keyless_leg(ctx, &format!("{tag}_pg"), specs, reads, steps, Some(&pgdb)).await;
-        let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
-        r?;
+    let target = match pg::pg_target_or_note(ctx, &leg, "regressions (postgres target)") {
+        Some(server) => {
+            let pgdb = pg::new_pg_db(&server, &format!("{tag}_pg")).await?;
+            pg::leg_ran(&ctx.test, &leg, &server);
+            let r = keyless_leg(ctx, &format!("{tag}_pg"), specs, reads, steps, Some(&pgdb)).await;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            r
+        }
+        None => Ok(()),
+    };
+    match (source, target) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(e.context("source leg")),
+        (Ok(()), Err(e)) => Err(e.context("postgres target leg")),
+        (Err(s), Err(t)) => bail!("source leg: {s:#}\npostgres target leg: {t:#}"),
     }
-    Ok(())
 }
 
 /// The DECIMAL views' reads: `pct` at its column's scale on the definition's side.

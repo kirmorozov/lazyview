@@ -6378,14 +6378,28 @@ mod tests {
         ] {
             assert_eq!(dec(a), dec(b), "{a} and {b} are one DECIMAL value");
         }
-        for (a, b) in [("0", "0.01"), ("2.5", "25"), ("-1", "1"), ("10", "1"), ("1.05", "1.5")] {
+        for (a, b) in [
+            ("0", "0.01"),
+            ("2.5", "25"),
+            ("-1", "1"),
+            ("10", "1"),
+            ("1.05", "1.5"),
+        ] {
             assert_ne!(dec(a), dec(b), "{a} and {b} differ");
         }
         assert_eq!(dec("0.000000"), Datum::Bytes(b"0".to_vec()));
         assert_eq!(dec("-0.50"), Datum::Bytes(b"-0.5".to_vec()));
-        assert_eq!(decimal_value(b"2.5"), None, "already the value's text: nothing allocated");
+        assert_eq!(
+            decimal_value(b"2.5"),
+            None,
+            "already the value's text: nothing allocated"
+        );
         for kept in ["1e5", "", "-", ".5", "abc"] {
-            assert_eq!(dec(kept), Datum::Bytes(kept.as_bytes().to_vec()), "{kept:?} kept as it is");
+            assert_eq!(
+                dec(kept),
+                Datum::Bytes(kept.as_bytes().to_vec()),
+                "{kept:?} kept as it is"
+            );
         }
         assert_ne!(
             compared("varchar", text("0")),
