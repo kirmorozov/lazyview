@@ -295,8 +295,8 @@ fn virtual_constant_fan_out_is_refused_by_the_budget() {
 /// (the count is the walk's own, `SIZE_VISITS`).
 #[test]
 fn virtual_sizing_stops_at_the_budget() {
-    use crate::catalog::Generated;
     use crate::analyze::{virtual_expansion, SIZE_VISITS};
+    use crate::catalog::Generated;
     let refs = 10_000;
     let expr = format!("greatest({})", vec!["`a`"; refs].join(","));
     let col = |n: &str, dt: &str, ct: &str| Column::new(n, dt, ct, None, None, None, false);
@@ -306,7 +306,11 @@ fn virtual_sizing_stops_at_the_budget() {
         stored: false,
         deps: Some(vec![1]),
     });
-    let (_, t) = typed("vh", vec![col("id", "int", "int"), col("a", "bigint", "bigint"), h], &[0]);
+    let (_, t) = typed(
+        "vh",
+        vec![col("id", "int", "int"), col("a", "bigint", "bigint"), h],
+        &[0],
+    );
     SIZE_VISITS.with(|v| v.set(0));
     let r = virtual_expansion("v", &t, 2, Family::Mysql);
     let visits = SIZE_VISITS.with(|v| v.get());
