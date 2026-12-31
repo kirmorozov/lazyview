@@ -230,10 +230,13 @@ impl Engine {
         layout: &Layout,
         dirty: ViewDirty,
         since: Option<Position>,
-        recent: Lookback,
+        mut recent: Lookback,
         pending: Vec<String>,
         shadow: String,
     ) -> tokio::task::JoinHandle<()> {
+        // The task runs beside the loop whose routes mark hop answers stale: it takes none along
+        // (`Reads::keeps_hop_answers`), and the version keeps none it did not see invalidated.
+        recent.drop_hops();
         let def_id = self.slots[i].def_id;
         let mut targets = Vec::with_capacity(pending.len());
         let mut dial_failed: Vec<(String, anyhow::Error)> = Vec::new();
@@ -410,6 +413,19 @@ async fn buffered_task(mut ctx: BufferedCtx, tx: mpsc::UnboundedSender<BuildRepo
 
 impl BufferedCtx {
     async fn run(&mut self) -> Result<Buffered> {
+        // E3a: on a PostgreSQL source the catch-up's reads are E3b's, and a build whose buffer
+        // holds nothing — no key, no whole-view debt — has nothing to read: it answers what a run
+        // over an empty buffer answers, with no session opened. A buffer with something in it
+        // still reaches the MySQL-family session below and its named refusal.
+        if matches!(self.src_opts, target::Opts::Postgres(_)) && self.dirty.is_empty() {
+            return Ok(Buffered {
+                failed: Vec::new(),
+                rest: std::mem::take(&mut self.dirty),
+                recent: std::mem::take(&mut self.recent),
+                work: std::mem::take(&mut self.work),
+                err: None,
+            });
+        }
         // The source session first: every lookup read runs on it, as the build's one big
         // SELECT runs on its own.
         let metrics = self.metrics.clone();

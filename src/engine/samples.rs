@@ -15,6 +15,7 @@ use super::read::{plain_lookups, LookupRun};
 use crate::access::{AccessPlan, Path};
 use crate::accumulate::{KeySet, UnitChunk};
 use crate::analyze::{Mode, ViewPlan};
+use crate::catalog::is_integer_type;
 use crate::datum::{Datum, Key};
 use crate::exec::Dedup;
 use crate::mv::{self, Layout};
@@ -53,13 +54,8 @@ pub fn samples(p: &ViewPlan, l: &Layout, ints: &[i64]) -> anyhow::Result<Vec<Sam
         let mut chunks = vec![UnitChunk::Keys(keys(n))];
         // An integer run (literals, no parameter) is what the keys of an integer unit column
         // become; a key of any other column never decodes to integers.
-        let integer = |&(a, c): &(usize, usize)| {
-            let ty = p.aliases[a].table.columns[c].data_type.as_str();
-            matches!(
-                ty,
-                "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint"
-            )
-        };
+        let integer =
+            |&(a, c): &(usize, usize)| is_integer_type(&p.aliases[a].table.columns[c].data_type);
         let reads = p.unit_refs.first();
         if n == 1 && reads.is_some_and(|r| !r.is_empty() && r.iter().all(integer)) {
             chunks.push(UnitChunk::Ints(ints.to_vec()));

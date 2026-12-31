@@ -319,6 +319,23 @@ impl SourceConnection {
         .await
     }
 
+    /// Streams one source statement's rows to `on_row`, rather than collecting the result set.
+    pub(super) async fn exec_source_rows<F>(
+        &mut self,
+        sql: String,
+        params: Vec<Value>,
+        fresh: bool,
+        on_row: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Row),
+    {
+        self.mysql("source statement", async move |c| {
+            mv::exec_source_rows(c, sql, params, fresh, on_row).await
+        })
+        .await
+    }
+
     pub(super) async fn vanished(
         &mut self,
         plan: &ViewPlan,
@@ -333,11 +350,47 @@ impl SourceConnection {
         .await
     }
 
+    /// The layout of `plan`: the MySQL family's probe view, or a PostgreSQL source's read-only
+    /// description of the plan's statement ([`mv::probe_pg`], E3a).
     pub(super) async fn probe(&mut self, schema: &str, plan: &ViewPlan) -> Result<Layout> {
-        self.mysql("materialized shape probe", async move |c| {
-            mv::probe(c, schema, plan).await
-        })
-        .await
+        match self {
+            SourceConnection::Mysql(c) => mv::probe(c, schema, plan).await,
+            SourceConnection::Postgres(c) => mv::probe_pg(&c.client, plan).await,
+        }
+    }
+
+    /// The server's half of a PostgreSQL source's connect gate (E3a): settings, role and the
+    /// publication itself ([`crate::pgsrc::preflight::server`]). Once per start.
+    pub(super) async fn pg_preflight_server(
+        &mut self,
+        publication: &str,
+    ) -> Result<crate::pgsrc::preflight::Report> {
+        match self {
+            SourceConnection::Postgres(c) => {
+                crate::pgsrc::preflight::server(&c.client, publication).await
+            }
+            SourceConnection::Mysql(_) => {
+                bail!("the PostgreSQL connect gate is not asked of a MySQL-family source")
+            }
+        }
+    }
+
+    /// One view's half of a PostgreSQL source's connect gate (E3a): the publication covers its
+    /// tables whole and each logs its whole old row ([`crate::pgsrc::preflight::view`]). Once per
+    /// plan of the view, never per event.
+    pub(super) async fn pg_preflight_view(
+        &mut self,
+        publication: &str,
+        planned: &[crate::pgsrc::preflight::Planned],
+    ) -> Result<()> {
+        match self {
+            SourceConnection::Postgres(c) => {
+                crate::pgsrc::preflight::view(&c.client, publication, planned).await
+            }
+            SourceConnection::Mysql(_) => {
+                bail!("the PostgreSQL connect gate is not asked of a MySQL-family source")
+            }
+        }
     }
 
     pub(super) async fn seed_cache(
@@ -471,6 +524,15 @@ impl RoleConn<SourceConnection> {
         ) -> Result<Vanished>
     );
     role_operation!(probe(schema: &str, plan: &ViewPlan) -> Result<Layout>);
+    role_operation!(
+        pg_preflight_server(publication: &str) -> Result<crate::pgsrc::preflight::Report>
+    );
+    role_operation!(
+        pg_preflight_view(
+            publication: &str,
+            planned: &[crate::pgsrc::preflight::Planned],
+        ) -> Result<()>
+    );
     role_operation!(seed_cache(plan: &ViewPlan, skipped: &mut Vec<bool>) -> Result<cascade::Cache>);
     role_operation!(source_clock() -> Result<Option<i64>>);
     role_operation!(leftover_tables(schema: &str, prefix: &str) -> Result<Vec<String>>);

@@ -297,7 +297,7 @@ fn serde_json_text(j: &mysql_async::binlog::jsonb::Value<'_>) -> Option<String> 
 
 /// The date family of the map — the columns D5's zero-date rule speaks of. One definition for
 /// both readers of PostgreSQL's text: the target's diff read asks the same question of the same
-/// `data_type` (`src/target/postgres.rs`'s `cell_value`), and the rule may not answer them
+/// `data_type` (`src/target/postgres.rs`'s `CellRead`), and the rule may not answer them
 /// differently. Case-insensitive, as that read has always been.
 pub(crate) fn is_date_family(data_type: &str) -> bool {
     data_type.eq_ignore_ascii_case("date")

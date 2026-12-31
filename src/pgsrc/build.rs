@@ -33,20 +33,20 @@
 //!   would read tables at a state the slot's position says nothing about — the silent wrong build
 //!   the owner rule forbids).
 //! - **No per-event cost anywhere.** The read's statement is rendered exactly once per build
-//!   ([`BuildRead::start`] — one `Layout::source_sql_family` tree render, one `DECLARE CURSOR`), and
-//!   every chunk afterwards is the same fixed `FETCH FORWARD <n>` over the server-side cursor;
-//!   the tree render's AST walk is therefore paid once per build, never per chunk, per
-//!   refresh statement, and never per event (the stream itself is [`super::stream`], and this
-//!   module adds nothing to what it does per message).
+//!   ([`BuildRead::start`] — one [`build_read_sql`] tree render, one `DECLARE CURSOR`), and every
+//!   chunk afterwards is the same fixed `FETCH FORWARD <n>` over the server-side cursor; the
+//!   tree render's AST walk is therefore paid once per build, never per chunk, per refresh
+//!   statement, and never per event (the stream itself is [`super::stream`], and this module adds
+//!   nothing to what it does per message).
 //! - **Every cell is read with `try_get`** (lv-super's rule for the PostgreSQL source): the read
 //!   asks for `Option<&str>` of each column — the exact type the read's `::text` casts produce
 //!   and the exact nullability a cast keeps — and a mismatch is an `Err` naming the column, not
 //!   the panic `Row::get` takes down the run with.
 //!
 //! The value codec is the target's own: each text cell becomes the row value through
-//! [`crate::target::postgres::cell_value`] — no second decoder beside the one the PostgreSQL
+//! [`crate::target::postgres::CellRead`] — no second decoder beside the one the PostgreSQL
 //! target's diff read already proves live. The session runs the four text-form GUCs that make
-//! those texts the forms `cell_value` is written for ([`READ_GUCS`], the first four of
+//! those texts the forms `CellRead` is written for ([`READ_GUCS`], the first four of
 //! `crate::target::postgres::session_setup`, pinned equal by a test below so the two cannot
 //! drift), and a PostgreSQL layout carries no epoch columns (D1), so the read casts every
 //! projection item to `text` instead.
@@ -65,12 +65,13 @@
 use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result};
+use futures_util::TryStreamExt;
 use mysql_async::Value;
 
 use crate::analyze::ViewPlan;
 use crate::dialect::Family;
 use crate::mv::Layout;
-use crate::target::postgres::cell_value;
+use crate::target::postgres::CellRead;
 
 use super::slot::parse_cursor;
 use super::transport::{check_slot_name, Options};
@@ -132,7 +133,7 @@ fn export_create_sql(slot: &str) -> String {
 
 /// The four text-form GUCs the session runs before its snapshot transaction: the first four of
 /// [`crate::target::postgres::session_setup`], which is the crate's one statement of what the
-/// forms [`cell_value`] decodes are (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
+/// forms [`CellRead`] decodes are (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
 /// `extra_float_digits=1`). The fifth — the swap's `lock_timeout` — belongs to a target session
 /// doing DDL and has no meaning for a read. The test below pins the four equal to the target's,
 /// so the read cannot quietly decode forms the session never asked for.
@@ -406,6 +407,39 @@ pub fn resume_from(exported: &ExportedSnapshot, saved: Option<u64>) -> Result<u6
     }
 }
 
+/// The statement a build read declares its cursor for (E3a): the plan's whole-rows tree, rendered
+/// by [`Layout::source_sql_family`] as a derived table whose columns are renamed by position and
+/// each cast to `text` under this layout's own name:
+///
+/// ```text
+/// SELECT _lv_build.c1::text AS "<name 1>", … FROM (<rows statement>) AS _lv_build(c1, …)
+/// ```
+///
+/// The tree renderer keeps the inner query intact: nothing inside it is scanned or requoted (the
+/// legacy `dialect::postgres::source_select` scanner is not on this path), and the column alias
+/// list lets two items share a label or carry none — cells are mapped by position, while labels
+/// are for the operator's eyes. Every label is quoted by the family's one quoting function, so a
+/// mixed-case name survives the fold. A count of columns that differs from the statement's is the
+/// server's error naming both, never a misread row.
+///
+/// `Err`: a plan that is not PostgreSQL's (its text is another family's SQL, which this server
+/// would read differently), or a UNION ALL plan, whose branch reads are not written for this family.
+/// Once per build read, never per chunk or event.
+pub fn build_read_sql(layout: &Layout, plan: &ViewPlan) -> Result<String> {
+    anyhow::ensure!(
+        plan.family == Family::Postgres,
+        "view `{}` was planned as {:?} SQL: a PostgreSQL source reads only a plan of its own family",
+        plan.name,
+        plan.family
+    );
+    anyhow::ensure!(
+        plan.branch.is_none() && plan.branches.is_none(),
+        "view `{}`: a UNION ALL read on a PostgreSQL source is not supported",
+        plan.name
+    );
+    layout.source_sql_family(Family::Postgres, plan, None)
+}
+
 /// The cursor the build read declares into its snapshot transaction. One per read; the plan's
 /// hash makes it distinctive in `pg_stat_activity` (where an abandoned read shows up) without
 /// making the name depend on anything that has to be re-parsed.
@@ -413,18 +447,18 @@ fn cursor_name(plan: &ViewPlan) -> String {
     format!("lv_build_{}", plan.hash)
 }
 
-/// The `DECLARE` that binds the rendered read to the cursor — the read's statement, rendered by
-/// [`Layout::source_sql_family`] exactly once per build and then never re-read: every chunk
-/// afterwards is [`fetch_sql`]. `read` is the output of the tree render, which has already refused
-/// what it could not render; this function adds no SQL of its own around it beyond the cursor.
+/// The `DECLARE` that binds the composed read to the cursor — the read's statement, composed by
+/// [`build_read_sql`] exactly once per build and then never re-read: every chunk afterwards is
+/// [`fetch_sql`]. `read` has already refused what it could not read; this function adds no SQL of
+/// its own around it beyond the cursor.
 fn declare_sql(cursor: &str, read: &str) -> String {
     format!("DECLARE {cursor} CURSOR FOR {read}")
 }
 
 /// The one statement every chunk of the read takes: `FETCH FORWARD <n> FROM <cursor>`. `rows` is
 /// this module's own `usize` (digits, by construction) and `cursor` comes from [`cursor_name`],
-/// so neither carries text that came in from a plan or a parameter; and because the statement is
-/// fixed, the read pays no rendering per chunk — the cost line PR S3b owes lv-super's addendum.
+/// so neither carries text that came in from a plan or a parameter. It is rendered and prepared
+/// once per read and chunk size ([`BuildRead::next_chunk`]), never per chunk.
 fn fetch_sql(cursor: &str, rows: usize) -> String {
     format!("FETCH FORWARD {rows} FROM {cursor}")
 }
@@ -466,8 +500,8 @@ impl ChunkRows {
 }
 
 /// The build's read itself: the snapshot transaction, the rendered plan as its server-side
-/// cursor, and rows in chunks — each cell arriving as the `text` the tree render cast it to, read
-/// with `try_get` and turned into a row value by the target's own [`cell_value`].
+/// cursor, and rows in chunks — each cell arriving as the `text` the read cast it to, read
+/// with `try_get` and turned into a row value by the target's own [`CellRead`].
 ///
 /// The read lives on the session it opened its transaction on, and the transaction is the
 /// snapshot: whoever starts a [`BuildRead`] on a client owns that client until [`BuildRead::finish`]
@@ -485,13 +519,22 @@ pub struct BuildRead<'c> {
     /// Whether a `FETCH` has already answered no rows: past the end, a cursor answers empty
     /// forever, and the flag is only so `next_chunk` can say so without a round trip.
     exhausted: bool,
+    /// Each layout column's cell decoder, decided once at [`Self::start`] (O(columns)), so a cell
+    /// costs its parse only ([`CellRead`]).
+    cells: Vec<CellRead>,
+    /// [`fetch_sql`] for the chunk size asked last, prepared on this session: every chunk of that
+    /// size is one Bind/Execute of it, with no text rendered and no Parse/Describe round trip.
+    fetch: Option<(ChunkRows, tokio_postgres::Statement)>,
+    /// Row vectors of written chunks, emptied, handed back by [`Self::recycle`]: the next chunk
+    /// fills them before it allocates one. At most one chunk's rows.
+    spare: Vec<Vec<Value>>,
 }
 
 impl<'c> BuildRead<'c> {
     /// Opens the build's read on `client`: the four [`READ_GUCS`], [`BEGIN_SQL`], the snapshot
     /// as the transaction's first real statement ([`set_snapshot_sql`] — the name the export
     /// answered, checked on the way), and the plan rendered **once**
-    /// ([`Layout::source_sql_family`], the layout's own names on every column) bound as a
+    /// ([`build_read_sql`], the layout's own names on every column) bound as a
     /// server-side cursor. From here, everything is [`fetch_sql`].
     ///
     /// The exported snapshot is another session's: it lives on the [`ExportSession`] that ran
@@ -524,43 +567,65 @@ impl<'c> BuildRead<'c> {
             .batch_execute(&set)
             .await
             .with_context(|| format!("setting the exported snapshot `{}`", exported.snapshot))?;
-        // The one rendering per build — see the module doc's cost rule. `filter` is `None`: the
-        // first build reads the whole view; a filtered read is an incremental lookup's, and this
-        // module has none.
-        let read = layout
-            .source_sql_family(Family::Postgres, plan, None)
+        // The one rendering per build — see the module doc's cost rule. The first build reads the
+        // whole view; a filtered read is an incremental lookup's, and this module has none.
+        let read = build_read_sql(layout, plan)
             .with_context(|| format!("the PostgreSQL build read of view `{}`", plan.name))?;
         let cursor = cursor_name(plan);
         client
             .batch_execute(&declare_sql(&cursor, &read))
             .await
             .with_context(|| format!("declaring the build read's cursor: {read}"))?;
+        let cells = layout
+            .cols
+            .iter()
+            .map(|col| CellRead::of(col, col.nullable))
+            .collect();
         Ok(Self {
             client,
             layout,
             cursor,
             read,
             exhausted: false,
+            cells,
+            fetch: None,
+            spare: Vec::new(),
         })
     }
 
-    /// The next `rows` rows of the read, in layout order: every cell is the `text` the tree render
-    /// cast (asked for as `Option<&str>`, the exact type and nullability — never `Row::get`),
-    /// and every cell becomes its row value through the target's own [`cell_value`], which the
+    /// The next `rows` rows of the read, appended to `into` in layout order; answers how many it
+    /// appended. Every cell is the `text` the read cast (asked for as `Option<&str>`, the exact type
+    /// and nullability — never `Row::get`), and every cell becomes its row value through the
+    /// target's own decoder ([`CellRead`], one per column of the read), which the
     /// PostgreSQL target's diff read already proves against the same forms. The row's cells are
-    /// taken **by position**, the rule the read was built on: the labels the tree render wrote are
+    /// taken **by position**, the rule the read was built on: the labels the read wrote are
     /// the layout's names for the operator's benefit, never the key anything is looked up by
     /// (two projection items may share a label).
     ///
-    /// A read that has run out says so, and stays said; asking for nothing is not how that is
+    /// A read that has run out says so (0), and stays said; asking for nothing is not how that is
     /// said, which is what [`ChunkRows`] is for.
-    pub async fn next_chunk(&mut self, rows: ChunkRows) -> Result<Vec<Vec<Value>>> {
+    ///
+    /// Cost per chunk: one Bind/Execute of the prepared `FETCH FORWARD <rows>` (prepared on the
+    /// first chunk of a size, [`Self::fetch`]), its rows decoded as they stream in, no `Vec` of
+    /// driver rows. Allocations of ours: none once [`Self::recycle`] has handed rows back; each
+    /// row's vector is a spare one when there is one. Per row: the driver's `Row` (its field ranges);
+    /// per non-NULL text, bytea or unparsable cell: the bytes of its `Value`, which the target's
+    /// `INSERT` binds. Rows held: `rows` at most, in `into`.
+    pub async fn next_chunk(
+        &mut self,
+        rows: ChunkRows,
+        into: &mut Vec<Vec<Value>>,
+    ) -> Result<usize> {
         if self.exhausted {
-            return Ok(Vec::new());
+            return Ok(0);
         }
-        let fetched = self
+        let fetch = self.fetch_for(rows).await?;
+        let stream = self
             .client
-            .query(&fetch_sql(&self.cursor, rows.get()), &[])
+            .query_raw(
+                &fetch,
+                std::iter::empty::<&(dyn tokio_postgres::types::ToSql + Sync)>(),
+            )
             .await
             .with_context(|| {
                 format!(
@@ -568,13 +633,15 @@ impl<'c> BuildRead<'c> {
                     self.read
                 )
             })?;
-        if fetched.is_empty() {
-            self.exhausted = true;
-            return Ok(Vec::new());
-        }
+        let mut stream = std::pin::pin!(stream);
         let cols = &self.layout.cols;
-        let mut out = Vec::with_capacity(fetched.len());
-        for row in &fetched {
+        let mut got = 0;
+        while let Some(row) = stream.try_next().await.with_context(|| {
+            format!(
+                "the build read stopped after its cursor opened: {}",
+                self.read
+            )
+        })? {
             anyhow::ensure!(
                 row.len() == cols.len(),
                 "the build read returned {} columns and the layout names {}: the read and the \
@@ -584,20 +651,55 @@ impl<'c> BuildRead<'c> {
                 cols.len(),
                 self.read,
             );
-            let mut values = Vec::with_capacity(cols.len());
-            for (i, col) in cols.iter().enumerate() {
-                let cell: Option<&str> = row.try_get(i).with_context(|| {
+            let mut values = self
+                .spare
+                .pop()
+                .unwrap_or_else(|| Vec::with_capacity(cols.len()));
+            for (i, (col, cell)) in cols.iter().zip(&self.cells).enumerate() {
+                let text: Option<&str> = row.try_get(i).with_context(|| {
                     format!(
-                        "the build read's column {i} (`{}`, text from the tree render's `::text`, \
+                        "the build read's column {i} (`{}`, text from the read's `::text`, \
                          NULL-able: {})",
                         col.name, col.nullable,
                     )
                 })?;
-                values.push(cell_value(cell, col, col.nullable));
+                values.push(cell.value(text));
             }
-            out.push(values);
+            into.push(values);
+            got += 1;
         }
-        Ok(out)
+        if got == 0 {
+            self.exhausted = true;
+        }
+        Ok(got)
+    }
+
+    /// The prepared [`fetch_sql`] for `rows`: the cached one when the size is the last one asked
+    /// (every chunk of a fill), else rendered and prepared once on this session. A handle clone is
+    /// a reference count, no allocation.
+    async fn fetch_for(&mut self, rows: ChunkRows) -> Result<tokio_postgres::Statement> {
+        if let Some((n, s)) = &self.fetch {
+            if *n == rows {
+                return Ok(s.clone());
+            }
+        }
+        let sql = fetch_sql(&self.cursor, rows.get());
+        let prepared = self
+            .client
+            .prepare(&sql)
+            .await
+            .with_context(|| format!("preparing `{sql}` for the build read: {}", self.read))?;
+        self.fetch = Some((rows, prepared.clone()));
+        Ok(prepared)
+    }
+
+    /// Takes back the rows of a chunk its caller has written, emptied: the next
+    /// [`Self::next_chunk`] fills these vectors before it allocates one. Drains `rows`; O(rows).
+    pub fn recycle(&mut self, rows: &mut Vec<Vec<Value>>) {
+        self.spare.extend(rows.drain(..).map(|mut r| {
+            r.clear();
+            r
+        }));
     }
 
     /// Closes the cursor and ends the snapshot transaction, releasing what the read pinned
@@ -835,7 +937,7 @@ mod tests {
     }
 
     /// The drift guard: the four forms this read asks its session for are the target's own
-    /// first four — the forms [`cell_value`] decodes. A fifth `SET` on the target's list may
+    /// first four — the forms [`CellRead`] decodes. A fifth `SET` on the target's list may
     /// join (it is the target's), and these four may never move without this test failing.
     #[test]
     fn the_read_asks_the_session_for_the_targets_own_text_forms() {

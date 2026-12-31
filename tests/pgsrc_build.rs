@@ -31,11 +31,12 @@
 //! reads on *other* sessions while the export session sits idle (the protocol retires the
 //! snapshot at its next command), and only then drops it and tears the slot down.
 //!
-//! Where the read comes from: the plans are the analyzer's (`parse_definition` /
-//! `referenced_tables` / `plan` over a catalog read out of `pg_catalog`), the layout is
-//! `crate::mv::layout_from` over the columns as the source's own catalog names them, and the
-//! read text is `Layout::source_sql_family(Family::Postgres, …)` — the family branch S3b grows
-//! onto S3b1's seam, the same two calls `mv.rs` makes for the MySQL family. The cell codec is
+//! Where the read comes from: the plans are the analyzer's on the PostgreSQL profile
+//! (`parse_definition_in(Family::Postgres, …)` / `referenced_tables` / `plan` over a catalog read
+//! out of `pg_catalog`), the layout is `crate::mv::layout_from` over the columns as the source's own
+//! catalog names them, and the read text is `pgsrc::build::build_read_sql` — the plan's own
+//! whole-rows statement (B2's tree) cast to text by position (E3a), the call `BuildRead::start`
+//! makes. The cell codec is
 //! the target's `cell_value`, run by `BuildRead` itself: what these legs assert is the shipped
 //! path, not a copy of it.
 //!
@@ -58,6 +59,8 @@ use lazyview::catalog::TableInfo;
 use lazyview::dialect::Family;
 use lazyview::mv::{layout_from, Layout, MvCol};
 use lazyview::pgsrc::build::{resume_from, BuildRead, ChunkRows, ExportSession, ExportedSnapshot};
+// The crate's own `pg_catalog` loader (E3a): these legs plan over the catalog the product reads, in
+// the PostgreSQL family, never over a test-side copy of it.
 use lazyview::pgsrc::load_table;
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot};
 use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
@@ -129,13 +132,10 @@ async fn case_of(
     Ok((plan, layout))
 }
 
-/// The read text the build will run, taken from the layout's own family branch — the same call
-/// `BuildRead::start` makes, exposed here so the leg can inspect the rendered SQL and let the
-/// server describe it next to running it.
+/// The read text the build will run — the same call `BuildRead::start` makes, exposed here so the
+/// leg can inspect the rendered SQL and let the server describe it next to running it.
 fn build_read_text(layout: &Layout, plan: &ViewPlan) -> Result<String> {
-    layout
-        .source_sql_family(lazyview::dialect::Family::Postgres, plan, None)
-        .context("the PostgreSQL build read")
+    lazyview::pgsrc::build::build_read_sql(layout, plan).context("the PostgreSQL build read")
 }
 
 /// Runs the build read by `exported` on a session of its own: `BuildRead` to exhaustion, plus
@@ -167,16 +167,24 @@ async fn run_build_read(
         .with_context(|| format!("preparing the build read: {text}"))?;
     let names: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
     let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut chunk: Vec<Vec<Value>> = Vec::new();
     loop {
-        // Two rows per `FETCH`: the chunking path itself, not one big fetch.
-        let chunk = read
-            .next_chunk(ChunkRows::new(2)?)
+        // One row per `FETCH`, handed back the way the fill hands back a written chunk
+        // (`BuildRead::recycle`): the chunking path itself, not one big fetch, and every row after
+        // the first is read into a recycled row vector — a NULL cell and each decoded form included.
+        let got = read
+            .next_chunk(ChunkRows::new(1)?, &mut chunk)
             .await
             .with_context(|| format!("the build read after {} row(s)", rows.len()))?;
-        if chunk.is_empty() {
+        if got == 0 {
             break;
         }
-        rows.extend(chunk);
+        rows.extend(chunk.iter().cloned());
+        read.recycle(&mut chunk);
+        anyhow::ensure!(
+            chunk.is_empty(),
+            "recycle takes back every row of the chunk"
+        );
     }
     read.finish().await.context("finishing the build read")?;
     Ok((names, rows))
@@ -509,7 +517,7 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
     // One table, one column per shape — each column carries its own tagged value so a shifted
     // read cannot pass. `id` (folded), `Case`, `Weird Name`, `has"quote`, ``with`tick``,
     // `select` (a reserved word), `Ünïcodé` (non-ASCII). The names are written as PostgreSQL
-    // keeps them.
+    // keeps them, and so is the definition: it is read on the PostgreSQL profile (E3a).
     let tbl = format!("lv_bld_shapes_{sfx}");
     let pg = db.client().await.unwrap();
     pg.batch_execute(&format!(
@@ -546,9 +554,11 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
 
     let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
     cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
-    // PostgreSQL quotes each odd name with double quotes; a quote inside a name doubles.
+    // The definition as this family's server reads it (E3a: the PostgreSQL profile): each odd
+    // name quoted, a double quote inside one doubled, a backtick an ordinary character.
     let def = format!(
-        "SELECT id, \"Case\", \"Weird Name\", \"has\"\"quote\", \"with`tick\", \"select\", \"Ünïcodé\" FROM {tbl}"
+        "SELECT id, \"Case\", \"Weird Name\", \"has\"\"quote\", \"with`tick\", \"select\", \
+         \"Ünïcodé\" FROM {tbl}"
     );
     let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &want_cols)
         .await
@@ -842,9 +852,12 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
             .unwrap();
         got.push((name.into(), v));
     }
-    read.next_chunk(ChunkRows::new(10).expect("10 rows is a chunk"))
-        .await
-        .unwrap();
+    read.next_chunk(
+        ChunkRows::new(10).expect("10 rows is a chunk"),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     read.finish().await.unwrap();
     drop(reader);
     drop(session);

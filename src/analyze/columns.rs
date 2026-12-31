@@ -1,6 +1,7 @@
 use super::*;
 use super::{expr::*, parse::*, vocab::*};
 use crate::analyzer::{binary, call, cast, number};
+use crate::catalog::is_integer_type;
 use sqlparser::ast::{DataType, ExactNumberInfo, TimezoneInfo, TrimWhereField};
 
 /// What an expression's value is, as far as converting it to a column type goes.
@@ -36,9 +37,11 @@ impl std::fmt::Display for ValueKind {
 }
 
 fn column_value_kind(c: &crate::catalog::Column) -> ValueKind {
+    if is_integer_type(&c.data_type) {
+        return ValueKind::Num;
+    }
     match c.data_type.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "decimal"
-        | "numeric" => ValueKind::Num,
+        "decimal" | "numeric" => ValueKind::Num,
         "float" | "double" | "real" => ValueKind::Dbl,
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => ValueKind::Str,
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
@@ -157,7 +160,10 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
             // The name groups are the dialect's answer; what a group means for a column's type
             // is this module's (`ValueKind`), and the order of the groups below is its rule.
             match function_name(f).as_str() {
-                n if n == "STRING_AGG" && family == Family::Postgres => {
+                // PostgreSQL's `string_agg` has two overloads, `(text, text) → text` and
+                // `(bytea, bytea) → bytea`: the kind follows both arguments, so the bytea
+                // overload is bytes rather than text.
+                "STRING_AGG" if family == Family::Postgres => {
                     let first = a.first().map(|x| value_kind(x, t, family));
                     let second = a.get(1).map(|x| value_kind(x, t, family));
                     match (first, second) {
@@ -293,7 +299,7 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
         call("LEAST", [call("GREATEST", [e, number(min)]), number(max)])
     };
     Some(match c.data_type.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+        _ if is_integer_type(&c.data_type) => {
             let bits = match c.data_type.as_str() {
                 "tinyint" => 8,
                 "smallint" => 16,
@@ -794,4 +800,49 @@ pub(crate) fn expand_views(
         }
     }
     out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Column;
+
+    /// PostgreSQL's `string_agg` is text over text and bytea over bytea (E3a): the kind follows
+    /// both arguments, and the bytea overload is bytes rather than text.
+    #[test]
+    fn string_agg_is_text_only_over_text() {
+        let t = TableInfo {
+            schema: "s".into(),
+            name: "t".into(),
+            columns: vec![
+                Column::simple("label", "text"),
+                Column::simple("blob", "varbinary"),
+            ],
+            pk: vec![],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        };
+        let kind = |sql: &str, family| {
+            let e = sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut p| p.parse_expr())
+                .expect("an expression");
+            value_kind(&e, &t, family)
+        };
+        assert_eq!(
+            kind("string_agg(label, ',')", Family::Postgres),
+            ValueKind::Str
+        );
+        assert_eq!(
+            kind("string_agg(blob, '\\x2c'::bytea)", Family::Postgres),
+            ValueKind::Binary,
+            "the bytea overload is bytes, not text"
+        );
+        assert_eq!(
+            kind("to_char(label, 'x')", Family::Postgres),
+            ValueKind::Str
+        );
+    }
 }

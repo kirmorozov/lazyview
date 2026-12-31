@@ -52,6 +52,9 @@ pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
         + u64::from(d.all && matches!(plan.mode, Mode::Global))
 }
 
+/// The `mode` a full-mode view's state row and `/stats` show ([`mode_name`]).
+pub(super) const FULL_MODE: &str = "full";
+
 pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
     if let Some(branches) = &plan.branches {
         let detail = branches
@@ -71,7 +74,7 @@ pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
         Mode::Spj => ("incremental", Some("spj".into())),
         Mode::Grouped => ("incremental", Some("grouped".into())),
         Mode::Global => ("incremental", Some("global".into())),
-        Mode::Full(r) => ("full", Some(r.chars().take(255).collect())),
+        Mode::Full(r) => (FULL_MODE, Some(r.chars().take(255).collect())),
     }
 }
 
@@ -376,6 +379,24 @@ impl Engine {
         }
         let tables = infos.clone();
         let plan = self.plan_bounded(definition, &parsed, infos).await?;
+        // A PostgreSQL source's connect gate, the view's half (E3a; owner ruling 2026-12-04 #3): the
+        // publication covers every table the plan streams, whole, and each logs its whole old row.
+        // A refusal is this view's planning error, with the statement the DBA runs; the other views
+        // plan and run. The server's half ran once at connect. Per plan, never per event: the
+        // tables are the ones the plan was made over (no I/O for them), then three statements.
+        if self.src.is_postgres() {
+            let planned = crate::pgsrc::preflight::Planned::from_view(&plan, &tables)?;
+            let publication = self.cfg.publication.clone();
+            self.src
+                .pg_preflight_view(&publication, &planned)
+                .await
+                .with_context(|| {
+                    format!(
+                        "view `{}` cannot stream from the PostgreSQL source",
+                        plan.name
+                    )
+                })?;
+        }
         // Why each cascade the view rebuilds on cannot be traced (the analyzer's reason).
         let mut reasons: Vec<String> = plan
             .cascades
@@ -647,15 +668,29 @@ impl Engine {
         &mut self,
         r: RouteT,
     ) -> Option<(&ViewPlan, &mut ViewDirty, &mut Option<Position>)> {
+        self.version_parts(r)
+            .map(|(plan, dirty, since, _)| (plan, dirty, since))
+    }
+
+    /// [`Self::version_of`] and the version's lookback.
+    pub(super) fn version_parts(
+        &mut self,
+        r: RouteT,
+    ) -> Option<(
+        &ViewPlan,
+        &mut ViewDirty,
+        &mut Option<Position>,
+        &mut crate::lookback::Lookback,
+    )> {
         let s = self.slots.get_mut(r.slot)?;
         if r.next {
             s.next
                 .as_mut()
-                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since))
+                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since, &mut n.recent))
         } else {
             s.live
                 .as_mut()
-                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since))
+                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since, &mut l.recent))
         }
     }
 

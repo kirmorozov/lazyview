@@ -208,6 +208,18 @@ impl Engine {
         // and swap) needs the version's freshly built one moved in too. A cache that still
         // seeds keeps its target held (fed nothing) until its install/drain delivers it.
         self.move_core_caches(&synced);
+        // A version's hop answers are good only while its routes tell it of every change of a
+        // chain table (#330, `RouteT::hops`). A rebuild may change what feeds a version (a swap,
+        // a re-plan, the core taking its rows or giving them back), so they start over. Rebuilds
+        // follow DDL, swaps and target changes, never a row event.
+        for s in &mut self.slots {
+            if let Some(l) = s.live.as_mut() {
+                l.recent.drop_hops();
+            }
+            if let Some(n) = s.next.as_mut() {
+                n.recent.drop_hops();
+            }
+        }
         let mut routes: HashMap<TableRef, Vec<RouteT>> = HashMap::new();
         // Short-image guards (review C-02) built with the routes: `units` of a table's
         // accumulator is pushed exactly where its `routes` entry is, keeping them aligned.
@@ -235,6 +247,8 @@ impl Engine {
                     // The route kind carries the branch so feed_rows can select both the branch
                     // plan and its nested dirty buffer. A table read by two branches therefore
                     // produces two constant-time feeds and no whole-view fan-out.
+                    // A branch keeps no hop answers (`lookback::hop_uses`), so none of its
+                    // routes marks a chain table (`RouteT::hops`).
                     for (b, bp) in branches.plans.iter().enumerate() {
                         match &bp.mode {
                             Mode::Spj | Mode::Grouped => {
@@ -244,6 +258,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind: RouteKind::UnionAlias(b, ai),
+                                        hops: false,
                                     });
                                     let nd = needs.entry(t).or_default();
                                     nd.read_alias(bp, ai);
@@ -262,6 +277,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind: RouteKind::UnionGlobal(b, ai),
+                                        hops: false,
                                     });
                                     let nd = needs.entry(t).or_default();
                                     nd.read_alias(bp, ai);
@@ -287,6 +303,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind,
+                                        hops: false,
                                     });
                                     nd.units.push(None);
                                 }
@@ -311,6 +328,7 @@ impl Engine {
                                     slot: si,
                                     next,
                                     kind: RouteKind::UnionCascade(b, ci),
+                                    hops: false,
                                 });
                             }
                             if c.map.is_some() {
@@ -326,6 +344,7 @@ impl Engine {
                                     slot: si,
                                     next,
                                     kind: RouteKind::UnionMapChild(b, ci),
+                                    hops: false,
                                 });
                             }
                         }
@@ -358,16 +377,23 @@ impl Engine {
                     // and seeds the map afresh).
                     stolen_cache.push(si);
                 }
+                // The tables whose rows change what this version's kept hop answers name: each of
+                // their routes carries the mark (`mark_any` reads it per event).
+                let chain = if plan.is_incremental() {
+                    crate::lookback::hop_chain_tables(plan)
+                } else {
+                    std::collections::HashSet::new()
+                };
                 if plan.is_incremental() || matches!(plan.mode, Mode::Global) {
                     for (ai, a) in plan.aliases.iter().enumerate() {
-                        routes
-                            .entry((a.table.schema.clone(), a.table.name.clone()))
-                            .or_default()
-                            .push(RouteT {
-                                slot: si,
-                                next,
-                                kind: RouteKind::Alias(ai),
-                            });
+                        let t = (a.table.schema.clone(), a.table.name.clone());
+                        let hops = chain.contains(&t);
+                        routes.entry(t).or_default().push(RouteT {
+                            slot: si,
+                            next,
+                            kind: RouteKind::Alias(ai),
+                            hops,
+                        });
                         let nd = needs
                             .entry((a.table.schema.clone(), a.table.name.clone()))
                             .or_default();
@@ -401,6 +427,7 @@ impl Engine {
                             slot: si,
                             next,
                             kind,
+                            hops: chain.contains(t),
                         });
                         // A whole-view route reads no unit out of an image.
                         nd.units.push(None);
@@ -408,14 +435,14 @@ impl Engine {
                 }
                 // (A traced cascade is found through the parent's alias route.)
                 for (ci, c) in plan.cascades.iter().enumerate().filter(|(_, c)| !c.traced) {
-                    routes
-                        .entry((c.parent.schema.clone(), c.parent.name.clone()))
-                        .or_default()
-                        .push(RouteT {
-                            slot: si,
-                            next,
-                            kind: RouteKind::Cascade(ci),
-                        });
+                    let t = (c.parent.schema.clone(), c.parent.name.clone());
+                    let hops = chain.contains(&t);
+                    routes.entry(t).or_default().push(RouteT {
+                        slot: si,
+                        next,
+                        kind: RouteKind::Cascade(ci),
+                        hops,
+                    });
                     let nd = needs
                         .entry((c.parent.schema.clone(), c.parent.name.clone()))
                         .or_default();
@@ -436,6 +463,7 @@ impl Engine {
                         slot: si,
                         next,
                         kind: RouteKind::MapChild(ci),
+                        hops: chain.contains(&c.child),
                     });
                     let nd = needs.entry(c.child.clone()).or_default();
                     nd.read_shape(&c.child_table.columns);
@@ -606,9 +634,9 @@ impl Engine {
     /// `at`. `false` when it does not hold, when leadership is unproven, or when a write fails:
     /// nothing is recorded, and a restart replays from the saved position as before.
     ///
-    /// Cost: one floor walk over this one slot, and one `UPDATE` by primary key per target. Called
-    /// only for a view swapped in place by a source DDL while the save is held below that DDL —
-    /// never per row or per event.
+    /// Cost: one [`holds_everything_before`] walk over this one slot, and one `UPDATE` by primary
+    /// key per target. Called once per view swapped in place by a source DDL, and only while the
+    /// save is held below that DDL — never per row, per event or per boundary.
     pub(super) async fn record_resume_at(&mut self, id: u64, at: &Position) -> bool {
         if self.leader_holds_writes() {
             return false;
@@ -839,8 +867,15 @@ impl Engine {
 /// position save waits for on this view (its live buffer, a stale table, a build in flight, the
 /// dedup core's buffer, the images kept for lookups — [`crate::engine::lag::floor_pins_of`] with
 /// the images held, as the save reads it) is below `at`, and no target of it is behind, down or
-/// owed the whole view. A view in error holds nothing, so it is never claimed to. One walk over
-/// this one slot's pins.
+/// owed the whole view. A view in error holds nothing, so it is never claimed to.
+///
+/// Cost: O(1) map-emptiness tests, then one `floor_pins_of` walk over this one slot with `held`:
+/// at most six pins (stale table, live buffer, dedup core, build, and the lookback floors of its
+/// live version and its build; the target lag map is empty by then), each `Lookback::floor` reading
+/// the first outer ordering key of its counted `from`s (O(log H) node steps) and one exact inner
+/// position (expected O(1)), with one candidate per Lookback node (B fixed by the plan's UNION
+/// arms), never a walk over the H held batches. One compare per pin; the walk itself allocates
+/// nothing.
 pub(super) fn holds_everything_before<'a>(
     s: &'a Slot,
     pinned: impl FnMut(u64) -> Option<std::borrow::Cow<'a, Position>>,
@@ -855,8 +890,8 @@ pub(super) fn holds_everything_before<'a>(
         return false;
     }
     let mut below = false;
-    crate::engine::lag::floor_pins_of(std::slice::from_ref(s), pinned, true, |_, p| {
-        below |= !p.file.is_empty() && p.as_ref() < at;
+    crate::engine::lag::floor_pins_of(std::slice::from_ref(s), pinned, true, |_, p, engine| {
+        below |= engine && !p.file.is_empty() && p.as_ref() < at;
     });
     !below
 }
@@ -1060,11 +1095,13 @@ pub(super) mod tests {
                 slot: 0,
                 next: false,
                 kind: RouteKind::Any,
+                hops: false,
             },
             RouteT {
                 slot: 1,
                 next: false,
                 kind: RouteKind::Any,
+                hops: false,
             },
         ];
         let mut counts = Vec::new();
@@ -1079,6 +1116,7 @@ pub(super) mod tests {
                         slot: i + 2,
                         next: false,
                         kind: RouteKind::Any,
+                        hops: false,
                     }]),
                 );
             }
