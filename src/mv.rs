@@ -4192,7 +4192,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::analyze::{parse_definition, plan};
+    use crate::analyze::{parse_definition, parse_definition_in, plan};
     use crate::catalog::{Column, TableInfo};
 
     fn col(name: &str, data_type: &str, column_type: &str, charset: Option<&str>) -> MvCol {
@@ -4243,7 +4243,7 @@ mod tests {
         assert!(!sql.contains("_lv_p1"), "a prefix of the unit index: {sql}");
     }
 
-    fn ev_plan(sql: &str) -> ViewPlan {
+    fn ev_plan_in(sql: &str, family: crate::dialect::Family) -> ViewPlan {
         let t = TableInfo {
             schema: "db".into(),
             name: "ev".into(),
@@ -4261,7 +4261,11 @@ mod tests {
         let tables: HashMap<_, _> = [(("db".to_string(), "ev".to_string()), Arc::new(t))]
             .into_iter()
             .collect();
-        plan(&parse_definition(sql).unwrap(), "db", &tables).unwrap()
+        plan(&parse_definition_in(family, sql).unwrap(), "db", &tables).unwrap()
+    }
+
+    fn ev_plan(sql: &str) -> ViewPlan {
+        ev_plan_in(sql, crate::dialect::Family::Mysql)
     }
 
     /// `l` with the reads of `p`.
@@ -4401,6 +4405,121 @@ mod tests {
             pg.contains("AS TEXT") && pg.contains("AS \"expr\""),
             "the layout names the item the plan left nameless: {pg}"
         );
+    }
+
+    /// A native PostgreSQL plan keeps every positional result on the text read path and uses the
+    /// layout's labels, including labels that need PostgreSQL quotes.
+    #[test]
+    fn postgres_build_read_casts_and_labels_every_column() {
+        let p = ev_plan_in(
+            "CREATE VIEW v AS SELECT DISTINCT id, g + 1 AS ignored, ts FROM ev",
+            crate::dialect::Family::Postgres,
+        );
+        let l = layout(
+            vec![
+                col("id", "int", "int", None),
+                col("Double X2", "int", "int", None),
+                col("Ünïcode", "timestamp", "timestamp(6)", None),
+            ],
+            3,
+            vec![0],
+            true,
+        );
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
+            .unwrap();
+        assert_eq!(pg.matches("::text").count(), 3, "{pg}");
+        for label in ["\"id\"", "\"Double X2\"", "\"Ünïcode\""] {
+            assert!(pg.contains(&format!("AS {label}")), "{pg}");
+        }
+        assert!(pg.contains("DISTINCT"), "{pg}");
+        assert!(
+            pg.contains("g + 1") || pg.contains("g+1"),
+            "the inner expression survives the outer rewrite: {pg}"
+        );
+        assert!(pg.contains("_lv_build"), "{pg}");
+    }
+
+    /// PostgreSQL has no MySQL epoch projection: even a layout carrying TIMESTAMP epochs renders
+    /// exactly one text cast and one layout label per result column.
+    #[test]
+    fn postgres_build_read_adds_no_epoch_columns() {
+        let p = ev_plan_in(
+            "CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) AS n FROM ev GROUP BY g",
+            crate::dialect::Family::Postgres,
+        );
+        let mut l = layout(
+            vec![
+                col("g", "int", "int", None),
+                col("mx", "timestamp", "timestamp(6)", None),
+                col("n", "bigint", "bigint", None),
+            ],
+            3,
+            vec![0],
+            true,
+        );
+        l.epoch = epoch_cols(&p, &l.cols, &[]);
+        assert!(!l.epoch.is_empty(), "the fixture carries epochs");
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
+            .unwrap();
+        for name in ["UNIX_TIMESTAMP", "_lv_ts", "__lv_ep_"] {
+            assert!(!pg.contains(name), "{name} in {pg}");
+        }
+        assert_eq!(pg.matches("::text").count(), 3, "{pg}");
+    }
+
+    /// The outer read is the only rewritten projection: the full query, including its clauses and
+    /// LIMIT, remains inside the derived table.
+    #[test]
+    fn postgres_build_read_keeps_the_inner_query_tree() {
+        let p = ev_plan_in(
+            "CREATE VIEW v AS SELECT id, g FROM ev WHERE g > 0 ORDER BY id LIMIT 2",
+            crate::dialect::Family::Postgres,
+        );
+        let l = layout(
+            vec![col("id", "int", "int", None), col("g", "int", "int", None)],
+            2,
+            vec![0],
+            true,
+        );
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
+            .unwrap();
+        assert_eq!(pg.matches("::text").count(), 2, "{pg}");
+        let from = pg.find("FROM (").expect("the derived inner query");
+        assert!(pg[from..].contains("WHERE"), "{pg}");
+        assert!(pg[from..].contains("ORDER BY"), "{pg}");
+        assert!(pg[from..].contains("LIMIT"), "{pg}");
+        assert!(!pg[..from].contains("WHERE"), "{pg}");
+    }
+
+    /// A short probe cannot supply labels positionally, and a PostgreSQL UNION branch is not
+    /// silently rendered as an ordinary build read.
+    #[test]
+    fn postgres_build_read_refuses_inconsistent_layout_and_branch_reads() {
+        let p = ev_plan_in(
+            "CREATE VIEW v AS SELECT id, g FROM ev",
+            crate::dialect::Family::Postgres,
+        );
+        let err = layout_from(&p, vec![col("id", "int", "int", None)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expected at least 2"), "{err}");
+
+        let mut branch = p.clone();
+        branch.branch = Some(0);
+        let l = layout(
+            vec![col("id", "int", "int", None), col("g", "int", "int", None)],
+            2,
+            vec![0],
+            true,
+        );
+        let err = l
+            .source_sql_family(crate::dialect::Family::Postgres, &branch, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("UNION ALL branch"), "{err}");
     }
 
     #[test]

@@ -167,11 +167,18 @@ fn row_cells(r: &Row) -> Vec<Option<String>> {
         .collect()
 }
 
-/// A plan the read rewrote: one `::text` per column of the result, no epoch column in front of the
-/// list (`UNIX_TIMESTAMP` has no PostgreSQL counterpart, D1) and no `?column?` label behind it
-/// (every item carries the name the plan gives it). The count is the server's own column count, so
-/// an extra or a missing column is caught here.
+/// A plan the read rewrote: the outer tree has a text cast and layout label for every result, no
+/// epoch column in front of the list (`UNIX_TIMESTAMP` has no PostgreSQL counterpart, D1). The
+/// server describes every result as text in `run_read`; an unnamed expression may legitimately
+/// carry PostgreSQL's `?column?` label. The comparison with the plan's own tree SQL catches a
+/// fallback that returned the unrewritten statement.
 fn assert_rewritten(c: &Case, columns: usize) {
+    assert_ne!(
+        c.read,
+        c.plan.select_sql(&[], None),
+        "the tree read was not rewritten\n{}",
+        c.shown()
+    );
     let read = c.read.to_ascii_lowercase();
     assert!(
         read.matches("::text as").count() >= columns,
@@ -583,7 +590,9 @@ async fn pgsrc_source_select_string_agg_overloads() {
 }
 
 /// An item without its own alias takes the layout's label by position; the read is still made
-/// from the tree, not from a text scan that needs an `AS`.
+/// from the tree, not from a text scan that needs an `AS`. The layout label is the name PostgreSQL
+/// itself gives the original item (`?column?` for this arithmetic expression), not a synthetic
+/// positional name invented by the test fixture.
 #[tokio::test]
 async fn pgsrc_source_select_labels_an_unnamed_item() {
     const TEST: &str = "pgsrc_source_select_labels_an_unnamed_item";
@@ -592,8 +601,26 @@ async fn pgsrc_source_select_labels_an_unnamed_item() {
         return;
     };
     let db = pg::new_pg_db(&servers[0], "srcsellabel").await.unwrap();
-    let (c, names, got) = read_of(TEST, &db, &[("items", ITEMS_DDL)], DEF).await;
-    assert_eq!(names, vec!["id", "c1"], "in {}", c.read);
+    let (pg, cat) = prepared_schema(TEST, &db, &[("items", ITEMS_DDL)]).await;
+    let (plan, mut layout) = plan_of(&cat, &db.schema, DEF).unwrap();
+    let st = pg.prepare(DEF).await.unwrap();
+    let server_names: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
+    assert_eq!(server_names, vec!["id", "?column?"]);
+    for (col, name) in layout.cols.iter_mut().zip(server_names.iter()) {
+        col.name = name.clone();
+        col.src_name = name.clone();
+    }
+    let read = layout
+        .source_sql_family(Family::Postgres, &plan, None)
+        .unwrap();
+    let c = Case {
+        def: DEF,
+        plan,
+        read,
+    };
+    assert_rewritten(&c, server_names.len());
+    let (names, got) = run_read(&pg, &c.read).await.unwrap();
+    assert_eq!(names, server_names, "in {}", c.read);
     assert_eq!(
         got,
         vec![
@@ -605,6 +632,7 @@ async fn pgsrc_source_select_labels_an_unnamed_item() {
         "{}",
         c.shown()
     );
+    drop(pg);
     pg::drop_dbs(std::slice::from_ref(&db)).await.unwrap();
 }
 
