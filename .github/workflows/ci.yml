@@ -41,13 +41,14 @@ name: ci
 #                             is the same run direct, but GitHub lets a workflow file be dispatched by
 #                             name only once it is on the default branch, so the wrapper is the way for a
 #                             branch that predates soak.yml's first merge).
-#   push (main, v*)        -> the comprehensive set (the nightly adds the soak, from soak.yml):
-#                             every supported flavor in the group cells with the slow tier included, the
+#   push (main, v*)        -> code and tags run the comprehensive set (the nightly adds the soak, from
+#                             soak.yml): every supported flavor in the group cells with the slow tier included, the
 #                             chaos binary on EVERY flavor (bounded cells of at most two flavors), multi-server, every PostgreSQL
-#                             grid, the bounded soak, the image. Pushes to main queue (the concurrency group
-#                             below): one run goes, at most one waits, a newer merge replaces the waiting
-#                             run, a started run is never cancelled. A red here is handled at once: an
-#                             issue with an owner, fix forward or revert the same day.
+#                             grid, the bounded soak, the image. A docs-only commit pushed to main runs only
+#                             the prose checks instead; see the scope job below. Pushes to main queue (the
+#                             concurrency group below): one run goes, at most one waits, a newer merge replaces
+#                             the waiting run, a started run is never cancelled. A red here is handled at once:
+#                             an issue with an owner, fix forward or revert the same day.
 # ONE PROOF PER COMMIT (lv-super, 2026-12-03: "reducing the ci time on prs ... critical"). A head gets
 # 2-3 runs (a push, the ready_for_review event, a manual dispatch) and every one of them ran its whole
 # set again: the same commits, the same 20-job budget, half of it queued for hours. The `scope` job now
@@ -174,10 +175,12 @@ name: ci
 # Pull requests never get registry credentials and never push.
 # There is no workflow-level path filter (it was #369: a docs-only PR started no run, which a required
 # `unit tests` check cannot live with). The `scope` job below routes the PR's files through the map
-# instead: docs-only = every file under docs/** or a *.md outside .claude/ and .github/ -- config is not
-# prose, the guard definition, the workflows and the pinned actions are what CI and the keeper's
-# landing pass execute, so a PR that touches them runs as code. A docs-only PR runs lint and
-# `unit tests` only. `push` (main, v*) and `workflow_dispatch` always get the comprehensive run.
+# instead: docs-only = every file under docs/** or a *.md outside the CI-controlled .github/,
+# .claude/ and scripts/ paths -- config is not prose, the guard definition, the workflows and the
+# pinned actions are what CI and the keeper's landing pass execute, so a PR that touches them runs
+# as code. A docs-only PR or docs-only push to main runs the prose checks (lint, unit tests, golden
+# plans and `ci ok`). Tags, manual runs, and a main push with any other path or an unreadable diff
+# keep the comprehensive run.
 # ci.yml is the only workflow that triggers on pull_request (the others run on schedule,
 # workflow_dispatch or workflow_call).
 on:
@@ -323,6 +326,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # A main push diffs github.event.before against HEAD; the previous commit must be present.
+          fetch-depth: 0
       - name: classify the run
         id: s
         env:
@@ -332,6 +337,8 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          BEFORE: ${{ github.event.before }}
+          REF: ${{ github.ref }}
           # The head the proof must be of: for a pull request that is the branch head (github.sha is
           # the merge ref, and no run is ever listed under it), for a manual run the branch tip.
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -346,6 +353,7 @@ jobs:
         run: |
           set -o pipefail
           files=""
+          push_paths=false
           # The PR's own file list (no deep fetch). An empty or failed list makes the script take the
           # full set and say so: a run never guesses smaller than its diff. A selected workflow_dispatch
           # (a lander's or a label's draft proof) needs the same list from the PR it names, so it fetches
@@ -354,8 +362,19 @@ jobs:
             files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename') || files=""
           elif [ "$EVENT" = workflow_dispatch ] && [ "$SELECTED" = true ] && [ -n "${PR_INPUT:-}" ]; then
             files=$(gh api "repos/$REPO/pulls/$PR_INPUT/files" --paginate --jq '.[].filename') || files=""
+          elif [ "$EVENT" = push ] && [ "${REF:-}" = refs/heads/main ] && [ -n "${BEFORE:-}" ] && [ -n "${BEFORE//0/}" ]; then
+            # Only a normal main push has a usable previous-main base. A force-push (the old tip is
+            # not an ancestor), a first commit (all-zero before), or a failed diff stays full. --no-renames
+            # lists both sides of a rename so a code-to-prose rename cannot look docs-only.
+            if git merge-base --is-ancestor "$BEFORE" "$SHA" 2>/dev/null; then
+              if files=$(git diff --name-only --no-renames "$BEFORE" "$SHA" --); then
+                push_paths=true
+              else
+                files=""
+              fi
+            fi
           fi
-          want=$(scripts/ci-cells.sh --scope <<<"$files")
+          want=$(PUSH_PATHS="$push_paths" scripts/ci-cells.sh --scope <<<"$files")
           # The one proof per commit (scripts/ci-cover.sh): the same keys, plus covered=..., and when a
           # completed successful run of this head sha already proved this run's checks, the keys the
           # jobs gate on come back empty and every job of the run skips.
@@ -1625,7 +1644,7 @@ jobs:
     steps:
       - name: docs-only run
         if: needs.scope.outputs.code != 'true'
-        run: echo "docs-only pull request, no code changed, nothing to run (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: echo "docs-only run, no code changed, nothing to run (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.scope.outputs.code == 'true'
         with:
@@ -1864,7 +1883,7 @@ jobs:
     steps:
       - name: docs-only run
         if: needs.scope.outputs.code != 'true'
-        run: 'echo "docs-only pull request: no code, the plans cannot have moved, nothing to compare (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"'
+        run: 'echo "docs-only run: no code, the plans cannot have moved, nothing to compare (scope job)" | tee -a "$GITHUB_STEP_SUMMARY"'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: needs.scope.outputs.code == 'true'
         with:
@@ -5158,8 +5177,9 @@ jobs:
 
   image:
     name: publish edge
-    needs: [lint, unit, e2e]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # A docs-only main push has e2e=false: never call publish-image without the image smoke.
+    needs: [scope, lint, unit, e2e]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.scope.outputs.e2e == 'true'
     permissions:
       contents: read
       packages: write
