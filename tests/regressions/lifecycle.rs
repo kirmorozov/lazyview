@@ -326,6 +326,122 @@ fn reg_live_definition_changes_in_quick_succession() {
     });
 }
 
+/// A definition removal must not mistake a table restored under its old name for lazyview's
+/// table. The foreign table is created outside lazyview and carries rows of its own.
+#[test]
+fn reg_removed_definition_preserves_foreign_table() {
+    scenario("reg_drop_guard", |ctx| async move {
+        let db = ctx.new_db("reg_drop_guard").await?;
+        let mut c = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE guard_source (id INT PRIMARY KEY, value INT NOT NULL)",
+                "INSERT INTO guard_source VALUES (1, 10), (2, 20)",
+                "CREATE TABLE guard_foreign_running (id INT PRIMARY KEY, value INT NOT NULL)",
+                "INSERT INTO guard_foreign_running VALUES (91, 910), (92, 920)",
+                "CREATE TABLE guard_foreign_restart (id INT PRIMARY KEY, value INT NOT NULL)",
+                "INSERT INTO guard_foreign_restart VALUES (81, 810), (82, 820)",
+            ],
+        )
+        .await?;
+        ensure_lazyview_table(&mut c).await?;
+        let running = add_definition(
+            &mut c,
+            "CREATE VIEW guard_running AS SELECT id, value FROM guard_source",
+            None,
+        )
+        .await?;
+        let restarting = add_definition(
+            &mut c,
+            "CREATE VIEW guard_restart AS SELECT id, value FROM guard_source",
+            None,
+        )
+        .await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(
+            &mut c,
+            &mut eng,
+            &["guard_running", "guard_restart"],
+            t_ready(),
+        )
+        .await?;
+
+        // The running-engine leg: put a foreign table at the name lazyview just built, then
+        // remove only the definition row. Waiting for the state row to be cleaned up is the
+        // condition that the removal has finished, not a fixed sleep.
+        exec(
+            &mut c,
+            "RENAME TABLE guard_running TO guard_running_old, guard_foreign_running TO guard_running",
+        )
+        .await?;
+        exec(
+            &mut c,
+            &format!("DELETE FROM _lazyview WHERE id = {running}"),
+        )
+        .await?;
+        wait_until("the running definition removal finishes", t_ready(), || {
+            let dsn = db.dsn.clone();
+            async move {
+                let mut c = connect(&dsn).await?;
+                let left: Option<i64> = typed_first(
+                    &mut c,
+                    "SELECT COUNT(*) FROM _lazyview_state WHERE name = 'guard_running'",
+                )
+                .await?;
+                c.disconnect().await.ok();
+                Ok::<bool, anyhow::Error>(left == Some(0))
+            }
+        })
+        .await?;
+        ensure!(
+            table_exists(&mut c, "guard_running").await?,
+            "the running removal dropped the foreign table"
+        );
+        ensure!(
+            scalar_i64(&mut c, "SELECT COUNT(*) FROM guard_running").await? == 2,
+            "the running removal changed the foreign table's rows"
+        );
+        eng.stop().await?;
+
+        // The same cutover while lazyview is stopped is handled by startup's orphan sweep.
+        exec(
+            &mut c,
+            "RENAME TABLE guard_restart TO guard_restart_old, guard_foreign_restart TO guard_restart",
+        )
+        .await?;
+        exec(
+            &mut c,
+            &format!("DELETE FROM _lazyview WHERE id = {restarting}"),
+        )
+        .await?;
+        let eng = ctx.start_engine(&db, &[])?;
+        wait_until("the startup definition removal finishes", t_ready(), || {
+            let dsn = db.dsn.clone();
+            async move {
+                let mut c = connect(&dsn).await?;
+                let left: Option<i64> = typed_first(
+                    &mut c,
+                    "SELECT COUNT(*) FROM _lazyview_state WHERE name = 'guard_restart'",
+                )
+                .await?;
+                c.disconnect().await.ok();
+                Ok::<bool, anyhow::Error>(left == Some(0))
+            }
+        })
+        .await?;
+        ensure!(
+            table_exists(&mut c, "guard_restart").await?,
+            "the startup removal dropped the foreign table"
+        );
+        ensure!(
+            scalar_i64(&mut c, "SELECT COUNT(*) FROM guard_restart").await? == 2,
+            "the startup removal changed the foreign table's rows"
+        );
+        eng.stop().await
+    });
+}
+
 /// Chained view (MV over MV) inserted in the same transaction as its upstream, chained first.
 #[test]
 fn reg_chained_definitions_in_one_transaction() {

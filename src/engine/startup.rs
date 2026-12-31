@@ -1967,7 +1967,10 @@ impl Engine {
             .collect();
         for (name, t) in orphans {
             info!(view = %name, target = %t, "definition no longer exists; removing its table");
-            self.drop_owned(&name, &t).await;
+            let def_id = states
+                .get(&(name.clone(), t.clone()))
+                .map(|r| r.definition_id);
+            self.drop_owned(&name, &t, def_id).await;
         }
         // State rows without a table of definitions deleted or disabled while lazyview was
         // stopped (views in error, waiting or never built): nothing else removes them.
@@ -2016,11 +2019,23 @@ impl Engine {
                 let schema = self.schema.clone();
                 let dropped = self
                     .on_target(SOURCE_TARGET, async |c, _| {
-                        c.drop_table(&schema, &table, &Metrics::default()).await
+                        let marker = c
+                            .table_marker(&schema, &table)
+                            .await?
+                            .filter(|m| m.starts_with(crate::target::MARKER_PREFIX))
+                            .ok_or_else(|| {
+                                crate::target::foreign_table_error(&schema, &table)
+                            })?;
+                        c.drop_table(&schema, &table, &marker, &Metrics::default())
+                            .await
                     })
                     .await;
                 if let Err(e) = dropped {
-                    warn!("dropping {table}: {e:#}");
+                    if crate::target::is_foreign_table(&e) {
+                        error!("{e:#}");
+                    } else {
+                        warn!("dropping {table}: {e:#}");
+                    }
                 }
             }
         }

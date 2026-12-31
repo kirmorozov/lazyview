@@ -119,16 +119,25 @@ impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
     /// the same leadership gate as every other write (lv-super ruling 1, A-06): a replaced or
     /// not-yet-provable instance drops nothing on a target.
-    pub(super) async fn drop_shadow(&mut self, t: &str, name: &str) {
+    pub(super) async fn drop_shadow(&mut self, t: &str, name: &str, def_id: u64) {
         if leader_holds(&self.leader_state) {
             return;
         }
         let (ts, shadow) = (self.targets[t].schema.clone(), target::shadow_name(name));
-        let _ = self
+        let marker = target::marker(name, def_id);
+        let dropped = self
             .on_target(t, async |c, _| {
-                c.drop_table(&ts, &shadow, &Metrics::default()).await
+                c.drop_table(&ts, &shadow, &marker, &Metrics::default())
+                    .await
             })
             .await;
+        if let Err(e) = dropped {
+            if target::is_foreign_table(&e) {
+                error!(view = %name, target = %t, "{e:#}");
+            } else {
+                debug!(view = %name, target = %t, "dropping shadow failed: {e:#}");
+            }
+        }
     }
 
     /// Starts building a new version in the background on `targets` (`partial`: adds them to
@@ -203,7 +212,8 @@ impl Engine {
             n.task.abort();
             if n.name != name || n.targets != targets {
                 for t in &n.targets {
-                    self.drop_shadow(t, &n.name).await;
+                    self.drop_shadow(t, &n.name, self.slots[idx].def_id)
+                        .await;
                 }
             }
         }
@@ -1016,7 +1026,8 @@ impl Engine {
             let held = buffer_bytes(&n.dirty);
             n.task.abort();
             for t in &n.targets {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, self.slots[*i].def_id)
+                    .await;
             }
             let l = self.slots[*i]
                 .live
@@ -1585,8 +1596,12 @@ impl Engine {
                     self.metrics.clone(),
                 );
                 let name = n.name.clone();
+                let marker = target::marker(&name, self.slots[i].def_id);
                 self.on_target(&t, async |c, _| {
-                    target::swap(c, kind, &ts, &name, swap_wait, session_wait, true, &m).await
+                    target::swap(
+                        c, kind, &ts, &name, &marker, swap_wait, session_wait, true, &m,
+                    )
+                    .await
                 })
                 .await
             };
@@ -1652,7 +1667,8 @@ impl Engine {
                         }
                         for t in &n.targets {
                             if !n.swapped.contains(t) {
-                                self.drop_shadow(t, &n.name).await;
+                                self.drop_shadow(t, &n.name, self.slots[i].def_id)
+                                    .await;
                             }
                         }
                         return; // `n` is dropped: the live version stays as it was.
@@ -1944,6 +1960,7 @@ impl Engine {
             }
             let s = &mut self.slots[i];
             let retired = std::mem::take(&mut s.retired);
+            let def_id = s.def_id;
             for (name, t) in retired {
                 if (name == n.name && n.targets.contains(&t))
                     || self
@@ -1954,7 +1971,7 @@ impl Engine {
                 {
                     continue;
                 }
-                self.drop_owned(&name, &t).await;
+                self.drop_owned(&name, &t, Some(def_id)).await;
             }
         }
         if was_live_same_plan && !n.partial {
@@ -2638,6 +2655,9 @@ pub(super) async fn swap_task(
                 // second loop here). A lock-wait failure is remembered so the binlog loop never
                 // retries this target (N-02): it is left to the next rebuild.
                 let r = target::while_answering(&opts, kind, target_timeout, &metrics, async {
+                    let marker = check
+                        .clone()
+                        .unwrap_or_else(|| target::marker(&name, def_id));
                     if let Some(marker) = &check {
                         if foreign_table(&mut c, &schema, &name, marker).await {
                             bail!("a table `{name}` appeared during the build");
@@ -2649,6 +2669,7 @@ pub(super) async fn swap_task(
                         kind,
                         &schema,
                         &name,
+                        &marker,
                         swap_lock_wait_s,
                         lock_wait_s,
                         false,
@@ -2718,6 +2739,38 @@ pub(super) async fn foreign_table(
 ) -> bool {
     c.table_kind(schema, name).await.ok().flatten().is_some()
         && c.table_marker(schema, name).await.ok().flatten().as_deref() != Some(marker)
+}
+
+/// The legacy upgrade check. A pre-marker table is adopted only when lazyview's own managed,
+/// ready metadata row identifies it and its current layout and row key still match. Once adopted,
+/// the marker is checked exactly like every newer table; an unmarked orphan is never guessed at.
+pub(super) async fn own_table_for_build(
+    c: &mut target::Conn,
+    kind: target::Kind,
+    schema: &str,
+    name: &str,
+    marker: &str,
+    layout: &Layout,
+    legacy: bool,
+) -> Result<bool> {
+    let Some(table_kind) = c.table_kind(schema, name).await? else {
+        return Ok(true);
+    };
+    let current = c.table_marker(schema, name).await?;
+    if current.as_deref() == Some(marker) {
+        return Ok(true);
+    }
+    if current.is_some() || !legacy || table_kind != "BASE TABLE" {
+        return Ok(false);
+    }
+    let columns = c.table_columns(schema, name).await?;
+    if !target::layout_matches(kind, layout, &columns)
+        || !c.has_row_index(schema, name, layout).await?
+    {
+        return Ok(false);
+    }
+    c.mark_table(schema, name, marker).await?;
+    Ok(true)
 }
 
 /// Connects to a build target, runs its ownership checks and creates the shadow table. The connect
@@ -3405,8 +3458,18 @@ pub(super) async fn build_task(
                     return Ok(false);
                 }
                 let m = &metrics;
-                target::swap(c, spec.kind, ts, &name, swap_lock_wait_s, lock_wait_s, false, m)
-                    .await
+                target::swap(
+                    c,
+                    spec.kind,
+                    ts,
+                    &name,
+                    &spec.marker,
+                    swap_lock_wait_s,
+                    lock_wait_s,
+                    false,
+                    m,
+                )
+                .await
                     .map(|()| true)
             })
             .await;

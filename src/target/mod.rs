@@ -533,14 +533,47 @@ impl Conn {
         }
     }
 
+    /// Checks the ownership marker on the same connection immediately before a destructive DDL.
+    /// An absent table is harmless (`DROP ... IF EXISTS`); an existing table is droppable only
+    /// when its marker is the one lazyview wrote for this view and definition.
+    pub(crate) async fn ensure_owned(
+        &mut self,
+        schema: &str,
+        name: &str,
+        marker: &str,
+    ) -> Result<()> {
+        if self.table_kind(schema, name).await?.is_some()
+            && self.table_marker(schema, name).await?.as_deref() != Some(marker)
+        {
+            return Err(foreign_table_error(schema, name));
+        }
+        Ok(())
+    }
+
+    /// Adds the ownership marker to a pre-marker table after lazyview's metadata and layout have
+    /// identified it as its own. This is the upgrade path for tables made by an older build.
+    pub(crate) async fn mark_table(
+        &mut self,
+        schema: &str,
+        name: &str,
+        marker: &str,
+    ) -> Result<()> {
+        match self {
+            Conn::Mysql(c) => mysql::mark_table(c, schema, name, marker).await,
+            Conn::Postgres(c) => c.mark_table(schema, name, marker).await,
+        }
+    }
+
     /// `DROP TABLE IF EXISTS` (a shadow left by an interrupted build, a view's table after a
-    /// retarget), dispatched by family. One dispatch per statement.
+    /// retarget), dispatched by family. The marker check and the drop use this one connection.
     pub(crate) async fn drop_table(
         &mut self,
         schema: &str,
         name: &str,
+        marker: &str,
         metrics: &Metrics,
     ) -> Result<()> {
+        self.ensure_owned(schema, name, marker).await?;
         match self {
             Conn::Mysql(c) => mysql::drop_table(c, schema, name, metrics).await,
             Conn::Postgres(c) => c.drop_table(schema, name).await,
@@ -626,6 +659,31 @@ pub(crate) fn schema_of(opts: &Opts, what: &str) -> Result<String> {
             Ok(schema.to_string())
         }
     }
+}
+
+/// A destructive target DDL refused because the table at that name is not lazyview's table.
+/// Callers use the type to emit the owner's single ERROR line instead of retrying a user mistake.
+#[derive(Debug)]
+pub(crate) struct ForeignTable(pub(crate) String);
+
+impl std::fmt::Display for ForeignTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ForeignTable {}
+
+pub(crate) fn foreign_table_error(schema: &str, name: &str) -> anyhow::Error {
+    ForeignTable(format!(
+        "refusing to drop or replace `{schema}`.`{name}`: the table has no matching lazyview ownership marker"
+    ))
+    .into()
+}
+
+pub(crate) fn is_foreign_table(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<ForeignTable>().is_some())
 }
 
 /// Ownership marker prefix of the comment of every table lazyview creates (see [`marker`]).
@@ -835,6 +893,7 @@ pub(crate) async fn swap(
     kind: Kind,
     schema: &str,
     name: &str,
+    marker: &str,
     swap_lock_wait_s: u64,
     session_lock_wait_s: u64,
     single_try: bool,
@@ -846,6 +905,7 @@ pub(crate) async fn swap(
                 c,
                 schema,
                 name,
+                marker,
                 swap_lock_wait_s,
                 session_lock_wait_s,
                 single_try,
@@ -853,7 +913,9 @@ pub(crate) async fn swap(
             )
             .await
         }
-        (Conn::Postgres(c), Kind::Postgres) => c.swap(schema, name, swap_lock_wait_s).await,
+        (Conn::Postgres(c), Kind::Postgres) => {
+            c.swap(schema, name, marker, swap_lock_wait_s).await
+        }
         _ => bail!("internal: target connection and family disagree"),
     }
 }
