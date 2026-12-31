@@ -297,9 +297,10 @@ impl Lag {
         self.pay_whole_view_inner(mode, false)
     }
 
-    /// The explicit replacement path for an unknown lag debt. A definition/schema change or an
-    /// operator rebuild is allowed to consume it. Changes posted during that build are handed back;
-    /// a whole-view ask is kept as `all`, never converted into another incremental rebuild.
+    /// The explicit replacement path for an unknown lag debt. A definition change, a read-changing
+    /// source-schema change, or an operator rebuild is allowed to consume it. Changes posted during
+    /// that build are handed back; a whole-view ask is kept as `all`, never converted into another
+    /// incremental rebuild.
     pub(super) fn pay_replaced_whole_view(&mut self, mode: &Mode) -> Option<ViewDirty> {
         self.pay_whole_view_inner(mode, true)
     }

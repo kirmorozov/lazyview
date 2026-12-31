@@ -355,7 +355,8 @@ struct Lag {
     /// one-row global read). An unbounded incremental ask is left for the explicit operator path.
     posted_all_bounded: bool,
     /// An incremental whole-view ask that cannot be enumerated or bounded. The entry and its
-    /// floor stay here until a real definition/schema change or an operator rebuild consumes it.
+    /// floor stay here until a real definition/read-changing schema change or an operator rebuild
+    /// consumes it.
     unknown: bool,
     /// The refreshes this entry was handed by reference since its sets were last read
     /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
@@ -480,8 +481,9 @@ struct Next {
     /// attempt is dropped rather than pausing the binlog reader that every other view reads
     /// through ([`Engine::build_budget_action`], lv-super ruling 2026-11-27).
     catch_up: bool,
-    /// The typed reasons that started this build. They distinguish an explicit definition,
-    /// schema or operator replacement from a routine unknown-rows replacement.
+    /// The typed reasons that started this build. Definition/operator reasons, and a source-schema
+    /// reason whose old and new plans fail `same_reads`, distinguish an explicit replacement from
+    /// a routine unknown-rows replacement.
     build_reasons: RebuildReasons,
     /// Stable internal label for the build-kind witness in engine logs (`replace`, `rejoin`, or
     /// `lag-catch-up`). It is deliberately not a public `/stats` field.

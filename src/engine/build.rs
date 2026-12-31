@@ -90,6 +90,31 @@ fn adopt_same_reads(
     Ok(plan)
 }
 
+/// Whether a completed build is an explicit replacement of the old live version.
+///
+/// A source-schema reason alone is not enough: the shape checks can report an unrelated column
+/// count change, and a DDL re-plan can fall back when an in-place swap is unavailable. In that
+/// case `old` and `new` must fail [`plan_swap::same_reads`], the predicate used by the in-place
+/// path, before the schema reason makes the replacement explicit. Definition and operator
+/// requests are explicit without that comparison. Partial builds never replace the live version.
+fn explicit_replacement(
+    partial: bool,
+    reasons: RebuildReasons,
+    old: Option<&ViewPlan>,
+    new: &ViewPlan,
+) -> bool {
+    if partial {
+        return false;
+    }
+    if reasons.contains(RebuildReason::DefinitionChange)
+        || reasons.contains(RebuildReason::OperatorRequest)
+    {
+        return true;
+    }
+    reasons.contains(RebuildReason::SourceSchemaChange)
+        && old.is_some_and(|old| plan_swap::same_reads(old, new).is_err())
+}
+
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
     /// the same leadership gate as every other write (lv-super ruling 1, A-06): a replaced or
@@ -1737,10 +1762,29 @@ impl Engine {
             .cloned()
             .collect();
         let mut back = ViewDirty::for_aliases(n.plan.aliases.len());
-        let explicit_replace = !n.partial
-            && (n.build_reasons.contains(RebuildReason::DefinitionChange)
-                || n.build_reasons.contains(RebuildReason::SourceSchemaChange)
-                || n.build_reasons.contains(RebuildReason::OperatorRequest));
+        // R1(d): `SourceSchemaChange` alone is not proof that the reads changed. On this head
+        // `git grep` finds exactly three constructor call sites:
+        // - `src/engine/plan.rs:742`: `check_shapes` schedules it when a routed plan's expected
+        //   column count differs from the current catalog count;
+        // - `src/engine/stream.rs:2230`: the core shape check schedules it when the wanted count
+        //   differs from the current catalog count;
+        // - `src/engine/routes.rs:789`: a freezing DDL re-plan schedules it when `swap_in_place`
+        //   did not succeed. The successful same-reads arm at routes.rs:778-781 pushes the id to
+        //   `swapped` and continues before this constructor.
+        // The first two compare counts, and the third can also fall back when an in-place swap is
+        // unavailable; none proves a read change by itself. `explicit_replacement` therefore
+        // compares the old live plan with the new one using the same `plan_swap::same_reads`
+        // predicate as `swap_in_place`: only its error makes a schema-only replacement explicit.
+        // An added unrelated column/index, or a fallback re-plan with identical reads, uses
+        // `pay_whole_view`, not `pay_replaced_whole_view`. DefinitionChange and OperatorRequest
+        // remain explicit on their own. This comparison is once per non-partial schema build,
+        // never per row or per event.
+        let explicit_replace = explicit_replacement(
+            n.partial,
+            n.build_reasons,
+            self.slots[i].live.as_ref().map(|l| l.plan.as_ref()),
+            n.plan.as_ref(),
+        );
         for t in &swapped {
             // Its new table is in place, so the target answers: the flush may write to it again.
             if let Some(sup) = &self.sup {
@@ -3504,6 +3548,68 @@ pub(super) mod tests {
             assert!(msg.contains(what), "the refusal must name {what}: {msg}");
         }
         refuse_postgres_at_build(crate::dialect::Family::Mysql).unwrap();
+    }
+
+    /// The integration regression `reg_source_ddl_with_same_reads_needs_no_rebuild`
+    /// (`tests/regressions/availability.rs:713`) covers added indexes/columns and asserts zero
+    /// rebuilds at lines 823-827. This unit test covers the other route: a fallback re-plan can
+    /// still carry `SourceSchemaChange`, so the explicit decision itself must use `same_reads`.
+    #[test]
+    fn source_schema_replacement_requires_changed_reads() {
+        fn planned(edit: impl Fn(&mut crate::catalog::TableInfo)) -> ViewPlan {
+            let mut catalog = crate::catalog::test_catalog::linked_catalog();
+            let key = ("db".to_string(), "items".to_string());
+            let mut items = (*catalog[&key]).clone();
+            edit(&mut items);
+            catalog.insert(key, Arc::new(items));
+            let def = crate::analyze::parse_definition(
+                "CREATE VIEW v AS SELECT i.id, i.kind_id FROM items i",
+            )
+            .unwrap();
+            crate::analyze::plan_block(&def, "db", &catalog).unwrap()
+        }
+
+        let old = planned(|_| {});
+        let same = planned(|t| {
+            t.columns
+                .push(crate::catalog::Column::simple("unrelated", "int"));
+        });
+        let changed = planned(|t| {
+            t.columns[1] = crate::catalog::Column::simple("kind_id", "bigint");
+        });
+        let reasons = RebuildReasons::one(RebuildReason::SourceSchemaChange);
+        assert!(
+            plan_swap::same_reads(&old, &same).is_ok(),
+            "an unread added column must remain a same-reads DDL"
+        );
+        assert!(
+            !explicit_replacement(false, reasons, Some(&old), &same),
+            "a same-reads schema re-plan must not consume unknown lag debt"
+        );
+        assert!(
+            plan_swap::same_reads(&old, &changed).is_err(),
+            "a retyped read column must change the reads"
+        );
+        assert!(
+            explicit_replacement(false, reasons, Some(&old), &changed),
+            "a read-changing schema replacement remains explicit"
+        );
+        assert!(explicit_replacement(
+            false,
+            RebuildReasons::one(RebuildReason::DefinitionChange),
+            Some(&old),
+            &same
+        ));
+        assert!(explicit_replacement(
+            false,
+            RebuildReasons::one(RebuildReason::OperatorRequest),
+            Some(&old),
+            &same
+        ));
+        assert!(
+            !explicit_replacement(true, reasons, Some(&old), &changed),
+            "a partial build is not a replacement"
+        );
     }
 
     /// A re-plan whose only difference is the derived proof takes the in-place swap branch, not
