@@ -2525,3 +2525,64 @@ fn take_looked_up(
     looked_up.rebalance();
     looked_up
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accumulate::chunk_work;
+
+    fn refresh_chunks(
+        units: &UnitSet,
+        partial: &[UnitSet],
+        plan: &ViewPlan,
+        query_chunk: usize,
+    ) -> Vec<UnitChunk> {
+        let per = |n: usize| query_chunk.min(MAX_FILTER_PARAMS / n.max(1)).max(1);
+        let mut chunks = units.chunks(per(plan.unit_exprs.len()));
+        for (at, keys) in plan.partial.sets.iter().zip(partial) {
+            chunks.extend(
+                keys.chunks(per(at.len()))
+                    .into_iter()
+                    .map(|c| UnitChunk::partial(at.clone(), c)),
+            );
+        }
+        chunks
+    }
+
+    #[test]
+    fn refresh_chunks_hold_one_live_chunk_at_two_sizes() {
+        const PER: usize = 3;
+        let mut plan = crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id FROM items i",
+        );
+        plan.partial.sets = vec![vec![0]];
+        assert_eq!(plan.unit_exprs.len(), 1);
+        let mut measured = Vec::new();
+        for n in [10usize, 100_000] {
+            chunk_work::take();
+            let mut units = UnitSet::default();
+            let mut partial_set = UnitSet::default();
+            for i in 0..n as i64 {
+                units.insert_int(i);
+                partial_set.insert_int(i + n as i64);
+            }
+            let partial = vec![partial_set];
+            let chunks = refresh_chunks(&units, &partial, &plan, PER);
+            let mut read = 0u64;
+            let mut most_live = 0u64;
+            let mut keys = 0usize;
+            for chunk in chunks {
+                most_live = most_live.max(chunk_work::get() - read);
+                keys += chunk.len();
+                read += 1;
+            }
+            let counts = (keys, read, most_live);
+            println!("refresh units={n}: (keys read, reads, most live chunks) = {counts:?}");
+            measured.push((n, counts));
+        }
+        for (n, counts) in measured {
+            let want = (2 * n, 2 * n.div_ceil(PER) as u64, 1);
+            assert_eq!(counts, want, "refresh chunks at {n} units per set");
+        }
+    }
+}
