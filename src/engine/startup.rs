@@ -2023,9 +2023,7 @@ impl Engine {
                             .table_marker(&schema, &table)
                             .await?
                             .filter(|m| m.starts_with(crate::target::MARKER_PREFIX))
-                            .ok_or_else(|| {
-                                crate::target::foreign_table_error(&schema, &table)
-                            })?;
+                            .ok_or_else(|| crate::target::foreign_table_error(&schema, &table))?;
                         c.drop_table(&schema, &table, &marker, &Metrics::default())
                             .await
                     })
@@ -2234,6 +2232,7 @@ impl Engine {
         plan: &Arc<ViewPlan>,
     ) -> Result<Vec<String>> {
         let s = &self.slots[idx];
+        let def_id = s.def_id;
         let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
         // #471: the hashes this view's own statement may have been saved under (a one-statement
         // definition is saved whole, its `;` included; one with declarations, by the statement
@@ -2280,6 +2279,7 @@ impl Engine {
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
             let kind = self.targets[&t].kind;
+            let marker = target::marker(&name, def_id);
             // #278 (E7 (c) PG): the physical names this view's declarations take on this target.
             let naming = self.decl_naming(&t, &name);
             // The names lazyview built here from a declaration (kind 2), computed before the
@@ -2299,19 +2299,28 @@ impl Engine {
                             // a key refusal is propagated as an operator action, never collapsed to
                             // `false` and sent to the build path.
                             match conn.has_row_index(&ts, &name, &layout).await {
-                                Ok(true) => Ok(target::decls::shape_matches(
-                                    conn,
-                                    &srv,
-                                    &ts,
-                                    &name,
-                                    &name,
-                                    &layout,
-                                    &slot_decls,
-                                    &naming,
-                                    &built,
-                                )
-                                .await
-                                .unwrap_or(false)),
+                                Ok(true) => {
+                                    let fits = target::decls::shape_matches(
+                                        conn,
+                                        &srv,
+                                        &ts,
+                                        &name,
+                                        &name,
+                                        &layout,
+                                        &slot_decls,
+                                        &naming,
+                                        &built,
+                                    )
+                                    .await
+                                    .unwrap_or(false);
+                                    if !fits {
+                                        return Ok(false);
+                                    }
+                                    crate::engine::build::own_table_for_build(
+                                        conn, kind, &ts, &name, &marker, &layout, true,
+                                    )
+                                    .await
+                                }
                                 Ok(false) => Ok(false),
                                 Err(e) if target::is_key_refused(&e) => Err(e),
                                 // Other catalog failures retain the old resume behaviour: this

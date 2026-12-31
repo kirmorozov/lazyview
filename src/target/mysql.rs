@@ -867,11 +867,8 @@ async fn create_shadow(
         conn,
         |conn| {
             let (drop_sql, create_sql) = (drop_sql.clone(), create_sql.clone());
-            let (schema_t, shadow_t, marker_t) = (
-                schema_t.clone(),
-                shadow_t.clone(),
-                marker_t.clone(),
-            );
+            let (schema_t, shadow_t, marker_t) =
+                (schema_t.clone(), shadow_t.clone(), marker_t.clone());
             Box::pin(async move {
                 ensure_owned(conn, &schema_t, &shadow_t, &marker_t).await?;
                 conn.query_drop(drop_sql).await?;
@@ -906,6 +903,7 @@ async fn create_shadow(
 /// general `session_lock_wait_s` is restored before returning, as this connection is shared
 /// with the engine's other statements (they keep the general wait). A swap that still cannot
 /// get the lock returns the error: the call site reports it and leaves it to the next rebuild.
+#[allow(clippy::too_many_arguments)] // the swap's operation inputs, including its ownership marker
 pub(crate) async fn swap(
     conn: &mut Conn,
     schema: &str,

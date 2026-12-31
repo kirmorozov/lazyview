@@ -65,7 +65,7 @@ impl Engine {
             if s.live.as_ref().is_some_and(|l| l.resume_at.is_some()) {
                 self.reset_resume_wait();
             }
-            self.retire_slot(s).await;
+            Box::pin(self.retire_slot(s)).await;
             self.table_ids.clear();
         }
 
@@ -343,8 +343,7 @@ impl Engine {
                 let marker = crate::target::marker(name, def_id);
                 let dropped = self
                     .on_target(target, async |c, _| {
-                        c.drop_table(&ts, name, &marker, &Metrics::default())
-                            .await
+                        c.drop_table(&ts, name, &marker, &Metrics::default()).await
                     })
                     .await;
                 if let Err(e) = dropped {

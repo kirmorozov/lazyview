@@ -2193,12 +2193,7 @@ impl PgConn {
 
     /// Marks a pre-marker table after the engine's metadata and layout checks identify it as its
     /// own. PostgreSQL stores the same marker text as a table description.
-    pub(crate) async fn mark_table(
-        &self,
-        schema: &str,
-        name: &str,
-        marker: &str,
-    ) -> Result<()> {
+    pub(crate) async fn mark_table(&self, schema: &str, name: &str, marker: &str) -> Result<()> {
         self.client
             .batch_execute(&format!(
                 "COMMENT ON TABLE {}.{} IS '{}'",

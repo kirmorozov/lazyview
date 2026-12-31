@@ -358,11 +358,17 @@ fn reg_removed_definition_preserves_foreign_table() {
             None,
         )
         .await?;
+        let legacy = add_definition(
+            &mut c,
+            "CREATE VIEW guard_legacy AS SELECT id, value FROM guard_source",
+            None,
+        )
+        .await?;
         let mut eng = ctx.start_engine(&db, &[])?;
         wait_ready(
             &mut c,
             &mut eng,
-            &["guard_running", "guard_restart"],
+            &["guard_running", "guard_restart", "guard_legacy"],
             t_ready(),
         )
         .await?;
@@ -437,6 +443,68 @@ fn reg_removed_definition_preserves_foreign_table() {
         ensure!(
             scalar_i64(&mut c, "SELECT COUNT(*) FROM guard_restart").await? == 2,
             "the startup removal changed the foreign table's rows"
+        );
+        eng.stop().await?;
+
+        // Upgrade leg: a table made by an older build has no marker. A successful resume (or the
+        // next build) adopts it through the managed metadata identity and matching layout; after
+        // that proof, an ordinary definition removal drops it just like a marked table.
+        exec(&mut c, "ALTER TABLE guard_legacy COMMENT=''").await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &["guard_legacy"], t_ready()).await?;
+        wait_until("the pre-marker table is adopted", t_ready(), || {
+            let dsn = db.dsn.clone();
+            async move {
+                let mut c = connect(&dsn).await?;
+                let comment = scalar(
+                    &mut c,
+                    "SELECT CAST(TABLE_COMMENT AS CHAR) FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'guard_legacy'",
+                )
+                .await?
+                .unwrap_or_default();
+                c.disconnect().await.ok();
+                Ok::<bool, anyhow::Error>(comment.starts_with("lazyview:v1 "))
+            }
+        })
+        .await?;
+        let comment = scalar(
+            &mut c,
+            "SELECT CAST(TABLE_COMMENT AS CHAR) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'guard_legacy'",
+        )
+        .await?
+        .unwrap_or_default();
+        ensure!(
+            comment.starts_with("lazyview:v1 "),
+            "the pre-marker table was not adopted: {comment:?}"
+        );
+        exec(
+            &mut c,
+            &format!("DELETE FROM _lazyview WHERE id = {legacy}"),
+        )
+        .await?;
+        wait_until(
+            "the upgraded definition removal finishes",
+            t_ready(),
+            || {
+                let dsn = db.dsn.clone();
+                async move {
+                    let mut c = connect(&dsn).await?;
+                    let left: Option<i64> = typed_first(
+                        &mut c,
+                        "SELECT COUNT(*) FROM _lazyview_state WHERE name = 'guard_legacy'",
+                    )
+                    .await?;
+                    c.disconnect().await.ok();
+                    Ok::<bool, anyhow::Error>(left == Some(0))
+                }
+            },
+        )
+        .await?;
+        ensure!(
+            !table_exists(&mut c, "guard_legacy").await?,
+            "the adopted pre-marker table was not dropped"
         );
         eng.stop().await
     });

@@ -212,8 +212,7 @@ impl Engine {
             n.task.abort();
             if n.name != name || n.targets != targets {
                 for t in &n.targets {
-                    self.drop_shadow(t, &n.name, self.slots[idx].def_id)
-                        .await;
+                    self.drop_shadow(t, &n.name, self.slots[idx].def_id).await;
                 }
             }
         }
@@ -264,6 +263,11 @@ impl Engine {
                     .as_ref()
                     .map(|l| l.name == name && l.targets.contains(t))
                     .unwrap_or(false);
+                let legacy = self.owned.contains_key(&key)
+                    && (routine
+                        || state
+                            .get(&key)
+                            .is_some_and(|r| r.managed && r.state == "ready"));
                 BuildSpec {
                     target: t.clone(),
                     // #278: what this target still wants; a declaration recorded failed on it is
@@ -285,6 +289,7 @@ impl Engine {
                             .map(|r| r.definition_id == def_id)
                             .unwrap_or(false),
                     check_table: !(self.owned.contains_key(&key) || live_has),
+                    legacy,
                     naming: self.decl_naming(t.as_str(), &name),
                     // What the engine built here from a declaration: the read that decides what the
                     // operator made by hand must not count its own indexes as the operator's.
@@ -1026,8 +1031,7 @@ impl Engine {
             let held = buffer_bytes(&n.dirty);
             n.task.abort();
             for t in &n.targets {
-                self.drop_shadow(t, &n.name, self.slots[*i].def_id)
-                    .await;
+                self.drop_shadow(t, &n.name, self.slots[*i].def_id).await;
             }
             let l = self.slots[*i]
                 .live
@@ -1599,7 +1603,15 @@ impl Engine {
                 let marker = target::marker(&name, self.slots[i].def_id);
                 self.on_target(&t, async |c, _| {
                     target::swap(
-                        c, kind, &ts, &name, &marker, swap_wait, session_wait, true, &m,
+                        c,
+                        kind,
+                        &ts,
+                        &name,
+                        &marker,
+                        swap_wait,
+                        session_wait,
+                        true,
+                        &m,
                     )
                     .await
                 })
@@ -1667,8 +1679,7 @@ impl Engine {
                         }
                         for t in &n.targets {
                             if !n.swapped.contains(t) {
-                                self.drop_shadow(t, &n.name, self.slots[i].def_id)
-                                    .await;
+                                self.drop_shadow(t, &n.name, self.slots[i].def_id).await;
                             }
                         }
                         return; // `n` is dropped: the live version stays as it was.
@@ -2832,6 +2843,19 @@ pub(super) async fn prepare_target(
                     );
                 }
             }
+        } else if c.table_kind(ts, name).await?.is_some()
+            && !own_table_for_build(
+                &mut c,
+                spec.kind,
+                ts,
+                name,
+                &spec.marker,
+                layout,
+                spec.legacy,
+            )
+            .await?
+        {
+            return Err(crate::target::foreign_table_error(ts, name));
         }
         target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
             .await

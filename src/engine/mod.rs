@@ -2703,6 +2703,8 @@ struct BuildSpec {
     check_side: bool,
     /// Refuse if a table `<name>` exists (one lazyview did not create).
     check_table: bool,
+    /// The managed, ready metadata row also permits the one-time pre-marker adoption check.
+    legacy: bool,
     /// The view's declared secondary indexes (#278, D1): created on the shadow table before it
     /// is filled — the one place a FULLTEXT index may be built (never a live `ALTER`), and where
     /// an over-budget or unsupported declaration fails the build before any target DDL.

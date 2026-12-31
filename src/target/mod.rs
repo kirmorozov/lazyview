@@ -913,9 +913,7 @@ pub(crate) async fn swap(
             )
             .await
         }
-        (Conn::Postgres(c), Kind::Postgres) => {
-            c.swap(schema, name, marker, swap_lock_wait_s).await
-        }
+        (Conn::Postgres(c), Kind::Postgres) => c.swap(schema, name, marker, swap_lock_wait_s).await,
         _ => bail!("internal: target connection and family disagree"),
     }
 }
