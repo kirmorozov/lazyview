@@ -3144,13 +3144,14 @@ async fn delete_keys_on<C: GenericClient>(
 
 /// Deletes the surplus old copies of a keyless chunk (see [`PgConn::write_tx`], #399), one
 /// statement per [`crate::mv::row_deletes`] step: the unit filter (which takes the row locks in
-/// the unit order) ANDed with the whole-row match of the step's values. A step whose values the
-/// new state keeps none of needs no cap - every copy of such a value is surplus - so a unit's
-/// whole surplus is one DELETE; a value it keeps copies of stands alone, capped at its copies by
-/// picking them with `ctid` in a subselect of the same statement (a PostgreSQL `DELETE` has no
-/// `LIMIT`, and the subselect runs in the statement's own snapshot). The chunk's new copies are
-/// already in the table, and an uncapped value is one no new row carries, so the delete can only
-/// reach the old ones. A text column compares under its own collation: unlike the MySQL family
+/// the unit order) ANDed with the whole-row match of the step's values, capped at the copies the
+/// step deletes by picking them with `ctid` in a subselect of the same statement (a PostgreSQL
+/// `DELETE` has no `LIMIT`, and the subselect runs in the statement's own snapshot). A step whose
+/// values the new state keeps none of takes a unit's whole surplus in one DELETE; a value it keeps
+/// copies of stands alone. The chunk's new copies are already in the table, and a value of a step
+/// that keeps none is one no new row carries as the server compares (the diff compares as it does,
+/// `crate::mv`'s `compared`), so the delete reaches only the old ones; the cap bounds it to the
+/// surplus all the same. A text column compares under its own collation: unlike the MySQL family
 /// (see `crate::mv::exact_conj`) PostgreSQL's default collation is case sensitive, and a value
 /// another collation deems equal is the same value to a later diff too (its rows converge).
 async fn delete_rows_exact<C: GenericClient>(

@@ -94,24 +94,31 @@ pub fn json_param() -> &'static str {
 // The row-value normalizations, moved from the mv layer (`Layout::normalize`,
 // `Layout::normalize_source`, `json_canonical`): the form the values this family's servers send
 // are put into before a row is compared or written back. What a layout knows about its own columns
-// (their type names, which of them are the TIMESTAMP ones) is passed in, so these answer the
-// family's question only; `pub(crate)`, their caller is the mv layer's `Layout`.
+// (their type names and full types, which of them are the TIMESTAMP ones) is passed in, so these
+// answer the family's question only; `pub(crate)`, their caller is the mv layer's `Layout`.
 
 /// A row in the form that is compared and written back: BIT values as unsigned integers (bound as
 /// strings the server stores 0 for `b'11111111'`), TIME values in the form every server accepts as
-/// a parameter (see [`crate::datum::time_param`]), TIMESTAMP epochs as UTC datetimes through
-/// `to_utc` (the caller's `UNIX_TIMESTAMP` reading of them). `data_types` are the row's column type
-/// names in row order, `epoch` the positions of its TIMESTAMP columns.
+/// a parameter (see [`crate::datum::time_param`]), DECIMAL values in the text their column stores
+/// ([`decimal_at_scale`]), TIMESTAMP epochs as UTC datetimes through `to_utc` (the caller's
+/// `UNIX_TIMESTAMP` reading of them). `types` are the row's columns in row order, each its type
+/// name and its full column type (`decimal`, `decimal(10,2) unsigned`), `epoch` the positions of
+/// its TIMESTAMP columns.
 pub(crate) fn normalize_row<'a>(
-    data_types: impl Iterator<Item = &'a str>,
+    types: impl Iterator<Item = (&'a str, &'a str)>,
     epoch: impl Iterator<Item = usize>,
     row: &mut [Value],
     mut to_utc: impl FnMut(Value) -> Value,
 ) {
-    for (data_type, v) in data_types.zip(row.iter_mut()) {
+    for ((data_type, column_type), v) in types.zip(row.iter_mut()) {
         match (data_type, &*v) {
             ("bit", Value::Bytes(b)) => {
                 *v = Value::UInt(b.iter().fold(0u64, |acc, x| (acc << 8) | *x as u64));
+            }
+            ("decimal", Value::Bytes(b)) => {
+                if let Some(c) = decimal_scale(column_type).and_then(|s| decimal_at_scale(b, s)) {
+                    *v = Value::Bytes(c);
+                }
             }
             // TIME values MySQL >= 9.0 rejects as binary parameters go as text (both the
             // rows read from the source and those read back from the table, so they
@@ -127,6 +134,71 @@ pub(crate) fn normalize_row<'a>(
             *v = to_utc(std::mem::replace(v, Value::NULL));
         }
     }
+}
+
+/// The scale of a DECIMAL column type as the server reports it (`decimal(20,6)` gives 6,
+/// `decimal(10,0) unsigned` 0, `decimal(10)` 0). `None` for any other type.
+pub(crate) fn decimal_scale(column_type: &str) -> Option<usize> {
+    let args = column_type.strip_prefix("decimal(")?;
+    let args = &args[..args.find(')')?];
+    match args.split_once(',') {
+        Some((_, s)) => s.trim().parse().ok(),
+        None => Some(0),
+    }
+}
+
+/// A DECIMAL value in the text its column stores, `scale` fraction digits, for a value the server
+/// sent in another text. MySQL sends the value of a DECIMAL expression in the text of the operand
+/// it took, not at the expression's scale: `IF(c IS NULL, 0, c)` and `CASE WHEN c IS NULL THEN 0
+/// ELSE c END` send `0` for a `DECIMAL(10,2)` result whose column holds it as `0.00` (`IFNULL` and
+/// `COALESCE` send `0.00`). The column stores every value at its scale, rounded half away from
+/// zero, and a zero without its sign, as this does; so two texts give the same result here exactly
+/// when the column holds one value for both, and a row compares as the table will hold it.
+/// `None`: the text is in that form already, or is not a plain decimal text (kept as it is).
+/// Cost: one pass over the text, and an allocation only for a text that changes.
+pub(crate) fn decimal_at_scale(text: &[u8], scale: usize) -> Option<Vec<u8>> {
+    let (neg, body) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, text),
+    };
+    let (int, frac, dot) = match body.iter().position(|&b| b == b'.') {
+        Some(i) => (&body[..i], &body[i + 1..], true),
+        None => (body, &body[body.len()..], false),
+    };
+    if int.is_empty() || !int.iter().chain(frac).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let zero = |d: &[u8]| d.iter().all(|&b| b == b'0');
+    if frac.len() == scale && dot == (scale > 0) && !(neg && zero(int) && zero(frac)) {
+        return None;
+    }
+    let mut digits = Vec::with_capacity(int.len() + scale + 1);
+    digits.extend_from_slice(int);
+    digits.extend(frac.iter().take(scale));
+    digits.resize(int.len() + scale, b'0');
+    if frac.get(scale).is_some_and(|&d| d >= b'5') {
+        match digits.iter().rposition(|&d| d != b'9') {
+            Some(i) => {
+                digits[i] += 1;
+                digits[i + 1..].fill(b'0');
+            }
+            None => {
+                digits.fill(b'0');
+                digits.insert(0, b'1');
+            }
+        }
+    }
+    let int_len = digits.len() - scale;
+    let mut out = Vec::with_capacity(digits.len() + 2);
+    if neg && !zero(&digits) {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&digits[..int_len]);
+    if scale > 0 {
+        out.push(b'.');
+        out.extend_from_slice(&digits[int_len..]);
+    }
+    Some(out)
 }
 
 /// A row read with the family's source SELECT in the form of [`normalize_row`]: that SELECT carries
@@ -926,6 +998,44 @@ mod tests {
     fn parameter_renderings() {
         assert_eq!(placeholder(), "?");
         assert_eq!(json_param(), "CAST(? AS JSON)");
+    }
+
+    /// A DECIMAL reads as its column stores it, for the texts the server sends (measured on
+    /// mysql 8.4.13, 2026-12-31): `IF(c IS NULL, 0, c)` sends `0` and `IF(c IS NULL, 0.0, c)`
+    /// `0.0` for a `DECIMAL(20,6)` result the column holds as `0.000000`; a stored value is
+    /// rounded half away from zero (`1.005` -> `1.01`, `-2.5` -> `-3` at scale 0, `99.995` ->
+    /// `100.00`) and a zero has no sign (`-0`, `-0.001` -> `0.00`). A text already in that form,
+    /// or one that is not a plain decimal, is left alone (`None`).
+    #[test]
+    fn decimals_read_at_their_column_scale() {
+        let at = |t: &str, s: usize| decimal_at_scale(t.as_bytes(), s).map(|v| String::from_utf8(v).unwrap());
+        assert_eq!(at("0", 6).as_deref(), Some("0.000000"));
+        assert_eq!(at("0.0", 6).as_deref(), Some("0.000000"));
+        assert_eq!(at("-0", 2).as_deref(), Some("0.00"));
+        assert_eq!(at("-0.001", 2).as_deref(), Some("0.00"));
+        assert_eq!(at("1.005", 2).as_deref(), Some("1.01"));
+        assert_eq!(at("-1.005", 2).as_deref(), Some("-1.01"));
+        assert_eq!(at("99.995", 2).as_deref(), Some("100.00"));
+        assert_eq!(at("2.5", 0).as_deref(), Some("3"));
+        assert_eq!(at("-2.5", 0).as_deref(), Some("-3"));
+        assert_eq!(at("-0.4", 0).as_deref(), Some("0"));
+        assert_eq!(at("12", 2).as_deref(), Some("12.00"));
+        for (kept, scale) in [("2.500000", 6), ("-7.25", 2), ("7", 0), ("0.00", 2), ("1e5", 2), ("", 2), ("-", 2), (".5", 1)] {
+            assert_eq!(at(kept, scale), None, "{kept:?} at {scale}");
+        }
+        assert_eq!(decimal_scale("decimal(20,6)"), Some(6));
+        assert_eq!(decimal_scale("decimal(10,0) unsigned zerofill"), Some(0));
+        assert_eq!(decimal_scale("decimal(10)"), Some(0));
+        assert_eq!(decimal_scale("double"), None);
+        // In a row, only a DECIMAL column's text changes, to the form its column reads back.
+        let mut row = vec![Value::Bytes(b"0".to_vec()), Value::Bytes(b"0".to_vec()), Value::Int(0)];
+        normalize_row(
+            [("decimal", "decimal(10,2)"), ("varchar", "varchar(8)"), ("int", "int")].into_iter(),
+            std::iter::empty(),
+            &mut row,
+            |v| v,
+        );
+        assert_eq!(row, vec![Value::Bytes(b"0.00".to_vec()), Value::Bytes(b"0".to_vec()), Value::Int(0)]);
     }
 
     /// JSON texts compare as the server stores them: a DECIMAL's scale and the formatting are

@@ -371,7 +371,9 @@ impl Layout {
     /// [`crate::dialect::mysql::epoch_to_utc`].
     pub fn normalize(&self, mut row: Vec<Value>) -> Vec<Value> {
         crate::dialect::mysql::normalize_row(
-            self.cols.iter().map(|c| c.data_type.as_str()),
+            self.cols
+                .iter()
+                .map(|c| (c.data_type.as_str(), c.column_type.as_str())),
             self.epoch.iter().copied(),
             &mut row,
             crate::dialect::mysql::epoch_to_utc,
@@ -1530,7 +1532,13 @@ fn is_text_type(data_type: &str) -> bool {
 /// take the new row with the old one when the server deems two byte-different spellings equal
 /// (case, trailing spaces). JSON compares as a JSON value and a TIMESTAMP of a local-time
 /// session keeps the hour-widening of [`crate::accumulate::UnitChunk::filter_typed`], whose
-/// null-key form (`IS NULL`, never `<=> ?`) this shares.
+/// null-key form (`IS NULL`, never `<=> ?`) this shares. Every other column compares by value,
+/// which is as exact as the diff only because the diff compares values the same way ([`compared`]):
+/// a DECIMAL at its column's scale ([`crate::dialect::mysql::decimal_at_scale`]: the `0` the server
+/// sent for `IF(c IS NULL, 0, c)` and the `0.00` the column holds are one value on both sides), a
+/// float zero as `0` whatever its sign. Where the two ever disagree, the row loss of a keyless
+/// rewrite follows (its new rows go in first, then this delete takes them with the old ones), and
+/// [`row_deletes`]' cap bounds it.
 fn exact_conj(layout: &Layout, positions: &[usize], datums: &[Datum]) -> (String, Vec<Value>) {
     let mut parts: Vec<String> = Vec::with_capacity(positions.len());
     let mut params: Vec<Value> = Vec::new();
@@ -1629,10 +1637,11 @@ async fn delete_vanished_keys<C: Queryable>(
 
 /// Deletes the surplus old copies of a keyless chunk (see [`write_tx_mysql`], #399), one
 /// statement per [`row_deletes`] step: the unit filter (which takes the row locks in the unit
-/// order and uses the unit index) ANDed with the byte-exact whole-row match of [`exact_conj`]
-/// of the step's values, capped by `LIMIT` only where the new state keeps copies of a value.
-/// The chunk's new copies are already in the table, and a value deleted uncapped is one no new
-/// row carries, so the delete can only reach the old ones.
+/// order and uses the unit index) ANDed with the exact whole-row match of [`exact_conj`] of the
+/// step's values, capped by `LIMIT` at the copies the step deletes. The chunk's new copies are
+/// already in the table, and a value of a step that keeps no copies is one no new row carries as
+/// the server compares (the diff compares as it does), so the delete reaches only the old ones;
+/// the cap bounds it to the surplus all the same.
 async fn delete_rows_exact<C: Queryable>(
     conn: &mut C,
     schema: &str,
@@ -2606,14 +2615,18 @@ fn target_unit_cols(layout: &Layout) -> (Vec<String>, Vec<UnitRead>) {
     (cols, read)
 }
 
-/// The data type of each unit column, in the unit order: what [`unit_datums`] normalizes a cursor's
-/// row by, the same names [`Layout::unit_kinds`] classifies. Both cursors read the same unit
-/// columns, so one list serves the source's expressions and the target's columns.
-fn unit_types(layout: &Layout) -> Vec<String> {
+/// The data type and the column type of each unit column, in the unit order: what [`unit_datums`]
+/// normalizes a cursor's row by (as [`Layout::normalize`] does a row), the same names
+/// [`Layout::unit_kinds`] classifies. Both cursors read the same unit columns, so one list serves
+/// the source's expressions and the target's columns.
+fn unit_types(layout: &Layout) -> Vec<(String, String)> {
     layout
         .unit_pos
         .iter()
-        .map(|&p| layout.cols[p].data_type.clone())
+        .map(|&p| {
+            let c = &layout.cols[p];
+            (c.data_type.clone(), c.column_type.clone())
+        })
         .collect()
 }
 
@@ -2643,14 +2656,15 @@ pub(crate) fn chunk_units_sql(
 /// The unit key of one row of a units cursor ([`units_sql`], [`target_units_sql`], the existence
 /// read of [`vanished`]): the same [`Datum`]s [`to_datums`] gives for those columns of a
 /// [`read_source`] or [`read_old`] row, so a chunk the cursor handed out matches the rows of its
-/// unit on both sides. `types` are the unit columns' data types ([`unit_types`]): [`to_datums`]
+/// unit on both sides. `types` are the unit columns' types ([`unit_types`]): [`to_datums`]
 /// sees them through [`crate::dialect::mysql::normalize_row`], which a cursor's row goes through
 /// here too (a BIT comes back as the integer the row holds, a TIME as the text every server
-/// accepts as its parameter), and the epoch and JSON entries then read as they do there.
-fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
+/// accepts as its parameter, a DECIMAL at its column's scale), and the epoch and JSON entries
+/// then read as they do there.
+fn unit_datums(read: &[UnitRead], types: &[(String, String)], vals: Vec<Value>) -> Key {
     let mut row = vals;
     crate::dialect::mysql::normalize_row(
-        types.iter().map(String::as_str),
+        types.iter().map(|(d, c)| (d.as_str(), c.as_str())),
         read.iter()
             .enumerate()
             .filter(|(_, r)| **r == UnitRead::Epoch)
@@ -2662,12 +2676,12 @@ fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
         .zip(row)
         .map(|(r, v)| match r {
             // (The epoch is the UTC datetime `normalize_row` made of it, as in `to_datums`.)
-            UnitRead::Epoch => Datum::from_value(v),
+            UnitRead::Epoch => compared(v),
             UnitRead::Json => match v {
                 Value::Bytes(b) => Datum::Bytes(json_canonical(&b)),
-                v => Datum::from_value(v),
+                v => compared(v),
             },
-            UnitRead::Raw => Datum::from_value(v),
+            UnitRead::Raw => compared(v),
         })
         .collect()
 }
@@ -2689,8 +2703,8 @@ pub struct UnitStream<'a> {
     res: QueryResult<'a, 'static, BinaryProtocol>,
     /// How each column of the statement is read, in the plan's unit order (see [`units_sql`]).
     read: Vec<UnitRead>,
-    /// The unit columns' data types, in the same order (see [`unit_datums`]).
-    types: Vec<String>,
+    /// The unit columns' type names and column types, in the same order (see [`unit_datums`]).
+    types: Vec<(String, String)>,
     /// Unit keys per chunk, clamped by [`source_units`] to what a chunk filter can bind.
     chunk: usize,
     /// Keys handed out so far.
@@ -2935,15 +2949,29 @@ pub async fn vanished(
 }
 
 /// The datums a row is compared and grouped by in [`diff`]: JSON values (MySQL/Percona `json`
-/// columns) as [`json_canonical`] text, everything else as read.
+/// columns) as [`json_canonical`] text, everything else as [`compared`] reads it.
 fn to_datums(layout: &Layout, r: &[Value]) -> Vec<Datum> {
     r.iter()
         .zip(&layout.cols)
         .map(|(v, c)| match v {
             Value::Bytes(b) if c.data_type == "json" => Datum::Bytes(json_canonical(b)),
-            v => Datum::from_value(v.clone()),
+            v => compared(v.clone()),
         })
         .collect()
+}
+
+/// A value as the diff compares it: as the server does in the exact match of a keyless delete
+/// ([`exact_conj`]'s `<=>`), which runs after the chunk's new rows are in, so a value the diff
+/// tells apart from an old one must not be the old one to the server. A DECIMAL is already at its
+/// column's scale ([`Layout::normalize`]); a FLOAT or DOUBLE zero compares as `0`: the server holds
+/// `-0` and `0` apart but deems them equal (`-0 <=> 0`), so a row whose zero only changed its sign
+/// is unchanged (a sign flip alone is not written: the value is equal), and a delete of the old
+/// zero cannot take a new row's. Everything else as [`Datum::from_value`] reads it.
+fn compared(v: Value) -> Datum {
+    match Datum::from_value(v) {
+        Datum::Float(b) if f64::from_bits(b) == 0.0 => Datum::Float(0f64.to_bits()),
+        d => d,
+    }
 }
 
 /// Rows of one or more units, grouped by unit key: `(datums, original values)` per row.
@@ -3183,14 +3211,14 @@ pub struct Surplus {
     /// Old copies beyond the new ones: the rows of this value that go.
     pub copies: u64,
     /// Copies of this value the new state keeps. `0` says no new row carries it, so the delete
-    /// may take every copy and one statement can cover a whole unit's values (see
-    /// [`row_deletes`]).
+    /// takes every copy and one statement can cover a whole unit's values, capped at their copies
+    /// together (see [`row_deletes`]).
     pub keeps: u64,
 }
 
 /// One statement of the keyless surplus delete (see [`row_deletes`]): the unit's whole values
 /// (empty for a global aggregate, whose one unit is the whole table), the row values it deletes,
-/// and the cap when one is needed.
+/// and the cap: the copies they lose, the most rows the statement may remove.
 pub(crate) struct RowDelete<'a> {
     pub(crate) unit: Key,
     pub(crate) rows: Vec<&'a Surplus>,
@@ -3201,8 +3229,13 @@ pub(crate) struct RowDelete<'a> {
 /// `crate::target::postgres::PgConn::write_tx`), one [`RowDelete`] per statement:
 ///
 /// * the values no new row carries (`keeps == 0`) share one statement per unit: every copy of
-///   such a value is surplus, so no cap is needed and the unit's whole surplus is one DELETE,
-///   bounded by the parameter budget the way [`delete_vanished_keys`] bounds its own;
+///   such a value is surplus, so the unit's whole surplus is one DELETE, bounded by the parameter
+///   budget the way [`delete_vanished_keys`] bounds its own, and capped at the copies its values
+///   have — exactly the rows it is meant to reach. The cap changes nothing while the diff compares
+///   as the server does ([`exact_conj`]); it is the bound that keeps a value the two ever see
+///   apart from taking the chunk's own new rows with the old ones: a statement never removes
+///   more rows than the surplus it deletes (the rows of a unit could be lost that way, #399's
+///   order puts the new copies in first);
 /// * a value the new state keeps copies of stands alone, capped at its copies: the statement has
 ///   to leave `keeps` copies in the table, and one cap cannot say that per value.
 ///
@@ -3256,7 +3289,7 @@ pub(crate) fn row_deletes<'a>(
                     .map(|piece| RowDelete {
                         unit: unit.clone(),
                         rows: piece.iter().collect(),
-                        limit: None,
+                        limit: Some(piece.iter().map(|s| s.copies).sum()),
                     }),
             );
             i = stop;
@@ -6280,8 +6313,9 @@ mod tests {
     }
 
     /// The plan of the keyless surplus deletes (#399): the values no new row carries share one
-    /// statement per unit (every copy of them is surplus, so no cap is needed), while a value the
-    /// new state keeps copies of needs its own statement, capped at its copies. One unit's rows
+    /// statement per unit, capped at their copies together (every copy of them is surplus, and no
+    /// statement may remove more), while a value the new state keeps copies of needs its own
+    /// statement, capped at its copies. One unit's rows
     /// are one statement's locks, so the statements of two units keep the unit order of #331, and
     /// the batch budget splits a unit's values without ever crossing to the next unit.
     #[test]
@@ -6325,7 +6359,11 @@ mod tests {
         );
         assert_eq!(plan[0].unit, Key::from([Datum::Int(1)]));
         assert_eq!(plan[0].rows.len(), 3);
-        assert_eq!(plan[0].limit, None, "no new row carries these values");
+        assert_eq!(
+            plan[0].limit,
+            Some(3),
+            "no new row carries these values: capped at their copies together"
+        );
         assert_eq!(plan[1].rows.len(), 1);
         assert_eq!(
             plan[1].limit,
@@ -6334,7 +6372,7 @@ mod tests {
         );
         assert_eq!(plan[2].unit, Key::from([Datum::Int(2)]));
         assert_eq!(plan[2].rows.len(), 1);
-        assert_eq!(plan[2].limit, None);
+        assert_eq!(plan[2].limit, Some(1));
         // The budget splits a big unit into several statements, never across units.
         let many: Vec<Surplus> = (0..200).map(|i| s(1 + i / 100, i, 1, 0)).collect();
         let tight = WriteOpts {
@@ -6344,6 +6382,10 @@ mod tests {
         let plan = row_deletes(&l, &tight, &many);
         assert!(plan.len() > 2, "a 64-byte statement budget splits it");
         assert_eq!(plan.iter().map(|st| st.rows.len()).sum::<usize>(), 200);
+        assert!(
+            plan.iter().all(|st| st.limit == Some(st.rows.len() as u64)),
+            "each piece is capped at its own copies"
+        );
         assert!(
             plan.windows(2).all(|p| p[0].unit <= p[1].unit),
             "the statements go in the unit order"
