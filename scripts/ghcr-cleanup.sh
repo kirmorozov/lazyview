@@ -137,7 +137,18 @@ mapfile -t digest_list <"$work/digests.txt"
 fetch_manifest() {
   local digest=$1 manifest_file
   manifest_file=$work/manifest-$digest.json
-  "$DOCKER" buildx imagetools inspect --raw "$image@$digest" >"$manifest_file"
+  if ! "$DOCKER" buildx imagetools inspect --raw "$image@$digest" >"$manifest_file" 2>"$manifest_file.err"; then
+    # GHCR can still list a soft-deleted/untagged version after its manifest
+    # has disappeared. Only that explicit not-found case is a leaf candidate;
+    # auth, rate-limit and other registry errors still abort the run.
+    if [[ ${tag_count[$digest]:-0} -eq 0 ]] && grep -Eq 'not found|MANIFEST_UNKNOWN|404' "$manifest_file.err"; then
+      : >"$work/missing-$digest"
+      printf '%s\n' '{"schemaVersion":2}' >"$manifest_file"
+    else
+      cat "$manifest_file.err" >&2
+      return 1
+    fi
+  fi
   "$JQ" -e 'type == "object"' "$manifest_file" >/dev/null || die "invalid manifest for $digest"
   "$JQ" -c --arg digest "$digest" '{digest: $digest, manifest: .}' \
     "$manifest_file" >"$work/manifest-$digest.jsonl"
@@ -157,6 +168,10 @@ for digest in "${digest_list[@]}"; do
   if [[ ${#fetch_pids[@]} -eq 10 ]]; then wait_fetch_batch; fi
 done
 if [[ ${#fetch_pids[@]} -gt 0 ]]; then wait_fetch_batch; fi
+declare -A missing_manifest=()
+for digest in "${digest_list[@]}"; do
+  [[ ! -e $work/missing-$digest ]] || missing_manifest[$digest]=1
+done
 : >"$work/manifests.jsonl"
 for digest in "${digest_list[@]}"; do
   cat "$work/manifest-$digest.jsonl" >>"$work/manifests.jsonl"
@@ -300,6 +315,17 @@ while :; do
   ((changed == 0)) && break
   iterations=$((iterations + 1))
   ((iterations > ${#digests[@]} + 1)) && die 'protection fixpoint did not converge'
+done
+
+# A missing manifest is acceptable only when the version is already scheduled
+# for deletion and no kept version references it. If a kept index references a
+# missing child, its own children cannot be discovered safely: fail closed.
+for digest in "${!missing_manifest[@]}"; do
+  if [[ -n ${protected_set[$digest]:-} ]]; then
+    die "manifest for $digest is missing and is referenced by a version that stays"
+  fi
+  [[ -n ${in_delete[$digest]:-} ]] || die "missing manifest for $digest is not scheduled for deletion"
+  printf 'warning: manifest for %s is absent; treating the scheduled deletion as a leaf\n' "$digest" >&2
 done
 
 # Only listed versions can be deleted; references to an already missing
