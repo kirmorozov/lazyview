@@ -191,7 +191,8 @@ pub fn adopt(old: &ViewPlan, new: &ViewPlan) -> ViewPlan {
         }
     }
     // The finished lookups name the image columns in their order.
-    out.sql = Statements::of(&out);
+    out.sql = Statements::of(&out)
+        .expect("the new plan's statements were printed when it was planned; the order is all");
     out
 }
 

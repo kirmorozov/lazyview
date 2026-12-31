@@ -122,10 +122,23 @@ pub(crate) fn one_when(condition: Expr) -> Expr {
 }
 
 /// `value`, NULL where `key`, a NOT NULL column of the value's table, is NULL: where that table
-/// has no row.
-pub(crate) fn null_without_row(key: Expr, value: Expr) -> Expr {
+/// has no row. The MySQL family's `IF(key IS NULL, NULL, value)`; PostgreSQL, which has no `IF`,
+/// the same question as `CASE WHEN key IS NULL THEN NULL ELSE value END`.
+pub(crate) fn null_without_row(family: crate::dialect::Family, key: Expr, value: Expr) -> Expr {
     let no_row = Expr::IsNull(Box::new(key));
-    call("IF", [no_row, Expr::value(Value::Null), value])
+    match family {
+        crate::dialect::Family::Mysql => call("IF", [no_row, Expr::value(Value::Null), value]),
+        crate::dialect::Family::Postgres => Expr::Case {
+            case_token: AttachedToken::empty(),
+            end_token: AttachedToken::empty(),
+            operand: None,
+            conditions: vec![CaseWhen {
+                condition: no_row,
+                result: Expr::value(Value::Null),
+            }],
+            else_result: Some(Box::new(value)),
+        },
+    }
 }
 
 /// Wraps `e` in parentheses unless it is atomic.

@@ -8,7 +8,7 @@ use sqlparser::ast::Expr;
 
 use crate::analyze::follow;
 use crate::analyze::{definition_hash, int_sql, quote_ident, ConstFilter, Edge, Mode, ViewPlan};
-use crate::catalog::{ColKind, Column, FkAction, TableRef};
+use crate::catalog::{is_integer_type, ColKind, Column, FkAction, TableRef};
 use crate::datum::Datum;
 use crate::dialect::text::{keys_place, Template};
 
@@ -100,6 +100,9 @@ pub struct Hop {
     pub select: Template,
     /// `select` as one branch of a statement that asks for several links, each labelled.
     pub labelled: Template,
+    /// The family of the plan's statements: `partner` is its text, and the key filter a reader
+    /// fills in is written in it.
+    pub family: crate::dialect::Family,
 }
 
 /// One cascading foreign key whose parent deletes / key updates the view must handle.
@@ -395,14 +398,24 @@ fn hop(p: &ViewPlan, y: usize) -> Result<Hop, String> {
     };
     let select = |keys| follow::hop(p, &c.aliases, &partner_cols, &c.positions, edges(), keys);
     let nested = Expr::Nested(Box::new(keys_place()));
+    let printed = |e: &crate::dialect::rewrite::Unsupported| e.to_string();
+    let partner = partner_cols
+        .iter()
+        .map(|&(a, col)| {
+            let e = follow::alias_column(&p.aliases[a], col);
+            crate::dialect::text::print(p.family, &e).map_err(|e| printed(&e))
+        })
+        .collect::<Result<Vec<String>, String>>()?;
     Ok(Hop {
         link_cols: c.links.iter().map(|&(col, _)| col).collect(),
-        partner: partner_cols
-            .iter()
-            .map(|&(a, col)| follow::alias_column(&p.aliases[a], col).to_string())
-            .collect(),
-        select: select(keys_place()).template(&[]),
-        labelled: follow::labelled(select(nested)).template(&[]),
+        partner,
+        select: select(keys_place())
+            .template(&[])
+            .map_err(|e| printed(&e))?,
+        labelled: follow::labelled(select(nested))
+            .template(&[])
+            .map_err(|e| printed(&e))?,
+        family: p.family,
         partner_cols,
         positions: c.positions,
         aliases: c.aliases,
@@ -414,14 +427,6 @@ fn hop(p: &ViewPlan, y: usize) -> Result<Hop, String> {
 /// values): the same decoded kind (the binlog decoder's [`ColKind`], `unsigned` included),
 /// never JSON, the BLOB family or the spatial / opaque types.
 fn same_link_type(a: &Column, b: &Column) -> bool {
-    const INTS: [&str; 6] = [
-        "tinyint",
-        "smallint",
-        "mediumint",
-        "int",
-        "integer",
-        "bigint",
-    ];
     // The decoded kind decides: a signed and an unsigned integer are different kinds, so an
     // `int` vs `int unsigned` pair is not one type class.
     if a.kind != b.kind {
@@ -434,7 +439,7 @@ fn same_link_type(a: &Column, b: &Column) -> bool {
         return false;
     }
     let int = |c: &Column| match &c.kind {
-        ColKind::Plain => INTS.iter().any(|t| c.data_type.eq_ignore_ascii_case(t)),
+        ColKind::Plain => is_integer_type(&c.data_type),
         ColKind::Unsigned(_) => true,
         _ => false,
     };

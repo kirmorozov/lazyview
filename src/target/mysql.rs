@@ -683,6 +683,14 @@ pub(crate) fn layout_matches<C: ColumnInfo>(layout: &Layout, existing: &[C]) -> 
 /// Cost per batch: no new statement, at most `per` driver rows and at most `per` units in the
 /// batch; the allocations are the current row, its key and the batch set. `per` is the existing
 /// `query_chunk` bound clamped to the filter parameter budget.
+///
+/// Cost per call (once per lookup-path read of a chunk of keys or of a pinned child's presence):
+/// one prepare through the statement cache as before (a round trip only on a miss; a statement of
+/// more than 64 parameters is never cached, see `crate::mv::PREPARED_PARAMS_KEPT`) and one
+/// execute whose open result set is the cursor; per row, its unit key (O(unit columns)) into the
+/// batch set; per batch, one `sink` call. When the filter binds more than 64 parameters, after the
+/// cursor: one COM_STMT_CLOSE the server does not answer (no round trip) and the driver's O(1)
+/// cache removal. The block that holds the cursor is awaited in place: no allocation of its own.
 #[allow(clippy::too_many_arguments)] // read_materialized: the batch, metrics and sink are its explicit inputs.
 pub(crate) async fn read_materialized(
     conn: &mut Conn,
@@ -708,31 +716,45 @@ pub(crate) async fn read_materialized(
         q(table)
     );
     let per = crate::mv::chunk_limit(layout.unit_pos.len(), batch).max(1);
-    let mut res = conn.exec_iter(sql, params).await?;
-    crate::metrics::Metrics::add(&metrics.mv_queries, 1);
-    // `Row::unwrap` as `crate::mv::read_old` does: a row of a `SELECT DISTINCT` of the layout's
-    // own columns has no value that fails to convert. Count rows separately from the set: a
-    // duplicate key must not make a batch read past its row bound.
-    let mut buf = UnitSet::default();
-    let mut buffered_rows = 0usize;
-    let mut total = 0usize;
-    let mut done = false;
-    while !done {
-        while buffered_rows < per {
-            let Some(r) = res.next().await? else {
-                done = true;
-                break;
-            };
-            crate::target::insert_materialized_row(&mut buf, r.unwrap());
-            buffered_rows += 1;
+    // The statement stays prepared only while it is small (`crate::mv::PREPARED_PARAMS_KEPT`); a
+    // larger one is closed once its cursor is done with, failed or not.
+    let keep = crate::mv::keeps_prepared(params.len());
+    let stmt = conn.prep(sql).await?;
+    let read = async {
+        let mut res = conn.exec_iter(&stmt, params).await?;
+        crate::metrics::Metrics::add(&metrics.mv_queries, 1);
+        // `Row::unwrap` as `crate::mv::read_old` does: a row of a `SELECT DISTINCT` of the
+        // layout's own columns has no value that fails to convert. Count rows separately from the
+        // set: a duplicate key must not make a batch read past its row bound.
+        let mut buf = UnitSet::default();
+        let mut buffered_rows = 0usize;
+        let mut total = 0usize;
+        let mut done = false;
+        while !done {
+            while buffered_rows < per {
+                let Some(r) = res.next().await? else {
+                    done = true;
+                    break;
+                };
+                crate::target::insert_materialized_row(&mut buf, r.unwrap());
+                buffered_rows += 1;
+            }
+            if buffered_rows != 0 {
+                total += buffered_rows;
+                sink(buf)?;
+                buf = UnitSet::default();
+                buffered_rows = 0;
+            }
         }
-        if buffered_rows != 0 {
-            total += buffered_rows;
-            sink(buf)?;
-            buf = UnitSet::default();
-            buffered_rows = 0;
-        }
+        Ok::<usize, anyhow::Error>(total)
     }
+    .await;
+    if keep {
+        return read;
+    }
+    let closed = conn.close(stmt).await;
+    let total = read?;
+    closed?;
     Ok(total)
 }
 

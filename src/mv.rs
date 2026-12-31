@@ -254,22 +254,24 @@ impl Layout {
         !self.epoch.is_empty()
     }
 
-    /// Finishes the reads of the source for `plan`, once the layout is known.
-    pub fn finish(&mut self, plan: &ViewPlan) {
+    /// Finishes the reads of the source for `plan`, once the layout is known: printed here, once,
+    /// in the plan's family. `Err`: a form the family cannot say, named.
+    pub fn finish(&mut self, plan: &ViewPlan) -> Result<()> {
         let rows = |keyed| plan.rows_template(&self.hidden, &self.epoch, keyed);
         let mut reads = Reads {
-            whole: rows(false),
-            keyed: rows(true),
+            whole: rows(false)?,
+            keyed: rows(true)?,
             ..Reads::default()
         };
         if streamable(plan, self).is_ok() {
             let (cols, unit) = unit_cols(plan, self);
             let units = |keyed| follow::units(plan, &cols, keyed).template(&[]);
-            reads.units = units(false);
-            reads.chunk_units = units(true);
+            reads.units = units(false)?;
+            reads.chunk_units = units(true)?;
             reads.unit = unit;
         }
         self.reads = Arc::new(reads);
+        Ok(())
     }
 
     /// The SELECT that reads the source rows (filtered by a unit predicate): the plan's SELECT
@@ -1056,7 +1058,7 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         decl_pk: None,
         union: None,
     };
-    layout.finish(plan);
+    layout.finish(plan)?;
     Ok(layout)
 }
 
@@ -1229,21 +1231,39 @@ fn open_gate() -> Result<()> {
 /// own whenever the connection's statement cache does not hold the text yet, and a freeze in it would
 /// otherwise send the execute out on the wake unasked. The two steps are the ones `exec_drop` took on
 /// a text: the cached statement, prepared and cached if it was not, then its execute. Split, they
-/// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row.
+/// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row. A
+/// statement of more parameters than [`PREPARED_PARAMS_KEPT`] is closed after it, refused, failed
+/// or done, so a burst's large batches do not stay prepared on the target.
+///
+/// Cost per write statement (one per batch of a flush chunk): at most 64 parameters, unchanged.
+/// More: the same prepare and execute, the prepare a round trip because a closed text is never
+/// cached (an identical large batch is no longer reused), then the close: one COM_STMT_CLOSE the
+/// server does not answer (no round trip), the driver's O(1) cache removal (one hash of the text,
+/// as its insert did) and its boxed future; nothing per row.
 async fn exec_write<C: Queryable>(
     conn: &mut C,
     sql: String,
     params: Vec<Value>,
     gate: Gate<'_>,
 ) -> Result<()> {
+    let keep = keeps_prepared(params.len());
     let stmt = conn
         .prep(sql.as_str())
         .await
         .map_err(|e| LockConflict::attach(&sql, e.into()))?;
-    gate.check()?;
-    conn.exec_drop(&stmt, params)
-        .await
-        .map_err(|e| LockConflict::attach(&sql, e.into()))
+    let done = match gate.check() {
+        Ok(()) => conn
+            .exec_drop(&stmt, params)
+            .await
+            .map_err(|e| LockConflict::attach(&sql, e.into())),
+        Err(refused) => Err(refused),
+    };
+    if keep {
+        return done;
+    }
+    let closed = conn.close(stmt).await;
+    done?;
+    Ok(closed?)
 }
 
 /// Multi-row parameterized INSERTs (upserts with `upsert`, see [`Layout::row_key`]), at most
@@ -2288,10 +2308,38 @@ pub async fn read_source(
     }
 }
 
+/// The most parameters a statement may bind and still stay prepared on its connection once it has
+/// run ([`keeps_prepared`]).
+///
+/// The driver keeps the last 32 statements of a connection prepared on the server (its statement
+/// cache), and the server holds each one's whole parse tree for as long as it stays prepared: about
+/// 0.6 KB per parameter of an `IN` list and 4.8 to 10.8 KB per row of a lookup's changed-rows table
+/// (one to six columns), so 7.2 MB for a lookup of one chunk of 1,000 three-column rows
+/// (`Prepared_statement::main_mem_root`, measured on MySQL 8.0.46 and 8.4.13). Those statements are
+/// as many texts as there are chunk lengths and alias sets, so a burst filled the cache with its
+/// largest ones and the session held them all: 410 MB on one source session after a burst of 2,000
+/// parent rows of the shape `reg_prepared_statement_memory_is_bounded_under_a_burst`
+/// (tests/regressions/stmt_memory.rs) loads, 2.2 GB in the report it reproduces. Bound by this,
+/// what a connection keeps is at most 32 statements
+/// of the view's own size plus this many parameters each, whatever the burst; a statement with more
+/// is prepared, run once and closed. That costs no round trip (the close is a packet the server
+/// does not answer), only the reuse of the same large text, which a statement of more than this
+/// many parameters pays for with as many keys. The one-row changes of a steady stream bind far
+/// fewer and stay cached.
+pub(crate) const PREPARED_PARAMS_KEPT: usize = 64;
+
+/// Whether a statement binding `params` parameters stays prepared on its connection once it has run
+/// (see [`PREPARED_PARAMS_KEPT`]); otherwise it is closed right after its execution.
+pub(crate) fn keeps_prepared(params: usize) -> bool {
+    params <= PREPARED_PARAMS_KEPT
+}
+
 /// Runs a read of the sources. `fresh` (MariaDB): the statement is prepared for this execution
 /// only and closed after it. MariaDB returns a stale result for a re-executed prepared statement
 /// with `NOT IN (subquery)` once the subquery's result changes between empty and non-empty (it
-/// keeps answering as before; docs/server-setup.md). Without `fresh` the statement is cached.
+/// keeps answering as before; docs/server-setup.md). A statement of more parameters than
+/// [`PREPARED_PARAMS_KEPT`] is closed after it too, on every server, so a burst's large lookups
+/// do not stay prepared. Any other statement is cached. Cost: [`exec_rows`]'s, nothing more.
 pub async fn exec_source<T>(
     src: &mut Conn,
     sql: String,
@@ -2301,12 +2349,38 @@ pub async fn exec_source<T>(
 where
     T: FromRow + Send + 'static,
 {
-    if !fresh {
-        return Ok(src.exec(sql, params).await?);
+    exec_rows(src, sql, params, !fresh).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`. With `cache`, a statement [`keeps_prepared`]
+/// allows is run through the connection's statement cache; any other is prepared for this
+/// execution only and closed after it, failed or not.
+///
+/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
+/// per [`read_old`]): cached and at most 64 parameters, unchanged: the cached statement (a prepare
+/// round trip only on a cache miss) and one execute, its rows into the returned `Vec` as before.
+/// Otherwise one prepare (a round trip: a closed text is never cached), one execute and one
+/// COM_STMT_CLOSE the server does not answer (no round trip), plus the driver's O(1) cache removal
+/// (one hash of the text); nothing per row. The prepare caches the text first, so in a full cache
+/// it pushes out the least recently used statement, as any new text did before; the close frees
+/// that slot again, so large statements evict at most one cached statement per refill of the
+/// cache instead of one each.
+pub(crate) async fn exec_rows<C, T>(
+    conn: &mut C,
+    sql: String,
+    params: Vec<Value>,
+    cache: bool,
+) -> Result<Vec<T>>
+where
+    C: Queryable,
+    T: FromRow + Send + 'static,
+{
+    if cache && keeps_prepared(params.len()) {
+        return Ok(conn.exec(sql, params).await?);
     }
-    let stmt = src.prep(sql).await?;
-    let rows = src.exec(&stmt, params).await;
-    let closed = src.close(stmt).await;
+    let stmt = conn.prep(sql).await?;
+    let rows = conn.exec(&stmt, params).await;
+    let closed = conn.close(stmt).await;
     let rows = rows?;
     closed?;
     Ok(rows)
@@ -2447,8 +2521,12 @@ fn unit_cols(plan: &ViewPlan, layout: &Layout) -> (Vec<Expr>, Vec<UnitRead>) {
         .map(|(e, p)| match follow::column(plan, &layout.hidden, *p) {
             // (The very expression `source_sql` reads, so the key of a TIMESTAMP unit is the key
             // a chunk read gives.)
-            Some(read) if layout.epoch.contains(p) => (follow::epoch(read), UnitRead::Epoch),
-            _ if layout.cols[*p].data_type == "json" => (follow::json_text(e), UnitRead::Json),
+            Some(read) if layout.epoch.contains(p) => {
+                (follow::epoch(plan.family, read), UnitRead::Epoch)
+            }
+            _ if layout.cols[*p].data_type == "json" => {
+                (follow::json_text(plan.family, e), UnitRead::Json)
+            }
             _ => (e.clone(), UnitRead::Raw),
         })
         .unzip()
@@ -2501,15 +2579,17 @@ pub(crate) fn units_sql(plan: &ViewPlan, layout: &Layout) -> Result<(String, Vec
     Ok((sql, layout.reads.unit.clone()))
 }
 
-/// The statement of [`vanished`]: [`units_sql`] for the units of `chunk` alone, with its parameters.
-/// The caller has checked [`streamable`].
+/// The statement of [`vanished`]: [`units_sql`] for the units of `chunk` alone, with its parameters,
+/// in the plan's family (its key filter numbered from 1: the template has no parameter of its own).
+/// The caller has checked [`streamable`]. `Err`: a key the family has no certain way to match.
 pub(crate) fn chunk_units_sql(
     plan: &ViewPlan,
     layout: &Layout,
     chunk: &UnitChunk,
-) -> (String, Vec<Value>) {
-    let (filter, params) = chunk.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
-    (layout.reads.chunk_units.with_keys(&filter), params)
+) -> std::result::Result<(String, Vec<Value>), crate::dialect::Unsupported> {
+    let kinds = layout.unit_kinds();
+    let (filter, params) = chunk.filter_in(plan.family, &plan.unit_exprs, &kinds, 1)?;
+    Ok((layout.reads.chunk_units.with_keys(&filter), params))
 }
 
 /// The unit key of one row of a units cursor ([`units_sql`], [`target_units_sql`], the existence
@@ -2786,7 +2866,7 @@ pub async fn vanished(
             plan.name
         )
     };
-    let (sql, params) = chunk_units_sql(plan, layout, chunk);
+    let (sql, params) = chunk_units_sql(plan, layout, chunk)?;
     let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
     Metrics::add(&metrics.source_queries, 1);
     let types = unit_types(layout);
@@ -3139,6 +3219,12 @@ pub(crate) fn row_deletes<'a>(
 }
 
 /// Current MV rows of the units in `chunk` (all rows when `None`).
+///
+/// Cost per call (once per flush chunk; `chunk` holds at most `query_chunk` units, `None` is the
+/// whole-view refresh): one statement through [`exec_rows`] (its cost there; the close only when
+/// the unit filter binds more than 64 parameters), then the walk as before: [`Layout::normalize`]
+/// of each row read, O(columns), collected into the returned `Vec`, as many rows as the chunk's
+/// units hold; nothing added per row.
 pub async fn read_old(
     conn: &mut Conn,
     schema: &str,
@@ -3153,17 +3239,14 @@ pub async fn read_old(
         Some(c) => crate::target::unit_filter(kind, c, &unit_cols, &layout.unit_kinds()),
         None => ("TRUE".to_string(), Vec::new()),
     };
-    let old: Vec<Row> = conn
-        .exec(
-            format!(
-                "SELECT {} FROM {}.{} WHERE {filter}",
-                layout.read_list(),
-                q(schema),
-                q(table)
-            ),
-            params,
-        )
-        .await?;
+    let sql = format!(
+        "SELECT {} FROM {}.{} WHERE {filter}",
+        layout.read_list(),
+        q(schema),
+        q(table)
+    );
+    // A chunk's read stays prepared only while it is small (see [`PREPARED_PARAMS_KEPT`]).
+    let old: Vec<Row> = exec_rows(conn, sql, params, true).await?;
     Metrics::add(&metrics.mv_queries, 1);
     Ok(old
         .into_iter()
@@ -4254,7 +4337,7 @@ mod tests {
     /// `l` with the reads of `p`.
     fn finished(l: &Layout, p: &ViewPlan) -> Layout {
         let mut l = l.clone();
-        l.finish(p);
+        l.finish(p).unwrap();
         l
     }
 
@@ -4271,7 +4354,7 @@ mod tests {
         ];
         let mut l = layout(cols, 3, vec![0], true);
         l.epoch = epoch_cols(&p, &l.cols, &[]);
-        l.finish(&p);
+        l.finish(&p).unwrap();
         assert_eq!(l.epoch, vec![1]);
         let plain = p.select_sql(&[], Some("(g) IN (1)"));
         let sql = l.source_sql(Some("(g) IN (1)"));
@@ -4357,7 +4440,7 @@ mod tests {
         ];
         let mut l = layout(cols, 3, vec![0], true);
         l.epoch = epoch_cols(&p, &l.cols, &[]);
-        l.finish(&p);
+        l.finish(&p).unwrap();
         assert!(!l.epoch.is_empty(), "the fixture carries epochs");
         assert_eq!(
             l.source_sql_family(crate::dialect::Family::Mysql, &p, Some("(g) IN (1)"))
@@ -6756,7 +6839,7 @@ mod tests {
         let cols = &p.unit_exprs;
         let build = |c: &UnitChunk| {
             let (f, _) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
-            let (sql, ps) = chunk_units_sql(&p, &l, c);
+            let (sql, ps) = chunk_units_sql(&p, &l, c).unwrap();
             (sql, f, ps)
         };
         // The integer fast path: literals, no parameters, and one bounded index lookup per unit.

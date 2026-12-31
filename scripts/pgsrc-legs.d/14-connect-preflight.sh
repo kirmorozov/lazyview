@@ -41,10 +41,11 @@
 PGSRC_LEG=preflight
 PGSRC_MAJORS=(pg17 pg18 pg19)
 PGSRC_STRICT=pgsrc_
-PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_preflight -- --color never --exact pgsrc_preflight_probes_pass_and_refuse_on_a_real_server "
+PGSRC_CMD="scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv pgsrc_preflight -- --color never --exact pgsrc_preflight_probes_pass_and_refuse_on_a_real_server pgsrc_preflight_plans_the_tables_a_view_names "
 PGSRC_UNITS="pgsrc"
 PGSRC_LEGS=(
   "pgsrc_preflight pgsrc_preflight_probes_pass_and_refuse_on_a_real_server pgsrc"
+  "pgsrc_preflight pgsrc_preflight_plans_the_tables_a_view_names pgsrc"
 )
 PGSRC_PATHS=(tests/pgsrc_preflight.rs)
 PGSRC_PATH_UNITS="base lts pgsrc"
