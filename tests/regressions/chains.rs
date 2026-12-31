@@ -121,7 +121,7 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
     ];
     let (mut eng, _) = start_with_views(&ctx, &db, &specs, &ov).await?;
     verify(&ctx, &mut eng, &db, &specs, "initial").await?;
-    let up_ddl = rows(&mut c, "SHOW CREATE TABLE r_chain_up").await?;
+    let up_ddl = common::rows(&mut c, "SHOW CREATE TABLE r_chain_up").await?;
     ctx.log(format!(
         "U's table: {}",
         up_ddl
@@ -245,23 +245,27 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
     // 4. D reads U now, and writes what it read.
     exec(&mut lock, "UNLOCK TABLES").await?;
     let seen_q = format!("SELECT COUNT(*) FROM {seen} WHERE id = 1");
-    wait_until("D's write of what it read while U was held", t_ready(), || {
-        let (db, q) = (&db, seen_q.as_str());
-        async move {
-            let mut p = db.conn().await?;
-            let n: u64 = scalar(&mut p, q)
-                .await?
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            p.disconnect().await.ok();
-            Ok(n > 0)
-        }
-    })
+    wait_until(
+        "D's write of what it read while U was held",
+        t_ready(),
+        || {
+            let (db, q) = (&db, seen_q.as_str());
+            async move {
+                let mut p = db.conn().await?;
+                let n: u64 = scalar(&mut p, q)
+                    .await?
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                p.disconnect().await.ok();
+                Ok(n > 0)
+            }
+        },
+    )
     .await?;
     exec(&mut h2, "COMMIT").await?;
     verify(&ctx, &mut eng, &db, &specs, "after both windows").await?;
 
-    let history: Vec<String> = rows(
+    let history: Vec<String> = common::rows(
         &mut c,
         &format!("SELECT CAST(total AS CHAR) FROM {seen} WHERE id = 1 ORDER BY seq"),
     )
@@ -269,7 +273,9 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
     .into_iter()
     .map(|r| r[0].clone().unwrap_or_else(|| "NULL".into()))
     .collect();
-    ctx.log(format!("D's totals for customer 1, in write order: {history:?}"));
+    ctx.log(format!(
+        "D's totals for customer 1, in write order: {history:?}"
+    ));
     let unclean: Vec<&String> = history
         .iter()
         .filter(|t| !CLEAN.contains(&t.as_str()))
@@ -292,19 +298,26 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
 /// never total 6.00 + 8.00 + 7.50.
 #[test]
 fn reg_chain_reads_no_keyless_unit_mid_write() {
-    scenario(KEYLESS.tag, |ctx| async move { chain_window(ctx, &KEYLESS).await });
+    scenario(KEYLESS.tag, |ctx| async move {
+        chain_window(ctx, &KEYLESS).await
+    });
 }
 
 /// The same overlap over a keyed U: its row is upserted in place, one statement, so D reads it
 /// either before or after the change, never both.
 #[test]
 fn reg_chain_reads_a_keyed_upsert_whole() {
-    scenario(KEYED.tag, |ctx| async move { chain_window(ctx, &KEYED).await });
+    scenario(
+        KEYED.tag,
+        |ctx| async move { chain_window(ctx, &KEYED).await },
+    );
 }
 
 /// A keyed U whose window replaces one key by another: the new key is upserted before the
 /// vanished one is deleted (#399), so D must never total both.
 #[test]
 fn reg_chain_reads_no_replaced_key_mid_write() {
-    scenario(REKEYED.tag, |ctx| async move { chain_window(ctx, &REKEYED).await });
+    scenario(REKEYED.tag, |ctx| async move {
+        chain_window(ctx, &REKEYED).await
+    });
 }
