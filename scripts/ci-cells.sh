@@ -2276,7 +2276,7 @@ PINS
   sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
     || die "--scope failed inside the self-test (docs plus code main push)"
   grep -qx 'full=true' <<<"$sc" || err "a docs-plus-code main push did not keep the full run"
-  for files in 'src/engine.rs' 'scripts/example.md' '.github/workflows/ci.yml' 'LICENSE' 'README'; do
+  for files in 'src/engine.rs' 'scripts'/example.md '.github/workflows/ci.yml' 'LICENSE' 'README'; do
     sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
       || die "--scope failed inside the self-test (non-prose main push)"
     grep -qx 'full=true' <<<"$sc" || err "a non-prose main push [$files] did not keep the full run"
