@@ -746,7 +746,16 @@ impl Engine {
                 if settled && self.clock.fed_ts > s.applied_ts {
                     s.applied_ts = self.clock.fed_ts;
                 }
-                let source_lag_seconds = self.clock.lag(s.applied_ts, settled);
+                // The production input is SourceClock::now(); the test-only offset is an input
+                // to this freshness fold, not a rewrite of source event/header timestamps. Keep
+                // the original lag path when the hook is unset, and use the pure lag_at seam only
+                // for an armed clock so the alert expression and its zero rules stay intact.
+                let source_lag_seconds = if self.cfg.test_clock_offset_ms.is_some() {
+                    let now = self.cfg.test_clock_now(self.clock.now());
+                    self.clock.lag_at(s.applied_ts, now, settled)
+                } else {
+                    self.clock.lag(s.applied_ts, settled)
+                };
                 crate::stats::Fold {
                     view: format!("{schema}.{}", s.name),
                     mode,

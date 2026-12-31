@@ -16,18 +16,19 @@ use tracing::{error, info, warn};
 /// The period of the declared-index recheck (E4): how soon an index the operator dropped by hand, or
 /// one the definition stopped declaring, is noticed while the engine runs. Every live view is asked
 /// again on this period — an empty declared set is not a reason to skip one (owner, 2026-12-04) — and
-/// it is the clock the pass's `Engine::IDX_READ_TTL` window measures a target's catalog read
-/// against: the window is half of this, deliberately, so that a pass is never answered out of a read
-/// that only looks young (see [`IDX_READ_TTL`] for what equal spans measured).
+/// it is the default clock the pass's read window measures a target's catalog read against: the
+/// window is half of this, deliberately, so that a pass is never answered out of a read that only
+/// looks young (see [`IDX_READ_TTL`] for what equal spans measured). A test-only cadence is carried
+/// in `Config::index_recheck`, and the same half-period rule is applied to that effective value.
 ///
 /// `pub` because the bound it carries is proved against the engine's OWN cadence: a test that
 /// rewrites `8` here and the test keeps passing while watching the wrong window
 /// (`tests/indexes.rs`, `idx_the_recheck_asks_a_target_once_per_period_not_once_per_view`, reads
-/// this and [`IDX_READ_TTL`] from here rather than naming the numbers again).
+/// the effective cadence from the engine config rather than naming the numbers again).
 pub const RECHECK: Duration = Duration::from_secs(RECHECK_SECS);
 
 /// The window one read of a table's index set answers for: **half** [`RECHECK`], the same value the
-/// pass reads as its own `Engine::IDX_READ_TTL`. This is
+/// pass reads as its own effective read window. This is
 /// what makes the owner's bound — **one catalog read per target per period** — a property of the
 /// engine rather than an accident of when each view happened to be armed: the second and Nth view of
 /// a target to come round in the same period are answered from the read the first one took.
@@ -48,7 +49,7 @@ pub const RECHECK: Duration = Duration::from_secs(RECHECK_SECS);
 /// broken cadence, while two reads half a period apart are what the grid itself allows.
 pub const IDX_READ_TTL: Duration = Duration::from_secs(RECHECK_SECS / 2);
 
-/// [`RECHECK`] in whole seconds, so [`Engine::IDX_READ_TTL`] can be a constant fraction of it
+/// [`RECHECK`] in whole seconds, so the default read window can be a constant fraction of it
 /// (`Duration` divides only at runtime). Half is the read window: keep the two in step here.
 const RECHECK_SECS: u64 = 8;
 
@@ -283,10 +284,12 @@ impl Engine {
         }
     }
 
-    /// The window one read of a table's index set answers for: **half** the periodic pass's period
-    /// ([`RECHECK`]) — [`IDX_READ_TTL`], the pass's own spelling of it, so the reconcile reads the
-    /// window as part of the engine rather than as a constant of another module.
-    pub(super) const IDX_READ_TTL: Duration = IDX_READ_TTL;
+    /// The window one read of a table's index set answers for: **half** the effective periodic
+    /// pass period. With no test override this is [`IDX_READ_TTL`]; a test cadence derives the
+    /// same half-period rule from `Config::index_recheck` instead of using a second constant.
+    pub(super) fn idx_read_ttl(&self) -> Duration {
+        self.cfg.index_recheck / 2
+    }
 
     /// The re-arm of a pass that found nothing to do, put on the engine's recheck grid rather than
     /// at `now + RECHECK`: every view comes round on the same tick, so one target is asked once per
@@ -296,7 +299,7 @@ impl Engine {
     /// to the nearest tick keeps the period the same length it was, and a pass that has something to
     /// do (a refusal just recorded, a metadata lock parked) is never held to the grid.
     pub(super) fn idx_next_due(&self, earliest: Instant) -> Instant {
-        let every = RECHECK.as_secs_f64();
+        let every = self.cfg.index_recheck.as_secs_f64();
         let ticks = earliest.duration_since(self.idx_epoch).as_secs_f64() / every;
         self.idx_epoch + Duration::from_secs_f64(ticks.round() * every)
     }

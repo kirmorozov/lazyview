@@ -13721,7 +13721,7 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 ///   achievement as a pass that asks once, and a round re-arms from its own finish, so it can slip a
 ///   boundary and leave one period empty while the next carries two.
 /// * **And no two reads of ONE target nearer together than the pass's read window**
-///   ([`lazyview::engine::IDX_READ_TTL`], half a period), timed on the monotonic clock of the poll
+///   (the engine's effective half-period read window), timed on the monotonic clock of the poll
 ///   loop: a round re-arms only after it has ended, so nothing the engine does legitimately puts two
 ///   reads of a target nearer than half a period, while reads that arrive within one round trip's
 ///   width — what asking per view looks like — cannot be anything else. That is the witness no total
@@ -13751,9 +13751,13 @@ async fn idx_bound_reads_per_period(
          {periods})"
     );
     use std::sync::atomic::Ordering::Relaxed;
-    let period = lazyview::engine::RECHECK;
-    let ttl = lazyview::engine::IDX_READ_TTL;
+    // The engine's effective cadence, not the production constant: this leg opts into the
+    // test-only cadence on both target legs and must measure the grid it actually ran on.
+    let period = eng.cfg.index_recheck;
+    let ttl = period / 2;
+    assert!(period > Duration::ZERO && ttl < period);
     let period_ms = period.as_millis() as u64;
+    assert!(period_ms > 0);
     // The engine's metrics, out of the handle: the loop below asks the handle whether the engine is
     // alive, and that needs it mutable.
     let m = eng.metrics.clone();
@@ -13775,7 +13779,7 @@ async fn idx_bound_reads_per_period(
     // The lead-in plus the window, with three periods and a few seconds of slack: long enough that no
     // server's round trip and no slow tick is the reason for it, short enough that a pass that stopped
     // coming round is a verdict rather than a hang on a shared host.
-    let ceiling = Duration::from_secs((periods + 4) * period.as_secs() + 15);
+    let ceiling = period.mul_f64((periods + 4) as f64) + Duration::from_secs(15);
     let mut polls = 0u32;
     let mut base = reads_of();
     let mut started = false;
@@ -13871,7 +13875,7 @@ async fn idx_bound_reads_per_period(
     for (i, gap) in gaps.iter().enumerate() {
         let (a, b) = (i + 1, i + 2);
         assert!(
-            *gap >= ttl - 2 * HARNESS_POLL,
+            *gap >= ttl.saturating_sub(2 * HARNESS_POLL),
             "{what}: reads {a} and {b} of the window were {gap:?} apart, nearer than the pass's own \
              read window ({ttl:?}): a round re-arms only after it ends, on the grid, so that window \
              is the tightest spacing the engine can produce — reads nearer than it arrived inside one \
@@ -13931,7 +13935,7 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 specs.push(s);
             }
             add_views(&mut c, &specs).await?;
-            let mut eng = ctx.start_engine(&src, &[])?;
+            let mut eng = ctx.start_engine(&src, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")])?;
             for &(name, _, _, idx) in views.iter() {
                 settle(
                     &mut eng,
@@ -13979,7 +13983,11 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 specs.push(s);
             }
             add_views(&mut c2, &specs).await?;
-            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let mut env = target_env(&[("pg", &pgdb.dsn)]);
+            env.push((
+                "LAZYVIEW_TEST_INDEX_RECHECK_MS".to_string(),
+                "400".to_string(),
+            ));
             let mut eng = ctx.start_engine(&src2, &ov_refs(&env))?;
             let cl = pg::connect(&pgdb.dsn).await?;
             let sch = pgdb.schema.clone();
