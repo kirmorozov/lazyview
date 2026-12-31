@@ -171,7 +171,7 @@ reaches its bounds, §3 applies backpressure to the source loop.
 | `LAZYVIEW_MAX_SOURCE_CONCURRENCY` | `4` | capped supervisor source-read pool size; engine fence and lookup connections are separate |
 | `LAZYVIEW_MAX_TARGET_CONCURRENCY` | `2` | write pool size per target (including `source`); override with `LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY` |
 | `LAZYVIEW_MAX_INFLIGHT_ROWS` | `200000` | supervisor-wide row-admission threshold (§4.5; concurrent reads can overshoot it) |
-| `LAZYVIEW_CPU_WORKERS` | dynamic | `min(4, max(1, visible_cores × max(1, configured_named_target_count)))`; concurrent off-reactor prepare/diff work (zero named targets counts as one) |
+| `LAZYVIEW_CPU_WORKERS` | dynamic | `min(4, max(1, visible_cores × max(1, configured_named_target_count)))` (src/config.rs:626-640); concurrent off-reactor prepare/diff work (zero named targets counts as one) |
 | `LAZYVIEW_QUERY_CHUNK` | `1000` | requested maximum keys in one refresh chunk, before the placeholder-budget cap |
 | `LAZYVIEW_TARGET_TIMEOUT_MS` | `60000` ms (floor 1000 ms) | bound on supervised source-read or post-connect target-write work; permit and connection acquisition are separate |
 | `LAZYVIEW_TARGET_LOCK_WAIT_MS` | `5000` ms (floor 1000 ms) | row-lock wait bound on target write sessions; the server can answer 1205 or 55P03 |
