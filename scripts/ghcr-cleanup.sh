@@ -130,19 +130,37 @@ done <"$work/tags.tsv"
 
 # Fetch and validate every manifest before planning. A failed read aborts the
 # run, rather than risking deletion of a child whose parent could not be read.
+# Ten readers match the old action's registry fan-out; each batch is waited for
+# completely so a failure cannot leave writers using a removed temporary dir.
 "$JQ" -r '.[].digest' "$work/versions.json" >"$work/digests.txt"
 mapfile -t digest_list <"$work/digests.txt"
-: >"$work/manifests.jsonl"
-for digest in "${digest_list[@]}"; do
+fetch_manifest() {
+  local digest=$1 manifest_file
   manifest_file=$work/manifest-$digest.json
   "$DOCKER" buildx imagetools inspect --raw "$image@$digest" >"$manifest_file"
   "$JQ" -e 'type == "object"' "$manifest_file" >/dev/null || die "invalid manifest for $digest"
   "$JQ" -c --arg digest "$digest" '{digest: $digest, manifest: .}' \
-    "$manifest_file" >>"$work/manifests.jsonl"
+    "$manifest_file" >"$work/manifest-$digest.jsonl"
+}
+declare -a fetch_pids=()
+wait_fetch_batch() {
+  local pid failed=0
+  for pid in "${fetch_pids[@]}"; do
+    if ! wait "$pid"; then failed=1; fi
+  done
+  fetch_pids=()
+  ((failed == 0)) || die 'a registry manifest read failed'
+}
+for digest in "${digest_list[@]}"; do
+  fetch_manifest "$digest" &
+  fetch_pids+=("$!")
+  if [[ ${#fetch_pids[@]} -eq 10 ]]; then wait_fetch_batch; fi
 done
-"$JQ" -n --slurpfile versions "$work/versions.json" \
-  --slurpfile manifests "$work/manifests.jsonl" \
-  '{versions: $versions[0], manifests: $manifests}' >"$work/graph.json"
+if [[ ${#fetch_pids[@]} -gt 0 ]]; then wait_fetch_batch; fi
+: >"$work/manifests.jsonl"
+for digest in "${digest_list[@]}"; do
+  cat "$work/manifest-$digest.jsonl" >>"$work/manifests.jsonl"
+done
 
 # Edges point from a parent/subject to the versions which depend on it. In
 # addition to index children, include OCI subject referrers and the cosign
