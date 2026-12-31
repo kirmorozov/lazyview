@@ -1176,10 +1176,8 @@ fn reg_one_lag_retry_per_target_at_a_time() {
         .await?;
         let (t1r, t2r) = (&t1, &t2);
         wait_until("a retry claimed and held at each gate", t_ready(), || {
-            let t1_claimed =
-                logged("r_lag_units", "t1", "lag refresh claimed", retry_mark) > 0;
-            let t2_claimed =
-                logged("r_lag_hold", "t2", "lag refresh claimed", retry_mark) > 0;
+            let t1_claimed = logged("r_lag_units", "t1", "lag refresh claimed", retry_mark) > 0;
+            let t2_claimed = logged("r_lag_hold", "t2", "lag refresh claimed", retry_mark) > 0;
             async move {
                 Ok(t1_claimed
                     && t2_claimed
