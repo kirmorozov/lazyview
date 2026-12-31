@@ -42,6 +42,14 @@ ignore = [
   { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 2.2.0, direct dependency; upstream unmaintained, no safe upgrade available (2026-11-16)" },
 ]
 
+[sources]
+# The lockfile is intentionally limited to crates.io. Refuse a dependency from
+# an unreviewed registry or Git source instead of silently trusting it.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
 [licenses]
 # Every crate must resolve to a licence on this list; anything else (including
 # unknown or ambiguous licences) is an error. Collected from the current
