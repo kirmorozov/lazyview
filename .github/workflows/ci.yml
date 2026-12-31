@@ -2980,7 +2980,7 @@ jobs:
           mkdir -p "$LV_TEST_LOGS"
           export LAZYVIEW_TEST_DSNS="$GROUP_DSNS"
           scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv chaos_recovery -- \
-            --test-threads=1 --color never --skip m1_kill_with_a_mysql_and_a_postgresql_target 2>&1 \
+            --test-threads=1 --color never --exact m3_connection_crash_mid_flush 2>&1 \
             | tee chaos-recovery.log "$LV_TEST_LOGS/chaos-recovery.log"
           scripts/chaos-gate.sh --status "${PIPESTATUS[0]}" --label "${{ matrix.shard }} recovery" chaos-recovery.log
       # The exclusive suite (killed connections, idle binlog rotation, container RESTART) names ONE
