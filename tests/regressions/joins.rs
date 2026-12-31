@@ -733,3 +733,190 @@ fn reg_unreferenced_update_on_fk_parent() {
         eng.stop().await
     });
 }
+
+// ------------------------------------------------------------------------------------------------
+// Keyless rewrites: a unit of a view without row identity is rewritten as a multiset, its new
+// rows first, then each old value no new row carries deleted by its exact value (#399). The
+// delete compares as the server does, so the diff has to as well: a value the diff tells apart
+// from an old one but the server holds as the same value is deleted with the old one — the unit's
+// rows are lost. The views below are keyless: `l` maps straight to the unit (`l.item_id = i.id`)
+// and carries no lineage, so no row key identifies their rows.
+
+const KEYLESS_DDL: &[&str] = &[
+    "CREATE TABLE dk_item (id INT PRIMARY KEY, kind INT NOT NULL, sgn INT NOT NULL)",
+    "CREATE TABLE dk_grp (id INT PRIMARY KEY, rate DECIMAL(10,4) NOT NULL)",
+    "CREATE TABLE dk_link (item_id INT NOT NULL, grp_id INT NOT NULL, \
+     PRIMARY KEY (item_id, grp_id))",
+    "CREATE TABLE dk_extra (id INT PRIMARY KEY, item_id INT NOT NULL, grp_id INT NOT NULL, \
+     c DECIMAL(10,2) NULL, w DOUBLE NULL, \
+     label VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL)",
+    "INSERT INTO dk_item VALUES (1, 1, 1), (2, 2, 1), (3, 2, 1)",
+    "INSERT INTO dk_grp VALUES (10, 1.5), (20, 2)",
+    "INSERT INTO dk_link VALUES (1, 10), (2, 10), (3, 10), (3, 20)",
+    "INSERT INTO dk_extra VALUES (1, 2, 10, 5.25, 1.5, 'abc'), (2, 3, 20, NULL, 0, 'cafe')",
+];
+
+const KEYLESS_FROM: &str = "FROM dk_item i JOIN dk_link l ON l.item_id = i.id \
+                            LEFT JOIN dk_grp g ON g.id = l.grp_id \
+                            LEFT JOIN dk_extra x ON x.item_id = i.id AND x.grp_id = l.grp_id";
+
+/// Waits until the engine has applied everything, then compares the rows `actual` reads from a
+/// view with those `expected` reads from its definition, both read the way the table holds the
+/// values (the plain oracle compares the text the server sends, which for these values is not the
+/// text the column holds: the comparison the engine itself must not make).
+async fn same_as_held(
+    eng: &mut Engine,
+    c: &mut mysql_async::Conn,
+    expected: &str,
+    actual: &str,
+    what: &str,
+) -> Result<()> {
+    eng.wait_caught_up_progressive(c, t_catchup())
+        .await
+        .with_context(|| format!("catch-up before check '{what}'"))?;
+    eng.check_alive()?;
+    let e = oracle::fetch(c, expected).await?;
+    let a = oracle::fetch(c, actual).await?;
+    if let Some(d) = oracle::diff_tables(&e, &a, 15) {
+        bail!("check '{what}': the view differs from its definition:\n{d}");
+    }
+    Ok(())
+}
+
+/// [`same_as_held`] for each `(view, definition)` of the DECIMAL test: `pct` read at its column's
+/// scale on the definition's side.
+async fn decimals_as_held(
+    eng: &mut Engine,
+    c: &mut mysql_async::Conn,
+    views: &[(&str, &str)],
+    what: &str,
+) -> Result<()> {
+    for (view, select) in views {
+        same_as_held(
+            eng,
+            c,
+            &format!("SELECT id, grp_id, r, CAST(pct AS DECIMAL(10,2)) AS pct FROM ({select}) q"),
+            &format!("SELECT id, grp_id, r, pct FROM {view}"),
+            &format!("{view}: {what}"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// A DECIMAL the server sends in a shorter text than its column holds: `IF(x.c IS NULL, 0, x.c)`
+/// and `CASE WHEN x.c IS NULL THEN 0 ELSE x.c END` read `0` on MySQL where the `DECIMAL(10,2)`
+/// column holds `0.00` (`IFNULL` reads `0.00`). A change that reaches the units through a hop
+/// (`g`, joined to the unit through `l`) and leaves those rows as they are must keep them: the
+/// rows of a unit with no `x` row were lost on main@84bdf14f (and 0.2.0).
+#[test]
+fn reg_keyless_rewrite_keeps_rows_whose_decimal_reads_shorter() {
+    scenario("reg_keyless_decimal", |ctx| async move {
+        let ifs = format!(
+            "SELECT i.id, l.grp_id, IF(i.kind = 1, g.rate, NULL) AS r, \
+             IF(x.c IS NULL, 0, x.c) AS pct {KEYLESS_FROM}"
+        );
+        let case = format!(
+            "SELECT i.id, l.grp_id, IF(i.kind = 1, g.rate, NULL) AS r, \
+             CASE WHEN x.c IS NULL THEN 0 ELSE x.c END AS pct {KEYLESS_FROM}"
+        );
+        let specs = vec![
+            ViewSpec::new("dk_dec_if", Kind::Incremental, &ifs),
+            ViewSpec::new("dk_dec_case", Kind::Incremental, &case),
+        ];
+        let db = ctx.new_db("reg_keyless_decimal").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, KEYLESS_DDL).await?;
+        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
+        let views = [("dk_dec_if", ifs.as_str()), ("dk_dec_case", case.as_str())];
+        decimals_as_held(&mut eng, &mut c, &views, "initial").await?;
+        let before = eng.snapshot();
+        exec_all(&mut c, &["UPDATE dk_grp SET rate = rate * 2 WHERE id = 10"]).await?;
+        decimals_as_held(
+            &mut eng,
+            &mut c,
+            &views,
+            "a hop change keeps the rows it leaves as they are",
+        )
+        .await?;
+        let d = eng.snapshot().since(&before);
+        ensure!(
+            d.full_rebuilds == 0,
+            "the hop change rebuilt a view instead of recomputing its units: {}",
+            fmt_snapshot(&d)
+        );
+        eng.stop().await
+    });
+}
+
+/// A FLOAT or DOUBLE zero that only changes its sign: the server holds `-0` apart from `0` but
+/// deems them equal (`-0 <=> 0`), so the rows of a unit whose zero turned `-0` must stay (they
+/// were lost on main@84bdf14f: the new `-0` rows went in, then the delete of the old `0` took them).
+/// Compared as `w + 0e0`, the one value both signs are.
+#[test]
+fn reg_keyless_rewrite_keeps_rows_whose_zero_changes_sign() {
+    scenario("reg_keyless_zero", |ctx| async move {
+        let select = format!("SELECT i.id, l.grp_id, IFNULL(x.w, 0e0) * i.sgn AS w {KEYLESS_FROM}");
+        let specs = vec![ViewSpec::new("dk_zero", Kind::Incremental, &select)];
+        let db = ctx.new_db("reg_keyless_zero").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, KEYLESS_DDL).await?;
+        let (mut eng, _) = start_with_views(&ctx, &db, &specs, &[]).await?;
+        let expected = format!("SELECT id, grp_id, w + 0e0 AS w FROM ({select}) q");
+        let actual = "SELECT id, grp_id, w + 0e0 AS w FROM dk_zero";
+        same_as_held(&mut eng, &mut c, &expected, actual, "initial").await?;
+        let before = eng.snapshot();
+        exec_all(&mut c, &["UPDATE dk_item SET sgn = -1 WHERE id = 3"]).await?;
+        same_as_held(
+            &mut eng,
+            &mut c,
+            &expected,
+            actual,
+            "a zero turned -0 keeps its rows",
+        )
+        .await?;
+        let d = eng.snapshot().since(&before);
+        ensure!(
+            d.full_rebuilds == 0,
+            "the change rebuilt the view instead of recomputing its unit: {}",
+            fmt_snapshot(&d)
+        );
+        eng.stop().await
+    });
+}
+
+/// Text that changes only where the column's collation does not look: case and accents under
+/// `utf8mb4_general_ci`, a trailing blank under its PAD SPACE. The server deems the old and the
+/// new value equal, the delete of the old one compares their bytes (`exact_conj`), so each change
+/// rewrites the rows and keeps them. Green on main@84bdf14f as well: it pins that the delete stays
+/// byte-exact for text, the other half of the diff's agreement with the server.
+#[test]
+fn reg_keyless_rewrite_keeps_rows_whose_text_changes_where_the_collation_does_not_look() {
+    scenario("reg_keyless_text", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "dk_text",
+            Kind::Incremental,
+            &format!("SELECT i.id, l.grp_id, x.label AS label {KEYLESS_FROM}"),
+        )];
+        let (db, mut eng) = setup_views(&ctx, "reg_keyless_text", KEYLESS_DDL, &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        for (change, what) in [
+            (
+                "UPDATE dk_extra SET label = 'ABC' WHERE id = 1",
+                "case only",
+            ),
+            (
+                "UPDATE dk_extra SET label = 'café' WHERE id = 2",
+                "accent only",
+            ),
+            (
+                "UPDATE dk_extra SET label = 'ABC ' WHERE id = 1",
+                "a trailing blank",
+            ),
+        ] {
+            exec_all(&mut c, &[change]).await?;
+            verify(&ctx, &mut eng, &db, &specs, what).await?;
+        }
+        eng.stop().await
+    });
+}
