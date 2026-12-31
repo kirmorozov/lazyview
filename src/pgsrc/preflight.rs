@@ -285,11 +285,9 @@ pub(crate) fn caps(observed: &Observed) -> SourceCaps {
 /// the probes let through ([`check_tables`]), so this is [`caps`] with the observation those checks
 /// proved.
 ///
-/// WHICH is a promise about the connect path, not yet a fact of it: nothing under `src/` calls
-/// [`preflight`] today — the reader that does is S5d-2 — so until that row lands `catalog.rs` asks
-/// this for a source nobody probed, and the flag is the invariant the checks WILL enforce, stated
-/// early. The guard's note on #668 (2026-12-09) records it as S5d-2's to close: the row that
-/// wires the call is the row that makes this true rather than intended.
+/// The engine makes it a fact of the connect path (E3a): [`server`] runs at connect and [`view`]
+/// when each view is planned, so a view whose table logs no whole old row is refused before
+/// anything reads it — the guard's note on #668 (2026-12-09), closed by the row that wires the call.
 pub(crate) fn pg_caps() -> SourceCaps {
     caps(&Observed { old_image: true })
 }
@@ -563,23 +561,71 @@ pub async fn preflight<C: GenericClient>(
     let settings = read_settings(client).await?;
     check_wal_level(&settings)?;
     check_replication_role(&read_role(client).await?)?;
-    let info = read_publication(client, publication).await?;
-    let covered = read_covered(client, publication).await?;
-    check_publication(publication, info.as_ref(), &covered, planned)?;
-    let probes = identity_probe(client, planned).await?;
-    check_tables(&probes)?;
+    let probes = view_probes(client, publication, planned).await?;
     // One flag comes off the server. `pubtruncate` does not: it decided nothing here, because a
     // publication that leaves `truncate` out never reached this line — [`check_publication`]
     // refused it above, naming the publication and the `ALTER PUBLICATION` that adds the keyword.
     let observed = Observed {
         old_image: old_image_from(&probes),
     };
-    Ok(Report {
-        caps: caps(&observed),
+    Ok(report(settings, caps(&observed)))
+}
+
+/// The server's half of the connect gate (E3a), once per connection: the settings, the role and the
+/// publication itself (that it exists, publishes all four row kinds and not by a partition root).
+/// What it refuses is the whole run — no view of this source can stream without it — so the engine
+/// runs it at connect, before a definition is planned, and stops on its error.
+///
+/// The tables are not asked here: which tables a run streams is the views' question, and a table a
+/// view cannot stream is that view's refusal ([`view`], owner ruling 2026-12-04 #3), never the
+/// instance's. So the one probed flag is stated for the views [`view`] admits: it refuses every view
+/// a watched table of which logs no whole old row, which makes `old_image` true of every view that
+/// runs — the observation this report's caps carry, and the reason the engine may hold them before
+/// a single view is planned.
+pub async fn server<C: GenericClient>(client: &C, publication: &str) -> Result<Report> {
+    let settings = read_settings(client).await?;
+    check_wal_level(&settings)?;
+    check_replication_role(&read_role(client).await?)?;
+    let info = read_publication(client, publication).await?;
+    check_publication(publication, info.as_ref(), &[], &[])?;
+    Ok(report(settings, caps(&Observed { old_image: true })))
+}
+
+/// The view's half of the connect gate (E3a): the publication covers each table `planned` names,
+/// whole, and each is a plain table that logs its whole old row. `planned` is ONE view's tables
+/// ([`Planned::from_view`]); an `Err` is that view's refusal, the one line the operator reads on it,
+/// and every other view runs. Asked when the view is planned (never per event): three statements.
+pub async fn view<C: GenericClient>(
+    client: &C,
+    publication: &str,
+    planned: &[Planned],
+) -> Result<()> {
+    view_probes(client, publication, planned).await.map(drop)
+}
+
+/// The publication's coverage of `planned`, then their identities: [`view`]'s statements, and the
+/// probes [`preflight`] reads its flag from.
+async fn view_probes<C: GenericClient>(
+    client: &C,
+    publication: &str,
+    planned: &[Planned],
+) -> Result<Vec<TableProbe>> {
+    let info = read_publication(client, publication).await?;
+    let covered = read_covered(client, publication).await?;
+    check_publication(publication, info.as_ref(), &covered, planned)?;
+    let probes = identity_probe(client, planned).await?;
+    check_tables(&probes)?;
+    Ok(probes)
+}
+
+/// The [`Report`] of `settings`, with the capabilities the gate established.
+fn report(settings: ServerSettings, caps: SourceCaps) -> Report {
+    Report {
+        caps,
         max_slot_wal_keep_size: settings.max_slot_wal_keep_size,
         max_replication_slots: settings.max_replication_slots,
         max_wal_senders: settings.max_wal_senders,
-    })
+    }
 }
 
 /// The one settings statement the probes share: the breakdown's `SHOW wal_level` plus the three

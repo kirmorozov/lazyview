@@ -509,7 +509,9 @@ fn lineage_keys(cols: &[MvCol], from: usize) -> Option<Vec<Vec<usize>>> {
 /// The TIMESTAMP columns of a probed layout (see [`Layout::epoch`]), or none unless each is an
 /// expression of the plan.
 fn epoch_cols(plan: &ViewPlan, cols: &[MvCol], hidden: &[usize]) -> Vec<usize> {
-    if matches!(plan.mode, Mode::Full(_)) {
+    // A PostgreSQL source's TIMESTAMP is `timestamptz` read as text in a UTC session: exact, with
+    // no fall-back hour to tell apart, so its layout reads no epoch (D1 of the source plan).
+    if matches!(plan.mode, Mode::Full(_)) || plan.family == crate::dialect::Family::Postgres {
         return Vec::new();
     }
     let ts: Vec<usize> = (0..cols.len())
@@ -530,6 +532,93 @@ pub async fn probe(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<
         return probe_union(src, src_schema, plan).await;
     }
     let cols = probe_columns(src, src_schema, plan).await?;
+    layout_from(plan, cols)
+}
+
+/// The layout of `plan` on a PostgreSQL source (E3a): read-only, nothing created on the source.
+///
+/// The server describes the plan's own whole-rows statement (B2's tree, printed in the plan's family
+/// when it was planned, every hidden column included) without running it: `PREPARE` answers each
+/// column's name, type and type modifier. One `pg_catalog.format_type` read turns those pairs into
+/// the text the source's catalog loader reads for a table column, and the loader's own type map
+/// ([`crate::pgsrc::catalog::catalog_types`]) makes them a layout's types — one map for a table
+/// column and a view column alike. Nullability is not the server's to say (it answers NULL-able for
+/// every column of a statement): it is the plan's and the catalog's
+/// ([`crate::analyze::follow::not_null_at`]). Two columns of one name are refused by name, as
+/// PostgreSQL's own `CREATE VIEW` refuses them: a target table cannot hold both.
+///
+/// No probe view, no `information_schema`, and no definition read check: those are the MySQL
+/// family's reading of a view (`VIEW_DEFINITION`), which this server does not have. Cost: two
+/// statements per build or resume, never per event.
+pub async fn probe_pg(client: &tokio_postgres::Client, plan: &ViewPlan) -> Result<Layout> {
+    let hidden: Vec<usize> = (0..plan.unit_exprs.len())
+        .filter(|&u| plan.unit_in_projection[u].is_none())
+        .collect();
+    let select = plan
+        .rows_template(&hidden, &[], false)
+        .map_err(|e| anyhow::anyhow!("view `{}`: {e}", plan.name))?
+        .with_keys("");
+    let described = client
+        .prepare(&select)
+        .await
+        .with_context(|| format!("view SELECT is invalid: {select}"))?;
+    let columns = described.columns();
+    let mut seen = HashSet::new();
+    for c in columns {
+        if !seen.insert(c.name()) {
+            bail!(
+                "view `{}` has two columns named `{}`: a table cannot hold both, so give each its \
+                 own name with AS",
+                plan.name,
+                c.name()
+            );
+        }
+    }
+    let oids: Vec<u32> = columns.iter().map(|c| c.type_().oid()).collect();
+    let mods: Vec<i32> = columns.iter().map(|c| c.type_modifier()).collect();
+    let printed = client
+        .query(
+            // `ROWS FROM` of two one-array calls, each `pg_catalog`-qualified: the multi-array
+            // `unnest(a, b)` is FROM-clause syntax the parser expands only unqualified.
+            "SELECT pg_catalog.format_type(t.oid, t.typmod) \
+             FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), \
+                             pg_catalog.unnest($2::pg_catalog.int4[])) \
+             WITH ORDINALITY AS t(oid, typmod, n) ORDER BY t.n",
+            &[&oids, &mods],
+        )
+        .await
+        .with_context(|| format!("reading the column types of view `{}`", plan.name))?;
+    anyhow::ensure!(
+        printed.len() == columns.len(),
+        "view `{}`: {} column types read for {} columns",
+        plan.name,
+        printed.len(),
+        columns.len()
+    );
+    let mut cols = Vec::with_capacity(columns.len());
+    for (at, (c, row)) in columns.iter().zip(&printed).enumerate() {
+        let pg_type: Option<String> = row
+            .try_get(0)
+            .with_context(|| format!("the type of column `{}` (format_type: text)", c.name()))?;
+        let pg_type = pg_type.with_context(|| {
+            format!(
+                "view `{}`: the server names no type for column `{}` (oid {})",
+                plan.name,
+                c.name(),
+                c.type_().oid()
+            )
+        })?;
+        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(&pg_type);
+        cols.push(MvCol {
+            name: c.name().to_string(),
+            src_name: c.name().to_string(),
+            column_type,
+            data_type,
+            charset: None,
+            collation: None,
+            nullable: !follow::not_null_at(plan, &hidden, at),
+        });
+    }
     layout_from(plan, cols)
 }
 
@@ -1782,11 +1871,151 @@ pub async fn fill(
     .await
 }
 
+/// [`fill`] over a PostgreSQL source (E3a): the same shadow writes, the same gates and the same
+/// per-target failure contract, with the rows taken from the build's exported-snapshot read
+/// ([`crate::pgsrc::build::BuildRead`], already open on its snapshot) in chunks of the rows one batch
+/// writes. Its cells are the row values the target's own decoder made of the read's text, so no
+/// MySQL normalization applies. Cost: [`fill_rows`]'s, with one Bind/Execute of the read's prepared
+/// `FETCH FORWARD` per chunk; the chunk's rows are the batch the targets write, so memory stays one
+/// batch. Called once per build of the first wave (`engine::build::build_task`); a PostgreSQL build
+/// outside it is refused before its read starts.
+#[allow(clippy::too_many_arguments)] // fill_pg: the same call-site contract as `fill`.
+pub async fn fill_pg(
+    read: &mut crate::pgsrc::build::BuildRead<'_>,
+    src_opts: &crate::target::Opts,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+) -> Result<Filled> {
+    fill_rows(
+        FillSource::Postgres(read),
+        src_opts,
+        layout,
+        targets,
+        name,
+        batch_rows,
+        bound,
+        metrics,
+        hold,
+        &HashSet::new(),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fill_inner(
     src: &mut Conn,
     src_opts: &crate::target::Opts,
     plan: Option<&ViewPlan>,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+    skip: &HashSet<usize>,
+) -> Result<Filled> {
+    let sql = match plan {
+        Some(plan) => layout.source_sql_for_plan(plan, None),
+        None => layout.source_sql(None),
+    };
+    fill_rows(
+        FillSource::Mysql { conn: src, sql },
+        src_opts,
+        layout,
+        targets,
+        name,
+        batch_rows,
+        bound,
+        metrics,
+        hold,
+        skip,
+    )
+    .await
+}
+
+/// Where a fill's rows come from: the MySQL family's one `SELECT`, or a PostgreSQL build read.
+enum FillSource<'a, 'c> {
+    Mysql { conn: &'a mut Conn, sql: String },
+    Postgres(&'a mut crate::pgsrc::build::BuildRead<'c>),
+}
+
+/// The rows of a started [`FillSource`].
+enum FillRows<'a, 'c> {
+    Mysql(mysql_async::QueryResult<'a, 'static, mysql_async::BinaryProtocol>),
+    Postgres(&'a mut crate::pgsrc::build::BuildRead<'c>),
+}
+
+impl FillRows<'_, '_> {
+    /// Tops `buf` up to `per` rows in the form [`Layout::normalize`] gives; `true` when the read is
+    /// over. `buf` is empty at every call of [`fill_rows`] (written and recycled), so a chunk is
+    /// `per` rows.
+    ///
+    /// - MySQL family (unchanged from main, moved here): one `next()` of the open binary result per
+    ///   row, no query; per row the driver's row vector, which [`Layout::normalize_source`] keeps.
+    /// - PostgreSQL: one Bind/Execute of the read's prepared `FETCH FORWARD per`
+    ///   ([`crate::pgsrc::build::BuildRead::next_chunk`]), its rows appended to `buf` in row
+    ///   vectors the read takes back in [`Self::recycle`]. A cursor answers fewer rows than asked
+    ///   only at its end.
+    async fn chunk(
+        &mut self,
+        layout: &Layout,
+        buf: &mut Vec<Vec<Value>>,
+        per: usize,
+    ) -> Result<bool> {
+        match self {
+            FillRows::Mysql(res) => {
+                while buf.len() < per {
+                    let Some(r) = res.next().await? else {
+                        return Ok(true);
+                    };
+                    buf.push(layout.normalize_source(r.unwrap()));
+                }
+                Ok(false)
+            }
+            FillRows::Postgres(read) => {
+                let want = per - buf.len();
+                let got = read
+                    .next_chunk(crate::pgsrc::build::ChunkRows::new(want)?, buf)
+                    .await?;
+                Ok(got < want)
+            }
+        }
+    }
+
+    /// Empties `buf` once every target has written it. A PostgreSQL read takes the row vectors
+    /// back for its next chunk; the MySQL family's rows are the driver's own, so they are dropped.
+    /// O(rows of the chunk), no allocation after a read's first chunk.
+    fn recycle(&mut self, buf: &mut Vec<Vec<Value>>) {
+        match self {
+            FillRows::Mysql(_) => buf.clear(),
+            FillRows::Postgres(read) => read.recycle(buf),
+        }
+    }
+}
+
+/// The fill loop both families share: read a chunk, write it to every live target's shadow, hand
+/// its rows back. Once per whole-view read: a build ([`fill`], [`fill_pg`]), a branch refresh
+/// ([`refresh_branch`]) or a union branch ([`fill_union`]).
+///
+/// Per chunk: one [`FillRows::chunk`] (PostgreSQL one `FETCH`, MySQL family no statement: the rows
+/// stream on the one `exec_iter`); one `hold()` ask; per live target one `insert_rows` of the chunk,
+/// split by that target's `WriteOpts` limits into its own INSERT statements; per target a scan of
+/// `failed` (failed targets only, empty in a healthy fill) and one `skip` lookup, so
+/// O(targets × failed); then [`FillRows::recycle`]. Allocations of the
+/// loop's own per chunk: none (`buf` has capacity `per`, made once per fill; `failed` grows only
+/// when a target fails). Bounds: a chunk is `per` = [`rows_per_insert`] = `MAX_PARAMS / columns`
+/// capped by `batch_rows` (`LAZYVIEW_WRITE_BATCH_ROWS`, `Config::write_batch_rows`, default 500),
+/// at least 1; `targets` is the view's target list, fixed when the build starts.
+#[allow(clippy::too_many_arguments)]
+async fn fill_rows(
+    source: FillSource<'_, '_>,
+    src_opts: &crate::target::Opts,
     layout: &Layout,
     targets: &mut [BuildTarget<'_>],
     name: &str,
@@ -1820,10 +2049,6 @@ async fn fill_inner(
         }
     };
     let gate = Gate::new(&refused);
-    let sql = match plan {
-        Some(plan) => layout.source_sql_for_plan(plan, None),
-        None => layout.source_sql(None),
-    };
     // Read in pieces of a batch; each target splits them by its own limits.
     let per = rows_per_insert(layout, batch_rows);
     let mut failed: Vec<(usize, anyhow::Error)> = Vec::new();
@@ -1850,26 +2075,26 @@ async fn fill_inner(
     }
     // The source's half (#531), under the rule of the targets' half below: the statement, then
     // each chunk of its rows, runs while the source answers a connect of its own.
-    let conn = &mut *src;
-    let started = async move { Ok(conn.exec_iter(sql, ()).await?) };
-    let mut res = crate::target::while_answering(src_opts, Kind::Mysql, bound, metrics, started)
-        .await
-        .context("the source read stopped after 0 row(s)")?;
+    let src_kind = src_opts.kind();
+    let mut res = match source {
+        FillSource::Mysql { conn, sql } => {
+            let started = async move { Ok(conn.exec_iter(sql, ()).await?) };
+            FillRows::Mysql(
+                crate::target::while_answering(src_opts, src_kind, bound, metrics, started)
+                    .await
+                    .context("the source read stopped after 0 row(s)")?,
+            )
+        }
+        // Its statement already ran: `BuildRead::start` declared the cursor on its snapshot.
+        FillSource::Postgres(read) => FillRows::Postgres(read),
+    };
     Metrics::add(&metrics.source_queries, 1);
     let mut buf: Vec<Vec<Value>> = Vec::with_capacity(per);
     let mut total = 0u64;
     let mut last_log = std::time::Instant::now();
     loop {
-        let chunk = async {
-            while buf.len() < per {
-                let Some(r) = res.next().await? else {
-                    return Ok(true);
-                };
-                buf.push(layout.normalize_source(r.unwrap()));
-            }
-            Ok::<_, anyhow::Error>(false)
-        };
-        let done = crate::target::while_answering(src_opts, Kind::Mysql, bound, metrics, chunk)
+        let chunk = res.chunk(layout, &mut buf, per);
+        let done = crate::target::while_answering(src_opts, src_kind, bound, metrics, chunk)
             .await
             .with_context(|| format!("the source read stopped after {total} row(s)"))?;
         if !buf.is_empty() {
@@ -1917,7 +2142,7 @@ async fn fill_inner(
                 return Err(failed.remove(0).1);
             }
             total += buf.len() as u64;
-            buf.clear();
+            res.recycle(&mut buf);
             if last_log.elapsed() >= std::time::Duration::from_secs(10) {
                 tracing::info!(view = %name, rows = total, "building: rows copied so far");
                 last_log = std::time::Instant::now();
@@ -4380,6 +4605,80 @@ mod tests {
             .into_iter()
             .collect();
         plan(&parse_definition(sql).unwrap(), "db", &tables).unwrap()
+    }
+
+    /// [`ev_plan`] on the PostgreSQL profile (E3a): the plan a PostgreSQL source makes.
+    fn ev_plan_pg(sql: &str) -> ViewPlan {
+        let t = TableInfo {
+            schema: "db".into(),
+            name: "ev".into(),
+            columns: vec![
+                Column::simple("id", "int"),
+                Column::simple("g", "int"),
+                Column::new("ts", "timestamp", "timestamp", None, None, None, false),
+            ],
+            pk: vec![0],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        };
+        let tables: HashMap<_, _> = [(("db".to_string(), "ev".to_string()), Arc::new(t))]
+            .into_iter()
+            .collect();
+        let def =
+            crate::analyze::parse_definition_in(crate::dialect::Family::Postgres, sql).unwrap();
+        plan(&def, "db", &tables).unwrap()
+    }
+
+    /// E3a: a PostgreSQL plan's layout reads no epoch (its `timestamptz` is exact text in a UTC
+    /// session), and its build read is the plan's own whole-rows statement, cast to text by
+    /// position under the layout's names — no epoch, no requote, nothing MySQL's.
+    #[test]
+    fn a_postgres_layout_reads_no_epoch_and_its_build_read_wraps_the_plan() {
+        let p = ev_plan_pg("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) FROM ev GROUP BY g");
+        let cols = vec![
+            col("g", "int", "int", None),
+            col("mx", "timestamp", "timestamp", None),
+            col("count", "bigint", "bigint", None),
+        ];
+        let l = layout_from(&p, cols).unwrap();
+        assert!(l.epoch.is_empty(), "no epoch on a PostgreSQL plan");
+        let rows = l.source_sql(None);
+        assert!(!rows.contains("EXTRACT") && !rows.contains('`'), "{rows}");
+        let read = crate::pgsrc::build::build_read_sql(&l, &p).unwrap();
+        assert_eq!(
+            read,
+            format!(
+                "SELECT _lv_read.c1::text AS \"g\", _lv_read.c2::text AS \"mx\", \
+                 _lv_read.c3::text AS \"count\" FROM ({rows}) AS _lv_read(c1, c2, c3)"
+            )
+        );
+        // A plan of the other family is not this source's to read.
+        let my = ev_plan("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM ev GROUP BY g");
+        let lm = layout_from(
+            &my,
+            vec![
+                col("g", "int", "int", None),
+                col("n", "bigint", "bigint", None),
+            ],
+        )
+        .unwrap();
+        let e = crate::pgsrc::build::build_read_sql(&lm, &my).unwrap_err();
+        assert!(e.to_string().contains("planned as Mysql SQL"), "{e:#}");
+    }
+
+    /// E3a: a fill over a PostgreSQL build read never asks its cursor for zero rows — the count is
+    /// the rows of one insert batch, which is at least one whatever the batch setting says.
+    #[test]
+    fn a_postgres_fill_never_asks_for_zero_rows() {
+        let l = layout(vec![col("id", "int", "int", None)], 1, vec![0], true);
+        for batch in [0, 1, 5000] {
+            let per = rows_per_insert(&l, batch);
+            assert!(per >= 1, "batch {batch}: {per}");
+            crate::pgsrc::build::ChunkRows::new(per).expect("a chunk");
+        }
+        assert!(crate::pgsrc::build::ChunkRows::new(0).is_err());
     }
 
     /// `l` with the reads of `p`.

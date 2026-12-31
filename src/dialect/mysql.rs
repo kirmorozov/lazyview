@@ -132,7 +132,8 @@ pub(crate) fn normalize_row<'a>(
 /// A row read with the family's source SELECT in the form of [`normalize_row`]: that SELECT carries
 /// one `UNIX_TIMESTAMP` column per TIMESTAMP column, in front, so when `read_epochs` says the read
 /// included them and the row is the length such a read gives (`n_cols` + `n_epoch`), the epochs take
-/// the TIMESTAMP positions they were read for.
+/// the TIMESTAMP positions they were read for. In place, O(`n_cols` + `n_epoch`) per row and no
+/// allocation: the row is the build's per-row read (`mv::FillRows::chunk`).
 pub(crate) fn normalize_source_row(
     epoch: impl Iterator<Item = usize>,
     n_epoch: usize,
@@ -141,10 +142,13 @@ pub(crate) fn normalize_source_row(
     mut row: Vec<Value>,
 ) -> Vec<Value> {
     if read_epochs && row.len() == n_cols + n_epoch {
-        let epochs: Vec<Value> = row.drain(..n_epoch).collect();
-        for (p, e) in epoch.zip(epochs) {
-            row[p] = e;
+        // [e0 … ek, c0 … cn] -> [c0 … cn, e0 … ek]; epoch k then swaps into its column, and the
+        // values it replaced, now behind the columns, go with the truncate.
+        row.rotate_left(n_epoch);
+        for (k, p) in epoch.take(n_epoch).enumerate() {
+            row.swap(p, n_cols + k);
         }
+        row.truncate(n_cols);
     }
     row
 }
