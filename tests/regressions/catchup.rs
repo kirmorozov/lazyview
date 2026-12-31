@@ -1154,6 +1154,10 @@ fn reg_one_lag_retry_per_target_at_a_time() {
             return Ok(());
         }
         // 2. Both gates hold instead: each target's next retry waits at its gate.
+        // The process list can also show a flush write, not the lag retry we need to hold. Mark
+        // the log before locking the gates and require a fresh claim line: `lag_due` has already
+        // taken that retry's unit snapshot when the line is written, so step 3 cannot join it.
+        let retry_mark = std::fs::metadata(&log)?.len();
         exec_all(
             &mut g1,
             &[
@@ -1171,8 +1175,17 @@ fn reg_one_lag_retry_per_target_at_a_time() {
         )
         .await?;
         let (t1r, t2r) = (&t1, &t2);
-        wait_until("a retry held at each gate", t_ready(), || async move {
-            Ok(at_gate(t1r, "r_lag_units").await? >= 1 && at_gate(t2r, "r_lag_hold").await? >= 1)
+        wait_until("a retry claimed and held at each gate", t_ready(), || {
+            let t1_claimed =
+                logged("r_lag_units", "t1", "lag refresh claimed", retry_mark) > 0;
+            let t2_claimed =
+                logged("r_lag_hold", "t2", "lag refresh claimed", retry_mark) > 0;
+            async move {
+                Ok(t1_claimed
+                    && t2_claimed
+                    && at_gate(t1r, "r_lag_units").await? >= 1
+                    && at_gate(t2r, "r_lag_hold").await? >= 1)
+            }
         })
         .await?;
         // 3. While `t1`'s retry is held, one more unit is owed to it (the source's table has it).
