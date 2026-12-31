@@ -4428,11 +4428,14 @@ mod tests {
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
-        assert_eq!(pg.matches("::text").count(), 3, "{pg}");
+        assert_eq!(pg.to_ascii_lowercase().matches("::text").count(), 3, "{pg}");
         for label in ["\"id\"", "\"Double X2\"", "\"Ünïcode\""] {
             assert!(pg.contains(&format!("AS {label}")), "{pg}");
         }
-        assert!(pg.contains("DISTINCT"), "{pg}");
+        assert!(
+            pg.contains("GROUP BY"),
+            "the DISTINCT plan's normalized grouping survives the outer rewrite: {pg}"
+        );
         assert!(
             pg.contains("g + 1") || pg.contains("g+1"),
             "the inner expression survives the outer rewrite: {pg}"
@@ -4466,7 +4469,7 @@ mod tests {
         for name in ["UNIX_TIMESTAMP", "_lv_ts", "__lv_ep_"] {
             assert!(!pg.contains(name), "{name} in {pg}");
         }
-        assert_eq!(pg.matches("::text").count(), 3, "{pg}");
+        assert_eq!(pg.to_ascii_lowercase().matches("::text").count(), 3, "{pg}");
     }
 
     /// The outer read is the only rewritten projection: the full query, including its clauses and
@@ -4486,7 +4489,7 @@ mod tests {
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
-        assert_eq!(pg.matches("::text").count(), 2, "{pg}");
+        assert_eq!(pg.to_ascii_lowercase().matches("::text").count(), 2, "{pg}");
         let from = pg.find("FROM (").expect("the derived inner query");
         assert!(pg[from..].contains("WHERE"), "{pg}");
         assert!(pg[from..].contains("ORDER BY"), "{pg}");
