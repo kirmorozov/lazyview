@@ -192,7 +192,10 @@ impl Engine {
     /// calls; Rt stored routines; R_o retired generations of a slot; W catalog columns of a table;
     /// Cc cascades of a plan; K_c key and FK columns of a cascade; M_c stored columns of its map
     /// (at most the child's W); D dependency entries of a generated column; Lay layouts of the
-    /// server (1 to 3). One line per callee; each file:line is checked against this head:
+    /// server (1 to 3). Also (guard R3, round 7): V = `VIRTUAL_BUDGET` = 256 references; Lg the text
+    /// bytes of one generation expression; E its AST nodes; Fd the function nesting depth of an
+    /// expression (Fd <= E); E_exp the AST nodes of one expanded expression. One line per callee;
+    /// each file:line is checked against this head:
     /// `parse_definition_in` (plan.rs:273; analyze/parse.rs:180): O(L_def) to tokenize, then the
     /// SELECT text and each select item are re-parsed from their own tokens (together at most
     /// L_def); the AST is O(A). No SQL.
@@ -206,18 +209,20 @@ impl Engine {
     /// Total O(B*(S+T)).
     /// View-base queue (plan.rs:354-366): each loaded base pushes its view bases once, so the pops
     /// are O(B + E_v); a pop of a table not yet loaded is one `table_info`; depth cap 16.
-    /// `function_calls` (plan.rs:378; analyze/parse.rs:544): one O(A) walk; per call node one
-    /// BTreeSet insert (O(log C)) and two name Strings; the result Vec holds at most C entries.
-    /// Total O(A + F*log C).
+    /// `function_calls` (plan.rs:378; analyze/parse.rs:544): one O(A) walk; per call node a `parts`
+    /// Vec, one String per name part, and one cloned String for the BTreeSet insert (O(log C)): 3-4
+    /// allocations per call node. The result Vec holds at most C entries. Total O(A + F*log C) time.
     /// `routines` (plan.rs:391-411; source_session.rs:286): MySQL family with C > 0 only: one
     /// information_schema.ROUTINES query returns the server's Rt function rows, folded into a set
     /// (lowercase Strings per row, O(Rt) expected). PostgreSQL and C = 0 make no query.
     /// Call lookups (plan.rs:413-435): O(C) set lookups; at most two lowercase Strings per call.
-    /// Dependency walk (plan.rs:437-474): per unique popped name (at most Z; `seen`), a scan of all
-    /// S slots with `slot_uses` (startup.rs:2161: O(1 + R_o) name compares per slot), and each
-    /// matching slot pushes the tables of its live and next plans (at most 2P). Total
-    /// O(Z*S*(1+R)) compares; `stack` holds at most 2*P*S*(3+R) pushes, so it can exceed Z+P.
-    /// No SQL.
+    /// Dependency walk (plan.rs:437-474): a name is borrowed and marked seen when it is pushed, so
+    /// it is pushed and popped once: at most P + Z pops, and the stack holds at most P + Z names.
+    /// Per pop, a scan of all S slots with `slot_uses` (startup.rs:2161: O(1 + R_o) compares per
+    /// slot, R_o the slot's retired generations); per matching slot, its live and next plans'
+    /// tables: at most 2P schema compares and 2P `seen` probes. Total O(Z*S*(1+R_o) + Z*S*P)
+    /// compares and probes; allocations O(1) amortized (the Vec and the set grow to P + Z entries);
+    /// no name is cloned. No SQL.
     /// Cascade-parent queue (plan.rs:475-496): each loaded table pushes its cascade edges once, so
     /// the pops are O(B + E_c); depth cap 8; one `table_info` per pop not yet loaded.
     /// `infos.clone` (plan.rs:497): O(B) Arc refcounts and TableRef keys.
@@ -249,14 +254,24 @@ impl Engine {
     /// Per alias (accumulate.rs:2471-2500): `lineage_of` (accumulate.rs:2472; analyze/plan.rs:554-556)
     /// is O(L); the stored-column scan of `image_cols` (accumulate.rs:2473), or of `direct_unit` or
     /// `image_cols` (accumulate.rs:2484-2489), is O(W); `partial_of` (analyze/plan.rs:619-622) is O(1).
-    /// Per stored target, `Derivation::of` (accumulate.rs:2490; analyze/follow.rs:405-454) parses and
-    /// expands its generation expression (`virtual_expansion`, analyze/columns.rs:382-517; nested
-    /// VIRTUAL expansion capped at `VIRTUAL_BUDGET` = 256 references, columns.rs:377), then runs
-    /// `derive_cols` (analyze/follow.rs:376) over the table's W columns with D dependency probes:
-    /// O(W*D). It allocates its item, identifier and parameter Vecs and one template; no query.
+    /// Per stored target, `Derivation::of` (accumulate.rs:2490; analyze/follow.rs:405-454):
+    /// (a) `virtual_expansion` (analyze/columns.rs:382) of the target's expression, budget V =
+    /// `VIRTUAL_BUDGET` = 256 references (a base column one, a nested VIRTUAL reference one plus its
+    /// own references). The sizing walk parses and folds each distinct column it enters once
+    /// (O(Lg + E) per column; at most V + 1 columns, each reached through a counted reference) and
+    /// visits its nodes up to the first reference past V (the test `virtual_sizing_stops_at_the_budget`
+    /// counts the visits); each identifier costs one String and one O(W) `col_index` probe. The
+    /// expansion makes at most V nested calls (`nested_left`), each parsing and folding its own
+    /// expression (O(Lg + E)), `value_kind` (O(E*Fd): one Expr clone per function argument, Fd the
+    /// function nesting depth), and one visit and one clone of the nested expansion per place of
+    /// the conversion (a fixed count per type). Expansion work O((V + 1) * (Lg + E*Fd) + E_exp),
+    /// E_exp the nodes of the expanded expression.
+    /// (b) `derive_cols` (analyze/follow.rs:376) over the table's W columns with D dependency probes:
+    /// O(W*D). (c) The statement: its query is cloned and printed once (`Statement::template`,
+    /// dialect/text.rs:169), O(E_exp + W) time and allocations; no query.
     /// Cascades (accumulate.rs:2501-2534): one `find` over `parent_cols`, then `Derivation::of` per
     /// stored parent column of a unit taken from the parent. Total O(Al*L + sum of W +
-    /// N_s*(W*D + expansion)), N_s = stored target columns.
+    /// N_s*(W*D + V*(Lg + E*Fd) + E_exp)), N_s = stored target columns.
     /// Cascade reasons (plan.rs:499-513) and `mapped` (plan.rs:515-520): O(P log P) sort and dedup
     /// (plan.rs:513-514); at most P Strings each. `mapped` is built even when no log line follows.
     /// Early exits (parse, schema, target, self-name, catalog, `WaitingFor`, reserved or stored
@@ -434,41 +449,43 @@ impl Engine {
                 }
             }
         }
-        // Dependency cycles through other lazyview tables.
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut stack: Vec<String> = tables
-            .iter()
-            .filter(|t| t.0 == self.schema)
-            .map(|t| t.1.clone())
-            .collect();
-        while let Some(n) = stack.pop() {
-            if !seen.insert(n.clone()) {
-                continue;
+        // Dependency cycles through other lazyview tables. The names are borrowed from `tables` and
+        // the slot plans (both outlive the walk), and a name is marked seen when it is pushed, so it
+        // enters the stack once: no name is cloned, and the stack holds at most P + Z names (see the
+        // cost note above). The walk runs in its own scope, so no borrow reaches the later `&mut self`.
+        {
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut stack: Vec<&str> = Vec::new();
+            for t in tables.iter().filter(|t| t.0 == self.schema) {
+                if seen.insert(t.1.as_str()) {
+                    stack.push(t.1.as_str());
+                }
             }
-            if n == parsed.name {
-                bail!(
-                    "cyclic view dependency: `{}` (indirectly) reads itself",
-                    parsed.name
-                );
-            }
-            for o in self
-                .slots
-                .iter()
-                .filter(|o| Some(o.def_id) != own_def && Self::slot_uses(o, &n))
-            {
-                for p in [
-                    o.live.as_ref().map(|l| &l.plan),
-                    o.next.as_ref().map(|x| &x.plan),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    stack.extend(
-                        p.tables
-                            .iter()
-                            .filter(|t| t.0 == self.schema)
-                            .map(|t| t.1.clone()),
+            while let Some(n) = stack.pop() {
+                if n == parsed.name.as_str() {
+                    bail!(
+                        "cyclic view dependency: `{}` (indirectly) reads itself",
+                        parsed.name
                     );
+                }
+                for o in self
+                    .slots
+                    .iter()
+                    .filter(|o| Some(o.def_id) != own_def && Self::slot_uses(o, n))
+                {
+                    for p in [
+                        o.live.as_ref().map(|l| &l.plan),
+                        o.next.as_ref().map(|x| &x.plan),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        for t in p.tables.iter().filter(|t| t.0 == self.schema) {
+                            if seen.insert(t.1.as_str()) {
+                                stack.push(t.1.as_str());
+                            }
+                        }
+                    }
                 }
             }
         }

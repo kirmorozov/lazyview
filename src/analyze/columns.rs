@@ -373,8 +373,26 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
     })
 }
 
-/// Most base-column references the inlined form of one VIRTUAL column may have.
+/// Most references the inlined form of one VIRTUAL column may have, counted as
+/// [`virtual_expansion`] replaces them: a base column is one reference, and a nested VIRTUAL
+/// column is one reference plus the references of its own inlined form (one `expand` call each,
+/// so the budget also bounds the nested expansions).
 const VIRTUAL_BUDGET: usize = 256;
+
+/// Expression nodes the sizing walk visited on this thread. Tests count them: the walk stops at
+/// the budget, so a huge expression is refused after about `VIRTUAL_BUDGET` references.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SIZE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The refusal of a VIRTUAL column whose inlined form has more than `VIRTUAL_BUDGET` references.
+fn over_budget(t: &TableInfo, c: usize) -> String {
+    format!(
+        "VIRTUAL generated column `{}`.`{}` expands to more than {VIRTUAL_BUDGET} references (budget {VIRTUAL_BUDGET}): its nested VIRTUAL columns are copied per reference",
+        t.name, t.columns[c].name
+    )
+}
 
 /// What a reference to VIRTUAL column `c` of `t` (named `alias` in the query) stands for: its
 /// generation expression over the alias's columns, nested VIRTUAL columns expanded the same
@@ -385,8 +403,12 @@ pub(crate) fn virtual_expansion(
     c: usize,
     family: Family,
 ) -> std::result::Result<Expr, String> {
-    // Nested VIRTUAL columns are copied per reference (fan-out^depth, F4): the size is measured
-    // first, memoized per column, so an expansion past the budget is refused before it is built.
+    // Nested VIRTUAL columns are copied per reference (fan-out^depth, F4): the references are
+    // counted first, memoized per column, and the count stops at the first reference past the
+    // budget (or at an unreadable nested column), so a huge expression is refused after about
+    // VIRTUAL_BUDGET visits, not after its whole text. Cost of one call: each distinct column the
+    // walk enters is parsed and folded once (O(L + E) of its text and nodes), and its visit covers
+    // the nodes up to the stop; ident_name allocates one String per identifier.
     fn size(
         t: &TableInfo,
         c: usize,
@@ -409,20 +431,27 @@ pub(crate) fn virtual_expansion(
                     &e,
                     family,
                     |x: &Expr| {
+                        #[cfg(test)]
+                        SIZE_VISITS.with(|v| v.set(v.get() + 1));
                         let name = match x {
                             Expr::Identifier(i) => Some(ident_name(i)),
                             Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
                             _ => None,
                         };
                         if let Some(i) = name.and_then(|n| t.col_index(&n)) {
+                            n += 1;
                             let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                            match nested.then(|| size(t, i, family, memo, depth + 1)) {
-                                Some(Some(k)) => n = n.saturating_add(k),
-                                Some(None) => ok = false,
-                                None => n = n.saturating_add(1),
+                            if nested {
+                                match size(t, i, family, memo, depth + 1) {
+                                    Some(k) => n = n.saturating_add(k),
+                                    None => ok = false,
+                                }
+                            }
+                            if !ok || n > VIRTUAL_BUDGET {
+                                return ControlFlow::Break(());
                             }
                         }
-                        ControlFlow::<()>::Continue(())
+                        ControlFlow::Continue(())
                     },
                 );
                 ok.then_some(n)
@@ -433,18 +462,18 @@ pub(crate) fn virtual_expansion(
     }
     if let Some(n) = size(t, c, family, &mut HashMap::new(), 0) {
         if n > VIRTUAL_BUDGET {
-            return Err(format!(
-                "VIRTUAL generated column `{}`.`{}` expands to {n} base-column references (budget {VIRTUAL_BUDGET}): its nested VIRTUAL columns are copied per reference",
-                t.name, t.columns[c].name
-            ));
+            return Err(over_budget(t, c));
         }
     }
+    // The nested expansions `expand` makes, counted against the same budget: a call the sizing walk
+    // did not measure (an unreadable nested column) cannot expand more than VIRTUAL_BUDGET forms.
     fn expand(
         alias: &str,
         t: &TableInfo,
         c: usize,
         family: Family,
         depth: usize,
+        nested_left: &mut usize,
     ) -> std::result::Result<Expr, String> {
         let col = &t.columns[c];
         let g = col.generated.as_ref().expect("generated column");
@@ -479,7 +508,12 @@ pub(crate) fn virtual_expansion(
                 if let Some(i) = name.and_then(|n| t.col_index(&n)) {
                     let nested_virtual = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
                     *x = if nested_virtual {
-                        match expand(alias, t, i, family, depth + 1) {
+                        let Some(left) = nested_left.checked_sub(1) else {
+                            failed.get_or_insert(over_budget(t, c));
+                            return ControlFlow::Break(());
+                        };
+                        *nested_left = left;
+                        match expand(alias, t, i, family, depth + 1, nested_left) {
                             Ok(v) => v,
                             Err(r) => {
                                 failed.get_or_insert(r);
@@ -513,7 +547,8 @@ pub(crate) fn virtual_expansion(
         );
         Ok(Expr::Nested(Box::new(converted)))
     }
-    expand(alias, t, c, family, 0)
+    let mut nested_left = VIRTUAL_BUDGET;
+    expand(alias, t, c, family, 0, &mut nested_left)
 }
 
 /// Replaces every reference to a VIRTUAL generated column in the SELECT (and in the top-N

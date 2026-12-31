@@ -196,7 +196,7 @@ const VIRTUAL_INT_DDL: &[&str] = &[
     "CREATE TABLE vd (id INT NOT NULL PRIMARY KEY, dbl DOUBLE NULL,
      gr INT AS (ROUND(dbl, 1)) VIRTUAL, gn BIGINT AS (-dbl) VIRTUAL, gm INT AS (dbl * 2) VIRTUAL)",
     "INSERT INTO vd (id, dbl) VALUES (1, 2.5), (2, -3.5), (3, NULL)",
-    // 8-way fan-out per level: h2 inlines 64 base-column references, h6 262144.
+    // 8-way fan-out per level: h2 inlines 136 references (64 base columns, 72 nested), h6 is refused.
     "CREATE TABLE vg (id INT NOT NULL PRIMARY KEY, a BIGINT NULL, h0 BIGINT AS (a) VIRTUAL,
      h1 BIGINT AS (GREATEST(h0, h0, h0, h0, h0, h0, h0, h0)) VIRTUAL,
      h2 BIGINT AS (GREATEST(h1, h1, h1, h1, h1, h1, h1, h1)) VIRTUAL,
@@ -228,7 +228,7 @@ fn virtual_int_cases() -> Vec<Case> {
         case(
             "vg_h6",
             "full",
-            "VIRTUAL generated column `vg`.`h6` expands to 262144 base-column references (budget 256): its nested VIRTUAL columns are copied per reference",
+            "VIRTUAL generated column `vg`.`h6` expands to more than 256 references (budget 256): its nested VIRTUAL columns are copied per reference",
             "SELECT id, h6 FROM vg",
         ),
     ]
