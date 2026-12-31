@@ -48,7 +48,8 @@ fn column_value_kind(c: &crate::catalog::Column) -> ValueKind {
     }
 }
 
-/// The kind of value of a generation expression over the columns of `t` (named unqualified).
+/// The kind of value of a generation expression over the columns of `t` (named unqualified). One
+/// `TableInfo::col_index` (a scan of C columns, catalog.rs) per identifier: see [`virtual_expansion`].
 fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
     use ValueKind::*;
     let numeric = |k: ValueKind| match k {
@@ -409,14 +410,19 @@ pub(crate) fn virtual_expansion(
     // Nested VIRTUAL columns are copied per reference (fan-out^depth, F4): the references are
     // counted first, memoized per column, and the count stops at the first reference past the
     // budget (or at an unreadable nested column), so a huge expression is refused after about
-    // VIRTUAL_BUDGET visits, not after its whole text. Cost of one call: each distinct column the
-    // walk enters is parsed and folded once (O(L + E) of its text and nodes). That walk,
-    // visit_expressions_with_argument_kinds, makes O(E) node visits up to the stop, one expected
-    // O(1) keyword-set hash op per node (ast.rs:558), and one insert per time-unit keyword argument
-    // (ast.rs:498-519; K <= E) into one set per walk that grows with K. Allocations: function_name
-    // makes two Strings per function node, ident_name one per identifier the callback sees and one
-    // per unquoted time-unit-slot identifier; the FUNCTION_ARGUMENT_KINDS and TIME_UNITS scans are
-    // constant-size.
+    // VIRTUAL_BUDGET visits, not after its whole text. Cost of one call, plan time only (nothing
+    // here runs per row): each distinct column the walk enters is parsed and folded once (O(L + E)
+    // of its text and nodes). That walk, visit_expressions_with_argument_kinds, makes O(E) node
+    // visits up to the stop, one expected O(1) keyword-set hash op per node (ast.rs:558), and one
+    // insert per time-unit keyword argument (ast.rs:498-519; K <= E) into one set per walk that
+    // grows with K. Each identifier the callback sees costs one `TableInfo::col_index`
+    // (catalog.rs, a linear scan of the table's C columns), so the sizing walk is O(L + E + I*C)
+    // with I <= E the identifier nodes and C at most the server's column limit (MySQL 4096,
+    // PostgreSQL 1600). The kind walk (`value_kind`, one `col_index` per identifier) and `expand`
+    // (at most VIRTUAL_BUDGET + 1 calls, each over its column's text, one `col_index` per
+    // identifier) make the same lookups. Allocations: function_name makes two Strings per function
+    // node, ident_name one per identifier the callback sees and one per unquoted time-unit-slot
+    // identifier; the FUNCTION_ARGUMENT_KINDS and TIME_UNITS scans are constant-size.
     fn size(
         t: &TableInfo,
         c: usize,
@@ -446,6 +452,8 @@ pub(crate) fn virtual_expansion(
                             Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
                             _ => None,
                         };
+                        // One catalog lookup per identifier: a scan of the table's C columns
+                        // (TableInfo::col_index, catalog.rs), counted in COLUMN_PROBES by tests.
                         if let Some(i) = name.and_then(|n| t.col_index(&n)) {
                             n += 1;
                             let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);

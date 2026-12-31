@@ -339,6 +339,13 @@ pub struct ForeignKey {
     pub on_update: FkAction,
 }
 
+// Column entries `TableInfo::col_index` compared on this thread. The plan-time sizing of a VIRTUAL
+// column counts them next to its expression nodes (tests only): its catalog walk is part of its cost.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COLUMN_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl TableInfo {
     /// Every key that identifies a row: the primary key first, then the unique keys.
     pub fn keys(&self) -> impl Iterator<Item = &[usize]> + '_ {
@@ -358,10 +365,18 @@ impl TableInfo {
             .map(Vec::as_slice)
     }
 
+    /// The ordinal of the column named `name`, ASCII case-insensitively. A linear scan: O(C) per
+    /// call, C the table's column count (at most the server's limit: MySQL 4096, PostgreSQL 1600).
+    /// `virtual_expansion` (analyze/columns.rs, plan time) makes one call per identifier it visits,
+    /// so its walk costs O(identifiers x C). No name index is kept:
+    /// `columns` is a public field that tests and helpers rewrite after construction, and a second
+    /// copy would have to be built and kept in step at each of the tree's struct literals.
     pub fn col_index(&self, name: &str) -> Option<usize> {
-        self.columns
-            .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(name))
+        self.columns.iter().position(|c| {
+            #[cfg(test)]
+            COLUMN_PROBES.with(|v| v.set(v.get() + 1));
+            c.name.eq_ignore_ascii_case(name)
+        })
     }
 }
 
