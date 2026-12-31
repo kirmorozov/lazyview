@@ -7,6 +7,12 @@
 //! keyless U the statements are "insert the new copies, then delete the old ones" (#399), so D
 //! can read a row of U twice: once in its old form and once in its new one.
 //!
+//! Only views on the viewplan executor overlap this way. A view on the dedup core is refreshed by
+//! the core's jobs, one job at a time after the live round (`flush_dedup`), so two core views of
+//! one flush never overlap. Both views here therefore read `statuses` through a hop (a join on a
+//! column that is not the view's unit), which the core refuses (`Dedup::core_refusal`): U and D
+//! stay on the viewplan executor and are refreshed in the same live round.
+//!
 //! The overlap is placed, not raced. Two trigger gates on U's table hold its writes: gate 1 the
 //! first window's insert (so that the second window's source changes are committed and read
 //! together, in one later flush), gate 2 the second window's last statement. A table lock on
@@ -17,15 +23,20 @@
 use super::*;
 
 /// The payments of order 10 (customer 1): payment 100 is the row the second window rewrites.
+/// `statuses` is the hop table both views join on a column that is not their unit.
 const PAYMENTS: &[&str] = &[
     "CREATE TABLE payments (id INT PRIMARY KEY, order_id INT NOT NULL, \
      amount DECIMAL(10,2) NOT NULL)",
     "INSERT INTO payments VALUES (100, 10, 5.00), (101, 10, 7.50), (102, 12, 9.00)",
+    "CREATE TABLE statuses (code VARCHAR(10) PRIMARY KEY, label VARCHAR(30) NOT NULL)",
+    "INSERT INTO statuses VALUES ('new', 'open'), ('paid', 'closed')",
 ];
 
-/// D: a grouped SUM over U, joined to `customers` (the workload's `v_tier_revenue` shape).
+/// D: a grouped SUM over U, joined to `customers` (the workload's `v_tier_revenue` shape), and to
+/// `statuses` through U's `status`: a hop, so D stays on the viewplan executor.
 const DOWN: &str = "SELECT c.id, MAX(c.note) AS note, SUM(u.amount) AS total \
-                    FROM r_chain_up u JOIN customers c ON c.id = u.customer_id GROUP BY c.id";
+                    FROM r_chain_up u JOIN customers c ON c.id = u.customer_id \
+                    JOIN statuses s ON s.code = u.status GROUP BY c.id";
 
 /// Customer 1's totals in the source's committed states: before (5.00 + 7.50), after window 1
 /// (6.00 + 7.50) and after window 2 (8.00 + 7.50).
@@ -53,10 +64,11 @@ struct Shape {
 
 /// U without row identity: a unit (`o.id`) with the rows of an alias it does not identify, so a
 /// changed unit is written as a multiset (#399): new copies inserted, then old copies deleted.
+/// `statuses` joins on `o.status`, not the unit: a hop.
 const KEYLESS: Shape = Shape {
     tag: "reg_chain_keyless",
-    up: "SELECT o.id AS order_id, o.customer_id, p.id AS pay_id, p.amount FROM orders o \
-         LEFT JOIN payments p ON p.order_id = o.id",
+    up: "SELECT o.id AS order_id, o.customer_id, o.status, p.id AS pay_id, p.amount FROM orders o \
+         JOIN statuses s ON s.code = o.status LEFT JOIN payments p ON p.order_id = o.id",
     held: "BEFORE DELETE",
     held_verb: "DELETE",
     window2: &[
@@ -65,10 +77,11 @@ const KEYLESS: Shape = Shape {
     ],
 };
 
-/// U with a row key (`p.id`): the changed row is upserted in place, one statement.
+/// U with a row key (`p.id`): the changed row is upserted in place, one statement. `orders`
+/// reaches the unit through `p.order_id`: a hop.
 const KEYED: Shape = Shape {
     tag: "reg_chain_keyed",
-    up: "SELECT p.id AS pay_id, p.order_id, o.customer_id, p.amount FROM payments p \
+    up: "SELECT p.id AS pay_id, p.order_id, o.customer_id, o.status, p.amount FROM payments p \
          JOIN orders o ON o.id = p.order_id",
     held: "BEFORE UPDATE",
     held_verb: "INSERT",
@@ -95,6 +108,47 @@ async fn sessions(db: &Db, filter: &str) -> Result<usize> {
     let n = session_ids(&mut p, filter).await?.len();
     p.disconnect().await.ok();
     Ok(n)
+}
+
+/// The sessions working in `db`, one line each: id, command, seconds, state and the head of the
+/// statement.
+async fn session_dump(db: &Db) -> String {
+    let q = format!(
+        "SELECT ID, COMMAND, TIME, STATE, LEFT(INFO, 240) FROM information_schema.PROCESSLIST \
+         WHERE (DB = '{0}' OR INFO LIKE '%{0}%') AND ID <> CONNECTION_ID() ORDER BY ID",
+        db.name
+    );
+    let read = async {
+        let mut p = db.conn().await?;
+        let r = common::rows(&mut p, &q).await;
+        p.disconnect().await.ok();
+        r
+    };
+    match read.await {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .map(|v| v.clone().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n  "),
+        Err(e) => format!("(process list unreadable: {e:#})"),
+    }
+}
+
+/// Passes a premise wait's result on; when it failed, the sessions working in `db` are logged
+/// first, so a premise that never came true says what the engine was doing instead.
+async fn with_sessions(ctx: &Ctx, db: &Db, r: Result<()>) -> Result<()> {
+    if r.is_err() {
+        ctx.log(format!(
+            "sessions when the wait ended:\n  {}",
+            session_dump(db).await
+        ));
+    }
+    r
 }
 
 async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
@@ -205,11 +259,12 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
     .await?;
     exec(&mut c, WINDOW1).await?;
     let f1 = at_gate(&g1, "INSERT");
-    wait_until("U's window-1 write held at gate 1", t_ready(), || {
+    let r = wait_until("U's window-1 write held at gate 1", t_ready(), || {
         let (db, f) = (&db, f1.as_str());
         async move { Ok(sessions(db, f).await? > 0) }
     })
-    .await?;
+    .await;
+    with_sessions(&ctx, &db, r).await?;
 
     // 2. Window 2 is committed meanwhile, then D's read is held by the lock on `customers` and
     // U's last statement by gate 2. Releasing gate 1 ends the held flush; the next one reads
@@ -233,7 +288,7 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
     // 3. The overlap: U's window-2 write stands before its last statement while D's read of the
     // same flush waits for `customers`.
     let f2 = at_gate(&g2, s.held_verb);
-    wait_until(
+    let r = wait_until(
         "U's window-2 write held at gate 2 while D's read waits for its table lock",
         t_ready(),
         || {
@@ -241,11 +296,12 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
             async move { Ok(sessions(db, f2).await? > 0 && sessions(db, fd).await? > 0) }
         },
     )
-    .await?;
+    .await;
+    with_sessions(&ctx, &db, r).await?;
     // 4. D reads U now, and writes what it read.
     exec(&mut lock, "UNLOCK TABLES").await?;
     let seen_q = format!("SELECT COUNT(*) FROM {seen} WHERE id = 1");
-    wait_until(
+    let r = wait_until(
         "D's write of what it read while U was held",
         t_ready(),
         || {
@@ -261,7 +317,8 @@ async fn chain_window(ctx: std::sync::Arc<Ctx>, s: &Shape) -> Result<()> {
             }
         },
     )
-    .await?;
+    .await;
+    with_sessions(&ctx, &db, r).await?;
     exec(&mut h2, "COMMIT").await?;
     verify(&ctx, &mut eng, &db, &specs, "after both windows").await?;
 
