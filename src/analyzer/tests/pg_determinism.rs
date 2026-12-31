@@ -46,7 +46,15 @@ fn full(sql: &str) -> bool {
 fn reason(sql: &str, family: Family) -> Option<String> {
     let mut def = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
     def.family = family;
-    determinism_reason(&def, "db", &catalog())
+    determinism_reason(&def, "db", &catalog()).unwrap()
+}
+
+fn definition_error(sql: &str, family: Family) -> String {
+    let mut def = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+    def.family = family;
+    plan_for(&def, "db", &catalog(), family)
+        .unwrap_err()
+        .to_string()
 }
 
 const STABLE: &str =
@@ -201,20 +209,18 @@ fn string_agg_result_is_decided_per_overload() {
         ),
         None
     );
-    let bytea = reason("SELECT string_agg(raw, raw) FROM sample", Family::Postgres);
-    assert!(
-        bytea
-            .as_deref()
-            .is_some_and(|r| r.contains("string_agg(bytea, bytea) is refused by name")),
-        "{bytea:?}"
+    // Bytea is the same deterministic aggregate as text: it keeps the incremental plan.
+    assert_eq!(
+        reason("SELECT string_agg(raw, raw) FROM sample", Family::Postgres),
+        None
     );
-    let unknown = reason("SELECT string_agg(id, id) FROM sample", Family::Postgres);
+    assert!(!full("SELECT string_agg(raw, raw) FROM sample"));
+    let unknown = definition_error("SELECT string_agg(id, id) FROM sample", Family::Postgres);
     assert!(
-        unknown
-            .as_deref()
-            .is_some_and(|r| r.starts_with("unknown function STRING_AGG")),
+        unknown.starts_with("unsupported definition:"),
         "{unknown:?}"
     );
+    assert!(!unknown.contains("determin"), "{unknown:?}");
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! live server. The plans use `parse_definition_in(Family::Postgres, ..)` and the product catalog
 //! loader, then `Layout::source_sql_family`; no SQL text is scanned or translated into another
 //! family. The suite pins the rows, text result types and layout labels on pg17, pg18 and pg19,
-//! including the per-overload `string_agg` answer and its named bytea refusal.
+//! including both `string_agg` overloads and the incremental bytea plan.
 //!
 //! The session runs the GUCs `crate::target::postgres::session_setup` asks a PostgreSQL session
 //! for (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`, `extra_float_digits=1`) and
@@ -172,8 +172,9 @@ fn row_cells(r: &Row) -> Vec<Option<String>> {
 /// (every item carries the name the plan gives it). The count is the server's own column count, so
 /// an extra or a missing column is caught here.
 fn assert_rewritten(c: &Case, columns: usize) {
+    let read = c.read.to_ascii_lowercase();
     assert!(
-        c.read.matches("::text AS").count() >= columns,
+        read.matches("::text as").count() >= columns,
         "one text cast and layout label per column, in:\n  {}",
         c.read
     );
@@ -296,10 +297,9 @@ async fn seed(pg: &Client, table: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 /// A join view, the shape an incremental build read is made for: the plan's projection plus the
-/// hidden `_lv_u0` unit column and the join's lineage column. The analyzer names all of them itself
-/// (with backticks, the quoting of its renderer), and the read answers with this family's names and
-/// a `::text` on each; the row has the layout's own columns at the layout's own positions, because
-/// nothing was added in front of the list.
+/// join's lineage column. The `id` unit key is already projected, so no separate hidden unit
+/// column is needed. The analyzer names the items itself, and the read answers with this family's
+/// names and a `::text` on each; the row has the layout's own columns at the layout's own positions.
 #[tokio::test]
 async fn pgsrc_source_select_reads_a_join_plan_as_text() {
     const TEST: &str = "pgsrc_source_select_reads_a_join_plan_as_text";
@@ -318,15 +318,15 @@ async fn pgsrc_source_select_reads_a_join_plan_as_text() {
     .await;
     assert_eq!(
         names,
-        vec!["id", "name", "amount", "_lv_u0", "_lv_a1_pk0"],
+        vec!["id", "name", "amount", "_lv_a1_pk0"],
         "the labels the server gives the read's columns, in {}",
         c.read
     );
     assert_eq!(
         got,
         vec![
-            vec!["2", "widget", "10.00", "2", "2"],
-            vec!["3", "gadget", "1.50", "3", "3"],
+            vec!["2", "widget", "10.00", "2"],
+            vec!["3", "gadget", "1.50", "3"],
         ],
         "{}",
         c.shown()
@@ -346,14 +346,10 @@ async fn pgsrc_source_select_reads_an_aggregate_plan() {
     };
     let db = pg::new_pg_db(&servers[0], "srcselagg").await.unwrap();
     let (c, names, got) = read_of(TEST, &db, &[("entities", ENTITIES_DDL)], DEF).await;
-    assert_eq!(names, vec!["grp", "n", "_lv_u0"], "in {}", c.read);
+    assert_eq!(names, vec!["grp", "n"], "in {}", c.read);
     assert_eq!(
         got,
-        vec![
-            vec!["<NULL>", "1", "<NULL>"],
-            vec!["1", "2", "1"],
-            vec!["7", "1", "7"],
-        ],
+        vec![vec!["<NULL>", "1"], vec!["1", "2"], vec!["7", "1"],],
         "{}",
         c.shown()
     );
@@ -420,9 +416,9 @@ async fn pgsrc_source_select_reads_aliased_expressions_and_distinct() {
     assert_eq!(
         got,
         vec![
-            vec!["<NULL>", "<NULL>", "<NULL>", "<NULL>"],
-            vec!["1", "2", "2", "1"],
-            vec!["7", "8", "14", "7"],
+            vec!["<NULL>", "<NULL>", "<NULL>"],
+            vec!["1", "2", "2"],
+            vec!["7", "8", "14"],
         ],
         "{}",
         c.shown()
@@ -449,19 +445,14 @@ async fn pgsrc_source_select_reads_a_left_join_extension_as_null() {
         DEF,
     )
     .await;
-    assert_eq!(
-        names,
-        vec!["id", "name", "_lv_u0", "_lv_a1_pk0"],
-        "in {}",
-        c.read
-    );
+    assert_eq!(names, vec!["id", "name", "_lv_a1_pk0"], "in {}", c.read);
     assert_eq!(
         got,
         vec![
-            vec!["1", "<NULL>", "1", "<NULL>"],
-            vec!["2", "widget", "2", "2"],
-            vec!["3", "gadget", "3", "3"],
-            vec!["4", "<NULL>", "4", "<NULL>"],
+            vec!["1", "<NULL>", "<NULL>"],
+            vec!["2", "widget", "2"],
+            vec!["3", "gadget", "3"],
+            vec!["4", "<NULL>", "<NULL>"],
         ],
         "{}",
         c.shown()
@@ -503,18 +494,15 @@ async fn pgsrc_source_select_reads_every_type_as_its_server_text() {
             "j",
             "jb",
             "raw",
-            "key",
-            "_lv_u0"
+            "key"
         ],
-        "a quoted name keeps the case the server keeps, an unquoted one is folded, and the plan's \
-         hidden unit column is the last of them, in {}",
+        "a quoted name keeps the case the server keeps and an unquoted one is folded, in {}",
         c.read
     );
-    // The row of NULLs: every nullable column of `types` is NULL there. The key and the hidden unit
-    // column of the row are not: the view is incremental, so its unit column carries the row's key.
+    // The row of NULLs: every nullable column of `types` is NULL there except the projected id,
+    // which is also the visible unit key. There is no separate hidden unit column to add.
     let mut nulls: Vec<String> = names.iter().map(|_| "<NULL>".to_string()).collect();
     nulls[0] = "1".into();
-    nulls[names.len() - 1] = "1".into();
     let filled = vec![
         "2",
         "Mixed",
@@ -531,7 +519,6 @@ async fn pgsrc_source_select_reads_every_type_as_its_server_text() {
         r#"{"a": 2, "b": 1}"#,
         "\\x00ff01",
         "11111111-2222-3333-4444-555555555555",
-        "2",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -540,8 +527,9 @@ async fn pgsrc_source_select_reads_every_type_as_its_server_text() {
     pg::drop_dbs(std::slice::from_ref(&db)).await.unwrap();
 }
 
-/// The text aggregate runs through the product plan and build read. The bytea overload is a
-/// named planning refusal, while the server itself confirms that its result is bytea.
+/// Both aggregates run through the product plan and build read. The bytea overload stays on the
+/// same incremental single-row plan as the text overload; the server confirms its native result
+/// is bytea while the build read renders the text form used by the source codec.
 #[tokio::test]
 async fn pgsrc_source_select_string_agg_overloads() {
     const TEST: &str = "pgsrc_source_select_string_agg_overloads";
@@ -559,19 +547,29 @@ async fn pgsrc_source_select_string_agg_overloads() {
     let bytea_db = pg::new_pg_db(&servers[0], "srcselaggbytea").await.unwrap();
     let (pg, cat) = prepared_schema(TEST, &bytea_db, &[("types", TYPES_DDL)]).await;
     let bytea_def = "SELECT string_agg(raw, raw ORDER BY raw) AS bytes FROM types";
-    let d = parse_definition_in(
-        Family::Postgres,
-        &format!("CREATE VIEW lv_src_probe AS {bytea_def}"),
-    )
-    .unwrap();
-    let p = plan(&d, &bytea_db.schema, &cat).unwrap();
-    match p.mode {
-        Mode::Full(reason) => assert!(
-            reason.contains("string_agg(bytea, bytea) is refused by name"),
-            "{reason}"
-        ),
-        other => panic!("the bytea overload was not refused: {other:?}"),
-    }
+    let case = case_of(&cat, &bytea_db.schema, bytea_def).unwrap();
+    assert!(
+        matches!(case.plan.mode, Mode::Global),
+        "the bytea overload must stay incremental: {}",
+        case.shown()
+    );
+    let (names, got) = run_read(&pg, &case.read).await.unwrap();
+    assert_eq!(names, vec!["bytes"], "in {}", case.read);
+    let expected: Option<String> = pg
+        .query_one(
+            "SELECT string_agg(raw, raw ORDER BY raw)::text FROM types",
+            &[],
+        )
+        .await
+        .unwrap()
+        .try_get(0)
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![vec![expected.unwrap_or_else(|| "<NULL>".into())]],
+        "{}",
+        case.shown()
+    );
     let st = pg
         .prepare("SELECT string_agg(raw, raw ORDER BY raw) FROM types")
         .await
@@ -595,14 +593,14 @@ async fn pgsrc_source_select_labels_an_unnamed_item() {
     };
     let db = pg::new_pg_db(&servers[0], "srcsellabel").await.unwrap();
     let (c, names, got) = read_of(TEST, &db, &[("items", ITEMS_DDL)], DEF).await;
-    assert_eq!(names, vec!["id", "c1", "_lv_u0"], "in {}", c.read);
+    assert_eq!(names, vec!["id", "c1"], "in {}", c.read);
     assert_eq!(
         got,
         vec![
-            vec!["1", "<NULL>", "1"],
-            vec!["2", "20.00", "2"],
-            vec!["3", "3.00", "3"],
-            vec!["4", "<NULL>", "4"],
+            vec!["1", "<NULL>"],
+            vec!["2", "20.00"],
+            vec!["3", "3.00"],
+            vec!["4", "<NULL>"],
         ],
         "{}",
         c.shown()

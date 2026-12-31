@@ -663,7 +663,7 @@ fn plan_block_impl(
     // The flat scope types a PostgreSQL call's arguments (`pg_types`); MySQL's answers are by name.
     let types = (def.family == Family::Postgres).then_some(&scope as &dyn CallTypes);
     let (reason, has_agg, windows) =
-        scan_exprs_with_options(select, def.family, check_functions, types);
+        scan_exprs_with_options(select, def.family, check_functions, types)?;
     if let Some(r) = reason {
         return Ok(full(&r));
     }
@@ -671,6 +671,7 @@ fn plan_block_impl(
     // source change (RAND(), NOW(), …; also inside its subqueries) leaves nothing to trace.
     if let (Some(o), Some(_)) = (&order_by, &top_n) {
         let mut why = None;
+        let mut unsupported = None;
         let _ = visit_expressions(o, |e: &Expr| {
             // (Not a filter context: no exact NOT EXISTS form, and MariaDB re-uses a stale NOT
             // IN result when the refresh statement is re-executed, F5.)
@@ -690,6 +691,10 @@ fn plan_block_impl(
             }
             if check_functions {
                 if let Expr::Function(f) = e {
+                    if let Some(r) = string_agg_definition_error(f, def.family, types) {
+                        unsupported.get_or_insert(r);
+                        return ControlFlow::Break(());
+                    }
                     if let Some(r) = function_determinism_reason(f, def.family, true, types) {
                         why = Some(r);
                         return ControlFlow::Break(());
@@ -698,6 +703,9 @@ fn plan_block_impl(
             }
             ControlFlow::Continue(())
         });
+        if let Some(r) = unsupported {
+            bail!("unsupported definition: {r}");
+        }
         if let Some(r) = why {
             return Ok(full(&r));
         }

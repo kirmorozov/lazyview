@@ -716,21 +716,10 @@ pub(crate) fn function_determinism_reason(
     types: Option<&dyn CallTypes>,
 ) -> Option<String> {
     let n = function_name(f);
-    if family == Family::Postgres && n == "STRING_AGG" {
-        match types.and_then(|t| t.string_agg_result(f)) {
-            Some("text") => return None,
-            Some("bytea") => return Some(
-                "string_agg(bytea, bytea) is refused by name: its result type is bytea, not text"
-                    .into(),
-            ),
-            _ if types.is_some() => {
-                return Some(
-                    "unknown function STRING_AGG: no certain overload for these argument types"
-                        .into(),
-                )
-            }
-            _ => {}
-        }
+    if family == Family::Postgres && n == "STRING_AGG" && types.is_some() {
+        // Both server overloads are deterministic. An unresolved overload is an unsupported
+        // definition, reported by the definition scans rather than as a determinism refusal.
+        return None;
     }
     if f.over.is_some() || is_aggregate(family, &n) {
         return None;
@@ -764,6 +753,24 @@ pub(crate) fn function_determinism_reason(
     None
 }
 
+/// An unresolved PostgreSQL `string_agg` overload is not a determinism answer. It is an
+/// unsupported definition: the server has no certain overload for these argument types, and the
+/// planner must refuse the definition instead of choosing a maintenance mode for it.
+pub(crate) fn string_agg_definition_error(
+    f: &sqlparser::ast::Function,
+    family: Family,
+    types: Option<&dyn CallTypes>,
+) -> Option<String> {
+    if family != Family::Postgres
+        || function_name(f) != "STRING_AGG"
+        || types.is_none()
+        || types.and_then(|t| t.string_agg_result(f)).is_some()
+    {
+        return None;
+    }
+    Some("STRING_AGG has no certain overload for these argument types".into())
+}
+
 /// Scan function calls in one AST fragment of the statement as written.
 fn scan_functions(
     node: &impl Visit,
@@ -771,18 +778,24 @@ fn scan_functions(
     top_n_order: bool,
     types: Option<&dyn CallTypes>,
     reason: &mut Option<String>,
-) {
-    if reason.is_some() {
-        return;
-    }
+) -> Result<()> {
+    let mut unsupported = None;
     let _ = visit_expressions(node, |e: &Expr| {
         if let Expr::Function(f) = e {
+            if let Some(r) = string_agg_definition_error(f, family, types) {
+                unsupported.get_or_insert(r);
+                return ControlFlow::Break(());
+            }
             if let Some(r) = function_determinism_reason(f, family, top_n_order, types) {
                 reason.get_or_insert(r);
             }
         }
         ControlFlow::<()>::Continue(())
     });
+    if let Some(r) = unsupported {
+        bail!("unsupported definition: {r}");
+    }
+    Ok(())
 }
 
 /// Classify the functions in a parsed definition before any planner normalization.
@@ -804,23 +817,23 @@ pub(crate) fn determinism_reason(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let (query, family) = (&def.query, def.family);
     let types =
         (family == Family::Postgres).then(|| TypeMap::of(query, default_schema, def.names, tables));
     let types = types.as_ref().map(|t| t as &dyn CallTypes);
     let mut reason = None;
-    scan_functions(query.body.as_ref(), family, false, types, &mut reason);
+    scan_functions(query.body.as_ref(), family, false, types, &mut reason)?;
     if let Some(with) = &query.with {
-        scan_functions(with, family, false, types, &mut reason);
+        scan_functions(with, family, false, types, &mut reason)?;
     }
     let top_n = query.order_by.is_some() && query.limit_clause.is_some() && query.fetch.is_none();
     if top_n {
         if let Some(order_by) = &query.order_by {
-            scan_functions(order_by, family, true, types, &mut reason);
+            scan_functions(order_by, family, true, types, &mut reason)?;
         }
     }
-    reason
+    Ok(reason)
 }
 
 /// The block planner's scan. Normalized blocks have already been classified from the parsed
@@ -830,8 +843,9 @@ pub(crate) fn scan_exprs_with_options(
     family: Family,
     check_functions: bool,
     types: Option<&dyn CallTypes>,
-) -> (Option<String>, bool, Vec<Vec<Expr>>) {
+) -> Result<(Option<String>, bool, Vec<Vec<Expr>>)> {
     let mut reason = None;
+    let mut unsupported = None;
     let mut has_agg = false;
     let mut windows = Vec::new();
     let named = |name: &Ident| {
@@ -843,6 +857,9 @@ pub(crate) fn scan_exprs_with_options(
         })
     };
     let mut check = |e: &Expr| {
+        if unsupported.is_some() {
+            return ControlFlow::Break(());
+        }
         match e {
             Expr::Subquery(_)
             | Expr::Exists { .. }
@@ -856,6 +873,12 @@ pub(crate) fn scan_exprs_with_options(
                 reason.get_or_insert_with(|| "MATCH ... AGAINST".to_string());
             }
             Expr::Function(f) => {
+                if check_functions {
+                    if let Some(r) = string_agg_definition_error(f, family, types) {
+                        unsupported.get_or_insert(r);
+                        return ControlFlow::Break(());
+                    }
+                }
                 let n = function_name(f);
                 if let Some(over) = &f.over {
                     // A window inheriting a named one takes its PARTITION BY (none if unknown).
@@ -868,11 +891,6 @@ pub(crate) fn scan_exprs_with_options(
                     });
                 } else if is_aggregate(family, &n) {
                     has_agg = true;
-                    if check_functions && family == Family::Postgres && n == "STRING_AGG" {
-                        if let Some(r) = function_determinism_reason(f, family, false, types) {
-                            reason.get_or_insert(r);
-                        }
-                    }
                 } else if check_functions {
                     if let Some(r) = function_determinism_reason(f, family, false, types) {
                         reason.get_or_insert(r);
@@ -888,7 +906,10 @@ pub(crate) fn scan_exprs_with_options(
     let _ = visit_expressions(&select.having, &mut check);
     let _ = visit_expressions(&select.group_by, &mut check);
     let _ = visit_expressions(&select.from, &mut check);
-    (reason, has_agg, windows)
+    if let Some(r) = unsupported {
+        bail!("unsupported definition: {r}");
+    }
+    Ok((reason, has_agg, windows))
 }
 
 /// The group expressions that determine all the others: one is dropped when its columns follow
