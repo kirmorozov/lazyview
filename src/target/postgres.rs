@@ -2547,7 +2547,10 @@ impl PgConn {
                 let mut values = Vec::with_capacity(cells.len());
                 for (i, (cell, &p)) in cells.iter().zip(&layout.unit_pos).enumerate() {
                     let text = r.try_get::<_, Option<&str>>(i).with_context(|| {
-                        format!("reading column `{}` of `{schema}.{table}`", layout.cols[p].name)
+                        format!(
+                            "reading column `{}` of `{schema}.{table}`",
+                            layout.cols[p].name
+                        )
                     })?;
                     values.push(cell.value(text));
                 }
