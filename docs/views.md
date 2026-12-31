@@ -35,7 +35,7 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
   writes the column (the only statement it runs against the table is the read, [`load_definitions`](../src/meta.rs)), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
   and the other goes into error (the owner of a name is its smallest `id` — [`index_definitions`](../src/engine/indexes.rs)):
   ``name `x` already used by row #7: rename this view, or remove the other definition with DELETE
-  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`check_name`, [`src/engine/indexes.rs`](../src/engine/indexes.rs); the qualified table name is
+  FROM `lv_views`.`_lazyview` WHERE id = 7`` (`check_name`, [`src/engine/indexes.rs`](../src/engine/indexes.rs); the qualified table name is
   [`defs_table`](../src/meta.rs), so it names the definitions schema).
 * `name` ignores letter case. A view whose name differs from another row's only in case
   (`lz_case` next to `Lz_Case`) goes into error, keeping its own name:
@@ -139,7 +139,7 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   that, the flag form asks for nothing until the counter is bumped
   ([upgrading](upgrading.md#upgrading-from-v01-to-v02)).
 * With the definitions in a schema of their own, run the statement there
-  (`UPDATE shop_views._lazyview SET rebuild = rebuild + 1 WHERE id = …`, or connect with that
+  (`UPDATE lv_views._lazyview SET rebuild = rebuild + 1 WHERE id = …`, or connect with that
   schema): it is `LAZYVIEW_DEFINITIONS_DATABASE`
   ([definitions in a schema of their own](server-setup.md#definitions-in-a-schema-of-their-own)).
 
