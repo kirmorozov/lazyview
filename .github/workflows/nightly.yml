@@ -25,7 +25,7 @@ name: nightly
 # PR #363 (its scripts/soak.sh smoke [flavor] is the same 30-minute smoke, run by hand). It has
 # since landed: scripts/soak.sh is on main, so the gate runs from the repo, not from a scratch dir.
 #
-# Two jobs, and only two, this wrapper runs itself; everything else the schedule proves lives in
+# The nightly reports and their shared release build live here; everything else the schedule proves lives in
 # soak.yml, the graph this file calls (which is why the ceiling below is only `contents: read` plus the
 # `issues: write` that one job of that graph needs — see the `soak` job):
 #   `scale` — the exception since #622: it needs no server, no compose and no artifact of the called
@@ -40,7 +40,6 @@ name: nightly
 #     and a slot in `ci ok`'s allowlist to keep honest about a job that must never block anything. Here
 #     the workflow's own `on:` is the gate: this file has no pull_request trigger, so no pull request
 #     can run it, and the rule needs no scope output to keep. Its own script, its own advisory verdict.
-# Both are advisory: `continue-on-error`, no `needs`, nothing requires them.
 on:
   schedule:
     - cron: "17 2 * * *"   # nightly, 02:17 UTC
@@ -133,6 +132,47 @@ jobs:
         if: ${{ !cancelled() }}
         run: scripts/scale-check.sh --summary "$GITHUB_STEP_SUMMARY" scale-core.log
 
+  build-release:
+    name: nightly release binaries (advisory)
+    if: ${{ inputs.scale_only != true }}
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUST_TOOLCHAIN: "1.100.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: throughput-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+      - name: build the release binary and the throughput suite
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --bins --test bench_throughput --message-format=json > release-build.json
+          bench=$(jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "bench_throughput" and .profile.test == true) | .executable' release-build.json | sed -n '1p')
+          engine=target/release/lazyview
+          [ -n "$bench" ] && [ -x "$engine" ] || { echo "::error::release build did not produce both binaries"; exit 1; }
+          mkdir -p release-bins
+          cp "$bench" release-bins/bench_throughput
+          cp "$engine" release-bins/lazyview
+          [ -x release-bins/bench_throughput ] && [ -x release-bins/lazyview ]
+          tar -C release-bins -cf - . | zstd -3 -T0 -q -o release-bins.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-release-bins
+          path: release-bins.tar.zst
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
   throughput:
     # The nightly throughput table (the owner's request of 2026-12-09: docs/performance.md can only
     # publish a throughput number that a run produced). It runs tests/bench_throughput.rs in RELEASE,
@@ -145,7 +185,7 @@ jobs:
     # every view with its oracle by the server after every window, so a published rate is a rate the
     # views were still exactly right at.
     #
-    # ADVISORY in every sense (lv-super's brief): `continue-on-error`, no `needs`, no scope output, no
+    # ADVISORY in every sense (lv-super's brief): `continue-on-error`, no scope output, no
     # check name in scripts/ci-cells.sh --jobs, and nothing reads it as a gate. `scripts/throughput-check.sh`
     # holds NO rate threshold at all, so a slower number is never red; what it refuses with an `::error::`
     # is a run that cannot be trusted — a shape missing from the table, no libtest result line, a
@@ -153,16 +193,12 @@ jobs:
     # a `::warning::`, and the summary always records the runner type, the build sha and the PSI/IO of
     # the machine the numbers came from, because a rate without its machine is an anecdote.
     #
-    # Release, and its own cargo cache key: the debug tree belongs to ci.yml's `build-tests` (its
-    # `integration` cache, debug binaries), and a debug rate measures the harness, not the engine.
-    # 45 min covers a cold release build of the binary plus this one test target; the measured run is
-    # minutes (the same suite in debug took 2 min for 5 shapes x 5 rounds on a 4-core runner, and this
-    # is 3 rounds in release).
+    # The shared build-release job supplies both release binaries; this job measures them on its own servers.
     name: nightly throughput (advisory, ${{ matrix.name }})
-    needs: []
+    needs: [build-release]
     continue-on-error: true
     # `scale_only` asks for the scale report alone; the schedule and an ordinary manual run get this.
-    if: ${{ inputs.scale_only != true }}
+    if: ${{ !cancelled() && inputs.scale_only != true }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -191,12 +227,11 @@ jobs:
             test: bench_throughput_pg_target
             pg_dsn: pg19=postgres://lv:lv@127.0.0.1:35437/lvtest
     env:
-      RUST_TOOLCHAIN: "1.100.1"   # the same pin ci.yml's env.RUST_TOOLCHAIN builds with
       COMPOSE_FILE: docker-compose.test.yml
       SERVICES: ${{ matrix.services }}
       # The engine the harness spawns (tests/common/engineproc.rs BIN_ENV): named explicitly, because
       # a harness that quietly ran a stale binary would publish numbers for a build that does not exist.
-      LAZYVIEW_TEST_ENGINE_BIN: target/release/lazyview
+      LAZYVIEW_TEST_ENGINE_BIN: release-bins/lazyview
       LV_TEST_LOGS: tmp/out/ci-test-logs
       LV_BENCH_JSON: tmp/out/ci-test-logs/bench-throughput-${{ matrix.name }}.json
       # No LAZYVIEW_HEALTH_ADDR here on purpose: the harness binds the engine's health endpoint itself
@@ -211,18 +246,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: rust ${{ env.RUST_TOOLCHAIN }}
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: get the nightly release binaries
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # Its own key, and a reader on a branch: ci.yml's `build-tests` writes the `integration`
-          # cache with DEBUG binaries, and this job needs the release tree. main is the only writer, so
-          # the three legs of one nightly share the cache from the second nightly onward.
-          key: throughput-release
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+          name: nightly-release-bins
+          path: release-bins-tar
+      - name: get the nightly release binaries (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-release-bins
+          path: release-bins-tar
+      - name: unpack the nightly release binaries
+        run: tar -I zstd -xf release-bins-tar/release-bins.tar.zst
       - name: pull the servers' images (one bounded retry)
         # The same gate every server job of ci.yml runs before it boots anything (#489): a transient
         # manifest EOF costs a retry here, not a lost night of numbers.
@@ -251,11 +291,6 @@ jobs:
               *) echo "$s: $(docker compose exec -T "$s" sh -c 'exec "$(command -v mariadb || command -v mysql)" --protocol=TCP -h127.0.0.1 -ulv -plv -NB -e "SELECT VERSION()"')" ;;
             esac
           done
-      - name: build the release binary and the throughput suite
-        # The engine the harness spawns and the suite that drives it, both from this commit, in the
-        # same profile: a release binary beside a debug harness would report a rate of two halves.
-        timeout-minutes: 45
-        run: cargo build --locked --release --bins --test bench_throughput
       - name: measure ${{ matrix.test }} (${{ matrix.name }}, 3 rounds per shape)
         timeout-minutes: 35
         env:
@@ -271,7 +306,7 @@ jobs:
           mkdir -p "$LV_TEST_LOGS"
           # --test-threads=1: the suite takes the same lock, and a rate is only a rate when nothing
           # else on the runner was competing for the engine's cpus during its window.
-          cargo test --locked --release --test bench_throughput -- --exact --nocapture --test-threads=1 \
+          release-bins/bench_throughput --exact --nocapture --test-threads=1 \
             "${{ matrix.test }}" 2>&1 | tee "$LV_TEST_LOGS/throughput-${{ matrix.name }}.log"
       - name: "publish the table (advisory: a slow number is never red)"
         # !cancelled(): a failed measurement is exactly when the table, the runner context and the
@@ -324,7 +359,7 @@ jobs:
             --verdict "$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict" \
             --summary "$GITHUB_STEP_SUMMARY" \
             --issue-body "$LV_TEST_LOGS/guard-${{ matrix.name }}-issue.md" \
-            --remeasure-cmd 'set -o pipefail; cargo test --locked --release --test bench_throughput -- --exact --nocapture --test-threads=1 "${{ matrix.test }}" 2>&1 | tee "$LV_GUARD_REMEASURE_LOG"'
+            --remeasure-cmd 'set -o pipefail; release-bins/bench_throughput --exact --nocapture --test-threads=1 "${{ matrix.test }}" 2>&1 | tee "$LV_GUARD_REMEASURE_LOG"'
       - name: upload the run (the numbers, the guard's verdict, the second draw)
         # Always: the numbers ARE the artifact of an advisory job, a red one included (its JSON holds the
         # rounds that did measure). Everything the guard needs and produced travels in it - the cells the
