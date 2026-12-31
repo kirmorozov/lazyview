@@ -109,7 +109,8 @@ const REKEYED: Shape = Shape {
 /// The engine's DEBUG line that a view of the live round reads only after this round's writes of
 /// the views it reads (`refresh_all_live`'s waves). The harness's default log filter
 /// (`lazyview=debug`) keeps it.
-const WAVE_LINE: &str = "chained view: its read waits for this round's writes of the views it reads";
+const WAVE_LINE: &str =
+    "chained view: its read waits for this round's writes of the views it reads";
 
 /// Whether the engine log at `log` holds [`WAVE_LINE`] for D at or after byte `*from`, which moves
 /// past every complete line read, so each poll reads only what was written since the last one.

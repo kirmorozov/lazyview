@@ -128,8 +128,8 @@ impl Chains {
         }
         for (d, s) in slots.iter().enumerate().filter(|(d, _)| left[*d] > 0) {
             error!(view = %s.name,
-                "chained views read each other in a cycle; this view's reads are not ordered after \
-                 its upstreams' writes");
+                "this view is on, or reads from, a cycle of chained views that read each other; \
+                 its reads are not ordered after its upstreams' writes");
             self.ups[d].clear();
         }
     }
@@ -174,7 +174,11 @@ impl Chains {
 
     /// Slot `i`'s wave in the round [`Self::waves`] was given.
     pub(super) fn wave_of(&self, i: usize) -> u8 {
-        self.wave.get(i).copied().filter(|w| *w != IDLE).unwrap_or(0)
+        self.wave
+            .get(i)
+            .copied()
+            .filter(|w| *w != IDLE)
+            .unwrap_or(0)
     }
 
     /// Puts the round's scratch back: one store per started view, nothing with no chained view.
@@ -245,9 +249,8 @@ impl Engine {
                 }
                 continue;
             }
-            let start = || {
-                self.start_next(i, b.plan, b.name, b.targets, BuildKind::Replace, b.reasons)
-            };
+            let start =
+                || self.start_next(i, b.plan, b.name, b.targets, BuildKind::Replace, b.reasons);
             if let Err(e) = view_op("refresh", on_heap(start)).await {
                 self.view_panic(i, &e).await;
             }
