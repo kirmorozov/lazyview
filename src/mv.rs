@@ -4699,10 +4699,7 @@ mod tests {
         let normalized = read.to_ascii_lowercase();
         for (i, label) in ["Id", "count", "count_2"].iter().enumerate() {
             assert!(read.contains(&format!("AS \"{label}\"")), "{read}");
-            assert!(
-                normalized.contains(&format!("\"c{i}\"::text")),
-                "{read}"
-            );
+            assert!(normalized.contains(&format!("\"c{i}\"::text")), "{read}");
         }
         assert!(
             read.contains("FROM (") && read.contains("GROUP BY"),
