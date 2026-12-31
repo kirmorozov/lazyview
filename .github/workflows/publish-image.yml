@@ -116,5 +116,6 @@ jobs:
     name: ghcr cleanup
     needs: publish
     permissions:
+      contents: read
       packages: write
     uses: ./.github/workflows/ghcr-cleanup.yml

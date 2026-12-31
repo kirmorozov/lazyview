@@ -81,7 +81,7 @@ trap cleanup EXIT
 # Fetch every page before making a deletion decision. gh api --paginate prints
 # one JSON array per page; jq -s adds those arrays into one package listing.
 url=$versions_api
-if [[ $url == *\?* ]]; then url=$url\&per_page=100; else url=$url\?per_page=100; fi
+if [[ $url == *\?* ]]; then url="${url}&per_page=100"; else url="${url}?per_page=100"; fi
 "$GH" api --paginate "$url" >"$work/pages.json"
 "$JQ" -s 'add // []' "$work/pages.json" >"$work/versions.raw.json"
 "$JQ" -e 'type == "array" and all(.[]; (.id | type == "number") and (.name | type == "string") and (.metadata.container.tags | type == "array"))' \
@@ -116,7 +116,7 @@ while IFS=$'\t' read -r id digest epoch count; do
 done <"$work/versions.tsv"
 
 sha_re='^sha-[0-9a-f]+$'
-protected_re='^(edge|latest|[0-9][0-9A-Za-z.-]*)$'
+protected_re=${PROTECTED_TAGS:-'^(edge|latest|[0-9][0-9A-Za-z.-]*)$'}
 while IFS=$'\t' read -r digest tag; do
   [[ -n ${id_of[$digest]+present} ]] || die "tag for unknown version: $digest"
   tag_count[$digest]=$(( ${tag_count[$digest]} + 1 ))
@@ -148,7 +148,8 @@ done
 # addition to index children, include OCI subject referrers and the cosign
 # sha256-<digest>[.suffix] tags. The latter are not needed for the usual
 # buildx attestations, but make the protection complete for older images.
-"$JQ" -r '
+"$JQ" -n --slurpfile versions "$work/versions.json" \
+  --slurpfile manifests "$work/manifests.jsonl" -r '
   ([
     $manifests[] as $m |
     ($m.manifest.manifests // [])[] as $c |
@@ -159,13 +160,12 @@ done
     ($m.manifest.subject.digest // empty) as $subject |
     {from: $subject, to: $m.digest, kind: "subject"}
   ] + [
-    $versions[] as $v |
+    $versions[0][] as $v |
     $v.tags[] as $tag |
     select($tag | test("^sha256-[0-9a-f]{64}")) |
     {from: ("sha256:" + $tag[7:71]), to: $v.digest, kind: "tag"}
   ])[] | [.from, .to, .kind] | @tsv
-' --slurpfile versions "$work/versions.json" \
-  --slurpfile manifests "$work/manifests.jsonl" >"$work/edges.tsv"
+' >"$work/edges.tsv"
 
 declare -A adjacency=() non_top=()
 while IFS=$'\t' read -r from to kind; do
