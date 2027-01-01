@@ -74,13 +74,15 @@ pub(crate) fn bit_cell(text: &str) -> Value {
 }
 
 /// `\x0102ff` - the text form of `bytea` under the session's `bytea_output = 'hex'` - to the raw
-/// bytes. Anything else is kept as written, so a role that overrode the GUC shows up as a diff.
+/// bytes. The empty value is `\x` with no digit at all (what the server prints, and what the
+/// target's writer sends for it): no bytes, not the two bytes of its text. Anything else is kept as
+/// written, so a role that overrode the GUC shows up as a diff.
 pub(crate) fn parse_bytea(text: &str) -> Value {
     let hexed = match text
         .strip_prefix("\\x")
         .or_else(|| text.strip_prefix("\\X"))
     {
-        Some(h) if !h.is_empty() && h.len() % 2 == 0 => h,
+        Some(h) if h.len() % 2 == 0 => h,
         _ => return bytes(text),
     };
     match hex::decode(hexed) {
@@ -199,6 +201,16 @@ mod tests {
         let over = "18446744073709551615";
         assert_eq!(int_cell(over, false), bytes(over));
         assert_eq!(int_cell(over, true), Value::UInt(u64::MAX));
+    }
+
+    /// The empty `bytea` is `\x` and nothing after it: no bytes, which is what the writer sends
+    /// for an empty value (`crate::target::postgres::value_text`), so it reads back as itself. A
+    /// stray odd digit is still text nothing parses.
+    #[test]
+    fn the_empty_bytea_is_no_bytes() {
+        assert_eq!(parse_bytea("\\x"), Value::Bytes(Vec::new()));
+        assert_eq!(parse_bytea("\\x5c00"), Value::Bytes(vec![0x5c, 0]));
+        assert_eq!(parse_bytea("\\x5"), bytes("\\x5"));
     }
 
     /// The fraction both clock parsers share: short ones pad, long ones cut at six digits, and a

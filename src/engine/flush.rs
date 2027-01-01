@@ -8,6 +8,7 @@ use crate::engine::refresh::view_op;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::slots::waits_for_refresh_slot;
 use crate::engine::state::OTEL_CORE;
+#[cfg(test)]
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::*;
 use crate::engine::{BuildReport, Drained};
@@ -29,10 +30,21 @@ pub(super) const SLOW_FLUSH: Duration = Duration::from_secs(1);
 
 /// Estimated memory of buffered unit keys: the ids and the keys, of a change buffer or of the
 /// sets a target that is behind keeps.
+///
+/// Cost: the whole-unit set is two O(1) length reads. The `partial` slice is visited once, at
+/// most `P = partial.len()` plan partial sets, and each set contributes two more O(1) length
+/// reads. No pending key is walked; `P` is fixed by the view plan, not by the number of keys.
 pub(super) fn units_bytes(units: &UnitSet, partial: &[UnitSet]) -> usize {
-    let ints = units.ints.len() + partial.iter().map(|p| p.ints.len()).sum::<u64>();
-    let keys = units.keys.len() + partial.iter().map(|p| p.keys.len()).sum::<usize>();
-    ints as usize * INT_KEY_BYTES + keys * KEY_BYTES
+    units.bytes() + partial.iter().map(UnitSet::bytes).sum::<usize>()
+}
+
+/// Whether a refresh carries any whole or partial unit key.
+///
+/// Cost: one O(1) check of `units`, then at most `P = partial.len()` plan partial sets, stopping
+/// at the first non-empty set. It never walks the keys in those sets.
+#[inline]
+pub(super) fn units_carried(units: &UnitSet, partial: &[UnitSet]) -> bool {
+    !units.is_empty() || partial.iter().any(|p| !p.is_empty())
 }
 
 /// Fill a reusable target buffer, excluding targets in the lagging set. The caller owns both
@@ -200,6 +212,24 @@ impl Engine {
             None
         };
         self.otel_batch = otel_flush.as_ref().and_then(otel::Span::trace_parent);
+        // The minimal PostgreSQL flush fence (#57, E3b; lv-super's ruling of 2026-12-29): before
+        // this flush reads anything, the stream asks its server once whether every transaction it
+        // delivered is visible now, and the existing verdict mapping (`pgsrc::fence::flush_step`,
+        // #1071) says what the flush does — `Engine::fence` answers that one step for the whole
+        // flush. A MySQL stream pays the one match below and nothing else. Cost: one snapshot
+        // statement per flush when the stream delivered a transaction no snapshot has proven yet,
+        // none otherwise; never per event (`PgReader::flush_step`).
+        #[cfg(feature = "service")]
+        if let Reader::Postgres(r) = reader {
+            let (step, outcome) = r.flush_step().await;
+            if let Some(why) = outcome.reason() {
+                debug!(
+                    ?step,
+                    "the PostgreSQL visibility fence could not answer: {why}"
+                );
+            }
+            self.pg_fence = Some(step);
+        }
         let r = {
             let mut flush = on_heap(|| self.flush());
             loop {
@@ -249,6 +279,8 @@ impl Engine {
                 }
             }
         };
+        // The answer was this flush's; the next one asks again.
+        self.pg_fence = None;
         // A flush that outran its writes: while it ran the stream moved past what it applied by
         // more than the budget of the changes kept for targets that are behind — the targets
         // answered every write, yet demonstrably fall behind (a starved link; #215). Reported
