@@ -845,9 +845,8 @@ fn reg_refused_lineage_self_join_oracle() {
                     "{}: unexpected per-key template",
                     s.name
                 );
-                let lazyview::access::Path::Lineage { reason, .. } = &occurrence.path else {
-                    panic!("{}: expected lineage, got {:?}", s.name, occurrence.path);
-                };
+                let reason = lazyview::analyze::follow::constant_key_refusal(&p, alias)
+                    .unwrap_or_else(|| panic!("{}: missing plan-fact refusal", s.name));
                 assert!(
                     reason.contains("semi-join predicates"),
                     "{}: {}",

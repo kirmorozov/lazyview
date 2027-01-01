@@ -185,10 +185,13 @@ fn refused_lineage_fallback_is_formulation_neutral() {
             .iter()
             .find(|o| o.alias == p.aliases[alias].name)
             .unwrap();
-        let reason = match &occurrence.path {
-            Path::Lineage { reason, .. } => reason.clone(),
-            other => panic!("{def}: {other:?}"),
-        };
+        assert!(
+            matches!(occurrence.path, Path::Lineage { .. }),
+            "{def}: {:?}",
+            occurrence.path
+        );
+        let reason = crate::analyze::follow::constant_key_refusal(&p, alias)
+            .unwrap_or_else(|| panic!("missing plan-fact refusal for {def}"));
         assert!(reason.contains("semi-join predicates"), "{def}: {reason}");
         assert!(
             p.key_lookup_sql("1").contains("items"),
