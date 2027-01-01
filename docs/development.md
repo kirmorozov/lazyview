@@ -879,9 +879,10 @@ snapshot. Routine whole-view rebuilds of a view the engine keeps in `full` mode
 A maintained full-mode view's own deferred buffer does not hold the engine's reported or saved
 positions while it waits for its refresh slot; a start rebuilds that view from a whole read instead
 of resuming it. During a routine rebuild, the live buffer holds those positions until the swap.
-The harness waits for the position every view reflects (`lazyview_views_applied_binlog_pos` in the
-process form), so its catch-up still waits for the full-mode rebuild and the oracle comparison includes
-that view too.
+The soak catch-up reads the engine's reported `lazyview_applied_binlog_pos` (in the process form),
+then uses the `/stats` hand-over for the views' positions. With `FullViews::Wait` it waits for
+full-mode rebuilds and the oracle comparison includes those views; with `FullViews::Defer` it
+defers them within the bound and excludes them from that comparison.
 The harness allows one failed connect cycle and one timed-out statement, using the engine's
 timeout bounds, plus one full-refresh interval; the post-event settle check uses the same bound.
 
