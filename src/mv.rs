@@ -2935,11 +2935,7 @@ type PageParams = (Option<Vec<Option<Expr>>>, Vec<Value>);
 /// The cursor-value indices of the `?` placeholders in statement order. `resume` reuses one AST
 /// expression for the equality and inequality tests; PostgreSQL can share its numbered `$n`, but
 /// every MySQL `?` consumes a separate value. This mirrors the terms built by `follow::resume`.
-fn mysql_param_order(
-    after: &[Value],
-    units_len: usize,
-    nulls: follow::NullOrder,
-) -> Vec<usize> {
+fn mysql_param_order(after: &[Value], units_len: usize, nulls: follow::NullOrder) -> Vec<usize> {
     let mut order = Vec::new();
     for (i, current) in after.iter().enumerate() {
         if matches!(current, Value::NULL) && nulls == follow::NullOrder::Last {

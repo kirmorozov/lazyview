@@ -995,6 +995,31 @@ impl Lookup {
 }
 
 #[cfg(test)]
+impl ViewPlan {
+    /// The lookup of the aliases of `rows`, each with a text in place of its derived table, and
+    /// the order of those in it.
+    pub(crate) fn lookup_sql_multi(&self, rows: &[(usize, String)]) -> (String, Vec<usize>) {
+        let set: Vec<(usize, usize)> = rows.iter().map(|(a, _)| (*a, 1)).collect();
+        let (mut sql, order) = self.sql.lookup.fill(&set);
+        for (a, text) in rows {
+            let table = template(self.family, &changed(self, *a), &params(self))
+                .unwrap()
+                .fill("", |_| 1);
+            // Test-only helper: callers pass an existing alias. `changed` calls
+            // `dialect::text::rows`, which always sets `TableAlias.explicit = true`.
+            let name = table.rsplit_once(" AS ").unwrap().1;
+            assert!(sql.contains(&table), "{table} in {sql}");
+            sql = sql.replacen(&table, &format!("{text} AS {name}"), 1);
+        }
+        (sql, order)
+    }
+
+    pub(crate) fn lookup_sql(&self, alias: usize, rows: &str) -> String {
+        self.lookup_sql_multi(&[(alias, rows.into())]).0
+    }
+}
+
+#[cfg(test)]
 mod page_tests {
     use super::*;
 
@@ -1073,30 +1098,5 @@ mod page_tests {
         let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
         let after = vec![Some(param(Family::Postgres, 1)); 3];
         assert!(page_sql(&st, &units, Some(&after), 2, NullOrder::Last, None).is_err());
-    }
-}
-
-#[cfg(test)]
-impl ViewPlan {
-    /// The lookup of the aliases of `rows`, each with a text in place of its derived table, and
-    /// the order of those in it.
-    pub(crate) fn lookup_sql_multi(&self, rows: &[(usize, String)]) -> (String, Vec<usize>) {
-        let set: Vec<(usize, usize)> = rows.iter().map(|(a, _)| (*a, 1)).collect();
-        let (mut sql, order) = self.sql.lookup.fill(&set);
-        for (a, text) in rows {
-            let table = template(self.family, &changed(self, *a), &params(self))
-                .unwrap()
-                .fill("", |_| 1);
-            // Test-only helper: callers pass an existing alias. `changed` calls
-            // `dialect::text::rows`, which always sets `TableAlias.explicit = true`.
-            let name = table.rsplit_once(" AS ").unwrap().1;
-            assert!(sql.contains(&table), "{table} in {sql}");
-            sql = sql.replacen(&table, &format!("{text} AS {name}"), 1);
-        }
-        (sql, order)
-    }
-
-    pub(crate) fn lookup_sql(&self, alias: usize, rows: &str) -> String {
-        self.lookup_sql_multi(&[(alias, rows.into())]).0
     }
 }
