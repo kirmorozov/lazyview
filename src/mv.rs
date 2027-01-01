@@ -7351,7 +7351,7 @@ mod tests {
         let disjoint = ev_plan(
             "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn_id FROM ev",
         );
-        assert!(disjoint.global_window);
+        assert!(disjoint.global_window());
         assert_eq!(
             crate::engine::sweep::whole_read_reason(&disjoint, &lay(&disjoint)),
             Some(crate::engine::sweep::WholeReason::NotIncremental),

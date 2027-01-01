@@ -344,7 +344,6 @@ pub(crate) fn full_plan(
     }
     p.mode = Mode::Full(reason.to_string());
     p.windowed = false;
-    p.global_window = false;
     let scoped = def.tables(schema);
     if p.tables != scoped {
         p.table_columns = vec![None; scoped.len()];

@@ -487,7 +487,6 @@ fn plan_block_impl(
         hash: def.hash.clone(),
         mode: Mode::Full(reason.to_string()),
         windowed: false,
-        global_window: false,
         cascades: cascade_routes(
             &watched
                 .iter()
@@ -849,7 +848,6 @@ fn plan_block_impl(
     // A window's values depend on its whole partition: the unit is the PARTITION BY expressions
     // every window shares (filtering on them keeps whole partitions); without any, one unit.
     let window_functions = !windows.is_empty();
-    let windowed = window_functions || !select.named_window.is_empty();
     let partition: Vec<Expr> = match windows.split_first() {
         Some((first, rest)) => first
             .iter()
@@ -1006,7 +1004,6 @@ fn plan_block_impl(
     } else {
         Mode::Spj
     };
-    let global_window = windowed && matches!(mode, Mode::Global) && top_n.is_none();
 
     // Units.
     // The caller's id (`ParsedDef::id_outputs`) replaces the unit; a single-row aggregate has none.
@@ -1515,7 +1512,9 @@ fn plan_block_impl(
                     aliases: &alias_plans,
                     partial: &partial,
                     filters: &alias_filters,
-                    grouped: mode == Mode::Grouped && !resolved_groups.is_empty() && !window_functions,
+                    grouped: mode == Mode::Grouped
+                        && !resolved_groups.is_empty()
+                        && !window_functions,
                     having: select.having.is_some(),
                     null_side: &null_side,
                     family: def.family,
@@ -1602,8 +1601,7 @@ fn plan_block_impl(
         name: def.name.clone(),
         hash: def.hash.clone(),
         mode,
-        windowed,
-        global_window,
+        windowed: window_functions,
         table_columns: vec![None; all_tables.len()],
         tables: all_tables.clone(),
         query: Box::new(view),

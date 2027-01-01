@@ -346,13 +346,9 @@ pub struct ViewPlan {
     pub name: String,
     pub hash: String,
     pub mode: Mode,
-    /// Whether the plan has a window function or a named `WINDOW` clause, including inline `OVER`.
+    /// Whether the SELECT contains a window function, including inline `OVER` and `OVER w`.
+    /// A named `WINDOW` clause alone does not set this; [`Self::named_windows`] includes it.
     pub windowed: bool,
-    /// Whether this is a global window plan: a windowed `Mode::Global` plan that is not a top-N.
-    /// Derived from the same window scan as [`Self::windowed`]. A top-N is excluded because its
-    /// `LIMIT` already bounds the rows held by the read; A2 routes only the remaining global-window
-    /// shape to its bounded shadow refresh.
-    pub global_window: bool,
     pub tables: Vec<TableRef>,
     /// Full-refresh plans: per entry of `tables`, the columns the statement may read (`None`:
     /// any). An UPDATE that changes none of them cannot change the view.
@@ -481,10 +477,18 @@ impl ViewPlan {
         !matches!(self.mode, Mode::Full(_)) && self.query.order_by.is_some()
     }
 
-    /// Whether the view has a window function or a named `WINDOW` clause, including inline `OVER`.
-    /// The legacy name is kept for the existing read-site callers.
+    /// Whether the view has a window function or a named `WINDOW` clause. The legacy name is kept
+    /// for the existing read-site callers; inline `OVER` is included through [`Self::windowed`].
     pub fn named_windows(&self) -> bool {
-        !matches!(self.mode, Mode::Full(_)) && self.windowed
+        !matches!(self.mode, Mode::Full(_))
+            && (self.windowed || !self.select().named_window.is_empty())
+    }
+
+    /// Whether this is the global-window shape A2 routes to its bounded shadow refresh: an actual
+    /// window function, a `Mode::Global` plan, and not a top-N. A named `WINDOW` clause alone is
+    /// not a window function and therefore is not this shape.
+    pub fn global_window(&self) -> bool {
+        self.windowed && matches!(self.mode, Mode::Global) && !self.top_n()
     }
 
     /// SELECT producing materialized rows (projection, hidden unit columns, then the lineage

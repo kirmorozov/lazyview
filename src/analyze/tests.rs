@@ -2727,7 +2727,7 @@ fn global_window_metadata_distinguishes_window_shapes() {
         for v in [block, analyzed] {
             assert_eq!(v.windowed, windowed, "{sql}: {:?}", v.mode);
             assert_eq!(v.named_windows(), windowed, "{sql}");
-            assert_eq!(v.global_window, global, "{sql}: {:?}", v.mode);
+            assert_eq!(v.global_window(), global, "{sql}: {:?}", v.mode);
             if global {
                 assert_eq!(v.mode, Mode::Global, "{sql}");
             } else if windowed && !v.top_n() {
@@ -2741,14 +2741,21 @@ fn global_window_metadata_distinguishes_window_shapes() {
 #[test]
 fn unused_named_window_keeps_the_existing_plan_mode() {
     let plain = p("CREATE VIEW v AS SELECT id, status FROM orders");
-    let with = p(
-        "CREATE VIEW v AS SELECT id, status FROM orders WINDOW w AS (PARTITION BY customer_id)",
-    );
+    let with =
+        p("CREATE VIEW v AS SELECT id, status FROM orders WINDOW w AS (PARTITION BY customer_id)");
     assert_eq!(with.mode, plain.mode);
     assert_eq!(with.unit_exprs, plain.unit_exprs);
-    assert!(with.windowed);
+    assert!(!with.windowed);
     assert!(with.named_windows());
-    assert!(!with.global_window);
+    assert!(!with.global_window());
+
+    let aggregate = p(
+        "CREATE VIEW v AS SELECT COUNT(*) AS n FROM orders WINDOW w AS (PARTITION BY customer_id)",
+    );
+    assert!(!aggregate.windowed);
+    assert!(aggregate.named_windows());
+    assert!(!aggregate.global_window());
+    assert_eq!(aggregate.mode, Mode::Global);
 }
 
 /// A first table without primary key: equal rows are one unit (its referenced columns).

@@ -426,7 +426,7 @@ pub(crate) fn pool_permits(read_max: usize, mut target_maxes: impl Iterator<Item
 /// unsupervised arm's read, and the biggest op of the run on the supervised one, which for a run that
 /// read the view whole IS the whole view (`Outcome::max_chunk_rows`).
 pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize, said: &mut bool) {
-    if *said || !(matches!(plan.mode, Mode::Global) && plan.global_window && rows > chunk) {
+    if *said || !(matches!(plan.mode, Mode::Global) && plan.global_window() && rows > chunk) {
         return;
     }
     *said = true;

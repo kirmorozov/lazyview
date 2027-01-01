@@ -66,7 +66,6 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         hash,
         mode,
         windowed: _,
-        global_window: _,
         tables,
         table_columns,
         aliases,

@@ -5028,7 +5028,10 @@ async fn inline_window_route(ctx: &Arc<Ctx>, db_tag: &str, view: &str, having: b
         links.push(format!("({g}, {eid}, {})", g * 10));
         links.push(format!("({g}, {eid}, {})", g * 10 + 1));
     }
-    ddl.push(format!("INSERT INTO links (gid, eid, pos) VALUES {}", links.join(", ")));
+    ddl.push(format!(
+        "INSERT INTO links (gid, eid, pos) VALUES {}",
+        links.join(", ")
+    ));
     let mut c = db.conn().await?;
     exec_all(&mut c, &ddl).await?;
     drop(c);
@@ -5044,7 +5047,8 @@ async fn inline_window_route(ctx: &Arc<Ctx>, db_tag: &str, view: &str, having: b
          FROM links l"
     };
     let specs = vec![ViewSpec::new(view, Kind::Incremental, sql)];
-    let (mut eng, _) = start_with_views(ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", "fixed")]).await?;
+    let (mut eng, _) =
+        start_with_views(ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", "fixed")]).await?;
     verify(ctx, &mut eng, &db, &specs, "initial").await?;
     let mut sc = db.conn().await?;
     eng.stop().await?;
@@ -5057,9 +5061,22 @@ async fn inline_window_route(ctx: &Arc<Ctx>, db_tag: &str, view: &str, having: b
             ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
         ],
     )?;
-    wait_ready(&mut sc, &mut eng, &common::workload::names(&specs), t_ready()).await?;
+    wait_ready(
+        &mut sc,
+        &mut eng,
+        &common::workload::names(&specs),
+        t_ready(),
+    )
+    .await?;
     eng.wait_caught_up(&mut sc, t_catchup()).await?;
-    verify(ctx, &mut eng, &db, &specs, "after the inline-window whole read").await?;
+    verify(
+        ctx,
+        &mut eng,
+        &db,
+        &specs,
+        "after the inline-window whole read",
+    )
+    .await?;
     let s = eng.stats_of(&db, view)?;
     ensure!(
         s.whole_view_sweeps == 0
@@ -5077,7 +5094,9 @@ async fn inline_window_route(ctx: &Arc<Ctx>, db_tag: &str, view: &str, having: b
 fn sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle() {
     scenario(
         "sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle",
-        |ctx| async move { inline_window_route(&ctx, "sup_inline_win_having", "s_inline_win_having", true).await },
+        |ctx| async move {
+            inline_window_route(&ctx, "sup_inline_win_having", "s_inline_win_having", true).await
+        },
     );
 }
 
@@ -5085,7 +5104,15 @@ fn sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle() 
 fn sup_inline_window_without_having_with_disjoint_partitions_preserves_the_oracle() {
     scenario(
         "sup_inline_window_without_having_with_disjoint_partitions_preserves_the_oracle",
-        |ctx| async move { inline_window_route(&ctx, "sup_inline_win_disjoint", "s_inline_win_disjoint", false).await },
+        |ctx| async move {
+            inline_window_route(
+                &ctx,
+                "sup_inline_win_disjoint",
+                "s_inline_win_disjoint",
+                false,
+            )
+            .await
+        },
     );
 }
 
