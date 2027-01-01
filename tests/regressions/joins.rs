@@ -768,8 +768,7 @@ fn reg_refused_lineage_self_join_oracle() {
                 .occurrences
                 .iter()
                 .find(|o| {
-                    o.table.1 == table
-                        && matches!(&o.path, lazyview::access::Path::Lineage { .. })
+                    o.table.1 == table && matches!(&o.path, lazyview::access::Path::Lineage { .. })
                 })
                 .with_context(|| format!("{}: no lineage occurrence", s.name))?;
             assert!(
