@@ -32,12 +32,12 @@
 //!   `Err` the caller reports, never a rebuild that quietly proceeds without a snapshot (which
 //!   would read tables at a state the slot's position says nothing about — the silent wrong build
 //!   the owner rule forbids).
-//! - **No per-event cost anywhere.** The read's statement is rendered exactly once per build
-//!   ([`BuildRead::start`] — one [`build_read_sql`] tree render, one `DECLARE CURSOR`), and every
-//!   chunk afterwards is the same fixed `FETCH FORWARD <n>` over the server-side cursor; the
-//!   tree render's AST walk is therefore paid once per build, never per chunk, per refresh
-//!   statement, and never per event (the stream itself is [`super::stream`], and this module adds
-//!   nothing to what it does per message).
+//! - **No per-event plan rendering.** The read's statement is rendered exactly once per build
+//!   ([`BuildRead::start`] — one [`build_read_sql`] tree render, one `DECLARE CURSOR`). Each
+//!   distinct `FETCH FORWARD <n>` has one render and prepare, cached by size in
+//!   [`BuildRead::fetch_for`]; the tree render's AST walk is paid once per build, never per chunk,
+//!   per refresh statement, and never per event (the stream itself is [`super::stream`], and this
+//!   module adds nothing to what it does per message).
 //! - **Every cell is read with `try_get`** (lv-super's rule for the PostgreSQL source): the read
 //!   asks for `Option<&str>` of each column — the exact type the read's `::text` casts produce
 //!   and the exact nullability a cast keeps — and a mismatch is an `Err` naming the column, not
@@ -62,6 +62,7 @@
 //! the first build's slot or the whole first build is refused: an existing slot answers `already
 //! exists`, which is the *resume* path's answer ([`super::slot`], `super::ha`), not this one's.
 
+use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result};
@@ -458,7 +459,8 @@ fn declare_sql(cursor: &str, read: &str) -> String {
 /// The one statement every chunk of the read takes: `FETCH FORWARD <n> FROM <cursor>`. `rows` is
 /// this module's own `usize` (digits, by construction) and `cursor` comes from [`cursor_name`],
 /// so neither carries text that came in from a plan or a parameter. It is rendered and prepared
-/// once per read and chunk size ([`BuildRead::next_chunk`]), never per chunk.
+/// once per distinct chunk size ([`BuildRead::fetch_for`]), then reused for later chunks of that
+/// size.
 fn fetch_sql(cursor: &str, rows: usize) -> String {
     format!("FETCH FORWARD {rows} FROM {cursor}")
 }
@@ -472,12 +474,15 @@ fn fetch_sql(cursor: &str, rows: usize) -> String {
 /// [`NonZeroUsize`] makes that state unrepresentable, and [`Self::new`] is the one place a number
 /// becomes a request, where the refusal can say what `0` would have been mistaken for.
 ///
+/// The caller chooses the count on every `next_chunk` call, so a read can see as many distinct
+/// nonzero sizes as the caller supplies; [`BuildRead`] caches each size separately.
+///
 /// The engine's own chunk size cannot be `0` today either: `src/config.rs` refuses
 /// `LAZYVIEW_QUERY_CHUNK=0` when it reads the setting, so a service with that value never starts.
 /// That check is the operator's (one clear message at startup, long before a cursor is declared);
 /// this type is the caller's, and it is what keeps the rule true for the callers that never went
 /// through the configuration — a test, a tool, or the incremental path that asks for its own counts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ChunkRows(NonZeroUsize);
 
 impl ChunkRows {
@@ -522,9 +527,9 @@ pub struct BuildRead<'c> {
     /// Each layout column's cell decoder, decided once at [`Self::start`] (O(columns)), so a cell
     /// costs its parse only ([`CellRead`]).
     cells: Vec<CellRead>,
-    /// [`fetch_sql`] for the chunk size asked last, prepared on this session: every chunk of that
-    /// size is one Bind/Execute of it, with no text rendered and no Parse/Describe round trip.
-    fetch: Option<(ChunkRows, tokio_postgres::Statement)>,
+    /// Prepared [`fetch_sql`] statements by chunk size. The first use of a size renders and
+    /// prepares it; later chunks of that size reuse it, even after other sizes were requested.
+    fetch: HashMap<ChunkRows, tokio_postgres::Statement>,
     /// Row vectors of written chunks, emptied, handed back by [`Self::recycle`]: the next chunk
     /// fills them before it allocates one. At most one chunk's rows.
     spare: Vec<Vec<Value>>,
@@ -588,7 +593,7 @@ impl<'c> BuildRead<'c> {
             read,
             exhausted: false,
             cells,
-            fetch: None,
+            fetch: HashMap::new(),
             spare: Vec::new(),
         })
     }
@@ -605,10 +610,11 @@ impl<'c> BuildRead<'c> {
     /// A read that has run out says so (0), and stays said; asking for nothing is not how that is
     /// said, which is what [`ChunkRows`] is for.
     ///
-    /// Cost per chunk: one Bind/Execute of the prepared `FETCH FORWARD <rows>` (prepared on the
-    /// first chunk of a size, [`Self::fetch`]), its rows decoded as they stream in, no `Vec` of
-    /// driver rows. Allocations of ours: none once [`Self::recycle`] has handed rows back; each
-    /// row's vector is a spare one when there is one. Per row: the driver's `Row` (its field ranges);
+    /// Cost per chunk: one Bind/Execute of the prepared `FETCH FORWARD <rows>` cached for that
+    /// size ([`Self::fetch_for`]); the first use of a size renders and prepares it once, and its
+    /// rows are decoded as they stream in, with no `Vec` of driver rows. After the first use of a
+    /// size, allocations of ours are none once [`Self::recycle`] has handed rows back; each row's
+    /// vector is a spare one when there is one. Per row: the driver's `Row` (its field ranges);
     /// per non-NULL text, bytea or unparsable cell: the bytes of its `Value`, which the target's
     /// `INSERT` binds. Rows held: `rows` at most, in `into`.
     pub async fn next_chunk(
@@ -674,14 +680,12 @@ impl<'c> BuildRead<'c> {
         Ok(got)
     }
 
-    /// The prepared [`fetch_sql`] for `rows`: the cached one when the size is the last one asked
-    /// (every chunk of a fill), else rendered and prepared once on this session. A handle clone is
-    /// a reference count, no allocation.
+    /// The prepared [`fetch_sql`] for `rows`: the cached statement for this size, or one rendered
+    /// and prepared on the first use of that size. The cache is per size, so returning to an
+    /// earlier size does not prepare it again. A handle clone is a reference count, no allocation.
     async fn fetch_for(&mut self, rows: ChunkRows) -> Result<tokio_postgres::Statement> {
-        if let Some((n, s)) = &self.fetch {
-            if *n == rows {
-                return Ok(s.clone());
-            }
+        if let Some(s) = self.fetch.get(&rows) {
+            return Ok(s.clone());
         }
         let sql = fetch_sql(&self.cursor, rows.get());
         let prepared = self
@@ -689,7 +693,7 @@ impl<'c> BuildRead<'c> {
             .prepare(&sql)
             .await
             .with_context(|| format!("preparing `{sql}` for the build read: {}", self.read))?;
-        self.fetch = Some((rows, prepared.clone()));
+        self.fetch.insert(rows, prepared.clone());
         Ok(prepared)
     }
 
@@ -784,8 +788,8 @@ mod tests {
         // The two statements of the transaction that reads by the snapshot: plain
         // `REPEATABLE READ` (the plan's word for it), and nothing implicit about either.
         assert_eq!(BEGIN_SQL, "BEGIN ISOLATION LEVEL REPEATABLE READ");
-        // The chunk statement is fixed text: what varies per chunk is the count this module
-        // chose, never anything the plan or a parameter wrote — the once-per-build render rule.
+        // The chunk statement is fixed text for a given count: the count comes from the caller,
+        // never from the plan or a parameter; each distinct count is rendered and prepared once.
         assert_eq!(
             fetch_sql("lv_build_aab11", 256),
             "FETCH FORWARD 256 FROM lv_build_aab11"
