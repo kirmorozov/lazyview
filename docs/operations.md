@@ -1207,7 +1207,7 @@ position for the views of its own instance.
 | `the saved GTID set {text:?} leaves no transaction to resume after`, `the saved GTID set names a source id that is not a uuid: {sid:?}` | the saved set is unusable, and lazyview refused to ask the server rather than silently restart the stream from its oldest binlog; start once with `LAZYVIEW_START_MODE=rebuild` to begin fresh, or report the row of `_lazyview_status` |
 | `the server no longer has the binlogs the saved GTID set needs ({why}): the stream goes on from the saved file position, and the set is read from the server again` (warning) | nothing to do: the saved file position is a resume point of its own on the server that wrote it, so the stream continues from it and the set is read from that server again (the line names both the set it left and the position it kept). If it comes back at every start, the source removes binlogs faster than lazyview is ever stopped — compare the line's position with `SHOW BINARY LOGS` and see [restart and resume](#restart-and-resume) |
 | `another replica connected with the same server_id {server_id} and the server dropped this stream (at {at}); give every {} instance and every real replica a unique server_id ({}SERVER_ID)` | give every lazyview instance and every real replica a unique `LAZYVIEW_SERVER_ID` |
-| `Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume and rebuilds all views. Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);` (warning) | set the retention long enough for the planned outage |
+| `Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume: the start stops with an error and the views need a rebuild (LAZYVIEW_START_MODE=rebuild). Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);` (warning) | set the retention long enough for the planned outage |
 | a view in `error`: `` name `{}` already used by row #{owner_id}: rename this view, or remove the other definition with DELETE FROM {} WHERE id = {owner_id} `` | the view name of its `CREATE VIEW` statement belongs to row N; rename one of the two views |
 | `` another definition already materializes `{}` `` | two rows define the same view; remove one |
 | `` refusing to replace existing {} `{ts}`.`{name}` on target {t} that lazyview does not manage `` | a table with that name exists; rename or drop it, or pick another view name |
@@ -1224,10 +1224,12 @@ position for the views of its own instance.
 | the container is `unhealthy` with `LAZYVIEW_HEALTH_ADDR=off` | run it with `--no-healthcheck` |
 | `/readyz` stays 503 on an otherwise fine instance | `curl 'localhost:8080/readyz?verbose'` names the failing check |
 
-The RDS/Aurora warning above is quoted verbatim. Its “rebuilds all views” wording is not the default
-recovery behavior: `LAZYVIEW_ON_MISSING_BINLOG` defaults to `fail`, which stops; a rebuild requires
-the explicit `rebuild` setting or `LAZYVIEW_START_MODE=rebuild`. The warning's automatic-rebuild
-claim is an open code wording issue.
+The RDS/Aurora warning above is quoted verbatim. After an outage longer than the retention, the default
+`LAZYVIEW_ON_MISSING_BINLOG=fail` stops the start with an error. If the saved binlog file was purged,
+the leadership instance marks every view `error` with `stale: lazyview stopped: <why>` in
+`_lazyview_state`; the materialized tables and saved position stay unchanged, and the next start that
+can run rebuilds them. A server mismatch marks nothing: the rows stay and a later start resumes.
+A rebuild requires the operator to set `LAZYVIEW_ON_MISSING_BINLOG=rebuild` or `LAZYVIEW_START_MODE=rebuild`.
 
 ## Upgrading
 
