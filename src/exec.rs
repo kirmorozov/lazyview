@@ -137,7 +137,12 @@ impl HopStatement {
     /// The (link, id) pairs of the rows one statement answered, in the statement's own order: the
     /// chunk's links and the partner's column count, which is what the statement's shape was built
     /// from. A row that does not have that shape is not an answer to the statement: it is dropped.
-    pub(crate) fn rows(c: &[Tuple], n: usize, rows: Vec<mysql_async::Row>) -> Vec<(Tuple, Key)> {
+    /// Each row is its values in statement order, the neutral rows both source families answer.
+    pub(crate) fn rows(
+        c: &[Tuple],
+        n: usize,
+        rows: Vec<Vec<mysql_async::Value>>,
+    ) -> Vec<(Tuple, Key)> {
         let parser = Self::row_parser(c, n);
         rows.into_iter().filter_map(|row| parser.row(row)).collect()
     }
@@ -163,9 +168,10 @@ pub(crate) struct HopRows<'a> {
 }
 
 impl HopRows<'_> {
-    /// Converts one row to its `(link, id)` answer, or drops a malformed row.
-    pub(crate) fn row(&self, row: mysql_async::Row) -> Option<(Tuple, Key)> {
-        let vals: Vec<Datum> = row.unwrap().into_iter().map(Datum::from_value).collect();
+    /// Converts one row (its values in statement order, either source family) to its `(link, id)`
+    /// answer, or drops a malformed row.
+    pub(crate) fn row(&self, row: Vec<mysql_async::Value>) -> Option<(Tuple, Key)> {
+        let vals: Vec<Datum> = row.into_iter().map(Datum::from_value).collect();
         let (link, rest): (Tuple, &[Datum]) = if self.labeled {
             let i = match vals.first() {
                 Some(Datum::Int(i)) if (0..self.links.len()).contains(&(*i as usize)) => {
