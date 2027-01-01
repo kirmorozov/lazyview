@@ -228,10 +228,12 @@ table read, and lazyview reads source tables with non-locking `SELECT`s.
   never a rebuild — the bound never trades correctness for memory.
 * **Full-refresh fallback.** Definitions that cannot be maintained per unit
   ([list](views.md#what-makes-a-view-full)) are rebuilt into a shadow table and swapped in. A
-  change marks the view stale; with no rebuild in this run it is eligible immediately, and
-  otherwise the next routine rebuild is eligible once `LAZYVIEW_FULL_REFRESH_MS` (60 s) has passed
-  since the previous rebuild started. Changes arriving during a running build are marked for another
-  rebuild.
+  change marks the view stale. Routine rebuilds start at most once per `LAZYVIEW_FULL_REFRESH_MS`
+  (default 10 min), measured from the previous rebuild started; if no rebuild has started in this
+  run, the next routine rebuild is eligible immediately. On a resume start, a full-mode view is
+  built from a whole read rather than resumed, because changes deferred while it waits for a refresh
+  slot are not in the engine's saved position; its own `/stats` `since` shows them until the rebuild
+  goes live. Changes arriving during a running build are marked for another rebuild.
 * **Online changes.** New or changed definitions, renames, and source-table `ALTER`, `TRUNCATE` or
   `RENAME` are reconciled into a new version when the plan cannot be swapped in place. The new table
   then replaces the old one with an atomic swap (`RENAME TABLE` on MySQL-family targets and the
@@ -318,7 +320,9 @@ table read, and lazyview reads source tables with non-locking `SELECT`s.
   (`kept_after_no_target_round`, [`src/engine/lag.rs`](../src/engine/lag.rs)).
 * **Crash, restart, resume.** The binlog position is saved in `_lazyview_status`. On a fatal error
   lazyview exits non-zero. After a restart it resumes from the saved position and re-applies the
-  changes since then, which is safe to do twice. Each `_lazyview_state` row also carries `route`
+  changes since then for views that can be resumed, which is safe to do twice. A view kept in full
+  mode is instead built from a whole read at startup, because its deferred changes are not in the
+  saved position. Each `_lazyview_state` row also carries `route`
   (the access plan's route: `dedup`, `viewplan`, `recompute`, `full`) and `access` (the plan's
   EXPLAIN text, its fingerprint in the header), written at every state change;
   `LAZYVIEW_SYNC=false` is deprecated and now runs the setup/validation path (`lazyview setup`);

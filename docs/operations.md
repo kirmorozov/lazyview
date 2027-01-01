@@ -574,7 +574,8 @@ Gauges:
 | `lazyview_liveness_limit_seconds` | heartbeat age at which `/livez` fails (`LAZYVIEW_LIVENESS_STALL_SECS`, or the boot limit while booting) |
 | `lazyview_binlog_disconnected_seconds` | seconds an instance that streamed before has been without a connected binlog stream (0 while streaming, on standby and before the first connect) |
 | `lazyview_applied_position_age_seconds` | seconds since the applied binlog position last changed; also grows while the source is idle. Present once a position has been applied |
-| `lazyview_applied_binlog_pos{file}` | binlog position up to which every change has been applied, always in the binlog of the server lazyview reads (after a resume on another server, that server's own file and position) |
+| `lazyview_applied_binlog_pos{file}` | engine and resume position up to which every change has been applied to incrementally kept views; a maintained full-mode view may defer changes before it until its next refresh (its `/stats` `since`), and every start rebuilds it from a whole read |
+| `lazyview_views_applied_binlog_pos{file}` | binlog position up to which every change has been applied to every view, full-mode views included; their deferred changes hold this position |
 | `lazyview_lag_bytes_held` | estimated bytes of the keys kept for targets that are behind, all targets together (published at the housekeeping tick; the bound that acts is per target, see the lag counters above) |
 | `lazyview_pg_flush_lsn` | the WAL position this instance last told its PostgreSQL *source* is durable — the `flush` of its walsender status update, which the server records as the slot's `confirmed_flush_lsn` and what a restart resumes from; it moves only when a flush lands. 0 until the first commit is acknowledged, and on a MySQL source, which has no slot. In a normal build the PostgreSQL-source development path is not enabled (see the slot paragraph above) |
 | `lazyview_pg_slot_lag_bytes` | how far that position trails the server's own WAL position, as the last message on the stream carried it: the WAL this instance has not drained. A number that only grows says this stream is the slow part (`lazyview_supervisor_*` and `lazyview_inflight_rows` say whether the writes are). PostgreSQL bounds a slot's reserved WAL with `max_slot_wal_keep_size` and invalidates the slot — and the resume point with it — when that bound is exceeded; the engine warns once on the way past it and once on the way back under, naming the size, so compare this number with the size the warning names. 0 until **both** positions are known — this instance's first acknowledged commit and the server's first reported position — and on a MySQL source. In a normal build the development path is not enabled |
@@ -923,7 +924,7 @@ request can be retried at startup
 
 | `LAZYVIEW_START_MODE` | behaviour |
 |---|---|
-| `resume` (default) | continue from the position saved in `_lazyview_status`. Tables whose definition is unchanged and whose columns still match are reused; the others are rebuilt. Without a saved position (first start) every view is built |
+| `resume` (default) | continue from the position saved in `_lazyview_status`. Tables whose definition is unchanged and whose columns still match are reused, except a view kept in full mode, which is built from a whole read at startup instead; the others are rebuilt. Without a saved position (first start) every view is built |
 | `rebuild` | rebuild every view, then stream from the current binlog position |
 | `once` | rebuild every view, also those already built, and exit: `0` if all succeeded, `1` if any failed |
 
@@ -935,8 +936,9 @@ Neither mode creates or migrates lazyview's own tables: that is the job of
 
 * On SIGTERM (or Ctrl-C), lazyview stops reading the binlog, flushes buffered changes, saves the
   position and releases its lock.
-* Being killed is safe as well. The changes since the saved position are applied again, and that
-  gives the same result.
+* Being killed is safe as well. The changes since the saved position are applied again for views
+  that can be resumed, and that gives the same result. A view kept in full mode is instead built
+  from a whole read at startup, because its deferred changes are not in the saved position.
 * A view on several targets is written target by target, and the position is saved only once every
   target took the flush. So a run killed or replaced between two targets' writes can leave one
   target ahead of another, and the changes it applied to one and not the other are replayed on top
@@ -1243,7 +1245,8 @@ claim is an open code wording issue.
    `kubectl apply -k` stays a single copy-paste step
    ([Kubernetes](kubernetes.md#deploy)).
 3. With `LAZYVIEW_START_MODE=resume` (the default) it continues from the saved position. Views
-   whose definition and table layout are unchanged are reused; the rest are rebuilt online.
+   whose definition and table layout are unchanged are reused, except a view kept in full mode,
+   which is built from a whole read at startup instead; the rest are rebuilt online.
    Select/join views over several tables are rebuilt once when an upgrade adds hidden lineage
    columns to their layout (see [the materialized table](views.md#the-materialized-table)).
 4. Views that are resumed keep their previous `_lazyview_state.mode` and `detail` (`detail` is
