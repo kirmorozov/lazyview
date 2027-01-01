@@ -55,12 +55,14 @@ impl ParsedDef {
     /// ([`ParsedDef::names`]): the tables the analyzer then resolves, so the caller loads exactly
     /// those.
     pub fn tables(&self, default_schema: &str) -> Vec<TableRef> {
-        crate::analyzer::tables_of(
-            &self.query,
-            default_schema,
-            self.names,
-            crate::analyzer::Ctes::All,
-        )
+        on_definition_stack(|| {
+            crate::analyzer::tables_of(
+                &self.query,
+                default_schema,
+                self.names,
+                crate::analyzer::Ctes::All,
+            )
+        })
     }
 }
 
@@ -178,6 +180,10 @@ pub fn parse_definition(def: &str) -> Result<ParsedDef> {
 /// second parse of the SELECT's own text and of each select item included, so the tree, its
 /// names and its source spans are the family's. The plan made from it carries `family`.
 pub fn parse_definition_in(family: Family, def: &str) -> Result<ParsedDef> {
+    on_definition_stack(|| parse_definition_in_inner(family, def))
+}
+
+fn parse_definition_in_inner(family: Family, def: &str) -> Result<ParsedDef> {
     let tokens = crate::dialect::tokenize_view(family, def)?;
     // Indexes of the non-whitespace tokens.
     let words: Vec<usize> = (0..tokens.len())
@@ -545,6 +551,10 @@ pub fn select_tables_in(family: Family, select_sql: &str, default_schema: &str) 
 /// Every function called anywhere in the query, as `(schema, name)` (schema only when
 /// qualified). The caller rejects stored functions and UDFs: their reads are invisible.
 pub fn function_calls(query: &Query) -> Vec<(Option<String>, String)> {
+    on_definition_stack(|| function_calls_inner(query))
+}
+
+fn function_calls_inner(query: &Query) -> Vec<(Option<String>, String)> {
     let mut out = BTreeSet::new();
     let _ = visit_expressions(query, |e: &Expr| {
         if let Expr::Function(f) = e {

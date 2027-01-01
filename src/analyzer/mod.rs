@@ -26,7 +26,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use sqlparser::ast::{Query, SetExpr, TableFactor};
 
-use crate::analyze::{self, Mode, ParsedDef, ViewPlan};
+use crate::analyze::{self, on_definition_stack, Mode, ParsedDef, ViewPlan};
 pub(crate) use normalize::expr_key;
 pub(crate) use normalize::is_semi_marker;
 
@@ -100,6 +100,15 @@ const MAX_PLANNED_SQL: usize = 1 << 20;
 
 /// Plans a definition, isolating subtrees into internal views where `opts` allows it.
 pub fn analyze(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    opts: &Options,
+) -> Result<Outcome> {
+    on_definition_stack(|| analyze_inner(def, default_schema, tables, opts))
+}
+
+fn analyze_inner(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
@@ -312,7 +321,9 @@ pub fn validate(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<bool> {
-    validate_with_names(def, canonical, default_schema, tables, def.names, def.names)
+    on_definition_stack(|| {
+        validate_with_names(def, canonical, default_schema, tables, def.names, def.names)
+    })
 }
 
 /// The read check with a deliberately different analyzer name rule, for its test-only misread
@@ -326,14 +337,16 @@ pub(crate) fn validate_with_analyzer_names(
     tables: &HashMap<TableRef, Arc<TableInfo>>,
     analyzer_names: crate::dialect::NameCase,
 ) -> Result<bool> {
-    validate_with_names(
-        def,
-        canonical,
-        default_schema,
-        tables,
-        analyzer_names,
-        def.names,
-    )
+    on_definition_stack(|| {
+        validate_with_names(
+            def,
+            canonical,
+            default_schema,
+            tables,
+            analyzer_names,
+            def.names,
+        )
+    })
 }
 
 fn validate_with_names(

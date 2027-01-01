@@ -1,6 +1,7 @@
 //! Turns a `CREATE VIEW` statement into a [`ViewPlan`]: what to watch, how a changed row maps to
 //! the materialized rows it affects ("units"), and pre-rendered SQL for every refresh query.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -55,25 +56,53 @@ pub(crate) use self::routes::{cascade_routes, join_constraint};
 pub(crate) use self::vocab::{ident_name, qident, STAR_USING};
 pub use self::vocab::{quote_ident, set_reserved};
 
+pub(crate) const DEFINITION_STACK_SIZE: usize = 8 << 20;
+
+std::thread_local! {
+    static ON_DEFINITION_STACK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn on_definition_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    if ON_DEFINITION_STACK.with(|on| on.get()) {
+        return f();
+    }
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("lazyview-definition".into())
+            .stack_size(DEFINITION_STACK_SIZE)
+            .spawn_scoped(scope, || {
+                ON_DEFINITION_STACK.with(|on| on.set(true));
+                f()
+            })
+            .expect("starting the definition thread");
+        match thread.join() {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
+
 /// Parses all of `sql`, MySQL-family SQL, with `f` ([`parse_sql_in`]).
 #[cfg(test)]
-pub(crate) fn parse_sql<T>(
+pub(crate) fn parse_sql<T: Send>(
     sql: &str,
-    f: impl FnOnce(&mut Parser) -> Result<T, ParserError>,
+    f: impl FnOnce(&mut Parser) -> Result<T, ParserError> + Send,
 ) -> Option<T> {
     parse_sql_in(Family::Mysql, sql, f)
 }
 
 /// Parses all of `sql`, SQL of `family`, with `f` on that family's profile; None if it fails or
 /// leaves tokens over.
-pub(crate) fn parse_sql_in<T>(
+pub(crate) fn parse_sql_in<T: Send>(
     family: Family,
     sql: &str,
-    f: impl FnOnce(&mut Parser) -> Result<T, ParserError>,
+    f: impl FnOnce(&mut Parser) -> Result<T, ParserError> + Send,
 ) -> Option<T> {
-    let mut p = crate::dialect::parser(family, crate::dialect::tokenize(family, sql)?);
-    let v = f(&mut p).ok()?;
-    (p.peek_token().token == Token::EOF).then_some(v)
+    on_definition_stack(|| {
+        let mut p = crate::dialect::parser(family, crate::dialect::tokenize(family, sql)?);
+        let v = f(&mut p).ok()?;
+        (p.peek_token().token == Token::EOF).then_some(v)
+    })
 }
 
 #[cfg(test)]
