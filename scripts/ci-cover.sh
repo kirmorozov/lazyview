@@ -624,16 +624,17 @@ self_test() {
       REPO=o/r SHA="$SHA" RUN="$RUN" candidates
   }
 
-  local sc cov
+  local sc cov decided
   # 1. COVERED BY TIER: a completed successful full run (a manual run) covers a ready pull request,
   #    and the summary names it `full`.
   sc=$(scope_of false '[]' "$FILES")
   fixture "$(cand 10 "$SHA" workflow_dispatch completed success "$NOW" "$dir/full")"
   [ "$(covered_of "$sc" "$dir/c.json")" = true ] || err "a completed successful full run on the same head sha did not cover a ready pull request"
   [ "$(out_of "$sc" "$dir/c.json" | sed -n 's/^covered_tier=//p')" = full ] || err "the covering full run was not named tier full"
-  out_of "$sc" "$dir/c.json" | grep -qx 'code=false' || err "a covered run still told the jobs to run (code is not false)"
-  out_of "$sc" "$dir/c.json" | grep -qxF 'cells=[]' || err "a covered run still gave the integration matrix cells"
-  out_of "$sc" "$dir/c.json" | grep -qx 'covered_by=10' || err "the covered run did not name the covering run id"
+  decided=$(out_of "$sc" "$dir/c.json") || err "the covered-run decision failed"
+  grep -qx 'code=false' <<<"$decided" || err "a covered run still told the jobs to run (code is not false)"
+  grep -qxF 'cells=[]' <<<"$decided" || err "a covered run still gave the integration matrix cells"
+  grep -qx 'covered_by=10' <<<"$decided" || err "the covered run did not name the covering run id"
 
   # 2. NOT COVERED BY TIER: a ready pull request's own run does not cover a `ci:full` run -- the label
   #    is the comprehensive set, and the other flavors and the advisory group are missing there.
@@ -861,7 +862,7 @@ cluster=false'
   grep -qxF 'code=true' <<<"$sc" || err "the self-test's ready scope is not a code run: the base cases would prove nothing"
   [ "$(printf '%s\n' "$(base_need <<<"$sc")" | grep -cv '^$')" = 6 ] \
     || err "base_need did not print the six cheap base jobs of this run: $(base_need <<<"$sc" | paste -sd, -)"
-  printf '%s\n' "$(base_need <<<"$sc")" | grep -qE '^(build test binaries|unit tests|run scope|ci ok)$' \
+  grep -qE '^(build test binaries|unit tests|run scope|ci ok)$' <<<"$(base_need <<<"$sc")" \
     && err "base_need asks about a job every run must execute itself: the cells and unit tests download THIS run's test-bins artifact, so skipping the build would fail them"
   fixture "$(cand 43 "$SHA" pull_request completed success "$NOW" "$dir/base")"
   cov=$(out_of "$sc" "$dir/c.json")
