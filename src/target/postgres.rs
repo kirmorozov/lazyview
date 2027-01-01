@@ -71,9 +71,22 @@ pub struct PgConn {
     /// autocommit since #331), so the flag is set by the ONE statement family that does
     /// ([`PgConn::tx_block`]) and by whatever COPY a future path adds.
     pub(crate) session_open: AtomicBool,
+    /// The reads this session has prepared when it serves a PostgreSQL SOURCE (#57, E3b): the
+    /// statements of [`crate::pgsrc::read`], kept with the backend they were prepared on (a pooled
+    /// one keeps them across checkouts) and gone with it. `None`, allocating nothing, until the
+    /// session's first source read — so on every session that only writes.
+    pub(crate) reads: Option<Box<crate::pgsrc::read::Statements>>,
 }
 
 impl PgConn {
+    /// The session and its prepared reads, borrowed together: a source read runs on the one and
+    /// keeps its statement in the other ([`crate::pgsrc::read::query`]).
+    pub(crate) fn reader(
+        &mut self,
+    ) -> (&tokio_postgres::Client, &mut crate::pgsrc::read::Statements) {
+        (&self.client, self.reads.get_or_insert_with(Box::default))
+    }
+
     /// [`WriteOpts`] for a PostgreSQL target (T1.5): no packet limit, so batching is bounded by
     /// rows and bytes only (the MySQL `max_packet/2` cap is skipped — PostgreSQL has no such cap to
     /// honour) and upserts are `ON CONFLICT (row key) DO UPDATE` (rendered by T4).
@@ -672,7 +685,7 @@ impl<'a> TargetUnitsPg<'a> {
 /// runs that type's own input function on the bytes, which is how a value crosses both engines as
 /// text (T2, and why no `with-*` type feature is needed). `None` is a SQL NULL.
 #[derive(Debug)]
-struct Param(Option<String>);
+pub(crate) struct Param(pub(crate) Option<String>);
 
 impl ToSql for Param {
     fn to_sql(
@@ -708,7 +721,7 @@ impl ToSql for Param {
 }
 
 /// The driver's parameter slice of a statement: one [`Param`] per `$n`, in statement order.
-fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
+pub(crate) fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
 }
 
@@ -1217,6 +1230,11 @@ impl Drop for Pooled {
 ///   for what is watched anyway).
 pub(crate) struct PgPool {
     dsn: String,
+    /// A pool of SOURCE sessions (#57, E3b: the supervisor's pooled chunk reads of a PostgreSQL
+    /// source): each backend connects as the engine's source session does
+    /// ([`crate::pgsrc::read::connect_source`] — in the DSN's schema, no target floor) instead of as
+    /// a target. Everything else about the pool is the same.
+    source: bool,
     lock_wait_s: u64,
     /// The #416 row-lock bound this pool's backends carry (see
     /// [`session_setup`](super::session_setup)); the write pool of a target always has one.
@@ -1257,6 +1275,7 @@ impl PgPool {
         let max = max.max(1);
         Arc::new(PgPool {
             dsn,
+            source: false,
             lock_wait_s,
             row_lock_wait,
             slots: Arc::new(Semaphore::new(max)),
@@ -1268,6 +1287,24 @@ impl PgPool {
             metrics,
             gauges,
         })
+    }
+
+    /// [`PgPool::new`] for a PostgreSQL SOURCE (#57, E3b): the supervisor's pool of chunk reads,
+    /// whose backends connect as source sessions (the `source` field's doc). No row-lock
+    /// bound: a read session takes no row locks of its own.
+    pub(crate) fn new_source(
+        dsn: String,
+        lock_wait_s: u64,
+        max: usize,
+        idle_ttl: std::time::Duration,
+        metrics: Arc<Metrics>,
+        gauges: Arc<PoolGauges>,
+    ) -> Arc<PgPool> {
+        let mut pool = Self::new(dsn, lock_wait_s, None, max, idle_ttl, metrics, gauges);
+        Arc::get_mut(&mut pool)
+            .expect("a pool no one else holds yet")
+            .source = true;
+        pool
     }
 
     /// One backend for a write op: a parked one when the pool has a healthy one, a fresh connect
@@ -1323,13 +1360,17 @@ impl PgPool {
             .acquire_owned()
             .await
             .expect("the pool's slots are never closed");
-        let conn = PgConn::connect_target(
-            &self.dsn,
-            self.lock_wait_s,
-            self.row_lock_wait,
-            crate::supervisor::CONNECT_TIMEOUT,
-        )
-        .await?;
+        let conn = if self.source {
+            crate::pgsrc::read::connect_source(&self.dsn, self.lock_wait_s).await?
+        } else {
+            PgConn::connect_target(
+                &self.dsn,
+                self.lock_wait_s,
+                self.row_lock_wait,
+                crate::supervisor::CONNECT_TIMEOUT,
+            )
+            .await?
+        };
         self.publish();
         Ok(Pooled {
             conn: Some(conn),
@@ -3300,19 +3341,26 @@ async fn delete_rows_exact<C: GenericClient>(
 /// for `text`/`numeric`/`jsonb` and as `\x`+hex for `bytea` (the session's `bytea_output`), and
 /// the zero date is written NULL (D5, see [`CellRead`]).
 pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> {
+    let ty = pg_type(col);
+    value_text(v, ty == "bytea", ty == "date")
+}
+
+/// [`param_text`] with the two facts of the parameter's type it depends on given directly: `bytea`
+/// (bytes go as `\x`+hex) and `date` (a date carries no time). The column-typed writer above asks
+/// them of the target column; a PostgreSQL source's read ([`crate::pgsrc::read`], E3b) asks them of
+/// the type the server inferred for the statement's parameter. One codec, two ways to know the type.
+pub(crate) fn value_text(v: &Value, bytea: bool, date: bool) -> Option<Cow<'_, str>> {
     match v {
         Value::NULL => None,
         Value::Int(i) => Some(Cow::Owned(i.to_string())),
         Value::UInt(u) => Some(Cow::Owned(u.to_string())),
         Value::Float(f) => Some(Cow::Owned(f.to_string())),
         Value::Double(f) => Some(Cow::Owned(f.to_string())),
-        Value::Bytes(b) => match pg_type(col).as_str() {
-            "bytea" => Some(Cow::Owned(format!("\\x{}", hex::encode(b)))),
-            // A text column's bytes are UTF-8 already (its source column is a character type);
-            // a stray non-UTF-8 byte, which MySQL tolerates in TEXT, goes through lossily and
-            // PostgreSQL rejects it - the failure strict mode gives on the source.
-            _ => Some(String::from_utf8_lossy(b)),
-        },
+        Value::Bytes(b) if bytea => Some(Cow::Owned(format!("\\x{}", hex::encode(b)))),
+        // A text column's bytes are UTF-8 already (its source column is a character type); a stray
+        // non-UTF-8 byte, which MySQL tolerates in TEXT, goes through lossily and PostgreSQL
+        // rejects it - the failure strict mode gives on the source.
+        Value::Bytes(b) => Some(String::from_utf8_lossy(b)),
         Value::Date(y, m, d, h, i, s, us) => {
             // D5: a target has no zero date, so it is written NULL and read back as one only in
             // a column the layout marks NOT NULL (see [`CellRead`]).
@@ -3320,7 +3368,7 @@ pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> 
                 return None;
             }
             // A MySQL DATE column carries no time, so the target's `date` reads the same text.
-            if pg_type(col) == "date" {
+            if date {
                 return Some(Cow::Owned(format!("{y:04}-{m:02}-{d:02}")));
             }
             // A zero fraction is omitted, as both servers print it for a column without one.

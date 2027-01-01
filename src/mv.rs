@@ -583,39 +583,12 @@ pub async fn probe_pg(client: &tokio_postgres::Client, plan: &ViewPlan) -> Resul
     }
     let oids: Vec<u32> = columns.iter().map(|c| c.type_().oid()).collect();
     let mods: Vec<i32> = columns.iter().map(|c| c.type_modifier()).collect();
-    let printed = client
-        .query(
-            // `ROWS FROM` of two one-array calls, each `pg_catalog`-qualified: the multi-array
-            // `unnest(a, b)` is FROM-clause syntax the parser expands only unqualified.
-            "SELECT pg_catalog.format_type(t.oid, t.typmod) \
-             FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), \
-                             pg_catalog.unnest($2::pg_catalog.int4[])) \
-             WITH ORDINALITY AS t(oid, typmod, n) ORDER BY t.n",
-            &[&oids, &mods],
-        )
+    let printed = crate::pgsrc::read::type_names(client, &oids, &mods)
         .await
         .with_context(|| format!("reading the column types of view `{}`", plan.name))?;
-    anyhow::ensure!(
-        printed.len() == columns.len(),
-        "view `{}`: {} column types read for {} columns",
-        plan.name,
-        printed.len(),
-        columns.len()
-    );
     let mut cols = Vec::with_capacity(columns.len());
-    for (at, (c, row)) in columns.iter().zip(&printed).enumerate() {
-        let pg_type: Option<String> = row
-            .try_get(0)
-            .with_context(|| format!("the type of column `{}` (format_type: text)", c.name()))?;
-        let pg_type = pg_type.with_context(|| {
-            format!(
-                "view `{}`: the server names no type for column `{}` (oid {})",
-                plan.name,
-                c.name(),
-                c.type_().oid()
-            )
-        })?;
-        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(&pg_type);
+    for (at, (c, pg_type)) in columns.iter().zip(&printed).enumerate() {
+        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(pg_type);
         cols.push(MvCol {
             name: c.name().to_string(),
             src_name: c.name().to_string(),
@@ -2549,6 +2522,40 @@ pub async fn read_source(
     }
 }
 
+/// The statement of [`read_source`] on a PostgreSQL source (E3b): the plan's own family template
+/// ([`Layout::source_sql`], B2) with the chunk's key filter in that family, numbered from `$1`, and
+/// the values it binds. `None` reads the whole view, as [`read_source`] does for a plan the caller
+/// reads whole. A borrowed UNION branch is refused by name, as the build read refuses it
+/// ([`Layout::source_sql_family`]): no MySQL renderer stands in for it.
+pub(crate) fn read_source_pg(
+    plan: &ViewPlan,
+    layout: &Layout,
+    chunk: Option<&UnitChunk>,
+) -> Result<(String, Vec<Value>)> {
+    anyhow::ensure!(
+        plan.family == crate::dialect::Family::Postgres,
+        "view `{}` was planned as {:?} SQL: a PostgreSQL source reads only a plan of its own family",
+        plan.name,
+        plan.family
+    );
+    if plan.branch.is_some() || plan.branches.is_some() {
+        bail!(
+            "view `{}`: a UNION ALL read on a PostgreSQL source is not supported",
+            plan.name
+        );
+    }
+    let scoped = UnitChunk::scoped(plan, chunk.cloned());
+    match scoped.as_ref() {
+        Some(c) => {
+            let (f, p) = c
+                .filter_in(plan.family, &plan.unit_exprs, &layout.unit_kinds(), 1)
+                .map_err(|e| anyhow::anyhow!("view `{}`: {e}", plan.name))?;
+            Ok((layout.source_sql(Some(&f)), p))
+        }
+        None => Ok((layout.source_sql(None), Vec::new())),
+    }
+}
+
 /// The most parameters a statement may bind and still stay prepared on its connection once it has
 /// run ([`keeps_prepared`]).
 ///
@@ -2593,19 +2600,26 @@ where
     exec_rows(src, sql, params, !fresh).await
 }
 
-/// The rows of `sql` run once on `conn` with `params`. With `cache`, a statement [`keeps_prepared`]
-/// allows is run through the connection's statement cache; any other is prepared for this
-/// execution only and closed after it, failed or not.
-///
-/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
-/// per [`read_old`]): cached and at most 64 parameters, unchanged: the cached statement (a prepare
-/// round trip only on a cache miss) and one execute, its rows into the returned `Vec` as before.
-/// Otherwise one prepare (a round trip: a closed text is never cached), one execute and one
-/// COM_STMT_CLOSE the server does not answer (no round trip), plus the driver's O(1) cache removal
-/// (one hash of the text); nothing per row. The prepare caches the text first, so in a full cache
-/// it pushes out the least recently used statement, as any new text did before; the close frees
-/// that slot again, so large statements evict at most one cached statement per refill of the
-/// cache instead of one each.
+/// [`exec_source`] with each row turned into the caller's form by `f` as the driver reads it: one
+/// walk of the result set into the one returned `Vec`, with no `Vec` of the driver's rows beside
+/// it. Cost: [`exec_rows_map`]'s.
+pub(crate) async fn exec_source_map<T, U, F>(
+    src: &mut Conn,
+    sql: String,
+    params: Vec<Value>,
+    fresh: bool,
+    f: F,
+) -> Result<Vec<U>>
+where
+    T: FromRow + Send + 'static,
+    F: FnMut(T) -> U + Send,
+    U: Send,
+{
+    exec_rows_map(src, sql, params, !fresh, f).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`: [`exec_rows_map`] keeping each row as the
+/// driver decodes it.
 pub(crate) async fn exec_rows<C, T>(
     conn: &mut C,
     sql: String,
@@ -2616,11 +2630,41 @@ where
     C: Queryable,
     T: FromRow + Send + 'static,
 {
+    exec_rows_map(conn, sql, params, cache, |row: T| row).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`, each handed to `f` as it is read and its
+/// answer pushed into the returned `Vec`. With `cache`, a statement [`keeps_prepared`] allows is
+/// run through the connection's statement cache; any other is prepared for this execution only and
+/// closed after it, failed or not.
+///
+/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
+/// per [`read_old`]): cached and at most 64 parameters: the cached statement (a prepare round trip
+/// only on a cache miss) and one execute, one call of `f` per row into the one returned `Vec`
+/// (O(rows), bounded by the statement's result). Otherwise one prepare (a round trip: a closed
+/// text is never cached), one execute and one COM_STMT_CLOSE the server does not answer (no round
+/// trip), plus the driver's O(1) cache removal (one hash of the text); nothing more per row. The
+/// prepare caches the text first, so in a full cache it pushes out the least recently used
+/// statement, as any new text did before; the close frees that slot again, so large statements
+/// evict at most one cached statement per refill of the cache instead of one each.
+pub(crate) async fn exec_rows_map<C, T, U, F>(
+    conn: &mut C,
+    sql: String,
+    params: Vec<Value>,
+    cache: bool,
+    f: F,
+) -> Result<Vec<U>>
+where
+    C: Queryable,
+    T: FromRow + Send + 'static,
+    F: FnMut(T) -> U + Send,
+    U: Send,
+{
     if cache && keeps_prepared(params.len()) {
-        return Ok(conn.exec(sql, params).await?);
+        return Ok(conn.exec_map(sql, params, f).await?);
     }
     let stmt = conn.prep(sql).await?;
-    let rows = conn.exec(&stmt, params).await;
+    let rows = conn.exec_map(&stmt, params, f).await;
     let closed = conn.close(stmt).await;
     let rows = rows?;
     closed?;
@@ -2686,12 +2730,12 @@ pub async fn read_source_filtered(
     fresh: bool,
 ) -> Result<Vec<Vec<Value>>> {
     let sql = layout.source_sql(filter);
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    let rows = exec_source_map(src, sql, params, fresh, |r: Row| {
+        layout.normalize_source(r.unwrap())
+    })
+    .await?;
     Metrics::add(&metrics.source_queries, 1);
-    Ok(rows
-        .into_iter()
-        .map(|r| layout.normalize_source(r.unwrap()))
-        .collect())
+    Ok(rows)
 }
 
 /// The plan-aware form of [`read_source_filtered`]. Ordinary plans delegate to the upstream
@@ -2709,12 +2753,12 @@ async fn read_source_filtered_for_plan(
         return read_source_filtered(src, layout, filter, params, metrics, fresh).await;
     }
     let sql = layout.source_sql_for_plan(plan, filter);
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    let rows = exec_source_map(src, sql, params, fresh, |r: Row| {
+        layout.normalize_source(r.unwrap())
+    })
+    .await?;
     Metrics::add(&metrics.source_queries, 1);
-    Ok(rows
-        .into_iter()
-        .map(|r| layout.normalize_source(r.unwrap()))
-        .collect())
+    Ok(rows)
 }
 
 /// How one unit column of [`units_sql`] comes back from the server, and what turns it into the
@@ -3145,6 +3189,25 @@ pub async fn vanished(
     metrics: &Metrics,
     fresh: bool,
 ) -> Result<Vanished> {
+    let (sql, params, keys) = vanished_statement(plan, layout, chunk)?;
+    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    Metrics::add(&metrics.source_queries, 1);
+    let types = unit_types(layout);
+    let answers: HashSet<Key> = rows
+        .into_iter()
+        .map(|r| unit_datums(&layout.reads.unit, &types, r.unwrap()))
+        .collect();
+    Ok(vanished_of(keys, &answers))
+}
+
+/// The checks and the statement of [`vanished`], in the plan's family, with the chunk's keys the
+/// answer is compared with ([`vanished_of`]). A PostgreSQL source runs the same statement on its
+/// own session (`crate::pgsrc::read`, E3b) and keys its answers with the stream's decoder.
+pub(crate) fn vanished_statement(
+    plan: &ViewPlan,
+    layout: &Layout,
+    chunk: &UnitChunk,
+) -> Result<(String, Vec<Value>, Vec<Key>)> {
     streamable(plan, layout)?;
     let n_units = plan.unit_exprs.len();
     // (The chunk filter binds a parameter per key column, as `read_source` does. A chunk of its own
@@ -3165,23 +3228,19 @@ pub async fn vanished(
         )
     };
     let (sql, params) = chunk_units_sql(plan, layout, chunk)?;
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
-    Metrics::add(&metrics.source_queries, 1);
-    let types = unit_types(layout);
-    let answers: HashSet<Key> = rows
-        .into_iter()
-        .map(|r| unit_datums(&layout.reads.unit, &types, r.unwrap()))
-        .collect();
+    Ok((sql, params, keys))
+}
+
+/// What [`vanished`] answers for the chunk `keys` given the unit keys the source `answers` with.
+pub(crate) fn vanished_of(keys: Vec<Key>, answers: &HashSet<Key>) -> Vanished {
     // (Every answer that is one of the chunk's own keys settles that key: it has rows. An answer
     // that is none of them is a key the server matched to a chunk key without spelling it the same
     // way — a collation variant — and no key of this chunk can be trusted to be absent then.)
     let asked: HashSet<&Key> = keys.iter().collect();
     if answers.iter().any(|a| !asked.contains(a)) {
-        return Ok(Vanished::Ambiguous);
+        return Vanished::Ambiguous;
     }
-    Ok(Vanished::Keys(
-        keys.into_iter().filter(|k| !answers.contains(k)).collect(),
-    ))
+    Vanished::Keys(keys.into_iter().filter(|k| !answers.contains(k)).collect())
 }
 
 /// The datums a row is compared and grouped by in [`diff`]: JSON values (MySQL/Percona `json`
@@ -4731,8 +4790,9 @@ mod tests {
     }
 
     /// E3a: a PostgreSQL plan's layout reads no epoch (its `timestamptz` is exact text in a UTC
-    /// session), and its build read is the plan's own whole-rows statement, cast to text by
-    /// position under the layout's names — no epoch, no requote, nothing MySQL's.
+    /// session), and its build read is the plan's own whole-rows statement, read by position as
+    /// each column's output text (E3b, `crate::pgsrc::read::text_read`) under the layout's names —
+    /// no epoch, no requote, nothing MySQL's.
     #[test]
     fn a_postgres_layout_reads_no_epoch_and_its_build_read_wraps_the_plan() {
         let p = ev_plan_pg("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) FROM ev GROUP BY g");
@@ -4746,11 +4806,19 @@ mod tests {
         let rows = l.source_sql(None);
         assert!(!rows.contains("EXTRACT") && !rows.contains('`'), "{rows}");
         let read = crate::pgsrc::build::build_read_sql(&l, &p).unwrap();
+        let item = |c: &str, label: &str| {
+            format!(
+                "CASE WHEN _lv_read.{c} IS NULL THEN NULL ELSE pg_catalog.format('%s', \
+                 _lv_read.{c}) END AS \"{label}\""
+            )
+        };
         assert_eq!(
             read,
             format!(
-                "SELECT _lv_read.c1::text AS \"g\", _lv_read.c2::text AS \"mx\", \
-                 _lv_read.c3::text AS \"count\" FROM ({rows}) AS _lv_read(c1, c2, c3)"
+                "SELECT {}, {}, {} FROM ({rows}) AS _lv_read(c1, c2, c3)",
+                item("c1", "g"),
+                item("c2", "mx"),
+                item("c3", "count")
             )
         );
         // A plan of the other family is not this source's to read.

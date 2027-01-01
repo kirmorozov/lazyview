@@ -1014,6 +1014,7 @@ impl Engine {
             pg_ack_hold: Default::default(),
             pg_ack_recheck: None,
             pg_reopen: false,
+            pg_fence: None,
             pg_first_build: None,
             pg_delivered: false,
             replay_until: None,
