@@ -8,7 +8,7 @@ name: ci
 # prints the whole table (units -> check names -> test binaries -> flavors), and `--required BASE HEAD`
 # the checks a diff needs (the landing gate reads it).
 #   DOCS-ONLY pull_request -> lint + `unit tests` (which has nothing to run and says so): minutes.
-#   DRAFT pull_request     -> lint, helm, unit tests (from the build-tests artifact), deny, features.
+#   DRAFT pull_request     -> lint, helm, unit tests (from the build-tests artifact), golden plans, library shape, deny, features.
 #                             No server, no container. Workers push WIP at least every 60 min (host rule).
 #   pull_request (ready)   -> the same, plus what its paths select: e.g. orchestration code (src/engine/*)
 #                             the latest-LTS cells with the slow tier, chaos on mysql84 + mariadb1011, the
@@ -169,9 +169,7 @@ name: ci
 # Images are published to ghcr.io/kirmorozov/lazyview only for pushes:
 #   main  -> `image`   (needs lint + unit + e2e; the integration jobs run alongside, not required)
 #   v*    -> `release` (needs lint + unit + e2e + the integration matrix + the multi-server job +
-#                       the supply-chain gate: deny + scan-image + features; the matrix's 16 blocking
-#                       group cells must pass, its 4 advisory cells run with
-#                       continue-on-error and cannot block it)
+#                       the supply-chain gate: deny + scan-image + features)
 # Pull requests never get registry credentials and never push.
 # There is no workflow-level path filter (it was #369: a docs-only PR started no run, which a required
 # `unit tests` check cannot live with). The `scope` job below routes the PR's files through the map
@@ -422,7 +420,7 @@ jobs:
     # (src/binlog*, src/source, src/fence*, src/meta.rs, src/engine/*, src/coord.rs, src/config.rs,
     # the cluster suites and families, ci.yml).
     if: needs.scope.outputs.cluster == 'true'
-    needs: scope
+    needs: [scope, build-tests]
     runs-on: ubuntu-24.04
     # bootstrap 4 servers 8 + channel + 2 suites x 8 + logs.
     timeout-minutes: 30
@@ -430,6 +428,7 @@ jobs:
       COMPOSE_FILE: docker-compose.test.yml
       COMPOSE_PROFILES: cluster
       SERVICES: mysql84a mysql84b mariadb114a mariadb114b
+      LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -445,25 +444,23 @@ jobs:
         run: scripts/ci-compose-pull.sh $SERVICES
       - name: start the writers (in the background)
         run: docker compose up -d --quiet-pull mysql84a mariadb114a
-      - name: rust ${{ env.RUST_TOOLCHAIN }}
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: get the test binaries (built once by build-tests)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # Reads the integration matrix's cache (its mysql84 job writes it); never writes one.
-          shared-key: integration
-          save-if: false
-      - name: build the streaming suite
-        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
-        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
-        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
-        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
-        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
-        # (error: unexpected argument). A `|` block keeps them two lines.
-        run: |
-          cargo test --locked --test binlog_stream --no-run
-          cargo test --locked --test failover_source --no-run
+          name: test-bins-cluster
+          path: ci-bins-tar
+      - name: get the test binaries (built once by build-tests) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-cluster
+          path: ci-bins-tar
+      - name: unpack the test binaries
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst
       - name: wait for the writers
         run: docker compose up -d --wait --wait-timeout 300 mysql84a mariadb114a
       - name: start and wait for the readers
@@ -520,7 +517,7 @@ jobs:
           # Strict on the named tests: a SKIP here fails the step instead of hiding a lost lane.
           LAZYVIEW_TEST_STRICT: "stream_items_rows_positions_and_resume,stream_resume_by_gtid"
         run: |
-          cargo test --locked --test binlog_stream -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv binlog_stream -- --test-threads=1 --color never \
             stream_items_rows_positions_and_resume stream_resume_by_gtid \
             stream_resume_by_gtid_requires_the_source_to_cover_the_state 2>&1 | tee async-mysql84a.log
           for t in stream_items_rows_positions_and_resume stream_resume_by_gtid \
@@ -535,7 +532,7 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "stream_items_rows_positions_and_resume,stream_resume_by_gtid"
         run: |
-          cargo test --locked --test binlog_stream -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv binlog_stream -- --test-threads=1 --color never \
             stream_items_rows_positions_and_resume stream_resume_by_gtid \
             stream_resume_by_gtid_requires_the_source_to_cover_the_state 2>&1 | tee async-mariadb114a.log
           for t in stream_items_rows_positions_and_resume stream_resume_by_gtid \
@@ -561,7 +558,7 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
         run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv failover_source -- --test-threads=1 --color never \
             failover_async_promote_and_resume 2>&1 | tee failover-promote-mysql84a.log
           grep -q "^test failover_async_promote_and_resume \.\.\. ok$" failover-promote-mysql84a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mysql84a/mysql84b pair"; exit 1; }
       # The same scenario on the mariadb114 pair runs further down, right before the endpoint-switch
@@ -631,7 +628,7 @@ jobs:
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
           cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
-          cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mysql84a.log
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mysql84a.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
           # Anti-vacuity, read the way libtest computes its own verdict: (a) every named case
@@ -672,7 +669,7 @@ jobs:
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
           cases="read_endpoint_without_settings_reads_the_source read_endpoint_lagging_reader_is_waited_for read_endpoint_lagging_reader_fails_at_the_bound read_endpoint_delayed_applier_completes_with_correct_rows read_endpoint_blocked_lookup_is_cancelled_at_the_deadline read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence read_endpoint_runtime_rebuild_anchors_at_the_stream_server"
-          cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mariadb114a.log
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-mariadb114a.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
           # Anti-vacuity, read the way libtest computes its own verdict: (a) every named case
@@ -709,7 +706,7 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "failover_async_promote_and_resume"
         run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv failover_source -- --test-threads=1 --color never \
             failover_async_promote_and_resume 2>&1 | tee failover-promote-mariadb114a.log
           grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" failover-promote-mariadb114a.log || { echo "::error::failover_async_promote_and_resume did not run and pass on the mariadb114a/mariadb114b pair"; exit 1; }
       # #684: the server behind ONE endpoint name changes under a running engine (a VIP or DNS
@@ -728,7 +725,7 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "failover_endpoint_switch_mid_run"
         run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv failover_source -- --test-threads=1 --color never \
             failover_endpoint_switch_mid_run 2>&1 | tee failover-endpoint-switch.log
           grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" failover-endpoint-switch.log || { echo "::error::failover_endpoint_switch_mid_run did not run and pass on the two pairs"; exit 1; }
       - name: collect server logs
@@ -766,7 +763,7 @@ jobs:
     # (src/binlog*, src/source, src/fence*, src/meta.rs, src/engine/*, src/coord.rs, src/config.rs,
     # the cluster suites and families, ci.yml).
     if: needs.scope.outputs.cluster == 'true'
-    needs: scope
+    needs: [scope, build-tests]
     runs-on: ubuntu-24.04
     # 3-node bootstrap with SST 12 + preflight 2 + suite 10 + logs.
     timeout-minutes: 40
@@ -774,6 +771,7 @@ jobs:
       COMPOSE_FILE: docker-compose.test.yml
       COMPOSE_PROFILES: cluster
       SERVICES: galera114-1 galera114-2 galera114-3
+      LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -791,25 +789,23 @@ jobs:
           GALERA_BOOTSTRAP: "ON"
           GALERA_ADDRESS_1: gcomm://
         run: docker compose up -d --quiet-pull galera114-1
-      - name: rust ${{ env.RUST_TOOLCHAIN }}
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: get the test binaries (built once by build-tests)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # Reads the integration matrix's cache (its mysql84 job writes it); never writes one.
-          shared-key: integration
-          save-if: false
-      - name: build the streaming suite
-        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
-        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
-        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
-        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
-        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
-        # (error: unexpected argument). A `|` block keeps them two lines.
-        run: |
-          cargo test --locked --test binlog_stream --no-run
-          cargo test --locked --test failover_source --no-run
+          name: test-bins-cluster
+          path: ci-bins-tar
+      - name: get the test binaries (built once by build-tests) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-cluster
+          path: ci-bins-tar
+      - name: unpack the test binaries
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst
       - name: wait for node 1 (Synced)
         run: docker compose up -d --wait --wait-timeout 300 galera114-1
       - name: join nodes 2 and 3 by node 1's address
@@ -864,7 +860,7 @@ jobs:
           # named here and asserted as passing below.
           LAZYVIEW_TEST_STRICT: "stream_resume_by_gtid"
         run: |
-          cargo test --locked --test binlog_stream -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv binlog_stream -- --test-threads=1 --color never \
             stream_resume_by_gtid stream_resume_by_gtid_requires_the_source_to_cover_the_state 2>&1 | tee galera-tests.log
           for t in stream_resume_by_gtid \
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
@@ -886,7 +882,7 @@ jobs:
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
           cases="read_endpoint_without_settings_reads_the_source read_endpoint_galera_reads_are_causal_never_stale read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back read_endpoint_refuses_reader_the_flavor_cannot_fence"
-          cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-galera114.log
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-galera114.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
           # Anti-vacuity, read the way libtest computes its own verdict: (a) every named case
@@ -919,7 +915,7 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "failover_galera_member_switch"
         run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv failover_source -- --test-threads=1 --color never \
             failover_galera_member_switch 2>&1 | tee failover-galera-tests.log
           grep -q "^test failover_galera_member_switch \.\.\. ok$" failover-galera-tests.log || { echo "::error::failover_galera_member_switch did not run and pass on the galera114 trio"; exit 1; }
       - name: collect server logs
@@ -969,13 +965,14 @@ jobs:
     # (src/binlog*, src/source, src/fence*, src/meta.rs, src/engine/*, src/coord.rs, src/config.rs,
     # the cluster suites and families, ci.yml).
     if: needs.scope.outputs.cluster == 'true'
-    needs: scope
+    needs: [scope, build-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       COMPOSE_FILE: docker-compose.test.yml
       COMPOSE_PROFILES: cluster
       SERVICES: pxc84-1 pxc84-2 pxc84-3
+      LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -993,25 +990,23 @@ jobs:
           PXC_BOOTSTRAP: "ON"
           PXC_ADDRESS_1: gcomm://
         run: docker compose up -d --quiet-pull pxc84-1
-      - name: rust ${{ env.RUST_TOOLCHAIN }}
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: get the test binaries (built once by build-tests)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # Reads the integration matrix's cache (its mysql84 job writes it); never writes one.
-          shared-key: integration
-          save-if: false
-      - name: build the streaming suite
-        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
-        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
-        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
-        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
-        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
-        # (error: unexpected argument). A `|` block keeps them two lines.
-        run: |
-          cargo test --locked --test binlog_stream --no-run
-          cargo test --locked --test failover_source --no-run
+          name: test-bins-cluster
+          path: ci-bins-tar
+      - name: get the test binaries (built once by build-tests) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-cluster
+          path: ci-bins-tar
+      - name: unpack the test binaries
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst
       - name: wait for node 1 (Synced)
         run: docker compose up -d --wait --wait-timeout 300 pxc84-1
       - name: join nodes 2 and 3 by node 1's address
@@ -1078,7 +1073,7 @@ jobs:
           # named here and asserted as passing below.
           LAZYVIEW_TEST_STRICT: "stream_resume_by_gtid"
         run: |
-          cargo test --locked --test binlog_stream -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv binlog_stream -- --test-threads=1 --color never \
             stream_resume_by_gtid stream_resume_by_gtid_requires_the_source_to_cover_the_state 2>&1 | tee pxc-tests.log
           for t in stream_resume_by_gtid \
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
@@ -1097,7 +1092,7 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "failover_pxc_lease_standby"
         run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv failover_source -- --test-threads=1 --color never \
             failover_pxc_lease_standby 2>&1 | tee lease-pxc-tests.log
           grep -q "^test failover_pxc_lease_standby \.\.\." lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
           grep -qE "^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out" lease-pxc-tests.log || { echo "::error::failover_pxc_lease_standby did not run and pass on pxc84-1"; exit 1; }
@@ -1121,7 +1116,7 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "failover_pxc_member_switch"
         run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv failover_source -- --test-threads=1 --color never \
             failover_pxc_member_switch 2>&1 | tee failover-pxc-tests.log
           grep -q "^test failover_pxc_member_switch \.\.\. ok$" failover-pxc-tests.log || { echo "::error::failover_pxc_member_switch did not run and pass on the pxc84 trio"; exit 1; }
       - name: collect server logs
@@ -1179,13 +1174,14 @@ jobs:
     # (src/binlog*, src/source, src/fence*, src/meta.rs, src/engine/*, src/coord.rs, src/config.rs,
     # the cluster suites and families, ci.yml).
     if: needs.scope.outputs.cluster == 'true'
-    needs: scope
+    needs: [scope, build-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
       COMPOSE_FILE: docker-compose.test.yml
       COMPOSE_PROFILES: cluster
       SERVICES: gr84-1 gr84-2 gr84-3
+      LAZYVIEW_TEST_ENGINE_BIN: ci-bins/lazyview
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1200,25 +1196,23 @@ jobs:
         run: scripts/ci-compose-pull.sh $SERVICES
       - name: start node 1 (in the background)
         run: docker compose up -d --quiet-pull gr84-1
-      - name: rust ${{ env.RUST_TOOLCHAIN }}
-        run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-          rustup default "$RUST_TOOLCHAIN"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: get the test binaries (built once by build-tests)
+        id: bins-get
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          # Reads the integration matrix's cache (its mysql84 job writes it); never writes one.
-          shared-key: integration
-          save-if: false
-      - name: build the streaming suite
-        # Both suites are prebuilt while the servers boot, so a compile error stops the lane at
-        # its own build step instead of surfacing at the first scenario. What broke here (PR #558
-        # round 1, CI run 47471159828): the failover_source line was added as a continuation of
-        # the single-line plain scalar above -- YAML folds it into ONE shell command, and cargo
-        # takes `failover_source` for a filter and `--no-run` for the value of `--test`
-        # (error: unexpected argument). A `|` block keeps them two lines.
-        run: |
-          cargo test --locked --test binlog_stream --no-run
-          cargo test --locked --test failover_source --no-run
+          name: test-bins-cluster
+          path: ci-bins-tar
+      - name: get the test binaries (built once by build-tests) (retry)
+        if: steps.bins-get.outcome == 'failure'
+        timeout-minutes: 5
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-bins-cluster
+          path: ci-bins-tar
+      - name: unpack the test binaries
+        run: tar -I zstd -xf ci-bins-tar/test-bins.tar.zst
       - name: wait for node 1
         run: docker compose up -d --wait --wait-timeout 300 gr84-1
       - name: bootstrap the group and join nodes 2 and 3
@@ -1295,7 +1289,7 @@ jobs:
           # named here and asserted as passing below.
           LAZYVIEW_TEST_STRICT: "stream_resume_by_gtid"
         run: |
-          cargo test --locked --test binlog_stream -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv binlog_stream -- --test-threads=1 --color never \
             stream_resume_by_gtid stream_resume_by_gtid_requires_the_source_to_cover_the_state 2>&1 | tee gr-tests.log
           for t in stream_resume_by_gtid \
                    stream_resume_by_gtid_requires_the_source_to_cover_the_state; do
@@ -1319,7 +1313,7 @@ jobs:
           # selected fails the leg instead of vanishing from it (the shape of the lane's own
           # runner, tmp/out/lvs-gtid/read-endpoint-lag-tests/run-one.sh).
           cases="read_endpoint_without_settings_reads_the_source read_endpoint_gr_secondary_never_stale_and_guard_is_bounded read_endpoint_refuses_reader_that_is_the_writer read_endpoint_refuses_unreachable_reader_without_falling_back"
-          cargo test --locked --test read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-gr84.log
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv read_endpoint -- --test-threads=1 --color never $cases 2>&1 | tee read-endpoint-gr84.log
           rc=${PIPESTATUS[0]}
           n=$(set -- $cases; echo $#)
           # Anti-vacuity, read the way libtest computes its own verdict: (a) every named case
@@ -1355,7 +1349,7 @@ jobs:
           LAZYVIEW_TEST_REQUIRE_MULTI: "0"
           LAZYVIEW_TEST_STRICT: "failover_gr_primary_change"
         run: |
-          cargo test --locked --test failover_source -- --test-threads=1 --color never \
+          scripts/ci-run-binaries.sh ci-bins/ci-manifest.tsv failover_source -- --test-threads=1 --color never \
             failover_gr_primary_change 2>&1 | tee failover-gr-tests.log
           grep -q "^test failover_gr_primary_change \.\.\. ok$" failover-gr-tests.log || { echo "::error::failover_gr_primary_change did not run and pass on the gr84 trio"; exit 1; }
       - name: collect server logs
@@ -2351,11 +2345,6 @@ jobs:
     # and EVERY integration-suite binary (tests/*.rs) exactly once, and hands them to the run jobs
     # as one artifact per job group, test-bins-<group> (scripts/ci-cells.sh --bin-groups): ci-bins/
     # with the group's executables, the engine and their ci-manifest.tsv lines ("<suite>\t<exe>").
-    # No run job compiles anything -- they download their artifact
-    # and exec the binaries through scripts/ci-run-binaries.sh (no rustup, no rust-cache restore,
-    # no cargo in those jobs at all). Draft PRs run no heavy job, so this job is also the cut that
-    # makes a draft cheap. On a cache miss the build is ~10-15 min (it was paid inside every matrix
-    # job before); on a hit ~1-2 min + upload.
     name: build test binaries
     needs: scope
     # NO `base_covered` clause here, and that is load-bearing (#647): every cell of the integration
@@ -2472,6 +2461,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: test-bins-golden-plans, path: test-bins/golden-plans/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: test-bins-cluster, path: test-bins/cluster/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: test-bins-integration-multi, path: test-bins/integration-multi/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: test-bins-integration-pg, path: test-bins/integration-pg/test-bins.tar.zst, retention-days: 1, compression-level: 0, if-no-files-found: error}
@@ -2489,7 +2480,7 @@ jobs:
     # binaries from `build-tests`, starts its GROUP's servers with ONE `docker compose up` and runs
     # its binary shard against all of them at once -- LAZYVIEW_TEST_DSNS names them all and
     # tests/common/mod.rs:1434-1452 (scenario()) runs each test against every server in parallel, exactly
-    # how the PostgreSQL jobs run pg17-pg19 in one job. No run job compiles anything. The comprehensive
+    # how the PostgreSQL jobs run pg17-pg19 in one job. The comprehensive
     # cells above are the set: a push, a ci:full pull request and a manual run get all of
     # them, a ready pull request gets the ones `scope` selects from its paths (scripts/ci-cells.sh,
     # owner 2026-12-01: "a pull request's own run covers what it touches").
@@ -4564,8 +4555,7 @@ jobs:
     # 11 blocking legs + 3 advisory legs + 15 image pulls + the servers' wait (no build: the
     # binaries are the build-tests artifact).
     timeout-minutes: 45
-    # The target baseline is proven by integration-pg before the sources are fanned out over it.
-    needs: [scope, integration-pg]
+    needs: [scope, build-tests]
     env:
       COMPOSE_FILE: docker-compose.test.yml
       # `prerelease` unlocks mariadb132-pre, the one pre-release source left (the same profile the

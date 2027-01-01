@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Runs named integration suites from PREBUILT binaries ("build once, fan out the runs", owner
 # 2026-11-26): the `build-tests` job of .github/workflows/ci.yml compiles every test binary once
-# and uploads it with a manifest; the run jobs download that artifact and call this script instead
-# of `cargo test` -- no rustup, no rust-cache, no cargo in those jobs at all. The harness resolves
+# and uploads it with a manifest; artifact consumers download it and call this script instead
+# of `cargo test`. The harness resolves
 # the engine to spawn through LAZYVIEW_TEST_ENGINE_BIN (tests/common/engineproc.rs), which the
 # steps point at the artifact's copy of the binary.
 #

@@ -388,7 +388,7 @@ impl Engine {
         &mut self,
         sql: String,
         params: Vec<Value>,
-    ) -> Result<Vec<mysql_async::Row>> {
+    ) -> Result<Vec<Vec<Value>>> {
         let fresh = self.caps.fresh_snapshot;
         self.read_statement(async |c| c.exec_source(sql, params, fresh).await)
             .await
@@ -741,11 +741,12 @@ impl Engine {
     }
 }
 
-/// One statement's rows, answered on the session a [`Reads`] implementation holds. The futures
+/// One statement's rows, answered on the session a [`Reads`] implementation holds: each row its
+/// values in statement order, the neutral rows both source families answer (E3b). The futures
 /// borrow `self` (both implementors keep their session behind `&mut self`), so they are handed
 /// out pinned; `Reads` is used generically, never as `dyn`.
 pub(super) type RowsFut<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<mysql_async::Row>>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<Value>>>> + Send + 'a>>;
 
 /// A source statement consumed row by row, without collecting its result set.
 pub(super) type SourceRowsFut<'a> =
@@ -796,7 +797,7 @@ pub(super) trait Reads {
         &'a mut self,
         sql: String,
         params: Vec<Value>,
-        on_row: &'a mut (dyn FnMut(mysql_async::Row) + Send + 'a),
+        on_row: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
     ) -> SourceRowsFut<'a> {
         let rows = self.source(sql, params);
         Box::pin(async move {
@@ -859,7 +860,7 @@ impl Reads for Engine {
         &'a mut self,
         sql: String,
         params: Vec<Value>,
-        on_row: &'a mut (dyn FnMut(mysql_async::Row) + Send + 'a),
+        on_row: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
     ) -> SourceRowsFut<'a> {
         let metrics = self.metrics.clone();
         self.metrics.beat();
@@ -1054,7 +1055,7 @@ pub(super) async fn derive_pending<R: Reads + ?Sized>(
                 }
             };
             for row in out {
-                let key: Key = row.unwrap().into_iter().map(Datum::from_value).collect();
+                let key: Key = row.into_iter().map(Datum::from_value).collect();
                 match sink {
                     accumulate::DeriveSink::Units => {
                         dirty.insert_unit(key);
@@ -1300,11 +1301,11 @@ pub(super) async fn lookup<R: Reads + ?Sized>(
     Ok(())
 }
 
-/// The units of the rows a source read answered: `Row`'s outer `Option` is the row itself (the
-/// statements here select the unit columns of rows that exist), so an answered row is a unit.
-pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<mysql_async::Row>) {
+/// The units of the rows a source read answered (the statements here select the unit columns of
+/// rows that exist), so an answered row is a unit.
+pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<Vec<Value>>) {
     for r in rows {
-        let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
+        let key: Key = r.into_iter().map(Datum::from_value).collect();
         units.insert(key);
     }
 }

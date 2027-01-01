@@ -377,20 +377,17 @@ struct Lag {
 /// [`owe_excluded_target`]. The two shapes are the two reasons a round skips a target: it is
 /// re-deriving the view (so nothing is knowable per key), or it applied the units it carried while
 /// this target stood aside.
-enum RoundDebt<'a> {
+enum RoundDebt {
     /// A whole-view round: a rebuild, or a change no key list can name. `posted` marks the debt as
     /// #214-posted as well, the way `note_refresh` does when the round's changes postdate a
     /// claimed retry's read; the rebuild that excludes a maintained target is not that case, and
     /// says so with `false`.
     WholeView { posted: bool },
-    /// The units the round carried for the targets it wrote, owed to the one it did not; `all` is a
-    /// whole-view debt the engine cannot list per key either (a cascade gap window, an XA COMMIT the
-    /// reader never saw, a change no trace could follow).
-    Units {
-        units: &'a UnitSet,
-        partial: &'a [UnitSet],
-        all: bool,
-    },
+    /// The units the round carried for the targets it wrote, owed to the one it did not. The sets
+    /// live in one shared [`lag::Fed`], so every excluded target takes a reference rather than a
+    /// copy of the round's buffer; `all` is a whole-view debt the engine cannot list per key either
+    /// (a cascade gap window, an XA COMMIT the reader never saw, a change no trace could follow).
+    Units { fed: Arc<lag::Fed>, all: bool },
 }
 
 /// Where a behind target's held bytes are, as reported by [`lag_holders_of`].
@@ -1815,7 +1812,7 @@ struct Engine {
     /// (target, table) → (when it was read, its index set as the catalog reported it). The engine's
     /// side of the owner's bound on the reconcile of 2026-12-04 — **one catalog read per target per
     /// RECHECK period, whatever number of views that target holds**: a table whose entry is younger
-    /// than [`IDX_READ_TTL`](crate::engine::indexes::Engine::IDX_READ_TTL) — half the period, so a
+    /// than the effective half-period read window — half the period, so a
     /// pass can never be answered forever out of one read — is answered from here, and
     /// only the tables without a young entry go into the one batched read a turn makes
     /// ([`crate::engine::reconcile`]). N views of one target come round on one tick of the grid
@@ -2018,6 +2015,11 @@ struct Engine {
     pg_ack_recheck: Option<Instant>,
     /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
     pg_reopen: bool,
+    /// The visibility answer of the PostgreSQL flush running now (E3b, lv-super's ruling: the
+    /// minimal flush fence): what `flush_draining` asked the stream's [`crate::pgsrc::fence`] once
+    /// before the flush, mapped by `pgsrc::fence::flush_step`, and what [`Engine::fence`] answers for
+    /// the whole of that flush. `None` outside it (and always on the MySQL family).
+    pg_fence: Option<crate::pgsrc::fence::FlushStep>,
     /// A PostgreSQL source's first build wave (E3a): the ONE exported snapshot every build the
     /// start begins reads at, `Some` only while the start begins those builds
     /// (`Engine::load_slots`). Each build holds its own clone until its read has taken the snapshot;
@@ -2761,6 +2763,10 @@ struct BuildSpec {
     check_side: bool,
     /// Refuse if a table `<name>` exists (one lazyview did not create).
     check_table: bool,
+    /// The managed, ready metadata row also permits the one-time pre-marker adoption check.
+    legacy: bool,
+    /// The definition's metadata row also identifies an interrupted build's pre-marker side table.
+    legacy_side: bool,
     /// The view's declared secondary indexes (#278, D1): created on the shadow table before it
     /// is filled — the one place a FULLTEXT index may be built (never a live `ALTER`), and where
     /// an over-budget or unsupported declaration fails the build before any target DDL.

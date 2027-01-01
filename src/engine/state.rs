@@ -648,6 +648,12 @@ impl Engine {
 
     /// Hands every view's counters since the last flush to the statistics aggregator: one
     /// non-blocking channel send per flush, no lock (see src/stats.rs).
+    ///
+    /// Cost (guard R3): once per flush and at most every 15 s in housekeeping, never per binlog
+    /// event. For V slots, P_v pending unit/partial/branch entries, F_v floor pins and R_v cache
+    /// routes, the fold is O(V + Σ_v(P_v + F_v + R_v)). The `Arc` clones in `Fold` are O(1)
+    /// reference clones, not deep copies. The clock-hook branch adds one optional atomic load and
+    /// O(1) arithmetic per slot.
     pub(super) fn publish_stats(&mut self) {
         let schema = &self.schema;
         let now_unix = crate::metrics::unix_now();
@@ -746,7 +752,16 @@ impl Engine {
                 if settled && self.clock.fed_ts > s.applied_ts {
                     s.applied_ts = self.clock.fed_ts;
                 }
-                let source_lag_seconds = self.clock.lag(s.applied_ts, settled);
+                // The production input is SourceClock::now(); the test-only offset is an input
+                // to this freshness fold, not a rewrite of source event/header timestamps. Keep
+                // the original lag path when the hook is unset, and use the pure lag_at seam only
+                // for an armed clock so the alert expression and its zero rules stay intact.
+                let source_lag_seconds = if self.cfg.test_clock_offset_ms.is_some() {
+                    let now = self.cfg.test_clock_now(self.clock.now());
+                    self.clock.lag_at(s.applied_ts, now, settled)
+                } else {
+                    self.clock.lag(s.applied_ts, settled)
+                };
                 crate::stats::Fold {
                     view: format!("{schema}.{}", s.name),
                     mode,

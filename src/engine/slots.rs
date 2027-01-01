@@ -12,7 +12,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// [`Engine::full_due`] over one slot and the configured `interval`, without the rest of the
 /// engine: the one formula of the refresh slot, which the flush waits for and the position
@@ -297,10 +297,11 @@ impl Engine {
     }
 
     pub(super) async fn retire_slot(&mut self, s: Slot) {
+        let def_id = s.def_id;
         if let Some(n) = s.next {
             n.task.abort();
             for t in &n.targets {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, def_id).await;
             }
         }
         let mut tables: Vec<(String, String)> = s
@@ -318,11 +319,11 @@ impl Engine {
             if self.slots.iter().any(|o| Self::slot_uses(o, &name)) {
                 continue;
             }
-            self.drop_owned(&name, &t).await;
+            self.drop_owned(&name, &t, Some(def_id)).await;
         }
     }
 
-    pub(super) async fn drop_owned(&mut self, name: &str, target: &str) {
+    pub(super) async fn drop_owned(&mut self, name: &str, target: &str, def_id: Option<u64>) {
         // Target DDL plus a meta write (the state row): behind the one leadership gate (lv-super
         // ruling 1, A-06) — a replaced or not-yet-provable instance drops nothing, on a target or
         // in the metadata; the ownership entry stays so the next Active pass still owns it.
@@ -337,15 +338,20 @@ impl Engine {
             return;
         }
         if self.cfg.drop_removed {
-            if let Some(t) = self.targets.get(target) {
+            if let (Some(t), Some(def_id)) = (self.targets.get(target), def_id) {
                 let ts = t.schema.clone();
+                let marker = crate::target::marker(name, def_id);
                 let dropped = self
                     .on_target(target, async |c, _| {
-                        c.drop_table(&ts, name, &Metrics::default()).await
+                        c.drop_table(&ts, name, &marker, &Metrics::default()).await
                     })
                     .await;
                 if let Err(e) = dropped {
-                    warn!("dropping {name}@{target}: {e:#}");
+                    if crate::target::is_foreign_table(&e) {
+                        error!("{e:#}");
+                    } else {
+                        warn!("dropping {name}@{target}: {e:#}");
+                    }
                 }
             }
         }
