@@ -13731,7 +13731,10 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 /// The window starts one period after the call, so what it measures is the pass AT REST: the caller
 /// has just watched every view converge, and one period is the engine's own time for the rounds that
 /// convergence left armed to come round and be done with. A leg that bounded the seconds right after
-/// `CREATE INDEX` would be measuring the build, not the cadence.
+/// `CREATE INDEX` would be measuring the build, not the cadence. The accelerated legs use 2 s rather
+/// than a sub-second cadence: the engine polls a turn's report every 250 ms (`IDX_POLL`) and a target
+/// read has its own round trip. At 400 ms the lead-in can end before those rounds are at rest, and a
+/// round can outlast a period; the window then measures scheduling latency, not the cadence promised.
 ///
 /// It returns nothing but a verdict, and measures what it saw into the run's log — the reads per
 /// period, the closest spacing, the polls — so a red says what the pass did rather than only that the
@@ -13935,7 +13938,7 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 specs.push(s);
             }
             add_views(&mut c, &specs).await?;
-            let mut eng = ctx.start_engine(&src, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")])?;
+            let mut eng = ctx.start_engine(&src, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "2000")])?;
             for &(name, _, _, idx) in views.iter() {
                 settle(
                     &mut eng,
@@ -13986,7 +13989,7 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
             let mut env = target_env(&[("pg", &pgdb.dsn)]);
             env.push((
                 "LAZYVIEW_TEST_INDEX_RECHECK_MS".to_string(),
-                "400".to_string(),
+                "2000".to_string(),
             ));
             let mut eng = ctx.start_engine(&src2, &ov_refs(&env))?;
             let cl = pg::connect(&pgdb.dsn).await?;
