@@ -247,9 +247,9 @@ impl UnitSet {
     /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys
     /// (`⌈ints / n⌉ + ⌈keys / n⌉` chunks, see [`key_chunk`]), all of them at once, keeping the set.
     /// Cost (guard R3): O(K) work for K keys and every chunk alive at once — one more copy of the
-    /// keys (a shared tuple key only an `Arc` clone). Use this when the caller needs every chunk
-    /// at once; a caller that still needs the set afterwards can borrow a stream with
-    /// [`Self::chunks_ref`], and a reader that is done with the set can use [`Self::into_chunks`].
+    /// keys (a shared tuple key only an `Arc` clone). It is for a caller that needs every chunk
+    /// at once and keeps the set; a reader that is done with the set streams it with
+    /// [`Self::into_chunks`], one chunk at a time.
     pub fn chunks(&self, n: usize) -> Vec<UnitChunk> {
         let n = n.max(1);
         let mut out = Vec::new();
@@ -274,37 +274,6 @@ impl UnitSet {
         #[cfg(test)]
         chunk_work::built(out.len() as u64);
         out
-    }
-
-    /// The chunks of [`Self::chunks`] built one at a time from a borrowed set. The set stays
-    /// alive for callers that return it afterwards, as the refresh does. Integer keys come from
-    /// the set's own iterator (sorted within each chunk, as with [`Self::into_chunks`]); no
-    /// whole-set sorted copy or Vec of chunks is made. Each key is cloned only into the chunk
-    /// currently being built, so one chunk is alive at a time.
-    /// Cost (guard R3): O(n log n) per integer chunk (the bounded sort) and O(n) per other chunk,
-    /// with at most `n` keys in the live chunk allocation.
-    pub fn chunks_ref(&self, n: usize) -> impl Iterator<Item = UnitChunk> + '_ {
-        let n = n.max(1);
-        let mut ints = self.ints.iter();
-        let mut ints_left = self.ints.len() as usize;
-        let mut keys = self.keys.iter().cloned();
-        let mut keys_left = self.keys.len();
-        std::iter::from_fn(move || {
-            if ints_left > 0 {
-                let mut v = Vec::with_capacity(n.min(ints_left));
-                v.extend(ints.by_ref().take(n).map(intset::to_i64));
-                v.sort_unstable();
-                ints_left -= v.len();
-                #[cfg(test)]
-                chunk_work::built(1);
-                return Some(UnitChunk::Ints(v));
-            }
-            let c = key_chunk(&mut keys, n, keys_left)?;
-            keys_left -= c.len();
-            #[cfg(test)]
-            chunk_work::built(1);
-            Some(c)
-        })
     }
 
     /// The keys of [`Self::chunks`] in as many chunks of at most `n` keys — integer chunks first,
