@@ -154,7 +154,7 @@ fn refused_lineage_fallback_formulations() -> Vec<String> {
         format!("{select} FROM items c JOIN kinds k ON k.id = c.kind_id JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id WHERE {semi}"),
         format!("{select} FROM items c, items a, kinds k WHERE (a.id = c.id OR c.kind_id = a.owner_id) AND k.id IN (c.kind_id) AND {semi}"),
         format!("WITH w AS ({select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}) SELECT w.child_id, w.ancestor_id FROM w"),
-        format!("SELECT d.child_id, d.ancestor_id FROM (SELECT {select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}) d"),
+        format!("SELECT d.child_id, d.ancestor_id FROM ({select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}) d"),
         format!("{select} FROM items c JOIN items a ON a.id IN (c.id) OR c.kind_id IN (a.owner_id) JOIN kinds k ON k.id IN (c.kind_id) WHERE {semi}"),
         format!("{select} FROM items c JOIN items a ON c.id = a.id OR a.owner_id = c.kind_id JOIN kinds k ON c.kind_id = k.id WHERE EXISTS (SELECT 1 FROM item_links l WHERE c.id = l.child_id)"),
     ]
