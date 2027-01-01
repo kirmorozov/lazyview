@@ -100,7 +100,7 @@ struct Count {
 }
 
 async fn explain_count(c: &mut mysql_async::Conn, sql: &str) -> Result<Count> {
-    let rs: Vec<mysql_async::Row> = c.query(&format!("EXPLAIN ANALYZE {sql}")).await?;
+    let rs: Vec<mysql_async::Row> = c.query(format!("EXPLAIN ANALYZE {sql}")).await?;
     let mut examined = 0;
     let mut estimated = 0;
     let mut temp = false;
