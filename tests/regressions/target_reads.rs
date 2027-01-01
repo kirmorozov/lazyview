@@ -38,7 +38,7 @@ fn read_specs() -> Vec<ViewSpec> {
         ViewSpec::new(
             "r_target_left",
             Kind::Incremental,
-            "SELECT e.id AS unit, l.kind AS kind, COUNT(l.id) AS n FROM entities e LEFT JOIN links l ON l.entity_id = e.id GROUP BY e.id, l.kind",
+            "SELECT e.id AS unit, l.kind AS kind, l.id AS link FROM entities e LEFT JOIN links l ON l.entity_id = e.id",
         ),
         ViewSpec::new(
             "r_target_composite",
@@ -158,6 +158,7 @@ async fn cursor_keys(
 ) -> Result<BTreeSet<Vec<String>>> {
     let plan = plan_of(db, &spec.name, &spec.select).await?;
     let layout = mv::probe(c, &db.name, &plan).await?;
+    ensure!(!layout.unit_pos.is_empty(), "{}: no unit columns", spec.name);
     let mut stream = mv::target_units(c, &db.name, &spec.name, &plan, &layout, 64, metrics).await?;
     let mut out = BTreeSet::new();
     while let Some(keys) = stream.next_keys().await? {
