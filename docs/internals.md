@@ -159,9 +159,13 @@ table read, and lazyview reads source tables with non-locking `SELECT`s.
   joined straight on the unit, such as `left_table JOIN right_table ON left_table.parent_id =
   right_table.id`, one without a primary key, unit columns that can only be indexed by a prefix) are
   written as a multiset: the new copies of each row value go in first, then the surplus old copies are
-  deleted one per copy by their exact values — for this keyless form, a unit is never absent in
-  between. Statements
-  are bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000 placeholders. A
+  deleted one per copy by their values. The diff and the delete use the server's comparison: a DECIMAL
+  is compared by value (so `0` and `0.00` are one value), and a float zero is compared as `0` whatever
+  its sign. Each delete is capped at the surplus copies it removes (`LIMIT` on MySQL-family targets and
+  a `ctid` subselect on PostgreSQL), so a statement cannot remove more than the surplus after the new
+  copies are in. For this keyless form, a unit is never absent between the inserts and the deletes.
+  Statements are bounded by `LAZYVIEW_WRITE_BATCH_ROWS`, `LAZYVIEW_WRITE_BATCH_BYTES` and 60,000
+  placeholders. A
   table built by a version without upserts lacks the family's row index and is rebuilt once on
   resume. On a table with a declared UNIQUE the writes of a chunk are ordered so that no statement
   takes a unique value another row of the chunk still holds: frees before takes, and a changed row that
