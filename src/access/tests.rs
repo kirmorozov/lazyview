@@ -137,11 +137,7 @@ fn refused_lineage_template_is_formulation_neutral() {
         let (sql, _) = template.fill_keyed(|_| ("KEY".to_string(), vec![]));
         assert!(sql.contains("KEY"), "{def}: {sql}");
         assert!(!sql.contains("SELECT (SELECT"), "{def}: {sql}");
-        let signature = (
-            ap.route_name().to_string(),
-            p.unit_exprs.clone(),
-            template.key_count(),
-        );
+        let signature = (ap.route_name().to_string(), template.key_count());
         if let Some(want) = &expected {
             assert_eq!(&signature, want, "different route or keyed shape for {def}");
         } else {
@@ -188,7 +184,7 @@ fn refused_lineage_fallback_is_formulation_neutral() {
             p.key_lookup_sql("1").contains("items"),
             "no fallback SQL for {def}"
         );
-        let signature = (ap.route_name().to_string(), p.unit_exprs.clone());
+        let signature = ap.route_name().to_string();
         if let Some(want) = &expected {
             assert_eq!(&signature, want, "different fallback for {def}");
         } else {

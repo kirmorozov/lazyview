@@ -791,23 +791,14 @@ pub(super) trait Reads {
     /// One statement on a source session, counted as a lookup query of whoever runs it (and beat
     /// by the loop, which owns the liveness gauge — see [`Reads for Engine`]).
     fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_>;
-    /// One statement consumed row by row. The default keeps the existing buffered implementation
-    /// for readers that cannot keep hop answers; the engine overrides it with a real stream.
+    /// One statement consumed row by row, without collecting its result set. Every reader must
+    /// provide the stream; there is no buffered fallback that could retain a whole lookup answer.
     fn source_rows<'a>(
         &'a mut self,
         sql: String,
         params: Vec<Value>,
         on_row: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
-    ) -> SourceRowsFut<'a> {
-        let rows = self.source(sql, params);
-        Box::pin(async move {
-            let rows = rows.await?;
-            for row in rows {
-                on_row(row);
-            }
-            Ok(())
-        })
-    }
+    ) -> SourceRowsFut<'a>;
     /// The binlog position every change the lookups above could see is in the binlog before.
     fn snapshot(&mut self) -> PosFut<'_>;
     /// The chunk bound of the lookup statements (`Config::query_chunk`).
@@ -1256,10 +1247,12 @@ fn constant_lookup_sql(
 /// keys, where K is this flush's changed-key collection. `into_chunks(per)` then materializes one
 /// chunk of at most `per` keys at a time. Each chunk costs one indexed materialized lookup and at
 /// most one source statement (the bounded UNION or its ordinary fallback), never a whole-view
-/// read. SQL and parameters have the bounds of `constant_lookup_sql`; source rows are consumed
-/// one at a time directly into `units`, with no Vec<Row> result. The only retained result is the
-/// caller's UnitSet of distinct unit keys. Thus the added per-key work is linear in the input and
-/// emitted statements, with one key chunk plus the current SQL/params and distinct units alive.
+/// read. SQL and parameters have the bounds of `constant_lookup_sql`; each statement has at most
+/// `per` keys (LAZYVIEW_QUERY_CHUNK and the parameter/SQL caps). Its source rows are consumed one
+/// at a time directly into `units`, with no Vec<Row> result and no whole-answer batch. The only
+/// retained result is the caller's UnitSet of distinct unit keys, as with the existing keyed
+/// lookups. Thus the added per-key work is linear in the input and emitted statements, with one
+/// key chunk plus the current SQL/params and distinct units alive.
 #[allow(clippy::too_many_arguments)] // lineage_lookup: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     r: &mut R,
@@ -1884,6 +1877,15 @@ pub(super) mod tests {
 
         fn source(&mut self, _: String, _: Vec<Value>) -> RowsFut<'_> {
             Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn source_rows<'a>(
+            &'a mut self,
+            _: String,
+            _: Vec<Value>,
+            _: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
+        ) -> SourceRowsFut<'a> {
+            Box::pin(async { Ok(()) })
         }
 
         fn snapshot(&mut self) -> PosFut<'_> {
