@@ -346,6 +346,11 @@ pub struct ViewPlan {
     pub name: String,
     pub hash: String,
     pub mode: Mode,
+    /// Whether this is a global window plan: a windowed `Mode::Global` plan that is not a top-N.
+    /// Named `WINDOW` and inline `OVER` are both seen by the planner's window scan. A top-N is
+    /// excluded because its `LIMIT` already bounds the rows held by the read; A2 routes only the
+    /// remaining global-window shape to its bounded shadow refresh.
+    pub global_window: bool,
     pub tables: Vec<TableRef>,
     /// Full-refresh plans: per entry of `tables`, the columns the statement may read (`None`:
     /// any). An UPDATE that changes none of them cannot change the view.

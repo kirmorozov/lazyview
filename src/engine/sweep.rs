@@ -426,7 +426,7 @@ pub(crate) fn pool_permits(read_max: usize, mut target_maxes: impl Iterator<Item
 /// unsupervised arm's read, and the biggest op of the run on the supervised one, which for a run that
 /// read the view whole IS the whole view (`Outcome::max_chunk_rows`).
 pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize, said: &mut bool) {
-    if *said || !(matches!(plan.mode, Mode::Global) && plan.named_windows() && rows > chunk) {
+    if *said || !(matches!(plan.mode, Mode::Global) && plan.global_window && rows > chunk) {
         return;
     }
     *said = true;
@@ -768,5 +768,92 @@ impl Engine {
         drop(sweep);
         Metrics::add(&self.metrics.units_refreshed, 1);
         Ok(SweepRound::Done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze::{parse_definition, plan_block};
+    use crate::catalog::test_catalog::catalog;
+    use std::sync::{Arc, Mutex};
+
+    fn planned(sql: &str) -> ViewPlan {
+        plan_block(&parse_definition(sql).unwrap(), "db", &catalog()).unwrap()
+    }
+
+    #[derive(Clone, Default)]
+    struct LogLines(Arc<Mutex<String>>);
+
+    impl std::io::Write for LogLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(buf));
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn warn_log(sql: &str) -> (bool, String) {
+        let plan = planned(sql);
+        let mut said = false;
+        let cap = LogLines::default();
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_ansi(false)
+            .with_writer({
+                let cap = cap.clone();
+                move || cap.clone()
+            })
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        note_whole_read_size(&plan, 10, 2, &mut said);
+        drop(_guard);
+        let log = cap.0.lock().unwrap().clone();
+        (said, log)
+    }
+
+    #[test]
+    fn global_window_read_size_classification() {
+        for (sql, expected) in [
+            (
+                "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn, SUM(total) OVER (PARTITION BY status ORDER BY id) AS s FROM orders",
+                true,
+            ),
+            (
+                "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w1 AS rn, SUM(total) OVER w2 AS s FROM orders WINDOW w1 AS (PARTITION BY customer_id ORDER BY id), w2 AS (PARTITION BY status ORDER BY id)",
+                true,
+            ),
+            (
+                "CREATE VIEW v AS SELECT customer_id, SUM(total), RANK() OVER (ORDER BY SUM(total)) FROM orders GROUP BY customer_id",
+                true,
+            ),
+            ("CREATE VIEW v AS SELECT COUNT(*) FROM orders", false),
+            (
+                "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn FROM orders",
+                false,
+            ),
+            ("CREATE VIEW v AS SELECT id FROM orders ORDER BY id LIMIT 2", false),
+            (
+                "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM orders ORDER BY id LIMIT 2",
+                false,
+            ),
+            (
+                "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (ORDER BY id) ORDER BY id LIMIT 2",
+                false,
+            ),
+        ] {
+            let (said, log) = warn_log(sql);
+            assert_eq!(said, expected, "{sql}");
+            assert_eq!(
+                log.contains("this view's windows share no PARTITION BY"),
+                expected,
+                "{sql}: {log}"
+            );
+        }
     }
 }

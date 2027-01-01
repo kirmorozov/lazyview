@@ -486,6 +486,7 @@ fn plan_block_impl(
         name: def.name.clone(),
         hash: def.hash.clone(),
         mode: Mode::Full(reason.to_string()),
+        global_window: false,
         cascades: cascade_routes(
             &watched
                 .iter()
@@ -1003,6 +1004,7 @@ fn plan_block_impl(
     } else {
         Mode::Spj
     };
+    let global_window = windowed && matches!(mode, Mode::Global) && top_n.is_none();
 
     // Units.
     // The caller's id (`ParsedDef::id_outputs`) replaces the unit; a single-row aggregate has none.
@@ -1598,6 +1600,7 @@ fn plan_block_impl(
         name: def.name.clone(),
         hash: def.hash.clone(),
         mode,
+        global_window,
         table_columns: vec![None; all_tables.len()],
         tables: all_tables.clone(),
         query: Box::new(view),
