@@ -1579,6 +1579,13 @@ async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
         ),
         on_pg,
     );
+    // The comprehensive/slow tier keeps the original natural-clock proof. Ordinary runs use
+    // the injected clock instead of paying the production threshold in wall time; CI_TIER=all
+    // is the existing tier switch, so no additional harness-only LAZYVIEW_TEST_* mode is needed.
+    let natural_clock =
+        std::env::var("CI_TIER").is_ok_and(|v| matches!(v.trim(), "all" | "full" | "slow"));
+    let hold_ms = if natural_clock { 420_000 } else { 10_000 };
+    let build_delay = format!("/*alert_hold*/:{hold_ms}");
     let env = pgdb
         .map(|p| target_env(&[("pg", &p.dsn)]))
         .unwrap_or_default();
@@ -1587,11 +1594,19 @@ async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
         ("LAZYVIEW_HEALTH_ADDR", HEALTH_ADDR_ANY),
         ("LAZYVIEW_HEARTBEAT_MS", "500"),
         ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1"),
-        // Longer than the threshold plus the test's margin: the hold must outlast the
-        // crossing, or the rule would never see it.
-        ("LAZYVIEW_TEST_BUILD_DELAY", "/*alert_hold*/:420000"),
     ]);
+    // The natural-clock leg must outlast the threshold plus its margin. The fast leg only
+    // needs enough time to queue the rows and prove backpressure before the clock is advanced.
+    ov.push(("LAZYVIEW_TEST_BUILD_DELAY", build_delay.as_str()));
+    if !natural_clock {
+        ov.push(("LAZYVIEW_TEST_CLOCK_OFFSET_MS", "0"));
+    }
     let (mut eng, _) = start_with_views(ctx, &db, std::slice::from_ref(&spec_lag), &ov).await?;
+    let clock = eng.cfg.test_clock_offset_ms.clone();
+    ensure!(
+        clock.is_some() == !natural_clock,
+        "the test clock hook did not follow the selected mode"
+    );
     let addr = eng.wait_health_addr().await?;
     let key = format!("{}.vs_lag", db.name);
     lag_wait_zero(&addr, &key, Duration::from_secs(90)).await?;
@@ -1602,6 +1617,9 @@ async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
     };
     let hkey = format!("{}.vs_hold", db.name);
     let mut c = db.conn().await?;
+    // Take the counter baseline before the new building view can hold the reader. The counter
+    // increases once per hold, not once per row, so taking it after the rows could miss the hold.
+    let base = counter_of(&addr, "lazyview_binlog_backpressure_total").await?;
     add_views(&mut c, std::slice::from_ref(&spec_hold)).await?;
     wait_state(
         &mut c,
@@ -1611,17 +1629,31 @@ async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
         Duration::from_secs(60),
     )
     .await?;
-    tokio::time::sleep(Duration::from_millis(1500)).await; // into the build's sleep
     lag_rows(&db, 1001, 300).await?; // what queues behind the held reader
-    let base = counter_of(&addr, "lazyview_binlog_backpressure_total").await?;
-    // Both rule expressions evaluated on the same scrapes, until they are true.
+                                     // Both rule expressions evaluated on the same scrapes, until they are true. In the fast mode
+                                     // the first backpressure observation arms the input; the next freshness fold sees the aged
+                                     // clock. The natural-tier mode simply waits for the real threshold crossing.
     let t = Instant::now();
+    let crossing_budget = if natural_clock {
+        Duration::from_secs(behind + 240)
+    } else {
+        Duration::from_secs(30)
+    };
+    let advance_ms = (behind as i64 + 2) * 1_000;
+    let mut clock_advanced = natural_clock;
     let (lag, holds) = loop {
         let (status, body) = http_get(&addr, "/metrics").await?;
         ensure!(status == 200, "/metrics answered {status}");
         let lag = per_view_max(&body, "lazyview_view_source_lag_seconds");
         let holds = metric(&body, "lazyview_binlog_backpressure_total").unwrap_or(0.0);
-        if lag > behind as f64 && holds > base {
+        if !clock_advanced && holds > base {
+            let offset = clock
+                .as_ref()
+                .context("the fast alert leg has no shared clock handle")?;
+            offset.fetch_add(advance_ms, Ordering::SeqCst);
+            clock_advanced = true;
+        }
+        if lag > behind as f64 && holds > base && clock_advanced {
             // The rule's guard: the stream is up, so this state is nobody else's alert.
             ensure!(
                 metric(&body, "lazyview_streaming") == Some(1.0),
@@ -1631,12 +1663,12 @@ async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
             break (lag, holds);
         }
         ensure!(
-            t.elapsed() < Duration::from_secs(behind + 240),
+            t.elapsed() < crossing_budget,
             "neither rule ever became true behind the held reader: lag {lag} s (needs > \
-             {behind} s), holds {holds} (was {base}), after {:?}",
+             {behind} s), holds {holds} (was {base}), after {:?}, budget {crossing_budget:?}",
             t.elapsed()
         );
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        tokio::time::sleep(HARNESS_POLL).await;
     };
     // The probes and the old rules still say the instance is healthy, and no view was rebuilt
     // to get here (owner rule).
@@ -1666,17 +1698,20 @@ async fn alert_behind_source(ctx: &Ctx, pgdb: Option<&pg::PgDb>) -> Result<()> {
         if on_pg { " on the pg target" } else { "" },
         t.elapsed()
     ));
-    // The resolve side: the build lands, the queue is applied in full, both rules go quiet.
-    wait_state(
-        &mut c,
-        &mut eng,
-        "vs_hold",
-        "ready",
-        Duration::from_secs(240),
-    )
-    .await?;
-    lag_wait_zero(&addr, &key, Duration::from_secs(240)).await?;
-    lag_wait_zero(&addr, &hkey, Duration::from_secs(240)).await?;
+    // The resolve side: the build lands, the queue is applied in full, both rules go quiet. Keep
+    // the injected age in place until the build is ready, then restore it so these final checks
+    // measure the natural source clock rather than the test's artificial offset.
+    let resolve_budget = if natural_clock {
+        Duration::from_secs(240)
+    } else {
+        Duration::from_secs(60)
+    };
+    wait_state(&mut c, &mut eng, "vs_hold", "ready", resolve_budget).await?;
+    if let Some(offset) = clock.as_ref() {
+        offset.fetch_sub(advance_ms, Ordering::SeqCst);
+    }
+    lag_wait_zero(&addr, &key, resolve_budget).await?;
+    lag_wait_zero(&addr, &hkey, resolve_budget).await?;
     lag_rows_match_target(&db, pgdb, &mut c, "vs_lag", &[spec_lag, spec_hold]).await?;
     c.disconnect().await.ok();
     eng.stop().await?;

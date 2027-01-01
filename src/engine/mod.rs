@@ -1812,7 +1812,7 @@ struct Engine {
     /// (target, table) → (when it was read, its index set as the catalog reported it). The engine's
     /// side of the owner's bound on the reconcile of 2026-12-04 — **one catalog read per target per
     /// RECHECK period, whatever number of views that target holds**: a table whose entry is younger
-    /// than [`IDX_READ_TTL`](crate::engine::indexes::Engine::IDX_READ_TTL) — half the period, so a
+    /// than the effective half-period read window — half the period, so a
     /// pass can never be answered forever out of one read — is answered from here, and
     /// only the tables without a young entry go into the one batched read a turn makes
     /// ([`crate::engine::reconcile`]). N views of one target come round on one tick of the grid
