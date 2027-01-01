@@ -2584,19 +2584,26 @@ where
     exec_rows(src, sql, params, !fresh).await
 }
 
-/// The rows of `sql` run once on `conn` with `params`. With `cache`, a statement [`keeps_prepared`]
-/// allows is run through the connection's statement cache; any other is prepared for this
-/// execution only and closed after it, failed or not.
-///
-/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
-/// per [`read_old`]): cached and at most 64 parameters, unchanged: the cached statement (a prepare
-/// round trip only on a cache miss) and one execute, its rows into the returned `Vec` as before.
-/// Otherwise one prepare (a round trip: a closed text is never cached), one execute and one
-/// COM_STMT_CLOSE the server does not answer (no round trip), plus the driver's O(1) cache removal
-/// (one hash of the text); nothing per row. The prepare caches the text first, so in a full cache
-/// it pushes out the least recently used statement, as any new text did before; the close frees
-/// that slot again, so large statements evict at most one cached statement per refill of the
-/// cache instead of one each.
+/// [`exec_source`] with each row turned into the caller's form by `f` as the driver reads it: one
+/// walk of the result set into the one returned `Vec`, with no `Vec` of the driver's rows beside
+/// it. Cost: [`exec_rows_map`]'s.
+pub(crate) async fn exec_source_map<T, U, F>(
+    src: &mut Conn,
+    sql: String,
+    params: Vec<Value>,
+    fresh: bool,
+    f: F,
+) -> Result<Vec<U>>
+where
+    T: FromRow + Send + 'static,
+    F: FnMut(T) -> U + Send,
+    U: Send,
+{
+    exec_rows_map(src, sql, params, !fresh, f).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`: [`exec_rows_map`] keeping each row as the
+/// driver decodes it.
 pub(crate) async fn exec_rows<C, T>(
     conn: &mut C,
     sql: String,
@@ -2607,11 +2614,41 @@ where
     C: Queryable,
     T: FromRow + Send + 'static,
 {
+    exec_rows_map(conn, sql, params, cache, |row: T| row).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`, each handed to `f` as it is read and its
+/// answer pushed into the returned `Vec`. With `cache`, a statement [`keeps_prepared`] allows is
+/// run through the connection's statement cache; any other is prepared for this execution only and
+/// closed after it, failed or not.
+///
+/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
+/// per [`read_old`]): cached and at most 64 parameters: the cached statement (a prepare round trip
+/// only on a cache miss) and one execute, one call of `f` per row into the one returned `Vec`
+/// (O(rows), bounded by the statement's result). Otherwise one prepare (a round trip: a closed
+/// text is never cached), one execute and one COM_STMT_CLOSE the server does not answer (no round
+/// trip), plus the driver's O(1) cache removal (one hash of the text); nothing more per row. The
+/// prepare caches the text first, so in a full cache it pushes out the least recently used
+/// statement, as any new text did before; the close frees that slot again, so large statements
+/// evict at most one cached statement per refill of the cache instead of one each.
+pub(crate) async fn exec_rows_map<C, T, U, F>(
+    conn: &mut C,
+    sql: String,
+    params: Vec<Value>,
+    cache: bool,
+    f: F,
+) -> Result<Vec<U>>
+where
+    C: Queryable,
+    T: FromRow + Send + 'static,
+    F: FnMut(T) -> U + Send,
+    U: Send,
+{
     if cache && keeps_prepared(params.len()) {
-        return Ok(conn.exec(sql, params).await?);
+        return Ok(conn.exec_map(sql, params, f).await?);
     }
     let stmt = conn.prep(sql).await?;
-    let rows = conn.exec(&stmt, params).await;
+    let rows = conn.exec_map(&stmt, params, f).await;
     let closed = conn.close(stmt).await;
     let rows = rows?;
     closed?;
@@ -2677,12 +2714,12 @@ pub async fn read_source_filtered(
     fresh: bool,
 ) -> Result<Vec<Vec<Value>>> {
     let sql = layout.source_sql(filter);
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    let rows = exec_source_map(src, sql, params, fresh, |r: Row| {
+        layout.normalize_source(r.unwrap())
+    })
+    .await?;
     Metrics::add(&metrics.source_queries, 1);
-    Ok(rows
-        .into_iter()
-        .map(|r| layout.normalize_source(r.unwrap()))
-        .collect())
+    Ok(rows)
 }
 
 /// The plan-aware form of [`read_source_filtered`]. Ordinary plans delegate to the upstream
@@ -2700,12 +2737,12 @@ async fn read_source_filtered_for_plan(
         return read_source_filtered(src, layout, filter, params, metrics, fresh).await;
     }
     let sql = layout.source_sql_for_plan(plan, filter);
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    let rows = exec_source_map(src, sql, params, fresh, |r: Row| {
+        layout.normalize_source(r.unwrap())
+    })
+    .await?;
     Metrics::add(&metrics.source_queries, 1);
-    Ok(rows
-        .into_iter()
-        .map(|r| layout.normalize_source(r.unwrap()))
-        .collect())
+    Ok(rows)
 }
 
 /// How one unit column of [`units_sql`] comes back from the server, and what turns it into the

@@ -349,7 +349,11 @@ pub(crate) async fn query_each(
 /// [`crate::mv::read_source`] on a PostgreSQL source session: the plan's own template and key filter
 /// ([`crate::mv::read_source_pg`]) through this session's prepared reads. Its cells are already the
 /// values a built row holds, so no normalization follows. The engine's source role and the
-/// supervisor's pooled chunk reads both read here.
+/// supervisor's pooled chunk reads both read here. Cost: [`query`]'s, O(rows of `chunk`); with no
+/// chunk it is the MySQL family's whole-read floor and behind the same gates (a `Mode::Global` plan,
+/// or a `SweepRound::Whole` read admitted by `sweep::admit_whole_read`; a unit-based view's whole
+/// refresh is swept in chunks by [`UnitCursor`] instead), O(view rows) until the shared follow-up
+/// for both families (the mem-window plan of the remaining whole-read shapes) lands.
 pub(crate) async fn source_rows(
     c: &mut PgConn,
     plan: &crate::analyze::ViewPlan,
