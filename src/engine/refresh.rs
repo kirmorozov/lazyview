@@ -2540,8 +2540,66 @@ fn take_looked_up(
 }
 
 #[cfg(test)]
+fn refresh_chunks<'a>(
+    units: &'a UnitSet,
+    partial: &'a [UnitSet],
+    plan: &'a ViewPlan,
+    query_chunk: usize,
+) -> impl Iterator<Item = UnitChunk> + 'a {
+    let per = move |n: usize| query_chunk.min(MAX_FILTER_PARAMS / n.max(1)).max(1);
+    let mut chunks = units.chunks(per(plan.unit_exprs.len()));
+    for (at, keys) in plan.partial.sets.iter().zip(partial) {
+        chunks.extend(
+            keys.chunks(per(at.len()))
+                .into_iter()
+                .map(|c| UnitChunk::partial(at.clone(), c)),
+        );
+    }
+    chunks.into_iter()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accumulate::chunk_work;
+
+    /// Bounded memory (guard R3): a refresh reads full units and then partial sets one chunk at
+    /// a time, at 10 and 100,000 units in each set. The counter is the same one used by #1008's
+    /// counted lookup test: built chunks minus chunks already read is the live chunk count.
+    #[test]
+    fn refresh_chunks_hold_one_live_chunk_at_two_sizes() {
+        const PER: usize = 3;
+        let mut plan =
+            crate::engine::slots::tests::plan("CREATE VIEW v AS SELECT i.id FROM items i");
+        plan.partial.sets = vec![vec![0]];
+        assert_eq!(plan.unit_exprs.len(), 1);
+        let mut measured = Vec::new();
+        for n in [10usize, 100_000] {
+            chunk_work::take();
+            let mut units = UnitSet::default();
+            let mut partial_set = UnitSet::default();
+            for i in 0..n as i64 {
+                units.insert_int(i);
+                partial_set.insert_int(i + n as i64);
+            }
+            let partial = vec![partial_set];
+            let mut read = 0u64;
+            let mut most_live = 0u64;
+            let mut keys = 0usize;
+            for chunk in super::refresh_chunks(&units, &partial, &plan, PER) {
+                most_live = most_live.max(chunk_work::get() - read);
+                keys += chunk.len();
+                read += 1;
+            }
+            let counts = (keys, read, most_live);
+            println!("refresh units={n}: (keys read, reads, most live chunks) = {counts:?}");
+            measured.push((n, counts));
+        }
+        for (n, counts) in measured {
+            let want = (2 * n, 2 * n.div_ceil(PER) as u64, 1);
+            assert_eq!(counts, want, "refresh chunks at {n} units per set");
+        }
+    }
 
     /// A halt removes the deferred request as well as the queue entry that could run it later.
     #[test]
