@@ -11,7 +11,7 @@ const READ_DDL: &[&str] = &[
     "CREATE TABLE links (id INT PRIMARY KEY, entity_id INT NULL, item_id INT NULL, kind VARCHAR(10) NULL)",
     "CREATE TABLE p2 (a INT NOT NULL, b INT NOT NULL, label VARCHAR(20) NOT NULL, PRIMARY KEY (a, b))",
     "CREATE TABLE ch (a INT NOT NULL, b INT NOT NULL, seq INT NOT NULL, val INT NOT NULL, PRIMARY KEY (a, b, seq), FOREIGN KEY (a, b) REFERENCES p2 (a, b) ON DELETE CASCADE)",
-    "INSERT INTO entities VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')",
+    "INSERT INTO entities VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c'), (4, 40, 'd')",
     "INSERT INTO items VALUES (1, 1, 5, 'x'), (2, 1, 7, 'y'), (3, 2, 9, NULL), (4, 2, 11, 'z'), (5, NULL, 13, 'n')",
     "INSERT INTO links VALUES (1, 1, 1, 'k1'), (2, 1, 2, 'k2'), (3, 2, 3, 'k1'), (4, NULL, NULL, NULL), (5, 3, 4, 'k2')",
     "INSERT INTO p2 VALUES (1, 1, 'p11'), (1, 2, 'p12'), (2, 1, 'p21')",
@@ -53,7 +53,7 @@ fn filters_for(name: &str) -> Vec<String> {
         "r_target_keyed" => vec!["id IN (1, 2, 999)", "id = 999"],
         "r_target_grouped" => vec!["unit IN (1, 2, 999)", "unit = 999"],
         "r_target_fanout" => vec!["unit IN (1, 2, 999)", "item = 999"],
-        "r_target_left" => vec!["unit = 1", "kind IS NULL", "kind = 'k1'", "unit = 999"],
+        "r_target_left" => vec!["unit = 1", "unit = 4", "kind IS NULL", "kind = 'k1'", "unit = 999"],
         "r_target_composite" => vec![
             "a IN (1, 2, 999)",
             "(a, b) IN ((1, 1), (2, 1), (9, 9))",
@@ -105,11 +105,11 @@ struct Count {
 }
 
 async fn status_value(c: &mut mysql_async::Conn, name: &str) -> Result<u64> {
-    let rs = rows(c, &format!("SHOW SESSION STATUS LIKE '{name}'")).await?;
+    let rs = common::rows(c, &format!("SHOW SESSION STATUS LIKE '{name}'")).await?;
     let value = rs
         .first()
         .and_then(|r| r.get(1))
-        .and_then(Clone::clone)
+        .and_then(|v| v.clone())
         .context("missing session status value")?;
     Ok(value.parse()?)
 }
@@ -278,14 +278,7 @@ fn reg_target_lookup_cost_is_flat_without_a_temp_table() {
             Kind::Incremental,
             "SELECT e.id AS unit, COUNT(i.id) AS n FROM entities e JOIN items i ON i.entity_id = e.id GROUP BY e.id",
         )];
-        let (db, mut eng) = setup(
-            &ctx,
-            "reg_target_lookup_cost",
-            &ddl_refs,
-            &specs,
-            &[],
-        )
-        .await?;
+        let (db, mut eng) = setup(&ctx, "reg_target_lookup_cost", &ddl_refs, &specs, &[]).await?;
         let mut c = db.conn().await?;
         let plan = plan_of(&db, "r_cost_grouped", &specs[0].definition).await?;
         let layout = mv::probe(&mut c, &db.name, &plan).await?;
@@ -328,9 +321,19 @@ fn reg_target_lookup_cost_is_flat_without_a_temp_table() {
                     new.examined, new.sent, new.temp, new.plan, old.examined, old.sent, old.temp, old.plan
                 ));
                 ensure!(new.examined > 0, "no actual row count in {new:?}");
-                ensure!(new.sent == expected, "{kind}: expected {expected} rows sent");
-                ensure!(old.sent == new.sent, "{kind}: main sent a different unit count");
-                ensure!(!new.temp, "rewritten {kind} created a temp table: {}", new.plan);
+                ensure!(
+                    new.sent == expected,
+                    "{kind}: expected {expected} rows sent"
+                );
+                ensure!(
+                    old.sent == new.sent,
+                    "{kind}: main sent a different unit count"
+                );
+                ensure!(
+                    !new.temp,
+                    "rewritten {kind} created a temp table: {}",
+                    new.plan
+                );
                 ensure!(
                     new.examined <= old.examined,
                     "rewritten {kind} examined more: {new:?} vs {old:?}"
