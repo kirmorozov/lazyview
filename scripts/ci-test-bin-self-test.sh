@@ -7,6 +7,7 @@ trap 'rm -rf "$fix"' EXIT
 mkdir -p "$fix/ci-bins/deps"
 passes=0
 prefix=alpha::
+nested_prefix=nested::
 fail() { echo "FAIL: $*" >&2; exit 1; }
 run_case() {
   local label=$1 want_rc=$2 want_text=$3; shift 3
@@ -87,11 +88,14 @@ assert_eq "$(cat "$fix/record")" 'gamma|--exact gamma_case' 'legacy exact filter
 run_case 'already qualified exact name is not prefixed twice' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --exact "${prefix}alpha_case"
 assert_eq "$(cat "$fix/record")" "shared|--exact ${prefix}alpha_case" 'qualified exact name changed'
 : >"$fix/record"
-run_case 'nested old module name is qualified once' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --exact 'nested::alpha_case'
-assert_eq "$(cat "$fix/record")" "shared|--exact ${prefix}nested::alpha_case" 'nested old module name was not qualified'
+run_case 'nested old module name is qualified once' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --exact "${nested_prefix}alpha_case"
+assert_eq "$(cat "$fix/record")" "shared|--exact ${prefix}${nested_prefix}alpha_case" 'nested old module name was not qualified'
 : >"$fix/record"
 run_case 'short libtest option is not a filter' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- -h
 assert_eq "$(cat "$fix/record")" "shared|-h ${prefix}" 'short option was qualified as a test name'
+: >"$fix/record"
+run_case 'list inventory is not given a suite filter' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --color never --list
+assert_eq "$(cat "$fix/record")" 'shared|--color never --list' 'list inventory was given a suite filter'
 : >"$fix/record"
 run_case 'missing skip value is red' 1 '--skip needs a test name' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --skip
 : >"$fix/record"

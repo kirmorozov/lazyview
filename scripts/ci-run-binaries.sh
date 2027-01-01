@@ -93,6 +93,10 @@ rewrite_args() {
   rewritten=()
   # The current map is 1:1. Keep its command lines verbatim, including libtest's option handling.
   [ -n "$prefix" ] || { rewritten=("$@"); return 0; }
+  # --list is an inventory operation, not a test run; adding a module filter would change what it prints.
+  for arg in "$@"; do
+    [ "$arg" != "--list" ] || { rewritten=("$@"); return 0; }
+  done
   for arg in "$@"; do
     if [ "$value" = 1 ]; then
       case $arg in -*) echo "ci-run-binaries: an option is missing its value" >&2; return 2;; esac
