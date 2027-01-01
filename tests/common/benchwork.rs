@@ -1,5 +1,5 @@
 //! The workload `bench_throughput` measures: the neutral tables the plan names (`entities`,
-//! `items`, `links`), the five view shapes, a seeded write-plan generator, and the comparison that
+//! `items`, `links`), the view shapes, a seeded write-plan generator, and the comparison that
 //! keeps the harness from holding a whole view in memory.
 //!
 //! Everything here is test-side: no engine code runs per binlog event for it, it allocates nothing
@@ -37,7 +37,7 @@ pub struct Shape {
     pub cascade_deletes: bool,
 }
 
-/// The five shapes of the plan's section 1, over `entities` / `items` / `links`.
+/// The shapes of the plan's section 1, over `entities` / `items` / `links`.
 ///
 /// `targets` is the leg's target name (`None` = every view on the source). A chained view's
 /// upstream lives on the source too, the way `tests/targets.rs:597-606` does it, because the
@@ -73,6 +73,20 @@ pub fn shapes(targets: Option<&str>) -> Vec<Shape> {
                 "SELECT e.id AS eid, e.region AS region, i.id AS iid, i.cat AS cat, i.price AS price, \
                  l.kind AS kind FROM entities e JOIN links l ON l.entity_id = e.id \
                  JOIN items i ON i.id = l.item_id",
+            ))],
+            chained: Vec::new(),
+            incremental: true,
+            cascade_deletes: false,
+        },
+        Shape {
+            name: "fanout",
+            what: "1:N child fan-out with a constant-filtered dimension",
+            base: vec![on(ViewSpec::new(
+                "b_fanout",
+                Kind::Incremental,
+                "SELECT e.id AS unit, COUNT(i.id) AS n, SUM(i.qty) AS qty_sum \
+                 FROM entities e JOIN items i ON i.entity_id = e.id \
+                 JOIN links l ON l.item_id = i.id AND l.kind = 'k1' GROUP BY e.id",
             ))],
             chained: Vec::new(),
             incremental: true,

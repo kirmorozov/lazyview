@@ -739,8 +739,15 @@ pub(crate) async fn read_materialized(
         }
         MvFilter::Presence { p, value } => (p.marks(value), Vec::new()),
     };
+    // A primary unit key already gives one row per unit. Keep the server-side dedup for a
+    // non-primary unit, where several target rows can belong to the same unit.
+    let distinct = if unit_primary(layout) {
+        ""
+    } else {
+        "DISTINCT "
+    };
     let sql = format!(
-        "SELECT DISTINCT {list} FROM {}.{} WHERE {f}",
+        "SELECT {distinct}{list} FROM {}.{} WHERE {f}",
         q(schema),
         q(table)
     );
@@ -752,9 +759,9 @@ pub(crate) async fn read_materialized(
     let read = async {
         let mut res = conn.exec_iter(&stmt, params).await?;
         crate::metrics::Metrics::add(&metrics.mv_queries, 1);
-        // `Row::unwrap` as `crate::mv::read_old` does: a row of a `SELECT DISTINCT` of the
-        // layout's own columns has no value that fails to convert. Count rows separately from the
-        // set: a duplicate key must not make a batch read past its row bound.
+        // `Row::unwrap` as `crate::mv::read_old` does: a row of the layout's own unit columns has
+        // no value that fails to convert. Count rows separately from the set: a duplicate key must
+        // not make a batch read past its row bound.
         let mut buf = UnitSet::default();
         let mut buffered_rows = 0usize;
         let mut total = 0usize;

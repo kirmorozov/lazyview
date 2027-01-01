@@ -8,7 +8,7 @@
 
 #![allow(dead_code, unused_imports)]
 
-// The steady-state throughput bench of PR3: the neutral tables, the five view shapes, the seeded
+// The steady-state throughput bench of PR3: the neutral tables, the view shapes, the seeded
 // write plans and the SQL-side comparison (tests/bench_throughput.rs).
 pub mod benchwork;
 // One endpoint name whose server the test swaps under a running engine: a VIP or DNS failover

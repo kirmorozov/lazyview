@@ -3024,14 +3024,24 @@ pub async fn source_units<'a>(
     })
 }
 
-/// The statement of [`target_units`]: `SELECT DISTINCT <unit columns> FROM <schema>.<table>`,
-/// ordered by the same expressions. It is the target's twin of [`units_sql`] with no plan in it:
-/// the units the view *holds*, which is what the vanished-unit pass of a whole refresh walks
-/// (R-02). The caller has checked [`streamable`], so the unit list is the view's own.
+/// The statement of [`target_units`]: the unit columns of `<schema>.<table>`, ordered by the same
+/// expressions. A primary unit key is already unique and needs no `DISTINCT`; a non-primary unit
+/// keeps it because several target rows can belong to one unit. It is the target's twin of
+/// [`units_sql`] with no plan in it: the units the view *holds*, which is what the vanished-unit
+/// pass of a whole refresh walks (R-02). The caller has checked [`streamable`], so the unit list is
+/// the view's own.
 fn target_units_sql(layout: &Layout, schema: &str, table: &str) -> (String, Vec<UnitRead>) {
     let (cols, read) = target_unit_cols(layout);
+    let distinct = if matches!(
+        target::unit_index(layout, &target::KeyPlan::for_layout(layout, Kind::Mysql)),
+        Some((true, _))
+    ) {
+        ""
+    } else {
+        "DISTINCT "
+    };
     let sql = format!(
-        "SELECT DISTINCT {} FROM {}.{} ORDER BY {}",
+        "SELECT {distinct}{} FROM {}.{} ORDER BY {}",
         cols.join(", "),
         q(schema),
         q(table),
@@ -7164,6 +7174,13 @@ mod tests {
         let (sql, read) = target_units_sql(&l, "db", "v_mv");
         assert_eq!(read, vec![UnitRead::Raw]);
         let u = l.unit_cols().join(", ");
+        assert_eq!(
+            sql,
+            format!("SELECT {u} FROM {}.{} ORDER BY {u}", q("db"), q("v_mv"))
+        );
+        let mut unkeyed = l.clone();
+        unkeyed.primary = false;
+        let (sql, _) = target_units_sql(&unkeyed, "db", "v_mv");
         assert_eq!(
             sql,
             format!(

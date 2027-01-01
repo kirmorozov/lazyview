@@ -526,12 +526,21 @@ fn units_chunk_sql(
         Some(a) if !a.is_empty() => keyset_after(&cols, a, &types),
         _ => ("TRUE".to_string(), Vec::new()),
     };
+    // A primary unit key is already unique, so grouping only removes rows that cannot exist.
+    // A non-primary unit can have several rows and keeps the raw GROUP BY.
+    let group = if matches!(
+        unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
+        Some((true, _))
+    ) {
+        String::new()
+    } else {
+        format!(" GROUP BY {}", cols.join(", "))
+    };
     let sql = format!(
-        "SELECT {} FROM {}.{} WHERE {filter} GROUP BY {} ORDER BY {} LIMIT {limit}",
+        "SELECT {} FROM {}.{} WHERE {filter}{group} ORDER BY {} LIMIT {limit}",
         proj.join(", "),
         quote_ident(schema),
         quote_ident(table),
-        cols.join(", "),
         order.join(", "),
     );
     (sql, texts.into_iter().map(Param).collect())
@@ -2584,8 +2593,11 @@ impl PgConn {
             } else {
                 format!("({f}) AND {resume}")
             };
+            // The primary unit key makes DISTINCT redundant; a non-primary unit keeps it because
+            // several rows can carry the same unit. The ORDER BY remains part of the keyset cursor.
+            let distinct = if primary { "" } else { "DISTINCT " };
             let sql = format!(
-                "SELECT DISTINCT {projection} FROM {}.{} WHERE {where_clause} \
+                "SELECT {distinct}{projection} FROM {}.{} WHERE {where_clause} \
                  ORDER BY {order} LIMIT {per}",
                 quote_ident(schema),
                 quote_ident(table)
@@ -4107,6 +4119,26 @@ mod tests {
             params.is_empty(),
             "the first chunk binds nothing: {params:?}"
         );
+    }
+
+    #[test]
+    fn units_chunk_sql_skips_grouping_for_a_primary_unit() {
+        let l = layout(
+            vec![
+                col("id", "bigint", "bigint"),
+                col("note", "varchar", "varchar(20)"),
+            ],
+            2,
+            vec![0],
+            true,
+        );
+        let (sql, params) = units_chunk_sql(&l, "s", "items", None, 64);
+        assert_eq!(
+            sql,
+            "SELECT (\"id\")::text FROM \"s\".\"items\" WHERE TRUE \
+             ORDER BY (\"id\") NULLS LAST LIMIT 64"
+        );
+        assert!(params.is_empty());
     }
 
     /// The resume predicate, in the three shapes the walk takes: a full key (one OR term per
