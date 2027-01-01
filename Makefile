@@ -33,9 +33,9 @@ PLATFORMS ?= linux/$(HOST_ARCH)
 BUILDER       ?=
 MULTI_BUILDER ?= lazyview-multiarch
 
-# DSNs matching docker-compose.test.yml (used when test-servers.sh is absent / reports none):
-# the blocking matrix (docs/server-setup.md "Supported servers").
-COMPOSE_DSNS := mysql80=mysql://lv:lv@127.0.0.1:33080/lvtest,mysql84=mysql://lv:lv@127.0.0.1:33084/lvtest,mysql97=mysql://lv:lv@127.0.0.1:33097/lvtest,mysql2610=mysql://lv:lv@127.0.0.1:33261/lvtest,percona84=mysql://lv:lv@127.0.0.1:33184/lvtest,percona97=mysql://lv:lv@127.0.0.1:33197/lvtest,mariadb106=mysql://lv:lv@127.0.0.1:33106/lvtest,mariadb1011=mysql://lv:lv@127.0.0.1:33111/lvtest,mariadb114=mysql://lv:lv@127.0.0.1:33114/lvtest,mariadb118=mysql://lv:lv@127.0.0.1:33118/lvtest,mariadb123=mysql://lv:lv@127.0.0.1:33123/lvtest,mariadb130=mysql://lv:lv@127.0.0.1:33130/lvtest
+# DSNs matching docker-compose.test.yml and the blocking CI matrix. The flavor and port
+# lists come from scripts/ci-cells.sh (MYSQL + MARIA), so this fallback cannot drift.
+COMPOSE_DSNS := $(shell scripts/ci-cells.sh --blocking-dsns)
 
 VERSION  := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 REVISION := $(shell git rev-parse HEAD 2>/dev/null || echo unknown)
