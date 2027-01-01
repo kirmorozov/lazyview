@@ -164,7 +164,7 @@ jobs:
           cp "$bench" release-bins/bench_throughput
           cp "$engine" release-bins/lazyview
           [ -x release-bins/bench_throughput ] && [ -x release-bins/lazyview ]
-          tar -C release-bins -cf - . | zstd -3 -T0 -q -o release-bins.tar.zst
+          tar -cf - release-bins | zstd -3 -T0 -q -o release-bins.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-release-bins
