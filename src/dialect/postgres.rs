@@ -557,7 +557,7 @@ const SET_OPS: [&str; 3] = ["UNION", "EXCEPT", "INTERSECT"];
 /// the layout's, not the plan text's. The live proof names the dispatcher, which keeps both
 /// answers for the two questions they answer.
 pub fn source_select(sql: &str, epoch: &[(usize, String)]) -> anyhow::Result<String> {
-    source_select_inner(sql, epoch, None)
+    crate::analyze::on_definition_stack(|| source_select_inner(sql, epoch, None))
 }
 
 /// The same rewrite as [`source_select`], with the label of every column taken from the layout
@@ -591,7 +591,7 @@ pub(crate) fn source_select_labeled(
     epoch: &[(usize, String)],
     labels: &[String],
 ) -> anyhow::Result<String> {
-    source_select_inner(sql, epoch, Some(labels))
+    crate::analyze::on_definition_stack(|| source_select_inner(sql, epoch, Some(labels)))
 }
 
 /// The shared rewrite: scan the plan's text once, copy it item by item, and name each item
