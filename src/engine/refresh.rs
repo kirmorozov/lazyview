@@ -2544,9 +2544,8 @@ mod tests {
     #[test]
     fn refresh_chunks_hold_one_live_chunk_at_two_sizes() {
         const PER: usize = 3;
-        let mut plan = crate::engine::slots::tests::plan(
-            "CREATE VIEW v AS SELECT i.id FROM items i",
-        );
+        let mut plan =
+            crate::engine::slots::tests::plan("CREATE VIEW v AS SELECT i.id FROM items i");
         plan.partial.sets = vec![vec![0]];
         assert_eq!(plan.unit_exprs.len(), 1);
         let mut measured = Vec::new();
