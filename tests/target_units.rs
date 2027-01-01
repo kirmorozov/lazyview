@@ -312,7 +312,11 @@ fn unit_pages_match_cursors_for_composite_null_collation_timestamp_and_time_keys
         .await?;
         let layout = mv::probe(&mut c, &db.name, &plan).await?;
         assert_eq!(layout.unit_pos.len(), 4, "{:?}", plan.unit_exprs);
-        assert!(layout.epoch.contains(&layout.unit_pos[2]), "{:?}", layout.epoch);
+        assert!(
+            layout.epoch.contains(&layout.unit_pos[2]),
+            "{:?}",
+            layout.epoch
+        );
         let m = lazyview::Metrics::default();
         let table = "mv_tu_type_matrix_target";
         build_target(&db, &plan, &layout, table, &m).await?;
@@ -354,7 +358,10 @@ fn unit_pages_match_cursors_for_composite_null_collation_timestamp_and_time_keys
             streamed_target.extend(keys);
         }
         assert_eq!(paged_target, streamed_target, "target page/cursor parity");
-        assert_eq!(paged_source, paged_target, "source and target unit keys agree");
+        assert_eq!(
+            paged_source, paged_target,
+            "source and target unit keys agree"
+        );
         Ok(())
     });
 }

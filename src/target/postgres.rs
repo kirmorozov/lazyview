@@ -821,7 +821,11 @@ impl SourceUnitPagesPg {
         if plan.family != crate::dialect::Family::Postgres {
             bail!("a PostgreSQL source page requires a PostgreSQL plan")
         }
-        if layout.unit_pos.iter().any(|&p| layout.cols[p].data_type == "json") {
+        if layout
+            .unit_pos
+            .iter()
+            .any(|&p| layout.cols[p].data_type == "json")
+        {
             bail!(
                 "view `{}`: a PostgreSQL JSON unit cannot be proven equivalent to the chunk filter's JSON-value matching; use the bounded fallback",
                 plan.name
@@ -880,13 +884,14 @@ impl SourceUnitPagesPg {
             },
         )?;
         let params = match values {
-            Some(values) => order
-                .into_iter()
-                .map(|i| values[i].to_value())
-                .collect(),
+            Some(values) => order.into_iter().map(|i| values[i].to_value()).collect(),
             None => Vec::new(),
         };
-        Ok((inner, outer.expect("a source page has an outer statement"), params))
+        Ok((
+            inner,
+            outer.expect("a source page has an outer statement"),
+            params,
+        ))
     }
 
     /// Execute one source page on `conn`, with the output-text wrapper rendered from the tree.
@@ -1002,10 +1007,7 @@ fn pg_page(
     limit: usize,
     text_units: Option<usize>,
 ) -> Result<(String, Vec<Param>)> {
-    let max_resume_params = units
-        .len()
-        .saturating_mul(units.len().saturating_add(1))
-        / 2;
+    let max_resume_params = units.len().saturating_mul(units.len().saturating_add(1)) / 2;
     if max_resume_params > crate::mv::MAX_PARAMS {
         bail!(
             "a PostgreSQL page with {} unit columns exceeds the {} parameter bound",
