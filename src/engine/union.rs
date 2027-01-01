@@ -35,16 +35,19 @@ impl Engine {
         // These two flags are not whole-UNION rebuild requests. Normalize them into branch-local
         // debt; the shadow reader streams whichever branch owes the read.
         if dirty.rebuild {
+            let cause = dirty.first_rebuild;
             dirty.rebuild = false;
             dirty.rebuild_reasons = Default::default();
             for (b, bp) in branches.plans.iter().enumerate() {
-                dirty.branch_mut(b, bp.aliases.len()).all = true;
+                dirty.branch_mut(b, bp.aliases.len()).inherit_all_cause(cause);
             }
         }
         if dirty.all {
-            dirty.clear_all();
+            let cause = dirty.first_rebuild;
+            dirty.all = false;
+            dirty.first_rebuild = None;
             for (b, bp) in branches.plans.iter().enumerate() {
-                dirty.branch_mut(b, bp.aliases.len()).all = true;
+                dirty.branch_mut(b, bp.aliases.len()).inherit_all_cause(cause);
             }
         }
         let mut out = Refreshed::default();
@@ -57,9 +60,7 @@ impl Engine {
             // An unknown branch trace is answered by a fresh read of that branch, never by
             // another branch's units and never by the synthetic plan's rebuild flag.
             if bd.rebuild {
-                bd.rebuild = false;
-                bd.rebuild_reasons = Default::default();
-                bd.all = true;
+                bd.convert_rebuild_to_all();
             }
             let mut bp = branch.clone();
             bp.branches = None;
@@ -70,6 +71,7 @@ impl Engine {
             // Only a pre-existing whole-branch cause (or a Full branch) may use the delete/copy
             // executor. A target failure below does not participate in this decision.
             let whole_branch = bd.all || full_mode;
+            let whole_cause = bd.first_rebuild;
             let branch_layout = mv::branch_layout(layout, plan, b);
             let branch_recent = recent.branch_mut(b);
             let result = if whole_branch {
@@ -96,7 +98,7 @@ impl Engine {
                     resolved.partial = std::mem::take(&mut r.partial);
                     resolved.all = whole_branch;
                     if whole_branch {
-                        resolved.all_cause = bd.all_cause;
+                        resolved.first_rebuild = whole_cause;
                     }
                     resolved.rebalance();
                     let resolved = Arc::new(resolved);

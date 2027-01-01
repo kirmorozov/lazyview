@@ -1,10 +1,10 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
     feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, RebuildReason,
-    ViewDirty, WholeRefreshCause,
+    RebuildTable, ViewDirty,
 };
 pub(super) use crate::accumulate::{INT_KEY_BYTES, KEY_BYTES};
-use crate::analyze::ViewPlan;
+use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::{self, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::catalog::TableRef;
 use crate::config::MissingBinlog;
@@ -3553,13 +3553,23 @@ impl Engine {
                     // for a non-row event with no branch coordinate: answer it with branch-local
                     // refreshes, never by setting the synthetic plan's whole-view rebuild flag.
                     for (b, bp) in branches.plans.iter().enumerate() {
-                        d.branch_mut(b, bp.aliases.len()).all = true;
+                        let bd = d.branch_mut(b, bp.aliases.len());
+                        if bp.is_incremental() || matches!(bp.mode, Mode::Global) {
+                            bd.mark_all_with_reason(
+                                RebuildReason::UntracedChange,
+                                Self::rebuild_table_for_route(r.kind, r.table),
+                            );
+                        } else {
+                            bd.all = true;
+                        }
                     }
                 } else if plan.is_incremental() {
-                    // Cost (guard R3): this site is O(1) for the reason itself (Copy enum + u64
-                    // bit OR), with zero allocation, query, or collection walk; the route/position
-                    // bounds in the function cost note apply unchanged.
-                    d.mark_rebuild(RebuildReason::UntracedChange);
+                    // Cost (guard R3): the reason and its fixed-size table coordinate are O(1)
+                    // (Copy values + one bit OR), with zero allocation, query, or collection walk.
+                    d.mark_rebuild_at(
+                        RebuildReason::UntracedChange,
+                        Self::rebuild_table_for_route(r.kind, r.table),
+                    );
                 } else {
                     d.all = true;
                 }
@@ -3569,36 +3579,23 @@ impl Engine {
         self.first_dirty.get_or_insert_with(Instant::now);
     }
 
-    /// The fixed-size cause available from a route without scanning the plan. `short_image`
-    /// distinguishes the reader guard from an ordinary whole-view route; other route kinds do not
-    /// carry an O(1) table/alias index and return `None`.
-    fn whole_refresh_cause(
-        plan: &ViewPlan,
-        kind: RouteKind,
-        short_image: bool,
-    ) -> Option<WholeRefreshCause> {
-        match (kind, short_image) {
-            (RouteKind::All(table), false) => Some(WholeRefreshCause::Untraced {
-                table,
-                alias: None,
-            }),
-            (RouteKind::All(table), true) => Some(WholeRefreshCause::ShortImage {
-                table,
-                alias: None,
-            }),
-            (RouteKind::Alias(alias), true) => {
-                let a = plan.aliases.get(alias)?;
-                let table = if a.pos.0 < plan.tables.len() {
-                    a.pos.0
-                } else {
-                    usize::MAX
-                };
-                Some(WholeRefreshCause::ShortImage {
-                    table,
-                    alias: Some(alias),
-                })
+    /// The source coordinate carried by a route, without looking up table names or scanning the
+    /// plan. Cost: O(1), one fixed-size enum value and no allocation.
+    fn rebuild_table_for_route(kind: RouteKind, table: u16) -> RebuildTable {
+        let index = |i: usize| u16::try_from(i).unwrap_or(u16::MAX);
+        match kind {
+            RouteKind::Alias(ai) => RebuildTable::Alias(index(ai)),
+            RouteKind::UnionAlias(_, ai) | RouteKind::UnionGlobal(_, ai) => {
+                RebuildTable::Alias(index(ai))
             }
-            _ => None,
+            RouteKind::Cascade(ci) => RebuildTable::CascadeParent(index(ci)),
+            RouteKind::UnionCascade(_, ci) => RebuildTable::CascadeParent(index(ci)),
+            RouteKind::MapChild(ci) => RebuildTable::CascadeChild(index(ci)),
+            RouteKind::UnionMapChild(_, ci) => RebuildTable::CascadeChild(index(ci)),
+            RouteKind::Any if table != u16::MAX => RebuildTable::Plan(table),
+            RouteKind::All(ti) => RebuildTable::Plan(index(ti)),
+            RouteKind::UnionFull(_, ti) => RebuildTable::Plan(index(ti)),
+            _ => RebuildTable::Unknown,
         }
     }
 
@@ -3661,11 +3658,12 @@ impl Engine {
                         if !blind[ri] {
                             feed_cascade_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            // Cost (guard R3): the blind branch adds O(1) reason marking (Copy
-                            // enum + u64 bit OR), with zero allocation, query, or collection walk
-                            // for the sidecar. The enclosing route/row bounds above and the one
-                            // Position clone when first recorded apply unchanged.
-                            dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
+                            // Cost (guard R3): the reason and fixed-size table coordinate are O(1)
+                            // (Copy values + one bit OR), with zero allocation or collection walk.
+                            dirty.mark_rebuild_at(
+                                RebuildReason::BlindCascadeRoute,
+                                Self::rebuild_table_for_route(r.kind, r.table),
+                            );
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         }
@@ -3674,11 +3672,12 @@ impl Engine {
                         if !blind[ri] {
                             feed_map_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            // Cost (guard R3): the blind branch adds O(1) reason marking (Copy
-                            // enum + u64 bit OR), with zero allocation, query, or collection walk
-                            // for the sidecar. The enclosing route/row bounds above and the one
-                            // Position clone when first recorded apply unchanged.
-                            dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
+                            // Cost (guard R3): the reason and fixed-size table coordinate are O(1)
+                            // (Copy values + one bit OR), with zero allocation or collection walk.
+                            dirty.mark_rebuild_at(
+                                RebuildReason::BlindCascadeRoute,
+                                Self::rebuild_table_for_route(r.kind, r.table),
+                            );
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         }
@@ -3688,13 +3687,7 @@ impl Engine {
                             Fed::Skipped
                         }
                         _ => {
-                            // Cost (guard R3): the first trigger stores one fixed-size Option;
-                            // later events on this branch only set the existing boolean.
-                            if let Some(cause) = Self::whole_refresh_cause(plan, r.kind, false) {
-                                dirty.mark_all_with_cause(cause);
-                            } else {
-                                dirty.mark_all_unknown();
-                            }
+                            dirty.all = true;
                             Fed::Recorded
                         }
                     },
@@ -3726,14 +3719,7 @@ impl Engine {
                                 Fed::Skipped
                             }
                             _ => {
-                                let bd = dirty.branch_mut(b, 0);
-                                if let Some(cause) =
-                                    Self::whole_refresh_cause(bp, RouteKind::All(ti), false)
-                                {
-                                    bd.mark_all_with_cause(cause);
-                                } else {
-                                    bd.mark_all_unknown();
-                                }
+                                dirty.branch_mut(b, 0).all = true;
                                 Fed::Recorded
                             }
                         }
@@ -3763,7 +3749,10 @@ impl Engine {
                         if blind[ri] {
                             // The branch cache is missing, so this branch owes a fresh read of
                             // itself. It is not a reason to rebuild every UNION branch.
-                            bd.all = true;
+                            bd.mark_all_with_reason(
+                                RebuildReason::BlindCascadeRoute,
+                                Self::rebuild_table_for_route(r.kind, r.table),
+                            );
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         } else {
@@ -3778,7 +3767,10 @@ impl Engine {
                             .plans[b];
                         let bd = dirty.branch_mut(b, bp.aliases.len());
                         if blind[ri] {
-                            bd.all = true;
+                            bd.mark_all_with_reason(
+                                RebuildReason::BlindCascadeRoute,
+                                Self::rebuild_table_for_route(r.kind, r.table),
+                            );
                             ver_since.get_or_insert_with(|| since.clone());
                             Fed::Recorded
                         } else {
@@ -3953,38 +3945,33 @@ impl Engine {
                     match r.kind {
                         RouteKind::UnionAlias(b, ai) | RouteKind::UnionGlobal(b, ai) => {
                             let bp = &branches.plans[b];
-                            let bd = dirty.branch_mut(b, bp.aliases.len());
-                            if let Some(cause) =
-                                Self::whole_refresh_cause(bp, RouteKind::Alias(ai), true)
-                            {
-                                bd.mark_all_plan_with_cause(bp, cause);
-                            } else {
-                                bd.mark_all(bp);
-                            }
+                            dirty.branch_mut(b, bp.aliases.len()).mark_all_plan_with_reason(
+                                bp,
+                                RebuildReason::ShortImage,
+                                Self::rebuild_table_for_route(r.kind, r.table),
+                            );
                         }
-                        RouteKind::UnionFull(b, ti) => {
-                            let bp = &branches.plans[b];
-                            let bd = dirty.branch_mut(b, 0);
-                            if let Some(cause) =
-                                Self::whole_refresh_cause(bp, RouteKind::All(ti), true)
-                            {
-                                bd.mark_all_with_cause(cause);
-                            } else {
-                                bd.mark_all_unknown();
-                            }
+                        RouteKind::UnionFull(b, _) => {
+                            dirty.branch_mut(b, 0).all = true;
                         }
                         RouteKind::UnionCascade(b, _) | RouteKind::UnionMapChild(b, _) => {
                             let bp = &branches.plans[b];
                             let bd = dirty.branch_mut(b, bp.aliases.len());
                             bd.short_image();
                             bd.cache.distrust = true;
-                            bd.all = true;
+                            bd.mark_all_with_reason(
+                                RebuildReason::ShortImage,
+                                Self::rebuild_table_for_route(r.kind, r.table),
+                            );
                         }
                         _ => {
                             // No UNION route should reach this arm. If an old route does, keep
                             // the debt branch-local rather than rebuilding the synthetic plan.
                             for (b, bp) in branches.plans.iter().enumerate() {
-                                dirty.branch_mut(b, bp.aliases.len()).all = true;
+                                dirty.branch_mut(b, bp.aliases.len()).mark_all_with_reason(
+                                    RebuildReason::ShortImage,
+                                    Self::rebuild_table_for_route(r.kind, r.table),
+                                );
                             }
                         }
                     }
@@ -4135,8 +4122,12 @@ impl Engine {
                         }
                     }
                 } else {
-                    if let Some(cause) = Self::whole_refresh_cause(plan, r.kind, true) {
-                        dirty.mark_all_plan_with_cause(plan, cause);
+                    if plan.is_incremental() || matches!(plan.mode, Mode::Global) {
+                        dirty.mark_all_plan_with_reason(
+                            plan,
+                            RebuildReason::ShortImage,
+                            Self::rebuild_table_for_route(r.kind, r.table),
+                        );
                     } else {
                         dirty.mark_all(plan);
                     }
@@ -4152,18 +4143,23 @@ impl Engine {
                 ver_since.get_or_insert_with(|| since.clone());
             }
         }
-        for (slot, next) in self.core_reads.get(key).cloned().unwrap_or_default() {
+        for (slot, next, alias) in self.core_reads.get(key).cloned().unwrap_or_default() {
             // The core's consumer reads the image by position and cannot skip a short one:
             // the whole-view refresh for every version it runs.
             let Some((plan, dirty, ver_since)) = self.version_of(RouteT {
                 slot,
                 next,
                 kind: RouteKind::Any,
+                table: u16::MAX,
                 hops: false,
             }) else {
                 continue;
             };
-            dirty.mark_all(plan);
+            dirty.mark_all_plan_with_reason(
+                plan,
+                RebuildReason::ShortImage,
+                RebuildTable::Alias(alias),
+            );
             ver_since.get_or_insert_with(|| since.clone());
         }
         self.first_dirty.get_or_insert_with(Instant::now);

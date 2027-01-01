@@ -1382,11 +1382,7 @@ pub(super) fn since_after_round(kept: &ViewDirty, since: Option<Position>) -> Op
 pub(super) fn kept_after_no_target_round(taken: ViewDirty, full_mode: bool) -> ViewDirty {
     let mut kept = taken;
     if kept.rebuild {
-        if full_mode {
-            kept.mark_all_unknown();
-        } else {
-            kept.clear_all();
-        }
+        kept.all = full_mode;
     } else {
         // `tally` and `cache` stay although they are not debt: `publish_stats` folds this view's
         // `/stats` counters out of `tally`, and the published counter is cumulative, so a mark dropped

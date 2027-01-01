@@ -888,6 +888,8 @@ struct RouteT {
     slot: usize,
     next: bool,
     kind: RouteKind,
+    /// Fixed-size source coordinate for reason logging; `u16::MAX` means use `kind`.
+    table: u16,
     /// The table is one a kept hop answer of this version depends on
     /// ([`crate::lookback::hop_chain_tables`]): its row events make those answers stale.
     hops: bool,
@@ -1751,7 +1753,7 @@ struct Engine {
     /// Live/next versions running on the dedup core (no `RouteT`s) that read each table: a
     /// short row image answers them with a whole-view refresh (the consumer of the core is
     /// copy-set code and cannot tell the compacted image from a full one).
-    core_reads: HashMap<TableRef, Vec<(usize, bool)>>,
+    core_reads: HashMap<TableRef, Vec<(usize, bool, u16)>>,
     /// TABLE_MAP ids of the current transaction (re-sent for every transaction; cleared at
     /// each boundary so table id churn cannot grow it).
     ///

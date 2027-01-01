@@ -1139,13 +1139,15 @@ pub enum RebuildReason {
     ViewTableLost,
     IndexRebuild,
     PlanRetry,
+    /// A row image was short of the columns a route reads by position.
+    ShortImage,
     /// Defensive compatibility for a legacy direct boolean write. Production setters use
     /// [`ViewDirty::mark_rebuild`], so this is an alarm rather than a silently guessed cause.
     Unknown,
 }
 
 impl RebuildReason {
-    pub const ALL: [RebuildReason; 28] = [
+    pub const ALL: [RebuildReason; 29] = [
         RebuildReason::CascadingForeignKey,
         RebuildReason::UnreadableImage,
         RebuildReason::DerivationFailure,
@@ -1173,6 +1175,7 @@ impl RebuildReason {
         RebuildReason::ViewTableLost,
         RebuildReason::IndexRebuild,
         RebuildReason::PlanRetry,
+        RebuildReason::ShortImage,
         RebuildReason::Unknown,
     ];
 
@@ -1206,6 +1209,7 @@ impl RebuildReason {
             RebuildReason::ViewTableLost => "view-table-lost",
             RebuildReason::IndexRebuild => "index-rebuild",
             RebuildReason::PlanRetry => "plan-retry",
+            RebuildReason::ShortImage => "short-row-image",
             RebuildReason::Unknown => "unknown",
         }
     }
@@ -1278,12 +1282,15 @@ impl std::ops::BitOrAssign for RebuildReasons {
     }
 }
 
-/// The first recorded cause of a whole-view refresh. Indices refer to the plan being refreshed;
-/// names are resolved only when the refresh log line is written.
+/// A fixed-size source coordinate for a rebuild reason. Indices are resolved to names only when
+/// the whole-refresh log line is written; no table string is allocated on the event path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WholeRefreshCause {
-    Untraced { table: usize, alias: Option<usize> },
-    ShortImage { table: usize, alias: Option<usize> },
+pub(crate) enum RebuildTable {
+    Plan(u16),
+    Alias(u16),
+    CascadeParent(u16),
+    CascadeChild(u16),
+    Unknown,
 }
 
 /// Buffered changes for one view (one plan version).
@@ -1325,13 +1332,13 @@ pub struct ViewDirty {
     pub gap_mark_all: u64,
     /// Full views: rebuild needed. Global views: recompute the single row.
     pub all: bool,
-    /// First recorded cause of `all`; a fixed-size sidecar, never an event-path allocation.
-    pub(crate) all_cause: Option<WholeRefreshCause>,
     /// Incremental views: affected units unknown; rebuild in the background.
     pub rebuild: bool,
     /// The typed causes of `rebuild`. Kept beside the boolean so existing fast-path checks stay
     /// unchanged; [`Self::mark_rebuild`] is the only production way to set the boolean.
     pub rebuild_reasons: RebuildReasons,
+    /// The first typed cause and its fixed-size source coordinate, retained for the refresh log.
+    pub(crate) first_rebuild: Option<(RebuildReason, RebuildTable)>,
     /// Marks counted for the view's statistics (stays with the buffer on [`Self::take`], not
     /// carried by [`Self::merge`]; folded and reset once per flush).
     pub tally: Tally,
@@ -1432,9 +1439,78 @@ impl ViewDirty {
     /// marking itself issues no query and walks no collection. The enclosing feed's row/key work
     /// and its plan-time collection bounds are stated at that site, not hidden in this helper.
     #[inline]
-    pub fn mark_rebuild(&mut self, reason: RebuildReason) {
-        self.rebuild = true;
+    fn record_rebuild(&mut self, reason: RebuildReason, table: RebuildTable) {
+        if self.first_rebuild.is_none() {
+            self.first_rebuild = Some((reason, table));
+        }
         self.rebuild_reasons.insert(reason);
+    }
+
+    #[inline]
+    pub fn mark_rebuild(&mut self, reason: RebuildReason) {
+        self.mark_rebuild_at(reason, RebuildTable::Unknown);
+    }
+
+    /// Marks a rebuild and records its source coordinate. Cost: O(1), one fixed-size first-cause
+    /// store only while unset and one bit OR; no allocation, query, or collection walk.
+    #[inline]
+    pub fn mark_rebuild_at(&mut self, reason: RebuildReason, table: RebuildTable) {
+        if !self.rebuild && !self.all {
+            self.first_rebuild = None;
+        }
+        self.rebuild = true;
+        self.record_rebuild(reason, table);
+    }
+
+    /// Marks a whole-view refresh without changing the rebuild decision, and records its reason.
+    /// Cost: O(1), one fixed-size first-cause store only while unset and one bit OR.
+    #[inline]
+    pub(crate) fn mark_all_with_reason(&mut self, reason: RebuildReason, table: RebuildTable) {
+        if !self.all && !self.rebuild {
+            self.first_rebuild = None;
+        }
+        self.all = true;
+        self.record_rebuild(reason, table);
+    }
+
+    /// The plan-aware form, retaining the global aggregate's one-row tally.
+    #[inline]
+    pub(crate) fn mark_all_plan_with_reason(
+        &mut self,
+        plan: &ViewPlan,
+        reason: RebuildReason,
+        table: RebuildTable,
+    ) {
+        if matches!(plan.mode, Mode::Global) {
+            self.tally.id(!self.all);
+        }
+        self.mark_all_with_reason(reason, table);
+    }
+
+    /// Carries an existing whole-view cause into a branch without inventing a new trigger.
+    #[inline]
+    pub(crate) fn inherit_all_cause(&mut self, cause: Option<(RebuildReason, RebuildTable)>) {
+        self.all = true;
+        if self.first_rebuild.is_none() {
+            self.first_rebuild = cause;
+        }
+    }
+
+    /// Converts branch rebuild debt to a branch whole read as before, retaining its log cause.
+    #[inline]
+    pub(crate) fn convert_rebuild_to_all(&mut self) {
+        let first = self.first_rebuild;
+        self.rebuild = false;
+        self.rebuild_reasons = RebuildReasons::default();
+        self.all = true;
+        self.first_rebuild = first;
+    }
+
+    /// Clears whole-view debt and its refresh-log cause together.
+    #[inline]
+    pub(crate) fn clear_all(&mut self) {
+        self.all = false;
+        self.first_rebuild = None;
     }
 
     /// Carries an already-owed rebuild without inventing a new cause. This is used when a round
@@ -1444,6 +1520,9 @@ impl ViewDirty {
         if other.rebuild {
             self.rebuild = true;
             self.rebuild_reasons |= other.reasons_for_build();
+            if self.first_rebuild.is_none() {
+                self.first_rebuild = other.first_rebuild;
+            }
         }
     }
 
@@ -1467,9 +1546,9 @@ impl ViewDirty {
     pub(crate) fn clone_keys_bounded(&self, limit: usize) -> ViewDirty {
         let mut out = ViewDirty::for_aliases(self.images.len());
         out.all = self.all;
-        out.all_cause = self.all_cause;
         out.rebuild = self.rebuild;
         out.rebuild_reasons = self.rebuild_reasons;
+        out.first_rebuild = self.first_rebuild;
         let mut left = limit.max(1);
         self.clone_keys_bounded_into(&mut out, &mut left);
         out.rebalance();
@@ -1563,9 +1642,9 @@ impl ViewDirty {
                     .resize_with(source.images.len(), KeySet::default);
             }
             target.all = source.all;
-            target.all_cause = source.all_cause;
             target.rebuild = source.rebuild;
             target.rebuild_reasons = source.rebuild_reasons;
+            target.first_rebuild = source.first_rebuild;
             source.clone_keys_bounded_into(target, left);
         }
     }
@@ -1605,13 +1684,14 @@ impl ViewDirty {
         let removed = remove_claimed(&mut self.name_pending, &claimed.name_pending);
         self.account_vec_removal(removed);
         if claimed.all {
-            self.clear_all();
+            self.all = false;
             self.rebuild = false;
         } else {
             self.rebuild &= !claimed.rebuild;
         }
         if claimed.all || claimed.rebuild {
             self.rebuild_reasons = RebuildReasons::default();
+            self.first_rebuild = None;
         }
         for (branch, claimed) in claimed.branches.iter().enumerate() {
             if let Some(dirty) = self.branches.get_mut(branch) {
@@ -1698,7 +1778,10 @@ impl ViewDirty {
                 } else {
                     // A whole-branch chunk is not an incremental key batch. Keep it conservative
                     // rather than dropping debt if such a chunk ever reaches this helper.
-                    self.mark_all_unknown();
+                    self.mark_all_with_reason(
+                        RebuildReason::UntracedChange,
+                        RebuildTable::Unknown,
+                    );
                 }
             }
         }
@@ -2257,8 +2340,8 @@ impl ViewDirty {
         added += extend_set_counted(&mut self.holds, other.holds);
         added += extend_set_counted(&mut self.name_pending, other.name_pending);
         self.account(added as isize, (added * KEY_BYTES) as isize, 0);
-        if !self.all && other.all {
-            self.all_cause = other.all_cause;
+        if self.first_rebuild.is_none() && (other.all || other.rebuild) {
+            self.first_rebuild = other.first_rebuild;
         }
         self.all |= other.all;
         self.rebuild |= other.rebuild;
@@ -2299,8 +2382,8 @@ impl ViewDirty {
         extend_set(&mut self.marks, other.marks);
         extend_set(&mut self.holds, other.holds);
         extend_set(&mut self.name_pending, other.name_pending);
-        if !self.all && other.all {
-            self.all_cause = other.all_cause;
+        if self.first_rebuild.is_none() && (other.all || other.rebuild) {
+            self.first_rebuild = other.first_rebuild;
         }
         self.all |= other.all;
         self.rebuild |= other.rebuild;
@@ -2327,57 +2410,10 @@ impl ViewDirty {
         if matches!(plan.mode, Mode::Global) {
             self.tally.id(!self.all);
         }
-        self.mark_all_unknown();
-    }
-
-    /// Marks a whole-view refresh with its first known cause.
-    ///
-    /// Cost: O(1), one fixed-size `Option` store only on the false-to-true transition; no
-    /// allocation, query, or collection walk. Later causes cannot replace the first one.
-    #[inline]
-    pub(crate) fn mark_all_with_cause(&mut self, cause: WholeRefreshCause) {
-        if !self.all {
-            self.all_cause = Some(cause);
+        if !self.all && !self.rebuild {
+            self.first_rebuild = None;
         }
         self.all = true;
-    }
-
-    /// Marks a plan's whole-view refresh while retaining its global-view tally and first cause.
-    #[inline]
-    pub(crate) fn mark_all_plan_with_cause(
-        &mut self,
-        plan: &ViewPlan,
-        cause: WholeRefreshCause,
-    ) {
-        if matches!(plan.mode, Mode::Global) {
-            self.tally.id(!self.all);
-        }
-        self.mark_all_with_cause(cause);
-    }
-
-    /// Marks an unknown whole-view cause without replacing an already recorded first cause.
-    #[inline]
-    pub(crate) fn mark_all_unknown(&mut self) {
-        if !self.all {
-            self.all_cause = None;
-        }
-        self.all = true;
-    }
-
-    /// Clears the whole-view debt and its cause together.
-    #[inline]
-    pub(crate) fn clear_all(&mut self) {
-        self.all = false;
-        self.all_cause = None;
-    }
-
-    /// Restores a whole-view ask saved before a failed refresh, including its first cause.
-    #[inline]
-    pub(crate) fn restore_all(&mut self, all: bool, cause: Option<WholeRefreshCause>) {
-        if all && !self.all {
-            self.all_cause = cause;
-        }
-        self.all |= all;
     }
 
     /// The gap-window whole-view fallback: mapped-cascade children vanished and the route cannot
@@ -2418,11 +2454,13 @@ impl ViewDirty {
     pub(crate) fn take_and_clear(&mut self) -> ViewDirty {
         let rebuild = self.rebuild;
         let rebuild_reasons = self.rebuild_reasons;
+        let first_rebuild = self.first_rebuild;
         let rest = self.take();
         self.images = Vec::new();
-        self.clear_all();
+        self.all = false;
         self.rebuild = rebuild;
         self.rebuild_reasons = rebuild_reasons;
+        self.first_rebuild = if rebuild { first_rebuild } else { None };
         self.tally = Default::default();
         self.cache = Default::default();
         self.cache_bytes = Default::default();
@@ -2439,6 +2477,9 @@ impl ViewDirty {
         let _old = self.take_and_clear();
         self.images = vec![KeySet::default(); n];
         self.rebuild = rebuild;
+        if !rebuild {
+            self.first_rebuild = None;
+        }
     }
 
     pub fn take(&mut self) -> ViewDirty {

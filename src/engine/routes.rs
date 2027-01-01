@@ -1,5 +1,5 @@
 //! routes: which table a change is a route on, what its guard omits, and the caches that follow them.
-use crate::accumulate::RebuildReason;
+use crate::accumulate::{RebuildReason, RebuildTable};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::catalog::TableRef;
@@ -61,6 +61,21 @@ pub(super) fn route_scan(route: &[RouteT]) -> impl Iterator<Item = (usize, &Rout
     route.iter().enumerate()
 }
 
+/// Resolves a source table only on the rare refusal path; the event path uses route coordinates.
+fn rebuild_table_for_key(plan: &ViewPlan, key: &TableRef) -> RebuildTable {
+    let index = |i: usize| u16::try_from(i).unwrap_or(u16::MAX);
+    if let Some(i) = plan.tables.iter().position(|t| t == key) {
+        return RebuildTable::Plan(index(i));
+    }
+    if let Some((i, _)) = plan.cascades.iter().enumerate().find(|(_, c)| c.parent == *key) {
+        return RebuildTable::CascadeParent(index(i));
+    }
+    if let Some((i, _)) = plan.cascades.iter().enumerate().find(|(_, c)| c.child == *key) {
+        return RebuildTable::CascadeChild(index(i));
+    }
+    RebuildTable::Unknown
+}
+
 /// C-01 (#7): mark every version that reads `key` — live or building — for a whole-source
 /// re-read: the rows of the refused event are lost to it, and only a fresh read of the source
 /// recovers the change (the same re-read an unreliable source or a DDL window already costs a
@@ -86,11 +101,17 @@ pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Posit
                     // whole-UNION rebuild.
                     for (b, bp) in branches.plans.iter().enumerate() {
                         if plan_reads_table(bp, key) {
-                            d.branch_mut(b, bp.aliases.len()).all = true;
+                            d.branch_mut(b, bp.aliases.len()).mark_all_with_reason(
+                                RebuildReason::UnreadableImage,
+                                rebuild_table_for_key(bp, key),
+                            );
                         }
                     }
                 } else {
-                    d.mark_rebuild(RebuildReason::UnreadableImage);
+                    d.mark_rebuild_at(
+                        RebuildReason::UnreadableImage,
+                        rebuild_table_for_key(p, key),
+                    );
                     d.all = true;
                 }
                 v.get_or_insert_with(|| since.clone());
@@ -268,7 +289,7 @@ impl Engine {
         // Short-image guards (review C-02) built with the routes: `units` of a table's
         // accumulator is pushed exactly where its `routes` entry is, keeping them aligned.
         let mut needs: HashMap<TableRef, NeedAcc> = HashMap::new();
-        let mut core_reads: HashMap<TableRef, Vec<(usize, bool)>> = HashMap::new();
+        let mut core_reads: HashMap<TableRef, Vec<(usize, bool, u16)>> = HashMap::new();
         let mut stolen_cache: Vec<usize> = Vec::new();
         for (si, s) in self.slots.iter().enumerate() {
             let versions = [
@@ -302,6 +323,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind: RouteKind::UnionAlias(b, ai),
+                                        table: u16::MAX,
                                         hops: false,
                                     });
                                     let nd = needs.entry(t).or_default();
@@ -321,6 +343,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind: RouteKind::UnionGlobal(b, ai),
+                                        table: u16::MAX,
                                         hops: false,
                                     });
                                     let nd = needs.entry(t).or_default();
@@ -347,6 +370,7 @@ impl Engine {
                                         slot: si,
                                         next,
                                         kind,
+                                        table: ti as u16,
                                         hops: false,
                                     });
                                     nd.units.push(None);
@@ -372,6 +396,7 @@ impl Engine {
                                     slot: si,
                                     next,
                                     kind: RouteKind::UnionCascade(b, ci),
+                                    table: u16::MAX,
                                     hops: false,
                                 });
                             }
@@ -388,6 +413,7 @@ impl Engine {
                                     slot: si,
                                     next,
                                     kind: RouteKind::UnionMapChild(b, ci),
+                                    table: u16::MAX,
                                     hops: false,
                                 });
                             }
@@ -403,7 +429,10 @@ impl Engine {
                     // image refreshes its view as a whole; its reads still widen the need mask.
                     for (ai, a) in plan.aliases.iter().enumerate() {
                         let t = (a.table.schema.clone(), a.table.name.clone());
-                        core_reads.entry(t.clone()).or_default().push((si, next));
+                        core_reads
+                            .entry(t.clone())
+                            .or_default()
+                            .push((si, next, ai as u16));
                         let nd = needs.entry(t).or_default();
                         nd.read_alias(plan, ai);
                         nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
@@ -436,6 +465,7 @@ impl Engine {
                             slot: si,
                             next,
                             kind: RouteKind::Alias(ai),
+                            table: u16::MAX,
                             hops,
                         });
                         let nd = needs
@@ -471,6 +501,7 @@ impl Engine {
                             slot: si,
                             next,
                             kind,
+                            table: ti as u16,
                             hops: chain.contains(t),
                         });
                         // A whole-view route reads no unit out of an image.
@@ -485,6 +516,7 @@ impl Engine {
                         slot: si,
                         next,
                         kind: RouteKind::Cascade(ci),
+                        table: u16::MAX,
                         hops,
                     });
                     let nd = needs
@@ -507,6 +539,7 @@ impl Engine {
                         slot: si,
                         next,
                         kind: RouteKind::MapChild(ci),
+                        table: u16::MAX,
                         hops: chain.contains(&c.child),
                     });
                     let nd = needs.entry(c.child.clone()).or_default();
@@ -524,10 +557,14 @@ impl Engine {
             if let Some(l) = self.slots[si].live.as_mut().filter(|l| !l.frozen) {
                 if let Some(branches) = &l.plan.branches {
                     for (b, bp) in branches.plans.iter().enumerate() {
-                        l.dirty.branch_mut(b, bp.aliases.len()).all = true;
+                        l.dirty.branch_mut(b, bp.aliases.len()).mark_all_with_reason(
+                            RebuildReason::BlindCascadeRoute,
+                            RebuildTable::Unknown,
+                        );
                     }
                 } else {
-                    l.dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
+                    l.dirty
+                        .mark_rebuild_at(RebuildReason::BlindCascadeRoute, RebuildTable::Unknown);
                 }
                 if l.since.is_none() {
                     let b = self.boundary.to_position();
@@ -1139,12 +1176,14 @@ pub(super) mod tests {
                 slot: 0,
                 next: false,
                 kind: RouteKind::Any,
+                table: u16::MAX,
                 hops: false,
             },
             RouteT {
                 slot: 1,
                 next: false,
                 kind: RouteKind::Any,
+                table: u16::MAX,
                 hops: false,
             },
         ];
@@ -1160,6 +1199,7 @@ pub(super) mod tests {
                         slot: i + 2,
                         next: false,
                         kind: RouteKind::Any,
+                        table: u16::MAX,
                         hops: false,
                     }]),
                 );

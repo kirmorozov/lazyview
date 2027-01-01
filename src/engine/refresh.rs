@@ -1,6 +1,6 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
 use crate::accumulate::{
-    KeySet, RebuildReason, RebuildReasons, UnitChunk, UnitSet, ViewDirty, WholeRefreshCause,
+    KeySet, RebuildReason, RebuildReasons, RebuildTable, UnitChunk, UnitSet, ViewDirty,
 };
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
@@ -1473,60 +1473,70 @@ impl Engine {
         }
     }
 
-    fn whole_refresh_cause_reason(plan: &ViewPlan, cause: WholeRefreshCause) -> String {
-        let (table, alias) = match cause {
-            WholeRefreshCause::Untraced { table, alias }
-            | WholeRefreshCause::ShortImage { table, alias } => (table, alias),
-        };
-        let alias_plan = alias.and_then(|ai| plan.aliases.get(ai));
-        let table_ref = plan.tables.get(table);
-        let (schema, name) = if let Some(a) = alias_plan {
-            (a.table.schema.as_str(), a.table.name.as_str())
-        } else if let Some(t) = table_ref {
-            (t.0.as_str(), t.1.as_str())
-        } else {
-            return "changes no trace could follow (a whole-view route or a short row image)"
-                .to_string();
-        };
-        let alias_name = if let Some(a) = alias_plan {
-            Some(a.name.as_str())
-        } else if table != usize::MAX {
-            plan.aliases
-                .iter()
-                .find(|a| a.pos.0 == table)
-                .map(|a| a.name.as_str())
-        } else {
-            None
-        };
-        let object = match alias_name {
-            Some(alias) => format!("{schema}.{name} (alias {alias})"),
-            None => format!("{schema}.{name}"),
-        };
-        match cause {
-            WholeRefreshCause::Untraced { .. } => format!(
-                "changes no trace could follow: table {object} is not joined to the view's id by equalities"
-            ),
-            WholeRefreshCause::ShortImage { .. } => {
-                format!("changes no trace could follow: a short row image of {object}")
-            }
+    fn rebuild_table_name(plan: &ViewPlan, table: RebuildTable) -> String {
+        match table {
+            RebuildTable::Plan(i) => plan
+                .tables
+                .get(i as usize)
+                .map(|t| format!("{}.{}", t.0, t.1))
+                .unwrap_or_else(|| "unknown table".to_string()),
+            RebuildTable::Alias(i) => plan
+                .aliases
+                .get(i as usize)
+                .map(|a| {
+                    format!(
+                        "{}.{} (alias {})",
+                        a.table.schema, a.table.name, a.name
+                    )
+                })
+                .unwrap_or_else(|| "unknown table".to_string()),
+            RebuildTable::CascadeParent(i) => plan
+                .cascades
+                .get(i as usize)
+                .map(|c| {
+                    format!(
+                        "{}.{} (cascade parent {})",
+                        c.parent.0, c.parent.1, i
+                    )
+                })
+                .unwrap_or_else(|| "unknown table".to_string()),
+            RebuildTable::CascadeChild(i) => plan
+                .cascades
+                .get(i as usize)
+                .map(|c| {
+                    format!("{}.{} (cascade child {})", c.child.0, c.child.1, i)
+                })
+                .unwrap_or_else(|| "unknown table".to_string()),
+            RebuildTable::Unknown => "unknown table".to_string(),
         }
     }
 
     fn whole_refresh_reason(plan: &ViewPlan, dirty: &ViewDirty, global: bool) -> String {
-        if let Some(cause) = dirty.all_cause {
-            return Self::whole_refresh_cause_reason(plan, cause);
-        }
-        if global {
-            "a global aggregate view recomputes its one row".to_string()
+        let base = if global {
+            "a global aggregate view recomputes its one row"
         } else if matches!(plan.mode, Mode::Full(_)) {
-            "a full-mode view re-reads its source".to_string()
+            "a full-mode view re-reads its source"
         } else if dirty.tally.xa_unknown_commits > 0 {
-            "an XA COMMIT prepared before this run: the reader never saw its rows".to_string()
+            "an XA COMMIT prepared before this run: the reader never saw its rows"
         } else if dirty.tally.cascade_gaps > 0 {
-            "a cascade gap window: the children a parent change took are not in the cache".to_string()
+            "a cascade gap window: the children a parent change took are not in the cache"
         } else {
-            "changes no trace could follow (a whole-view route or a short row image)".to_string()
+            "changes no trace could follow (a whole-view route or a short row image)"
+        };
+        if dirty.all {
+            if let Some((reason, table)) = dirty.first_rebuild {
+                let trigger = format!(
+                    "{} on {}",
+                    reason.as_str(),
+                    Self::rebuild_table_name(plan, table)
+                );
+                if base == "changes no trace could follow (a whole-view route or a short row image)" {
+                    return format!("changes no trace could follow: {trigger}");
+                }
+                return format!("{base}; first trigger: {trigger}");
+            }
         }
+        base.to_string()
     }
 
     /// One INFO line per whole-view refresh (C2, #345 #319): the view, why the whole view is
@@ -1617,7 +1627,6 @@ impl Engine {
         // A swept round can clear `all` before its unit writes. Remember the ask so an early
         // leadership hold puts it back with the rest of the batch.
         let was_all = dirty.all;
-        let was_all_cause = dirty.all_cause;
         // The feed (accumulate) decided a gap window's vanished children could not be named and
         // reported the whole-view fallback on the buffer. It is not consumed here: the two
         // consumers that fold the view's facts — [`Self::live_end`] (which also charges the
@@ -1703,14 +1712,14 @@ impl Engine {
                     Ok(a) => work.rows.applied(&a),
                     Err(e) => {
                         if hold_is_error && is_leader_hold(&e) {
-                            dirty.restore_all(was_all, was_all_cause);
+                            dirty.all |= was_all;
                             return Err(e);
                         }
                         failed.push((t.clone(), e));
                     }
                 }
             }
-            dirty.clear_all();
+            dirty.all = false;
             // The global aggregate's whole read: one answered whole-view ask (see
             // [`crate::stats::Flush::whole_reads`]).
             self.slots[i].stats.whole_read();
@@ -1809,7 +1818,7 @@ impl Engine {
                     // reason as on the running round, and the unit path below refreshes it in this
                     // round: the sweep's chunks read the source at *their* time, so what the buffer
                     // holds is later work, not work the sweep covered.
-                    dirty.clear_all();
+                    dirty.all = false;
                     swept = true;
                     // The sweep is this view's one whole-view refresh (R-02): counted here, once
                     // at its completion, never per chunk (the chunk tally is `sweep_chunks`).
@@ -1847,7 +1856,7 @@ impl Engine {
                         Ok(a) => work.rows.applied(&a),
                         Err(e) => {
                             if hold_is_error && is_leader_hold(&e) {
-                                dirty.restore_all(was_all, was_all_cause);
+                                dirty.all |= was_all;
                                 return Err(e);
                             }
                             failed.push((t.clone(), e));
@@ -1968,7 +1977,7 @@ impl Engine {
                     Ok(a) => work.rows.applied(&a),
                     Err(e) => {
                         if hold_is_error && is_leader_hold(&e) {
-                            dirty.restore_all(was_all, was_all_cause);
+                            dirty.all |= was_all;
                             return Err(e);
                         }
                         failed.push((t.clone(), e));
@@ -2563,7 +2572,7 @@ pub(super) fn finish_refresh(
     work.rows = out.rows;
     work.lock_conflicts += out.lock_conflicts;
     if p.global {
-        dirty.clear_all();
+        dirty.all = false;
         return Ok(Refreshed {
             units: UnitSet::default(),
             partial: Vec::new(),
@@ -2641,51 +2650,6 @@ fn take_looked_up(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn whole_refresh_reason_names_the_first_trigger_table() {
-        let p = crate::engine::slots::tests::plan(
-            "CREATE VIEW v_refresh_log AS SELECT i.id, k.name FROM items i \
-             JOIN kinds k ON k.id = i.kind_id",
-        );
-        let ai = p.aliases.iter().position(|a| a.name == "k").unwrap();
-        let ti = p.aliases[ai].pos.0;
-        assert!(ti < p.tables.len());
-        let table = &p.tables[ti];
-        let alias = &p.aliases[ai];
-        let mut dirty = ViewDirty::for_plan(&p);
-        dirty.mark_all_with_cause(WholeRefreshCause::Untraced {
-            table: ti,
-            alias: None,
-        });
-        dirty.mark_all_with_cause(WholeRefreshCause::Untraced {
-            table: 0,
-            alias: Some(0),
-        });
-        let reason = Engine::whole_refresh_reason(&p, &dirty, false);
-        assert!(
-            reason.contains(&format!("{}.{} (alias {})", table.0, table.1, alias.name)),
-            "{reason}"
-        );
-        assert!(reason.contains("is not joined to the view's id by equalities"));
-
-        dirty.clear_all();
-        dirty.mark_all_plan_with_cause(
-            &p,
-            WholeRefreshCause::ShortImage {
-                table: ti,
-                alias: Some(ai),
-            },
-        );
-        let reason = Engine::whole_refresh_reason(&p, &dirty, false);
-        assert!(
-            reason.contains(&format!(
-                "a short row image of {}.{} (alias {})",
-                table.0, table.1, alias.name
-            )),
-            "{reason}"
-        );
-    }
 
     /// A halt removes the deferred request as well as the queue entry that could run it later.
     #[test]
