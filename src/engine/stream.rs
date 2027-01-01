@@ -3564,8 +3564,8 @@ impl Engine {
                         }
                     }
                 } else if plan.is_incremental() {
-                    // Cost (guard R3): the reason and its fixed-size table coordinate are O(1)
-                    // (Copy values + one bit OR), with zero allocation, query, or collection walk.
+                    // Cost (guard R3): reason and fixed-size table coordinate are O(1) (Copy
+                    // values + one bit OR), with zero allocation, query, or collection walk.
                     d.mark_rebuild_at(
                         RebuildReason::UntracedChange,
                         Self::rebuild_table_for_route(r.kind, r.table),
@@ -3658,7 +3658,7 @@ impl Engine {
                         if !blind[ri] {
                             feed_cascade_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            // Cost (guard R3): the reason and fixed-size table coordinate are O(1)
+                            // Cost (guard R3): reason and fixed-size table coordinate are O(1)
                             // (Copy values + one bit OR), with zero allocation or collection walk.
                             dirty.mark_rebuild_at(
                                 RebuildReason::BlindCascadeRoute,
@@ -3672,7 +3672,7 @@ impl Engine {
                         if !blind[ri] {
                             feed_map_with_image(plan, c, dirty, before, after, image)
                         } else {
-                            // Cost (guard R3): the reason and fixed-size table coordinate are O(1)
+                            // Cost (guard R3): reason and fixed-size table coordinate are O(1)
                             // (Copy values + one bit OR), with zero allocation or collection walk.
                             dirty.mark_rebuild_at(
                                 RebuildReason::BlindCascadeRoute,
@@ -3945,11 +3945,16 @@ impl Engine {
                     match r.kind {
                         RouteKind::UnionAlias(b, ai) | RouteKind::UnionGlobal(b, ai) => {
                             let bp = &branches.plans[b];
-                            dirty.branch_mut(b, bp.aliases.len()).mark_all_plan_with_reason(
-                                bp,
-                                RebuildReason::ShortImage,
-                                Self::rebuild_table_for_route(r.kind, r.table),
-                            );
+                            let bd = dirty.branch_mut(b, bp.aliases.len());
+                            if bp.is_incremental() || matches!(bp.mode, Mode::Global) {
+                                bd.mark_all_plan_with_reason(
+                                    bp,
+                                    RebuildReason::ShortImage,
+                                    Self::rebuild_table_for_route(r.kind, r.table),
+                                );
+                            } else {
+                                bd.mark_all(bp);
+                            }
                         }
                         RouteKind::UnionFull(b, _) => {
                             dirty.branch_mut(b, 0).all = true;
@@ -3959,19 +3964,28 @@ impl Engine {
                             let bd = dirty.branch_mut(b, bp.aliases.len());
                             bd.short_image();
                             bd.cache.distrust = true;
-                            bd.mark_all_with_reason(
-                                RebuildReason::ShortImage,
-                                Self::rebuild_table_for_route(r.kind, r.table),
-                            );
+                            if bp.is_incremental() || matches!(bp.mode, Mode::Global) {
+                                bd.mark_all_with_reason(
+                                    RebuildReason::ShortImage,
+                                    Self::rebuild_table_for_route(r.kind, r.table),
+                                );
+                            } else {
+                                bd.all = true;
+                            }
                         }
                         _ => {
                             // No UNION route should reach this arm. If an old route does, keep
                             // the debt branch-local rather than rebuilding the synthetic plan.
                             for (b, bp) in branches.plans.iter().enumerate() {
-                                dirty.branch_mut(b, bp.aliases.len()).mark_all_with_reason(
-                                    RebuildReason::ShortImage,
-                                    Self::rebuild_table_for_route(r.kind, r.table),
-                                );
+                                let bd = dirty.branch_mut(b, bp.aliases.len());
+                                if bp.is_incremental() || matches!(bp.mode, Mode::Global) {
+                                    bd.mark_all_with_reason(
+                                        RebuildReason::ShortImage,
+                                        Self::rebuild_table_for_route(r.kind, r.table),
+                                    );
+                                } else {
+                                    bd.all = true;
+                                }
                             }
                         }
                     }
@@ -4155,11 +4169,15 @@ impl Engine {
             }) else {
                 continue;
             };
-            dirty.mark_all_plan_with_reason(
-                plan,
-                RebuildReason::ShortImage,
-                RebuildTable::Alias(alias),
-            );
+            if plan.is_incremental() || matches!(plan.mode, Mode::Global) {
+                dirty.mark_all_plan_with_reason(
+                    plan,
+                    RebuildReason::ShortImage,
+                    RebuildTable::Alias(alias),
+                );
+            } else {
+                dirty.mark_all(plan);
+            }
             ver_since.get_or_insert_with(|| since.clone());
         }
         self.first_dirty.get_or_insert_with(Instant::now);

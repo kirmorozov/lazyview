@@ -35,17 +35,17 @@ impl Engine {
         // These two flags are not whole-UNION rebuild requests. Normalize them into branch-local
         // debt; the shadow reader streams whichever branch owes the read.
         if dirty.rebuild {
-            let cause = dirty.first_rebuild;
+            let cause = dirty.rebuild_cause;
             dirty.rebuild = false;
             dirty.rebuild_reasons = Default::default();
+            dirty.rebuild_cause = None;
             for (b, bp) in branches.plans.iter().enumerate() {
                 dirty.branch_mut(b, bp.aliases.len()).inherit_all_cause(cause);
             }
         }
         if dirty.all {
-            let cause = dirty.first_rebuild;
-            dirty.all = false;
-            dirty.first_rebuild = None;
+            let cause = dirty.all_cause;
+            dirty.clear_all();
             for (b, bp) in branches.plans.iter().enumerate() {
                 dirty.branch_mut(b, bp.aliases.len()).inherit_all_cause(cause);
             }
@@ -71,7 +71,7 @@ impl Engine {
             // Only a pre-existing whole-branch cause (or a Full branch) may use the delete/copy
             // executor. A target failure below does not participate in this decision.
             let whole_branch = bd.all || full_mode;
-            let whole_cause = bd.first_rebuild;
+            let whole_cause = bd.all_cause;
             let branch_layout = mv::branch_layout(layout, plan, b);
             let branch_recent = recent.branch_mut(b);
             let result = if whole_branch {
@@ -98,7 +98,7 @@ impl Engine {
                     resolved.partial = std::mem::take(&mut r.partial);
                     resolved.all = whole_branch;
                     if whole_branch {
-                        resolved.first_rebuild = whole_cause;
+                        resolved.all_cause = whole_cause;
                     }
                     resolved.rebalance();
                     let resolved = Arc::new(resolved);
@@ -285,6 +285,7 @@ impl Engine {
             dirty.clear_all();
             dirty.rebuild = false;
             dirty.rebuild_reasons = Default::default();
+            dirty.rebuild_cause = None;
         } else {
             // A failed target still owes a fresh copy of this branch, not another branch.
             dirty.all = true;

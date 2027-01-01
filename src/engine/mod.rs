@@ -888,7 +888,7 @@ struct RouteT {
     slot: usize,
     next: bool,
     kind: RouteKind,
-    /// Fixed-size source coordinate for reason logging; `u16::MAX` means use `kind`.
+    /// Plan-table index for `Any`; `u16::MAX` means use the route kind's own coordinate.
     table: u16,
     /// The table is one a kept hop answer of this version depends on
     /// ([`crate::lookback::hop_chain_tables`]): its row events make those answers stale.

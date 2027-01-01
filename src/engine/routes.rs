@@ -61,16 +61,17 @@ pub(super) fn route_scan(route: &[RouteT]) -> impl Iterator<Item = (usize, &Rout
     route.iter().enumerate()
 }
 
-/// Resolves a source table only on the rare refusal path; the event path uses route coordinates.
+/// Resolves a source table only on the rare refusal path; event paths use route coordinates.
 fn rebuild_table_for_key(plan: &ViewPlan, key: &TableRef) -> RebuildTable {
     let index = |i: usize| u16::try_from(i).unwrap_or(u16::MAX);
     if let Some(i) = plan.tables.iter().position(|t| t == key) {
         return RebuildTable::Plan(index(i));
     }
-    if let Some((i, _)) = plan.cascades.iter().enumerate().find(|(_, c)| c.parent == *key) {
+    let named = |t: &TableRef| (t.0.as_str(), t.1.as_str()) == (key.0.as_str(), key.1.as_str());
+    if let Some((i, _)) = plan.cascades.iter().enumerate().find(|(_, c)| named(&(c.parent.schema.clone(), c.parent.name.clone()))) {
         return RebuildTable::CascadeParent(index(i));
     }
-    if let Some((i, _)) = plan.cascades.iter().enumerate().find(|(_, c)| c.child == *key) {
+    if let Some((i, _)) = plan.cascades.iter().enumerate().find(|(_, c)| named(&c.child)) {
         return RebuildTable::CascadeChild(index(i));
     }
     RebuildTable::Unknown
@@ -107,11 +108,12 @@ pub(super) fn mark_reads_table(slots: &mut [Slot], key: &TableRef, since: &Posit
                             );
                         }
                     }
+                } else if p.is_incremental() || matches!(p.mode, Mode::Global) {
+                    let table = rebuild_table_for_key(p, key);
+                    d.mark_rebuild_at(RebuildReason::UnreadableImage, table);
+                    d.mark_all_with_reason(RebuildReason::UnreadableImage, table);
                 } else {
-                    d.mark_rebuild_at(
-                        RebuildReason::UnreadableImage,
-                        rebuild_table_for_key(p, key),
-                    );
+                    d.mark_rebuild(RebuildReason::UnreadableImage);
                     d.all = true;
                 }
                 v.get_or_insert_with(|| since.clone());
@@ -557,14 +559,10 @@ impl Engine {
             if let Some(l) = self.slots[si].live.as_mut().filter(|l| !l.frozen) {
                 if let Some(branches) = &l.plan.branches {
                     for (b, bp) in branches.plans.iter().enumerate() {
-                        l.dirty.branch_mut(b, bp.aliases.len()).mark_all_with_reason(
-                            RebuildReason::BlindCascadeRoute,
-                            RebuildTable::Unknown,
-                        );
+                        l.dirty.branch_mut(b, bp.aliases.len()).all = true;
                     }
                 } else {
-                    l.dirty
-                        .mark_rebuild_at(RebuildReason::BlindCascadeRoute, RebuildTable::Unknown);
+                    l.dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);
                 }
                 if l.since.is_none() {
                     let b = self.boundary.to_position();

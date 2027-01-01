@@ -1496,7 +1496,7 @@ impl Engine {
                 .map(|c| {
                     format!(
                         "{}.{} (cascade parent {})",
-                        c.parent.0, c.parent.1, i
+                        c.parent.schema, c.parent.name, i
                     )
                 })
                 .unwrap_or_else(|| "unknown table".to_string()),
@@ -1524,7 +1524,7 @@ impl Engine {
             "changes no trace could follow (a whole-view route or a short row image)"
         };
         if dirty.all {
-            if let Some((reason, table)) = dirty.first_rebuild {
+            if let Some((reason, table)) = dirty.all_cause {
                 let trigger = format!(
                     "{} on {}",
                     reason.as_str(),
@@ -1627,6 +1627,7 @@ impl Engine {
         // A swept round can clear `all` before its unit writes. Remember the ask so an early
         // leadership hold puts it back with the rest of the batch.
         let was_all = dirty.all;
+        let was_all_cause = dirty.all_cause;
         // The feed (accumulate) decided a gap window's vanished children could not be named and
         // reported the whole-view fallback on the buffer. It is not consumed here: the two
         // consumers that fold the view's facts — [`Self::live_end`] (which also charges the
@@ -1712,14 +1713,14 @@ impl Engine {
                     Ok(a) => work.rows.applied(&a),
                     Err(e) => {
                         if hold_is_error && is_leader_hold(&e) {
-                            dirty.all |= was_all;
+                            dirty.restore_all(was_all, was_all_cause);
                             return Err(e);
                         }
                         failed.push((t.clone(), e));
                     }
                 }
             }
-            dirty.all = false;
+            dirty.clear_all();
             // The global aggregate's whole read: one answered whole-view ask (see
             // [`crate::stats::Flush::whole_reads`]).
             self.slots[i].stats.whole_read();
@@ -1818,7 +1819,7 @@ impl Engine {
                     // reason as on the running round, and the unit path below refreshes it in this
                     // round: the sweep's chunks read the source at *their* time, so what the buffer
                     // holds is later work, not work the sweep covered.
-                    dirty.all = false;
+                    dirty.clear_all();
                     swept = true;
                     // The sweep is this view's one whole-view refresh (R-02): counted here, once
                     // at its completion, never per chunk (the chunk tally is `sweep_chunks`).
@@ -1856,7 +1857,7 @@ impl Engine {
                         Ok(a) => work.rows.applied(&a),
                         Err(e) => {
                             if hold_is_error && is_leader_hold(&e) {
-                                dirty.all |= was_all;
+                                dirty.restore_all(was_all, was_all_cause);
                                 return Err(e);
                             }
                             failed.push((t.clone(), e));
@@ -1977,7 +1978,7 @@ impl Engine {
                     Ok(a) => work.rows.applied(&a),
                     Err(e) => {
                         if hold_is_error && is_leader_hold(&e) {
-                            dirty.all |= was_all;
+                            dirty.restore_all(was_all, was_all_cause);
                             return Err(e);
                         }
                         failed.push((t.clone(), e));
@@ -2572,7 +2573,7 @@ pub(super) fn finish_refresh(
     work.rows = out.rows;
     work.lock_conflicts += out.lock_conflicts;
     if p.global {
-        dirty.all = false;
+        dirty.clear_all();
         return Ok(Refreshed {
             units: UnitSet::default(),
             partial: Vec::new(),
