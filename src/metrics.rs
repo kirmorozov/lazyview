@@ -325,7 +325,8 @@ pub struct Gauges {
     /// whole WAL end as "lag" would have every fresh instance alarm at startup on any real server.
     pub pg_slot_lag_bytes: AtomicU64,
     /// Unix **milliseconds** of the instant this instance anchored its declared-index recheck grid
-    /// (the engine's `idx_epoch`, whose step is [`crate::engine::RECHECK`]), written once where the
+    /// (the engine's `idx_epoch`, whose step is its effective `Config::index_recheck`, default
+    /// [`crate::engine::RECHECK`]), written once where the
     /// engine is built. It is the witness of a RATE that the counter alone cannot give:
     /// `index_catalog_reads` counts one read per answered round trip of the reconcile, and the
     /// owner's bound of 2026-12-04 — one catalog read per target per period, whatever number of

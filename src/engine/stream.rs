@@ -313,7 +313,7 @@ impl SourceClock {
         self.lag_at(applied_ts, self.now(), settled)
     }
 
-    fn lag_at(&self, applied_ts: u64, now: u64, settled: bool) -> u64 {
+    pub(super) fn lag_at(&self, applied_ts: u64, now: u64, settled: bool) -> u64 {
         let applied = self.applied(applied_ts);
         if settled && self.at_head && self.reading && applied >= self.fed_ts {
             0
