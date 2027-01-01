@@ -20,12 +20,14 @@ use mysql_async::{Conn, Value};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::types::{private::BytesMut, Format, IsNull, ToSql, Type};
 use tokio_postgres::GenericClient;
+use sqlparser::ast::{CastKind, DataType, Expr, Value as SqlValue};
 
 use crate::accumulate::{UnitChunk, UnitKind, UnitSet};
-use crate::analyze::Presence;
+use crate::analyze::{follow, Presence};
+use crate::catalog::Column;
 use crate::datum::{Datum, Key};
 use crate::metrics::{self, Metrics, PoolGauges};
-use crate::mv::{Applied, Diff, Layout, MvCol, Upsert, WriteOpts};
+use crate::mv::{Applied, Diff, Layout, MvCol, PageCursor, Upsert, WriteOpts};
 // The PostgreSQL text parsers, called from their one home (`src/source/pgtext.rs`) rather than
 // kept here: the source's row decode reads the same text and must not grow a second codec (§0.2).
 use crate::source::pgtext::{
@@ -658,6 +660,283 @@ impl<'a> TargetUnitsPg<'a> {
         }
         self.after = keys.last().map(|k| k.to_vec());
         Ok(Some(keys))
+    }
+}
+
+/// The owned PostgreSQL target page cursor. Unlike [`TargetUnitsPg`], it retains no connection;
+/// B2 can pass a freshly acquired backend for each page. The raw columns are grouped and ordered,
+/// and the selected cells are text, exactly as the existing target cursor reads them.
+pub(crate) struct TargetUnitPagesPg {
+    statement: crate::dialect::text::Statement,
+    units: Vec<Expr>,
+    cursor: PageCursor<Option<String>>,
+    cells: Vec<CellRead>,
+}
+
+impl TargetUnitPagesPg {
+    pub(crate) fn new(
+        layout: &Layout,
+        schema: &str,
+        table: &str,
+        chunk: usize,
+    ) -> Self {
+        let primary = matches!(
+            unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
+            Some((true, _))
+        );
+        let units: Vec<Expr> = layout
+            .unit_pos
+            .iter()
+            .map(|&p| {
+                Expr::Identifier(crate::dialect::qident(
+                    crate::dialect::Family::Postgres,
+                    &layout.cols[p].name,
+                ))
+            })
+            .collect();
+        let projection: Vec<Expr> = units
+            .iter()
+            .map(|unit| Expr::Cast {
+                expr: Box::new(Expr::Nested(Box::new(unit.clone()))),
+                kind: CastKind::DoubleColon,
+                data_type: DataType::Text,
+            })
+            .collect();
+        let cells = layout
+            .unit_pos
+            .iter()
+            .map(|&p| CellRead::of(&layout.cols[p], !primary))
+            .collect();
+        Self {
+            statement: follow::target_units(
+                crate::dialect::Family::Postgres,
+                schema,
+                table,
+                &projection,
+                &units,
+                true,
+            ),
+            units,
+            cursor: PageCursor::new(layout.unit_pos.len(), chunk),
+            cells,
+        }
+    }
+
+    pub(crate) fn units(&self) -> usize {
+        self.cursor.seen()
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.cursor.is_exhausted()
+    }
+
+    fn page_params(&self) -> (Option<Vec<Option<Expr>>>, Vec<Param>) {
+        let Some(after) = self.cursor.after() else {
+            return (None, Vec::new());
+        };
+        let mut next = 1;
+        let mut exprs = Vec::with_capacity(after.len());
+        let mut params = Vec::with_capacity(after.len());
+        for value in after {
+            match value {
+                Some(text) => {
+                    exprs.push(Some(Expr::value(SqlValue::Placeholder(format!("${next}")))));
+                    params.push(Param(Some(text.clone())));
+                    next += 1;
+                }
+                None => exprs.push(None),
+            }
+        }
+        (Some(exprs), params)
+    }
+
+    /// Execute one page on `conn`; the cursor retains only its owned last text key.
+    pub(crate) async fn next_keys(
+        &mut self,
+        conn: &PgConn,
+        metrics: &Metrics,
+    ) -> Result<Option<Vec<Key>>> {
+        if self.cursor.is_exhausted() {
+            return Ok(None);
+        }
+        let (after, params) = self.page_params();
+        let sql = follow::page_sql(
+            &self.statement,
+            &self.units,
+            after.as_deref(),
+            self.cursor.limit(),
+            follow::NullOrder::Last,
+            None,
+        )?;
+        let rows = conn
+            .client
+            .query(sql.as_str(), &refs(&params))
+            .await
+            .with_context(|| "reading a PostgreSQL unit page")?;
+        Metrics::add(&metrics.mv_queries, 1);
+        if rows.is_empty() {
+            self.cursor.complete(Vec::new(), 0);
+            return Ok(None);
+        }
+        let mut keys = Vec::with_capacity(rows.len());
+        let mut last = Vec::with_capacity(self.units.len());
+        for row in &rows {
+            let mut raw = Vec::with_capacity(self.units.len());
+            let mut key = Vec::with_capacity(self.units.len());
+            for (j, cell) in self.cells.iter().enumerate() {
+                let text = row.try_get::<_, Option<String>>(j).with_context(|| {
+                    format!("decoding unit column {j} of a PostgreSQL unit page")
+                })?;
+                key.push(Datum::from_value(cell.value(text.as_deref())));
+                raw.push(text);
+            }
+            keys.push(key.into_boxed_slice());
+            last = raw;
+        }
+        let count = keys.len();
+        self.cursor.complete(last, count);
+        Ok(Some(keys))
+    }
+
+    pub(crate) async fn next_chunk(
+        &mut self,
+        conn: &PgConn,
+        metrics: &Metrics,
+    ) -> Result<Option<UnitChunk>> {
+        Ok(self
+            .next_keys(conn, metrics)
+            .await?
+            .map(|keys| crate::mv::keys_chunk(&keys)))
+    }
+}
+
+/// The owned PostgreSQL source page cursor. The inner units query is wrapped by the clean-AST
+/// output-text reader, and each cell is decoded by the same [`Datum::from_pg_text`] codec as the
+/// replication stream. No connection or server-side cursor is retained between pages.
+pub(crate) struct SourceUnitPagesPg {
+    statement: crate::dialect::text::Statement,
+    units: Vec<Expr>,
+    decoders: Vec<Column>,
+    cursor: PageCursor<Option<String>>,
+}
+
+impl SourceUnitPagesPg {
+    pub(crate) fn new(
+        plan: &crate::analyze::ViewPlan,
+        layout: &Layout,
+        chunk: usize,
+    ) -> Result<Self> {
+        crate::mv::streamable(plan, layout)?;
+        let (units, _) = crate::mv::unit_cols(plan, layout);
+        let decoders = layout
+            .unit_pos
+            .iter()
+            .map(|&p| {
+                let c = &layout.cols[p];
+                Column::new(
+                    &c.name,
+                    &c.data_type,
+                    &c.column_type,
+                    c.charset.as_deref(),
+                    c.collation.as_deref(),
+                    None,
+                    crate::pgsrc::preflight::pg_caps(),
+                )
+            })
+            .collect();
+        Ok(Self {
+            statement: follow::units(plan, &units, false),
+            units,
+            decoders,
+            cursor: PageCursor::new(plan.unit_exprs.len(), chunk),
+        })
+    }
+
+    pub(crate) fn units(&self) -> usize {
+        self.cursor.seen()
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.cursor.is_exhausted()
+    }
+
+    fn page_params(&self) -> (Option<Vec<Option<Expr>>>, Vec<Param>) {
+        let Some(after) = self.cursor.after() else {
+            return (None, Vec::new());
+        };
+        let mut next = 1;
+        let mut exprs = Vec::with_capacity(after.len());
+        let mut params = Vec::with_capacity(after.len());
+        for value in after {
+            match value {
+                Some(text) => {
+                    exprs.push(Some(Expr::value(SqlValue::Placeholder(format!("${next}")))));
+                    params.push(Param(Some(text.clone())));
+                    next += 1;
+                }
+                None => exprs.push(None),
+            }
+        }
+        (Some(exprs), params)
+    }
+
+    /// Execute one source page on `conn`, with the output-text wrapper rendered from the tree.
+    pub(crate) async fn next_keys(
+        &mut self,
+        conn: &PgConn,
+        metrics: &Metrics,
+    ) -> Result<Option<Vec<Key>>> {
+        if self.cursor.is_exhausted() {
+            return Ok(None);
+        }
+        let (after, params) = self.page_params();
+        let sql = follow::page_sql(
+            &self.statement,
+            &self.units,
+            after.as_deref(),
+            self.cursor.limit(),
+            follow::NullOrder::Last,
+            Some(self.units.len()),
+        )?;
+        let rows = conn
+            .client
+            .query(sql.as_str(), &refs(&params))
+            .await
+            .with_context(|| "reading a PostgreSQL source unit page")?;
+        Metrics::add(&metrics.source_queries, 1);
+        if rows.is_empty() {
+            self.cursor.complete(Vec::new(), 0);
+            return Ok(None);
+        }
+        let mut keys = Vec::with_capacity(rows.len());
+        let mut last = Vec::with_capacity(self.units.len());
+        for row in &rows {
+            let mut raw = Vec::with_capacity(self.units.len());
+            let mut key = Vec::with_capacity(self.units.len());
+            for (j, decoder) in self.decoders.iter().enumerate() {
+                let text = row.try_get::<_, Option<String>>(j).with_context(|| {
+                    format!("decoding source unit column {j} of a PostgreSQL page")
+                })?;
+                key.push(Datum::from_pg_text(text.as_deref(), decoder));
+                raw.push(text);
+            }
+            keys.push(key.into_boxed_slice());
+            last = raw;
+        }
+        let count = keys.len();
+        self.cursor.complete(last, count);
+        Ok(Some(keys))
+    }
+
+    pub(crate) async fn next_chunk(
+        &mut self,
+        conn: &PgConn,
+        metrics: &Metrics,
+    ) -> Result<Option<UnitChunk>> {
+        Ok(self
+            .next_keys(conn, metrics)
+            .await?
+            .map(|keys| crate::mv::keys_chunk(&keys)))
     }
 }
 

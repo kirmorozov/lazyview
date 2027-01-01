@@ -3,16 +3,19 @@
 //! the query, replace a table by its changed rows, change the output to the units, add the key
 //! condition. They are printed once, with the plan ([`Statements`]).
 
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
-    DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
-    SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableFactor, TableWithJoins, Value,
+    CaseWhen, DataType, Distinct, Expr, GroupByExpr, LimitClause, OrderBy, OrderByExpr,
+    OrderByKind, OrderByOptions, SelectItem, SelectItemQualifiedWildcardKind, TableAlias,
+    TableFactor, TableWithJoins, Value,
 };
 
 use super::*;
 use crate::analyzer::{binary, call, cast, exists, is_in, number, table_factor};
 use crate::dialect::rewrite::Unsupported;
 use crate::dialect::text::{
-    keys_place, nth_place, print, rows as changed_rows, select, template, Cell, Statement, Template,
+    keys_place, nth_place, print, query, rows as changed_rows, select, template, Cell, Statement,
+    Template,
 };
 
 /// The finished statements of a plan that do not depend on the types of its columns (those are
@@ -62,6 +65,88 @@ fn both(w: Option<&Expr>, f: Option<Expr>) -> Option<Expr> {
 
 fn unaliased(es: &[Expr]) -> Vec<SelectItem> {
     es.iter().cloned().map(SelectItem::UnnamedExpr).collect()
+}
+
+/// The NULL position of a keyset walk. MySQL's native ascending order is NULLS FIRST;
+/// PostgreSQL's unit walk spells NULLS LAST. The page renderer makes both explicit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NullOrder {
+    First,
+    Last,
+}
+
+fn and_all(parts: Vec<Expr>) -> Expr {
+    match parts.len() {
+        0 => Expr::value(Value::Boolean(true)),
+        1 => parts.into_iter().next().unwrap(),
+        _ => Expr::Nested(Box::new(
+            parts
+                .into_iter()
+                .reduce(|a, b| binary(a, BinaryOperator::And, b))
+                .unwrap(),
+        )),
+    }
+}
+
+fn or_all(parts: Vec<Expr>) -> Expr {
+    match parts.len() {
+        0 => Expr::value(Value::Boolean(false)),
+        1 => parts.into_iter().next().unwrap(),
+        _ => Expr::Nested(Box::new(
+            parts
+                .into_iter()
+                .reduce(|a, b| binary(a, BinaryOperator::Or, b))
+                .unwrap(),
+        )),
+    }
+}
+
+/// The strict lexicographic predicate after `after`. Each `Some` is the parameter expression for
+/// one non-NULL cursor component; `None` is a NULL component. The expressions are reused for the
+/// equality and inequality tests, so a component has exactly one bind value, as in
+/// `UnitChunk::filter_in`. A short cursor is a strict prefix and closes the walk on its prefix.
+pub(crate) fn resume(
+    units: &[Expr],
+    after: &[Option<Expr>],
+    nulls: NullOrder,
+) -> Option<Expr> {
+    if after.is_empty() {
+        return None;
+    }
+    let mut terms = Vec::new();
+    let mut prefix = Vec::new();
+    for (unit, after) in units.iter().zip(after) {
+        let expr = Expr::Nested(Box::new(unit.clone()));
+        match after {
+            Some(param) => {
+                let later = match nulls {
+                    NullOrder::Last => or_all(vec![
+                        binary(expr.clone(), BinaryOperator::Gt, param.clone()),
+                        Expr::IsNull(Box::new(expr.clone())),
+                    ]),
+                    NullOrder::First => {
+                        binary(expr.clone(), BinaryOperator::Lt, param.clone())
+                    }
+                };
+                let mut term = prefix.clone();
+                term.push(later);
+                terms.push(and_all(term));
+                prefix.push(binary(expr, BinaryOperator::Eq, param.clone()));
+            }
+            None => {
+                if nulls == NullOrder::First {
+                    let mut term = prefix.clone();
+                    term.push(Expr::IsNotNull(Box::new(expr.clone())));
+                    terms.push(and_all(term));
+                }
+                prefix.push(Expr::IsNull(Box::new(expr)));
+            }
+        }
+    }
+    if prefix.len() < units.len() {
+        terms.push(and_all(prefix));
+    }
+    Some(or_all(terms))
 }
 
 /// The GROUP BY of a plan's SELECT.
@@ -296,6 +381,205 @@ pub(crate) fn units(v: &ViewPlan, units: &[Expr], keyed: bool) -> Statement {
         interpolate: None,
     });
     st
+}
+
+/// The distinct units of a materialized table, as a tree rather than a formatted SQL string.
+/// `projection` and `order` may differ: PostgreSQL groups and orders by the raw columns and
+/// projects their text, while the MySQL family uses the same read expressions on both sides.
+pub(crate) fn target_units(
+    family: Family,
+    schema: &str,
+    table: &str,
+    projection: &[Expr],
+    order: &[Expr],
+    grouped: bool,
+) -> Statement {
+    let name = |part: &str| {
+        ObjectNamePart::Identifier(crate::dialect::qident(family, part))
+    };
+    let relation = table_factor(
+        ObjectName(vec![name(schema), name(table)]),
+        None,
+    );
+    let from = vec![TableWithJoins {
+        relation,
+        joins: vec![],
+    }];
+    let mut s = select(unaliased(projection), from, None);
+    if grouped {
+        s.group_by = GroupByExpr::Expressions(order.to_vec(), vec![]);
+    } else {
+        s.distinct = Some(Distinct::Distinct);
+    }
+    let mut st = Statement::new(family, s);
+    st.query.order_by = Some(OrderBy {
+        kind: OrderByKind::Expressions(
+            order
+                .iter()
+                .map(|e| OrderByExpr {
+                    expr: e.clone(),
+                    options: OrderByOptions::default(),
+                    with_fill: None,
+                })
+                .collect(),
+        ),
+        interpolate: None,
+    });
+    st
+}
+
+/// One bounded page of a units statement. The original tree, its aliases, grouping and having are
+/// retained; only the selection, explicit NULL ordering and LIMIT change. `after == None` is the
+/// first page. The returned tree is printed by the dialect's one printer, never assembled as SQL
+/// text here.
+fn page_query(
+    st: &Statement,
+    units: &[Expr],
+    after: Option<&[Option<Expr>]>,
+    limit: usize,
+    nulls: NullOrder,
+) -> Result<Query, Unsupported> {
+    let mut q = st.query.clone();
+    let SetExpr::Select(s) = q.body.as_mut() else {
+        return Err(Unsupported {
+            form: "a units page over a non-SELECT".into(),
+            from: st.family,
+            to: st.family,
+        });
+    };
+    for (item, written) in s.projection.iter_mut().zip(&st.written) {
+        if let Some(w) = written {
+            *item = SelectItem::UnnamedExpr(Expr::Identifier(Ident::new(w)));
+        }
+    }
+    let predicate = resume(units, after.unwrap_or(&[]), nulls);
+    s.selection = both(s.selection.as_ref(), predicate);
+    let mut order = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        let expr = unit.clone();
+        if st.family == Family::Mysql {
+            let marker = match nulls {
+                NullOrder::First => Expr::IsNotNull(Box::new(expr.clone())),
+                NullOrder::Last => Expr::IsNull(Box::new(expr.clone())),
+            };
+            order.push(OrderByExpr {
+                expr: marker,
+                options: OrderByOptions::default(),
+                with_fill: None,
+            });
+        }
+        order.push(OrderByExpr {
+            expr,
+            options: OrderByOptions {
+                sort: None,
+                nulls_first: (st.family == Family::Postgres)
+                    .then_some(nulls == NullOrder::First),
+            },
+            with_fill: None,
+        });
+    }
+    q.order_by = Some(OrderBy {
+        kind: OrderByKind::Expressions(order),
+        interpolate: None,
+    });
+    q.limit_clause = Some(LimitClause::LimitOffset {
+        limit: Some(number(limit)),
+        offset: None,
+        limit_by: vec![],
+    });
+    Ok(q)
+}
+
+/// One output cell of the PostgreSQL source wrapper: `format('%s')` is the type's output text,
+/// while the CASE keeps SQL NULL distinct from an empty string.
+fn output_text(col: Expr) -> Expr {
+    let formatted = call(
+        "pg_catalog.format",
+        [
+            Expr::value(Value::SingleQuotedString("%s".into())),
+            col.clone(),
+        ],
+    );
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: vec![CaseWhen {
+            condition: Expr::IsNull(Box::new(col)),
+            result: Expr::value(Value::Null),
+        }],
+        else_result: Some(Box::new(formatted)),
+    }
+}
+
+/// Wrap a page query in the PostgreSQL source's output-text derived table. The inner query keeps
+/// its own grouping, ordering and LIMIT; only its result cells are projected through `format`.
+fn text_page(q: Query, units: usize) -> Result<Query, Unsupported> {
+    let SetExpr::Select(inner) = q.body.as_ref() else {
+        return Err(Unsupported {
+            form: "a PostgreSQL source page without a SELECT".into(),
+            from: Family::Postgres,
+            to: Family::Postgres,
+        });
+    };
+    let count = inner.projection.len();
+    if units == 0 || units > count {
+        return Err(Unsupported {
+            form: format!("{units} unit columns in a {count}-column page"),
+            from: Family::Postgres,
+            to: Family::Postgres,
+        });
+    }
+    let id = |name: String| crate::dialect::qident(Family::Postgres, &name);
+    let alias = id("_lv_page".into());
+    let columns = (1..=count).map(|i| id(format!("c{i}"))).collect();
+    let relation = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(q),
+        alias: Some(TableAlias {
+            explicit: true,
+            name: alias.clone(),
+            columns,
+            at: None,
+        }),
+        sample: None,
+    };
+    let items = (0..units)
+        .map(|i| {
+            let col = Expr::CompoundIdentifier(vec![
+                alias.clone(),
+                id(format!("c{}", i + 1)),
+            ]);
+            SelectItem::UnnamedExpr(output_text(col))
+        })
+        .collect();
+    Ok(query(SetExpr::Select(Box::new(select(
+        items,
+        vec![TableWithJoins {
+            relation,
+            joins: vec![],
+        }],
+        None,
+    )))))
+}
+
+/// Render one page of `st` in its own family's SQL. `text_units` is used by the PostgreSQL source:
+/// its ordinary session reads the inner units query through an output-text wrapper, while the
+/// MySQL family and the PostgreSQL target use the statement directly.
+pub(crate) fn page_sql(
+    st: &Statement,
+    units: &[Expr],
+    after: Option<&[Option<Expr>]>,
+    limit: usize,
+    nulls: NullOrder,
+    text_units: Option<usize>,
+) -> Result<String, Unsupported> {
+    let q = page_query(st, units, after, limit, nulls)?;
+    let q = match text_units {
+        Some(n) => text_page(q, n)?,
+        None => q,
+    };
+    print(st.family, &q)
 }
 
 /// The changed rows of alias `a`: its image columns.
