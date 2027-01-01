@@ -1286,7 +1286,25 @@ diff_paths() { # base head -> changed paths
 }
 
 # ---- the legs, as data ------------------------------------------------------------------------------
-suites() { for f in tests/*.rs; do f=${f#tests/}; echo "${f%.rs}"; done; }
+logical_map_file() { printf '%s\n' "${CI_TEST_BIN_MAP:-scripts/ci-test-bin-map.map}"; }
+suites() {
+  local map
+  map=$(logical_map_file)
+  if [ -f "$map" ]; then
+    awk -F'\t' '$1 != "" && $1 != "lib" && $1 != "lazyview" && $1 !~ /^#/ { print $1 }' "$map"
+  else
+    for f in tests/*.rs; do f=${f#tests/}; echo "${f%.rs}"; done
+  fi
+}
+suite_source() {
+  local suite=$1 map
+  map=$(logical_map_file)
+  if [ -f "$map" ]; then
+    awk -F'\t' -v s="$suite" '$1 == s { if (NF >= 4 && $4 != "") print $4; else print "tests/" s ".rs"; exit }' "$map"
+  else
+    printf 'tests/%s.rs\n' "$suite"
+  fi
+}
 shard_of() { printf '%s\n' "$SHARDS" | awk -v r="$1" '$1 == r { $1 = ""; sub(/^ /, ""); print }'; }
 # units of the `*` leg of a binary (explicit, else the default `cells`)
 star_units() {
@@ -1349,9 +1367,32 @@ bin_groups() { # "<group>\t<suite> <suite>...", one line per archive build-tests
 # suite. CI_BIN_GROUPS is the already-computed bin-groups file, so the build does not parse the
 # workflow twice while its background inventory is still being written.
 suite_map() {
-  local manifest=$1 groups
+  local manifest=$1 artifact=${2:-} groups
   if [ -n "${CI_BIN_GROUPS:-}" ]; then groups=$(cat "$CI_BIN_GROUPS"); else groups=$(bin_groups); fi
-  awk -F'\t' -v groups="$groups" '
+  if [ -z "$artifact" ]; then
+    awk -F'\t' -v groups="$groups" '
+      BEGIN {
+        n = split(groups, rows, /\n/)
+        for (i = 1; i <= n; i++) {
+          if (rows[i] !~ /\t/) continue
+          split(rows[i], f, "\t")
+          m = split(f[2], ss, /[ ]+/)
+          for (j = 1; j <= m; j++) if (ss[j] != "") {
+            archive[ss[j]] = archive[ss[j]] (archive[ss[j]] == "" ? "" : " ") f[1]
+          }
+        }
+      }
+      NF >= 2 && $1 != "" {
+        prefix = (NF >= 3 && $3 != "" && $3 != "-") ? $3 : "-"
+        g = archive[$1]
+        print $1 "\t" $2 "\t" prefix "\t" (g == "" ? "-" : g)
+      }
+    ' "$manifest"
+    return
+  fi
+  [ -f "$manifest" ] && [ -f "$artifact" ] || { echo "ci-cells: map or artifact manifest is missing" >&2; return 2; }
+  awk -F'\t' -v map="$manifest" -v groups="$groups" '
+    function fail(message) { print "ci-cells: " message > "/dev/stderr"; bad = 1 }
     BEGIN {
       n = split(groups, rows, /\n/)
       for (i = 1; i <= n; i++) {
@@ -1363,12 +1404,40 @@ suite_map() {
         }
       }
     }
-    NF >= 2 && $1 != "" {
-      prefix = (NF >= 3 && $3 != "" && $3 != "-") ? $3 : "-"
-      g = archive[$1]
-      print $1 "\t" $2 "\t" prefix "\t" (g == "" ? "-" : g)
+    FILENAME == map {
+      if ($1 == "" || $1 ~ /^#/) next
+      if (NF < 2) { fail("invalid logical map row: " $0); next }
+      if ($1 in map_physical) { fail("logical suite " $1 " occurs more than once in " map); next }
+      map_physical[$1] = $2
+      map_prefix[$1] = (NF >= 3 && $3 != "" && $3 != "-") ? $3 : "-"
+      map_order[++map_count] = $1
+      physical_seen[$2] = 1
+      next
     }
-  ' "$manifest"
+    $1 != "" && $2 != "" {
+      if ($1 in artifact_exe && artifact_exe[$1] != $2) {
+        fail("physical target " $1 " has more than one executable in " artifact)
+        next
+      }
+      artifact_exe[$1] = $2
+    }
+    END {
+      for (target in artifact_exe) if (!(target in physical_seen)) {
+        fail("physical target " target " is missing from the logical map " map)
+      }
+      for (i = 1; i <= map_count; i++) {
+        logical = map_order[i]
+        physical = map_physical[logical]
+        if (!(physical in artifact_exe)) {
+          fail("logical suite " logical " names physical target " physical ", which is not in " artifact)
+          continue
+        }
+        g = archive[logical]
+        print logical "\t" artifact_exe[physical] "\t" map_prefix[logical] "\t" (g == "" ? "-" : g)
+      }
+      if (bad) exit 1
+    }
+  ' "$manifest" "$artifact"
 }
 skips() { # the filters of the cells' suites that another job or family cannot run
   local cs; cs=" $(cell_suites) "
@@ -1806,6 +1875,22 @@ self_test() {
   while read -r p; do
     [ -n "$(rule_of "$p")" ] || err "$p matches no rule of the map (it would select the full set): give it a line in scripts/ci-cells.sh"
   done < <(git ls-files src tests)
+  local map map_sources map_duplicates
+  map=$(logical_map_file)
+  [ -f "$map" ] || err "logical suite map $map is missing"
+  if [ -f "$map" ]; then
+    map_sources=$(awk -F'\t' '$1 != "" && $1 !~ /^#/ { if (NF >= 4 && $4 != "") print $4; else print "tests/" $1 ".rs" }' "$map" | sort)
+    map_duplicates=$(awk -F'\t' '$1 != "" && $1 !~ /^#/ { print $1 }' "$map" | sort | uniq -d)
+    [ -z "$map_duplicates" ] || err "the logical suite map $map names '$(tr '\n' ' ' <<<"$map_duplicates")' more than once"
+    while read -r map_source; do
+      [ -n "$map_source" ] || continue
+      [ -f "$map_source" ] || err "the logical suite map $map names missing source $map_source"
+    done <<<"$map_sources"
+    for map_source in tests/*.rs; do
+      grep -qxF "$map_source" <<<"$map_sources" \
+        || err "tracked suite $map_source has no row in the logical suite map $map"
+    done
+  fi
   # 2. the legs: known units, known binaries; every leg of a suite is selected by the suite's own path
   local all; all=" $(suites | tr '\n' ' ') lib lazyview "
   while read -r b t u; do
@@ -1815,14 +1900,14 @@ self_test() {
     for x in "${uu[@]}"; do case " cells $UNITS " in *" $x "*) ;; *) err "the leg '$b $t' names unknown unit '$x'";; esac; done
   done < <(legs)
   for s in $(suites); do
-    local own; own=$(rule_of "tests/$s.rs"); own=" $(normalize ${own#* }) "
+    local own source; source=$(suite_source "$s"); own=$(rule_of "$source"); own=" $(normalize ${own#* }) "
     own=${own/ lts / cells }; own=${own/ groups / cells }; own=${own/ supoff / cells }; own=${own/ chaos2 / chaos }
     while read -r lu; do
       [ -n "$lu" ] || continue
       local hit=false
       case $own in *" full "*) hit=true;; esac
       for x in $lu; do case $own in *" $x "*) hit=true;; esac; [ "$x" = pg ] && case $own in *" pgall "*) hit=true;; esac; done
-      [ "$hit" = true ] || err "tests/$s.rs runs in [$lu] (its legs) but its own rule selects [$own]: a change to the suite would not run it there"
+      [ "$hit" = true ] || err "$source runs in [$lu] (its legs) but its own rule selects [$own]: a change to the suite would not run it there"
     done < <( { legs | awk -v b="$s" '$1 == b && $2 != "*" && $3 != "none" && $3 != "child" && $3 != "own" { $1 = ""; $2 = ""; sub(/^  /, ""); print }'; star_units "$s"; } )
   done
   # 3. the two workflow files run exactly the binaries the legs say, in the jobs of their units
@@ -2665,8 +2750,7 @@ case ${1:-} in
   --binaries) [ $# -eq 2 ] || die "usage: --binaries RUN"; binaries "$2";;
   --bin-groups) bin_groups;;
   --suite-map)
-    [ $# -eq 2 ] || die "usage: --suite-map MANIFEST"
-    suite_map "$2";;
+    if [ $# -eq 3 ]; then suite_map "$2" "$3"; elif [ $# -eq 2 ]; then suite_map "$2"; else die "usage: --suite-map MAP [ARTIFACT]"; fi;;
   --skips) skips;;
   --explain) shift; explain "$@";;
   --self-test) shift; self_test "$@";;

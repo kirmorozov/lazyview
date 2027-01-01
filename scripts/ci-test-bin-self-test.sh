@@ -7,6 +7,7 @@ trap 'rm -rf "$fix"' EXIT
 mkdir -p "$fix/ci-bins/deps"
 passes=0
 prefix=alpha::
+beta_prefix=beta::
 nested_prefix=nested::
 fail() { echo "FAIL: $*" >&2; exit 1; }
 run_case() {
@@ -129,5 +130,30 @@ mapped=$(run_repo CI_BIN_GROUPS="$fix/groups.tsv" bash scripts/ci-cells.sh --sui
 assert_eq "$mapped" "$expected" 'suite map did not add prefixes and archive groups'
 mapped=$(run_repo CI_BIN_GROUPS="$fix/groups.tsv" bash scripts/ci-cells.sh --suite-map "$fix/ci-bins/ci-manifest.tsv")
 assert_eq "$mapped" "$(cat "$fix/ci-bins/ci-manifest.tsv")" 'suite map changed an existing physical mapping'
+
+printf 'alpha\talpha\t-\nbeta\tbeta\t-\ngamma\tgamma\t-\nread_endpoint\tread_endpoint\t-\n' >"$fix/logical.map"
+cat >"$fix/artifacts.tsv" <<'EOF'
+alpha	ci-bins/deps/alpha
+beta	ci-bins/deps/beta
+gamma	ci-bins/deps/gamma
+read_endpoint	ci-bins/deps/read_endpoint
+EOF
+mapped=$(run_repo CI_BIN_GROUPS="$fix/groups.tsv" bash scripts/ci-cells.sh --suite-map "$fix/logical.map" "$fix/artifacts.tsv")
+assert_eq "$mapped" "$expected" 'two-file suite map did not join logical and physical inventories'
+cat >"$fix/alias.map" <<EOF
+alpha	shared	${prefix}
+beta	shared	${beta_prefix}
+gamma	gamma	-
+EOF
+cat >"$fix/alias-artifacts.tsv" <<'EOF'
+shared	ci-bins/deps/shared
+gamma	ci-bins/deps/gamma
+EOF
+mapped=$(run_repo CI_BIN_GROUPS="$fix/groups.tsv" bash scripts/ci-cells.sh --suite-map "$fix/alias.map" "$fix/alias-artifacts.tsv")
+expected_alias=$(printf 'alpha\tci-bins/deps/shared\t%s\tintegration-a\nbeta\tci-bins/deps/shared\t%s\tintegration-a\ngamma\tci-bins/deps/gamma\t-\tintegration-b' "$prefix" "$beta_prefix")
+assert_eq "$mapped" "$expected_alias" 'suite map did not preserve aliases and module prefixes'
+printf 'alpha\tmissing\t-\n' >"$fix/missing.map"
+printf 'alpha\tci-bins/deps/alpha\n' >"$fix/only-alpha-artifacts.tsv"
+run_case 'suite map rejects a missing physical target' 1 'not in' run_repo CI_BIN_GROUPS="$fix/groups.tsv" bash scripts/ci-cells.sh --suite-map "$fix/missing.map" "$fix/only-alpha-artifacts.tsv"
 
 echo "ci-test-bin self-test: PASS ($passes cases)"

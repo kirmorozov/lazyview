@@ -27,7 +27,7 @@ while IFS=$'\t' read -r g suites; do
   for s in $suites; do
     row=$(awk -F'\t' -v n="$s" '$1 == n { print; exit }' "$m")
     [ -n "$row" ] || { echo "::error title=pack::archive $g names suite $s, which is not in $m (scripts/ci-cells.sh --bin-groups and the build disagree)" >&2; exit 1; }
-    IFS=$'\t' read -r logical p prefix archive_groups <<<"$row"
+    IFS=$'\t' read -r logical p prefix _ <<<"$row"
     [ -n "$p" ] || { echo "::error title=pack::archive $g suite $s has no executable path" >&2; exit 1; }
     prefix=${prefix:-}; [ "$prefix" = "-" ] && prefix=
     if [ -n "${packed_logical[$logical]+yes}" ]; then
