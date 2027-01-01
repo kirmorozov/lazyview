@@ -807,11 +807,7 @@ pub struct SourceUnitPagesPg {
 }
 
 impl SourceUnitPagesPg {
-    pub fn new(
-        plan: &crate::analyze::ViewPlan,
-        layout: &Layout,
-        chunk: usize,
-    ) -> Result<Self> {
+    pub fn new(plan: &crate::analyze::ViewPlan, layout: &Layout, chunk: usize) -> Result<Self> {
         crate::mv::streamable(plan, layout)?;
         if plan.family != crate::dialect::Family::Postgres {
             bail!("a PostgreSQL source page requires a PostgreSQL plan")
@@ -964,10 +960,7 @@ fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
 
 type PgPageParams = (Option<Vec<Option<Expr>>>, Vec<Param>);
 
-fn pg_page_params(
-    after: Option<&[Datum]>,
-    types: &[MvCol],
-) -> Result<PgPageParams> {
+fn pg_page_params(after: Option<&[Datum]>, types: &[MvCol]) -> Result<PgPageParams> {
     let Some(after) = after else {
         return Ok((None, Vec::new()));
     };
@@ -4333,12 +4326,9 @@ mod tests {
             col("_lv_u1", "varchar", "varchar(20)"),
             col("_lv_u2", "datetime", "datetime(6)"),
         ];
-        let after = vec![
-            Datum::Int(5),
-            Datum::Null,
-            Datum::Date(0, 0, 0, 0, 0, 0, 0),
-        ];
+        let after = vec![Datum::Int(5), Datum::Null, Datum::Date(0, 0, 0, 0, 0, 0, 0)];
         let (exprs, params) = pg_page_params(Some(&after), &types).unwrap();
+        let exprs = exprs.expect("a resumed page has cursor expressions");
         assert_eq!(params.len(), 1);
         assert_eq!(params[0].0.as_deref(), Some("5"));
         assert!(exprs[0].is_some());
@@ -7027,7 +7017,11 @@ mod unit_pages_live {
             db.cleanup().await;
             let (old, paged, source, oracle) = result.unwrap();
             assert_eq!(paged, old, "{}: target page/cursor parity", server.flavor);
-            assert_eq!(source, oracle, "{}: source page/oracle parity", server.flavor);
+            assert_eq!(
+                source, oracle,
+                "{}: source page/oracle parity",
+                server.flavor
+            );
         }
     }
 }

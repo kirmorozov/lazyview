@@ -269,16 +269,8 @@ fn target_unit_pages_match_the_streaming_cursor_without_holding_a_connection() {
         assert_eq!(pages.units(), paged.len());
 
         let mut cursor_conn = db.conn().await?;
-        let mut cursor = mv::target_units(
-            &mut cursor_conn,
-            &db.name,
-            table,
-            &plan,
-            &layout,
-            7,
-            &m,
-        )
-        .await?;
+        let mut cursor =
+            mv::target_units(&mut cursor_conn, &db.name, table, &plan, &layout, 7, &m).await?;
         let mut streamed = Vec::new();
         while let Some(keys) = cursor.next_keys().await? {
             streamed.extend(keys);
