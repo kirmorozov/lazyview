@@ -648,12 +648,6 @@ impl Engine {
 
     /// Hands every view's counters since the last flush to the statistics aggregator: one
     /// non-blocking channel send per flush, no lock (see src/stats.rs).
-    ///
-    /// Cost (guard R3): once per flush and at most every 15 s in housekeeping, never per binlog
-    /// event. For V slots, P_v pending unit/partial/branch entries, F_v floor pins and R_v cache
-    /// routes, the fold is O(V + Σ_v(P_v + F_v + R_v)). The `Arc` clones in `Fold` are O(1)
-    /// reference clones, not deep copies. The clock-hook branch adds one optional atomic load and
-    /// O(1) arithmetic per slot.
     pub(super) fn publish_stats(&mut self) {
         let schema = &self.schema;
         let now_unix = crate::metrics::unix_now();

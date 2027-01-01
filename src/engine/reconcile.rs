@@ -715,10 +715,6 @@ impl Engine {
             let conn = tg.ddl_conn.take();
             let (kind, opts, schema, srv) =
                 (tg.kind, tg.opts.clone(), tg.schema.clone(), tg.srv.clone());
-            // Cost (guard R3): once per target turn, off the binlog event path. With J jobs and
-            // A_j entries in a cached set, cache construction is O(J^2 + Σ A_j): `want.contains`
-            // is linear and each cache hit clones its `Vec<Actual>`. The key/table vectors are O(J);
-            // the TTL check itself is O(1).
             let mut cached: HashMap<String, Vec<Actual>> = HashMap::new();
             let mut want: Vec<String> = Vec::new();
             for j in &jobs {
