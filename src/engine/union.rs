@@ -42,7 +42,7 @@ impl Engine {
             }
         }
         if dirty.all {
-            dirty.all = false;
+            dirty.clear_all();
             for (b, bp) in branches.plans.iter().enumerate() {
                 dirty.branch_mut(b, bp.aliases.len()).all = true;
             }
@@ -95,6 +95,9 @@ impl Engine {
                     resolved.units = std::mem::take(&mut r.units);
                     resolved.partial = std::mem::take(&mut r.partial);
                     resolved.all = whole_branch;
+                    if whole_branch {
+                        resolved.all_cause = bd.all_cause;
+                    }
                     resolved.rebalance();
                     let resolved = Arc::new(resolved);
                     let failed_batches = std::mem::take(&mut r.failed_batches);
@@ -277,7 +280,7 @@ impl Engine {
             dirty.holds.clear();
             dirty.name_pending.clear();
             dirty.branches.clear();
-            dirty.all = false;
+            dirty.clear_all();
             dirty.rebuild = false;
             dirty.rebuild_reasons = Default::default();
         } else {

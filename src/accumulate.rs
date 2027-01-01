@@ -1278,6 +1278,14 @@ impl std::ops::BitOrAssign for RebuildReasons {
     }
 }
 
+/// The first recorded cause of a whole-view refresh. Indices refer to the plan being refreshed;
+/// names are resolved only when the refresh log line is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WholeRefreshCause {
+    Untraced { table: usize, alias: Option<usize> },
+    ShortImage { table: usize, alias: Option<usize> },
+}
+
 /// Buffered changes for one view (one plan version).
 #[derive(Default, Debug)]
 pub struct ViewDirty {
@@ -1317,6 +1325,8 @@ pub struct ViewDirty {
     pub gap_mark_all: u64,
     /// Full views: rebuild needed. Global views: recompute the single row.
     pub all: bool,
+    /// First recorded cause of `all`; a fixed-size sidecar, never an event-path allocation.
+    pub(crate) all_cause: Option<WholeRefreshCause>,
     /// Incremental views: affected units unknown; rebuild in the background.
     pub rebuild: bool,
     /// The typed causes of `rebuild`. Kept beside the boolean so existing fast-path checks stay
@@ -1457,6 +1467,7 @@ impl ViewDirty {
     pub(crate) fn clone_keys_bounded(&self, limit: usize) -> ViewDirty {
         let mut out = ViewDirty::for_aliases(self.images.len());
         out.all = self.all;
+        out.all_cause = self.all_cause;
         out.rebuild = self.rebuild;
         out.rebuild_reasons = self.rebuild_reasons;
         let mut left = limit.max(1);
@@ -1552,6 +1563,7 @@ impl ViewDirty {
                     .resize_with(source.images.len(), KeySet::default);
             }
             target.all = source.all;
+            target.all_cause = source.all_cause;
             target.rebuild = source.rebuild;
             target.rebuild_reasons = source.rebuild_reasons;
             source.clone_keys_bounded_into(target, left);
@@ -1593,7 +1605,7 @@ impl ViewDirty {
         let removed = remove_claimed(&mut self.name_pending, &claimed.name_pending);
         self.account_vec_removal(removed);
         if claimed.all {
-            self.all = false;
+            self.clear_all();
             self.rebuild = false;
         } else {
             self.rebuild &= !claimed.rebuild;
@@ -1686,7 +1698,7 @@ impl ViewDirty {
                 } else {
                     // A whole-branch chunk is not an incremental key batch. Keep it conservative
                     // rather than dropping debt if such a chunk ever reaches this helper.
-                    self.all = true;
+                    self.mark_all_unknown();
                 }
             }
         }
@@ -2245,6 +2257,9 @@ impl ViewDirty {
         added += extend_set_counted(&mut self.holds, other.holds);
         added += extend_set_counted(&mut self.name_pending, other.name_pending);
         self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+        if !self.all && other.all {
+            self.all_cause = other.all_cause;
+        }
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.rebuild_reasons |= other.rebuild_reasons;
@@ -2284,6 +2299,9 @@ impl ViewDirty {
         extend_set(&mut self.marks, other.marks);
         extend_set(&mut self.holds, other.holds);
         extend_set(&mut self.name_pending, other.name_pending);
+        if !self.all && other.all {
+            self.all_cause = other.all_cause;
+        }
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.rebuild_reasons |= other.rebuild_reasons;
@@ -2309,7 +2327,57 @@ impl ViewDirty {
         if matches!(plan.mode, Mode::Global) {
             self.tally.id(!self.all);
         }
+        self.mark_all_unknown();
+    }
+
+    /// Marks a whole-view refresh with its first known cause.
+    ///
+    /// Cost: O(1), one fixed-size `Option` store only on the false-to-true transition; no
+    /// allocation, query, or collection walk. Later causes cannot replace the first one.
+    #[inline]
+    pub(crate) fn mark_all_with_cause(&mut self, cause: WholeRefreshCause) {
+        if !self.all {
+            self.all_cause = Some(cause);
+        }
         self.all = true;
+    }
+
+    /// Marks a plan's whole-view refresh while retaining its global-view tally and first cause.
+    #[inline]
+    pub(crate) fn mark_all_plan_with_cause(
+        &mut self,
+        plan: &ViewPlan,
+        cause: WholeRefreshCause,
+    ) {
+        if matches!(plan.mode, Mode::Global) {
+            self.tally.id(!self.all);
+        }
+        self.mark_all_with_cause(cause);
+    }
+
+    /// Marks an unknown whole-view cause without replacing an already recorded first cause.
+    #[inline]
+    pub(crate) fn mark_all_unknown(&mut self) {
+        if !self.all {
+            self.all_cause = None;
+        }
+        self.all = true;
+    }
+
+    /// Clears the whole-view debt and its cause together.
+    #[inline]
+    pub(crate) fn clear_all(&mut self) {
+        self.all = false;
+        self.all_cause = None;
+    }
+
+    /// Restores a whole-view ask saved before a failed refresh, including its first cause.
+    #[inline]
+    pub(crate) fn restore_all(&mut self, all: bool, cause: Option<WholeRefreshCause>) {
+        if all && !self.all {
+            self.all_cause = cause;
+        }
+        self.all |= all;
     }
 
     /// The gap-window whole-view fallback: mapped-cascade children vanished and the route cannot
@@ -2352,7 +2420,7 @@ impl ViewDirty {
         let rebuild_reasons = self.rebuild_reasons;
         let rest = self.take();
         self.images = Vec::new();
-        self.all = false;
+        self.clear_all();
         self.rebuild = rebuild;
         self.rebuild_reasons = rebuild_reasons;
         self.tally = Default::default();

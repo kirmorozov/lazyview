@@ -1,6 +1,7 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, RebuildReason, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, RebuildReason,
+    ViewDirty, WholeRefreshCause,
 };
 pub(super) use crate::accumulate::{INT_KEY_BYTES, KEY_BYTES};
 use crate::analyze::ViewPlan;
@@ -3568,6 +3569,39 @@ impl Engine {
         self.first_dirty.get_or_insert_with(Instant::now);
     }
 
+    /// The fixed-size cause available from a route without scanning the plan. `short_image`
+    /// distinguishes the reader guard from an ordinary whole-view route; other route kinds do not
+    /// carry an O(1) table/alias index and return `None`.
+    fn whole_refresh_cause(
+        plan: &ViewPlan,
+        kind: RouteKind,
+        short_image: bool,
+    ) -> Option<WholeRefreshCause> {
+        match (kind, short_image) {
+            (RouteKind::All(table), false) => Some(WholeRefreshCause::Untraced {
+                table,
+                alias: None,
+            }),
+            (RouteKind::All(table), true) => Some(WholeRefreshCause::ShortImage {
+                table,
+                alias: None,
+            }),
+            (RouteKind::Alias(alias), true) => {
+                let a = plan.aliases.get(alias)?;
+                let table = if a.pos.0 < plan.tables.len() {
+                    a.pos.0
+                } else {
+                    usize::MAX
+                };
+                Some(WholeRefreshCause::ShortImage {
+                    table,
+                    alias: Some(alias),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
     /// where a replay re-reads the row (the start of its transaction).
     ///
@@ -3654,7 +3688,13 @@ impl Engine {
                             Fed::Skipped
                         }
                         _ => {
-                            dirty.all = true;
+                            // Cost (guard R3): the first trigger stores one fixed-size Option;
+                            // later events on this branch only set the existing boolean.
+                            if let Some(cause) = Self::whole_refresh_cause(plan, r.kind, false) {
+                                dirty.mark_all_with_cause(cause);
+                            } else {
+                                dirty.mark_all_unknown();
+                            }
                             Fed::Recorded
                         }
                     },
@@ -3686,7 +3726,14 @@ impl Engine {
                                 Fed::Skipped
                             }
                             _ => {
-                                dirty.branch_mut(b, 0).all = true;
+                                let bd = dirty.branch_mut(b, 0);
+                                if let Some(cause) =
+                                    Self::whole_refresh_cause(bp, RouteKind::All(ti), false)
+                                {
+                                    bd.mark_all_with_cause(cause);
+                                } else {
+                                    bd.mark_all_unknown();
+                                }
                                 Fed::Recorded
                             }
                         }
@@ -3904,12 +3951,27 @@ impl Engine {
                         continue;
                     };
                     match r.kind {
-                        RouteKind::UnionAlias(b, _) | RouteKind::UnionGlobal(b, _) => {
+                        RouteKind::UnionAlias(b, ai) | RouteKind::UnionGlobal(b, ai) => {
                             let bp = &branches.plans[b];
-                            dirty.branch_mut(b, bp.aliases.len()).mark_all(bp);
+                            let bd = dirty.branch_mut(b, bp.aliases.len());
+                            if let Some(cause) =
+                                Self::whole_refresh_cause(bp, RouteKind::Alias(ai), true)
+                            {
+                                bd.mark_all_plan_with_cause(bp, cause);
+                            } else {
+                                bd.mark_all(bp);
+                            }
                         }
-                        RouteKind::UnionFull(b, _) => {
-                            dirty.branch_mut(b, 0).all = true;
+                        RouteKind::UnionFull(b, ti) => {
+                            let bp = &branches.plans[b];
+                            let bd = dirty.branch_mut(b, 0);
+                            if let Some(cause) =
+                                Self::whole_refresh_cause(bp, RouteKind::All(ti), true)
+                            {
+                                bd.mark_all_with_cause(cause);
+                            } else {
+                                bd.mark_all_unknown();
+                            }
                         }
                         RouteKind::UnionCascade(b, _) | RouteKind::UnionMapChild(b, _) => {
                             let bp = &branches.plans[b];
@@ -4073,7 +4135,11 @@ impl Engine {
                         }
                     }
                 } else {
-                    dirty.mark_all(plan);
+                    if let Some(cause) = Self::whole_refresh_cause(plan, r.kind, true) {
+                        dirty.mark_all_plan_with_cause(plan, cause);
+                    } else {
+                        dirty.mark_all(plan);
+                    }
                     if cascade {
                         // The map never classified this row either: same one count per view
                         // per flush and the same distrust the feed path charges a short image
