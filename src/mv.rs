@@ -174,6 +174,13 @@ impl Layout {
             .collect()
     }
 
+    /// Whether the plan proves that the unit columns identify at most one materialized row.
+    /// This is a layout fact, not a question about the physical index: a grouped view can have
+    /// unique units even when its key cannot be rendered as a PRIMARY KEY.
+    pub(crate) fn unit_is_unique(&self) -> bool {
+        !self.unit_pos.is_empty() && self.identity == self.unit_pos
+    }
+
     /// The columns of the table's own key, in the order its DDL writes them: the declared order
     /// when the view declares a key ([`Layout::decl_pk`], whose columns plan_pk checked against the
     /// unit set), else the unit order. Same SET either way, so nothing that asks "is this column
@@ -3025,17 +3032,14 @@ pub async fn source_units<'a>(
 }
 
 /// The statement of [`target_units`]: the unit columns of `<schema>.<table>`, ordered by the same
-/// expressions. A primary unit key is already unique and needs no `DISTINCT`; a non-primary unit
+/// expressions. A unit the layout proves unique needs no `DISTINCT`; a unit with several rows
 /// keeps it because several target rows can belong to one unit. It is the target's twin of
 /// [`units_sql`] with no plan in it: the units the view *holds*, which is what the vanished-unit
 /// pass of a whole refresh walks (R-02). The caller has checked [`streamable`], so the unit list is
 /// the view's own.
 fn target_units_sql(layout: &Layout, schema: &str, table: &str) -> (String, Vec<UnitRead>) {
     let (cols, read) = target_unit_cols(layout);
-    let distinct = if matches!(
-        target::unit_index(layout, &target::KeyPlan::for_layout(layout, Kind::Mysql)),
-        Some((true, _))
-    ) {
+    let distinct = if layout.unit_is_unique() {
         ""
     } else {
         "DISTINCT "
@@ -7164,12 +7168,13 @@ mod tests {
     #[test]
     fn the_target_cursor_lists_the_view_s_own_unit_columns() {
         let p = ev_plan("CREATE VIEW v AS SELECT id, g FROM ev WHERE g > 0");
-        let l = layout(
+        let mut l = layout(
             vec![col("id", "int", "int", None), col("g", "int", "int", None)],
             2,
             vec![0],
             true,
         );
+        l.identity = vec![0];
         assert!(streamable(&p, &l).is_ok());
         let (sql, read) = target_units_sql(&l, "db", "v_mv");
         assert_eq!(read, vec![UnitRead::Raw]);
@@ -7180,6 +7185,7 @@ mod tests {
         );
         let mut unkeyed = l.clone();
         unkeyed.primary = false;
+        unkeyed.identity.clear();
         let (sql, _) = target_units_sql(&unkeyed, "db", "v_mv");
         assert_eq!(
             sql,

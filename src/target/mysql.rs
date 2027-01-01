@@ -739,9 +739,9 @@ pub(crate) async fn read_materialized(
         }
         MvFilter::Presence { p, value } => (p.marks(value), Vec::new()),
     };
-    // A primary unit key already gives one row per unit. Keep the server-side dedup for a
-    // non-primary unit, where several target rows can belong to the same unit.
-    let distinct = if unit_primary(layout) {
+    // The layout proves at most one row per unit for keyed and grouped views. Keep the
+    // server-side dedup for a unit with several rows, such as a keyless SPJ view.
+    let distinct = if layout.unit_is_unique() {
         ""
     } else {
         "DISTINCT "
