@@ -58,6 +58,7 @@ use crate::binlog::{self, Position};
 use crate::engine::connect::{connect_source, connect_target, no_answer, SourceConn};
 use crate::engine::read::{
     derive_pending, lookups, name_lookups, presence_lookups, MvFut, PosFut, Reads, RowsFut,
+    SourceRowsFut,
 };
 use crate::engine::refresh::{finish_refresh, run_pending, view_op};
 use crate::engine::stream::MAX_FILTER_PARAMS;
@@ -842,6 +843,26 @@ impl Reads for BufferedCtx {
     /// (the supervisor's task commits are what watch a task).
     fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_> {
         Box::pin(self.sq(sql, params))
+    }
+
+    fn source_rows<'a>(
+        &'a mut self,
+        sql: String,
+        params: Vec<Value>,
+        on_row: &'a mut (dyn FnMut(Row) + Send + 'a),
+    ) -> SourceRowsFut<'a> {
+        Box::pin(async move {
+            let fresh = self.caps.fresh_snapshot;
+            let src = self
+                .src
+                .as_mut()
+                .ok_or_else(|| anyhow!("no source session"))?;
+            src.run(async move |c| c.exec_source_rows(sql, params, fresh, on_row).await)
+                .await?;
+            Metrics::add(&self.metrics.lookup_queries, 1);
+            self.work.lookup_queries += 1;
+            Ok(())
+        })
     }
 
     fn snapshot(&mut self) -> PosFut<'_> {

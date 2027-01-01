@@ -403,10 +403,10 @@ fn scalar_column(v: &ViewPlan, alias: usize, col: usize) -> Expr {
     Expr::Subquery(Box::new(query(SetExpr::Select(Box::new(s)))))
 }
 
-/// Replace references of `alias` in the flat outer expressions by `scalar_column`. Nested queries
-/// are left alone: the caller admits only flat base-table statements, so no outer reference can be
-/// hidden in one. The mutable visitor runs bottom-up, so a newly installed scalar subquery is not
-/// visited again.
+/// Replace references of `alias` in the plan's outer expressions by `scalar_column`. Nested scopes
+/// are explicit semi-/ORDER BY aliases and are refused by `constant_key_refusal`; no outer
+/// reference is hidden in one. The mutable visitor runs bottom-up, so a newly installed scalar
+/// subquery is not visited again.
 fn replace_columns<N: VisitMut>(node: &mut N, v: &ViewPlan, alias: usize) {
     let aliases: Vec<(String, std::sync::Arc<crate::catalog::TableInfo>)> = v
         .aliases
@@ -419,7 +419,7 @@ fn replace_columns<N: VisitMut>(node: &mut N, v: &ViewPlan, alias: usize) {
         family: v.family,
     };
     // The dialect-aware visitor does not mistake function keywords such as TIMESTAMPDIFF for
-    // column identifiers. The flat-shape guards above exclude nested queries, and the mutable
+    // column identifiers. The plan-scope check above excludes nested queries, and the mutable
     // bottom-up visitor does not revisit a scalar subquery installed by the callback.
     let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(node, v.family, |e| {
         if let Some((a, c)) = scope.resolve(e) {
@@ -431,39 +431,43 @@ fn replace_columns<N: VisitMut>(node: &mut N, v: &ViewPlan, alias: usize) {
     });
 }
 
-/// Whether a FROM clause is just base tables and join predicates, with no derived relation or
-/// subquery whose name resolution the flat rewrite would have to reproduce.
-fn flat_from(from: &[TableWithJoins]) -> bool {
-    let base = |relation: &TableFactor| matches!(relation, TableFactor::Table { .. });
-    from.iter().all(|t| {
-        base(&t.relation)
-            && t.joins.iter().all(|j| {
-                base(&j.relation)
-                    && match crate::analyze::join_constraint(&j.join_operator) {
-                        Some(sqlparser::ast::JoinConstraint::On(e)) => {
-                            !crate::analyzer::has_subquery(e)
-                        }
-                        Some(
-                            sqlparser::ast::JoinConstraint::Using(_)
-                            | sqlparser::ast::JoinConstraint::Natural,
-                        ) => false,
-                        None => true,
-                        Some(_) => false,
-                    }
-            })
-    })
+/// Why the flat constant-key rewrite cannot use a plan's scope, as a plan fact rather than a SQL
+/// spelling. CTEs and derived tables have already been normalized into `aliases`/`semis`; their
+/// original syntax therefore cannot make an equivalent plan ineligible.
+pub(crate) fn constant_key_refusal(v: &ViewPlan, alias: usize) -> Option<String> {
+    if v.unit_refs.iter().flatten().any(|(a, _)| *a == alias) {
+        return Some(format!(
+            "the view unit reads lineage alias `{}`",
+            v.aliases[alias].name
+        ));
+    }
+    let a = &v.aliases[alias];
+    if a.semi.is_some() {
+        return Some(format!("`{}` is a semi-join table", a.name));
+    }
+    if a.pos.0 == usize::MAX {
+        return Some(format!("`{}` is an ORDER BY subquery table", a.name));
+    }
+    if !v.semis.is_empty() {
+        return Some("the plan retains semi-join predicates outside the flat FROM scope".into());
+    }
+    if let Some(nested) = v
+        .aliases
+        .iter()
+        .find(|a| a.semi.is_some() || a.pos.0 == usize::MAX)
+    {
+        return Some(format!("the plan retains nested scope `{}`", nested.name));
+    }
+    None
 }
 
 /// The per-key forward lookup of a lineage alias whose equality hop was refused. The original
 /// view predicate is retained; only the changed row's references become constant scalar reads.
+/// Eligibility comes from the normalized plan's lineage, catalog key, edges and explicit nested
+/// scopes, never from whether the definition used a CTE, derived table or join spelling.
 fn constant_key_lookup(v: &ViewPlan, alias: usize) -> Result<Option<Template>, Unsupported> {
-    if v.unit_refs.iter().flatten().any(|(a, _)| *a == alias)
-        || !flat_from(&v.select().from)
-        || v.select()
-            .selection
-            .as_ref()
-            .is_some_and(crate::analyzer::has_subquery)
-    {
+    let refusal = constant_key_refusal(v, alias);
+    if refusal.is_some() {
         return Ok(None);
     }
     let mut from = v.select().from.clone();

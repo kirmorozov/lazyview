@@ -423,6 +423,7 @@ impl Template {
     }
 
     /// Static SQL bytes of a key-only template, excluding the repeated key filters.
+    /// Cost (guard R3): O(T) template-piece work, no allocation and no query; T is plan-sized.
     pub(crate) fn key_only_len(&self) -> usize {
         self.0.iter().fold(0usize, |n, piece| match piece {
             Piece::Sql(sql) => n.saturating_add(sql.len()),
@@ -432,6 +433,7 @@ impl Template {
     }
 
     /// Number of key-filter places in a key-only template.
+    /// Cost (guard R3): O(T) template-piece work, no allocation and no query; T is plan-sized.
     pub(crate) fn key_count(&self) -> usize {
         self.0
             .iter()
@@ -443,6 +445,11 @@ impl Template {
     /// receives the next parameter number, so a family that numbers parameters keeps the order of
     /// the returned values aligned with the SQL. Such a template has no row or value parameters;
     /// the lineage forward lookup uses exactly that shape.
+    ///
+    /// Cost (guard R3): O(T+F) work over T template pieces and F filled key values. It allocates
+    /// one output SQL String and one params Vec, with F bounded by the caller's key chunk and
+    /// MAX_FILTER_PARAMS; it issues no query and retains no rows. The caller checks the rendered
+    /// SQL against MAX_CONSTANT_SQL_BYTES before sending the statement.
     pub(crate) fn fill_keyed(
         &self,
         mut key: impl FnMut(usize) -> (String, Vec<mysql_async::Value>),

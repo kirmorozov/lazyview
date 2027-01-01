@@ -678,6 +678,35 @@ fn reg_refused_lineage_self_join_oracle() {
                  FROM customers c JOIN customers a ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')",
             ),
             ViewSpec::new(
+                "r_entity_ancestry_comma",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers c, customers a \
+                 WHERE c.id = a.id OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_cte",
+                Kind::Incremental,
+                "WITH w AS (SELECT c.id AS child_id, a.id AS ancestor_id, \
+                 IF(a.id = c.id, 1, 0) AS is_self FROM customers c JOIN customers a \
+                 ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')) \
+                 SELECT child_id, ancestor_id, is_self FROM w",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_derived",
+                Kind::Incremental,
+                "SELECT d.child_id, d.ancestor_id, d.is_self FROM (SELECT c.id AS child_id, \
+                 a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self FROM customers c \
+                 JOIN customers a ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')) d",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_in",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers c JOIN customers a \
+                 ON c.id IN (a.id) OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
                 "r_link_ancestry",
                 Kind::Incremental,
                 "SELECT c.child_id, c.parent_id, a.child_id AS ancestor_child, \
@@ -720,15 +749,22 @@ fn reg_refused_lineage_self_join_oracle() {
             let occurrence = ap
                 .occurrences
                 .iter()
-                .find(|o| o.alias == "a")
-                .with_context(|| format!("{}: no ancestor occurrence", s.name))?;
+                .find(|o| {
+                    o.table.1 == "customers"
+                        && matches!(&o.path, lazyview::access::Path::Lineage { .. })
+                })
+                .with_context(|| format!("{}: no lineage occurrence", s.name))?;
             assert!(
                 matches!(&occurrence.path, lazyview::access::Path::Lineage { .. }),
                 "{}: {:?}",
                 s.name,
                 occurrence.path
             );
-            let alias = p.aliases.iter().position(|a| a.name == "a").unwrap();
+            let alias = p
+                .aliases
+                .iter()
+                .position(|a| a.name == occurrence.alias)
+                .unwrap();
             assert!(
                 p.constant_keys[alias].is_some(),
                 "{}: no per-key template",
@@ -736,6 +772,31 @@ fn reg_refused_lineage_self_join_oracle() {
             );
         }
         verify(&ctx, &mut eng, &db, &specs, "initial self joins").await?;
+        let baseline: Vec<(i64, i64, i64)> = typed_rows(
+            &mut c,
+            "SELECT child_id, ancestor_id, is_self FROM r_entity_ancestry \
+             ORDER BY child_id, ancestor_id, is_self",
+        )
+        .await?;
+        for name in [
+            "r_entity_ancestry_comma",
+            "r_entity_ancestry_cte",
+            "r_entity_ancestry_derived",
+            "r_entity_ancestry_in",
+        ] {
+            let got: Vec<(i64, i64, i64)> = typed_rows(
+                &mut c,
+                &format!(
+                    "SELECT child_id, ancestor_id, is_self FROM {name} \
+                     ORDER BY child_id, ancestor_id, is_self"
+                ),
+            )
+            .await?;
+            ensure!(
+                got == baseline,
+                "{name} returned different rows: {got:?} != {baseline:?}"
+            );
+        }
         eng.wait_caught_up(&mut sc, t_catchup()).await?;
         let before = eng.snapshot();
         let steps: &[(&str, &[&str])] = &[

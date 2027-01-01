@@ -78,6 +78,128 @@ fn refused_lineage_has_a_key_only_template() {
 }
 
 #[test]
+fn refused_lineage_template_is_formulation_neutral() {
+    let base = "SELECT i.id, k.name, l.parent_id FROM items i \
+                JOIN kinds k ON k.id = i.kind_id \
+                JOIN item_links l ON l.parent_id = k.id";
+    let mut defs = vec![
+        base.to_string(),
+        "SELECT i.id, k.name, l.parent_id FROM items i, kinds k, item_links l \
+         WHERE k.id = i.kind_id AND l.parent_id = k.id"
+            .to_string(),
+        "SELECT i.id, k.name, l.parent_id FROM items i, item_links l, kinds k \
+         WHERE l.parent_id = k.id AND k.id = i.kind_id"
+            .to_string(),
+        "SELECT i.id, k.name, l.parent_id FROM items i \
+         JOIN kinds k ON i.kind_id = k.id JOIN item_links l ON l.parent_id = k.id"
+            .to_string(),
+        "SELECT i.id, k.name, l.parent_id FROM items i \
+         JOIN kinds k ON k.id IN (i.kind_id) JOIN item_links l ON l.parent_id IN (k.id)"
+            .to_string(),
+    ];
+    defs.push(format!(
+        "WITH w AS (SELECT i.id AS item_id, k.name AS kind_name, l.parent_id AS link_parent \
+         FROM items i JOIN kinds k ON k.id = i.kind_id JOIN item_links l ON l.parent_id = k.id) \
+         SELECT w.item_id, w.kind_name, w.link_parent FROM w"
+    ));
+    defs.push(
+        "SELECT d.item_id, d.kind_name, d.link_parent FROM (SELECT i.id AS item_id, \
+         k.name AS kind_name, l.parent_id AS link_parent FROM items i \
+         JOIN kinds k ON k.id = i.kind_id JOIN item_links l ON l.parent_id = k.id) d"
+            .to_string(),
+    );
+    let mut expected = None;
+    for def in defs {
+        let d = parse_definition(&format!("CREATE VIEW v AS {def}")).unwrap();
+        let p = crate::analyzer::plan(&d, "db", &linked_catalog()).unwrap();
+        let alias = p
+            .aliases
+            .iter()
+            .enumerate()
+            .find(|(i, a)| a.table.name == "item_links" && p.lineage_of(*i).is_some())
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| panic!("no item_links lineage: {def}\n{:?}", p.tracing()));
+        let ap = AccessPlan::of(&p);
+        assert_eq!(ap.route_name(), "viewplan", "{def}: {ap}");
+        let occurrence = ap
+            .occurrences
+            .iter()
+            .find(|o| o.alias == p.aliases[alias].name)
+            .unwrap();
+        assert!(
+            matches!(occurrence.path, Path::Lineage { .. }),
+            "{def}: {:?}",
+            occurrence.path
+        );
+        assert!(p.constant_keys[alias].is_some(), "no template for {def}");
+        if let Some(want) = &expected {
+            assert_eq!(&occurrence.path, want, "different route for {def}");
+        } else {
+            expected = Some(occurrence.path.clone());
+        }
+    }
+}
+
+#[test]
+fn refused_lineage_fallback_is_formulation_neutral() {
+    let base = "SELECT l.parent_id AS link_parent, i.id, k.name FROM items i \
+                JOIN kinds k ON k.id = i.kind_id \
+                JOIN item_links l ON l.parent_id = k.id";
+    let mut defs = vec![
+        base.to_string(),
+        "SELECT l.parent_id AS link_parent, i.id, k.name FROM items i, item_links l, kinds k \
+         WHERE l.parent_id = k.id AND k.id = i.kind_id"
+            .to_string(),
+        "SELECT l.parent_id AS link_parent, i.id, k.name FROM items i \
+         JOIN kinds k ON i.kind_id = k.id JOIN item_links l ON l.parent_id IN (k.id)"
+            .to_string(),
+    ];
+    defs.push(format!(
+        "WITH w AS ({base}) SELECT link_parent, id, name FROM w"
+    ));
+    defs.push(format!(
+        "SELECT d.link_parent, d.id, d.name FROM ({base}) d"
+    ));
+    let mut expected = None;
+    for def in defs {
+        let mut d = crate::analyze::parse_select(&def, "v").unwrap();
+        d.id_outputs = vec!["link_parent".to_string()];
+        let p = crate::analyzer::plan(&d, "db", &linked_catalog()).unwrap();
+        let alias = p
+            .aliases
+            .iter()
+            .enumerate()
+            .find(|(i, a)| a.table.name == "item_links" && p.lineage_of(*i).is_some())
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| panic!("no item_links lineage: {def}"));
+        assert!(
+            p.constant_keys[alias].is_none(),
+            "unexpected template for {def}"
+        );
+        let reason = crate::analyze::follow::constant_key_refusal(&p, alias)
+            .unwrap_or_else(|| panic!("missing plan-fact refusal for {def}"));
+        assert!(reason.contains("view unit reads"), "{reason}");
+        let ap = AccessPlan::of(&p);
+        assert_eq!(ap.route_name(), "viewplan", "{def}: {ap}");
+        let occurrence = ap
+            .occurrences
+            .iter()
+            .find(|o| o.alias == p.aliases[alias].name)
+            .unwrap();
+        assert!(matches!(occurrence.path, Path::Lineage { .. }), "{def}");
+        assert!(
+            !p.key_lookup_sql("1").is_empty(),
+            "no fallback SQL for {def}"
+        );
+        if let Some(want) = &expected {
+            assert_eq!(&occurrence.path, want, "different fallback for {def}");
+        } else {
+            expected = Some(occurrence.path.clone());
+        }
+    }
+}
+
+#[test]
 fn union_all_uses_the_branch_plan_route() {
     let d = parse_definition(
         "CREATE VIEW v AS SELECT i.id, i.owner_id FROM items i WHERE i.kind_id = 1 \
