@@ -847,6 +847,10 @@ impl Reads for Engine {
         })
     }
 
+    /// Cost (guard R3): one source statement per call, with rows streamed to `on_row` and no
+    /// result Vec. The callback does its per-row work; the lookup caller bounds its input chunk
+    /// and retains only its own bounded state plus distinct units. The read endpoint's existing
+    /// cancel bound covers the whole stream.
     fn source_rows<'a>(
         &'a mut self,
         sql: String,
@@ -1189,6 +1193,10 @@ impl Iterator for SingleKeyChunks<'_> {
 
 /// Split one bounded key chunk into single-key chunks lazily. Integer chunks keep their literal
 /// fast path; other whole-key chunks are visited one key at a time.
+///
+/// Cost (guard R3): construction is O(1), borrows the chunk and allocates nothing. The iterator
+/// owns only its position; each item is one key in a one-element Vec, with no whole-chunk Vec and
+/// no query. Partial and branch chunks are refused without allocating.
 fn single_key_chunks(chunk: &UnitChunk) -> Option<SingleKeyChunks<'_>> {
     match chunk {
         UnitChunk::Partial(..) | UnitChunk::Branch(..) => None,
@@ -1200,12 +1208,13 @@ fn single_key_chunks(chunk: &UnitChunk) -> Option<SingleKeyChunks<'_>> {
 /// `?` parameters therefore remain in branch order when the branches are concatenated.
 ///
 /// Cost (guard R3): for C <= per keys, each key renders one branch in O(T+E) work; concatenation
-/// is linear in the emitted SQL. The final SQL String and params Vec are allocated, plus one
-/// branch and one single-key chunk at a time—never a Vec of all branches. `per` is capped by
-/// LAZYVIEW_QUERY_CHUNK, 128 branches, MAX_FILTER_PARAMS/(key places * key width), and the SQL
-/// estimate, so parameters stay within MAX_FILTER_PARAMS. The actual SQL is checked before every
-/// append and never exceeds MAX_CONSTANT_SQL_BYTES. This function issues no query; its caller
-/// issues exactly one source statement for the returned SQL, or falls back if it is too large.
+/// is linear in the emitted SQL. Each branch allocates its filter String, parameter Vec and the
+/// template's output String/params, plus O(E) expression strings inside `filter_in`; only one
+/// branch and one single-key chunk are alive, never a Vec of all branches. The accumulated SQL
+/// String and params Vec are bounded by MAX_CONSTANT_SQL_BYTES and MAX_FILTER_PARAMS. `per` is
+/// capped by LAZYVIEW_QUERY_CHUNK, 128 branches, the parameter estimate and the SQL estimate; the
+/// actual SQL is checked before every append. This function issues no query; its caller issues
+/// exactly one source statement for the returned SQL, or falls back if it is too large.
 fn constant_lookup_sql(
     template: &crate::dialect::text::Template,
     chunk: &UnitChunk,
@@ -1248,11 +1257,11 @@ fn constant_lookup_sql(
 /// chunk of at most `per` keys at a time. Each chunk costs one indexed materialized lookup and at
 /// most one source statement (the bounded UNION or its ordinary fallback), never a whole-view
 /// read. SQL and parameters have the bounds of `constant_lookup_sql`; each statement has at most
-/// `per` keys (LAZYVIEW_QUERY_CHUNK and the parameter/SQL caps). Its source rows are consumed one
-/// at a time directly into `units`, with no Vec<Row> result and no whole-answer batch. The only
-/// retained result is the caller's UnitSet of distinct unit keys, as with the existing keyed
-/// lookups. Thus the added per-key work is linear in the input and emitted statements, with one
-/// key chunk plus the current SQL/params and distinct units alive.
+/// `per` keys (LAZYVIEW_QUERY_CHUNK and the parameter/SQL caps). Source rows are consumed one at
+/// a time directly into `units`, with no Vec<Row> result and no whole-answer batch. Retained state
+/// is the K-key `set`, one bounded chunk and SQL/params, plus the caller's UnitSet of distinct
+/// unit keys, as with the existing keyed lookups. Per-key work is linear in the input and emitted
+/// statements; no result-set-sized collection is added.
 #[allow(clippy::too_many_arguments)] // lineage_lookup: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     r: &mut R,
@@ -1432,6 +1441,9 @@ pub(super) async fn lookup<R: Reads + ?Sized>(
 
 /// The units of the rows a source read answered: each row is its values in statement order, so an
 /// answered row is a unit.
+/// Cost (guard R3): one row is converted in O(C) work into one owned Key of C values and inserted
+/// into `units`; no row Vec or statement result is retained here. The caller streams rows, so only
+/// the distinct units in `units` and the current row/key remain alive.
 fn units_add_source_row(units: &mut UnitSet, row: Vec<Value>) {
     let key: Key = row.into_iter().map(Datum::from_value).collect();
     units.insert(key);

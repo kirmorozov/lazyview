@@ -720,6 +720,63 @@ fn reg_refused_lineage_self_join_oracle() {
                  ON c.id IN (a.id) OR c.note LIKE CONCAT(a.note, '/%')",
             ),
             ViewSpec::new(
+                "r_entity_ancestry_fallback",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN customers a ON a.id = c.id OR c.name = a.name \
+                 JOIN orders o ON o.customer_id = c.id \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_permuted",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN orders o ON o.customer_id = c.id \
+                 JOIN customers a ON a.id = c.id OR c.name = a.name \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_comma",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c, customers a, orders o \
+                 WHERE (a.id = c.id OR c.name = a.name) \
+                 AND o.customer_id IN (c.id) \
+                 AND EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_cte",
+                Kind::Incremental,
+                "WITH w AS (SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN customers a ON a.id = c.id OR c.name = a.name \
+                 JOIN orders o ON o.customer_id = c.id \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)) \
+                 SELECT w.child_id, w.ancestor_id FROM w",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_derived",
+                Kind::Incremental,
+                "SELECT d.child_id, d.ancestor_id FROM (SELECT c.id AS child_id, a.id AS ancestor_id \
+                 FROM customers c JOIN customers a ON a.id = c.id OR c.name = a.name \
+                 JOIN orders o ON o.customer_id = c.id \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)) d",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_in",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN customers a ON a.id IN (c.id) OR c.name IN (a.name) \
+                 JOIN orders o ON o.customer_id IN (c.id) \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_swapped",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN customers a ON c.id = a.id OR a.name = c.name \
+                 JOIN orders o ON c.id = o.customer_id \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE c.id = l.child_id)",
+            ),
+            ViewSpec::new(
                 "r_link_ancestry",
                 Kind::Incremental,
                 "SELECT c.child_id, c.parent_id, a.child_id AS ancestor_child, \
@@ -745,7 +802,7 @@ fn reg_refused_lineage_self_join_oracle() {
         for s in &specs {
             let mut catalog = lazyview::catalog::Catalog::default();
             let mut tables = std::collections::HashMap::new();
-            for name in ["customers", "item_links"] {
+            for name in ["customers", "orders", "item_links"] {
                 let t = catalog
                     .get(&mut c, &db.name, name, ctx.server().is_mariadb())
                     .await?
@@ -782,17 +839,40 @@ fn reg_refused_lineage_self_join_oracle() {
                 .iter()
                 .position(|a| a.name == occurrence.alias)
                 .unwrap();
-            assert!(
-                p.constant_keys[alias].is_some(),
-                "{}: no per-key template",
-                s.name
-            );
+            if s.name.contains("_fallback") {
+                assert!(
+                    p.constant_keys[alias].is_none(),
+                    "{}: unexpected per-key template",
+                    s.name
+                );
+                let lazyview::access::Path::Lineage { reason, .. } = &occurrence.path else {
+                    panic!("{}: expected lineage, got {:?}", s.name, occurrence.path);
+                };
+                assert!(
+                    reason.contains("semi-join predicates"),
+                    "{}: {}",
+                    s.name,
+                    reason
+                );
+            } else {
+                assert!(
+                    p.constant_keys[alias].is_some(),
+                    "{}: no per-key template",
+                    s.name
+                );
+            }
         }
         verify(&ctx, &mut eng, &db, &specs, "initial self joins").await?;
         let baseline: Vec<(i64, i64, i64)> = typed_rows(
             &mut c,
             "SELECT child_id, ancestor_id, is_self FROM r_entity_ancestry \
              ORDER BY child_id, ancestor_id, is_self",
+        )
+        .await?;
+        let fallback_baseline: Vec<(i64, i64)> = typed_rows(
+            &mut c,
+            "SELECT child_id, ancestor_id FROM r_entity_ancestry_fallback \
+             ORDER BY child_id, ancestor_id",
         )
         .await?;
         for name in [
@@ -814,6 +894,27 @@ fn reg_refused_lineage_self_join_oracle() {
             ensure!(
                 got == baseline,
                 "{name} returned different rows: {got:?} != {baseline:?}"
+            );
+        }
+        for name in [
+            "r_entity_ancestry_fallback_permuted",
+            "r_entity_ancestry_fallback_comma",
+            "r_entity_ancestry_fallback_cte",
+            "r_entity_ancestry_fallback_derived",
+            "r_entity_ancestry_fallback_in",
+            "r_entity_ancestry_fallback_swapped",
+        ] {
+            let got: Vec<(i64, i64)> = typed_rows(
+                &mut c,
+                &format!(
+                    "SELECT child_id, ancestor_id FROM {name} \
+                     ORDER BY child_id, ancestor_id"
+                ),
+            )
+            .await?;
+            ensure!(
+                got == fallback_baseline,
+                "{name} returned different fallback rows: {got:?} != {fallback_baseline:?}"
             );
         }
         eng.wait_caught_up(&mut sc, t_catchup()).await?;

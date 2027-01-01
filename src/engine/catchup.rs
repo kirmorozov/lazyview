@@ -831,6 +831,10 @@ impl Reads for BufferedCtx {
         Box::pin(self.sq(sql, params))
     }
 
+    /// Cost (guard R3): one source statement per call, with rows streamed to `on_row` and no
+    /// result Vec. The callback does its per-row work; the lookup caller bounds its input chunk
+    /// and retains only its own bounded state plus distinct units. The run's existing statement
+    /// and session bounds apply to the whole stream.
     fn source_rows<'a>(
         &'a mut self,
         sql: String,

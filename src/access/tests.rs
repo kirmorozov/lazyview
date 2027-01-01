@@ -146,32 +146,38 @@ fn refused_lineage_template_is_formulation_neutral() {
     }
 }
 
+fn refused_lineage_fallback_formulations() -> Vec<String> {
+    let select = "SELECT c.id AS child_id, a.id AS ancestor_id";
+    let semi = "EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)";
+    vec![
+        format!("{select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}"),
+        format!("{select} FROM items c JOIN kinds k ON k.id = c.kind_id JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id WHERE {semi}"),
+        format!("{select} FROM items c, items a, kinds k WHERE (a.id = c.id OR c.kind_id = a.owner_id) AND k.id IN (c.kind_id) AND {semi}"),
+        format!("WITH w AS ({select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}) SELECT w.child_id, w.ancestor_id FROM w"),
+        format!("SELECT d.child_id, d.ancestor_id FROM (SELECT {select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}) d"),
+        format!("{select} FROM items c JOIN items a ON a.id IN (c.id) OR c.kind_id IN (a.owner_id) JOIN kinds k ON k.id IN (c.kind_id) WHERE {semi}"),
+        format!("{select} FROM items c JOIN items a ON c.id = a.id OR a.owner_id = c.kind_id JOIN kinds k ON c.kind_id = k.id WHERE EXISTS (SELECT 1 FROM item_links l WHERE c.id = l.child_id)"),
+    ]
+}
+
 #[test]
 fn refused_lineage_fallback_is_formulation_neutral() {
     let mut expected = None;
-    for def in refused_lineage_formulations() {
-        let def = def.replace("a.kind_id AS ancestor_id", "a.id + 0 AS ancestor_id");
-        let mut d = crate::analyze::parse_select(&def, "v").unwrap();
-        d.id_outputs = vec!["ancestor_id".to_string()];
+    for def in refused_lineage_fallback_formulations() {
+        let d = parse_definition(&format!("CREATE VIEW v AS {def}")).unwrap();
         let p = crate::analyzer::plan(&d, "db", &linked_catalog()).unwrap();
         let alias = p
             .aliases
             .iter()
             .enumerate()
-            .find(|(i, a)| {
-                a.table.name == "items"
-                    && p.lineage_of(*i).is_some()
-                    && p.unit_refs.iter().flatten().any(|(a, _)| *a == *i)
-            })
+            .find(|(i, a)| a.table.name == "items" && p.lineage_of(*i).is_some())
             .map(|(i, _)| i)
-            .unwrap_or_else(|| panic!("no unit-reading lineage alias: {def}"));
+            .unwrap_or_else(|| panic!("no lineage alias: {def}\n{:?}", p.tracing()));
+        assert!(!p.semis.is_empty(), "fixture lost its semi-join: {def}");
         assert!(
             p.constant_keys[alias].is_none(),
             "unexpected template for {def}"
         );
-        let reason = crate::analyze::follow::constant_key_refusal(&p, alias)
-            .unwrap_or_else(|| panic!("missing plan-fact refusal for {def}"));
-        assert!(reason.contains("view unit reads"), "{reason}");
         let ap = AccessPlan::of(&p);
         assert_eq!(ap.route_name(), "viewplan", "{def}: {ap}");
         let occurrence = ap
@@ -179,16 +185,22 @@ fn refused_lineage_fallback_is_formulation_neutral() {
             .iter()
             .find(|o| o.alias == p.aliases[alias].name)
             .unwrap();
-        assert!(matches!(occurrence.path, Path::Lineage { .. }), "{def}");
+        let reason = match &occurrence.path {
+            Path::Lineage { reason, .. } => reason.clone(),
+            other => panic!("{def}: {other:?}"),
+        };
+        assert!(
+            reason.contains("semi-join predicates"),
+            "{def}: {reason}"
+        );
         assert!(
             p.key_lookup_sql("1").contains("items"),
             "no fallback SQL for {def}"
         );
-        let signature = ap.route_name().to_string();
         if let Some(want) = &expected {
-            assert_eq!(&signature, want, "different fallback for {def}");
+            assert_eq!(&reason, want, "different plan-fact refusal for {def}");
         } else {
-            expected = Some(signature);
+            expected = Some(reason);
         }
     }
 }

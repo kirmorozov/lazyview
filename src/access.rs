@@ -218,10 +218,23 @@ fn occurrences(p: &ViewPlan) -> Vec<Occurrence> {
                     // the alias's lineage (when it has one) or is untraced with the reason.
                     match (hop(p, i), p.lineage_of(i)) {
                         (Ok(h), _) => Path::Hop(h),
-                        (Err(r), Some(k)) => Path::Lineage {
-                            cols: k.cols.clone(),
-                            reason: r,
-                        },
+                        (Err(r), Some(k)) => {
+                            let reason = if p.constant_keys.len() == p.aliases.len()
+                                && p.constant_keys[i].is_none()
+                                && needs_constant_key(p, i)
+                            {
+                                // The template was refused for a plan fact, not because the
+                                // definition used a particular SQL spelling. Surface that fact
+                                // instead of only the equality-hop refusal.
+                                follow::constant_key_refusal(p, i).unwrap_or(r)
+                            } else {
+                                r
+                            };
+                            Path::Lineage {
+                                cols: k.cols.clone(),
+                                reason,
+                            }
+                        }
                         (Err(r), None) => Path::Untraced { reason: r },
                     }
                 };
