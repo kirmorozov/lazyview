@@ -678,6 +678,19 @@ fn reg_refused_lineage_self_join_oracle() {
                  FROM customers c JOIN customers a ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')",
             ),
             ViewSpec::new(
+                "r_entity_ancestry_permuted",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers a JOIN customers c ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_swapped",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers c JOIN customers a \
+                 ON c.id = a.id OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
                 "r_entity_ancestry_comma",
                 Kind::Incremental,
                 "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
@@ -746,11 +759,16 @@ fn reg_refused_lineage_self_join_oracle() {
             )
             .unwrap();
             let ap = lazyview::access::AccessPlan::of(&p);
+            let table = if s.name.starts_with("r_entity_") {
+                "customers"
+            } else {
+                "item_links"
+            };
             let occurrence = ap
                 .occurrences
                 .iter()
                 .find(|o| {
-                    o.table.1 == "customers"
+                    o.table.1 == table
                         && matches!(&o.path, lazyview::access::Path::Lineage { .. })
                 })
                 .with_context(|| format!("{}: no lineage occurrence", s.name))?;
@@ -779,6 +797,8 @@ fn reg_refused_lineage_self_join_oracle() {
         )
         .await?;
         for name in [
+            "r_entity_ancestry_permuted",
+            "r_entity_ancestry_swapped",
             "r_entity_ancestry_comma",
             "r_entity_ancestry_cte",
             "r_entity_ancestry_derived",
