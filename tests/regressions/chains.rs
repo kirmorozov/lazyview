@@ -10,7 +10,7 @@
 //!
 //! Only views on the viewplan executor overlap this way. A view on the dedup core is refreshed by
 //! the core's jobs, one job at a time after the live round (`flush_dedup`), so two core views of
-//! one flush never overlap. Both views here therefore read `statuses` through a hop (a join on a
+//! one flush never overlap. Both views here therefore read `items` through a hop (a join on a
 //! column that is not the view's unit), which the core refuses (`Dedup::core_refusal`): U and D
 //! stay on the viewplan executor and are refreshed in the same live round.
 //!
@@ -27,20 +27,20 @@
 use super::*;
 
 /// The payments of order 10 (customer 1): payment 100 is the row the second window rewrites.
-/// `statuses` is the hop table both views join on a column that is not their unit.
+/// `items` is the hop table both views join on a column that is not their unit.
 const PAYMENTS: &[&str] = &[
     "CREATE TABLE payments (id INT PRIMARY KEY, order_id INT NOT NULL, \
      amount DECIMAL(10,2) NOT NULL)",
     "INSERT INTO payments VALUES (100, 10, 5.00), (101, 10, 7.50), (102, 12, 9.00)",
-    "CREATE TABLE statuses (code VARCHAR(10) PRIMARY KEY, label VARCHAR(30) NOT NULL)",
-    "INSERT INTO statuses VALUES ('new', 'open'), ('paid', 'closed')",
+    "CREATE TABLE items (id VARCHAR(10) PRIMARY KEY, label VARCHAR(30) NOT NULL)",
+    "INSERT INTO items VALUES ('new', 'open'), ('paid', 'closed')",
 ];
 
 /// D: a grouped SUM over U, joined to `customers` (the workload's `v_tier_revenue` shape), and to
-/// `statuses` through U's `status`: a hop, so D stays on the viewplan executor.
+/// `items` through U's `status`: a hop, so D stays on the viewplan executor.
 const DOWN: &str = "SELECT c.id, MAX(c.note) AS note, SUM(u.amount) AS total \
                     FROM r_chain_up u JOIN customers c ON c.id = u.customer_id \
-                    JOIN statuses s ON s.code = u.status GROUP BY c.id";
+                    JOIN items i ON i.id = u.status GROUP BY c.id";
 
 /// Customer 1's totals in the source's committed states: before (5.00 + 7.50), after window 1
 /// (6.00 + 7.50) and after window 2 (8.00 + 7.50).
@@ -68,11 +68,11 @@ struct Shape {
 
 /// U without row identity: a unit (`o.id`) with the rows of an alias it does not identify, so a
 /// changed unit is written as a multiset (#399): new copies inserted, then old copies deleted.
-/// `statuses` joins on `o.status`, not the unit: a hop.
+/// `items` joins on `o.status`, not the unit: a hop.
 const KEYLESS: Shape = Shape {
     tag: "reg_chain_keyless",
     up: "SELECT o.id AS order_id, o.customer_id, o.status, p.id AS pay_id, p.amount FROM orders o \
-         JOIN statuses s ON s.code = o.status LEFT JOIN payments p ON p.order_id = o.id",
+         JOIN items i ON i.id = o.status LEFT JOIN payments p ON p.order_id = o.id",
     held: "BEFORE DELETE",
     held_verb: "DELETE",
     window2: &[
