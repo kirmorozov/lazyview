@@ -1210,9 +1210,11 @@ position for the views of its own instance.
 | `/readyz` stays 503 on an otherwise fine instance | `curl 'localhost:8080/readyz?verbose'` names the failing check |
 
 The RDS/Aurora warning above is quoted verbatim. After an outage longer than the retention, the default
-`LAZYVIEW_ON_MISSING_BINLOG=fail` stops the start with an error and leaves the views and saved position
-untouched. A rebuild requires the operator to set `LAZYVIEW_ON_MISSING_BINLOG=rebuild` or
-`LAZYVIEW_START_MODE=rebuild`.
+`LAZYVIEW_ON_MISSING_BINLOG=fail` stops the start with an error. If the saved binlog file was purged,
+the leadership instance marks every view `error` with `stale: lazyview stopped: <why>` in
+`_lazyview_state`; the materialized tables and saved position stay unchanged, and the next start that
+can run rebuilds them. A server mismatch marks nothing: the rows stay and a later start resumes.
+A rebuild requires the operator to set `LAZYVIEW_ON_MISSING_BINLOG=rebuild` or `LAZYVIEW_START_MODE=rebuild`.
 
 ## Upgrading
 
