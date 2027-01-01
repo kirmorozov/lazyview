@@ -6899,9 +6899,7 @@ mod live {
             }
             let loose_want = sql_unit_keys(
                 &db,
-                &format!(
-                    "SELECT (id)::text FROM {s}.wn GROUP BY id ORDER BY (id) NULLS LAST"
-                ),
+                &format!("SELECT (id)::text FROM {s}.wn GROUP BY id ORDER BY (id) NULLS LAST"),
                 &loose,
             )
             .await
