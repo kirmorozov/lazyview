@@ -68,6 +68,39 @@ impl Planned {
         }
     }
 
+    /// The tables `plan` streams, one entry each ([`crate::analyze::ViewPlan::watched_tables`]),
+    /// named as the loaded `catalog` names them (the server's names: a PostgreSQL catalog holds
+    /// them as `pg_catalog` answered, quoted names exact, unquoted ones folded), with the view's
+    /// name and whether its plan answers a change of the table from the old row
+    /// ([`crate::analyze::ViewPlan::reads_old_row`], the plan's route facts). No I/O: the catalog
+    /// is the one the plan was made over. `Err`: a table the catalog does not hold, or a route the
+    /// plan does not name, with the view's name.
+    pub fn from_view(
+        plan: &crate::analyze::ViewPlan,
+        catalog: &std::collections::HashMap<
+            crate::catalog::TableRef,
+            std::sync::Arc<crate::catalog::TableInfo>,
+        >,
+    ) -> Result<Vec<Self>> {
+        let mut out = Vec::new();
+        for t in plan.watched_tables() {
+            // (A map lookup, `HashMap::get_key_value`: this module's code names no row `get`.)
+            let Some((_, info)) = catalog.get_key_value(&t) else {
+                bail!(
+                    "view `{}`: the catalog holds no table `{}`.`{}` of its plan",
+                    plan.name,
+                    t.0,
+                    t.1
+                );
+            };
+            let needs = plan
+                .reads_old_row(&t)
+                .map_err(|why| anyhow!("view `{}`: {why}", plan.name))?;
+            out.push(Self::new(&info.schema, &info.name, Some(&plan.name), needs));
+        }
+        Ok(out)
+    }
+
     /// `"schema"."table"`: the spelling the printed statement carries, quoted by the target's one
     /// quoting function (source plan §0.2: no second one). Public with [`TableProbe`], because that
     /// is how a caller — the gated live test among them — matches a probe's row back to the table it
@@ -252,11 +285,9 @@ pub(crate) fn caps(observed: &Observed) -> SourceCaps {
 /// the probes let through ([`check_tables`]), so this is [`caps`] with the observation those checks
 /// proved.
 ///
-/// WHICH is a promise about the connect path, not yet a fact of it: nothing under `src/` calls
-/// [`preflight`] today — the reader that does is S5d-2 — so until that row lands `catalog.rs` asks
-/// this for a source nobody probed, and the flag is the invariant the checks WILL enforce, stated
-/// early. The guard's note on #668 (2026-12-09) records it as S5d-2's to close: the row that
-/// wires the call is the row that makes this true rather than intended.
+/// The engine makes it a fact of the connect path (E3a): [`server`] runs at connect and [`view`]
+/// when each view is planned, so a view whose table logs no whole old row is refused before
+/// anything reads it — the guard's note on #668 (2026-12-09), closed by the row that wires the call.
 pub(crate) fn pg_caps() -> SourceCaps {
     caps(&Observed { old_image: true })
 }
@@ -530,23 +561,71 @@ pub async fn preflight<C: GenericClient>(
     let settings = read_settings(client).await?;
     check_wal_level(&settings)?;
     check_replication_role(&read_role(client).await?)?;
-    let info = read_publication(client, publication).await?;
-    let covered = read_covered(client, publication).await?;
-    check_publication(publication, info.as_ref(), &covered, planned)?;
-    let probes = identity_probe(client, planned).await?;
-    check_tables(&probes)?;
+    let probes = view_probes(client, publication, planned).await?;
     // One flag comes off the server. `pubtruncate` does not: it decided nothing here, because a
     // publication that leaves `truncate` out never reached this line — [`check_publication`]
     // refused it above, naming the publication and the `ALTER PUBLICATION` that adds the keyword.
     let observed = Observed {
         old_image: old_image_from(&probes),
     };
-    Ok(Report {
-        caps: caps(&observed),
+    Ok(report(settings, caps(&observed)))
+}
+
+/// The server's half of the connect gate (E3a), once per connection: the settings, the role and the
+/// publication itself (that it exists, publishes all four row kinds and not by a partition root).
+/// What it refuses is the whole run — no view of this source can stream without it — so the engine
+/// runs it at connect, before a definition is planned, and stops on its error.
+///
+/// The tables are not asked here: which tables a run streams is the views' question, and a table a
+/// view cannot stream is that view's refusal ([`view`], owner ruling 2026-12-04 #3), never the
+/// instance's. So the one probed flag is stated for the views [`view`] admits: it refuses every view
+/// a watched table of which logs no whole old row, which makes `old_image` true of every view that
+/// runs — the observation this report's caps carry, and the reason the engine may hold them before
+/// a single view is planned.
+pub async fn server<C: GenericClient>(client: &C, publication: &str) -> Result<Report> {
+    let settings = read_settings(client).await?;
+    check_wal_level(&settings)?;
+    check_replication_role(&read_role(client).await?)?;
+    let info = read_publication(client, publication).await?;
+    check_publication(publication, info.as_ref(), &[], &[])?;
+    Ok(report(settings, caps(&Observed { old_image: true })))
+}
+
+/// The view's half of the connect gate (E3a): the publication covers each table `planned` names,
+/// whole, and each is a plain table that logs its whole old row. `planned` is ONE view's tables
+/// ([`Planned::from_view`]); an `Err` is that view's refusal, the one line the operator reads on it,
+/// and every other view runs. Asked when the view is planned (never per event): three statements.
+pub async fn view<C: GenericClient>(
+    client: &C,
+    publication: &str,
+    planned: &[Planned],
+) -> Result<()> {
+    view_probes(client, publication, planned).await.map(drop)
+}
+
+/// The publication's coverage of `planned`, then their identities: [`view`]'s statements, and the
+/// probes [`preflight`] reads its flag from.
+async fn view_probes<C: GenericClient>(
+    client: &C,
+    publication: &str,
+    planned: &[Planned],
+) -> Result<Vec<TableProbe>> {
+    let info = read_publication(client, publication).await?;
+    let covered = read_covered(client, publication).await?;
+    check_publication(publication, info.as_ref(), &covered, planned)?;
+    let probes = identity_probe(client, planned).await?;
+    check_tables(&probes)?;
+    Ok(probes)
+}
+
+/// The [`Report`] of `settings`, with the capabilities the gate established.
+fn report(settings: ServerSettings, caps: SourceCaps) -> Report {
+    Report {
+        caps,
         max_slot_wal_keep_size: settings.max_slot_wal_keep_size,
         max_replication_slots: settings.max_replication_slots,
         max_wal_senders: settings.max_wal_senders,
-    })
+    }
 }
 
 /// The one settings statement the probes share: the breakdown's `SHOW wal_level` plus the three
@@ -1381,6 +1460,148 @@ mod tests {
         assert!(
             old_image_from(&[half]),
             "the refusal of the missing table is what keeps this `true` out of a Report"
+        );
+    }
+
+    /// A catalog as the source loader assembles it (`catalog::columns_from_pg_rows`), schema
+    /// `public`: the mixed-case table `"MixedCase"` and its folded twin `mixedcase`, and `items`
+    /// with `item_values`, whose rows go with their item (`ON DELETE CASCADE`).
+    fn from_view_catalog() -> std::collections::HashMap<
+        crate::catalog::TableRef,
+        std::sync::Arc<crate::catalog::TableInfo>,
+    > {
+        use crate::catalog::{FkAction, ForeignKey, TableInfo};
+        let table = |name: &str, cols: &[(&str, bool)], pk: Vec<usize>, cascades| {
+            let rows = cols
+                .iter()
+                .map(|&(n, key)| catalog::attribute_row(n, "integer", key, "", "", None))
+                .collect();
+            TableInfo {
+                schema: "public".into(),
+                name: name.into(),
+                columns: catalog::columns_from_pg_rows(rows),
+                pk,
+                unique_keys: Vec::new(),
+                cascades,
+                is_view: false,
+                view_bases: Vec::new(),
+            }
+        };
+        let cascade = ForeignKey {
+            parent: ("public".into(), "items".into()),
+            child_cols: vec![0],
+            parent_cols: vec!["id".into()],
+            on_delete: FkAction::Cascade,
+            on_update: FkAction::Restrict,
+        };
+        [
+            table(
+                "MixedCase",
+                &[("Id", true), ("Label", false)],
+                vec![0],
+                vec![],
+            ),
+            table(
+                "mixedcase",
+                &[("id", true), ("label", false)],
+                vec![0],
+                vec![],
+            ),
+            table(
+                "items",
+                &[("id", true), ("kind_id", false)],
+                vec![0],
+                vec![],
+            ),
+            table(
+                "item_values",
+                &[("item_id", true), ("key_id", true), ("val", false)],
+                vec![0, 1],
+                vec![cascade],
+            ),
+        ]
+        .into_iter()
+        .map(|t| {
+            (
+                ("public".to_string(), t.name.clone()),
+                std::sync::Arc::new(t),
+            )
+        })
+        .collect()
+    }
+
+    fn planned_of(def: &str) -> Result<Vec<Planned>> {
+        let cat = from_view_catalog();
+        let d = crate::analyze::parse_definition_in(crate::dialect::Family::Postgres, def)?;
+        let plan = crate::analyzer::plan(&d, "public", &cat)?;
+        Planned::from_view(&plan, &cat)
+    }
+
+    /// A quoted mixed-case name stays exact and an unquoted one arrives folded, as the catalog
+    /// holds them (no second fold), each table once, with the view's name and the route fact of
+    /// its plan: a select view answers a change from the old row, a full one does not.
+    #[test]
+    fn from_view_names_the_tables_as_the_catalog_does() {
+        let quoted =
+            planned_of("CREATE VIEW v AS SELECT \"Id\", \"Label\" FROM \"MixedCase\"").unwrap();
+        let shown: Vec<_> = quoted
+            .iter()
+            .map(|p| (p.qualified(), p.view.clone(), p.needs_before_image))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![(
+                "\"public\".\"MixedCase\"".to_string(),
+                Some("v".to_string()),
+                true
+            )]
+        );
+        let folded = planned_of("CREATE VIEW w AS SELECT ID, Label FROM MixedCase").unwrap();
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].qualified(), "\"public\".\"mixedcase\"");
+        let full =
+            planned_of("CREATE VIEW f AS SELECT id FROM mixedcase ORDER BY random() LIMIT 2")
+                .unwrap();
+        assert_eq!(full.len(), 1);
+        assert_eq!(
+            (full[0].table.as_str(), full[0].needs_before_image),
+            ("mixedcase", false)
+        );
+    }
+
+    /// The watched set is the plan's tables and the tables its routes read, each once: a join of
+    /// a parent and the child that cascades from it names both, once, and each answers a change
+    /// from the old row (its alias's route).
+    #[test]
+    fn from_view_covers_the_routes_and_dedups() {
+        let got = planned_of(
+            "CREATE VIEW g AS SELECT i.kind_id, COUNT(*) AS n FROM items i \
+             JOIN item_values iv ON iv.item_id = i.id GROUP BY i.kind_id",
+        )
+        .unwrap();
+        let mut tables: Vec<(&str, bool)> = got
+            .iter()
+            .map(|p| (p.table.as_str(), p.needs_before_image))
+            .collect();
+        tables.sort();
+        assert_eq!(tables, vec![("item_values", true), ("items", true)]);
+    }
+
+    /// A table the catalog does not hold is the view's refusal, named, never a guess.
+    #[test]
+    fn from_view_refuses_a_table_the_catalog_lacks() {
+        let mut cat = from_view_catalog();
+        let d = crate::analyze::parse_definition_in(
+            crate::dialect::Family::Postgres,
+            "CREATE VIEW v AS SELECT id FROM mixedcase",
+        )
+        .unwrap();
+        let plan = crate::analyzer::plan(&d, "public", &cat).unwrap();
+        cat.remove(&("public".to_string(), "mixedcase".to_string()));
+        let e = Planned::from_view(&plan, &cat).unwrap_err().to_string();
+        assert!(
+            e.contains("view `v`") && e.contains("`public`.`mixedcase`"),
+            "{e}"
         );
     }
 }

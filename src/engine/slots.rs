@@ -12,7 +12,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// [`Engine::full_due`] over one slot and the configured `interval`, without the rest of the
 /// engine: the one formula of the refresh slot, which the flush waits for and the position
@@ -61,7 +61,11 @@ impl Engine {
             }
             let s = self.slots.remove(i);
             info!(view = %s.name, "definition removed");
-            self.retire_slot(s).await;
+            // #1089: a version still waiting for its resume position leaves with its slot.
+            if s.live.as_ref().is_some_and(|l| l.resume_at.is_some()) {
+                self.reset_resume_wait();
+            }
+            Box::pin(self.retire_slot(s)).await;
             self.table_ids.clear();
         }
 
@@ -88,6 +92,8 @@ impl Engine {
         }
         let mut ids: Vec<u64> = enabled.keys().copied().collect();
         ids.sort();
+        // Every definition is SQL of the source's family.
+        let family = self.cfg.source_family;
         for id in ids {
             let d = &enabled[&id];
             let def = d.effective_definition();
@@ -95,8 +101,9 @@ impl Engine {
             // follow-up declarations changed and nothing else keeps its table, its rows and its
             // `ready` state, and is reconciled by the index pass below instead of being rebuilt
             // (H5 (c): the same table, no full_rebuilds movement).
-            let hash = analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def));
-            let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
+            let hash = analyze::body_hash_in(family, &def)
+                .unwrap_or_else(|_| analyze::definition_hash(&def));
+            let decl_hash = analyze::decls_hash_in(family, &def).unwrap_or_default();
             let idx = match self.slots.iter().position(|s| s.def_id == id) {
                 Some(idx) => {
                     // `plan`/`targets` are deliberately not taken here: the only consumer they had
@@ -110,7 +117,8 @@ impl Engine {
                         let s = &self.slots[idx];
                         (
                             s.targets == d.targets
-                                && (s.hash == hash || analyze::same_body(&s.definition, &def)),
+                                && (s.hash == hash
+                                    || analyze::same_body_in(family, &s.definition, &def)),
                             s.decl_hash != decl_hash,
                             s.name.clone(),
                         )
@@ -129,7 +137,7 @@ impl Engine {
                         // not — a reconcile, never a rebuild.
                         if declared {
                             info!(view = %name, "declared index statements changed; reconciling the view's indexes online (no rebuild)");
-                            let (decls, pk, refused, ignored) = index_decls(&def);
+                            let (decls, pk, refused, ignored) = index_decls(family, &def);
                             {
                                 let s = &mut self.slots[idx];
                                 s.definition = def.clone();
@@ -166,15 +174,23 @@ impl Engine {
                             self.note_ignored(idx, ignored);
                         }
                         if d.rebuild != self.slots[idx].rebuild_served
-                            && self.slots[idx].rebuild_asked.is_none()
+                            && (self.slots[idx].rebuild_asked.is_none()
+                                || (self.slots[idx].panic_halt
+                                    && self.slots[idx].rebuild_ack != Some(d.rebuild)))
                         {
+                            // A panic abandons the request without acknowledging it. The same
+                            // counter stays unserved but is not retried automatically; a newer
+                            // counter is a new operator request and starts a new panic episode.
                             info!(view = %name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                             self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                             self.slots[idx].rebuild_ack = Some(d.rebuild);
                             // Also plans a definition again whose planning timed out, and builds
                             // one again that its targets refused for want of a key (#570, #945).
+                            // An explicit operator rebuild is a new panic episode; automatic
+                            // non-retry re-plans do not clear a panic halt.
                             self.slots[idx].plan_timed_out = None;
                             self.slots[idx].key_refused = None;
+                            self.clear_panic_halt(id);
                             self.schedule_replan(
                                 id,
                                 false,
@@ -184,12 +200,15 @@ impl Engine {
                         }
                         continue;
                     }
+                    // A changed definition is a new episode, even though the slot id stays the
+                    // same; a halted old definition must not block its replacement.
+                    self.slots[idx].panic_halt = false;
                     idx
                 }
                 None => self.new_slot(d),
             };
             let is_new = self.slots[idx].live.is_none() && self.slots[idx].next.is_none();
-            let (decls, pk, refused, ignored) = index_decls(&def);
+            let (decls, pk, refused, ignored) = index_decls(family, &def);
             let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
             let s = &mut self.slots[idx];
             if rebuild_requested && s.rebuild_asked.is_none() {
@@ -220,7 +239,8 @@ impl Engine {
             s.last_plan = None;
             s.last_plan_head = None;
             s.down.clear();
-            if let Ok(p) = analyze::parse_definition(&d.effective_definition()) {
+            s.sync_down_due();
+            if let Ok(p) = analyze::parse_definition_in(family, &d.effective_definition()) {
                 s.wanted = analyze::referenced_tables(&p.query, &self.schema);
                 if s.live.is_none() {
                     s.name = p.name;
@@ -277,10 +297,11 @@ impl Engine {
     }
 
     pub(super) async fn retire_slot(&mut self, s: Slot) {
+        let def_id = s.def_id;
         if let Some(n) = s.next {
             n.task.abort();
             for t in &n.targets {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, def_id).await;
             }
         }
         let mut tables: Vec<(String, String)> = s
@@ -298,11 +319,11 @@ impl Engine {
             if self.slots.iter().any(|o| Self::slot_uses(o, &name)) {
                 continue;
             }
-            self.drop_owned(&name, &t).await;
+            self.drop_owned(&name, &t, Some(def_id)).await;
         }
     }
 
-    pub(super) async fn drop_owned(&mut self, name: &str, target: &str) {
+    pub(super) async fn drop_owned(&mut self, name: &str, target: &str, def_id: Option<u64>) {
         // Target DDL plus a meta write (the state row): behind the one leadership gate (lv-super
         // ruling 1, A-06) — a replaced or not-yet-provable instance drops nothing, on a target or
         // in the metadata; the ownership entry stays so the next Active pass still owns it.
@@ -317,15 +338,20 @@ impl Engine {
             return;
         }
         if self.cfg.drop_removed {
-            if let Some(t) = self.targets.get(target) {
+            if let (Some(t), Some(def_id)) = (self.targets.get(target), def_id) {
                 let ts = t.schema.clone();
+                let marker = crate::target::marker(name, def_id);
                 let dropped = self
                     .on_target(target, async |c, _| {
-                        c.drop_table(&ts, name, &Metrics::default()).await
+                        c.drop_table(&ts, name, &marker, &Metrics::default()).await
                     })
                     .await;
                 if let Err(e) = dropped {
-                    warn!("dropping {name}@{target}: {e:#}");
+                    if crate::target::is_foreign_table(&e) {
+                        error!("{e:#}");
+                    } else {
+                        warn!("dropping {name}@{target}: {e:#}");
+                    }
                 }
             }
         }
@@ -379,6 +405,7 @@ pub(super) mod tests {
             declared_unique: Vec::new(),
             unique_proof: Default::default(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -390,7 +417,7 @@ pub(super) mod tests {
             layout: layout(),
             name: plan.name.clone(),
             targets: vec!["t1".to_string()],
-            dirty: ViewDirty::for_aliases(plan.aliases.len()),
+            dirty: ViewDirty::for_plan(plan),
             frozen,
             since,
             lag: BTreeMap::new(),
@@ -401,6 +428,7 @@ pub(super) mod tests {
             table_heads: HashMap::new(),
             // No position: every statement is after it (the order of a file-less position).
             table_from: pos("", 0),
+            resume_at: None,
         }
     }
 
@@ -413,12 +441,14 @@ pub(super) mod tests {
             plan: plan.clone(),
             name: plan.name.clone(),
             targets: vec!["t1".to_string()],
-            dirty: ViewDirty::for_aliases(plan.aliases.len()),
+            dirty: ViewDirty::for_plan(plan),
             generation: 1,
             task: idle_task().into(),
             done: None,
             partial: false,
             catch_up: false,
+            build_reasons: RebuildReasons::default(),
+            build_kind: "replace",
             hash: "h".to_string(),
             // #278: the declarations this build started with. It equals the slot's own
             // `decl_hash` here, so these floor tests describe a view whose index set is
@@ -459,6 +489,7 @@ pub(super) mod tests {
             live,
             next,
             error: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,
@@ -469,6 +500,7 @@ pub(super) mod tests {
             retry_at: None,
             down: BTreeMap::new(),
             asked: BTreeMap::new(),
+            down_due: None,
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
@@ -477,7 +509,7 @@ pub(super) mod tests {
             test_panics: [(0, 0); 5],
             whole_refusals: 0,
             loud_global_read: false,
-            replan_after: false,
+            pending_replan: None,
             rebuild_asked: None,
             rebuild_served: 0,
             rebuild_ack: None,

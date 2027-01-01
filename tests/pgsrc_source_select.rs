@@ -40,9 +40,10 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use common::pg;
+use common::pgsrc::load_table;
 use lazyview::analyze::{parse_definition, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
-use lazyview::catalog::{Column, TableInfo};
+use lazyview::catalog::TableInfo;
 use lazyview::dialect;
 use tokio_postgres::{Client, Row};
 
@@ -90,126 +91,6 @@ async fn setup_session(pg: &Client) -> Result<()> {
         anyhow::ensure!(got == want, "{name} is {got:?}, the read expects {want:?}");
     }
     Ok(())
-}
-
-/// The `(data_type, column_type)` pair `crate::pgsrc::catalog`'s `catalog_types` answers for a
-/// `format_type` text — the target's type map read backwards, in the rows these fixtures use, with
-/// the map's own folds (`boolean` answers the map's `tinyint(1)` row, TIME its `text` row, the
-/// JSONs their `json` row). The one thing this copy does differently is its default: the real map
-/// folds every type it does not know to `text` (a source column of a type nobody mapped must stay
-/// visible), and here an unmapped type is a fixture this suite does not know, so it fails instead
-/// of quietly planning a column on a guessed kind.
-fn catalog_types(pg_type: &str) -> Result<(String, String)> {
-    let t = pg_type.trim().to_ascii_lowercase();
-    let paren = match (t.find('('), t.rfind(')')) {
-        (Some(o), Some(c)) if c > o => t[o..=c].to_string(),
-        _ => String::new(),
-    };
-    let base = t.split('(').next().unwrap_or(t.as_str()).trim();
-    let plain = |my: &str| Ok((my.to_string(), format!("{my}{paren}")));
-    if base.starts_with("timestamp") {
-        return if t.ends_with("with time zone") {
-            plain("timestamp")
-        } else {
-            plain("datetime")
-        };
-    }
-    if base.starts_with("time") {
-        return plain("time");
-    }
-    match base {
-        "smallint" => plain("smallint"),
-        "integer" => plain("integer"),
-        "bigint" => plain("bigint"),
-        "boolean" => Ok(("tinyint".into(), "tinyint(1)".into())),
-        "numeric" | "decimal" => plain("decimal"),
-        "real" => Ok(("float".into(), "float".into())),
-        "double precision" => Ok(("double".into(), "double".into())),
-        "date" => plain("date"),
-        "bytea" => Ok(("varbinary".into(), "varbinary".into())),
-        "json" | "jsonb" => Ok(("json".into(), "json".into())),
-        "character varying" => plain("varchar"),
-        "character" => plain("char"),
-        // What the real map folds to `text`, spelled out for the columns these fixtures have.
-        "text" | "uuid" => Ok(("text".into(), "text".into())),
-        other => bail!("the suite's catalog map has no row for {other:?}"),
-    }
-}
-
-/// One table as the loader reads it: `pg_catalog.pg_attribute` for the columns (name, the
-/// `format_type` text, NOT NULL) and `pg_catalog.pg_index` for the primary key. Every cell is asked
-/// for as the exact type the catalog column has: a catalog read that guesses reads a wrong catalog,
-/// and a wrong catalog plans a wrong view.
-async fn load_table(pg: &Client, schema: &str, name: &str) -> Result<TableInfo> {
-    let rows = pg
-        .query(
-            "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)::text, \
-                    a.attnotnull \
-               FROM pg_catalog.pg_attribute a \
-               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-              WHERE n.nspname::text = $1 AND c.relname::text = $2 \
-                AND a.attnum > 0 AND NOT a.attisdropped \
-              ORDER BY a.attnum",
-            &[&schema, &name],
-        )
-        .await
-        .with_context(|| format!("pg_attribute of {schema}.{name}"))?;
-    let mut columns = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let att: Option<String> = r.try_get(0)?;
-        let ty: Option<String> = r.try_get(1)?;
-        let not_null: Option<bool> = r.try_get(2)?;
-        let (att, ty, not_null) = match (att, ty, not_null) {
-            (Some(n), Some(t), Some(nn)) => (n, t, nn),
-            _ => bail!("{schema}.{name}: a pg_attribute row came back NULL"),
-        };
-        let (data_type, column_type) = catalog_types(&ty)?;
-        // The constructor of `src/analyzer/tests_rename.rs`, the crate's idiom for a column built by
-        // hand: `false` is the source-capability argument, and it feeds only the write-side `?`
-        // rendering — a build read reads, it binds nothing. `nullable` is the loader's own fold of
-        // `attnotnull`, the same one `columns_from_pg_rows` makes.
-        let mut col = Column::new(&att, &data_type, &column_type, None, None, None, false);
-        col.nullable = !not_null;
-        columns.push(col);
-    }
-    anyhow::ensure!(!columns.is_empty(), "{schema}.{name} has no columns");
-    let pk_rows = pg
-        .query(
-            "SELECT a.attname::text \
-               FROM pg_catalog.pg_index i \
-               JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid \
-               JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace \
-               JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid \
-                 AND a.attnum = ANY(i.indkey) \
-              WHERE n.nspname::text = $1 AND tc.relname::text = $2 AND i.indisprimary \
-              ORDER BY array_position(i.indkey, a.attnum)",
-            &[&schema, &name],
-        )
-        .await
-        .with_context(|| format!("pg_index of {schema}.{name}"))?;
-    let mut pk = Vec::with_capacity(pk_rows.len());
-    for r in &pk_rows {
-        let col: Option<String> = r.try_get(0)?;
-        pk.push(
-            columns
-                .iter()
-                .position(|c| Some(&c.name) == col.as_ref())
-                .with_context(|| {
-                    format!("{schema}.{name}: a primary key column outside pg_attribute")
-                })?,
-        );
-    }
-    Ok(TableInfo {
-        schema: schema.into(),
-        name: name.into(),
-        columns,
-        pk,
-        unique_keys: vec![],
-        cascades: vec![],
-        is_view: false,
-        view_bases: vec![],
-    })
 }
 
 /// The plan the analyzer makes of `def` over `cat` (every table `referenced_tables` names) and the
@@ -731,4 +612,424 @@ async fn pgsrc_source_select_refuses_an_unnamed_item() {
         }
     }
     pg::drop_dbs(std::slice::from_ref(&db)).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Every statement kind of a PostgreSQL plan (clean AST B2)
+// ---------------------------------------------------------------------------
+
+/// The tables of the statement legs: a join chain with a cascade (`item_values` on `items`) and a
+/// SET NULL one (`customers` on `regions`), a STORED generated column (`gen_t.st`), and the
+/// mixed-case table `"MixedCase"` beside its folded twin `mixedcase`.
+const STATEMENT_DDL: &[(&str, &str)] = &[
+    (
+        "regions",
+        "CREATE TABLE regions (id integer PRIMARY KEY, name text)",
+    ),
+    (
+        "customers",
+        "CREATE TABLE customers (id integer PRIMARY KEY, name text, \
+         region_id integer REFERENCES regions (id) ON DELETE SET NULL)",
+    ),
+    (
+        "orders",
+        "CREATE TABLE orders (id integer PRIMARY KEY, customer_id integer, status text, \
+         total numeric(10,2))",
+    ),
+    (
+        "items",
+        "CREATE TABLE items (id integer PRIMARY KEY, kind_id integer, owner_id integer)",
+    ),
+    (
+        "item_values",
+        "CREATE TABLE item_values (item_id integer NOT NULL REFERENCES items (id) \
+         ON DELETE CASCADE, key_id integer NOT NULL, val text, PRIMARY KEY (item_id, key_id))",
+    ),
+    (
+        "gen_t",
+        "CREATE TABLE gen_t (id integer PRIMARY KEY, a integer, \
+         st integer GENERATED ALWAYS AS (a % 10) STORED)",
+    ),
+    (
+        "MixedCase",
+        "CREATE TABLE \"MixedCase\" (\"Id\" integer PRIMARY KEY, \"Label\" text)",
+    ),
+    (
+        "mixedcase",
+        "CREATE TABLE mixedcase (id integer PRIMARY KEY, label text)",
+    ),
+];
+
+const STATEMENT_ROWS: &str = "\
+    INSERT INTO regions VALUES (1, 'north'), (2, 'south'), (3, 'east'); \
+    INSERT INTO customers VALUES (1, 'ann', 3), (2, 'bob', 3), (3, 'cy', 1), (4, 'di', NULL); \
+    INSERT INTO orders VALUES (1, 1, 'open', 1.50), (2, 1, 'done', 2.00), (3, 2, 'open', NULL), \
+        (4, 3, 'done', 4.00), (5, 4, 'open', 5.00), (6, 9, 'lost', 6.00); \
+    INSERT INTO items VALUES (1, 10, 1), (2, 10, 2), (3, 20, 3); \
+    INSERT INTO item_values VALUES (1, 1, 'a'), (1, 2, 'b'), (3, 1, 'c'); \
+    INSERT INTO gen_t (id, a) VALUES (1, 1), (2, 12), (3, 3), (4, 24); \
+    INSERT INTO \"MixedCase\" VALUES (1, 'Upper'), (2, 'Case'); \
+    INSERT INTO mixedcase VALUES (1, 'lower'), (2, 'case'), (3, 'only');";
+
+/// The views of the statement legs, written in PostgreSQL's SQL: between them every one of the
+/// thirteen statement kinds (`lazyview::engine::samples`).
+const STATEMENT_VIEWS: &[&str] = &[
+    "CREATE VIEW v1 AS SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id AND c.region_id = 3",
+    "CREATE VIEW v2 AS SELECT c.name, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.name",
+    "CREATE VIEW v3 AS SELECT o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id GROUP BY o.status",
+    "CREATE VIEW v4 AS SELECT o.status, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id JOIN regions r ON r.id = c.region_id GROUP BY o.status",
+    "CREATE VIEW v5 AS SELECT o.customer_id, i.kind_id, COUNT(*) AS n FROM orders o JOIN items i ON i.owner_id = o.customer_id GROUP BY o.customer_id, i.kind_id",
+    "CREATE VIEW v6 AS SELECT i.kind_id, COUNT(*) AS n FROM items i JOIN item_values iv ON iv.item_id = i.id GROUP BY i.kind_id",
+    "CREATE VIEW v7 AS SELECT \"Id\", \"Label\" FROM \"MixedCase\" WHERE \"Id\" > 0",
+    "CREATE VIEW v8 AS SELECT ID, Label FROM MixedCase WHERE Id > 0",
+    "CREATE VIEW v9 AS SELECT c.id, c.name FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)",
+    "CREATE VIEW v10 AS SELECT id, status FROM orders ORDER BY random() LIMIT 2",
+];
+
+/// A value of a sample as the server reads a text parameter: bound in the text format, so the
+/// statement's own cast (`CAST($n AS integer)`) or comparison types it.
+#[derive(Debug)]
+struct TextParam(Option<String>);
+
+impl tokio_postgres::types::ToSql for TextParam {
+    fn to_sql(
+        &self,
+        _ty: &tokio_postgres::types::Type,
+        out: &mut bytes::BytesMut,
+    ) -> std::result::Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>>
+    {
+        match &self.0 {
+            None => Ok(tokio_postgres::types::IsNull::Yes),
+            Some(s) => {
+                out.extend_from_slice(s.as_bytes());
+                Ok(tokio_postgres::types::IsNull::No)
+            }
+        }
+    }
+
+    fn accepts(_ty: &tokio_postgres::types::Type) -> bool {
+        true
+    }
+
+    tokio_postgres::types::to_sql_checked!();
+
+    fn encode_format(&self, _ty: &tokio_postgres::types::Type) -> tokio_postgres::types::Format {
+        tokio_postgres::types::Format::Text
+    }
+}
+
+fn text_param(v: &mysql_async::Value) -> TextParam {
+    use mysql_async::Value;
+    TextParam(match v {
+        Value::NULL => None,
+        Value::Int(i) => Some(i.to_string()),
+        Value::UInt(u) => Some(u.to_string()),
+        Value::Bytes(b) => Some(String::from_utf8(b.clone()).expect("a text value")),
+        other => panic!("a sample value of no text form: {other:?}"),
+    })
+}
+
+/// Runs `sql` with `values`, every row as its record's text (`ROW(s.*)::text`), sorted; also the
+/// column names the server gives the statement. PREPARE first: the parameter count is the server's.
+async fn run_rows(
+    pg: &Client,
+    sql: &str,
+    values: &[mysql_async::Value],
+    pick: Option<&[usize]>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let st = pg.prepare(sql).await.context("prepare")?;
+    anyhow::ensure!(
+        st.params().len() == values.len(),
+        "the server counts {} parameters, the binder gives {}",
+        st.params().len(),
+        values.len()
+    );
+    let names: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
+    let items = match pick {
+        None => "s.*".to_string(),
+        Some(at) => positions(at),
+    };
+    let wrapped = format!(
+        "SELECT DISTINCT ROW({items})::text FROM {}",
+        by_position(sql, names.len())
+    );
+    let params: Vec<TextParam> = values.iter().map(text_param).collect();
+    let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+        .iter()
+        .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    pg.query(&st, &refs).await.context("execute")?;
+    let mut rows: Vec<String> = pg
+        .query(&wrapped, &refs)
+        .await
+        .context("execute, wrapped")?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    rows.sort();
+    Ok((names, rows))
+}
+
+/// `(sql) AS s(c0, c1, ...)`: the statement's columns named by position, so two of its items that
+/// share a name (a grouped view's units cursor reads a unit and the item it is) stay two columns.
+fn by_position(sql: &str, columns: usize) -> String {
+    let names: Vec<String> = (0..columns).map(|i| format!("c{i}")).collect();
+    format!("({sql}) AS s({})", names.join(", "))
+}
+
+/// `s.c<i>, ...` of [`by_position`] for the positions `at`.
+fn positions(at: &[usize]) -> String {
+    at.iter()
+        .map(|i| format!("s.c{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The rows of `build` (the whole view) whose columns `at` hold one of the keys made of `ints`
+/// (each key the same value in every column), as `run_rows` gives them: the relational answer a
+/// keyed statement must equal.
+async fn keyed_oracle(
+    pg: &Client,
+    build: &str,
+    names: &[String],
+    at: &[usize],
+    out: &[usize],
+    ints: &[i64],
+) -> Result<Vec<String>> {
+    let cols = positions;
+    let keys: Vec<String> = ints
+        .iter()
+        // (A quoted literal: the server types it as the column it is compared with, as it
+        // types the statements' own untyped parameters.)
+        .map(|i| format!("ROW({})", vec![format!("'{i}'"); at.len()].join(", ")))
+        .collect();
+    let sql = format!(
+        "SELECT DISTINCT ROW({})::text FROM {} WHERE ROW({}) IN ({})",
+        cols(out),
+        by_position(build, names.len()),
+        cols(at),
+        keys.join(", ")
+    );
+    let mut rows: Vec<String> = pg
+        .query(&sql, &[])
+        .await
+        .with_context(|| sql.clone())?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+/// Every statement kind a PostgreSQL plan sends, PREPAREd and executed on the server, its
+/// parameters counted by the server against the values its binder gives: the plans are the
+/// analyzer's over the catalog the source loader reads from `pg_catalog`, the statements the
+/// plan's own templates filled by the production fillers (`lazyview::engine::samples`). The keyed
+/// reads answer the relational question: a refresh, a partial refresh, a units cursor of a chunk
+/// and a lineage key lookup return exactly the whole view's rows (or units) of their keys, the
+/// units cursor the view's distinct units, a seed every child row, a derivation one value per
+/// row of base values. A quoted mixed-case table and its unquoted, folded twin are read as the
+/// tables they name.
+#[tokio::test]
+async fn pgsrc_source_select_runs_every_statement_kind() {
+    const TEST: &str = "pgsrc_source_select_runs_every_statement_kind";
+    const INTS: &[i64] = &[1, 2, 3];
+    let Some(servers) = pg::servers_or_skip(TEST) else {
+        return;
+    };
+    let db = pg::new_pg_db(&servers[0], "srcselkinds").await.unwrap();
+    let pg = db
+        .client()
+        .await
+        .expect("a connection to the source schema");
+    setup_session(&pg).await.expect("the session GUCs");
+    for (_, ddl) in STATEMENT_DDL {
+        pg.batch_execute(ddl).await.expect(ddl);
+    }
+    pg.batch_execute(STATEMENT_ROWS).await.expect("the rows");
+    let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
+    for (name, _) in STATEMENT_DDL {
+        let t = lazyview::pgsrc::load_table(&pg, &db.schema, name)
+            .await
+            .unwrap_or_else(|e| panic!("{TEST}: catalog of {name}: {e:#}"));
+        cat.insert((t.schema.clone(), t.name.clone()), Arc::new(t));
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for view in STATEMENT_VIEWS {
+        let def = lazyview::analyze::parse_definition_in(dialect::Family::Postgres, view)
+            .unwrap_or_else(|e| panic!("{TEST}: parse {view}: {e:#}"));
+        let p = plan(&def, &db.schema, &cat).unwrap_or_else(|e| panic!("{TEST}: {view}: {e:#}"));
+        let layout = statement_layout(&p);
+        let samples = lazyview::engine::samples::samples(&p, &layout, INTS)
+            .unwrap_or_else(|e| panic!("{TEST}: {view}: {e:#}"));
+        let shown = |s: &lazyview::engine::samples::Sample| {
+            format!(
+                "{} of `{view}` ({:?}): {} {:?}",
+                s.kind, p.mode, s.sql, s.values
+            )
+        };
+        let build = samples
+            .iter()
+            .find(|s| s.kind == "build")
+            .map(|s| s.sql.clone());
+        let (mut lineage, mut partial) = (p.lineage.iter(), p.partial.sets.iter());
+        for s in &samples {
+            let (names, rows) = run_rows(&pg, &s.sql, &s.values, None)
+                .await
+                .unwrap_or_else(|e| panic!("{TEST}: {e:#}\n  {}", shown(s)));
+            *seen.entry(s.kind).or_default() += 1;
+            let Some(build) = &build else { continue };
+            let (bnames, _) = run_rows(&pg, build, &[], None).await.unwrap();
+            let units: Vec<usize> = layout.unit_pos.clone();
+            let n = units.len();
+            let want = match s.kind {
+                "refresh" => {
+                    keyed_oracle(
+                        &pg,
+                        build,
+                        &bnames,
+                        &units,
+                        &(0..bnames.len()).collect::<Vec<_>>(),
+                        INTS,
+                    )
+                    .await
+                }
+                "chunk-units" => keyed_oracle(&pg, build, &bnames, &units, &units, INTS).await,
+                "units" => run_rows(&pg, build, &[], Some(&units)).await.map(|r| r.1),
+                "keys" => {
+                    let k = lineage.next().expect("one key lookup per lineage key");
+                    let at: Vec<usize> = k
+                        .cols
+                        .iter()
+                        .map(|c| bnames.iter().position(|b| b == c).unwrap())
+                        .collect();
+                    keyed_oracle(&pg, build, &bnames, &at, &units, INTS).await
+                }
+                "partial" => {
+                    let set = partial.next().expect("one partial read per set");
+                    let at: Vec<usize> = set.iter().map(|&u| units[u]).collect();
+                    keyed_oracle(
+                        &pg,
+                        build,
+                        &bnames,
+                        &at,
+                        &(0..bnames.len()).collect::<Vec<_>>(),
+                        INTS,
+                    )
+                    .await
+                }
+                _ => continue,
+            }
+            .unwrap_or_else(|e| panic!("{TEST}: oracle: {e:#}\n  {}", shown(s)));
+            let got = match s.kind {
+                "chunk-units" | "units" | "keys" => {
+                    let pick: Vec<usize> = (0..n).collect();
+                    run_rows(&pg, &s.sql, &s.values, Some(&pick))
+                        .await
+                        .unwrap()
+                        .1
+                }
+                _ => rows,
+            };
+            assert_eq!(got, want, "{TEST}: {} ({names:?})", shown(s));
+        }
+        for s in samples.iter().filter(|s| s.kind == "seed") {
+            let (_, rows) = run_rows(&pg, &s.sql, &s.values, None).await.unwrap();
+            // Every child row that holds a parent (its FK not NULL: a row without one is no
+            // cascade's), the map's filters being none here.
+            let c = p.cascades.iter().find(|c| c.map.is_some()).unwrap();
+            let held: Vec<String> = c
+                .child_cols
+                .iter()
+                .map(|&k| format!("{} IS NOT NULL", quote(&c.child_table.columns[k].name)))
+                .collect();
+            let count: i64 = pg
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM {}.{} WHERE {}",
+                        quote(&c.child.0),
+                        quote(&c.child.1),
+                        held.join(" AND ")
+                    ),
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(rows.len() as i64, count, "{TEST}: {}", shown(s));
+        }
+        for s in samples.iter().filter(|s| s.kind == "derive") {
+            let st = pg.prepare(&s.sql).await.unwrap();
+            let params: Vec<TextParam> = s.values.iter().map(text_param).collect();
+            let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params
+                .iter()
+                .map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync))
+                .collect();
+            let rows = pg.query(&st, &refs).await.unwrap();
+            assert_eq!(
+                rows.len(),
+                INTS.len(),
+                "{TEST}: one value per row: {}",
+                shown(s)
+            );
+        }
+        if view.contains("\"MixedCase\"") {
+            let build = build.as_deref().unwrap();
+            assert!(build.contains("\"MixedCase\""), "{build}");
+            let (_, rows) = run_rows(&pg, build, &[], Some(&[0, 1])).await.unwrap();
+            assert_eq!(rows, vec!["(1,Upper)", "(2,Case)"], "{build}");
+        } else if view.contains("MixedCase") {
+            let build = build.as_deref().unwrap();
+            assert!(build.contains("FROM mixedcase"), "{build}");
+            let (_, rows) = run_rows(&pg, build, &[], Some(&[0, 1])).await.unwrap();
+            assert_eq!(rows, vec!["(1,lower)", "(2,case)", "(3,only)"], "{build}");
+        }
+    }
+    for kind in [
+        "full",
+        "build",
+        "refresh",
+        "chunk-units",
+        "partial",
+        "units",
+        "keys",
+        "presence",
+        "lookup",
+        "combination",
+        "derive",
+        "hop",
+        "seed",
+    ] {
+        assert!(seen.contains_key(kind), "{TEST}: no {kind} ran: {seen:?}");
+    }
+}
+
+/// The layout of `p` as a build would probe it, every column read as an integer would be: the
+/// statements depend only on which columns are units and which are TIMESTAMP or JSON (none here).
+fn statement_layout(p: &ViewPlan) -> lazyview::mv::Layout {
+    let visible = match p.query.body.as_ref() {
+        sqlparser::ast::SetExpr::Select(s) => s.projection.len(),
+        _ => 0,
+    };
+    let hidden = p.unit_in_projection.iter().filter(|u| u.is_none()).count();
+    let names = (0..visible + hidden)
+        .map(|i| format!("c{i}"))
+        .chain(p.lineage.iter().flat_map(|k| k.cols.clone()))
+        .chain(p.presence.iter().map(|x| x.name.clone()));
+    let cols = names
+        .map(|name| lazyview::mv::MvCol {
+            src_name: name.clone(),
+            name,
+            column_type: "int".into(),
+            data_type: "int".into(),
+            charset: None,
+            collation: None,
+            nullable: true,
+        })
+        .collect();
+    lazyview::mv::layout_from(p, cols).unwrap()
 }

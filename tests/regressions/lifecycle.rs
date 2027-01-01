@@ -326,6 +326,190 @@ fn reg_live_definition_changes_in_quick_succession() {
     });
 }
 
+/// A definition removal must not mistake a table restored under its old name for lazyview's
+/// table. The foreign table is created outside lazyview and carries rows of its own.
+#[test]
+fn reg_removed_definition_preserves_foreign_table() {
+    scenario("reg_drop_guard", |ctx| async move {
+        let db = ctx.new_db("reg_drop_guard").await?;
+        let mut c = db.conn().await?;
+        exec_all(
+            &mut c,
+            &[
+                "CREATE TABLE guard_source (id INT PRIMARY KEY, value INT NOT NULL)",
+                "INSERT INTO guard_source VALUES (1, 10), (2, 20)",
+                "CREATE TABLE guard_foreign_running (id INT PRIMARY KEY, value INT NOT NULL)",
+                "INSERT INTO guard_foreign_running VALUES (91, 910), (92, 920)",
+                "CREATE TABLE guard_foreign_restart (id INT PRIMARY KEY, value INT NOT NULL)",
+                "INSERT INTO guard_foreign_restart VALUES (81, 810), (82, 820)",
+            ],
+        )
+        .await?;
+        ensure_lazyview_table(&mut c).await?;
+        let running = add_definition(
+            &mut c,
+            "CREATE VIEW guard_running AS SELECT id, value FROM guard_source",
+            None,
+        )
+        .await?;
+        let restarting = add_definition(
+            &mut c,
+            "CREATE VIEW guard_restart AS SELECT id, value FROM guard_source",
+            None,
+        )
+        .await?;
+        let legacy = add_definition(
+            &mut c,
+            "CREATE VIEW guard_legacy AS SELECT id, value FROM guard_source",
+            None,
+        )
+        .await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(
+            &mut c,
+            &mut eng,
+            &["guard_running", "guard_restart", "guard_legacy"],
+            t_ready(),
+        )
+        .await?;
+
+        // The running-engine leg: put a foreign table at the name lazyview just built, then
+        // remove only the definition row. Waiting for the state row to be cleaned up is the
+        // condition that the removal has finished, not a fixed sleep.
+        exec(
+            &mut c,
+            "RENAME TABLE guard_running TO guard_running_old, guard_foreign_running TO guard_running",
+        )
+        .await?;
+        exec(
+            &mut c,
+            &format!("DELETE FROM _lazyview WHERE id = {running}"),
+        )
+        .await?;
+        wait_until("the running definition removal finishes", t_ready(), || {
+            let dsn = db.dsn.clone();
+            async move {
+                let mut c = connect(&dsn).await?;
+                let left: Option<i64> = typed_first(
+                    &mut c,
+                    "SELECT COUNT(*) FROM _lazyview_state WHERE name = 'guard_running'",
+                )
+                .await?;
+                c.disconnect().await.ok();
+                Ok::<bool, anyhow::Error>(left == Some(0))
+            }
+        })
+        .await?;
+        ensure!(
+            table_exists(&mut c, "guard_running").await?,
+            "the running removal dropped the foreign table"
+        );
+        ensure!(
+            scalar_i64(&mut c, "SELECT COUNT(*) FROM guard_running").await? == 2,
+            "the running removal changed the foreign table's rows"
+        );
+        eng.stop().await?;
+
+        // The same cutover while lazyview is stopped is handled by startup's orphan sweep.
+        exec(
+            &mut c,
+            "RENAME TABLE guard_restart TO guard_restart_old, guard_foreign_restart TO guard_restart",
+        )
+        .await?;
+        exec(
+            &mut c,
+            &format!("DELETE FROM _lazyview WHERE id = {restarting}"),
+        )
+        .await?;
+        let eng = ctx.start_engine(&db, &[])?;
+        wait_until("the startup definition removal finishes", t_ready(), || {
+            let dsn = db.dsn.clone();
+            async move {
+                let mut c = connect(&dsn).await?;
+                let left: Option<i64> = typed_first(
+                    &mut c,
+                    "SELECT COUNT(*) FROM _lazyview_state WHERE name = 'guard_restart'",
+                )
+                .await?;
+                c.disconnect().await.ok();
+                Ok::<bool, anyhow::Error>(left == Some(0))
+            }
+        })
+        .await?;
+        ensure!(
+            table_exists(&mut c, "guard_restart").await?,
+            "the startup removal dropped the foreign table"
+        );
+        ensure!(
+            scalar_i64(&mut c, "SELECT COUNT(*) FROM guard_restart").await? == 2,
+            "the startup removal changed the foreign table's rows"
+        );
+        eng.stop().await?;
+
+        // Upgrade leg: a table made by an older build has no marker. A successful resume (or the
+        // next build) adopts it through the managed metadata identity and matching layout; after
+        // that proof, an ordinary definition removal drops it just like a marked table.
+        exec(&mut c, "ALTER TABLE guard_legacy COMMENT=''").await?;
+        let mut eng = ctx.start_engine(&db, &[])?;
+        wait_ready(&mut c, &mut eng, &["guard_legacy"], t_ready()).await?;
+        wait_until("the pre-marker table is adopted", t_ready(), || {
+            let dsn = db.dsn.clone();
+            async move {
+                let mut c = connect(&dsn).await?;
+                let comment = scalar(
+                    &mut c,
+                    "SELECT CAST(TABLE_COMMENT AS CHAR) FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'guard_legacy'",
+                )
+                .await?
+                .unwrap_or_default();
+                c.disconnect().await.ok();
+                Ok::<bool, anyhow::Error>(comment.starts_with("lazyview:v1 "))
+            }
+        })
+        .await?;
+        let comment = scalar(
+            &mut c,
+            "SELECT CAST(TABLE_COMMENT AS CHAR) FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'guard_legacy'",
+        )
+        .await?
+        .unwrap_or_default();
+        ensure!(
+            comment.starts_with("lazyview:v1 "),
+            "the pre-marker table was not adopted: {comment:?}"
+        );
+        exec(
+            &mut c,
+            &format!("DELETE FROM _lazyview WHERE id = {legacy}"),
+        )
+        .await?;
+        wait_until(
+            "the upgraded definition removal finishes",
+            t_ready(),
+            || {
+                let dsn = db.dsn.clone();
+                async move {
+                    let mut c = connect(&dsn).await?;
+                    let left: Option<i64> = typed_first(
+                        &mut c,
+                        "SELECT COUNT(*) FROM _lazyview_state WHERE name = 'guard_legacy'",
+                    )
+                    .await?;
+                    c.disconnect().await.ok();
+                    Ok::<bool, anyhow::Error>(left == Some(0))
+                }
+            },
+        )
+        .await?;
+        ensure!(
+            !table_exists(&mut c, "guard_legacy").await?,
+            "the adopted pre-marker table was not dropped"
+        );
+        eng.stop().await
+    });
+}
+
 /// Chained view (MV over MV) inserted in the same transaction as its upstream, chained first.
 #[test]
 fn reg_chained_definitions_in_one_transaction() {
@@ -542,9 +726,11 @@ fn reg_rename_via_definition() {
     });
 }
 
-/// E5: the saved position never passes a change a full-refresh view has not been rebuilt for
-/// (here: not due under a long LAZYVIEW_FULL_REFRESH_MS). After a crash the change is read
-/// again and the view rebuilt; it used to resume stale forever.
+/// E5: a crash while a full-refresh view still defers a change (not due under a long
+/// LAZYVIEW_FULL_REFRESH_MS) loses nothing. It used to resume stale forever; then the saved position
+/// was held at the deferred change so the restart read it again. Now the saved position passes it
+/// (the incremental view consumed it), and the start builds the full-mode view from a whole read
+/// instead of resuming it, which has the change.
 #[test]
 fn reg_crash_with_stale_full_view() {
     scenario("reg_crash_full", |ctx| async move {
@@ -582,10 +768,10 @@ fn reg_crash_with_stale_full_view() {
         .await?
         .context("no saved position")?;
         exec_all(&mut c, &["UPDATE orders SET status = 'void' WHERE id = 10"]).await?;
-        // Poll for the save instead of sleeping 2 s. The save can only move once the update
-        // is consumed (the floor pins it to the update's start: the stale full view holds
-        // everything beyond back), so this covers the refresh too — no wait_caught_up here,
-        // the stale full view would hold `applied()` back for its whole 600 s cadence.
+        // Poll for the save instead of sleeping 2 s. The save moves once the incremental view
+        // consumed the update; the full view's deferral does not hold it (a start rebuilds that
+        // view) — no wait_caught_up here, the harness's "every view" position would wait the full
+        // view's whole 600 s cadence.
         wait_until("the update's position saved to _lazyview_status", t_ready(), || {
             let dsn = db.dsn.clone();
             let saved = saved.clone();

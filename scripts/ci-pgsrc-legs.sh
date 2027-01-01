@@ -152,16 +152,22 @@ PGSRC_LEGS_PINNED=(
   build-truncate-vs-swap
   cursor
   ddl-check
+  engine-build
   engine-stream
   export-snapshot
+  failover-engine-branch-stop
+  failover-engine-follow
+  failover-engine-restart
   failover-promote
   failover-resume-gate
+  failover-standby-admit
   fence
   flags
   generic
   harness-selftest
   items
   meta-engine
+  meta-on-source-failover
   meta-twin
   metrics
   pg-source-tests

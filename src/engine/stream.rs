@@ -1,8 +1,8 @@
 //! the binlog loop: read events, decide what each one means, feed the buffers, age the clocks.
 use crate::accumulate::{
-    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, KeySet, RebuildReason,
-    UnitSet, ViewDirty,
+    feed_cascade_with_image, feed_map_with_image, feed_with_image, Fed, RebuildReason, ViewDirty,
 };
+pub(super) use crate::accumulate::{INT_KEY_BYTES, KEY_BYTES};
 use crate::analyze::ViewPlan;
 use crate::binlog::{self, Flavor, ImageMap, ImageRead, Item, Position};
 use crate::catalog::TableRef;
@@ -12,7 +12,7 @@ use crate::engine::build::{first_keyword, statement_target_table};
 use crate::engine::connect::{server_code, BINLOG_CONNECT_TIMEOUT};
 use crate::engine::lag::{lag_retry_due, source_was_away};
 use crate::engine::plan::columns_changed;
-use crate::engine::routes::{agree, answer_refusal, plan_reads_table};
+use crate::engine::routes::{agree, answer_refusal, plan_reads_table, route_scan};
 use crate::engine::state::{LAST_UNKNOWN, OTEL_CORE, STATS_PUBLISH_INTERVAL};
 use crate::engine::*;
 use crate::engine::{
@@ -269,12 +269,6 @@ pub(super) const DRAIN_MAX_EVENTS: usize = 100_000;
 
 /// Queue slots kept once a drained queue is empty again (a larger queue is shrunk to this).
 pub(super) const DRAIN_KEEP_SLOTS: usize = 1024;
-
-/// Estimated memory of one buffered integer id, and of any other key, row image or mark (hash
-/// slot, boxed datums and a short value; wide images count low).
-pub(super) const INT_KEY_BYTES: usize = 16;
-
-pub(super) const KEY_BYTES: usize = 96;
 
 impl SourceClock {
     /// The source's clock, right now: the local clock shifted by the measured offset (so a
@@ -631,6 +625,12 @@ impl Engine {
         // #684: a binlog connection that reached another server than this run's (`stream_server`)
         // ends the run with this error, after the shutdown path below.
         let mut switched: Option<anyhow::Error> = None;
+        // A gate of the PostgreSQL stream refused a reconnect's boundary: the run ends with that
+        // error too, but through the whole shutdown path below. Unlike `switched`, the server the
+        // endpoint reaches now is the same cluster, so the final flush and the final save are this
+        // run's own: the row then holds where the views are, and the next start asks the gate the
+        // question this run was refused on instead of one about an older save.
+        let mut refused: Option<anyhow::Error> = None;
         // Since when there is no stream, for the targets that are behind (`lag::source_was_away`).
         let mut away: Option<Instant> = None;
         'reconnect: loop {
@@ -799,14 +799,23 @@ impl Engine {
                     if let Reader::Postgres(p) = &r {
                         self.pg_identity = Some(p.identity().carried());
                         self.pg_acked = 0;
+                        // A save the old session never read back may not be on the node this one
+                        // reaches: its ack is given up, the next save brings the next one.
+                        self.pg_ack_hold.clear();
+                        self.pg_ack_recheck = None;
                     }
                     r
                 }
                 Err(e) => {
                     // A gate of the PostgreSQL stream refused the position: asking again asks the
-                    // same question, so the run stops with the gate's line.
+                    // same question, so the run stops with the gate's line. The boundary it was
+                    // refused on can be past the last periodic save (up to one persist interval),
+                    // so the run leaves through the shutdown path: its forced save writes the
+                    // applied floor, and a restart is refused on that position, not admitted on
+                    // an older one that lies before a promoted node's branch point.
                     if crate::pgsrc::stream::resume_stop(&e).is_some() {
-                        return Err(e);
+                        refused = Some(e);
+                        break 'reconnect;
                     }
                     // #684: the endpoint reaches another server now (a VIP or DNS failover under a
                     // running stream). Every position this run holds names a place in the binlog
@@ -845,6 +854,18 @@ impl Engine {
                     continue 'reconnect;
                 }
             };
+            // The failover verdict of the node this stream reached: one line per stream start,
+            // never a stop or a retry. A promoted node that still names its old standby holds the
+            // stream, and this line is where an operator reads that and its fix.
+            if let Reader::Postgres(p) = &reader {
+                let verdict = tokio::time::timeout(
+                    BINLOG_CONNECT_TIMEOUT,
+                    p.failover_readiness(&self.cfg.publication),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow!("timed out after {BINLOG_CONNECT_TIMEOUT:?}")));
+                crate::pgsrc::ha::log_at_connect(&verdict, p.slot_name());
+            }
             // The gauge is published BEFORE the line, as its twin at the round end is (#437): this
             // line is what a scenario or an operator waits for to learn the dump is open, and the
             // `SELECT UNIX_TIMESTAMP()` below is a whole round trip to the source — long enough on
@@ -1115,7 +1136,7 @@ impl Engine {
                     if self.lag_any() {
                         // Claims and folds at their scheduled time (see `lag_wake`), even
                         // when no slot is due; when one is, the flush already did this.
-                        self.lag_service().await;
+                        Box::pin(self.lag_service()).await;
                     }
                     if self.idx_busy() {
                         // The reconcile turns' reports and the jobs that waited for a target's
@@ -1297,7 +1318,7 @@ impl Engine {
         // row is given back by the task as it ends, so the process waits for it (bounded).
         self.lock_task.stop_and_wait().await;
         info!("stopped");
-        match switched {
+        match switched.or(refused) {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -1569,6 +1590,50 @@ impl Engine {
         }
     }
 
+    /// What a PostgreSQL start is (E3a), from this instance's own metadata store: the saved cursor
+    /// `stored`, whether a definition waits, and whether a view applied changes (a state row reads
+    /// `ready`) — [`crate::pgsrc::resume::start_admission`]'s three facts. Answers the definitions it
+    /// read too, which the start then builds from. Once per start: two reads of the store.
+    pub(super) async fn pg_start_admission(
+        &mut self,
+        stored: Option<&Cursor>,
+    ) -> Result<(Vec<meta::DefRow>, crate::pgsrc::resume::StartAdmission)> {
+        let defs = self
+            .meta
+            .run(async |c| meta::load_definitions(c, &self.defs_schema).await)
+            .await?;
+        let states = self.meta.run(async |c| meta::load_state(c).await).await?;
+        let prior = crate::pgsrc::resume::Prior {
+            cursor: stored,
+            defined: defs.iter().any(|d| d.enabled),
+            applied: states.values().any(|r| r.state == "ready"),
+        };
+        let admission = crate::pgsrc::resume::start_admission(self.cfg.start_mode, &prior);
+        info!(?admission, "PostgreSQL start");
+        Ok((defs, admission))
+    }
+
+    /// The first build wave's slot and snapshot (E3a): [`super::build::FirstBuild::export`] on the
+    /// stream role's endpoint, with this instance's slot and publication and the stream's own connect
+    /// bound — the session is configured exactly as the stream's.
+    pub(super) async fn pg_export(&self) -> Result<super::build::FirstBuild> {
+        let cfg = self.pg_stream_config(crate::pgsrc::stream::ResumeFrom::FirstStream);
+        let slot = crate::pgsrc::slot::slot_name(cfg.instance_id);
+        let options = crate::pgsrc::transport::Options {
+            connect_timeout: cfg.connect_timeout,
+            status_interval: cfg.status_interval,
+        };
+        let first =
+            super::build::FirstBuild::export(cfg.dsn, &slot, cfg.publication, &options).await?;
+        info!(
+            slot = %slot,
+            consistent_point = %crate::pgsrc::slot::cursor_text(first.snapshot.consistent_point),
+            "the first build's slot is created with its snapshot: every view of this start is built \
+             from it, and the stream starts at its point"
+        );
+        Ok(first)
+    }
+
     /// The start's admission of a PostgreSQL stream: the reader's own gates on a walsender session
     /// that is never started. `claim` is the saved cursor; `None` makes the slot when the server
     /// has none and takes the one there otherwise. Answers the cursor the stream starts from, with
@@ -1693,6 +1758,8 @@ impl Engine {
                 self.persist_needed |= {
                     let foreign = std::mem::take(&mut self.txn_foreign);
                     let seen = std::mem::take(&mut self.txn_view_seen);
+                    // E3a: from the first delivered change, a source read needs the xid fence.
+                    self.pg_delivered |= seen;
                     foreign && seen
                 };
                 self.after_boundary();
@@ -1779,8 +1846,9 @@ impl Engine {
     ///   [`Engine::feed_rows`]' per-route match. `mark_any` is per row because **a pgoutput event is
     ///   one row**: the MySQL arm calls it once per rows event, which may hold a thousand rows, so one
     ///   walk of this table's route list per event is the same call at the same granularity for both
-    ///   families — a filter over the plan-time route list with one `version_of` read per element,
-    ///   bounded by the plans of one table, allocating nothing. Hoisting it to once per transaction
+    ///   families — a filter over this table's route list with one `version_of` read per element,
+    ///   bounded by the views reading that table and rebuilt with the routes on definition/plan
+    ///   changes, allocating nothing. Hoisting it to once per transaction
     ///   would be a rule the binlog family does not have, so it stays where the events are.
     /// - Once per **transaction**, at its first row of a relation (the cache miss): one
     ///   `Reader::relation` lookup — a `HashMap` probe in the reader's relation cache — and the two
@@ -1978,6 +2046,8 @@ impl Engine {
             }
         }
         let marked = Self::postgres_truncate_mark(&mut self.slots, &truncated, &at);
+        // E3a: a delivered change, as a row is ([`Engine::pg_delivered`]).
+        self.pg_delivered = true;
         if marked.is_empty() {
             debug!(
                 relations = ?truncated.relations,
@@ -2259,7 +2329,8 @@ impl Engine {
                                 // drain loop feeds no rows meanwhile), then this map's rows
                                 // flow to the core under the new registration. Nothing is
                                 // lost, so no rebuild.
-                                self.flush_dedup().await;
+                                // One heap future for the whole due-job loop, not one Box per job.
+                                on_heap(|| self.flush_dedup()).await;
                                 let mut synced = self.dedup.advance_replacements();
                                 self.restore_lost_caches(&mut synced);
                                 self.move_core_caches(&synced);
@@ -2900,16 +2971,19 @@ impl Engine {
                 // dirty.images.iter().all (lag.rs:1213) checks at most A_v sets with O(1)
                 // is_empty calls, short-circuits, never visits pending keys, and allocates and
                 // queries nothing. If recent is nonempty and all sets are empty, recent.prune
-                // (lag.rs:1214 -> lookback.rs:138-140) visits H_v = recent.held.len() batches.
-                // H_v is DATA-SIZED: a refresh of a view with two or more plain lookup aliases
-                // and fresh images pushes one batch (read.rs:848-852), kept until the reader
-                // passes that refresh's server snapshot position, so while the reader trails
-                // the server (a catch-up backlog) every refresh stays held and H_v grows with
-                // the refreshes of the window. retain allocates nothing and issues no query;
-                // expired batches drop their owned image keys (each batch dropped once).
+                // expires X heap entries and E images in O(X log H + E) local work at one Lookback.
+                // Each nonzero totals adjustment adds O(1) local work + O(D) ancestor updates for
+                // D = the view's plan-fixed UNION nesting depth, with no allocation. A UNION root's
+                // unexpired prune instead makes at most B O(1) frontier checks, where B is the
+                // synthetic root plus its plan-fixed UNION arms (nested arms included), not H_v.
+                // Prune allocates nothing and issues no query; expired entries drop their owned
+                // image keys (each entry dropped once).
                 //
-                // Unless defs_dirty, pending_floor(false) (lag.rs:1222,697-705) clones the
-                // boundary and floor_pins_of walks the V slots (lag.rs:548-617). With held =
+                // Unless defs_dirty, pending_floors_of(.., false) clones the boundary and
+                // floor_pins_of walks the V slots, one flag per pin and one flag and one mode-tag
+                // compare per live version saying whether the engine's floor counts its buffer
+                // (engine_floor_skips; the views' floor is the same walk's other minimum, a
+                // borrowed Cow, no copy). With held =
                 // false the two lookback pins (lag.rs:575,602) are skipped, so no
                 // recent.floor walk runs. For each non-error live version, the l.lag loop
                 // (lag.rs:584-600) visits L_v = lag.len() entries; lag is a BTreeMap keyed by
@@ -2918,17 +2992,21 @@ impl Engine {
                 // The other pins add at most four per slot (stale_since, since, building_floor
                 // and dedup.pinned: one map get, exec.rs:975-979, then an O(1) slot lookup,
                 // dedup/mod.rs:472-476,1142-1150). There is no SQL query. With P pin visits
-                // (P <= 4V + sum_v G_v), at most P+V+4 Position clones are made, each one
-                // file-name String: P in lower_pos, at most V in dedup.pinned, and four fixed
-                // copies (read, pending_floor's to_position, pending_floor_of's initial floor,
-                // applied(); source/mod.rs:164, lag.rs:231,697,1198, metrics.rs:1074-1079).
-                // No collection is allocated; the final bool take/OR has no query or
-                // allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
+                // (P <= 4V + sum_v G_v), the walk makes O(V + sum_v G_v) Position compares.
+                // pending_floors_of copies the boundary once into its result and lower_pos lowers
+                // into that existing Position with clone_from, so an improving pin does not make a
+                // fresh Position or file-name allocation once the result has sufficient capacity
+                // (a first value or a longer file name can allocate). At most V owned positions can
+                // also come from dedup.pinned; read, the initial floor and applied() are three fixed
+                // copies. views_applied's raise copies into the position it holds
+                // (Position::clone_from reuses the buffer: no allocation once it holds one). No
+                // collection is allocated; the final bool take/OR has no query or allocation. Thus an unaffected DDL pays the text/dedup/cache work, the
                 // O(K*(1+A+sum_v(...))) scan, the optional lost-table scan and this boundary
                 // work; an affected DDL adds the nested product and the per-todo work above.
                 // Per transaction (COMMIT/XID) the boundary work is O(sum_v (A_v + G_v + 4))
-                // plan/config-bounded plus the data-sized O(sum_v H_v) lookback prune; that
-                // prune is reported for its own issue, not redesigned here.
+                // plan/config-bounded plus data-sized expired-entry lookback work and plan-bounded
+                // UNION frontier and ancestor-propagation work; that prune is reported for its own
+                // issue, not redesigned here.
                 self.persist_needed |= std::mem::take(&mut self.txn_view_seen);
                 self.after_boundary();
             }
@@ -3441,17 +3519,42 @@ impl Engine {
         Ok(())
     }
 
-    /// Routes that need no row image: any row marks the version stale.
+    /// What a row event of the routed table means before any row is read: an `Any` route marks
+    /// its version stale, and a route of a table a kept hop answer depends on (`RouteT::hops`)
+    /// tells that version's answers they are stale (#330). Called once per rows event, ahead of
+    /// every way its rows may go (fed, staged for XA, refused as unreadable or short): a version
+    /// without hops pays one flag test per route.
     ///
-    /// Cost (guard R3): one pass over the plan-time route slice, visiting only `Any` routes;
-    /// `version_of` is one slot index and Option read. Each incremental route pays O(1) reason
-    /// marking (Copy enum + u64 bit OR), with no allocation, query, or collection walk for the
-    /// sidecar. `since.clone()` allocates only when that version has no position yet, at most one
-    /// Position per visited route; no buffered collection is walked and no SQL is issued here.
+    /// Cost (guard R3): one scan of this table's `route` slice per rows event, bounded by the
+    /// views reading that table (O(routes of this table)). The slice is the `TableRef` entry of
+    /// `Engine::routes`, rebuilt in `routes.rs` when definitions or plans change; it contains no
+    /// views on other tables. Each `Any` or hop route does one version lookup (`version_parts`, one
+    /// slot index and Option read) and, for a UNION, at most one branch-buffer grow per analyzer
+    /// branch. A hop route pays O(1) to mark its version's answers stale. Ordinary incremental
+    /// routes use O(1) reason marking (Copy enum + u64 bit OR). No row collection is walked or
+    /// allocated here; `first_dirty` reads the clock only while it is unset. `since.clone()`
+    /// allocates only when that version has no position yet, at most one Position per visited
+    /// route; no SQL is issued here.
     pub(super) fn mark_any(&mut self, route: &[RouteT], since: &Position) {
-        for r in route.iter().filter(|r| r.kind == RouteKind::Any) {
-            if let Some((plan, d, s)) = self.version_of(*r) {
-                if plan.is_incremental() {
+        for (_, r) in route_scan(route) {
+            if !r.hops && r.kind != RouteKind::Any {
+                continue;
+            }
+            if let Some((plan, d, s, recent)) = self.version_parts(*r) {
+                if r.hops {
+                    recent.chain_changed();
+                }
+                if r.kind != RouteKind::Any {
+                    continue;
+                }
+                if let Some(branches) = &plan.branches {
+                    // UNION routes are branch-scoped at construction. This defensive arm is only
+                    // for a non-row event with no branch coordinate: answer it with branch-local
+                    // refreshes, never by setting the synthetic plan's whole-view rebuild flag.
+                    for (b, bp) in branches.plans.iter().enumerate() {
+                        d.branch_mut(b, bp.aliases.len()).all = true;
+                    }
+                } else if plan.is_incremental() {
                     // Cost (guard R3): this site is O(1) for the reason itself (Copy enum + u64
                     // bit OR), with zero allocation, query, or collection walk; the route/position
                     // bounds in the function cost note apply unchanged.
@@ -3468,12 +3571,16 @@ impl Engine {
     /// Hot path: one decoded row fans out to every routed (view, version, alias). `since` is
     /// where a replay re-reads the row (the start of its transaction).
     ///
-    /// Cost (guard R3): one `Vec<bool>` of `route.len()` is built per call (the plan-fixed route
-    /// bound), then each row visits each route once; `version_of` is O(1), and feed-specific work
-    /// and row/key allocations are bounded by the accumulate cost notes for the current row and
-    /// plan lists. No SQL query is issued here. A position clone allocates only when a version
-    /// first records a change; no scheduled-replan or other buffered collection is walked by this
-    /// wrapper.
+    /// Cost (guard R3): one scan of this table's `route` slice per rows event to classify the blind
+    /// routes (two map lookups per cascade/map route) into a reused scratch vector, so no allocation
+    /// once the longest route was seen, then O(rows × routes of this table) feed work: one version
+    /// lookup and one feed per (row, route). The slice is the `TableRef` entry of `Engine::routes`,
+    /// rebuilt in `routes.rs` when definitions or plans change; views on other tables are not in it.
+    /// No source-row-sized vector is built. Dirty-set growth is limited to the branches actually
+    /// fed, and each feed's key insertion is counted at its mutation site. Feed-specific work and
+    /// row/key allocations are bounded by the accumulate cost notes. No SQL query is issued here;
+    /// a position clone allocates only when a version first records a change, and no scheduled-replan
+    /// or other buffered collection is walked by this wrapper.
     pub(super) fn feed_rows<'a, R: crate::accumulate::FeedRow<'a>>(
         &mut self,
         route: &[RouteT],
@@ -3487,19 +3594,23 @@ impl Engine {
         // rows are gone, so a cascaded or mapped child row cannot be resolved from the parent -
         // such a change marks the view for a rebuild instead (the rebuild reads the source and
         // seeds the map afresh) rather than being applied blind.
-        let blind: Vec<bool> = route
-            .iter()
-            .map(|r| {
-                matches!(r.kind, RouteKind::Cascade(_) | RouteKind::MapChild(_))
-                    && self.cache_with_core(r.slot, r.next)
-            })
-            .collect();
+        let mut blind = std::mem::take(&mut self.feed_blind);
+        blind.clear();
+        blind.extend(route_scan(route).map(|(_, r)| {
+            matches!(
+                r.kind,
+                RouteKind::Cascade(_)
+                    | RouteKind::MapChild(_)
+                    | RouteKind::UnionCascade(..)
+                    | RouteKind::UnionMapChild(..)
+            ) && self.cache_with_core(r.slot, r.next)
+        }));
         for (before, after) in rows {
             // One wrap per side, at the top of the loop: from here the feeds see the row as the
             // core's image, whichever family it came from (`crate::accumulate::FeedRow`).
             let (before, after) = (before.map(|r| r.image()), after.map(|r| r.image()));
             seen += 1;
-            for (ri, r) in route.iter().enumerate() {
+            for (ri, r) in route_scan(route) {
                 let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
                     continue;
                 };
@@ -3547,6 +3658,86 @@ impl Engine {
                             Fed::Recorded
                         }
                     },
+                    RouteKind::UnionAlias(b, a) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        feed_with_image(
+                            bp,
+                            a,
+                            dirty.branch_mut(b, bp.aliases.len()),
+                            before,
+                            after,
+                            image,
+                        )
+                    }
+                    RouteKind::UnionFull(b, ti) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        match (before, after, &bp.table_columns[ti]) {
+                            (Some(b), Some(a), Some(cols))
+                                if !columns_changed(b, a, cols, image) =>
+                            {
+                                Fed::Skipped
+                            }
+                            _ => {
+                                dirty.branch_mut(b, 0).all = true;
+                                Fed::Recorded
+                            }
+                        }
+                    }
+                    RouteKind::UnionGlobal(b, a) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        feed_with_image(
+                            bp,
+                            a,
+                            dirty.branch_mut(b, bp.aliases.len()),
+                            before,
+                            after,
+                            image,
+                        )
+                    }
+                    RouteKind::UnionCascade(b, ci) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        let bd = dirty.branch_mut(b, bp.aliases.len());
+                        if blind[ri] {
+                            // The branch cache is missing, so this branch owes a fresh read of
+                            // itself. It is not a reason to rebuild every UNION branch.
+                            bd.all = true;
+                            ver_since.get_or_insert_with(|| since.clone());
+                            Fed::Recorded
+                        } else {
+                            feed_cascade_with_image(bp, ci, bd, before, after, image)
+                        }
+                    }
+                    RouteKind::UnionMapChild(b, ci) => {
+                        let bp = &plan
+                            .branches
+                            .as_ref()
+                            .expect("UNION route without branches")
+                            .plans[b];
+                        let bd = dirty.branch_mut(b, bp.aliases.len());
+                        if blind[ri] {
+                            bd.all = true;
+                            ver_since.get_or_insert_with(|| since.clone());
+                            Fed::Recorded
+                        } else {
+                            feed_map_with_image(bp, ci, bd, before, after, image)
+                        }
+                    }
                     RouteKind::Any => continue,
                 };
                 dirty.tally.row(fed == Fed::Skipped);
@@ -3558,6 +3749,7 @@ impl Engine {
                 }
             }
         }
+        self.feed_blind = blind;
         self.first_dirty.get_or_insert_with(Instant::now);
         Metrics::add(&self.metrics.rows_seen, seen);
         Metrics::add(&self.metrics.rows_skipped, skipped);
@@ -3686,6 +3878,60 @@ impl Engine {
         since: &Position,
     ) -> Result<()> {
         Self::count_short_image(&self.metrics, key, kind, since);
+        if let Some(route) = route {
+            // This table's route slice is fixed when routes are rebuilt. Short images are rare, but
+            // even that rare path gets an explicit bound: no unbounded walk over routed views.
+            const MAX_SHORT_IMAGE_ROUTES: usize = 4096;
+            if route.len() > MAX_SHORT_IMAGE_ROUTES {
+                bail!(
+                    "short image has {} routes, over the plan-time bound {MAX_SHORT_IMAGE_ROUTES}",
+                    route.len()
+                );
+            }
+            let is_union = route
+                .iter()
+                .any(|r| self.plan_of(*r).is_some_and(|p| p.branches.is_some()));
+            if is_union {
+                // A short image cannot be decoded positionally for a branch plan. Mark only the
+                // affected branch for a fresh branch read; a cascade or mapped child keeps its
+                // own distrust fact as well. Never guess which unit the missing columns belonged
+                // to and never turn this into a synthetic whole-UNION rebuild.
+                for r in route {
+                    let Some((plan, dirty, ver_since)) = self.version_of(*r) else {
+                        continue;
+                    };
+                    let Some(branches) = &plan.branches else {
+                        continue;
+                    };
+                    match r.kind {
+                        RouteKind::UnionAlias(b, _) | RouteKind::UnionGlobal(b, _) => {
+                            let bp = &branches.plans[b];
+                            dirty.branch_mut(b, bp.aliases.len()).mark_all(bp);
+                        }
+                        RouteKind::UnionFull(b, _) => {
+                            dirty.branch_mut(b, 0).all = true;
+                        }
+                        RouteKind::UnionCascade(b, _) | RouteKind::UnionMapChild(b, _) => {
+                            let bp = &branches.plans[b];
+                            let bd = dirty.branch_mut(b, bp.aliases.len());
+                            bd.short_image();
+                            bd.cache.distrust = true;
+                            bd.all = true;
+                        }
+                        _ => {
+                            // No UNION route should reach this arm. If an old route does, keep
+                            // the debt branch-local rather than rebuilding the synthetic plan.
+                            for (b, bp) in branches.plans.iter().enumerate() {
+                                dirty.branch_mut(b, bp.aliases.len()).all = true;
+                            }
+                        }
+                    }
+                    ver_since.get_or_insert_with(|| since.clone());
+                }
+                self.first_dirty.get_or_insert_with(Instant::now);
+                return Ok(());
+            }
+        }
         // The event's own present-column bitmaps, copied out (the parse of the event does not
         // outlive the arm that reads it) with whether it writes that side at all. Rare path: an
         // image short of FULL only.
@@ -3716,7 +3962,7 @@ impl Engine {
         // its place among the values the image carries (the caller proved those columns
         // arrived). Both sides of the row are always marked — refreshing a unit that did not
         // move costs one lookup the refresh makes anyway, missing one that did leaves the view
-        // wrong — through the same three buckets as `accumulate::feed` (direct unit, partial
+        // wrong — through the same three buckets as `accumulate::feed_with_image` (direct unit, partial
         // set, literal image) and in its order, without its change checks: a compacted image
         // cannot be trusted to say what changed.
         let mark_units = |plan: &ViewPlan,
@@ -3735,14 +3981,8 @@ impl Engine {
             let bucket = if a.direct_unit.is_some() {
                 Bucket::Units
             } else if let Some((set, _)) = plan.partial_of(ai) {
-                if dirty.partial.len() <= set {
-                    dirty.partial.resize_with(set + 1, UnitSet::default);
-                }
                 Bucket::Partial(set)
             } else {
-                if dirty.images.len() <= ai {
-                    dirty.images.resize(plan.aliases.len(), KeySet::default());
-                }
                 Bucket::Images
             };
             for (row, side, want) in [(before, bits(0), has_b), (after, bits(1), has_a)] {
@@ -3762,11 +4002,11 @@ impl Engine {
                 match bucket {
                     Bucket::Units => dirty.mark(key),
                     Bucket::Partial(set) => {
-                        let fresh = dirty.partial[set].insert(key);
+                        let fresh = dirty.insert_partial(set, key);
                         dirty.tally.id(fresh);
                     }
                     Bucket::Images => {
-                        let fresh = dirty.images[ai].insert(key);
+                        let fresh = dirty.insert_image(ai, key);
                         dirty.tally.image(fresh);
                     }
                 }
@@ -3853,6 +4093,7 @@ impl Engine {
                 slot,
                 next,
                 kind: RouteKind::Any,
+                hops: false,
             }) else {
                 continue;
             };
@@ -3910,7 +4151,11 @@ impl Engine {
             return false;
         };
         match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
-            Some(l) => !self.dedup.is_refused(def_id) && self.dedup.plan_matches(def_id, &l.plan),
+            Some(l) => {
+                l.plan.branches.is_none()
+                    && !self.dedup.is_refused(def_id)
+                    && self.dedup.plan_matches(def_id, &l.plan)
+            }
             None => false,
         }
     }
@@ -3980,11 +4225,11 @@ impl Engine {
     /// `CoreEvent::CascadeGap` handling lives in `tmp/out/lvs-step6/6t/cg-core-partial.patch`
     /// until cascade-gap-core moves map cascades onto the core.
     ///
-    /// Cost (guard R3): once per feed call, one pass over the core's event list. Each Unknown event
-    /// does O(1) definition/slot lookups and at most one String clone for its log name; the changed
-    /// reason marking is O(1) (Copy enum + u64 bit OR), with no allocation, query, or collection
-    /// walk for the sidecar. The event bound is the core events produced by that feed, not the
-    /// number of scheduled re-plans.
+    /// Cost (guard R3): once per feed call, one pass over the core's event list; D is the registered-definition
+    /// count and V the slot count; per Unknown event: one O(D) def_of scan, at most two O(V) idx_of scans (the branch and on_core), at most one String clone - all pre-existing on main
+    /// The changed reason marking itself is O(1) (Copy enum + u64 bit OR), with no allocation, query, or
+    /// additional collection walk for the sidecar. The event bound is the core events produced by
+    /// that feed, not the number of scheduled re-plans.
     pub(super) fn core_events(&mut self) {
         for ev in self.dedup.core.events() {
             // lazyview does not stage XA in the core (F7); other events have no host action.
@@ -5665,8 +5910,9 @@ pub(super) mod tests {
 #[cfg(all(test, feature = "service"))]
 mod live {
     use super::*;
-    use crate::analyze::parse_definition;
+    use crate::analyze::parse_definition_in;
     use crate::catalog::TableInfo;
+    use crate::dialect::Family;
     use crate::engine::slots::tests::{next, pos, slot};
     use crate::engine::*;
     use crate::livetest::{servers, Db, Server};
@@ -5737,8 +5983,13 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"))
-            .expect("the leg's view definition");
+        // The view is written in its source's family: a PostgreSQL catalog plans only a
+        // PostgreSQL-family definition.
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW v_trunc AS SELECT id, v FROM {tbl}"),
+        )
+        .expect("the leg's view definition");
         let plan = Arc::new(crate::analyzer::plan(&def, &s, &cat).expect("the leg's plan"));
         assert_eq!(
             plan.tables,
@@ -5791,10 +6042,13 @@ mod live {
         let mut read = BuildRead::start(&read_client, &layout, &plan, &exported)
             .await
             .expect("the build read on the exported snapshot");
-        let build_rows = read
-            .next_chunk(crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"))
-            .await
-            .expect("the build's rows");
+        let mut build_rows = Vec::new();
+        read.next_chunk(
+            crate::pgsrc::build::ChunkRows::new(100).expect("100 rows is a chunk"),
+            &mut build_rows,
+        )
+        .await
+        .expect("the build's rows");
         assert_eq!(
             build_rows.len(),
             3,
@@ -5915,8 +6169,7 @@ mod live {
         // current state — the statement the flush's sweep runs for a whole-view ask — is the
         // source's content. The build's rows came from the snapshot; this is what the mark buys.
         // Read here, before the teardown drops the leg's schema out from under it.
-        let sweep_sql = layout
-            .source_sql_family(crate::dialect::Family::Postgres, &plan, None)
+        let sweep_sql = crate::pgsrc::build::build_read_sql(&layout, &plan)
             .expect("the plan's PostgreSQL read");
         let sweep_client = session(server, &s).await;
         let swept: Vec<String> = sweep_client
@@ -6064,8 +6317,11 @@ mod live {
             (src.schema.clone(), src.name.clone()),
             Arc::new(src.clone()),
         );
-        let def = parse_definition(&format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"))
-            .expect("the leg's second definition");
+        let def = parse_definition_in(
+            Family::Postgres,
+            &format!("CREATE VIEW {view} AS SELECT id FROM {tbl}"),
+        )
+        .expect("the leg's second definition");
         let plan = crate::analyzer::plan(&def, &s, &cat).expect("the leg's second plan");
         assert_eq!(plan.tables, vec![(s, tbl.to_string())]);
         db.cleanup().await;

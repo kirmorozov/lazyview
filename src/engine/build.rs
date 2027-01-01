@@ -5,7 +5,8 @@ use crate::binlog::Position;
 use crate::cascade;
 use crate::catalog::{TableInfo, TableRef};
 use crate::engine::connect::{
-    connect_retry_delay, connect_source, connect_target, no_answer, TARGET_CONNECT_TIMEOUT,
+    connect_pg_source, connect_retry_delay, connect_source, connect_target, no_answer,
+    TARGET_CONNECT_TIMEOUT,
 };
 use crate::engine::fence::{
     is_leader_hold, leader_holds, leader_unconfirmed, LeaderHold, LEADER_HOLD_WORDS,
@@ -20,7 +21,7 @@ use crate::engine::refresh::view_op;
 use crate::engine::*;
 use crate::engine::{
     BuildDone, BuildKind, BuildReport, BuildSpec, Built, Engine, LeaderState, Next, ReadBarrier,
-    ReadCheck, ReadDiffers, Slot, Version,
+    ReadCheck, ReadDiffers, Slot, Version, START_WHOLE_READ,
 };
 use crate::lookback::Lookback;
 use crate::meta::{self, SOURCE_TARGET};
@@ -90,26 +91,176 @@ fn adopt_same_reads(
     Ok(plan)
 }
 
+/// Whether a completed build is an explicit replacement of the old live version.
+///
+/// A source-schema reason alone is not enough: the shape checks can report an unrelated column
+/// count change, and a DDL re-plan can fall back when an in-place swap is unavailable. In that
+/// case `old` and `new` must fail [`plan_swap::same_reads`], the predicate used by the in-place
+/// path, before the schema reason makes the replacement explicit. Definition and operator
+/// requests are explicit without that comparison. Partial builds never replace the live version.
+fn explicit_replacement(
+    partial: bool,
+    reasons: RebuildReasons,
+    old: Option<&ViewPlan>,
+    new: &ViewPlan,
+) -> bool {
+    if partial {
+        return false;
+    }
+    if reasons.contains(RebuildReason::DefinitionChange)
+        || reasons.contains(RebuildReason::OperatorRequest)
+    {
+        return true;
+    }
+    reasons.contains(RebuildReason::SourceSchemaChange)
+        && old.is_some_and(|old| plan_swap::same_reads(old, new).is_err())
+}
+
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
     /// the same leadership gate as every other write (lv-super ruling 1, A-06): a replaced or
     /// not-yet-provable instance drops nothing on a target.
-    pub(super) async fn drop_shadow(&mut self, t: &str, name: &str) {
+    pub(super) async fn drop_shadow(&mut self, t: &str, name: &str, def_id: u64) {
         if leader_holds(&self.leader_state) {
             return;
         }
         let (ts, shadow) = (self.targets[t].schema.clone(), target::shadow_name(name));
-        let _ = self
+        let marker = target::marker(name, def_id);
+        let dropped = self
             .on_target(t, async |c, _| {
-                c.drop_table(&ts, &shadow, &Metrics::default()).await
+                c.drop_table(&ts, &shadow, &marker, &Metrics::default())
+                    .await
             })
             .await;
+        if let Err(e) = dropped {
+            if target::is_foreign_table(&e) {
+                error!(view = %name, target = %t, "{e:#}");
+            } else {
+                debug!(view = %name, target = %t, "dropping shadow failed: {e:#}");
+            }
+        }
     }
 
     /// Starts building a new version in the background on `targets` (`partial`: adds them to
     /// the unchanged live version). Each target is prepared independently by the build: one
     /// that is unreachable, or holds a table lazyview does not own, is reported back and retried
     /// later while the view is built on the others.
+    /// #1089: clears the `_lazyview_state.resume_at` record of every target of slot `idx`
+    /// ([`crate::meta::set_resume_at`]). One `UPDATE` per target, only for a definition that has a
+    /// record ([`Engine::resume_recorded`]) and only when a build of it starts. A failed write
+    /// leaves the record, which stays true of any later table of the view (a build reads the
+    /// source after the position was recorded), so it is said at DEBUG and not retried.
+    pub(super) async fn clear_resume_at(&mut self, idx: usize) {
+        let (name, targets) = (
+            self.slots[idx].name.clone(),
+            self.slots[idx].targets.clone(),
+        );
+        for t in &targets {
+            let cleared = self
+                .meta
+                .run(async |c| crate::meta::set_resume_at(c, &name, t, None).await)
+                .await;
+            if let Err(e) = cleared {
+                debug!(view = %name, target = %t, "clearing where the view's table resumes failed: {e:#}");
+            }
+        }
+    }
+
+    ///
+    /// Cost (guard R3): called once for a successful non-deferred re-plan and for other explicit
+    /// build requests, never per row/event. It can return before spawning on `panic_halted`, a
+    /// PostgreSQL state-read error, or a read-barrier error, skipping the final route rebuild. Let
+    /// S be slots, T the largest old/new/live/slot target-list length, L slot definition bytes, G
+    /// global `Engine.targets` BTreeMap entries, A asked entries and A_bytes their removed
+    /// key/error payload bytes, D/F/B the slot's declaration/failed/built record counts, X total
+    /// slot-target entries and N total slot declarations, O owners entries for one target, M
+    /// current-view declarations, H state rows returned by the metadata query, R state-row text
+    /// bytes in new or replaced shown rows (including hash/mode/detail/error and key strings), Owed
+    /// owed-row BTreeSet entries, J live table-head entries, Y rendered plan/access text and cloned
+    /// plan-metadata bytes, W GTID entry/token/text work inspected on a dirty wait render, U
+    /// rendered wait-text bytes (capped by `meta::MAX_CURSOR_BYTES`), E
+    /// endpoint/DSN/config/schema/view/target/last-GTID/database-error text bytes, and P
+    /// top-level plan/access entries (including aliases and cascades), N_union UNION branch
+    /// plans/buffers visited recursively, A_union their alias/image entries, P_union their
+    /// plan/access/cascade entries and name/text bytes, D_mode UNION mode-detail text bytes, and I
+    /// the per-IntSet len/bytes bound (at least one; default backend O(1), roaring partitions).
+    /// V_old counts owned entries and nested
+    /// bytes in the taken Next (dirty/cache/recent/done/refused/carry/swapped/lock_wait/targets and
+    /// any uniquely held plan), F_sweep the sweep's failed-target entries and error-text bytes, and
+    /// Q_sweep keys, target entries and error-text bytes in its at-most-two queued sweep events.
+    /// Replacing reads live/next dirty reason bits in O(1). The routine check does one Arc pointer
+    /// comparison and at most T live-target/name comparisons in O(T+name bytes), stopping at the
+    /// first mismatch. Clearing a sweep aborts one driver in O(1), then drops F_sweep failed
+    /// entries and at most two queued events in O(F_sweep+Q_sweep) plus their payload destructors,
+    /// with no SQL in the drop itself. Taking the old next aborts one task in O(1), and its later
+    /// field destruction deallocates V_old entries/nested bytes with no SQL or new collection
+    /// allocation. Comparing its name/targets is O(T+name bytes), stopping at the first mismatch;
+    /// if they differ, the drop loop makes at most T `drop_shadow` calls, each with an O(log G)
+    /// target-map lookup plus target-name bytes, schema/shadow-name/error allocations, and at most
+    /// one best-effort target DROP TABLE (a leadership hold issues none). `asked.retain` walks A
+    /// entries and each `targets.contains` scans at most T targets, stopping at the first match:
+    /// O(A*T) target comparisons plus string bytes, in place with no SQL or new collection
+    /// allocation; removed key/error payloads are destroyed in O(A_bytes). Hash/decl-hash clones
+    /// cost their string bytes. On this re-plan path `plan_head` does one Arc pointer check and at
+    /// most one Position clone; its generic live fallback walks J table-head entries and clones the
+    /// initial catalog head plus up to J candidates (J+1 Positions, file-name bytes each).
+    /// `read_check_for` is O(1) plus an Arc clone; if it replaces a read_check, V_rc counts
+    /// uniquely owned parsed-AST/catalog-info entries and nested bytes destroyed in O(V_rc), with
+    /// no SQL or new collection allocation. Read-barrier preparation runs once per `start_next`:
+    /// with no read role it returns before any GTID-set walk. Otherwise a clean cache does no set
+    /// walk, while a dirty cache does O(W) entry/token/text work and allocates intermediate/result
+    /// text in O(W+U) once per set change; `executed_wait_text_owned` then clones the cached result
+    /// once in O(U), so a dirty render and owned clone have separate allocations. `last_gtid` is
+    /// cloned at most once when `rb_target` is None. ReadBarrier/task construction allocates one
+    /// struct/task and any task-local channel state, plus O(E)
+    /// endpoint/DSN/config/schema/view/target string clones and Arc refcounts. Optional test
+    /// configuration performs at most three definition-marker scans in O(L) per `start_next` (build
+    /// delay, read-check misread, and panic hook); hooks-off is O(1), and a fired panic allocates
+    /// one message String. Error returns use `slot_error`: one slot name/hash/targets/plan clone
+    /// (O(T) target entries plus string bytes and an Arc clone), then the per-target state-write
+    /// and 17-depth update_blocked bounds above; E bounds error text and Position/String
+    /// destruction is proportional to its bytes. A non-routine build issues one
+    /// `load_state_for_definition` query returning H rows (O(H) rows plus field bytes), then one
+    /// `set_state` per T target. Each `set_state` computes `AccessPlan::of` and formats its access
+    /// text (O(P+P_union+Y) work and allocation/destruction, including branch-prefix Strings in Y),
+    /// clones its row/key strings (O(R) text
+    /// bytes),
+    /// scans S slots in `write_row`, allocates any fixed parameter Vec, and may grow the shown map
+    /// and owed-row set (O(log(Owed+1)) set operations per target). For a UNION plan, `mode_name`
+    /// also visits N_union branch modes and allocates a detail Vec/joined string in O(N_union+D_mode)
+    /// per `set_state`. It issues at most two metadata statements; a leadership hold issues none and
+    /// records an owed row. This part is
+    /// O(T*(P+P_union+N_union+D_mode+Y+R+S+E+log(Owed+1))) plus O(H) row work and at most 2T
+    /// metadata writes, not per
+    /// event. The specs Vec is allocated in O(T), and construction walks T targets. For each it
+    /// does a live-target contains scan of at most T targets, stopping at the first match, an O(log G) `Engine.targets` BTreeMap lookup plus target-name bytes, `decls_for` O(D*(F+1)) plus
+    /// declaration/fingerprint bytes, clones and fingerprint String allocations, `pk_for_build`
+    /// O(T*F), `built_names` O(B) plus matching-name clones, and target setting/string clones. On
+    /// PostgreSQL, `decl_naming` also scans S slots, X slot-target entries and N declarations to
+    /// build owners/mine, then can do O(M*O + M^2 + O^2) owner comparisons per target (O<=N, M<=D)
+    /// plus string-byte comparisons; summed over the T targets, a conservative bound is O(T*(log G+S+X+N+D*N+D^2+N^2)), with owners/mine/taken/shared Vec allocation/destruction and
+    /// owner/name String allocations. Target/failed-record `any` scans stop at the first match.
+    /// State/owned hash lookups are average O(1) plus key hashing; the target map lookups are the
+    /// O(log G) BTreeMap lookups above. These are slot/declaration/target walks, never row/event
+    /// walks. Logging/target joining and `AccessPlan::of` add O(T+E+P+P_union+Y) work and
+    /// target-name/access/text allocations, with branch-prefix Strings included in Y. Reason labels
+    /// and `built_with_reasons` walk only the fixed reason bits (at most 64), with bounded
+    /// label/counter allocations and expected-O(1) map work per set reason. Next initialization uses
+    /// `ViewDirty::for_plan`: top-level aliases are bounded by P; for a UNION plan it visits N_union
+    /// branch buffers and A_union alias/image entries in O((N_union+A_union)*I), allocating one dirty
+    /// buffer/images Vec per branch and linking totals, with no key walk. It initializes a seeding
+    /// log option (its Vec is empty until rows are logged); the cascade-seed check is skipped for
+    /// UNION by `plan.branches.is_none()`, otherwise it scans top-level plan cascades until a mapped
+    /// one (bounded by P). It clones one boundary Position file String. The final `rebuild_routes` has its separate bound above; a subsequent panic halt or
+    /// caller-owned route rebuild may call it once more outside this function (those are separate
+    /// per-call-site costs). The optional `update_blocked` tail starts at depth 0; its `depth > 16`
+    /// guard permits 17 depth values. With one upstream per slot, that is at most 17S visits, each
+    /// scanning S slots and allocating a waiting Vec (O(17S^2) slot/Vec work), and at most 17X
+    /// target `set_state` calls with the bound above (at most 34X metadata writes). Error/target
+    /// strings and waiting Vec allocations are included in those bounds. The spawned `build_task`
+    /// is separate asynchronous work with its own chunk/target bounds and source/target SQL, not a
+    /// hidden per-event walk or part of the metadata-write count here.
+    /// pre-existing on main, unchanged by #1070.
     pub(super) async fn start_next(
         &mut self,
         idx: usize,
@@ -119,7 +270,23 @@ impl Engine {
         kind: BuildKind,
         mut reasons: RebuildReasons,
     ) {
+        // A panicking view has no automatic build to start. An explicit definition change or
+        // operator rebuild clears the halt before this function is reached.
+        if self.panic_halted(idx) {
+            return;
+        }
+        // #1089: the table a recorded resume position describes is being replaced; the record goes
+        // with it (a table built from now on holds everything before it anyway: its read is later).
+        if self.resume_recorded.remove(&self.slots[idx].def_id) {
+            self.clear_resume_at(idx).await;
+        }
         let replacing = matches!(kind, BuildKind::Replace);
+        let build_kind = match &kind {
+            BuildKind::Replace => "replace",
+            BuildKind::Start => "start",
+            BuildKind::Rejoin => "rejoin",
+            BuildKind::LagCatchUp => "lag-catch-up",
+        };
         // Starting a replacement can abort the build already in this slot. Keep the causes owed by
         // either version alongside the new request: the new build may be the one that reports the
         // routine rebuild, and dropping the sidecar would make that rebuild invisible again. A
@@ -132,7 +299,7 @@ impl Engine {
                 reasons |= n.dirty.reasons_for_build();
             }
         }
-        let partial = !replacing;
+        let partial = matches!(kind, BuildKind::Rejoin | BuildKind::LagCatchUp);
         // A build rewrites this view's table from a fresh read of the source, so a whole-view
         // sweep in flight over the old one is nothing's future any more: end it and its cursors.
         // (What the build's own apply owes the view is `n.dirty`, and `Engine::refresh` starts a
@@ -142,12 +309,13 @@ impl Engine {
             n.task.abort();
             if n.name != name || n.targets != targets {
                 for t in &n.targets {
-                    self.drop_shadow(t, &n.name).await;
+                    self.drop_shadow(t, &n.name, self.slots[idx].def_id).await;
                 }
             }
         }
         // This build connects to its targets itself: what one answered before says nothing after it.
         self.slots[idx].asked.retain(|t, _| !targets.contains(t));
+        self.slots[idx].sync_down_due();
         let def_id = self.slots[idx].def_id;
         let hash = self.slots[idx].hash.clone();
         // #278 (E4): what the shadow table was built with, so the swap can tell whether an
@@ -192,6 +360,16 @@ impl Engine {
                     .as_ref()
                     .map(|l| l.name == name && l.targets.contains(t))
                     .unwrap_or(false);
+                let legacy = self.owned.contains_key(&key)
+                    && (routine
+                        || state
+                            .get(&key)
+                            .is_some_and(|r| r.managed && r.state == "ready"));
+                let legacy_side = self.owned.contains_key(&key)
+                    && (routine
+                        || state
+                            .get(&key)
+                            .is_some_and(|r| r.managed && r.definition_id == def_id));
                 BuildSpec {
                     target: t.clone(),
                     // #278: what this target still wants; a declaration recorded failed on it is
@@ -213,6 +391,8 @@ impl Engine {
                             .map(|r| r.definition_id == def_id)
                             .unwrap_or(false),
                     check_table: !(self.owned.contains_key(&key) || live_has),
+                    legacy,
+                    legacy_side,
                     naming: self.decl_naming(t.as_str(), &name),
                     // What the engine built here from a declaration: the read that decides what the
                     // operator made by hand must not count its own indexes as the operator's.
@@ -306,6 +486,8 @@ impl Engine {
             rb,
             self.leader_state.clone(),
             self.cfg.source_family,
+            self.pg_first_build.clone(),
+            self.caps.cascades_logged,
             self.said.clone(),
             read_check,
             test_read_check_misread,
@@ -344,6 +526,7 @@ impl Engine {
             // build is never counted as a whole refresh, so it never reaches that check.
             BuildKind::LagCatchUp => "lagging target owes the whole view: it is built for it",
             BuildKind::Rejoin => "build on a target that was down",
+            BuildKind::Start => START_WHOLE_READ,
             BuildKind::Replace if !routine => {
                 "new version: definition, targets or source schema changed, or rebuild requested"
             }
@@ -354,12 +537,10 @@ impl Engine {
                 "affected ids unknown (cascading foreign key, lookup overflow or untraced change)"
             }
         };
-        // A lag catch-up adds a target to the live version: nothing is replaced and no row
-        // changed, so it is a build (`stats::built`'s `false`), not a whole refresh. Both other
-        // kinds keep main's counting exactly. Only Replace has typed dirty-buffer causes; a
-        // rejoin is not being mislabeled with an unrelated incremental rebuild reason.
-        let replaces_live =
-            !matches!(kind, BuildKind::LagCatchUp) && self.slots[idx].live.is_some();
+        // Only a live-version Replace is a whole-view refresh. LagCatchUp and Rejoin build onto
+        // the unchanged live version (or add a target to it), so they are target-only builds and
+        // are accounted separately from a replacement of that version.
+        let replaces_live = matches!(kind, BuildKind::Replace) && self.slots[idx].live.is_some();
         let counted_reasons = if replacing {
             reasons
         } else {
@@ -372,16 +553,12 @@ impl Engine {
         // Building again: views waiting for this one no longer show its error.
         let unblocked =
             self.slots[idx].error.take().is_some() | self.slots[idx].blocked.take().is_some();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        if plan.branches.is_none() && plan.cascades.iter().any(|c| c.map.is_some()) {
+            dirty.cache = cascade::Cache::seeding();
+        }
         self.slots[idx].next = Some(Next {
-            dirty: ViewDirty {
-                images: vec![KeySet::default(); plan.aliases.len()],
-                cache: if plan.cascades.iter().any(|c| c.map.is_some()) {
-                    cascade::Cache::seeding()
-                } else {
-                    cascade::Cache::default()
-                },
-                ..Default::default()
-            },
+            dirty,
             plan,
             name,
             targets,
@@ -390,6 +567,8 @@ impl Engine {
             done: None,
             partial,
             catch_up: matches!(kind, BuildKind::LagCatchUp),
+            build_reasons: reasons,
+            build_kind,
             hash,
             decl_hash,
             refused: Vec::new(),
@@ -508,7 +687,8 @@ impl Engine {
         // replaces the target in place instead of holding it: a held equal-shape replace leaves
         // `on_core` false and executor (b) takes the view over with a rebuild.
         if !self.in_txn && self.on_core(id) {
-            self.flush_dedup().await;
+            // One heap future for the whole due-job loop, not one Box per job.
+            on_heap(|| self.flush_dedup()).await;
         }
         let plan = match self.parse_and_plan(&def, &targets, Some(id), &held).await {
             Ok(p) => p,
@@ -957,7 +1137,7 @@ impl Engine {
             let held = buffer_bytes(&n.dirty);
             n.task.abort();
             for t in &n.targets {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, self.slots[*i].def_id).await;
             }
             let l = self.slots[*i]
                 .live
@@ -1091,7 +1271,7 @@ impl Engine {
                     let e = anyhow!(
                         "the catch-up of the changes buffered during the build reported nothing"
                     );
-                    self.next_failed(i, n, e).await;
+                    on_heap(|| self.next_failed(i, n, e)).await;
                     return;
                 }
             };
@@ -1130,7 +1310,7 @@ impl Engine {
                 }
                 n.dirty.merge(rest);
                 lower_since(&mut n.since, rest_since);
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
             let was_live_same_plan = self.slots[i]
@@ -1143,17 +1323,19 @@ impl Engine {
             n.recent = std::mem::take(&mut b.recent);
             // `n.since` stays with `n.dirty`: `finish_serving` lowers it by `rest_since`, never
             // replaces it.
-            self.finish_serving(
-                i,
-                n,
-                layout,
-                rest,
-                rest_since,
-                first_err,
-                was_live_same_plan,
-                false,
-                true,
-            )
+            on_heap(|| {
+                self.finish_serving(
+                    i,
+                    n,
+                    layout,
+                    rest,
+                    rest_since,
+                    first_err,
+                    was_live_same_plan,
+                    false,
+                    true,
+                )
+            })
             .await;
             return;
         }
@@ -1174,7 +1356,7 @@ impl Engine {
             // above, and no version is ever left waiting for two reports at once.
             Ok(b) => b,
             Err(e) => {
-                self.next_failed(i, n, e).await;
+                on_heap(|| self.next_failed(i, n, e)).await;
                 return;
             }
         };
@@ -1246,7 +1428,7 @@ impl Engine {
         }
         if n.targets.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to build on"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         let was_live_same_plan = self.slots[i]
@@ -1269,7 +1451,7 @@ impl Engine {
         let catch_up = !matches!(n.plan.mode, Mode::Full(_)) && n.swapped.is_empty();
         if catch_up {
             let pending: Vec<String> = n.targets.clone();
-            if self.sup.is_some() {
+            if self.sup.is_some() && n.plan.branches.is_none() {
                 // N-03 (review work list #9): the apply goes to a task of its own, the way the
                 // build and the swap already did. It owns the buffer, the lookback and the
                 // layout, dials its own source and target sessions, and reports on the build
@@ -1338,23 +1520,27 @@ impl Engine {
                     }
                     n.dirty.merge(dirty);
                     n.since = since;
-                    self.next_failed(i, n, e.context("applying changes buffered during build"))
-                        .await;
+                    on_heap(|| {
+                        self.next_failed(i, n, e.context("applying changes buffered during build"))
+                    })
+                    .await;
                     return;
                 }
             }
         }
-        self.finish_serving(
-            i,
-            n,
-            layout,
-            dirty,
-            since,
-            first_err,
-            was_live_same_plan,
-            full_again,
-            catch_up,
-        )
+        on_heap(|| {
+            self.finish_serving(
+                i,
+                n,
+                layout,
+                dirty,
+                since,
+                first_err,
+                was_live_same_plan,
+                full_again,
+                catch_up,
+            )
+        })
         .await;
     }
 
@@ -1520,8 +1706,20 @@ impl Engine {
                     self.metrics.clone(),
                 );
                 let name = n.name.clone();
+                let marker = target::marker(&name, self.slots[i].def_id);
                 self.on_target(&t, async |c, _| {
-                    target::swap(c, kind, &ts, &name, swap_wait, session_wait, true, &m).await
+                    target::swap(
+                        c,
+                        kind,
+                        &ts,
+                        &name,
+                        &marker,
+                        swap_wait,
+                        session_wait,
+                        true,
+                        &m,
+                    )
+                    .await
                 })
                 .await
             };
@@ -1587,7 +1785,7 @@ impl Engine {
                         }
                         for t in &n.targets {
                             if !n.swapped.contains(t) {
-                                self.drop_shadow(t, &n.name).await;
+                                self.drop_shadow(t, &n.name, self.slots[i].def_id).await;
                             }
                         }
                         return; // `n` is dropped: the live version stays as it was.
@@ -1628,7 +1826,7 @@ impl Engine {
         drop(build_writes);
         if n.swapped.is_empty() {
             let e = first_err.unwrap_or_else(|| anyhow!("no target to swap in"));
-            self.next_failed(i, n, e).await;
+            on_heap(|| self.next_failed(i, n, e)).await;
             return;
         }
         // A swap put a NEW table where the old one's indexes stood, so whatever the engine remembers
@@ -1697,6 +1895,29 @@ impl Engine {
             .cloned()
             .collect();
         let mut back = ViewDirty::for_aliases(n.plan.aliases.len());
+        // R1(d): `SourceSchemaChange` alone is not proof that the reads changed. On this head
+        // `git grep` finds exactly three constructor call sites:
+        // - `src/engine/plan.rs:742`: `check_shapes` schedules it when a routed plan's expected
+        //   column count differs from the current catalog count;
+        // - `src/engine/stream.rs:2230`: the core shape check schedules it when the wanted count
+        //   differs from the current catalog count;
+        // - `src/engine/routes.rs:789`: a freezing DDL re-plan schedules it when `swap_in_place`
+        //   did not succeed. The successful same-reads arm at routes.rs:778-781 pushes the id to
+        //   `swapped` and continues before this constructor.
+        // The first two compare counts, and the third can also fall back when an in-place swap is
+        // unavailable; none proves a read change by itself. `explicit_replacement` therefore
+        // compares the old live plan with the new one using the same `plan_swap::same_reads`
+        // predicate as `swap_in_place`: only its error makes a schema-only replacement explicit.
+        // An added unrelated column/index, or a fallback re-plan with identical reads, uses
+        // `pay_whole_view`, not `pay_replaced_whole_view`. DefinitionChange and OperatorRequest
+        // remain explicit on their own. This comparison is once per non-partial schema build,
+        // never per row or per event.
+        let explicit_replace = explicit_replacement(
+            n.partial,
+            n.build_reasons,
+            self.slots[i].live.as_ref().map(|l| l.plan.as_ref()),
+            n.plan.as_ref(),
+        );
         for t in &swapped {
             // Its new table is in place, so the target answers: the flush may write to it again.
             if let Some(sup) = &self.sup {
@@ -1716,21 +1937,49 @@ impl Engine {
             // The table this target holds now was built for it, so what the previous one owed says
             // nothing about it: the record is the next pass's to write, from this table.
             self.set_decl_owed(i, t, &[]).await;
-            self.slots[i].down.remove(t);
             // A target the build swapped in holds the WHOLE view as of the build's read position,
             // which is what pays the `all` debt of [`Self::lag_build`]'s entry — the only way that
             // debt is ever paid (guard R1). The accounting is `lag_end`'s, not a delete: what the
             // flushes fed to the entry while the build ran is not lost ([`Lag::pay_whole_view`]).
-            let (paid, was_down) = self.slots[i]
+            let (paid, was_down, unknown, was_unknown) = self.slots[i]
                 .live
                 .as_mut()
                 .filter(|l| l.name == n.name)
                 .and_then(|l| l.lag.get_mut(t))
-                .map(|g| (g.pay_whole_view(&n.plan.mode), g.down))
-                .unwrap_or((None, false));
-            if let Some(handed) = paid {
+                .map(|g| {
+                    let was_unknown = g.unknown;
+                    let paid = if explicit_replace {
+                        g.pay_replaced_whole_view(&n.plan.mode)
+                    } else {
+                        g.pay_whole_view(&n.plan.mode)
+                    };
+                    (paid, g.down, g.unknown, was_unknown)
+                })
+                .unwrap_or((None, false, false, false));
+            if !unknown {
+                // Preserve the existing readmission accounting for a known, still-owed unit set.
+                // Only an unknown whole-view handback keeps the Down entry until the operator path.
+                self.slots[i].down.remove(t);
+            }
+            if unknown {
+                let msg = "the whole-view change during the lag catch-up is not enumerable; the target stays in error until a definition/schema change or UPDATE _lazyview SET rebuild = rebuild + 1";
+                if !was_unknown {
+                    error!(view = %n.name, target = %t, "{msg}");
+                }
+                self.set_state(
+                    &n.name,
+                    t,
+                    def_id,
+                    &n.hash,
+                    Some(&n.plan),
+                    "error",
+                    Some(msg),
+                )
+                .await;
+            } else if let Some(handed) = paid {
                 back.merge(handed);
                 self.slots[i].live.as_mut().and_then(|l| l.lag.remove(t));
+                self.slots[i].down.remove(t);
                 // The counter before the line (#437's rule): `target caught up` is the witness a
                 // scenario waits for and then reads `target_catchups` beside, and a reader who
                 // goes to `/metrics` after the line must find the number already moved.
@@ -1828,6 +2077,7 @@ impl Engine {
             }
             let s = &mut self.slots[i];
             let retired = std::mem::take(&mut s.retired);
+            let def_id = s.def_id;
             for (name, t) in retired {
                 if (name == n.name && n.targets.contains(&t))
                     || self
@@ -1838,13 +2088,13 @@ impl Engine {
                 {
                     continue;
                 }
-                self.drop_owned(&name, &t).await;
+                self.drop_owned(&name, &t, Some(def_id)).await;
             }
         }
         if was_live_same_plan && !n.partial {
-            debug!(view = %n.name, "rebuilt");
+            info!(view = %n.name, build_kind = %n.build_kind, "rebuilt");
         } else {
-            info!(view = %n.name, targets = %swapped.join(","), "live");
+            info!(view = %n.name, targets = %swapped.join(","), build_kind = %n.build_kind, "live");
         }
         // Changes that arrived after the buffered ones were applied (swap retries).
         let mut live_dirty = ViewDirty {
@@ -1872,11 +2122,14 @@ impl Engine {
         // from here on, for all its targets. The build's read shows every change before `started`, so
         // that is the position to hold until the round that writes these has written them. A build of a
         // whole new version takes the entries with it ([`still_owed`]).
-        if n.partial && !back.is_empty() {
+        if !back.is_empty() {
+            // Posted changes belong to the new live buffer for both a partial catch-up and an
+            // explicit replacement. In particular, an unknown whole-view ask is not dropped when
+            // the replacement consumes the old Lag entry.
             live_dirty.merge(back);
             lower_since(&mut since, Some(n.started.clone()));
         }
-        let replan_after = std::mem::take(&mut self.slots[i].replan_after);
+        let pending_replan = std::mem::take(&mut self.slots[i].pending_replan);
         let recent = std::mem::take(&mut n.recent);
         // Ids the live version's buffer receives from the build (and of those already pending).
         let mut carried = (pending_ids(&live_dirty, &n.plan), 0);
@@ -1907,7 +2160,10 @@ impl Engine {
             None => {
                 let empty = live_dirty.is_empty();
                 let s = &mut self.slots[i];
-                let old = s.live.take().map(|l| l.lag).unwrap_or_default();
+                let old = s.live.take();
+                // #1089: a version still waiting for its resume position leaves with this swap.
+                let waited = old.as_ref().is_some_and(|l| l.resume_at.is_some());
+                let old = old.map(|l| l.lag).unwrap_or_default();
                 let lag = still_owed(old, &swapped, &s.targets);
                 let table_from = table_from_build(&n.started, n.catalog_head.as_ref());
                 self.slots[i].live = Some(Version {
@@ -1927,17 +2183,23 @@ impl Engine {
                     catalog_head: n.catalog_head,
                     table_heads: HashMap::new(),
                     table_from,
+                    resume_at: None,
                 });
+                if waited {
+                    self.reset_resume_wait();
+                }
             }
         }
+        // The `down` and lag entries the catch-up above settled, and the version swapped in.
+        self.slots[i].sync_down_due();
         self.slots[i].stats.carried(carried.0, carried.1);
         // #278: the layout the build started with knew the records of that moment only.
         self.slots[i].sync_declared_keys();
         // The build seeded a cascade cache for this version: a target on the core runs with it.
         self.reseed_core_cache(def_id);
-        if replan_after {
-            // The upstream data changed during this build: build once more from a new plan.
-            self.schedule_replan(def_id, false, false, RebuildReason::InFlightReplan);
+        if let Some(pending) = pending_replan {
+            // The source data changed during this build: reconsider the plan after it becomes live.
+            self.schedule_pending_replan(def_id, pending);
         }
         self.rebuild_routes();
         let on_source = self.slots[i]
@@ -1979,6 +2241,9 @@ impl Engine {
     ///
     /// Cost (guard R3): one call per due whole-view entry per backoff period, nothing per event.
     pub(super) async fn lag_build(&mut self, i: usize, t: &str) {
+        if self.panic_halted(i) {
+            return;
+        }
         let (name, plan) = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
             Some(l) => (l.name.clone(), l.plan.clone()),
             None => return,
@@ -2115,6 +2380,7 @@ impl Engine {
                     .expect("the entry was here")
                     .lag
                     .insert(t.to_string(), entry);
+                self.slots[i].sync_down_due();
                 return;
             }
             self.slots[i]
@@ -2156,6 +2422,7 @@ impl Engine {
         let bound = self.cfg.target_timeout;
         let (def_id, target) = (self.slots[i].def_id, t.to_string());
         self.slots[i].asked.insert(target.clone(), None);
+        self.slots[i].sync_down_due();
         tokio::spawn(async move {
             // A panic is an answer too: nothing else would ever free the target to be asked again.
             let dial = AssertUnwindSafe(dial_target(&target, &opts, kind, None, &metrics));
@@ -2194,6 +2461,7 @@ impl Engine {
             }
             _ => true,
         });
+        s.sync_down_due();
         let Some((plan, name)) = s.live.as_ref().map(|l| (l.plan.clone(), l.name.clone())) else {
             return;
         };
@@ -2207,7 +2475,9 @@ impl Engine {
         if self.replan.contains_key(&self.slots[i].def_id) {
             return;
         }
-        let Some((kind, targets)) = next_answered(&mut self.slots[i]) else {
+        let answered = next_answered(&mut self.slots[i]);
+        self.slots[i].sync_down_due();
+        let Some((kind, targets)) = answered else {
             return;
         };
         if matches!(kind, BuildKind::LagCatchUp) {
@@ -2292,8 +2562,8 @@ fn still_owed(
     swapped: &[String],
     targets: &[String],
 ) -> BTreeMap<String, Lag> {
-    lag.retain(|t, _| !swapped.contains(t) && targets.contains(t));
-    for g in lag.values_mut().filter(|g| !g.shed) {
+    lag.retain(|t, g| (g.unknown || !swapped.contains(t)) && targets.contains(t));
+    for g in lag.values_mut().filter(|g| !g.shed && !g.unknown) {
         g.owe_whole_view();
     }
     lag
@@ -2305,9 +2575,19 @@ fn still_owed(
 fn whole_view_owed(s: &Slot, t: &str) -> Option<BuildKind> {
     let l = s.live.as_ref()?;
     match l.lag.get(t) {
+        // An unknown incremental handback waits for a real definition/schema change or an
+        // operator rebuild. It is not permission for another automatic catch-up or Rejoin.
+        Some(g) if g.unknown => None,
         Some(g) => (g.all && !g.shed).then_some(BuildKind::LagCatchUp),
         None => {
-            let never_built = s.down.contains_key(t) || !l.targets.iter().any(|x| x == t);
+            // `Down` alone does not make a target never built. A previously maintained
+            // incremental target has to recover from its Lag/live buffer; only a genuinely new
+            // target (or the existing Full/Global down path) may be rejoined as a whole build.
+            let maintained_down = s
+                .down
+                .get(t)
+                .is_some_and(|d| d.maintained && l.plan.is_incremental());
+            let never_built = !l.targets.iter().any(|x| x == t) && !maintained_down;
             (never_built && s.targets.iter().any(|x| x == t)).then_some(BuildKind::Rejoin)
         }
     }
@@ -2458,6 +2738,8 @@ pub(super) async fn swap_task(
         // engine", which the next rebuild tries again — and the report this task owes still goes
         // out for the rest. A panic that unwound the task instead would leave the version waiting
         // for a report that never comes.
+        // Cost: one catch_unwind and one Box::pin per target rename, bounded by this build's target
+        // list and the target connect/answer and lock-wait bounds, never by binlog events.
         let r = view_op(
             "swap",
             Box::pin(async {
@@ -2490,6 +2772,9 @@ pub(super) async fn swap_task(
                 // second loop here). A lock-wait failure is remembered so the binlog loop never
                 // retries this target (N-02): it is left to the next rebuild.
                 let r = target::while_answering(&opts, kind, target_timeout, &metrics, async {
+                    let marker = check
+                        .clone()
+                        .unwrap_or_else(|| target::marker(&name, def_id));
                     if let Some(marker) = &check {
                         if foreign_table(&mut c, &schema, &name, marker).await {
                             bail!("a table `{name}` appeared during the build");
@@ -2501,6 +2786,7 @@ pub(super) async fn swap_task(
                         kind,
                         &schema,
                         &name,
+                        &marker,
                         swap_lock_wait_s,
                         lock_wait_s,
                         false,
@@ -2528,6 +2814,12 @@ pub(super) async fn swap_task(
                 let e = e.context(format!(
                     "swapping the shadow table on target {t}: no answer"
                 ));
+                failed.push((t, e));
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // Keep the typed panic in the report so a wholly failed swap reaches the halt
+                // funnel instead of becoming a generic 'no target to swap in' error.
+                warn!(view = %name, target = %t, "swap panicked: {e:#}");
                 failed.push((t, e));
             }
             Err(e) => debug!(view = %name, target = %t, "swap left to the engine: {e:#}"),
@@ -2564,6 +2856,38 @@ pub(super) async fn foreign_table(
 ) -> bool {
     c.table_kind(schema, name).await.ok().flatten().is_some()
         && c.table_marker(schema, name).await.ok().flatten().as_deref() != Some(marker)
+}
+
+/// The legacy upgrade check. A pre-marker table is adopted only when lazyview's own managed,
+/// ready metadata row identifies it and its current layout and row key still match. Once adopted,
+/// the marker is checked exactly like every newer table; an unmarked orphan is never guessed at.
+pub(super) async fn own_table_for_build(
+    c: &mut target::Conn,
+    kind: target::Kind,
+    schema: &str,
+    name: &str,
+    marker: &str,
+    layout: &Layout,
+    legacy: bool,
+) -> Result<bool> {
+    let Some(table_kind) = c.table_kind(schema, name).await? else {
+        return Ok(true);
+    };
+    let current = c.table_marker(schema, name).await?;
+    if current.as_deref() == Some(marker) {
+        return Ok(true);
+    }
+    if current.is_some() || !legacy || table_kind != "BASE TABLE" {
+        return Ok(false);
+    }
+    let columns = c.table_columns(schema, name).await?;
+    if !target::layout_matches(kind, layout, &columns)
+        || !c.has_row_index(schema, name, layout).await?
+    {
+        return Ok(false);
+    }
+    c.mark_table(schema, name, marker).await?;
+    Ok(true)
 }
 
 /// Connects to a build target, runs its ownership checks and creates the shadow table. The connect
@@ -2615,6 +2939,23 @@ pub(super) async fn prepare_target(
                     bail!("refusing to build `{name}`: table `{ts}`.`{side}` on target {t} exists and was not created by lazyview for this view");
                 }
             }
+        } else {
+            for side in [target::shadow_name(name), target::old_name(name)] {
+                if c.table_kind(ts, &side).await?.is_some()
+                    && !own_table_for_build(
+                        &mut c,
+                        spec.kind,
+                        ts,
+                        &side,
+                        &spec.marker,
+                        layout,
+                        spec.legacy_side,
+                    )
+                    .await?
+                {
+                    return Err(crate::target::foreign_table_error(ts, &side));
+                }
+            }
         }
         if spec.check_table {
             if let Some(k) = c.table_kind(ts, name).await? {
@@ -2625,6 +2966,19 @@ pub(super) async fn prepare_target(
                     );
                 }
             }
+        } else if c.table_kind(ts, name).await?.is_some()
+            && !own_table_for_build(
+                &mut c,
+                spec.kind,
+                ts,
+                name,
+                &spec.marker,
+                layout,
+                spec.legacy,
+            )
+            .await?
+        {
+            return Err(crate::target::foreign_table_error(ts, name));
         }
         target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
             .await
@@ -2645,11 +2999,16 @@ pub(super) async fn prepare_target(
 /// cascade after this read is in the binlog this version replays, so none falls between the
 /// two reads. Plain reads, no transaction: the caller reads the binlog position AFTER the seed,
 /// so the gap window covers every change the seed may have seen (replay re-derives the rest).
-pub(super) async fn seed_cache(
+pub async fn seed_cache(
     conn: &mut Conn,
     plan: &ViewPlan,
     skipped: &mut Vec<bool>,
 ) -> Result<cascade::Cache> {
+    if plan.branches.is_some() {
+        // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+        // cache shared by differently shaped branch plans.
+        return Ok(cascade::Cache::default());
+    }
     let mut cache = cascade::Cache::default();
     // The byte budget (R-01, budget PR M4): the seed read keeps rows only while they fit it,
     // cumulatively over the routes, so a build of a view over a huge child table cannot fill
@@ -2723,30 +3082,91 @@ pub(super) async fn on_source<T>(
 /// the cascade seed and the fill's read each run under the same rule ([`on_source`]). A silent
 /// source fails the whole build, since every target needs its rows, and the closing `disconnect`s
 /// are capped at `target_timeout` like the targets' ones.
-/// Refuses a PostgreSQL source at the MySQL family's build: the guard that makes `build_task`'s
-/// read a real refusal, compiled into every profile, not a comment that a future wiring may miss.
+/// A build's source sessions, in the family of the source (E3a): the MySQL family's read connection
+/// (and the read split's writer session), or one PostgreSQL session in the source's schema, which
+/// the build's read opens its snapshot transaction on.
+enum BuildSource {
+    Mysql {
+        src: Conn,
+        ctrl: Option<(Conn, target::Opts)>,
+    },
+    Postgres(super::connect::PgSource),
+}
+
+/// A PostgreSQL source's first build wave (E3a): the slot this instance streams from, created with
+/// the ONE exported snapshot every build of the wave reads at (`crate::pgsrc::build`). A slot is the
+/// instance's, and it can take a snapshot only while it is created, so the wave shares this one: a
+/// second export would be refused (`already exists`), and two snapshots would leave two views built
+/// at two moments with one stream behind them.
 ///
-/// `build_task` is the MySQL family's build — the probe on a `mysql_async::Conn`, `mv::fill`'s
-/// one big `SELECT` through it, and the epoch read of `Layout::source_sql`. None is an answer a
-/// PostgreSQL source has: this family's first build is the exported-snapshot read
-/// ([`crate::pgsrc::build`], PR S3b — `CREATE_REPLICATION_SLOT … SNAPSHOT 'export'`, the
-/// `REPEATABLE READ` transaction that reads by that snapshot, the chunked cursor, the stream
-/// from the slot's `consistent_point`), and the engine that calls it is S5d-2's wiring of a
-/// PostgreSQL reader. Until then `Config` refuses a `postgres://` source DSN outright
-/// ([`crate::dialect::Family::from_source_dsn`]), which makes this arm compiled-and-unreachable —
-/// exactly the posture S3a's `refuse_postgres_at_fence` set: a misrouting reaches a named error
-/// in every profile rather than MySQL-family work speaking to a server that cannot answer it.
-/// The check costs one enum compare per build, never per row or event.
-fn refuse_postgres_at_build(source_family: crate::dialect::Family) -> Result<()> {
-    if source_family == crate::dialect::Family::Postgres {
-        return Err(anyhow!(
-            "a PostgreSQL source reached the MySQL family's build: this family's first build is \
-             the exported-snapshot read of `src/pgsrc/build.rs` (PR S3b), the engine's own \
-             PostgreSQL wiring is S5d-2, and until that lifts no `postgres://` source is \
-             accepted at config (issue #57)"
-        ));
+/// The export session stays idle for its whole life — its next command would retire the snapshot —
+/// and closes when the last `Arc` goes: each build of the wave drops its clone right after its read
+/// has taken the snapshot (`SET TRANSACTION SNAPSHOT`, after which the read's own transaction holds
+/// it), and the engine keeps none past the start. Nothing here is asked per row or per event.
+pub(crate) struct FirstBuild {
+    /// The slot's position and the snapshot of that very position.
+    pub(crate) snapshot: crate::pgsrc::build::ExportedSnapshot,
+    /// Held, never used again: the snapshot lives as long as this session does.
+    _export: crate::pgsrc::build::ExportSession,
+}
+
+impl FirstBuild {
+    /// Creates the instance's slot `slot` with its exported snapshot on `dsn`, the stream role's
+    /// endpoint — the one statement that pairs a snapshot with a WAL position. Not retried: the
+    /// creation is not idempotent, and an existing slot is an `Err` naming it (an earlier first start
+    /// that stopped before it saved a position left it, and only the operator decides to drop it).
+    pub(crate) async fn export(
+        dsn: &str,
+        slot: &str,
+        publication: &str,
+        options: &crate::pgsrc::transport::Options,
+    ) -> Result<Self> {
+        let export = crate::pgsrc::build::ExportSession::open(dsn, slot, publication, options)
+            .await
+            .context("opening the session that creates the first build's slot")?;
+        let snapshot = export.export().await.with_context(|| {
+            format!(
+                "creating the slot `{slot}` with the first build's snapshot: a first build reads at \
+                 the snapshot only the slot's creation can take. If the slot already exists (a first \
+                 start that stopped before it saved a position), drop it once nothing else reads it — \
+                 SELECT pg_drop_replication_slot('{slot}'); — and start again; lazyview never drops a \
+                 slot by itself"
+            )
+        })?;
+        Ok(Self {
+            snapshot,
+            _export: export,
+        })
     }
-    Ok(())
+
+    /// The claim the stream is admitted on: the snapshot's own position, with the identity of the
+    /// cluster that made it — the cursor the first build saves.
+    pub(crate) fn claim(&self) -> source::Cursor {
+        let at = self.snapshot.consistent_point;
+        source::Cursor::from_position(
+            source::Flavor::Postgres,
+            &Position {
+                file: crate::pgsrc::slot::cursor_text(at),
+                pos: at,
+            },
+        )
+        .with_gtid(Some(self.snapshot.identity.carried()))
+    }
+}
+
+/// The named refusal of a PostgreSQL build outside the first wave (E3a): a rebuild, a retry, a view
+/// defined while the instance runs. Such a build cannot read at the stream's own position (the slot
+/// exists, and only its creation takes a snapshot), so it would read at a later snapshot and owe the
+/// stream's changes since its start by key — the refresh reads of E3b, behind the xid fence of E3c.
+/// Until both land it is refused here, before anything is read or written: the view stays in error
+/// and is retried with the build backoff, and no slot is touched.
+pub(super) fn later_build_refused(name: &str) -> anyhow::Error {
+    anyhow!(
+        "the build of `{name}` on a PostgreSQL source is not part of the first build wave: a later \
+         build reads at a later snapshot and replays the stream by key, which needs the source's \
+         refresh reads and its snapshot fence (issue #57, E3b and E3c); the view stays as it is \
+         until then"
+    )
 }
 
 /// The start of the WARN a view whose table gets no primary key earns ([`build_task`]); the soak's
@@ -2857,6 +3277,13 @@ pub(super) async fn build_task(
     read_barrier: Option<ReadBarrier>,
     leader: watch::Receiver<LeaderState>,
     source_family: crate::dialect::Family,
+    // A PostgreSQL source's first build wave (E3a): the snapshot this build reads at, held until
+    // its read has taken it. `None` on a MySQL-family source, and on a PostgreSQL build outside the
+    // wave, which is refused by name.
+    mut first_build: Option<Arc<FirstBuild>>,
+    // `SourceCaps::cascades_logged`: the stream carries the child rows a cascade takes, so there is
+    // no cascade cache to seed.
+    cascades_logged: bool,
     said: Said,
     read_check: Option<Arc<ReadCheck>>,
     test_read_check_misread: bool,
@@ -2867,15 +3294,19 @@ pub(super) async fn build_task(
     // the existing backoff. Without it the panic only kills the task: the version is left without a
     // report, and the round that finds its task over without one has to notice it twice
     // ([`Engine::lost_build_report`]) before the view is rebuilt, with no message anywhere to say
-    // what died. The box is what makes the future `Unpin` for `catch_unwind`; the frame this task
+    // what died. The box keeps this large task future off the caller's stack; the frame this task
     // has of its own is already the reason the op is off the binlog loop.
+    // Cost: one catch_unwind and one Box::pin per build task, never per source/target chunk. The
+    // build semaphore bounds concurrent builds; the configured chunk and target-list bounds bound
+    // the work inside this one invocation.
     let result = view_op(
         "build",
         Box::pin(async {
-        // A PostgreSQL source does not reach the MySQL read (see [`refuse_postgres_at_build`]:
-        // named, compiled in every profile, unreachable while config refuses `postgres://`).
-        refuse_postgres_at_build(source_family)?;
-        let src_opts = super::connect::mysql_opts(&src_opts, "the build")?.clone();
+        // A PostgreSQL build reads only at its first wave's snapshot (E3a); any other is refused
+        // by name before anything is read or written ([`later_build_refused`]).
+        if source_family == crate::dialect::Family::Postgres && first_build.is_none() {
+            return Err(later_build_refused(&name));
+        }
         let _permit = slots.acquire_owned().await?;
         // #593: this build's target writes ARE writes of the instance even though they take no
         // supervisor write permit — the shadow DDLs, every chunk of `mv::fill` and the swaps below
@@ -2903,43 +3334,72 @@ pub(super) async fn build_task(
         // ([`on_source`]): the read connection is probed on its own DSN, and the writer session of
         // the read split on its own.
         let (every, m) = (target_timeout, &*metrics);
-        let src_peer = target::Opts::Mysql(src_opts.clone());
+        let src_peer = src_opts.clone();
         // The read split (PR G §2, §3.3): the probe DDL runs on a writer session, the seed and
         // the one big SELECT run on the read connection with the flavor's guard set, after the
         // build's single wait for the position the engine had consumed at spawn. Without the
-        // split: one connection, today's shape, no wait, no extra connect.
-        let mut src = on_source(&src_peer, every, m, async {
-            let mut c = connect_source(&src_opts, lock_wait_s, m).await?;
-            if let Some(rb) = &read_barrier {
-                source::init_read_session(&mut c, rb.flavor, rb.ceil_s).await?;
+        // split: one connection, today's shape, no wait, no extra connect. A PostgreSQL source has
+        // no read split (refused at the start): one session, in the source's schema.
+        let mut source = match &src_opts {
+            target::Opts::Mysql(src_opts) => {
+                let src = on_source(&src_peer, every, m, async {
+                    let mut c = connect_source(src_opts, lock_wait_s, m).await?;
+                    if let Some(rb) = &read_barrier {
+                        source::init_read_session(&mut c, rb.flavor, rb.ceil_s).await?;
+                    }
+                    Ok(c)
+                })
+                .await?;
+                let mut ctrl: Option<(Conn, target::Opts)> = None;
+                if let Some(rb) = &read_barrier {
+                    let peer = target::Opts::Mysql(rb.ctrl_opts.clone());
+                    let c = connect_source(&rb.ctrl_opts, lock_wait_s, m);
+                    ctrl = Some((on_source(&peer, every, m, c).await?, peer));
+                }
+                BuildSource::Mysql { src, ctrl }
             }
-            Ok(c)
-        })
-        .await?;
-        let mut ctrl: Option<(Conn, target::Opts)> = None;
-        if let Some(rb) = &read_barrier {
-            let peer = target::Opts::Mysql(rb.ctrl_opts.clone());
-            let c = connect_source(&rb.ctrl_opts, lock_wait_s, m);
-            ctrl = Some((on_source(&peer, every, m, c).await?, peer));
-        }
-        let mut layout = match &mut ctrl {
-            Some((c, peer)) => on_source(peer, every, m, mv::probe(c, &src_schema, &plan)).await?,
-            None => on_source(&src_peer, every, m, mv::probe(&mut src, &src_schema, &plan)).await?,
+            target::Opts::Postgres(dsn) => BuildSource::Postgres(
+                on_source(&src_peer, every, m, connect_pg_source(dsn, lock_wait_s)).await?,
+            ),
+        };
+        let mut layout = match &mut source {
+            BuildSource::Mysql {
+                ctrl: Some((c, peer)),
+                ..
+            } => on_source(peer, every, m, mv::probe(c, &src_schema, &plan)).await?,
+            BuildSource::Mysql { src, ctrl: None } => {
+                on_source(&src_peer, every, m, mv::probe(src, &src_schema, &plan)).await?
+            }
+            // Read-only: the server describes the plan's statement (E3a).
+            BuildSource::Postgres(c) => {
+                on_source(&src_peer, every, m, mv::probe_pg(&c.client, &plan)).await?
+            }
         };
         // The definition read check, on the probe's session and before anything is written: a
         // definition the server reads differently is refused here, with nothing built for it.
         if let Some(rc) = &read_check {
-            let reading = match &mut ctrl {
-                Some((c, peer)) => {
-                    on_source(peer, every, m, mv::server_reading(c, &src_schema, &rc.def)).await?
+            let reading = match &mut source {
+                BuildSource::Mysql {
+                    ctrl: Some((c, peer)),
+                    ..
+                } => Some(
+                    on_source(peer, every, m, mv::server_reading(c, &src_schema, &rc.def)).await?,
+                ),
+                BuildSource::Mysql { src, ctrl: None } => {
+                    let read = mv::server_reading(src, &src_schema, &rc.def);
+                    Some(on_source(&src_peer, every, m, read).await?)
                 }
-                None => {
-                    let read = mv::server_reading(&mut src, &src_schema, &rc.def);
-                    on_source(&src_peer, every, m, read).await?
-                }
+                // The check compares the server's own text of a view (`VIEW_DEFINITION`), which a
+                // PostgreSQL source is never asked to create: there is nothing of the server's to
+                // compare, so the check is answered as not applicable, never as passed.
+                BuildSource::Postgres(_) => None,
             };
             rc.ran.store(true, std::sync::atomic::Ordering::Relaxed);
-            check_reading(rc, &src_schema, reading, test_read_check_misread)?;
+            match reading {
+                Some(reading) => check_reading(rc, &src_schema, reading, test_read_check_misread)?,
+                None => debug!(view = %name, "the definition read check is the MySQL family's: \
+                    a PostgreSQL source has no server text of the view to compare"),
+            }
         }
         // The index budget of this view's tables: the tightest of the targets it is built into
         // (T3.1); a MySQL-only view keeps the 3072 bytes every build used before PostgreSQL targets.
@@ -2979,11 +3439,11 @@ pub(super) async fn build_task(
         // once here, before the seed and the fill: the position the engine had consumed when
         // the build was spawned, at the operator's bound. Miss it and the build fails clean
         // (the supervisor retries it) — never stale rows, never a silent source fallback.
-        if let Some(rb) = &read_barrier {
+        if let (Some(rb), BuildSource::Mysql { src, .. }) = (&read_barrier, &mut source) {
             if let Some(t) = rb.target.as_deref() {
                 let (flavor, ceil_s, bound_ms, wsrep) = (rb.flavor, rb.ceil_s, rb.bound_ms, rb.wsrep);
                 let wait = wait_for_read_position(
-                    &mut src,
+                    src,
                     flavor,
                     wsrep,
                     t,
@@ -3017,13 +3477,19 @@ pub(super) async fn build_task(
             }
         }
         let mut seed_gap = Vec::new();
-        let cache = on_source(
-            &src_peer,
-            every,
-            m,
-            seed_cache(&mut src, &plan, &mut seed_gap),
-        )
-        .await?;
+        let cache = match &mut source {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single cache
+            // shared by differently shaped branch plans. A source that logs the child rows a
+            // cascade takes has nothing to seed: the stream carries them (E3a).
+            _ if plan.branches.is_some() || cascades_logged => cascade::Cache::default(),
+            BuildSource::Mysql { src, .. } => {
+                on_source(&src_peer, every, m, seed_cache(src, &plan, &mut seed_gap)).await?
+            }
+            BuildSource::Postgres(_) => bail!(
+                "view `{name}`: a PostgreSQL source that does not log its cascades has no cascade \
+                 cache seed"
+            ),
+        };
         // Each target is prepared on its own: one that fails is reported, the others built.
         let mut conns = Vec::new();
         let mut failed = Vec::new();
@@ -3064,18 +3530,67 @@ pub(super) async fn build_task(
                     kind: spec.kind,
                 });
             }
-            let filled = mv::fill(
-                &mut src,
-                &src_peer,
-                &layout,
-                &mut bt,
-                &name,
-                batch.0,
-                target_timeout,
-                &metrics,
-                &hold,
-            )
-            .await?;
+            let filled = match &mut source {
+                BuildSource::Mysql { src, .. } if plan.branches.is_some() => {
+                    mv::fill_union(
+                        src,
+                        &src_peer,
+                        &plan,
+                        &layout,
+                        &mut bt,
+                        &name,
+                        batch.0,
+                        target_timeout,
+                        &metrics,
+                        &hold,
+                    )
+                    .await?
+                }
+                BuildSource::Mysql { src, .. } => {
+                    mv::fill(
+                        src,
+                        &src_peer,
+                        &layout,
+                        &mut bt,
+                        &name,
+                        batch.0,
+                        target_timeout,
+                        &metrics,
+                        &hold,
+                    )
+                    .await?
+                }
+                // E3a: the read at the wave's snapshot, its cursor fetched in chunks of a batch.
+                BuildSource::Postgres(c) => {
+                    let Some(first) = first_build.take() else {
+                        return Err(later_build_refused(&name));
+                    };
+                    let start = crate::pgsrc::build::BuildRead::start(
+                        &c.client,
+                        &layout,
+                        &plan,
+                        &first.snapshot,
+                    );
+                    let mut read = on_source(&src_peer, every, m, start).await?;
+                    // The read's own transaction holds the snapshot from here: this build no
+                    // longer keeps the export session (the last read of the wave closes it).
+                    drop(first);
+                    let filled = mv::fill_pg(
+                        &mut read,
+                        &src_peer,
+                        &layout,
+                        &mut bt,
+                        &name,
+                        batch.0,
+                        target_timeout,
+                        &metrics,
+                        &hold,
+                    )
+                    .await?;
+                    on_source(&src_peer, every, m, read.finish()).await?;
+                    filled
+                }
+            };
             drop(bt);
             debug!(view = %name, rows = filled.rows, "build finished");
             // #278 (D6, owner 2026-12-01): the declared indexes are built on the filled shadow
@@ -3102,6 +3617,9 @@ pub(super) async fn build_task(
                 // declares, and what the record says it built (#624: the record alone lags a pass
                 // that has built a declared index and not been folded yet, and the declared index
                 // was carried as the operator's).
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: a build (`build_task`), once.
                 let owned = target::decls::owned_names(
                     &name,
                     &spec.decls,
@@ -3155,6 +3673,9 @@ pub(super) async fn build_task(
                     );
                     carry_all.push((spec.target.clone(), carry.clone()));
                 }
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: a build (`build_task`), once.
                 let declared = target::decls::apply_shadow(
                     c,
                     srv,
@@ -3221,8 +3742,18 @@ pub(super) async fn build_task(
                     return Ok(false);
                 }
                 let m = &metrics;
-                target::swap(c, spec.kind, ts, &name, swap_lock_wait_s, lock_wait_s, false, m)
-                    .await
+                target::swap(
+                    c,
+                    spec.kind,
+                    ts,
+                    &name,
+                    &spec.marker,
+                    swap_lock_wait_s,
+                    lock_wait_s,
+                    false,
+                    m,
+                )
+                .await
                     .map(|()| true)
             })
             .await;
@@ -3266,10 +3797,18 @@ pub(super) async fn build_task(
                 let _ = supervisor::within(target_timeout, c.disconnect()).await;
             }
         }
-        if let Some((c, _)) = ctrl {
-            let _ = supervisor::within(target_timeout, async { Ok(c.disconnect().await?) }).await;
+        match source {
+            BuildSource::Mysql { src, ctrl } => {
+                if let Some((c, _)) = ctrl {
+                    let _ = supervisor::within(target_timeout, async { Ok(c.disconnect().await?) })
+                        .await;
+                }
+                let _ = supervisor::within(target_timeout, async { Ok(src.disconnect().await?) })
+                    .await;
+            }
+            // Dropping the client ends the session (and its driver task).
+            BuildSource::Postgres(c) => drop(c),
         }
-        let _ = supervisor::within(target_timeout, async { Ok(src.disconnect().await?) }).await;
         Ok::<_, anyhow::Error>(Built {
             layout,
             failed,
@@ -3348,22 +3887,77 @@ pub(super) mod tests {
         );
     }
 
-    /// The PostgreSQL source's named refusal at the MySQL family's build (the posture S3a set at
-    /// the fence): the refusal fires on the family alone, names where this family's first build
-    /// actually lives (`src/pgsrc/build.rs`, PR S3b) and whose wiring lifts it (S5d-2), and the
-    /// MySQL family passes through untouched. It is unreachable in production only because
-    /// `Config` refuses a `postgres://` source DSN first — and that is exactly why it must be a
-    /// real `Err` compiled into every profile rather than an assumption: a release build has no
-    /// `debug_assert` to catch a misrouting, and `mv::fill` would otherwise speak MySQL to a
-    /// server that cannot answer it.
+    /// A PostgreSQL build outside the first wave is refused by name (E3a): it names the view, that
+    /// it is not of the first wave, and the two steps whose reads it waits for — never a quiet
+    /// build at a later snapshot with nothing replaying the stream since.
     #[test]
-    fn postgres_source_is_refused_at_the_build_by_name() {
-        let e = refuse_postgres_at_build(crate::dialect::Family::Postgres).unwrap_err();
-        let msg = e.to_string();
-        for what in ["src/pgsrc/build.rs", "PR S3b", "S5d-2", "postgres://"] {
+    fn a_later_postgres_build_is_refused_by_name() {
+        let msg = later_build_refused("v_orders").to_string();
+        for what in ["`v_orders`", "first build wave", "E3b", "E3c", "#57"] {
             assert!(msg.contains(what), "the refusal must name {what}: {msg}");
         }
-        refuse_postgres_at_build(crate::dialect::Family::Mysql).unwrap();
+    }
+
+    /// The integration regression `reg_source_ddl_with_same_reads_needs_no_rebuild`
+    /// (`tests/regressions/availability.rs:713`) covers added indexes/columns and asserts zero
+    /// rebuilds at lines 823-827. This unit test covers the other route: a fallback re-plan can
+    /// still carry `SourceSchemaChange`, so the explicit decision itself must use `same_reads`.
+    #[test]
+    fn source_schema_replacement_requires_changed_reads() {
+        fn planned(edit: impl Fn(&mut crate::catalog::TableInfo)) -> ViewPlan {
+            let mut catalog = crate::catalog::test_catalog::linked_catalog();
+            let key = ("db".to_string(), "items".to_string());
+            let mut items = (*catalog[&key]).clone();
+            edit(&mut items);
+            catalog.insert(key, Arc::new(items));
+            let def = crate::analyze::parse_definition(
+                "CREATE VIEW v AS SELECT i.id, i.kind_id FROM items i",
+            )
+            .unwrap();
+            crate::analyze::plan_block(&def, "db", &catalog).unwrap()
+        }
+
+        let old = planned(|_| {});
+        let same = planned(|t| {
+            t.columns
+                .push(crate::catalog::Column::simple("unrelated", "int"));
+        });
+        let changed = planned(|t| {
+            t.columns[1] = crate::catalog::Column::simple("kind_id", "bigint");
+        });
+        let reasons = RebuildReasons::one(RebuildReason::SourceSchemaChange);
+        assert!(
+            plan_swap::same_reads(&old, &same).is_ok(),
+            "an unread added column must remain a same-reads DDL"
+        );
+        assert!(
+            !explicit_replacement(false, reasons, Some(&old), &same),
+            "a same-reads schema re-plan must not consume unknown lag debt"
+        );
+        assert!(
+            plan_swap::same_reads(&old, &changed).is_err(),
+            "a retyped read column must change the reads"
+        );
+        assert!(
+            explicit_replacement(false, reasons, Some(&old), &changed),
+            "a read-changing schema replacement remains explicit"
+        );
+        assert!(explicit_replacement(
+            false,
+            RebuildReasons::one(RebuildReason::DefinitionChange),
+            Some(&old),
+            &same
+        ));
+        assert!(explicit_replacement(
+            false,
+            RebuildReasons::one(RebuildReason::OperatorRequest),
+            Some(&old),
+            &same
+        ));
+        assert!(
+            !explicit_replacement(true, reasons, Some(&old), &changed),
+            "a partial build is not a replacement"
+        );
     }
 
     /// A re-plan whose only difference is the derived proof takes the in-place swap branch, not
@@ -3372,7 +3966,9 @@ pub(super) mod tests {
     fn proof_only_replan_adopts_the_new_proof_without_rebuild() {
         let old = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
         let mut new = (*old).clone();
-        new.unique_proof = crate::analyze::QueryProof::new(vec![vec![0]]);
+        // The old plan proves `id` (R3: the key of the one table it reads); the new one differs in
+        // the proof alone.
+        new.unique_proof = crate::analyze::QueryProof::default();
         assert_ne!(old.unique_proof, new.unique_proof);
         let mut live = live(&old, false, None);
         live.layout.unique_proof = old.unique_proof.clone();
@@ -3605,6 +4201,98 @@ pub(super) mod tests {
         assert_eq!(left, ["t5"], "only the connect that is out is left");
     }
 
+    /// A down target that already had a live incremental table is not a never-built target. It
+    /// recovers through its Lag/live buffer, while a genuinely new target can still use Rejoin.
+    #[test]
+    fn a_maintained_down_target_does_not_choose_rejoin() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let mut l = live(&p, false, None);
+        l.targets.clear();
+        let mut s = slot(Some(l), None);
+        s.targets = vec!["t1".to_string()];
+        s.down.insert(
+            "t1".to_string(),
+            Down {
+                failures: 1,
+                retry_at: Instant::now(),
+                maintained: true,
+            },
+        );
+        assert!(whole_view_owed(&s, "t1").is_none());
+        s.down.get_mut("t1").unwrap().maintained = false;
+        assert!(matches!(whole_view_owed(&s, "t1"), Some(BuildKind::Rejoin)));
+
+        let mut g = lag(("binlog.000002", 7), true);
+        g.all = true;
+        g.unknown = true;
+        s.live.as_mut().unwrap().lag.insert("t1".to_string(), g);
+        assert!(whole_view_owed(&s, "t1").is_none());
+    }
+
+    /// An unknown lag entry survives a non-explicit replacement with its posted units and floor;
+    /// only the explicit replacement path is allowed to consume it.
+    #[test]
+    fn an_unknown_lag_survives_a_replacement() {
+        let mut g = lag(("binlog.000002", 7), true);
+        g.all = true;
+        g.posted_all = true;
+        g.unknown = true;
+        g.posted.insert_int(21);
+        let mut old = BTreeMap::new();
+        old.insert("t1".to_string(), g);
+        let owed = still_owed(old, &["t1".to_string()], &["t1".to_string()]);
+        let g = &owed["t1"];
+        assert!(g.unknown && g.all && g.posted_all);
+        assert_eq!(g.posted.len(), 1);
+        assert_eq!(g.since, pos("binlog.000002", 7));
+    }
+
+    /// #1086's chaos red (`chaos_tgt_blackhole_mid_swap_incremental`) at the decision it came from:
+    /// a rebuild's swap fails on a maintained incremental target while the live buffer is empty
+    /// (the round before the swap wrote it), the rebuilt version replaces the live one without that
+    /// target, and the target answers again. Its seed is known units, none yet, not an `unknown`
+    /// debt: the replacement turns it into the whole view it is owed (`still_owed`, #846), and its
+    /// answer builds that as a lag catch-up. An `unknown` seed was retried by neither `lag_due` nor
+    /// `whole_view_owed`, so the target kept every key handed to it and never wrote one.
+    #[test]
+    fn a_target_down_at_a_swap_with_an_empty_buffer_is_caught_up() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let at = pos("binlog.000003", 42);
+        let mut l = live(&p, false, Some(at.clone()));
+        assert!(
+            l.dirty.is_empty(),
+            "the round before the swap wrote the buffer"
+        );
+        let now = Instant::now();
+        seed_down_target(&mut l, "t1", 1, now, now, &at);
+        let g = &l.lag["t1"];
+        assert!(
+            g.down && !g.unknown && !g.all,
+            "an empty buffer owes known units, none yet: unknown={} all={}",
+            g.unknown,
+            g.all
+        );
+        // The rebuilt version swapped in on t2 only; t1 keeps the table of the version before.
+        let targets = ["t1".to_string(), "t2".to_string()];
+        let owed = still_owed(std::mem::take(&mut l.lag), &targets[1..], &targets);
+        let g = &owed["t1"];
+        assert!(
+            g.all && !g.unknown,
+            "the replaced version's target owes the whole view: unknown={} all={}",
+            g.unknown,
+            g.all
+        );
+        let mut rebuilt = live(&p, false, None);
+        rebuilt.targets = vec!["t2".to_string()];
+        rebuilt.lag = owed;
+        let mut s = slot(Some(rebuilt), None);
+        s.targets = targets.to_vec();
+        assert!(
+            matches!(whole_view_owed(&s, "t1"), Some(BuildKind::LagCatchUp)),
+            "the target's answer builds what it is owed"
+        );
+    }
+
     /// A build whose task is over without its report is abandoned — but only once the report has
     /// had its chance: the round that first sees it arms, a second look inside the grace only
     /// watches, and any sign of life (the task running, the report applied) forgets the observation
@@ -3676,7 +4364,7 @@ pub(super) mod tests {
 
         let mut l = live(&p, false, Some(pos("binlog.000002", 7)));
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         l.take_back(owed, Some(at.clone()));
         assert_eq!(
             l.since,
@@ -3684,7 +4372,7 @@ pub(super) mod tests {
             "the version's older position stands: it is owed something even earlier"
         );
         let mut owed = ViewDirty::for_aliases(1);
-        owed.units.insert_int(3);
+        owed.insert_unit_int(3);
         let mut l = live(&p, false, Some(at.clone()));
         l.take_back(owed, Some(pos("binlog.000001", 5)));
         assert_eq!(
@@ -3790,10 +4478,10 @@ pub(super) mod tests {
         // 5:500. The reader fed that change to BOTH versions — `rebuild_routes` gives a table's rows to
         // the live version and to the one in flight — which is the premise the abandonment leans on.
         let mut l = live(&p, false, Some(owed.clone()));
-        l.dirty.units.insert_int(7);
+        l.dirty.insert_unit_int(7);
         let mut n = next(&p, pos("binlog.000006", 600), Some(owed.clone()));
         n.generation = 41;
-        n.dirty.units.insert_int(7);
+        n.dirty.insert_unit_int(7);
         let mut slots = [slot(Some(l), Some(n))];
 
         // The source DDL's re-plan, as `replan_slot(freeze)` + `start_next` leave the slot: the live

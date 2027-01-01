@@ -99,6 +99,7 @@ fn environment_settings() -> Vec<EnvSetting> {
         setting!("LAZYVIEW_MAX_INFLIGHT_ROWS", "number", "number=200000"),
         setting!("LAZYVIEW_CPU_WORKERS", "number", "dynamic=cpu-workers"),
         setting!("LAZYVIEW_TEST_CATCHUP_PARK", "string", "string=unset"),
+        setting!("LAZYVIEW_TEST_FENCE_PARK", "string", "string=unset"),
         setting!("LAZYVIEW_TEST_PG_SOURCE", "bool", "bool=false"),
         setting!("LAZYVIEW_TEST_PUBLICATION", "string", "string=lazyview"),
         setting!(
@@ -153,7 +154,7 @@ fn environment_settings() -> Vec<EnvSetting> {
         ),
         setting!("LAZYVIEW_DROP_REMOVED", "bool", "bool=true"),
         setting!("LAZYVIEW_BUILD_CONCURRENCY", "number", "number=2"),
-        setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=60000"),
+        setting!("LAZYVIEW_FULL_REFRESH_MS", "number", "number=600000"),
         setting!("LAZYVIEW_TARGET_TIMEOUT_MS", "number", "number=60000"),
         setting!("LAZYVIEW_TARGET_LOCK_WAIT_MS", "number", "number=5000"),
         setting!("LAZYVIEW_PLAN_TIMEOUT_MS", "number", "number=10000"),
@@ -460,6 +461,41 @@ pub const DEFAULT_TARGET_TIMEOUT_MS: u64 = 60_000;
 /// [`Config::target_lock_wait`]: Config::target_lock_wait
 pub const DEFAULT_TARGET_LOCK_WAIT_MS: u64 = 5_000;
 
+/// `LAZYVIEW_FULL_REFRESH_MS` ([`Config::full_refresh_interval`]) when the operator sets
+/// nothing: **10 minutes**. It is also the reasonable *minimum* of that setting, and the two
+/// numbers are one fact on purpose ([`full_refresh_below_minimum_warning`]): a full refresh is
+/// lazyview's red path, the fallback for a view the engine cannot maintain incrementally —
+/// DISTINCT, UNION, LIMIT, a join whose affected rows are unknown (a cascading foreign key), a
+/// chained view whose upstream moved — and each one reads the source whole into a shadow table
+/// and swaps it in. A cadence below ten minutes is an operator's choice to pay that cost more
+/// often, so the start says the choice once and then carries on with it: no clamp, no floor the
+/// engine enforces (owner ruling 2026-12-20: "full refresh is the red path, one that is not good
+/// and should not happen, reasonable minimal for full refresh is once in 10 minutes"). The test
+/// suites set their own cadence through the variable, 0 included, and the engine reads no
+/// configuration of its own for them.
+pub const DEFAULT_FULL_REFRESH_MS: u64 = 600_000;
+
+/// The startup WARN for a `LAZYVIEW_FULL_REFRESH_MS` below [`DEFAULT_FULL_REFRESH_MS`]: the
+/// operator's own deviation, named with the value they set and said once, at startup and only
+/// there. `None` when the interval is the default or longer — the configuration nobody changed —
+/// so the logs of a stock deployment stay quiet, and `Some` for 0, which still means "as soon as
+/// possible" to an operator who accepts the cost. The value is carried on, never clamped and
+/// never refused ([`DEFAULT_FULL_REFRESH_MS`]).
+pub fn full_refresh_below_minimum_warning(interval: Duration) -> Option<String> {
+    (interval < Duration::from_millis(DEFAULT_FULL_REFRESH_MS)).then(|| {
+        format!(
+            "LAZYVIEW_FULL_REFRESH_MS is {} ms, below the {} ms (10 min) reasonable minimum for \
+             it: a full refresh is the fallback for the views the engine cannot maintain \
+             incrementally (DISTINCT, UNION, LIMIT, an unknown-unit join behind a cascading foreign \
+             key, ...), and each one reads the source whole and swaps a shadow table in. The \
+             setting is kept as the operator set it; a view that needs a rebuild this often is a \
+             definition to make incremental.",
+            interval.as_millis(),
+            DEFAULT_FULL_REFRESH_MS,
+        )
+    })
+}
+
 /// Whether this build honours the `LAZYVIEW_TEST_*` hooks. They belong to the integration
 /// suites, which cargo always builds in the dev profile (`debug_assertions` on), so the tests
 /// keep every hook; a shipped binary has no test that could set one and reads none of them
@@ -613,12 +649,30 @@ impl TestPanic {
     }
 }
 
-/// `min(4, max(1, cores / 4))`.
+/// Default for a single-target configuration: `min(4, max(1, cores))`.
+///
+/// The engine uses [`default_cpu_workers_for_targets`] to account for per-target diff fan-out.
 pub fn default_cpu_workers() -> usize {
-    let cores = std::thread::available_parallelism()
+    default_cpu_workers_for(visible_cores(), 1)
+}
+
+/// Default CPU workers for the configured target fan-out.
+///
+/// The formula is `min(4, max(1, cores * targets))`. One target selects up to one worker per
+/// visible CPU; ten targets select four workers on two or four visible CPUs. Zero targets is
+/// treated as one effective target.
+pub(crate) fn default_cpu_workers_for_targets(targets: usize) -> usize {
+    default_cpu_workers_for(visible_cores(), targets)
+}
+
+fn visible_cores() -> usize {
+    std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(1);
-    (cores / 4).clamp(1, 4)
+        .unwrap_or(1)
+}
+
+fn default_cpu_workers_for(cores: usize, targets: usize) -> usize {
+    cores.max(1).saturating_mul(targets.max(1)).clamp(1, 4)
 }
 
 /// The engine's settings, all from the environment. The `test_*` fields are the test hooks
@@ -697,7 +751,10 @@ pub struct Config {
     pub lock_lease: Duration,
     /// Minimum time between two full rebuilds of the same view (views that cannot be maintained
     /// incrementally: DISTINCT, UNION, LIMIT, ...). Changes mark the view stale; it is rebuilt
-    /// once per interval at most. 0 = as soon as possible.
+    /// once per interval at most. 0 = as soon as possible. The default is
+    /// [`DEFAULT_FULL_REFRESH_MS`] (10 minutes), the red path said often enough being the fallback
+    /// for exactly these views; a cadence below it is an operator deviation, said once at startup
+    /// by [`full_refresh_below_minimum_warning`] and carried on with.
     pub full_refresh_interval: Duration,
     /// Upper bound for one write round-trip to a target (an unresponsive target must not stall
     /// the binlog loop). Since #852 it is also the client-side **answer deadline** of one
@@ -835,6 +892,12 @@ pub struct Config {
     /// `None` whenever the hook is unset, so an engine built without it has nothing to wait on and
     /// carries no test-only handle.
     pub catchup_park: Option<Arc<tokio::sync::Semaphore>>,
+    /// Test hook `LAZYVIEW_TEST_FENCE_PARK=<marker>`: the first connection-class GTID fence
+    /// failure parks before its error is handled. The harness releases it after healing the
+    /// source, which arranges the failed-build/report/fence interleaving without a timing wait.
+    pub test_fence_park: Option<String>,
+    /// The gate `LAZYVIEW_TEST_FENCE_PARK` parks on: no permits, and the harness adds one.
+    pub fence_park: Option<Arc<tokio::sync::Semaphore>>,
     /// Test hook `LAZYVIEW_TEST_CATCHUP_SHADOW_WINDOW=<marker>`: the catch-up of a view whose name
     /// contains `marker` is handed the answer `Engine::replay_live(shadow)` would give if a
     /// shadow table stood inside a resumed run's replay window (#393) — which it cannot, for the
@@ -1165,6 +1228,10 @@ impl Config {
         let catchup_park = catchup_park_marker
             .as_ref()
             .map(|_| Arc::new(tokio::sync::Semaphore::new(0)));
+        let fence_park_marker = get("LAZYVIEW_TEST_FENCE_PARK").filter(|m| !m.is_empty());
+        let fence_park = fence_park_marker
+            .as_ref()
+            .map(|_| Arc::new(tokio::sync::Semaphore::new(0)));
         let supervisor = SupervisorConfig {
             mode: supervisor_mode,
             max_source: (num("LAZYVIEW_MAX_SOURCE_CONCURRENCY", DEFAULT_MAX_SOURCE as u64)?
@@ -1175,7 +1242,10 @@ impl Config {
                 .max(1),
             max_target_override,
             max_inflight_rows: (num("LAZYVIEW_MAX_INFLIGHT_ROWS", 200_000)? as usize).max(1),
-            cpu_workers: (num("LAZYVIEW_CPU_WORKERS", default_cpu_workers() as u64)? as usize)
+            cpu_workers: (num(
+                "LAZYVIEW_CPU_WORKERS",
+                default_cpu_workers_for_targets(targets.len()) as u64,
+            )? as usize)
                 .max(1),
         };
         // `<marker>:<ms>` of the LAZYVIEW_TEST_*_DELAY hooks.
@@ -1327,7 +1397,10 @@ impl Config {
             drop_removed: flag("LAZYVIEW_DROP_REMOVED", true)?,
             on_missing_binlog,
             build_concurrency: num("LAZYVIEW_BUILD_CONCURRENCY", 2)?.max(1) as usize,
-            full_refresh_interval: Duration::from_millis(num("LAZYVIEW_FULL_REFRESH_MS", 60_000)?),
+            full_refresh_interval: Duration::from_millis(num(
+                "LAZYVIEW_FULL_REFRESH_MS",
+                DEFAULT_FULL_REFRESH_MS,
+            )?),
             target_timeout: Duration::from_millis(
                 num("LAZYVIEW_TARGET_TIMEOUT_MS", DEFAULT_TARGET_TIMEOUT_MS)?.max(1_000),
             ),
@@ -1364,6 +1437,8 @@ impl Config {
                 .filter(|m| !m.is_empty()),
             test_catchup_park: catchup_park_marker,
             catchup_park,
+            test_fence_park: fence_park_marker,
+            fence_park,
             test_undecodable_rows: num("LAZYVIEW_TEST_UNDECODABLE_ROWS", 0)? as u32,
             test_binlog_dsn,
             test_query_dsn,
@@ -2951,6 +3026,55 @@ mod tests {
         assert!(m.contains("tls_ca="), "{m}");
     }
 
+    /// The cadence of a full refresh is the red path: ten minutes by default, and a value below
+    /// it is an operator deviation that the startup WARN names (owner ruling 2026-12-20).
+    #[test]
+    fn full_refresh_cadence_defaults_to_ten_minutes_and_warns_below_it() {
+        // Unset: the default IS the reasonable minimum, so the start logs nothing.
+        let c = cfg(&[("LAZYVIEW_DSN", "mysql://a@b/c")]).unwrap();
+        assert_eq!(DEFAULT_FULL_REFRESH_MS, 600_000, "10 minutes, in ms");
+        assert_eq!(
+            c.full_refresh_interval,
+            Duration::from_millis(DEFAULT_FULL_REFRESH_MS)
+        );
+        assert_eq!(
+            full_refresh_below_minimum_warning(c.full_refresh_interval),
+            None
+        );
+        // The operator's value is kept whole — above the line as below it — and the deviation's
+        // line names the value, the red path and the reasonable minimum.
+        for (ms, warns) in [
+            (600_000, false), // exactly the reasonable minimum
+            (600_001, false), // longer than it
+            (1_000_000, false),
+            (60_000, true), // the old default: an operator deviation now
+            (0, true),      // as soon as possible, still carried on
+            (1, true),
+        ] {
+            let c = cfg(&[
+                ("LAZYVIEW_DSN", "mysql://a@b/c"),
+                ("LAZYVIEW_FULL_REFRESH_MS", &ms.to_string()),
+            ])
+            .unwrap();
+            assert_eq!(
+                c.full_refresh_interval,
+                Duration::from_millis(ms),
+                "the operator's {ms} ms is kept whole"
+            );
+            let got = full_refresh_below_minimum_warning(c.full_refresh_interval);
+            assert_eq!(got.is_some(), warns, "the WARN for {ms} ms");
+            if let Some(w) = got {
+                assert!(w.contains(&format!("{ms} ms")), "{w}");
+                assert!(
+                    w.contains("fallback for the views the engine cannot maintain"),
+                    "{w}"
+                );
+                assert!(w.contains("10 min"), "{w}");
+                assert!(w.contains("kept as the operator set it"), "{w}");
+            }
+        }
+    }
+
     #[test]
     fn defaults_and_overrides() {
         assert!(cfg(&[]).is_err());
@@ -3070,6 +3194,19 @@ mod tests {
         let c = cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_SUPERVISOR", "off")]).unwrap();
         assert_eq!(c.supervisor.mode, SupervisorMode::Off);
         assert!(cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_SUPERVISOR", "fast")]).is_err());
+    }
+
+    #[test]
+    fn cpu_worker_default_scales_with_cores_and_targets() {
+        assert_eq!(default_cpu_workers_for(1, 1), 1);
+        assert_eq!(default_cpu_workers_for(2, 1), 2);
+        assert_eq!(default_cpu_workers_for(4, 1), 4);
+        assert_eq!(default_cpu_workers_for(8, 1), 4);
+        assert_eq!(default_cpu_workers_for(4, 10), 4);
+        assert_eq!(default_cpu_workers_for(2, 10), 4);
+        assert_eq!(default_cpu_workers_for(1, 10), 4);
+        assert_eq!(default_cpu_workers_for(4, 0), 4);
+        assert_eq!(default_cpu_workers_for(usize::MAX, usize::MAX), 4);
     }
 
     /// The password of a DSN as the driver would read it.

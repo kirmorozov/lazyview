@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::access::{self, AccessPlan, Hop, Occurrence, Path, Route, Via};
-use crate::accumulate::{UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{UnitChunk, ViewDirty};
 use crate::analyze::{MapPlan, ViewPlan};
 use crate::binlog::Position;
 
@@ -138,33 +138,53 @@ impl HopStatement {
     /// chunk's links and the partner's column count, which is what the statement's shape was built
     /// from. A row that does not have that shape is not an answer to the statement: it is dropped.
     pub(crate) fn rows(c: &[Tuple], n: usize, rows: Vec<mysql_async::Row>) -> Vec<(Tuple, Key)> {
-        // A labeled statement (any non-integer link in the chunk) puts the link's index in the chunk
-        // first: the pair carries the item's own link bytes (`complete` groups by those).
-        let labeled = c
-            .iter()
-            .any(|l| !l.iter().all(|d| matches!(d, Datum::Int(_))));
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let vals: Vec<Datum> = row.unwrap().into_iter().map(Datum::from_value).collect();
-            let (link, rest): (Tuple, &[Datum]) = if labeled {
-                let i = match vals.first() {
-                    Some(Datum::Int(i)) if (0..c.len()).contains(&(*i as usize)) => *i as usize,
-                    _ => continue,
-                };
-                if vals.len() < 1 + n {
-                    continue;
-                }
-                (c[i].clone(), &vals[1 + n..])
-            } else {
-                if vals.len() < n {
-                    continue;
-                }
-                let (a, b) = vals.split_at(n);
-                (a.to_vec().into_boxed_slice(), b)
-            };
-            out.push((link, Key::from_parts(rest.to_vec().into_boxed_slice())));
+        let parser = Self::row_parser(c, n);
+        rows.into_iter().filter_map(|row| parser.row(row)).collect()
+    }
+
+    /// A reusable row parser for a streaming source read. The labeled/numeric shape is decided
+    /// once per chunk, not once per row.
+    pub(crate) fn row_parser(c: &[Tuple], n: usize) -> HopRows<'_> {
+        HopRows {
+            links: c,
+            n,
+            labeled: c
+                .iter()
+                .any(|l| !l.iter().all(|d| matches!(d, Datum::Int(_)))),
         }
-        out
+    }
+}
+
+/// The shape of one hop statement's rows, borrowed from its bounded link chunk.
+pub(crate) struct HopRows<'a> {
+    links: &'a [Tuple],
+    n: usize,
+    labeled: bool,
+}
+
+impl HopRows<'_> {
+    /// Converts one row to its `(link, id)` answer, or drops a malformed row.
+    pub(crate) fn row(&self, row: mysql_async::Row) -> Option<(Tuple, Key)> {
+        let vals: Vec<Datum> = row.unwrap().into_iter().map(Datum::from_value).collect();
+        let (link, rest): (Tuple, &[Datum]) = if self.labeled {
+            let i = match vals.first() {
+                Some(Datum::Int(i)) if (0..self.links.len()).contains(&(*i as usize)) => {
+                    *i as usize
+                }
+                _ => return None,
+            };
+            if vals.len() < 1 + self.n {
+                return None;
+            }
+            (self.links[i].clone(), &vals[1 + self.n..])
+        } else {
+            if vals.len() < self.n {
+                return None;
+            }
+            let (a, b) = vals.split_at(self.n);
+            (a.to_vec().into_boxed_slice(), b)
+        };
+        Some((link, Key::from_parts(rest.to_vec().into_boxed_slice())))
     }
 }
 
@@ -983,10 +1003,6 @@ impl Dedup {
             .map(Cow::Borrowed)
     }
 
-    pub fn pinned(&self, def_id: u64) -> Option<Position> {
-        self.pinned_ref(def_id).map(Cow::into_owned)
-    }
-
     pub fn pending(&self, def_id: u64) -> u64 {
         self.entries
             .get(&def_id)
@@ -1030,21 +1046,18 @@ impl Dedup {
         let mut hops = Vec::new();
         for (s, set) in chunk.ids {
             if s == SpaceId::FULL {
-                dirty.units.extend(set.into());
+                dirty.extend_units(set.into());
             } else {
                 let k = s.index() - 1;
-                dirty
-                    .partial
-                    .resize_with(plan.partial.sets.len(), UnitSet::default);
-                dirty.partial[k].extend(set.into());
+                dirty.extend_partial(k, set.into());
             }
         }
         for item in chunk.items {
             match item {
                 Item::Hop { hop, link } => hops.push((hop, link)),
                 Item::Presence { index, value, hold } => match hold {
-                    true => dirty.holds.push((index, value)),
-                    false => dirty.marks.push((index, value)),
+                    true => dirty.push_hold((index, value)),
+                    false => dirty.push_mark((index, value)),
                 },
                 Item::User(n) => match n {},
             }
@@ -1071,7 +1084,13 @@ impl Dedup {
     /// link, so its SQL/params are O(L*(S+P)) with S the fixed labelled template. It issues no
     /// query; `hop_statements` returns one statement per chunk and the engine executes one source
     /// query per returned statement.
-    pub fn hop_sql(hop: &Hop, links: &[Tuple]) -> (String, Vec<mysql_async::Value>) {
+    ///
+    /// The filter is the hop's family's ([`Hop::family`]); its parameters are numbered on from
+    /// branch to branch (PostgreSQL's `$n`). `Err`: a link the family has no certain way to match.
+    pub fn hop_sql(
+        hop: &Hop,
+        links: &[Tuple],
+    ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
         if links
             .iter()
             .all(|l| l.iter().all(|d| matches!(d, Datum::Int(_))))
@@ -1090,8 +1109,8 @@ impl Dedup {
             } else {
                 UnitChunk::Keys(links.to_vec())
             };
-            let (f, params) = chunk.filter(&hop.partner);
-            return (hop.select.with_keys(&f), params);
+            let (f, params) = chunk.filter_in(hop.family, &hop.partner, &[], 1)?;
+            return Ok((hop.select.with_keys(&f), params));
         }
         let mut sql = String::new();
         let mut params = Vec::new();
@@ -1099,11 +1118,12 @@ impl Dedup {
             if i > 0 {
                 sql.push_str(" UNION ALL ");
             }
-            let (f, p) = UnitChunk::Keys(vec![l.clone()]).filter(&hop.partner);
+            let chunk = UnitChunk::Keys(vec![l.clone()]);
+            let (f, p) = chunk.filter_in(hop.family, &hop.partner, &[], params.len() + 1)?;
             hop.labelled.branch(&mut sql, i, &f, |_| 1);
             params.extend(p);
         }
-        (sql, params)
+        Ok((sql, params))
     }
 
     /// The statements that resolve `links`: at most `chunk` links per statement, one statement per
@@ -1137,7 +1157,7 @@ impl Dedup {
                 .hop(h)
                 .ok_or_else(|| anyhow::anyhow!("hop {:?} is gone", h))?;
             for c in ls.chunks(chunk.max(1)) {
-                let (sql, params) = Self::hop_sql(hop, c);
+                let (sql, params) = Self::hop_sql(hop, c)?;
                 out.push(HopStatement {
                     hop: h,
                     links: c.to_vec(),
@@ -1164,7 +1184,7 @@ impl Dedup {
             };
             if hop.positions.len() == plan.unit_exprs.len() {
                 for (_, key) in answers {
-                    added += u64::from(dirty.units.insert(key.parts()));
+                    added += u64::from(dirty.insert_unit(key.parts()));
                 }
             } else {
                 let k = plan
@@ -1173,11 +1193,8 @@ impl Dedup {
                     .iter()
                     .position(|s| *s == hop.positions)
                     .expect("a hop gives the unit positions of a partial set (6A)");
-                dirty
-                    .partial
-                    .resize_with(plan.partial.sets.len(), UnitSet::default);
                 for (_, key) in answers {
-                    added += u64::from(dirty.partial[k].insert(key.parts()));
+                    added += u64::from(dirty.insert_partial(k, key.parts()));
                 }
             }
         }
@@ -2302,13 +2319,12 @@ mod tests {
             }],
             facts: None,
             origin: pos(0),
-            high: pos(1),
         };
         let (dirty, hops) = Dedup::to_dirty(&plan(TWO_PARTIALS), chunk);
         assert_eq!(dirty.units.len(), 2);
         assert_eq!(dirty.partial[0].len(), 1);
         assert_eq!(dirty.marks.len(), 1);
-        assert_eq!(&dirty.marks[0], &(3, Datum::Int(9)));
+        assert!(dirty.marks.contains(&(3, Datum::Int(9))));
         assert!(dirty.holds.is_empty() && hops.is_empty());
     }
 
@@ -2326,7 +2342,7 @@ mod tests {
             other => panic!("expected a hop, got {other:?}"),
         };
         let links: Vec<Tuple> = [1i64, 2, 3, 4, 9].into_iter().map(link).collect();
-        let (sql, params) = Dedup::hop_sql(&hop, &links);
+        let (sql, params) = Dedup::hop_sql(&hop, &links).unwrap();
         let (f, fp) = UnitChunk::Ints(vec![1, 2, 3, 4, 9]).filter(&hop.partner);
         assert_eq!(sql, hop.select.with_keys(&f));
         bound(&sql, &params);
@@ -2338,7 +2354,7 @@ mod tests {
             ..hop.clone()
         };
         let two: Vec<Tuple> = vec![Box::new([Datum::Int(1), Datum::Int(2)])];
-        let (sql2, params2) = Dedup::hop_sql(&hop2, &two);
+        let (sql2, params2) = Dedup::hop_sql(&hop2, &two).unwrap();
         assert!(sql2.ends_with("IN ((?,?))"), "{sql2}");
         assert_eq!(params2.len(), 2);
         bound(&sql2, &params2);
@@ -2352,7 +2368,7 @@ mod tests {
             Box::new([Datum::Bytes(b"abc".to_vec())]),
             Box::new([Datum::Bytes(b"ABC".to_vec())]),
         ];
-        let (sql3, params3) = Dedup::hop_sql(&hop3, &texts);
+        let (sql3, params3) = Dedup::hop_sql(&hop3, &texts).unwrap();
         assert_eq!(sql3.matches(" UNION ALL ").count(), 1, "{sql3}");
         assert!(
             sql3.contains("SELECT 0 AS `__lnk`") && sql3.contains("SELECT 1 AS `__lnk`"),

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::analyze::{parse_definition, Mode, ViewPlan};
-use crate::catalog::test_catalog::{table, wide_catalog};
-use crate::catalog::{TableInfo, TableRef};
+use crate::catalog::test_catalog::{table, typed, wide_catalog};
+use crate::catalog::{Column, Generated, TableInfo, TableRef};
 #[cfg(feature = "service")]
 use crate::mv::{layout_from, MvCol};
 
@@ -243,13 +243,166 @@ fn hidden_groups_and_unknown_shapes_have_no_proof() {
     for select in [
         "SELECT COUNT(*) AS n FROM orders GROUP BY status",
         "SELECT COUNT(*) AS n FROM orders GROUP BY id, note",
-        "SELECT id, status FROM orders",
+        // A plain single-table SELECT proves only a key it projects (R3): this one projects none.
+        "SELECT customer_id, status FROM orders",
         "SELECT id FROM orders UNION SELECT id FROM customers",
         "SELECT status, note FROM (SELECT DISTINCT status, note FROM orders) x",
     ] {
         let plan = analyzed(select);
         assert!(plan.unique_proof.is_empty(), "{select}: {:?}", proof(&plan));
     }
+}
+
+/// R3's neutral catalog: `alpha` is keyed by `id` and carries the whole NOT NULL UNIQUE `code`,
+/// `pairs` has a composite key, `beta` is a second table for the join refusals, `gen` carries a
+/// UNIQUE over a VIRTUAL and one over a STORED generated column, and `alpha_view` is a SQL view.
+fn key_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    let keyed = |t: (TableRef, Arc<TableInfo>), unique: Vec<Vec<usize>>| {
+        let mut info = (*t.1).clone();
+        info.unique_keys = unique;
+        (t.0, Arc::new(info))
+    };
+    let alpha = keyed(
+        table(
+            "alpha",
+            &[
+                ("id", "int"),
+                ("code", "varchar"),
+                ("grp", "int"),
+                ("note", "varchar"),
+            ],
+            &[0],
+        ),
+        vec![vec![1]],
+    );
+    let mut view = (*alpha.1).clone();
+    view.name = "alpha_view".into();
+    view.pk.clear();
+    view.unique_keys.clear();
+    view.is_view = true;
+    view.view_bases = vec![alpha.0.clone()];
+    let generated = |stored: bool| Generated {
+        expr: "base + 1".into(),
+        stored,
+        deps: Some(vec![1]),
+    };
+    let mut gen_cols = vec![
+        Column::simple("id", "int"),
+        Column::simple("base", "int"),
+        Column::simple("vk", "int"),
+        Column::simple("sk", "int"),
+    ];
+    gen_cols[2].generated = Some(generated(false));
+    gen_cols[3].generated = Some(generated(true));
+    [
+        alpha,
+        (("db".into(), "alpha_view".into()), Arc::new(view)),
+        table(
+            "pairs",
+            &[("a", "int"), ("b", "int"), ("note", "varchar")],
+            &[0, 1],
+        ),
+        table(
+            "beta",
+            &[("id", "int"), ("alpha_id", "int"), ("note", "varchar")],
+            &[0],
+        ),
+        keyed(typed("gen", gen_cols, &[0]), vec![vec![2], vec![3]]),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// The analyzer's plan and the direct block planner's plan of one R3 definition.
+fn key_plans_def(sql: &str) -> [ViewPlan; 2] {
+    let def = parse_definition(sql).unwrap();
+    let cat = key_catalog();
+    [
+        super::analyzer_plan(&def, "db", &cat).unwrap_or_else(|e| panic!("{sql}: {e:#}")),
+        crate::analyze::plan_block(&def, "db", &cat).unwrap_or_else(|e| panic!("{sql}: {e:#}")),
+    ]
+}
+
+fn key_plans(select: &str) -> [ViewPlan; 2] {
+    key_plans_def(&format!("CREATE VIEW v AS {select}"))
+}
+
+/// R3 (owner 2026-12-29): a plain SELECT over one base table proves every whole key of that table
+/// whose columns it projects as themselves — the primary key and each NOT NULL UNIQUE key alike,
+/// aliased, renamed by a view column list, behind a WHERE, or reached through `*` — as the output
+/// positions of those columns, in any order.
+#[test]
+fn single_table_keys_prove_their_projected_outputs() {
+    for (select, want) in [
+        ("SELECT id, code FROM alpha", vec![vec![0], vec![1]]),
+        ("SELECT code, note FROM alpha", vec![vec![0]]),
+        (
+            "SELECT note, code AS c, id AS i FROM alpha a",
+            vec![vec![1], vec![2]],
+        ),
+        (
+            "SELECT a.note, a.id FROM alpha a WHERE a.grp > 1",
+            vec![vec![1]],
+        ),
+        ("SELECT * FROM alpha", vec![vec![0], vec![1]]),
+        ("SELECT alpha.* FROM alpha", vec![vec![0], vec![1]]),
+        ("SELECT b, note, a FROM pairs", vec![vec![0, 2]]),
+        // A STORED generated column is an ordinary catalog column; its UNIQUE key counts.
+        ("SELECT id, sk FROM gen", vec![vec![0], vec![1]]),
+    ] {
+        for plan in key_plans(select) {
+            assert_eq!(proof(&plan), want, "{select}: {:?}", plan.mode);
+        }
+    }
+    for plan in key_plans_def("CREATE VIEW v (x, y) AS SELECT note, code FROM alpha") {
+        assert_eq!(proof(&plan), vec![vec![1]], "{:?}", plan.mode);
+    }
+    // A CTE the analyzer flattens into the same single-table block proves the same key.
+    let [flattened, _] = key_plans("WITH x AS (SELECT id, note FROM alpha) SELECT id, note FROM x");
+    assert_eq!(proof(&flattened), vec![vec![0]], "{:?}", flattened.mode);
+    // A Full plan carries it too: the statement still returns one row per source row.
+    for plan in key_plans("SELECT id, code, RAND() AS r FROM alpha") {
+        assert!(matches!(plan.mode, Mode::Full(_)), "{:?}", plan.mode);
+        assert_eq!(proof(&plan), vec![vec![0], vec![1]]);
+    }
+}
+
+/// R3's refusals: a key that is not projected whole and as itself, a VIRTUAL generated key, a
+/// join (R4 stays refused), a top-N, a window, a set operation (R5) and a SQL view prove nothing;
+/// a DISTINCT keeps only its whole output tuple (R2), never the narrower source key.
+#[test]
+fn single_table_key_needs_a_plain_select_and_the_whole_key() {
+    for select in [
+        "SELECT note, grp FROM alpha",
+        "SELECT id + 0 AS id, note FROM alpha",
+        "SELECT UPPER(code) AS code FROM alpha",
+        "SELECT a, note FROM pairs",
+        "SELECT vk FROM gen",
+        "SELECT a.id, b.note FROM alpha a JOIN beta b ON b.alpha_id = a.id",
+        "SELECT a.id, b.note FROM alpha a LEFT JOIN beta b ON b.alpha_id = a.id",
+        "SELECT a.id FROM alpha a, beta b",
+        "SELECT id, note FROM alpha ORDER BY id LIMIT 3",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS r FROM alpha",
+        "SELECT id, note FROM alpha_view",
+    ] {
+        for plan in key_plans(select) {
+            assert!(
+                plan.unique_proof.is_empty(),
+                "{select}: {:?} ({:?})",
+                proof(&plan),
+                plan.mode
+            );
+        }
+    }
+    let def = parse_definition(
+        "CREATE VIEW v AS SELECT id, code FROM alpha UNION ALL SELECT id, note FROM beta",
+    )
+    .unwrap();
+    let union = crate::analyze::plan(&def, "db", &key_catalog()).unwrap();
+    assert!(union.unique_proof.is_empty(), "{:?}", proof(&union));
+
+    let [distinct, _] = key_plans("SELECT DISTINCT code, note FROM alpha");
+    assert_eq!(proof(&distinct), vec![vec![0, 1]]);
 }
 
 #[cfg(feature = "service")]

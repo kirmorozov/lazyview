@@ -1,9 +1,11 @@
 //! Buffered, de-duplicated change sets per view (hot path: hash/bitmap inserts only).
 
+use std::borrow::Borrow;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::analyze::follow::{derive_cols, Derivation};
 use crate::analyze::{AliasPlan, CascadeRoute, ConstFilter, Mode, ViewPlan};
@@ -20,36 +22,183 @@ use mysql_async::binlog::row::BinlogRow;
 
 /// Hash set of non-integer keys (and row images): std HashSet with the foldhash hasher.
 pub type KeySet = HashSet<Key, foldhash::fast::RandomState>;
+/// Presence-column marks and holds. These are sets too: their plan-pinned values are distinct,
+/// and a set gives insertion, subtraction and merge without scanning the destination.
+pub type MarkSet = HashSet<(usize, Datum), foldhash::fast::RandomState>;
+/// Pending mapped-cascade names, keyed by `(route, parent key)` with the same hasher as `KeySet`.
+pub type NamePendingSet = HashSet<(usize, Key), foldhash::fast::RandomState>;
+
+/// The engine's deterministic memory estimates for one buffered key. These live beside the
+/// dirty-buffer accounting so `accumulate` never has to depend on the engine module.
+pub(crate) const INT_KEY_BYTES: usize = 16;
+pub(crate) const KEY_BYTES: usize = 96;
+
+/// A unit key owns its tuple, or shares the tuple kept by a hop-answer cache.
+///
+/// The ordinary owned arm is the hot path's existing representation. The shared arm lets a
+/// cached answer be handed to a `UnitSet` by cloning only an `Arc`, never the tuple payload.
+#[derive(Debug, Clone)]
+pub enum UnitKey {
+    Owned(Key),
+    Shared(Arc<[Datum]>),
+}
+
+impl UnitKey {
+    fn as_slice(&self) -> &[Datum] {
+        match self {
+            Self::Owned(key) => key,
+            Self::Shared(key) => key,
+        }
+    }
+
+    fn into_owned(self) -> Key {
+        match self {
+            Self::Owned(key) => key,
+            Self::Shared(key) => key.as_ref().to_vec().into_boxed_slice(),
+        }
+    }
+
+    /// The key as an `Arc`: a shared one as it is, an owned one moved in (no payload copy).
+    fn into_shared(self) -> Arc<[Datum]> {
+        match self {
+            Self::Owned(key) => Arc::from(key),
+            Self::Shared(key) => key,
+        }
+    }
+}
+
+/// The next chunk of at most `n` (≥ 1) non-integer keys of `keys` (`left` of them remain), or
+/// `None` when none is left. A chunk takes the next `n` keys whatever they hold, so the number of
+/// chunks — and of statements — a set makes is decided by its size alone, never by the order
+/// its owned and shared keys come out of the hash set (which differs from one set to the next:
+/// a chunk that ended at each change of representation made that count random). A chunk of
+/// owned keys stays [`UnitChunk::Keys`]; one that holds a key shared with the hop answers is
+/// [`UnitChunk::SharedKeys`], and each owned key of that chunk moves into an `Arc` of its own.
+/// Cost: O(n) for the chunk, one Vec of at most `n` keys (two for a chunk that holds both).
+fn key_chunk(keys: &mut impl Iterator<Item = UnitKey>, n: usize, left: usize) -> Option<UnitChunk> {
+    let cap = n.min(left);
+    let mut owned: Vec<Key> = Vec::with_capacity(cap);
+    let mut shared: Option<Vec<Arc<[Datum]>>> = None;
+    for key in keys.take(n) {
+        if let Some(s) = shared.as_mut() {
+            s.push(key.into_shared());
+            continue;
+        }
+        match key {
+            UnitKey::Owned(k) => owned.push(k),
+            UnitKey::Shared(k) => {
+                let mut s = Vec::with_capacity(cap);
+                s.extend(owned.drain(..).map(Arc::<[Datum]>::from));
+                s.push(k);
+                shared = Some(s);
+            }
+        }
+    }
+    match shared {
+        Some(s) => Some(UnitChunk::SharedKeys(s)),
+        None if owned.is_empty() => None,
+        None => Some(UnitChunk::Keys(owned)),
+    }
+}
+
+impl PartialEq for UnitKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for UnitKey {}
+
+impl Hash for UnitKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Borrow<[Datum]> for UnitKey {
+    fn borrow(&self) -> &[Datum] {
+        self.as_slice()
+    }
+}
 
 /// Unit keys. Single-column integer keys live in an `IntSet` (src/intset.rs), everything else
-/// in a `KeySet`.
+/// in a set of owned or shared tuple keys.
 #[derive(Default, Debug, Clone)]
 pub struct UnitSet {
     pub ints: IntSet,
-    pub keys: KeySet,
+    pub keys: HashSet<UnitKey, foldhash::fast::RandomState>,
 }
 
 impl UnitSet {
+    /// Inserts a key and also returns the byte estimate charged for a new entry. The counted form
+    /// is used by `ViewDirty`, whose running key/byte/pending totals are updated at this one site.
+    pub(crate) fn insert_counted(&mut self, key: Key) -> (bool, usize) {
+        if let [Datum::Int(i)] = &*key {
+            (self.ints.insert(intset::from_i64(*i)), INT_KEY_BYTES)
+        } else {
+            (self.keys.insert(UnitKey::Owned(key)), KEY_BYTES)
+        }
+    }
+
+    /// Adds a dedup id, moving a tuple into this set when it is not shared already.
+    pub(crate) fn insert_id(&mut self, id: crate::dedup::Key) -> bool {
+        match id {
+            crate::dedup::Key::Int(v) => self.ints.insert(v),
+            crate::dedup::Key::Tuple(key) => self.insert(key),
+        }
+    }
+
+    /// Adds a tuple shared with a hop-answer cache without cloning its payload.
+    pub(crate) fn insert_shared(&mut self, key: Arc<[Datum]>) -> bool {
+        self.insert_key_counted(UnitKey::Shared(key)).0
+    }
+
+    /// [`Self::insert_counted`] for a key that is owned or shared already: it keeps its
+    /// representation (a shared tuple is not copied), and a one-column integer goes to `ints`.
+    pub(crate) fn insert_key_counted(&mut self, key: UnitKey) -> (bool, usize) {
+        if let [Datum::Int(i)] = key.as_slice() {
+            (self.ints.insert(intset::from_i64(*i)), INT_KEY_BYTES)
+        } else {
+            (self.keys.insert(key), KEY_BYTES)
+        }
+    }
+
     /// `false`: the key was in the set already.
     pub fn insert(&mut self, key: Key) -> bool {
-        if let [Datum::Int(i)] = &*key {
-            self.ints.insert(intset::from_i64(*i))
-        } else {
-            self.keys.insert(key)
-        }
+        self.insert_counted(key).0
+    }
+
+    pub(crate) fn insert_int_counted(&mut self, i: i64) -> (bool, usize) {
+        (self.ints.insert(intset::from_i64(i)), INT_KEY_BYTES)
     }
 
     /// `false`: the id was in the set already.
     pub fn insert_int(&mut self, i: i64) -> bool {
-        self.ints.insert(intset::from_i64(i))
+        self.insert_int_counted(i).0
+    }
+
+    pub(crate) fn insert_datum_counted(&mut self, d: Datum) -> (bool, usize) {
+        match d {
+            Datum::Int(i) => self.insert_int_counted(i),
+            d => (self.keys.insert(UnitKey::Owned(Key::from([d]))), KEY_BYTES),
+        }
     }
 
     /// A one-column key; an integer never builds a `Key` (no per-event allocation).
     pub fn insert_datum(&mut self, d: Datum) -> bool {
-        match d {
-            Datum::Int(i) => self.insert_int(i),
-            d => self.keys.insert(Key::from([d])),
+        self.insert_datum_counted(d).0
+    }
+
+    pub(crate) fn remove_counted(&mut self, key: &[Datum]) -> (bool, usize) {
+        if let [Datum::Int(i)] = key {
+            (self.ints.remove(intset::from_i64(*i)), INT_KEY_BYTES)
+        } else {
+            (self.keys.remove(key), KEY_BYTES)
         }
+    }
+
+    pub(crate) fn remove_int_counted(&mut self, i: i64) -> (bool, usize) {
+        (self.ints.remove(intset::from_i64(i)), INT_KEY_BYTES)
     }
 
     pub fn len(&self) -> usize {
@@ -60,16 +209,29 @@ impl UnitSet {
         self.ints.is_empty() && self.keys.is_empty()
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.ints.len() as usize * INT_KEY_BYTES + self.keys.len() * KEY_BYTES
+    }
+
     pub fn extend(&mut self, other: UnitSet) {
         self.ints.union_with(other.ints);
         self.keys.extend(other.keys);
+    }
+
+    /// Extends and returns the exact changes in the running key and byte totals. The union itself
+    /// is the bulk operation; the accounting after it is constant time.
+    pub(crate) fn extend_counted(&mut self, other: UnitSet) -> (usize, usize) {
+        let before = (self.len(), self.bytes());
+        self.extend(other);
+        let after = (self.len(), self.bytes());
+        (after.0 - before.0, after.1 - before.1)
     }
 
     /// [`Self::extend`] from a set that stays where it is: a key is copied only if it is new here.
     pub fn extend_from(&mut self, other: &UnitSet) {
         self.ints.union_from(&other.ints);
         for k in &other.keys {
-            if !self.keys.contains(k) {
+            if !self.keys.contains(k.as_slice()) {
                 self.keys.insert(k.clone());
             }
         }
@@ -82,8 +244,14 @@ impl UnitSet {
         }
     }
 
-    /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys.
+    /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys
+    /// (`⌈ints / n⌉ + ⌈keys / n⌉` chunks, see [`key_chunk`]), all of them at once, keeping the set.
+    /// Cost (guard R3): O(K) work for K keys and every chunk alive at once — one more copy of the
+    /// keys (a shared tuple key only an `Arc` clone). It is for a caller that still needs the set
+    /// afterwards (the refresh write loop of src/engine/refresh.rs returns its units); a reader
+    /// that is done with the set streams it with [`Self::into_chunks`], one chunk at a time.
     pub fn chunks(&self, n: usize) -> Vec<UnitChunk> {
+        let n = n.max(1);
         let mut out = Vec::new();
         let ints = self.ints.to_sorted_vec();
         let mut cur = Vec::with_capacity(n.min(ints.len()));
@@ -96,11 +264,97 @@ impl UnitSet {
         if !cur.is_empty() {
             out.push(UnitChunk::Ints(cur));
         }
-        let keys: Vec<Key> = self.keys.iter().cloned().collect();
-        for c in keys.chunks(n) {
-            out.push(UnitChunk::Keys(c.to_vec()));
+        // (An owned key is cloned, a shared one gives an `Arc` clone.)
+        let mut left = self.keys.len();
+        let mut keys = self.keys.iter().cloned();
+        while let Some(c) = key_chunk(&mut keys, n, left) {
+            left -= c.len();
+            out.push(c);
         }
+        #[cfg(test)]
+        chunk_work::built(out.len() as u64);
         out
+    }
+
+    /// The keys of [`Self::chunks`] in as many chunks of at most `n` keys — integer chunks first,
+    /// then the other keys by count — built one at a time, each when the next is asked for, from
+    /// the set's own consuming iterators. A lookup needs its keys in no order, so the integer keys
+    /// come in the integer set's own order (hash order by default, ascending under the `roaring`
+    /// feature) and each integer chunk is sorted within itself ([`UnitChunk::Ints`] is ascending:
+    /// its filter folds runs of consecutive keys into `BETWEEN` ranges).
+    /// Cost (guard R3): ONE chunk alive at a time, whatever the set's size: no Vec of chunks, no
+    /// whole-set sort or sorted cache, and no key copied outside the chunk being built (each key
+    /// moves into its chunk). O(n log n) per integer chunk (the sort, bounded by the chunk) and
+    /// O(n) per other chunk ([`key_chunk`]); starting the stream walks no key (see
+    /// [`intset::IntoIter`] for the integer set's memory). A reader that needs ascending integer
+    /// keys across chunks uses [`ChunkCursor`] instead.
+    /// The chunked lookups read their keys this way: `lineage_lookup` and `name_lookups` (through
+    /// `name_lookup_chunks`), src/engine/read.rs.
+    pub fn into_chunks(self, n: usize) -> UnitChunks {
+        UnitChunks {
+            ints_left: self.ints.len() as usize,
+            ints: self.ints.into_iter(),
+            keys_left: self.keys.len(),
+            keys: self.keys.into_iter(),
+            n: n.max(1),
+        }
+    }
+}
+
+/// The chunks of a set, each built when it is asked for ([`UnitSet::into_chunks`]).
+pub struct UnitChunks {
+    ints: intset::IntoIter,
+    ints_left: usize,
+    keys: std::collections::hash_set::IntoIter<UnitKey>,
+    keys_left: usize,
+    n: usize,
+}
+
+impl Iterator for UnitChunks {
+    type Item = UnitChunk;
+
+    /// The next chunk of at most `n` keys; integer and other keys are never mixed.
+    fn next(&mut self) -> Option<UnitChunk> {
+        if self.ints_left > 0 {
+            let mut v: Vec<i64> = Vec::with_capacity(self.n.min(self.ints_left));
+            v.extend(self.ints.by_ref().take(self.n).map(intset::to_i64));
+            v.sort_unstable();
+            self.ints_left -= v.len();
+            #[cfg(test)]
+            chunk_work::built(1);
+            return Some(UnitChunk::Ints(v));
+        }
+        let c = key_chunk(&mut self.keys, self.n, self.keys_left)?;
+        self.keys_left -= c.len();
+        #[cfg(test)]
+        chunk_work::built(1);
+        Some(c)
+    }
+}
+
+/// Test-only count of the unit chunks built on this thread, by [`UnitSet::chunks`], [`UnitChunks`]
+/// and [`ChunkCursor::next_chunk`]: a reader that has read `r` chunks when `built()` is `b` holds
+/// `b - r` of them alive, so the counted tests check that bound at every read, without timing.
+#[cfg(test)]
+pub(crate) mod chunk_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn built(n: u64) {
+        BUILT.with(|v| v.set(v.get() + n));
+    }
+
+    /// The chunks built since the last call.
+    pub(crate) fn take() -> u64 {
+        BUILT.with(|v| v.replace(0))
+    }
+
+    /// The chunks built since the last [`take`].
+    pub(crate) fn get() -> u64 {
+        BUILT.with(Cell::get)
     }
 }
 
@@ -109,7 +363,7 @@ impl From<crate::dedup::IdSet> for UnitSet {
     fn from(s: crate::dedup::IdSet) -> UnitSet {
         UnitSet {
             ints: s.ints,
-            keys: s.keys,
+            keys: s.keys.into_iter().map(UnitKey::Owned).collect(),
         }
     }
 }
@@ -118,7 +372,7 @@ impl From<UnitSet> for crate::dedup::IdSet {
     fn from(u: UnitSet) -> crate::dedup::IdSet {
         crate::dedup::IdSet {
             ints: u.ints,
-            keys: u.keys,
+            keys: u.keys.into_iter().map(UnitKey::into_owned).collect(),
         }
     }
 }
@@ -128,7 +382,7 @@ impl From<UnitSet> for crate::dedup::IdSet {
 /// sorted integer keys first, then the other keys.
 pub struct ChunkCursor {
     ints: IntSet,
-    keys: std::iter::Peekable<std::collections::hash_set::IntoIter<Key>>,
+    keys: std::collections::hash_set::IntoIter<UnitKey>,
     left: usize,
 }
 
@@ -137,7 +391,7 @@ impl ChunkCursor {
         let left = units.len();
         ChunkCursor {
             ints: units.ints,
-            keys: units.keys.into_iter().peekable(),
+            keys: units.keys.into_iter(),
             left,
         }
     }
@@ -158,14 +412,15 @@ impl ChunkCursor {
                 .map(intset::to_i64)
                 .collect();
             self.left -= v.len();
+            #[cfg(test)]
+            chunk_work::built(1);
             return Some(UnitChunk::Ints(v));
         }
-        if self.keys.peek().is_some() {
-            let v: Vec<Key> = self.keys.by_ref().take(n).collect();
-            self.left -= v.len();
-            return Some(UnitChunk::Keys(v));
-        }
-        None
+        let c = key_chunk(&mut self.keys, n, self.left)?;
+        self.left -= c.len();
+        #[cfg(test)]
+        chunk_work::built(1);
+        Some(c)
     }
 
     /// Everything not handed out yet, back as a set (carry-over of an interrupted run).
@@ -182,10 +437,15 @@ pub enum UnitChunk {
     /// Sorted ascending.
     Ints(Vec<i64>),
     Keys(Vec<Key>),
+    SharedKeys(Vec<Arc<[Datum]>>),
     /// Keys of some unit positions only (ascending): the chunk is every unit matching one.
     /// The positions are shared by all chunks of one partial set; the inner keys are non-partial,
     /// so a chunk moves on the stack instead of cloning the positions or boxing the inner chunk.
     Partial(Arc<Vec<usize>>, UnitChunkKeys),
+    /// A UNION ALL branch scope. `None` means every row of that branch; `Some` scopes the inner
+    /// unit chunk as well. The predicate is rendered as a literal branch number, so it needs no
+    /// parameter and works unchanged on MySQL and PostgreSQL targets.
+    Branch(usize, Option<Box<UnitChunk>>),
 }
 
 /// The keys of a non-partial chunk. Keeping this enum non-recursive is what lets a partial chunk
@@ -195,6 +455,7 @@ pub enum UnitChunkKeys {
     /// Sorted ascending.
     Ints(Vec<i64>),
     Keys(Vec<Key>),
+    SharedKeys(Vec<Arc<[Datum]>>),
 }
 
 /// A borrowed view of either non-partial representation, for the shared filter and carry-over
@@ -203,6 +464,7 @@ pub enum UnitChunkKeys {
 pub(crate) enum UnitChunkKeysRef<'a> {
     Ints(&'a [i64]),
     Keys(&'a [Key]),
+    SharedKeys(&'a [Arc<[Datum]>]),
 }
 
 impl From<UnitChunkKeys> for UnitChunk {
@@ -210,6 +472,7 @@ impl From<UnitChunkKeys> for UnitChunk {
         match c {
             UnitChunkKeys::Ints(v) => UnitChunk::Ints(v),
             UnitChunkKeys::Keys(v) => UnitChunk::Keys(v),
+            UnitChunkKeys::SharedKeys(v) => UnitChunk::SharedKeys(v),
         }
     }
 }
@@ -219,8 +482,12 @@ impl From<UnitChunk> for UnitChunkKeys {
         match c {
             UnitChunk::Ints(v) => UnitChunkKeys::Ints(v),
             UnitChunk::Keys(v) => UnitChunkKeys::Keys(v),
+            UnitChunk::SharedKeys(v) => UnitChunkKeys::SharedKeys(v),
             UnitChunk::Partial(..) => {
                 unreachable!("a partial chunk cannot be nested inside another partial chunk")
+            }
+            UnitChunk::Branch(..) => {
+                unreachable!("a branch chunk cannot be converted to non-partial keys")
             }
         }
     }
@@ -239,6 +506,18 @@ pub enum UnitKind {
 }
 
 impl UnitChunk {
+    /// Scope a chunk to the branch of `plan`, if it is a branch plan. Already scoped chunks are
+    /// returned unchanged, which makes the source and target sides safe to share.
+    pub fn scoped(plan: &ViewPlan, chunk: Option<UnitChunk>) -> Option<UnitChunk> {
+        let Some(branch) = plan.branch else {
+            return chunk;
+        };
+        if matches!(chunk, Some(UnitChunk::Branch(..))) {
+            return chunk;
+        }
+        Some(UnitChunk::Branch(branch, chunk.map(Box::new)))
+    }
+
     /// Builds a partial chunk, sharing no mutable state: `at` is owned by one `Arc` here, and the
     /// inner keys move without a box. The supervisor uses the variant directly with an existing
     /// `Arc` so its per-chunk path does not even allocate that `Arc`.
@@ -246,19 +525,26 @@ impl UnitChunk {
         UnitChunk::Partial(Arc::new(at), chunk.into())
     }
 
-    /// The non-partial keys, borrowed without cloning. Partial chunks are handled by their callers
-    /// before this view is requested.
+    /// The non-partial keys, borrowed without cloning. Partial and branch chunks are handled by
+    /// their callers before this view is requested.
     pub(crate) fn keys_ref(&self) -> UnitChunkKeysRef<'_> {
         match self {
             UnitChunk::Ints(v) => UnitChunkKeysRef::Ints(v),
             UnitChunk::Keys(v) => UnitChunkKeysRef::Keys(v),
+            UnitChunk::SharedKeys(v) => UnitChunkKeysRef::SharedKeys(v),
             UnitChunk::Partial(..) => unreachable!("partial keys are rendered above"),
+            UnitChunk::Branch(..) => unreachable!("branch keys are rendered above"),
         }
     }
 
     /// Adds the chunk's keys to `set` (carry-over of a failed chunk).
     pub fn insert_into(&self, set: &mut UnitSet) {
         match self {
+            UnitChunk::Branch(_, inner) => {
+                if let Some(inner) = inner {
+                    inner.insert_into(set);
+                }
+            }
             UnitChunk::Partial(_, c) => c.insert_into(set),
             _ => self.keys_ref().insert_into(set),
         }
@@ -266,13 +552,31 @@ impl UnitChunk {
 
     pub fn len(&self) -> usize {
         match self {
-            UnitChunk::Partial(_, c) => c.len(),
+            UnitChunk::Partial(_, c) => c.keys_ref().len(),
+            UnitChunk::Branch(_, None) => 1,
+            UnitChunk::Branch(_, Some(c)) => c.len(),
             _ => self.keys_ref().len(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        !matches!(self, UnitChunk::Branch(_, None)) && self.len() == 0
+    }
+
+    /// Whole-unit keys, or `None` for a partial or branch-all chunk.
+    pub fn whole_keys(&self) -> Option<Vec<Key>> {
+        match self {
+            UnitChunk::Ints(v) => Some(v.iter().map(|&i| Key::from([Datum::Int(i)])).collect()),
+            UnitChunk::Keys(k) => Some(k.to_vec()),
+            // The caller owns its result; this is one bounded chunk, not a whole-set conversion.
+            UnitChunk::SharedKeys(k) => Some(
+                k.iter()
+                    .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                    .collect(),
+            ),
+            UnitChunk::Partial(..) | UnitChunk::Branch(_, None) => None,
+            UnitChunk::Branch(_, Some(inner)) => inner.whole_keys(),
+        }
     }
 
     /// Predicate over `exprs` matching exactly the chunk's keys, plus its parameters.
@@ -282,20 +586,83 @@ impl UnitChunk {
 
     /// [`Self::filter`] with the unit column kinds. A partial chunk first selects only its shared
     /// positions, then renders the inner keys with the same implementation as a whole chunk.
+    ///
+    /// Cost (guard R3): one `match` over [`Self::filter_in`] in the MySQL family, which is every
+    /// production call of the key filter on this tree; its callers, their frequency and bounds
+    /// are listed there.
     pub fn filter_typed(
         &self,
         exprs: &[String],
         kinds: &[UnitKind],
     ) -> (String, Vec<mysql_async::Value>) {
+        match self.filter_in(crate::dialect::Family::Mysql, exprs, kinds, 1) {
+            Ok(filter) => filter,
+            Err(_) => unreachable!("the MySQL family spells every key filter"),
+        }
+    }
+
+    /// [`Self::filter_typed`] in `family`'s SQL. The shape of the filter (ranges, `IN` lists, the
+    /// NULL parts) is the same on every family; its leaves are the family's: the parameter of a key
+    /// part ([`crate::dialect::param::write_key`], numbered from `first` where the family numbers
+    /// them), the NULL-safe equality ([`crate::dialect::param::null_safe_eq`]) and the TIMESTAMP
+    /// window ([`crate::dialect::param::local_time_window`]). `Err`: a key the family has no
+    /// certain way to match, named. Writes text only: no tokenizing, parsing or tree walk.
+    ///
+    /// Cost (guard R3). C = the unit (or row-key) columns of the layout, fixed at plan time;
+    /// P = the chunk's keys. One call is O(C + P*C): C expressions parenthesized, then O(1) per
+    /// key part (`write_key`, `null_safe_eq`, `local_time_window` are one `match` each). It
+    /// allocates the parenthesized expressions, the two partition lists, the filter `String`
+    /// (its `IN` list and each NULL-safe leaf sized once, exactly on the MySQL family) and the
+    /// bind `Vec`; a partial chunk also its positions' expressions and kinds (O(positions)); a
+    /// UNION ALL branch chunk (`UnitChunk::Branch`) one more `String`, its inner filter (or
+    /// `TRUE`) wrapped in the literal branch scope, with no parameter.
+    /// Two callers pass the plan's own family (`mv::chunk_units_sql`, `Dedup::hop_sql`, clean AST
+    /// B2); every plan the engine runs is a MySQL-family plan on this tree (a PostgreSQL source
+    /// refuses a build until E3), so the work below is the MySQL family's. Every caller, by
+    /// frequency and the bound of P:
+    ///
+    /// * once per chunk, P <= `query_chunk.min(MAX_FILTER_PARAMS / C)`: `mv::read_source`
+    ///   (`src/mv.rs:2282`, from the refresh, sweep, supervisor and source-session chunk reads),
+    ///   `mv::chunk_units_sql` (`src/mv.rs:2511`), `mv::read_old` through
+    ///   `target::unit_filter` (`src/mv.rs:3155`), and `target::mysql::read_materialized`
+    ///   (`src/target/mysql.rs:701`, the name and lineage lookups' chunks, `name_chunk_per`);
+    /// * once per DELETE statement, P <= `MAX_PARAMS / C` (`mv::delete_keys`, `src/mv.rs:1484`)
+    ///   or `MAX_PARAMS / C / 4` (`mv::delete_vanished_keys`, `src/mv.rs:1586`), both also cut
+    ///   at `batch_bytes`, through `target::unit_filter` (`src/target/mysql.rs:79`);
+    /// * per item, P = 1: once per delete step of `mv::delete_rows_exact` (`src/mv.rs:1631`,
+    ///   steps <= the chunk's surplus row values), once per moved row of `mv::move_rows_exact`
+    ///   (`src/mv.rs:3685`, keyless) and of `mv::move_rows` (`src/mv.rs:3839`, keyed, through
+    ///   `target::unit_filter`). Each renders one key: O(C), with a filter `String` of O(C)
+    ///   bytes and C bind values (three for a local-time TIMESTAMP part), on the statement the
+    ///   step or row already sends.
+    ///
+    /// Measured against main 55890ac5's renderer (verbatim in the tests) for each of these
+    /// shapes, at P = 1, 40, 1000 (the default `query_chunk`) and the parameter bound (60000
+    /// keys of one column, 20000 of three): the same text and parameters, no more allocations
+    /// and no more bytes (`key_filter_allocates_no_more_than_before`).
+    pub(crate) fn filter_in(
+        &self,
+        family: crate::dialect::Family,
+        exprs: &[String],
+        kinds: &[UnitKind],
+        first: usize,
+    ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
+        if let UnitChunk::Branch(branch, inner) = self {
+            let (filter, params) = match inner {
+                Some(inner) => inner.filter_in(family, exprs, kinds, first)?,
+                None => ("TRUE".to_string(), Vec::new()),
+            };
+            return Ok((format!("({filter}) AND (_lv_branch = {branch})"), params));
+        }
         if let UnitChunk::Partial(at, c) = self {
             let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
             let kinds: Vec<UnitKind> = at
                 .iter()
                 .map(|&u| kinds.get(u).copied().unwrap_or_default())
                 .collect();
-            return c.filter_typed(&exprs, &kinds);
+            return c.keys_ref().filter_in(family, &exprs, &kinds, first);
         }
-        self.keys_ref().filter_typed(exprs, kinds)
+        self.keys_ref().filter_in(family, exprs, kinds, first)
     }
 }
 
@@ -304,23 +671,12 @@ impl UnitChunkKeys {
         match self {
             UnitChunkKeys::Ints(v) => UnitChunkKeysRef::Ints(v),
             UnitChunkKeys::Keys(v) => UnitChunkKeysRef::Keys(v),
+            UnitChunkKeys::SharedKeys(v) => UnitChunkKeysRef::SharedKeys(v),
         }
     }
 
     pub fn insert_into(&self, set: &mut UnitSet) {
         self.keys_ref().insert_into(set);
-    }
-
-    pub fn len(&self) -> usize {
-        self.keys_ref().len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn filter(&self, exprs: &[String]) -> (String, Vec<mysql_async::Value>) {
-        self.filter_typed(exprs, &[])
     }
 
     pub fn filter_typed(
@@ -346,6 +702,11 @@ impl UnitChunkKeysRef<'_> {
                     set.insert(k.clone());
                 }
             }
+            UnitChunkKeysRef::SharedKeys(v) => {
+                for k in v {
+                    set.insert_shared(Arc::clone(k));
+                }
+            }
         }
     }
 
@@ -353,6 +714,19 @@ impl UnitChunkKeysRef<'_> {
         match self {
             UnitChunkKeysRef::Ints(v) => v.len(),
             UnitChunkKeysRef::Keys(v) => v.len(),
+            UnitChunkKeysRef::SharedKeys(v) => v.len(),
+        }
+    }
+
+    /// [`Self::filter_in`] in the MySQL family's SQL.
+    fn filter_typed(
+        self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
+        match self.filter_in(crate::dialect::Family::Mysql, exprs, kinds, 1) {
+            Ok(filter) => filter,
+            Err(_) => unreachable!("the MySQL family spells every key filter"),
         }
     }
 
@@ -369,23 +743,201 @@ impl UnitChunkKeysRef<'_> {
     /// * [`UnitKind::Json`]: the keys are JSON texts, bound as `CAST(? AS JSON)`. MySQL groups
     ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
     ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
-    ///   MariaDB JSON is LONGTEXT and never of this kind.
-    fn filter_typed(
+    ///   MariaDB JSON is LONGTEXT and never of this kind. A composite key with a JSON part is
+    ///   matched key by key (`(g) <=> ? AND (doc) <=> CAST(? AS JSON)`), never in the row IN:
+    ///   MySQL compares JSON by representation in a row IN list of two or more tuples.
+    ///
+    /// Written in `family`'s SQL, parameters numbered from `first` (see [`UnitChunk::filter_in`]).
+    ///
+    /// Cost (guard R3): O(C + P*C) per call and the allocations listed at
+    /// [`UnitChunk::filter_in`]. Its callers are that function's (every call on this tree) and
+    /// [`Self::filter_typed`], which only `UnitChunkKeys::filter` / `filter_typed` reach, and no
+    /// code calls those on this tree.
+    fn filter_in(
+        self,
+        family: crate::dialect::Family,
+        exprs: &[String],
+        kinds: &[UnitKind],
+        first: usize,
+    ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
+        let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
+        match self {
+            UnitChunkKeysRef::Ints(v) => {
+                let e = &exprs[0];
+                let mut singles = Vec::new();
+                let mut parts = Vec::new();
+                let mut i = 0;
+                while i < v.len() {
+                    let mut j = i;
+                    while j + 1 < v.len() && v[j + 1] == v[j] + 1 {
+                        j += 1;
+                    }
+                    if j - i >= 3 {
+                        parts.push(format!("{e} BETWEEN {} AND {}", v[i], v[j]));
+                    } else {
+                        singles.extend(v[i..=j].iter().map(|x| x.to_string()));
+                    }
+                    i = j + 1;
+                }
+                if !singles.is_empty() {
+                    parts.push(format!("{e} IN ({})", singles.join(",")));
+                }
+                Ok((or_join(parts), Vec::new()))
+            }
+            UnitChunkKeysRef::Keys(keys) => filter_key_slices_in(
+                keys.iter().map(|k| k.as_ref()),
+                family,
+                &exprs,
+                kinds,
+                first,
+            ),
+            UnitChunkKeysRef::SharedKeys(keys) => filter_key_slices_in(
+                keys.iter().map(|k| k.as_ref()),
+                family,
+                &exprs,
+                kinds,
+                first,
+            ),
+        }
+    }
+}
+
+/// Render either representation of a multi-column key with the same family-aware filter.
+fn filter_key_slices_in<'a>(
+    keys: impl Iterator<Item = &'a [Datum]>,
+    family: crate::dialect::Family,
+    exprs: &[String],
+    kinds: &[UnitKind],
+    first: usize,
+) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
+    use crate::dialect::param::{key_len, local_time_window, null_safe_eq, write_key};
+    let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
+    let json = |i: usize| kind(i) == UnitKind::Json;
+    let local = |i: usize, d: &Datum| {
+        kind(i) == UnitKind::Timestamp && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+    };
+    // The parameter of a key part of unit `i`, and the number of the next one.
+    let mut next = first;
+    let param = |out: &mut String, i: usize, next: &mut usize| {
+        write_key(family, json(i), *next, out);
+        *next += 1;
+    };
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    let tupled = exprs.len() != 1;
+    // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
+    // of two or more TIME(fsp > 0) parameters matches nothing. So does a composite key with a
+    // JSON part: MySQL compares JSON by value in `(doc) <=> CAST(? AS JSON)` and in a one-column
+    // `IN`, but by representation in a row-constructor `IN` of two or more tuples, which misses
+    // the rows of a JSON-equal group spelled otherwise (`{"a": 1.0}` for the key `{"a": 1}`).
+    let (null_safe, plain): (Vec<&[Datum]>, Vec<&[Datum]>) = keys.partition(|k| {
+        k.iter().enumerate().any(|(i, d)| {
+            matches!(d, Datum::Null | Datum::Time(..)) || local(i, d) || (tupled && json(i))
+        })
+    });
+    if !plain.is_empty() {
+        let lhs = if exprs.len() == 1 {
+            exprs[0].clone()
+        } else {
+            format!("({})", exprs.join(", "))
+        };
+        // `?` / `(?,?)` per key, comma-separated, in one buffer sized once: exactly
+        // on the MySQL family, by the widest parameter number where they are numbered.
+        let widest = first + plain.len() * exprs.len();
+        let tuple = (0..exprs.len())
+            .map(|i| key_len(family, json(i), widest))
+            .sum::<usize>()
+            + exprs.len().saturating_sub(1)
+            + 2 * usize::from(tupled);
+        let mut items = String::with_capacity(plain.len() * (tuple + 1) - 1);
+        for j in 0..plain.len() {
+            if j > 0 {
+                items.push(',');
+            }
+            if tupled {
+                items.push('(');
+            }
+            for i in 0..exprs.len() {
+                if i > 0 {
+                    items.push(',');
+                }
+                param(&mut items, i, &mut next);
+            }
+            if tupled {
+                items.push(')');
+            }
+        }
+        parts.push(format!("{lhs} IN ({items})"));
+        for k in &plain {
+            params.extend(k.iter().map(Datum::to_value));
+        }
+    }
+    for k in null_safe {
+        let mut conj = Vec::with_capacity(exprs.len());
+        for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
+            if matches!(d, Datum::Null) {
+                // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
+                // that prepared comparison on a NULLable UNIQUE index as a one-row
+                // lookup and miss the other NULL rows.
+                conj.push(format!("{e} IS NULL"));
+            } else if local(i, d) {
+                // The MySQL family's form: the window is refused on any other.
+                local_time_window(family)?;
+                conj.push(format!(
+                    "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
+                     AND CAST({e} AS DATETIME(6)) = ?"
+                ));
+                next += 3;
+                params.extend([d.to_value(), d.to_value(), d.to_value()]);
+            } else {
+                let eq = null_safe_eq(family);
+                let len = e.len() + eq.len() + key_len(family, json(i), next);
+                let mut c = String::with_capacity(len);
+                c.push_str(e);
+                c.push_str(eq);
+                param(&mut c, i, &mut next);
+                conj.push(c);
+                params.push(d.to_value());
+            }
+        }
+        parts.push(format!("({})", conj.join(" AND ")));
+    }
+    Ok((or_join(parts), params))
+}
+
+/// Main 55890ac5's key filter, verbatim: the reference of the test
+/// `key_filter_allocates_no_more_than_before`. `UnitChunk::filter_typed` (src/accumulate.rs:285-299
+/// of that commit) and the renderer it calls, `UnitChunkKeysRef::filter_typed` (:373-464), renamed
+/// `filter_typed_main`. The one other change: a partial chunk's inner keys are rendered by
+/// `c.keys_ref().filter_typed_main(..)`, where main called `UnitChunkKeys::filter_typed`, whose
+/// whole body is `self.keys_ref().filter_typed(..)`.
+#[cfg(test)]
+impl UnitChunk {
+    fn filter_typed_main(
+        &self,
+        exprs: &[String],
+        kinds: &[UnitKind],
+    ) -> (String, Vec<mysql_async::Value>) {
+        if let UnitChunk::Partial(at, c) = self {
+            let exprs: Vec<String> = at.iter().map(|&u| exprs[u].clone()).collect();
+            let kinds: Vec<UnitKind> = at
+                .iter()
+                .map(|&u| kinds.get(u).copied().unwrap_or_default())
+                .collect();
+            return c.keys_ref().filter_typed_main(&exprs, &kinds);
+        }
+        self.keys_ref().filter_typed_main(exprs, kinds)
+    }
+}
+
+#[cfg(test)]
+impl UnitChunkKeysRef<'_> {
+    fn filter_typed_main(
         self,
         exprs: &[String],
         kinds: &[UnitKind],
     ) -> (String, Vec<mysql_async::Value>) {
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
-        let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
-        let local = |i: usize, d: &Datum| {
-            kind(i) == UnitKind::Timestamp
-                && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
-        };
-        // Parameter placeholder for a key of unit `i`.
-        let param = |i: usize| match kind(i) {
-            UnitKind::Json => "CAST(? AS JSON)",
-            _ => "?",
-        };
         match self {
             UnitChunkKeysRef::Ints(v) => {
                 let e = &exprs[0];
@@ -410,58 +962,79 @@ impl UnitChunkKeysRef<'_> {
                 (or_join(parts), Vec::new())
             }
             UnitChunkKeysRef::Keys(keys) => {
-                let mut params = Vec::new();
-                let mut parts = Vec::new();
-                // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
-                // of two or more TIME(fsp > 0) parameters matches nothing.
-                let (null_safe, plain): (Vec<&Key>, Vec<&Key>) = keys.iter().partition(|k| {
-                    k.iter()
-                        .enumerate()
-                        .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
-                });
-                if !plain.is_empty() {
-                    let holders: Vec<&str> = (0..exprs.len()).map(param).collect();
-                    let tuple = if exprs.len() == 1 {
-                        holders[0].to_string()
-                    } else {
-                        format!("({})", holders.join(","))
-                    };
-                    let lhs = if exprs.len() == 1 {
-                        exprs[0].clone()
-                    } else {
-                        format!("({})", exprs.join(", "))
-                    };
-                    let items: Vec<String> = plain.iter().map(|_| tuple.clone()).collect();
-                    parts.push(format!("{lhs} IN ({})", items.join(",")));
-                    for k in &plain {
-                        params.extend(k.iter().map(Datum::to_value));
-                    }
-                }
-                for k in null_safe {
-                    let mut conj = Vec::with_capacity(exprs.len());
-                    for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
-                        if matches!(d, Datum::Null) {
-                            // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
-                            // that prepared comparison on a NULLable UNIQUE index as a one-row
-                            // lookup and miss the other NULL rows.
-                            conj.push(format!("{e} IS NULL"));
-                        } else if local(i, d) {
-                            conj.push(format!(
-                                "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
-                                 AND CAST({e} AS DATETIME(6)) = ?"
-                            ));
-                            params.extend([d.to_value(), d.to_value(), d.to_value()]);
-                        } else {
-                            conj.push(format!("{e} <=> {}", param(i)));
-                            params.push(d.to_value());
-                        }
-                    }
-                    parts.push(format!("({})", conj.join(" AND ")));
-                }
-                (or_join(parts), params)
+                filter_key_slices_main(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
+            }
+            UnitChunkKeysRef::SharedKeys(keys) => {
+                filter_key_slices_main(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
             }
         }
     }
+}
+
+#[cfg(test)]
+fn filter_key_slices_main<'a>(
+    keys: impl Iterator<Item = &'a [Datum]>,
+    exprs: &[String],
+    kinds: &[UnitKind],
+) -> (String, Vec<mysql_async::Value>) {
+    let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
+    let local = |i: usize, d: &Datum| {
+        kind(i) == UnitKind::Timestamp && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+    };
+    // Parameter placeholder for a key of unit `i`.
+    let param = |i: usize| match kind(i) {
+        UnitKind::Json => "CAST(? AS JSON)",
+        _ => "?",
+    };
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
+    // of two or more TIME(fsp > 0) parameters matches nothing.
+    let (null_safe, plain): (Vec<&[Datum]>, Vec<&[Datum]>) = keys.partition(|k| {
+        k.iter()
+            .enumerate()
+            .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
+    });
+    if !plain.is_empty() {
+        let holders: Vec<&str> = (0..exprs.len()).map(param).collect();
+        let tuple = if exprs.len() == 1 {
+            holders[0].to_string()
+        } else {
+            format!("({})", holders.join(","))
+        };
+        let lhs = if exprs.len() == 1 {
+            exprs[0].clone()
+        } else {
+            format!("({})", exprs.join(", "))
+        };
+        let items: Vec<String> = plain.iter().map(|_| tuple.clone()).collect();
+        parts.push(format!("{lhs} IN ({})", items.join(",")));
+        for k in &plain {
+            params.extend(k.iter().map(Datum::to_value));
+        }
+    }
+    for k in null_safe {
+        let mut conj = Vec::with_capacity(exprs.len());
+        for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
+            if matches!(d, Datum::Null) {
+                // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
+                // that prepared comparison on a NULLable UNIQUE index as a one-row
+                // lookup and miss the other NULL rows.
+                conj.push(format!("{e} IS NULL"));
+            } else if local(i, d) {
+                conj.push(format!(
+                    "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
+                     AND CAST({e} AS DATETIME(6)) = ?"
+                ));
+                params.extend([d.to_value(), d.to_value(), d.to_value()]);
+            } else {
+                conj.push(format!("{e} <=> {}", param(i)));
+                params.push(d.to_value());
+            }
+        }
+        parts.push(format!("({})", conj.join(" AND ")));
+    }
+    (or_join(parts), params)
 }
 
 fn or_join(parts: Vec<String>) -> String {
@@ -469,6 +1042,64 @@ fn or_join(parts: Vec<String>) -> String {
         0 => "FALSE".to_string(),
         1 => parts.into_iter().next().unwrap(),
         _ => format!("({})", parts.join(" OR ")),
+    }
+}
+
+/// Running totals for one `ViewDirty` subtree. A branch's totals have a weak link to its parent's
+/// totals, so an insert or removal in a branch updates the root aggregate without walking either
+/// the branch or the root. The link is weak: the parent owns the branch, never the other way round.
+#[derive(Debug, Default)]
+pub(crate) struct DirtyTotals {
+    keys: AtomicUsize,
+    bytes: AtomicUsize,
+    pending: AtomicUsize,
+    parent: Mutex<Weak<DirtyTotals>>,
+}
+
+impl DirtyTotals {
+    fn parent(&self) -> Option<Arc<DirtyTotals>> {
+        self.parent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+    }
+
+    fn set_parent(&self, parent: Option<&Arc<DirtyTotals>>) {
+        *self.parent.lock().unwrap_or_else(|e| e.into_inner()) =
+            parent.map_or_else(Weak::new, Arc::downgrade);
+    }
+
+    fn values(&self) -> (usize, usize, usize) {
+        (
+            self.keys.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+            self.pending.load(Ordering::Relaxed),
+        )
+    }
+
+    fn store(&self, keys: usize, bytes: usize, pending: usize) {
+        self.keys.store(keys, Ordering::Relaxed);
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.pending.store(pending, Ordering::Relaxed);
+    }
+
+    fn adjust_one(value: &AtomicUsize, delta: isize) {
+        if delta >= 0 {
+            value.fetch_add(delta as usize, Ordering::Relaxed);
+        } else {
+            value.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+        }
+    }
+
+    /// Applies a signed delta to this subtree and, recursively, to its ancestors. Bulk
+    /// rebalancing uses `store` below and applies only the root delta to the ancestors.
+    fn adjust(&self, keys: isize, bytes: isize, pending: isize) {
+        Self::adjust_one(&self.keys, keys);
+        Self::adjust_one(&self.bytes, bytes);
+        Self::adjust_one(&self.pending, pending);
+        if let Some(parent) = self.parent() {
+            parent.adjust(keys, bytes, pending);
+        }
     }
 }
 
@@ -580,6 +1211,25 @@ impl RebuildReason {
     }
 }
 
+/// Test-only count of entries visited by the counted dirty-buffer mutation helpers. The full
+/// recounts used by debug assertions deliberately do not call this counter.
+#[cfg(test)]
+pub(crate) mod dirty_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VISITED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn visit(n: usize) {
+        VISITED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    pub(crate) fn take() -> u64 {
+        VISITED.with(|v| v.replace(0))
+    }
+}
+
 impl std::fmt::Display for RebuildReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
@@ -645,15 +1295,15 @@ pub struct ViewDirty {
     /// Pinned cascade children (see `CascadeRoute::pinned`) whose parent key changed, as
     /// (presence column, FK value): `marks` asks the materialized table for the units holding
     /// such rows (the parent's old key), `holds` the sources (a key update into a pinned value).
-    pub marks: Vec<(usize, Datum)>,
-    pub holds: Vec<(usize, Datum)>,
+    pub marks: MarkSet,
+    pub holds: MarkSet,
     /// Mapped cascade children that vanished in a gap window but the refresh can NAME from the
     /// materialized table (see `CascadeRoute::name_cols`), as (route, the parent's old key): the
     /// refresh reads `SELECT DISTINCT <units> ... WHERE <name_cols> IN (<old keys>)` (an index
     /// range on the row-key index) and marks those units — one chunked read per (view, route) per
     /// flush, not one per key — instead of the whole-view refresh `mark_all` would cost.
     /// Deduplicated per (route, key), so a flush pays at most one bounded read per route.
-    pub name_pending: Vec<(usize, Key)>,
+    pub name_pending: NamePendingSet,
     /// Gap-window parent changes whose vanished children the route could NOT name (no
     /// `name_cols`), so the whole-view refresh stood (`ViewDirty::mark_all_gap`). A plain fact the
     /// feed reports on the buffer, of the same kind as [`Self::cascade_budget_events`]: kept by
@@ -706,6 +1356,39 @@ pub struct ViewDirty {
     /// `crate::metrics::HeldGauge` in `publish_stats`, never counted in accumulate itself (the
     /// `gap_mark_all` pattern). Kept with `tally` by `take`; not carried by `merge`.
     pub cascade_budget_events: u64,
+    /// Per-branch dirty buffers of a UNION ALL view. Empty for an ordinary plan; a synthetic
+    /// UNION plan keeps one buffer per analyzer branch so a table event can feed only the branches
+    /// that read it.
+    pub branches: Vec<ViewDirty>,
+    /// Running totals for this subtree. Kept private: collection fields are mutated through the
+    /// counted helpers below (or rebalanced after a bulk refresh), and debug builds check the
+    /// totals against a full recount.
+    pub(crate) totals: Arc<DirtyTotals>,
+}
+
+fn for_each_bounded<T>(iter: impl Iterator<Item = T>, left: &mut usize, mut f: impl FnMut(T)) {
+    for value in iter {
+        if *left == 0 {
+            break;
+        }
+        f(value);
+        *left -= 1;
+    }
+}
+
+/// Removes only the claimed keys. Both sides are sets with the foldhash hasher, so this is
+/// O(claimed) lookups and never walks the destination's remaining entries.
+fn remove_claimed<T: Eq + std::hash::Hash>(
+    values: &mut HashSet<T, foldhash::fast::RandomState>,
+    claimed: &HashSet<T, foldhash::fast::RandomState>,
+) -> usize {
+    let mut removed = 0;
+    for value in claimed {
+        if values.remove(value) {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 impl ViewDirty {
@@ -715,6 +1398,21 @@ impl ViewDirty {
             images: vec![KeySet::default(); aliases],
             ..Default::default()
         }
+    }
+
+    /// A buffer for a plan, including one nested buffer per UNION ALL branch.
+    pub fn for_plan(plan: &ViewPlan) -> ViewDirty {
+        let mut out = ViewDirty::for_aliases(plan.aliases.len());
+        if let Some(branches) = &plan.branches {
+            out.branches = branches
+                .plans
+                .iter()
+                .map(|p| ViewDirty::for_aliases(p.aliases.len()))
+                .collect();
+        }
+        // All branches are empty at construction; this only links their running totals to the root.
+        out.rebalance();
+        out
     }
 
     /// Marks an incremental whole-view rebuild and records its cause.
@@ -752,26 +1450,740 @@ impl ViewDirty {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        !self.all
-            && !self.rebuild
-            && self.units.is_empty()
-            && self.images.iter().all(HashSet::is_empty)
-            && self.derive.iter().all(HashSet::is_empty)
-            && self.partial.iter().all(UnitSet::is_empty)
-            && self.marks.is_empty()
-            && self.holds.is_empty()
-            && self.name_pending.is_empty()
+    /// Clones at most `limit` keyed entries, leaving the rest of the source untouched. UNION lag
+    /// debt uses this at a refresh or retry boundary: the unrecorded keys stay in the source buffer
+    /// and are offered on a later round. The insertion helpers maintain the new buffer's totals and
+    /// supply the test-only work count; no full source collection is cloned or walked.
+    pub(crate) fn clone_keys_bounded(&self, limit: usize) -> ViewDirty {
+        let mut out = ViewDirty::for_aliases(self.images.len());
+        out.all = self.all;
+        out.rebuild = self.rebuild;
+        out.rebuild_reasons = self.rebuild_reasons;
+        let mut left = limit.max(1);
+        self.clone_keys_bounded_into(&mut out, &mut left);
+        out.rebalance();
+        out
     }
 
-    pub fn key_count(&self) -> usize {
-        self.units.len()
+    /// Builds an ordinary lag retry buffer from at most `limit` entries of its whole and partial
+    /// unit sets. The source sets stay untouched, and one shared bound covers both shapes, so a
+    /// retry never copies the target's whole pending debt. The insertion helpers maintain the new
+    /// buffer's totals and supply the test-only work count.
+    pub(crate) fn from_units_bounded(
+        units: &UnitSet,
+        partial: &[UnitSet],
+        aliases: usize,
+        limit: usize,
+    ) -> ViewDirty {
+        let mut out = ViewDirty::for_aliases(aliases);
+        let mut left = limit.max(1);
+        for_each_bounded(units.ints.iter(), &mut left, |v| {
+            out.insert_unit_int(crate::intset::to_i64(v));
+        });
+        for_each_bounded(units.keys.iter(), &mut left, |key| {
+            out.insert_unit_key(key.clone());
+        });
+        for (set, partial) in partial.iter().enumerate() {
+            for_each_bounded(partial.ints.iter(), &mut left, |v| {
+                out.insert_partial_int(set, crate::intset::to_i64(v));
+            });
+            for_each_bounded(partial.keys.iter(), &mut left, |key| {
+                out.insert_partial_key(set, key.clone());
+            });
+        }
+        out.rebalance();
+        out
+    }
+
+    /// Clones every keyed entry and flag: O(the entries of `self`), never of a buffer the copy is
+    /// later merged into. A lagging UNION target's share of one refresh's resolved branch set.
+    pub(crate) fn clone_keys(&self) -> ViewDirty {
+        self.clone_keys_bounded(usize::MAX)
+    }
+
+    fn clone_keys_bounded_into(&self, out: &mut ViewDirty, left: &mut usize) {
+        for_each_bounded(self.units.ints.iter(), left, |v| {
+            out.insert_unit_int(crate::intset::to_i64(v));
+        });
+        for_each_bounded(self.units.keys.iter(), left, |key| {
+            out.insert_unit_key(key.clone());
+        });
+        for (set, partial) in self.partial.iter().enumerate() {
+            for_each_bounded(partial.ints.iter(), left, |v| {
+                out.insert_partial_int(set, crate::intset::to_i64(v));
+            });
+            for_each_bounded(partial.keys.iter(), left, |key| {
+                out.insert_partial_key(set, key.clone());
+            });
+        }
+        for (alias, keys) in self.images.iter().enumerate() {
+            for_each_bounded(keys.iter(), left, |key| {
+                out.insert_image(alias, (*key).clone());
+            });
+        }
+        for (site, keys) in self.derive.iter().enumerate() {
+            for_each_bounded(keys.iter(), left, |key| {
+                out.insert_derive(site, (*key).clone());
+            });
+        }
+        for_each_bounded(self.marks.iter(), left, |mark| {
+            if out.marks.insert(mark.clone()) {
+                out.account_insert(KEY_BYTES, false);
+            }
+        });
+        for_each_bounded(self.holds.iter(), left, |hold| {
+            if out.holds.insert(hold.clone()) {
+                out.account_insert(KEY_BYTES, false);
+            }
+        });
+        for_each_bounded(self.name_pending.iter(), left, |name| {
+            if out.name_pending.insert(name.clone()) {
+                out.account_insert(KEY_BYTES, false);
+            }
+        });
+        for (branch, source) in self.branches.iter().enumerate() {
+            if out.branches.len() <= branch {
+                out.branches.resize_with(branch + 1, ViewDirty::default);
+            }
+            let target = &mut out.branches[branch];
+            if target.images.len() < source.images.len() {
+                target
+                    .images
+                    .resize_with(source.images.len(), KeySet::default);
+            }
+            target.all = source.all;
+            target.rebuild = source.rebuild;
+            target.rebuild_reasons = source.rebuild_reasons;
+            source.clone_keys_bounded_into(target, left);
+        }
+    }
+
+    /// Removes exactly the keyed entries in `claimed` from this buffer. This is the counterpart of
+    /// [`Self::clone_keys_bounded`], so a bounded retry can leave every later key owed. Running
+    /// totals are adjusted at each removal rather than recomputed over the remaining buffer.
+    pub(crate) fn subtract_keys(&mut self, claimed: &ViewDirty) {
+        for v in claimed.units.ints.iter() {
+            self.remove_unit_int(crate::intset::to_i64(v));
+        }
+        for key in &claimed.units.keys {
+            self.remove_unit(key.as_slice());
+        }
+        for (set, partial) in claimed.partial.iter().enumerate() {
+            for v in partial.ints.iter() {
+                self.remove_partial_int(set, crate::intset::to_i64(v));
+            }
+            for key in &partial.keys {
+                self.remove_partial(set, key.as_slice());
+            }
+        }
+        for (alias, keys) in claimed.images.iter().enumerate() {
+            for key in keys {
+                self.remove_image(alias, key);
+            }
+        }
+        for (site, keys) in claimed.derive.iter().enumerate() {
+            for key in keys {
+                self.remove_derive(site, key);
+            }
+        }
+        let removed = remove_claimed(&mut self.marks, &claimed.marks);
+        self.account_vec_removal(removed);
+        let removed = remove_claimed(&mut self.holds, &claimed.holds);
+        self.account_vec_removal(removed);
+        let removed = remove_claimed(&mut self.name_pending, &claimed.name_pending);
+        self.account_vec_removal(removed);
+        if claimed.all {
+            self.all = false;
+            self.rebuild = false;
+        } else {
+            self.rebuild &= !claimed.rebuild;
+        }
+        if claimed.all || claimed.rebuild {
+            self.rebuild_reasons = RebuildReasons::default();
+        }
+        for (branch, claimed) in claimed.branches.iter().enumerate() {
+            if let Some(dirty) = self.branches.get_mut(branch) {
+                dirty.subtract_keys(claimed);
+            }
+        }
+    }
+
+    fn account_vec_removal(&self, removed: usize) {
+        if removed == 0 {
+            return;
+        }
+        self.account(-(removed as isize), -((removed * KEY_BYTES) as isize), 0);
+        #[cfg(test)]
+        dirty_work::visit(removed);
+    }
+
+    /// Builds debt for exactly one failed refresh batch. The batch is borrowed because several
+    /// targets can fail on the same `Arc`'d chunk; only its keys are copied, never the branch's
+    /// other owed collections. Partial chunks retain their partial-set position.
+    pub(crate) fn from_batch(batch: &UnitChunk, plan: &ViewPlan) -> ViewDirty {
+        let mut out = ViewDirty::for_aliases(plan.aliases.len());
+        out.insert_batch(batch, plan, None);
+        out.rebalance();
+        out
+    }
+
+    fn insert_keys_batch(&mut self, batch: UnitChunkKeysRef<'_>, partial: Option<usize>) {
+        match batch {
+            UnitChunkKeysRef::Ints(values) => {
+                for &value in values {
+                    if let Some(set) = partial {
+                        self.insert_partial_int(set, value);
+                    } else {
+                        self.insert_unit_int(value);
+                    }
+                }
+            }
+            UnitChunkKeysRef::Keys(keys) => {
+                for key in keys {
+                    if let Some(set) = partial {
+                        self.insert_partial(set, key.clone());
+                    } else {
+                        self.insert_unit(key.clone());
+                    }
+                }
+            }
+            UnitChunkKeysRef::SharedKeys(keys) => {
+                for key in keys {
+                    let key = UnitKey::Shared(Arc::clone(key));
+                    if let Some(set) = partial {
+                        self.insert_partial_key(set, key);
+                    } else {
+                        self.insert_unit_key(key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_batch(&mut self, batch: &UnitChunk, plan: &ViewPlan, partial: Option<usize>) {
+        match batch {
+            UnitChunk::Ints(values) => {
+                self.insert_keys_batch(UnitChunkKeysRef::Ints(values), partial);
+            }
+            UnitChunk::Keys(keys) => {
+                self.insert_keys_batch(UnitChunkKeysRef::Keys(keys), partial);
+            }
+            UnitChunk::SharedKeys(keys) => {
+                self.insert_keys_batch(UnitChunkKeysRef::SharedKeys(keys), partial);
+            }
+            UnitChunk::Partial(at, inner) => {
+                let set = plan
+                    .partial
+                    .sets
+                    .iter()
+                    .position(|candidate| candidate.as_slice() == at.as_slice())
+                    .expect("a refresh partial chunk must name a plan partial set");
+                self.insert_keys_batch(inner.keys_ref(), Some(set));
+            }
+            UnitChunk::Branch(_, inner) => {
+                if let Some(inner) = inner {
+                    self.insert_batch(inner, plan, partial);
+                } else {
+                    // A whole-branch chunk is not an incremental key batch. Keep it conservative
+                    // rather than dropping debt if such a chunk ever reaches this helper.
+                    self.all = true;
+                }
+            }
+        }
+    }
+
+    fn ensure_branches(&mut self, count: usize) {
+        if self.branches.len() < count {
+            let first = self.branches.len();
+            self.branches.resize_with(count, ViewDirty::default);
+            let totals = self.totals.clone();
+            for branch in &mut self.branches[first..] {
+                branch.totals.set_parent(Some(&totals));
+            }
+        }
+    }
+
+    /// The dirty buffer of one UNION ALL branch, growing it if this is the first event for it.
+    /// New branches are linked to the root's running totals; existing branches need no invalidation.
+    pub fn branch_mut(&mut self, branch: usize, aliases: usize) -> &mut ViewDirty {
+        self.ensure_branches(branch + 1);
+        let d = &mut self.branches[branch];
+        if d.images.len() < aliases {
+            d.images.resize_with(aliases, KeySet::default);
+        }
+        d
+    }
+
+    /// Takes one branch out of its parent without leaving its totals attached to the old root.
+    /// The root aggregate loses exactly this subtree; the detached buffer keeps its own totals.
+    pub(crate) fn take_branch(&mut self, branch: usize) -> ViewDirty {
+        self.ensure_branches(branch + 1);
+        let out = std::mem::take(&mut self.branches[branch]);
+        let (keys, bytes, pending) = out.totals.values();
+        self.totals
+            .adjust(-(keys as isize), -(bytes as isize), -(pending as isize));
+        out.totals.set_parent(None);
+        let totals = self.totals.clone();
+        self.branches[branch].totals.set_parent(Some(&totals));
+        out
+    }
+
+    /// Put a refreshed branch buffer back without overwriting changes merged while it ran.
+    pub fn put_branch(&mut self, branch: usize, other: ViewDirty) {
+        self.ensure_branches(branch + 1);
+        self.branches[branch].merge(other);
+    }
+
+    /// Merge only UNION branch buffers into the live root. Root tally/cache facts are deliberately
+    /// not duplicated by this operation. The whole merge is rebalanced once, not once per branch.
+    pub fn merge_branch_buffers(&mut self, other: &mut ViewDirty) {
+        if other.branches.is_empty() {
+            return;
+        }
+        let count = other.branches.len();
+        self.ensure_branches(count);
+        for (b, live) in self.branches.iter_mut().enumerate().take(count) {
+            let branch = other.take_branch(b);
+            live.merge_uncounted(branch);
+        }
+        other.branches.clear();
+        self.rebalance();
+    }
+
+    /// Pending unit keys in this subtree, including branch buffers. This is a running total, not a
+    /// walk of `units` or `partial` on a flush check.
+    pub fn pending_count(&self) -> usize {
+        let count = self.totals.pending.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(count, self.recounted().2);
+        count
+    }
+
+    /// Pending counts for a synthetic plan. The analyzer branch list is fixed at plan time; each
+    /// branch reads its own running total, and a Global branch adds its one-row flag.
+    pub fn pending_for_branches(&self, plans: &[ViewPlan]) -> u64 {
+        let mut total = 0u64;
+        for (b, plan) in plans.iter().enumerate() {
+            let Some(dirty) = self.branches.get(b) else {
+                continue;
+            };
+            total += dirty.pending_count() as u64
+                + u64::from(dirty.all && matches!(plan.mode, Mode::Global));
+        }
+        total
+    }
+
+    fn own_counts(&self) -> (usize, usize, usize) {
+        let keys = self.units.len()
             + self.images.iter().map(HashSet::len).sum::<usize>()
             + self.derive.iter().map(HashSet::len).sum::<usize>()
             + self.partial.iter().map(UnitSet::len).sum::<usize>()
             + self.marks.len()
             + self.holds.len()
-            + self.name_pending.len()
+            + self.name_pending.len();
+        let bytes = self.units.bytes()
+            + (self.images.iter().map(HashSet::len).sum::<usize>()
+                + self.derive.iter().map(HashSet::len).sum::<usize>()
+                + self.marks.len()
+                + self.holds.len()
+                + self.name_pending.len())
+                * KEY_BYTES
+            + self.partial.iter().map(UnitSet::bytes).sum::<usize>();
+        let pending = self.units.len() + self.partial.iter().map(UnitSet::len).sum::<usize>();
+        (keys, bytes, pending)
+    }
+
+    /// A full recount used only by debug assertions and by explicit bulk-mutation boundaries.
+    /// It does not go through the counted mutation helpers, so it cannot inflate their work count.
+    fn recounted(&self) -> (usize, usize, usize) {
+        let (mut keys, mut bytes, mut pending) = self.own_counts();
+        for branch in &self.branches {
+            let (k, b, p) = branch.recounted();
+            keys += k;
+            bytes += b;
+            pending += p;
+        }
+        (keys, bytes, pending)
+    }
+
+    fn recount_and_link(&mut self, parent: Option<Arc<DirtyTotals>>) -> (usize, usize, usize) {
+        let (mut keys, mut bytes, mut pending) = self.own_counts();
+        let totals = self.totals.clone();
+        for branch in &mut self.branches {
+            let (k, b, p) = branch.recount_and_link(Some(totals.clone()));
+            keys += k;
+            bytes += b;
+            pending += p;
+        }
+        self.totals.store(keys, bytes, pending);
+        self.totals.set_parent(parent.as_ref());
+        (keys, bytes, pending)
+    }
+
+    /// Recomputes every cached total after a bulk assignment or merge, then applies only the root
+    /// delta to the old parent. This is a once-per-merge/refresh boundary, never a per-item read.
+    pub(crate) fn rebalance(&mut self) {
+        let parent = self.totals.parent();
+        let old = self.totals.values();
+        let new = self.recount_and_link(parent.clone());
+        if let Some(parent) = parent {
+            parent.adjust(
+                new.0 as isize - old.0 as isize,
+                new.1 as isize - old.1 as isize,
+                new.2 as isize - old.2 as isize,
+            );
+        }
+    }
+
+    fn has_whole_debt(&self) -> bool {
+        self.all || self.rebuild || self.branches.iter().any(ViewDirty::has_whole_debt)
+    }
+
+    /// Empty means no keyed debt and no whole-branch/rebuild flag. Key totals are O(1); only the
+    /// analyzer's fixed branch list is inspected for those two flags, never its key collections.
+    pub fn is_empty(&self) -> bool {
+        !self.has_whole_debt() && self.key_count() == 0
+    }
+
+    /// O(1) running key count. The debug-only recount checks the invariant without entering the
+    /// test work counter; release builds perform just the atomic load.
+    pub fn key_count(&self) -> usize {
+        let count = self.totals.keys.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(count, self.recounted().0);
+        count
+    }
+
+    /// O(1) running byte estimate for this subtree, including all branch buffers.
+    pub fn buffer_bytes(&self) -> usize {
+        let count = self.totals.bytes.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(count, self.recounted().1);
+        count
+    }
+
+    fn account(&self, keys: isize, bytes: isize, pending: isize) {
+        self.totals.adjust(keys, bytes, pending);
+    }
+
+    fn account_insert(&self, bytes: usize, pending: bool) {
+        self.account(1, bytes as isize, isize::from(pending));
+        #[cfg(test)]
+        dirty_work::visit(1);
+    }
+
+    fn account_remove(&self, bytes: usize, pending: bool) {
+        self.account(-1, -(bytes as isize), -isize::from(pending));
+        #[cfg(test)]
+        dirty_work::visit(1);
+    }
+
+    /// Counted mutation helpers keep the running totals exact at the point an entry comes or goes.
+    pub fn insert_unit(&mut self, key: Key) -> bool {
+        let (new, bytes) = self.units.insert_counted(key);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    /// [`Self::insert_unit`] for a key that keeps its representation (a shared tuple is not
+    /// copied): the bounded clones of a buffer and a failed batch of shared keys.
+    pub(crate) fn insert_unit_key(&mut self, key: UnitKey) -> bool {
+        let (new, bytes) = self.units.insert_key_counted(key);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_unit_int(&mut self, i: i64) -> bool {
+        let (new, bytes) = self.units.insert_int_counted(i);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_unit_datum(&mut self, d: Datum) -> bool {
+        let (new, bytes) = self.units.insert_datum_counted(d);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_partial(&mut self, set: usize, key: Key) -> bool {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let (new, bytes) = self.partial[set].insert_counted(key);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    /// [`Self::insert_partial`] for a key that keeps its representation ([`Self::insert_unit_key`]).
+    pub(crate) fn insert_partial_key(&mut self, set: usize, key: UnitKey) -> bool {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let (new, bytes) = self.partial[set].insert_key_counted(key);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_partial_int(&mut self, set: usize, i: i64) -> bool {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let (new, bytes) = self.partial[set].insert_int_counted(i);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn insert_partial_datum(&mut self, set: usize, d: Datum) -> bool {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let (new, bytes) = self.partial[set].insert_datum_counted(d);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    pub fn extend_partial(&mut self, set: usize, other: UnitSet) {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        #[cfg(test)]
+        let visited = other.len();
+        let (keys, bytes) = self.partial[set].extend_counted(other);
+        self.account(keys as isize, bytes as isize, keys as isize);
+        #[cfg(test)]
+        dirty_work::visit(visited);
+    }
+
+    pub fn remove_unit(&mut self, key: &[Datum]) -> bool {
+        let (removed, bytes) = self.units.remove_counted(key);
+        if removed {
+            self.account_remove(bytes, true);
+        }
+        removed
+    }
+
+    pub fn remove_unit_int(&mut self, i: i64) -> bool {
+        let (removed, bytes) = self.units.remove_int_counted(i);
+        if removed {
+            self.account_remove(bytes, true);
+        }
+        removed
+    }
+
+    pub fn remove_partial(&mut self, set: usize, key: &[Datum]) -> bool {
+        let Some(partial) = self.partial.get_mut(set) else {
+            return false;
+        };
+        let (removed, bytes) = partial.remove_counted(key);
+        if removed {
+            self.account_remove(bytes, true);
+        }
+        removed
+    }
+
+    pub fn remove_partial_int(&mut self, set: usize, i: i64) -> bool {
+        let Some(partial) = self.partial.get_mut(set) else {
+            return false;
+        };
+        let (removed, bytes) = partial.remove_int_counted(i);
+        if removed {
+            self.account_remove(bytes, true);
+        }
+        removed
+    }
+
+    pub fn extend_units(&mut self, other: UnitSet) {
+        #[cfg(test)]
+        let visited = other.len();
+        let (keys, bytes) = self.units.extend_counted(other);
+        self.account(keys as isize, bytes as isize, keys as isize);
+        #[cfg(test)]
+        dirty_work::visit(visited);
+    }
+
+    /// Extends alias images without recounting the destination. The incoming sets are consumed;
+    /// only newly inserted keys change the running totals.
+    pub(crate) fn extend_image_sets(&mut self, other: Vec<KeySet>) {
+        if self.images.len() < other.len() {
+            self.images.resize_with(other.len(), KeySet::default);
+        }
+        let mut added = 0usize;
+        #[cfg(test)]
+        let mut visited = 0usize;
+        for (mine, theirs) in self.images.iter_mut().zip(other) {
+            #[cfg(test)]
+            {
+                visited += theirs.len();
+            }
+            let before = mine.len();
+            mine.extend(theirs);
+            added += mine.len() - before;
+        }
+        self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+        #[cfg(test)]
+        dirty_work::visit(visited);
+    }
+
+    /// Extends derivation keys with the same incremental accounting as alias images.
+    pub(crate) fn extend_derive_sets(&mut self, other: Vec<KeySet>) {
+        if self.derive.len() < other.len() {
+            self.derive.resize_with(other.len(), KeySet::default);
+        }
+        let mut added = 0usize;
+        #[cfg(test)]
+        let mut visited = 0usize;
+        for (mine, theirs) in self.derive.iter_mut().zip(other) {
+            #[cfg(test)]
+            {
+                visited += theirs.len();
+            }
+            let before = mine.len();
+            mine.extend(theirs);
+            added += mine.len() - before;
+        }
+        self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+        #[cfg(test)]
+        dirty_work::visit(visited);
+    }
+
+    pub fn insert_image(&mut self, alias: usize, key: Key) -> bool {
+        if self.images.len() <= alias {
+            self.images.resize_with(alias + 1, KeySet::default);
+        }
+        let new = self.images[alias].insert(key);
+        if new {
+            self.account_insert(KEY_BYTES, false);
+        }
+        new
+    }
+
+    pub fn insert_derive(&mut self, site: usize, key: Key) -> bool {
+        if self.derive.len() <= site {
+            self.derive.resize_with(site + 1, KeySet::default);
+        }
+        let new = self.derive[site].insert(key);
+        if new {
+            self.account_insert(KEY_BYTES, false);
+        }
+        new
+    }
+
+    pub fn remove_image(&mut self, alias: usize, key: &Key) -> bool {
+        let Some(set) = self.images.get_mut(alias) else {
+            return false;
+        };
+        let removed = set.remove(key);
+        if removed {
+            self.account(-1, -(KEY_BYTES as isize), 0);
+            #[cfg(test)]
+            dirty_work::visit(1);
+        }
+        removed
+    }
+
+    pub fn remove_derive(&mut self, site: usize, key: &Key) -> bool {
+        let Some(set) = self.derive.get_mut(site) else {
+            return false;
+        };
+        let removed = set.remove(key);
+        if removed {
+            self.account(-1, -(KEY_BYTES as isize), 0);
+            #[cfg(test)]
+            dirty_work::visit(1);
+        }
+        removed
+    }
+
+    pub fn clear_derive(&mut self, site: usize) {
+        let Some(set) = self.derive.get_mut(site) else {
+            return;
+        };
+        let n = set.len();
+        set.clear();
+        if n != 0 {
+            self.account(-(n as isize), -((n * KEY_BYTES) as isize), 0);
+            #[cfg(test)]
+            dirty_work::visit(n);
+        }
+    }
+
+    /// Takes a derivation set without collecting a whole-`Vec`, keeping the running totals exact.
+    pub fn take_derive_set(&mut self, site: usize) -> KeySet {
+        let Some(set) = self.derive.get_mut(site) else {
+            return KeySet::default();
+        };
+        let n = set.len();
+        let taken = std::mem::take(set);
+        if n != 0 {
+            self.account(-(n as isize), -((n * KEY_BYTES) as isize), 0);
+            #[cfg(test)]
+            dirty_work::visit(n);
+        }
+        taken
+    }
+
+    /// Restores derivation keys from any iterator, charging only newly inserted entries.
+    pub fn extend_derive_iter(&mut self, site: usize, rows: impl IntoIterator<Item = Key>) {
+        for key in rows {
+            self.insert_derive(site, key);
+        }
+    }
+
+    pub fn take_derive(&mut self, site: usize) -> Vec<Key> {
+        self.take_derive_set(site).into_iter().collect()
+    }
+
+    pub fn extend_derive(&mut self, site: usize, rows: Vec<Key>) {
+        self.extend_derive_iter(site, rows);
+    }
+
+    pub fn push_mark(&mut self, mark: (usize, Datum)) {
+        let before = self.marks.len();
+        self.marks.insert(mark);
+        let added = self.marks.len() - before;
+        if added != 0 {
+            self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+            #[cfg(test)]
+            dirty_work::visit(added);
+        }
+    }
+
+    pub fn push_hold(&mut self, hold: (usize, Datum)) {
+        let before = self.holds.len();
+        self.holds.insert(hold);
+        let added = self.holds.len() - before;
+        if added != 0 {
+            self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+            #[cfg(test)]
+            dirty_work::visit(added);
+        }
+    }
+
+    pub fn push_name(&mut self, name: (usize, Key)) {
+        let before = self.name_pending.len();
+        self.name_pending.insert(name);
+        let added = self.name_pending.len() - before;
+        if added != 0 {
+            self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+            #[cfg(test)]
+            dirty_work::visit(added);
+        }
     }
 
     /// Adds everything buffered in `other` (e.g. to retry after a failed refresh).
@@ -786,7 +2198,55 @@ impl ViewDirty {
     /// images this view cannot read. `cache` is NOT folded here on purpose: its routes are a keyed
     /// structure, not a sum, and the arms that must not lose it keep it in the buffer (the rule of
     /// the engine's `kept_after_no_target_round`) instead.
+    /// Merges UNION branch debt without a destination-wide rebalance. Every incoming key set is
+    /// consumed and only its new keys are accounted; marks, holds and pending names use the same
+    /// incremental set path as units/images/derive, and nested branches are merged recursively.
+    /// Thus a large destination is never walked, including for callers outside the usual
+    /// unit/partial-only invariant. The tally rule of the conservative `merge` fallback is kept:
+    /// it is folded only for the shapes that used to take that fallback.
+    pub(crate) fn merge_union_debt(&mut self, other: ViewDirty) {
+        self.merge_union_debt_inner(other, false);
+    }
+
+    fn merge_union_debt_inner(&mut self, other: ViewDirty, fold_tally: bool) {
+        let fold_tally = fold_tally
+            || !other.marks.is_empty()
+            || !other.holds.is_empty()
+            || !other.name_pending.is_empty()
+            || !other.branches.is_empty();
+        self.extend_units(other.units);
+        for (set, partial) in other.partial.into_iter().enumerate() {
+            self.extend_partial(set, partial);
+        }
+        self.extend_image_sets(other.images);
+        self.extend_derive_sets(other.derive);
+        let mut added = 0;
+        added += extend_set_counted(&mut self.marks, other.marks);
+        added += extend_set_counted(&mut self.holds, other.holds);
+        added += extend_set_counted(&mut self.name_pending, other.name_pending);
+        self.account(added as isize, (added * KEY_BYTES) as isize, 0);
+        self.all |= other.all;
+        self.rebuild |= other.rebuild;
+        self.rebuild_reasons |= other.rebuild_reasons;
+        if fold_tally {
+            self.tally.merge_round(&other.tally);
+        }
+        if !other.branches.is_empty() {
+            self.ensure_branches(other.branches.len());
+            for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
+                mine.merge_union_debt_inner(theirs, fold_tally);
+            }
+        }
+    }
+
     pub fn merge(&mut self, other: ViewDirty) {
+        self.merge_uncounted(other);
+        self.rebalance();
+    }
+
+    /// Bulk merge without accounting. The caller rebalances once after the complete operation;
+    /// nested branch merges therefore do not repeatedly walk the whole tree.
+    fn merge_uncounted(&mut self, other: ViewDirty) {
         self.units.extend(other.units);
         if self.images.len() < other.images.len() {
             self.images.resize(other.images.len(), KeySet::default());
@@ -801,19 +2261,25 @@ impl ViewDirty {
             mine.extend(theirs);
         }
         extend_partial(&mut self.partial, other.partial);
-        extend_once(&mut self.marks, other.marks);
-        extend_once(&mut self.holds, other.holds);
-        extend_once(&mut self.name_pending, other.name_pending);
+        extend_set(&mut self.marks, other.marks);
+        extend_set(&mut self.holds, other.holds);
+        extend_set(&mut self.name_pending, other.name_pending);
         self.all |= other.all;
         self.rebuild |= other.rebuild;
         self.rebuild_reasons |= other.rebuild_reasons;
         self.tally.merge_round(&other.tally);
+        if !other.branches.is_empty() {
+            self.ensure_branches(other.branches.len());
+            for (mine, theirs) in self.branches.iter_mut().zip(other.branches) {
+                mine.merge_uncounted(theirs);
+            }
+        }
     }
 
     /// Marks the target id `key`.
     #[inline]
     pub fn mark(&mut self, key: Key) {
-        let new = self.units.insert(key);
+        let new = self.insert_unit(key);
         self.tally.id(new);
     }
 
@@ -843,7 +2309,7 @@ impl ViewDirty {
     /// cost. Deduplicated per (route, key), so a window pays at most one bounded read per route.
     #[inline]
     pub fn name_cascade(&mut self, route: usize, old: Key) {
-        push_once(&mut self.name_pending, (route, old));
+        self.push_name((route, old));
     }
 
     /// Counts one row image the view cannot read (a short image, a partial JSON update): the
@@ -856,6 +2322,35 @@ impl ViewDirty {
         if self.tally.cascade_short_images == 0 {
             self.tally.cascade_short_images = 1;
         }
+    }
+
+    /// Takes the whole buffer and leaves an empty one with the old rebuild flag. This is the
+    /// accounting counterpart of replacing a `ViewDirty` with `Default`: the old subtree is
+    /// detached, and a branch's parent aggregate is adjusted without a later recursive walk.
+    pub(crate) fn take_and_clear(&mut self) -> ViewDirty {
+        let rebuild = self.rebuild;
+        let rebuild_reasons = self.rebuild_reasons;
+        let rest = self.take();
+        self.images = Vec::new();
+        self.all = false;
+        self.rebuild = rebuild;
+        self.rebuild_reasons = rebuild_reasons;
+        self.tally = Default::default();
+        self.cache = Default::default();
+        self.cache_bytes = Default::default();
+        self.cascade_budget_gap = Vec::new();
+        self.cascade_budget_events = 0;
+        self.gap_mark_all = 0;
+        rest
+    }
+
+    /// Clears a completed whole-refresh buffer while preserving its alias count and the requested
+    /// rebuild flag.
+    pub(crate) fn reset_after_whole_refresh(&mut self, rebuild: bool) {
+        let n = self.images.len();
+        let _old = self.take_and_clear();
+        self.images = vec![KeySet::default(); n];
+        self.rebuild = rebuild;
     }
 
     pub fn take(&mut self) -> ViewDirty {
@@ -876,7 +2371,16 @@ impl ViewDirty {
             std::mem::take(&mut self.cascade_budget_events),
             std::mem::take(&mut self.gap_mark_all),
         );
+        let parent = self.totals.parent();
+        let (keys, bytes, pending) = self.totals.values();
         let mut out = std::mem::take(self);
+        // `out` owns the old subtree and its totals. The remaining buffer is empty but stays
+        // linked to the same parent when `take` was called on a branch rather than on the root.
+        if let Some(parent) = &parent {
+            parent.adjust(-(keys as isize), -(bytes as isize), -(pending as isize));
+        }
+        out.totals.set_parent(None);
+        self.totals.set_parent(parent.as_ref());
         self.images = vec![KeySet::default(); n];
         self.tally = std::mem::take(&mut out.tally);
         self.cache = std::mem::take(&mut out.cache);
@@ -908,47 +2412,32 @@ mod merge_work {
     }
 }
 
-fn push_once<T: PartialEq>(v: &mut Vec<T>, x: T) {
+/// Consumes an incoming set into an incremental UNION-debt destination. The counter records the
+/// incoming entries examined, not the destination's size; the return value is the number of new
+/// keys for the running totals.
+fn extend_set_counted<T: Eq + std::hash::Hash>(
+    into: &mut HashSet<T, foldhash::fast::RandomState>,
+    other: HashSet<T, foldhash::fast::RandomState>,
+) -> usize {
     #[cfg(test)]
-    merge_work::visit(v.len());
-    if !v.contains(&x) {
-        v.push(x);
-    }
+    let visited = other.len();
+    let before = into.len();
+    into.extend(other);
+    #[cfg(test)]
+    dirty_work::visit(visited);
+    into.len() - before
 }
 
-/// Appends the values of `other` that are not already in `into`, preserving both orders and
-/// removing duplicates within `other` just as repeated `push_once` calls did.
-///
-/// The membership sets borrow their values, so this moves no key and clones no datum. The linear
-/// passes are expected O(into + other), rather than the quadratic `Vec::contains` scan of a large
-/// held batch; the sets and the keep flags are the merge's only temporary allocations. It runs once
-/// per restored round, never per incoming event.
-fn extend_once<T: Eq + std::hash::Hash>(into: &mut Vec<T>, other: Vec<T>) {
-    if other.is_empty() {
-        return;
-    }
-    let mut existing: HashSet<&T, foldhash::fast::RandomState> = HashSet::default();
-    for x in into.iter() {
-        #[cfg(test)]
-        merge_work::visit(1);
-        existing.insert(x);
-    }
-    let mut seen: HashSet<&T, foldhash::fast::RandomState> = HashSet::default();
-    let mut keep = Vec::with_capacity(other.len());
-    for x in &other {
-        #[cfg(test)]
-        merge_work::visit(1);
-        keep.push(!existing.contains(x) && seen.insert(x));
-    }
-    drop(existing);
-    drop(seen);
-    for (x, keep) in other.into_iter().zip(keep) {
-        #[cfg(test)]
-        merge_work::visit(1);
-        if keep {
-            into.push(x);
-        }
-    }
+/// The ordinary `merge`'s set union: one expected O(1) insertion per incoming entry, so the
+/// destination is never walked here (`merge` still rebalances its cached totals once after the
+/// complete operation, at its refresh/retry boundary).
+fn extend_set<T: Eq + std::hash::Hash>(
+    into: &mut HashSet<T, foldhash::fast::RandomState>,
+    other: HashSet<T, foldhash::fast::RandomState>,
+) {
+    #[cfg(test)]
+    merge_work::visit(other.len());
+    into.extend(other);
 }
 
 /// Adds partial unit keys (per set of the plan's partial units) to `into`.
@@ -1010,81 +2499,6 @@ impl<'a> FeedRow<'a> for RowImage<'a> {
     fn image(self) -> RowImage<'a> {
         self
     }
-}
-
-/// The identity entry point of [`feed_with_image`] (issue #7 / C-01): the image carries
-/// every catalog column, so each value is read at its own position.
-pub fn feed(
-    plan: &ViewPlan,
-    alias: usize,
-    dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
-) -> Fed {
-    feed_with_image(
-        plan,
-        alias,
-        dirty,
-        before.map(RowImage::Binlog),
-        after.map(RowImage::Binlog),
-        None,
-    )
-}
-
-/// The identity entry point of [`feed_cascade_with_image`] (issue #7 / C-01).
-pub fn feed_cascade(
-    plan: &ViewPlan,
-    ci: usize,
-    dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
-) -> Fed {
-    feed_cascade_with_image(
-        plan,
-        ci,
-        dirty,
-        before.map(RowImage::Binlog),
-        after.map(RowImage::Binlog),
-        None,
-    )
-}
-
-/// The identity entry point of [`feed_map_with_image`] (issue #7 / C-01).
-pub fn feed_map(
-    plan: &ViewPlan,
-    ci: usize,
-    dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
-) -> Fed {
-    feed_map_with_image(
-        plan,
-        ci,
-        dirty,
-        before.map(RowImage::Binlog),
-        after.map(RowImage::Binlog),
-        None,
-    )
-}
-
-/// The identity entry point of [`replay_with_image`] (issue #7 / C-01): a row re-read from
-/// the source, or one [`crate::cascade::kept_image`] synthesizes, is laid out at catalog
-/// positions.
-pub fn replay(
-    plan: &ViewPlan,
-    table: &crate::catalog::TableRef,
-    dirty: &mut ViewDirty,
-    before: Option<&BinlogRow>,
-    after: Option<&BinlogRow>,
-) -> Fed {
-    replay_with_image(
-        plan,
-        table,
-        dirty,
-        before.map(RowImage::Binlog),
-        after.map(RowImage::Binlog),
-        None,
-    )
 }
 
 /// The image slot that holds catalog column `c` of an image laid out by `image` (C-01, #7).
@@ -1443,11 +2857,8 @@ fn buffer_derived(
     };
     let new = after.map(row);
     let old = before.map(row).filter(|o| keep_old(o, new.as_ref()));
-    if dirty.derive.len() <= site {
-        dirty.derive.resize(site + 1, KeySet::default());
-    }
     for k in [old, new].into_iter().flatten() {
-        let fresh = dirty.derive[site].insert(k);
+        let fresh = dirty.insert_derive(site, k);
         dirty.tally.image(fresh);
     }
     Fed::Recorded
@@ -1532,7 +2943,7 @@ pub(crate) fn feed_with_image(
             let new = after.map(datum);
             let old = before.map(datum).filter(|o| new.as_ref() != Some(o));
             for x in [old, new].into_iter().flatten() {
-                let fresh = dirty.units.insert_datum(x);
+                let fresh = dirty.insert_unit_datum(x);
                 dirty.tally.id(fresh);
             }
             return Fed::Recorded;
@@ -1558,16 +2969,13 @@ pub(crate) fn feed_with_image(
             "a partial unit column of `{}` has no slot: partial units never use a generated column",
             a.table.name
         );
-        if dirty.partial.len() <= set {
-            dirty.partial.resize_with(set + 1, UnitSet::default);
-        }
         if let [c] = cols[..] {
             // One-column partial unit: as above, but into the partial set.
             let datum = |row: RowImage<'_>| datum_at(row, image, c, &a.table.columns[c]);
             let new = after.map(datum);
             let old = before.map(datum).filter(|o| new.as_ref() != Some(o));
             for x in [old, new].into_iter().flatten() {
-                let fresh = dirty.partial[set].insert_datum(x);
+                let fresh = dirty.insert_partial_datum(set, x);
                 dirty.tally.id(fresh);
             }
             return Fed::Recorded;
@@ -1578,7 +2986,7 @@ pub(crate) fn feed_with_image(
             .map(|row| project(row, image, a, cols))
             .filter(|o| new.as_ref() != Some(o));
         for key in [old, new].into_iter().flatten() {
-            let fresh = dirty.partial[set].insert(key);
+            let fresh = dirty.insert_partial(set, key);
             dirty.tally.id(fresh);
         }
         return Fed::Recorded;
@@ -1612,21 +3020,18 @@ pub(crate) fn feed_with_image(
             |o, n| membership_changed || n != Some(o),
         );
     }
-    if dirty.images.len() <= alias {
-        dirty.images.resize(plan.aliases.len(), KeySet::default());
-    }
     let new = after.map(|af| project(af, image, a, &a.image_cols));
     if let Some(b) = before {
         // Also when only the image changed: a lineage image is the primary key, and the
         // materialized rows still carry the old one.
         let old = project(b, image, a, &a.image_cols);
         if membership_changed || new.as_ref() != Some(&old) {
-            let fresh = dirty.images[alias].insert(old);
+            let fresh = dirty.insert_image(alias, old);
             dirty.tally.image(fresh);
         }
     }
     if let Some(new) = new {
-        let fresh = dirty.images[alias].insert(new);
+        let fresh = dirty.insert_image(alias, new);
         dirty.tally.image(fresh);
     }
     Fed::Recorded
@@ -1781,8 +3186,8 @@ fn feed_derived_cascade(
     // Readability walks the parent catalog (schema bound) without a map or only those needed
     // positions with one; Pg's existing slot lookup is bounded by image width. The NoSlot check
     // walks the same plan lists. Pinned matching walks each `Pinned::values` list (plan-fixed),
-    // and `push_once` scans `dirty.marks`/`holds`, bounded by the plan's pinned values; fresh
-    // marks/holds may allocate. Partial-unit handling walks `partial_from_parent` and each
+    // `marks`/`holds` are foldhash sets with expected O(1) insertion; their distinct values are
+    // bounded by the plan's pinned values. Partial-unit handling walks `partial_from_parent` and each
     // `pcols` list (plan-fixed), builds one boxed key per old/new side (plus datum bytes), and may
     // grow `dirty.partial` and its hash sets. No SQL query is issued here; refresh queries are
     // deferred to flush.
@@ -1844,25 +3249,16 @@ fn feed_derived_cascade(
                 .map(|(x, k)| (*k, x.clone()))
         };
         if let Some(m) = key(b) {
-            push_once(&mut dirty.marks, m);
+            dirty.push_mark(m);
             fed = Fed::Recorded;
         }
         if let Some(h) = new_key.and_then(key) {
-            push_once(&mut dirty.holds, h);
+            dirty.push_hold(h);
             fed = Fed::Recorded;
         }
     }
     if c.partial_from_parent.is_empty() {
         return fed;
-    }
-    let max = c
-        .partial_from_parent
-        .iter()
-        .map(|(s, _)| s + 1)
-        .max()
-        .unwrap_or(0);
-    if dirty.partial.len() < max {
-        dirty.partial.resize_with(max, UnitSet::default);
     }
     for (set, pcols) in &c.partial_from_parent {
         let key = |r: RowImage<'_>| -> Key { pcols.iter().map(|&p| datum(r, p)).collect() };
@@ -1874,7 +3270,7 @@ fn feed_derived_cascade(
             None => None,
         };
         for k in std::iter::once(key(b)).chain(new) {
-            let fresh = dirty.partial[*set].insert(k);
+            let fresh = dirty.insert_partial(*set, k);
             dirty.tally.id(fresh);
         }
     }
@@ -1905,8 +3301,8 @@ fn feed_mapped_cascade(
     // `expand` walks the returned rows and replays them through plan aliases/routes, allocating
     // kept images/replay buffers per row. Cache access is by hash key, not a full cache scan;
     // `cascade_budget_gap` is indexed by the plan's cascade count and `old.clone` is gap-only.
-    // The optional naming path's `push_once` scans `dirty.name_pending`, bounded by the distinct
-    // pending parent keys in the current flush (data-dependent), and may allocate. No SQL query
+    // The optional naming path's `name_pending` is a foldhash set: duplicate parent keys do not
+    // grow it, insertion is expected O(1), and its size is distinct pending parent keys. No SQL query
     // is issued here; the naming read and whole-view work are deferred to flush.
     // The route reads the parent's key, and nothing else of it — on the layout the image is in
     // ([`cascade::readable`]): a compacted parent image whose key has a slot is read, not charged.
@@ -2431,7 +3827,7 @@ fn cache_child(dirty: &mut ViewDirty, ci: usize, old: Option<Key>, new: Option<(
     // What leaves the map, counted in the three parts a refusal separates: `removed` is the entry
     // under `old`, which `Cache::child` deletes on BOTH paths; `add` is what the put writes;
     // `replaced` is the entry the put OVERWRITES under the new key, which leaves the map ONLY when
-    // the put runs. The put runs on every accept, including the same-key case — `feed_map` /
+    // the put runs. The put runs on every accept, including the same-key case — `feed_map_with_image` /
     // `feed_mapped_cascade` pass `old = None` for an update that keeps the child's key or moves
     // only the FK, and the row is already in the map — so the overwritten entry is measured
     // whenever a put is on the table, not only when the key moved. Skipping it there charged a
@@ -3048,7 +4444,7 @@ fn partial_parent_image(view: &str, parent: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     // The fixtures below build `BinlogRow`s cell by cell; the top-level import went when the feed
     // helpers stopped naming a binlog type (PR S2j), and this is the only place that still does.
@@ -3421,10 +4817,7 @@ mod tests {
         feed_with_image(&p, 0, &mut dirty, None, Some(&row("a", 1)), None);
         assert_eq!((dirty.tally.ids_marked, dirty.tally.ids_absorbed), (1, 0));
         assert!(dirty.units.ints.is_empty());
-        assert!(dirty
-            .units
-            .keys
-            .contains(&Key::from([Datum::Bytes(b"a".to_vec())])));
+        assert!(dirty.units.contains(&[Datum::Bytes(b"a".to_vec())]));
     }
 
     /// Rows failing an alias's constant filters are not its rows: a change with both sides
@@ -3669,8 +5062,7 @@ mod tests {
         // Buffered partial keys merge per set.
         let mut a = ViewDirty::for_aliases(1);
         let mut b = ViewDirty::for_aliases(1);
-        b.partial = vec![UnitSet::default(), UnitSet::default()];
-        b.partial[1].insert_int(3);
+        b.insert_partial_int(1, 3);
         assert!(a.is_empty() && !b.is_empty());
         a.merge(b);
         assert_eq!((a.partial.len(), a.key_count()), (2, 1));
@@ -3899,19 +5291,19 @@ mod tests {
         );
         assert_eq!(
             (d.marks.clone(), d.holds.clone()),
-            (vec![(0, Datum::Int(7))], vec![])
+            (MarkSet::from_iter([(0, Datum::Int(7))]), MarkSet::default())
         );
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(50)), Some(&row(7)), None);
         assert_eq!(
             (d.marks.clone(), d.holds.clone()),
-            (vec![], vec![(0, Datum::Int(7))])
+            (MarkSet::default(), MarkSet::from_iter([(0, Datum::Int(7))]))
         );
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), Some(&row(51)), None);
         feed_cascade_with_image(&p, kind, &mut d, Some(&row(7)), None, None);
         assert_eq!(
             d.marks,
-            vec![(0, Datum::Int(7))],
+            MarkSet::from_iter([(0, Datum::Int(7))]),
             "one lookup per key and flush"
         );
         assert!(!d.rebuild);
@@ -3975,7 +5367,7 @@ mod tests {
         // main gives it (path-to-green step 1c closes the in-memory whole-view read to new uses).
         let short = BinlogRow::new(vec![], Arc::from(Vec::new()));
         let mut d = ViewDirty::for_aliases(p.aliases.len());
-        feed_cascade(&p, kind, &mut d, Some(&short), None);
+        feed_cascade_with_image(&p, kind, &mut d, Some(&short), None, None);
         assert!(
             d.rebuild && !d.all && d.tally.cascade_short_images == 1,
             "an unreadable parent image must cost one counted streamed rebuild: {d:?}"
@@ -4149,7 +5541,7 @@ mod tests {
         );
         let mut d2 = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, to_attrs, &mut d2, None, Some(&short)),
+            feed_map_with_image(&p, to_attrs, &mut d2, None, Some(&short), None),
             Fed::Recorded
         );
         assert!(
@@ -4166,7 +5558,7 @@ mod tests {
         // kept the row under a key its unreadable change should have moved it from).
         d2.rebuild = false;
         assert_eq!(
-            feed_cascade(&p, to_attrs, &mut d2, Some(&row(&[10])), None),
+            feed_cascade_with_image(&p, to_attrs, &mut d2, Some(&row(&[10])), None, None),
             Fed::Recorded
         );
         assert!(
@@ -5205,7 +6597,7 @@ mod tests {
 
     /// The catalog of the two parent/keep accounting legs below: `grp(id)` ← `kid(kid_id, gid,
     /// note)`, where the kid's PK is its own column and does NOT contain the FK — so an update
-    /// that moves the FK keeps the key, which is the shape `feed_map` reports as `old = None` —
+    /// that moves the FK keeps the key, which is the shape `feed_map_with_image` reports as `old = None` —
     /// and the view reads only the kid, so the route is mapped and keeps rows. `on_delete` is a
     /// parameter because the map's parent branches differ and the record has to follow both.
     fn parent_child_plan(on_delete: FkAction) -> ViewPlan {
@@ -5303,7 +6695,7 @@ mod tests {
     }
 
     /// The record is the map's bytes through an update that keeps the child's key and moves only
-    /// its FK. `feed_map` passes `old = None` for exactly this row (its key did not move), so the
+    /// its FK. `feed_map_with_image` passes `old = None` for exactly this row (its key did not move), so the
     /// entry the put overwrites is invisible to a `removed` term alone: measuring only `removed`
     /// charged the update as an INSERT and the record drifted one entry above the map per such
     /// update, until some later release asked for bytes the record did not have and
@@ -5463,19 +6855,116 @@ mod tests {
         assert!(s.contains(&[Datum::Int(-5)]));
     }
 
+    /// Shared tuple keys remain Arc-backed in bounded chunks and in cursor carry-over.
+    #[test]
+    fn shared_chunks_stay_arc_backed_and_bounded() {
+        let keys = [
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![1]), Datum::Int(1)]),
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![2]), Datum::Int(2)]),
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![3]), Datum::Int(3)]),
+        ];
+        let mut set = UnitSet::default();
+        for key in &keys {
+            set.keys.insert(UnitKey::Shared(Arc::clone(key)));
+        }
+        let chunks = set.chunks(2);
+        assert!(chunks.iter().all(|c| c.len() <= 2));
+        let mut seen = 0;
+        for chunk in &chunks {
+            let UnitChunk::SharedKeys(shared) = chunk else {
+                panic!("shared keys were converted to owned keys");
+            };
+            for key in shared {
+                assert!(keys.iter().any(|original| Arc::ptr_eq(original, key)));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, keys.len());
+
+        let mut cursor = ChunkCursor::new(set);
+        let mut cursor_chunks = 0;
+        while let Some(chunk) = cursor.next_chunk(1) {
+            assert!(matches!(chunk, UnitChunk::SharedKeys(_)));
+            cursor_chunks += 1;
+        }
+        assert_eq!(cursor_chunks, keys.len());
+    }
+
+    /// A set of owned and shared keys makes ⌈keys / n⌉ chunks whatever order the hash set gives
+    /// them in, through `chunks` and the cursor alike: the statement count of a refresh is the
+    /// same for the same units (a split at each change of representation made it random).
+    #[test]
+    fn mixed_key_chunks_count_by_size_alone() {
+        let key = |i: u8| vec![Datum::Bytes(vec![i]), Datum::Int(i64::from(i))];
+        let shared: Vec<Arc<[Datum]>> = (0..3).map(|i| Arc::from(key(i))).collect();
+        let mut set = UnitSet::default();
+        for k in &shared {
+            set.keys.insert(UnitKey::Shared(Arc::clone(k)));
+        }
+        for i in 3..6 {
+            set.insert(key(i).into_boxed_slice());
+        }
+        for n in 1..=7 {
+            let chunks = set.chunks(n);
+            assert_eq!(chunks.len(), 6usize.div_ceil(n), "chunks({n})");
+            let mut cursor = ChunkCursor::new(set.clone());
+            let mut from_cursor = Vec::new();
+            while let Some(c) = cursor.next_chunk(n) {
+                from_cursor.push(c);
+            }
+            assert_eq!(from_cursor.len(), 6usize.div_ceil(n), "cursor({n})");
+            for c in chunks.iter().chain(&from_cursor) {
+                assert!(c.len() <= n);
+                // A chunk holding a shared key keeps that key's `Arc`.
+                if let UnitChunk::SharedKeys(v) = c {
+                    for k in v.iter().filter(|k| shared.iter().any(|s| s[..] == k[..])) {
+                        assert!(shared.iter().any(|s| Arc::ptr_eq(s, k)));
+                    }
+                }
+            }
+            let mut all: Vec<Key> = chunks.iter().flat_map(chunk_keys).collect();
+            all.sort();
+            assert_eq!(
+                all,
+                (0..6)
+                    .map(|i| key(i).into_boxed_slice())
+                    .collect::<Vec<_>>()
+            );
+        }
+        // Owned keys alone keep the owned chunk.
+        let mut owned = UnitSet::default();
+        for i in 0..4 {
+            owned.insert(key(i).into_boxed_slice());
+        }
+        assert!(owned
+            .chunks(3)
+            .iter()
+            .all(|c| matches!(c, UnitChunk::Keys(_))));
+    }
+
     fn chunk_keys(c: &UnitChunk) -> Vec<Key> {
         match c {
             UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
             UnitChunk::Keys(v) => v.clone(),
+            UnitChunk::SharedKeys(v) => v
+                .iter()
+                .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                .collect(),
             UnitChunk::Partial(_, c) => match c {
                 UnitChunkKeys::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
                 UnitChunkKeys::Keys(v) => v.clone(),
+                UnitChunkKeys::SharedKeys(v) => v
+                    .iter()
+                    .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                    .collect(),
             },
+            UnitChunk::Branch(_, inner) => inner.as_deref().map(chunk_keys).unwrap_or_default(),
         }
     }
 
     /// Random unit sets chunk disjointly and completely for every chunk size sequence, and an
-    /// interrupted cursor returns exactly the keys not handed out.
+    /// interrupted cursor returns exactly the keys not handed out. Streamed (`into_chunks`), they
+    /// make the same number of chunks, integer chunks first, each sorted within itself.
     #[test]
     fn cursor_chunks_disjoint_and_complete() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -5550,6 +7039,173 @@ mod tests {
             }
             back.extend(rest);
             assert_eq!(back.len(), total);
+
+            let k = 1 + (rnd() % 40) as usize;
+            let int_chunks = (s.ints.len() as usize).div_ceil(k);
+            let chunks: Vec<UnitChunk> = s.clone().into_chunks(k).collect();
+            assert_eq!(chunks.len(), int_chunks + s.keys.len().div_ceil(k));
+            let mut streamed: HashSet<Key> = HashSet::new();
+            for (i, c) in chunks.iter().enumerate() {
+                assert!(!c.is_empty() && c.len() <= k);
+                assert_eq!(matches!(c, UnitChunk::Ints(_)), i < int_chunks);
+                if let UnitChunk::Ints(v) = c {
+                    assert!(v.windows(2).all(|w| w[0] < w[1]), "sorted within the chunk");
+                }
+                for key in chunk_keys(c) {
+                    assert!(
+                        streamed.insert(key),
+                        "a unit is in exactly one streamed chunk"
+                    );
+                }
+            }
+            assert_eq!(streamed, all);
+        }
+    }
+
+    /// The key filter writes the same text and parameters as main 55890ac5's (`filter_typed_main`,
+    /// verbatim) and allocates no more, in count or in bytes, for the shape of every caller listed
+    /// at [`UnitChunk::filter_in`] (guard R3): one key (a delete step of `mv::delete_rows_exact`, a
+    /// moved row of `mv::move_rows_exact` or `mv::move_rows`) of one and of three columns of each
+    /// kind, an integer key, and chunks of 40 keys, of the default `query_chunk` (1000) and of the
+    /// parameter bound `MAX_FILTER_PARAMS / C` (60000 keys of one column, 20000 of three), whole
+    /// and partial. `--nocapture` prints both numbers of every shape.
+    #[test]
+    fn key_filter_allocates_no_more_than_before() {
+        let one = |i: i64| -> Key { vec![Datum::Int(i)].into() };
+        let three = |d: Datum| -> Key { vec![Datum::Int(1), d, Datum::Int(3)].into() };
+        let ts = Datum::Date(2024, 11, 3, 1, 30, 0, 0);
+        let tm = Datum::Time(false, 0, 1, 2, 3, 0);
+        // The middle column takes each NULL-safe kind in turn, every fourth key a plain one.
+        let mixed = |i: i64| -> Key {
+            let mid = match i % 4 {
+                0 => Datum::Null,
+                1 => tm.clone(),
+                2 => ts.clone(),
+                _ => Datum::Int(i),
+            };
+            vec![Datum::Int(i), mid, Datum::Int(3)].into()
+        };
+        let keys = |n: i64, f: &dyn Fn(i64) -> Key| UnitChunk::Keys((0..n).map(f).collect());
+        let c1: Vec<String> = vec!["`id`".into()];
+        let c3: Vec<String> = vec!["a".into(), "t".into(), "c OR d".into()];
+        let k3 = vec![UnitKind::Plain, UnitKind::Timestamp];
+        let plain = Vec::<UnitKind>::new;
+        let json = || vec![UnitKind::Json];
+        let cases: Vec<(&str, UnitChunk, Vec<String>, Vec<UnitKind>)> = vec![
+            // Per item (P = 1): a delete step or a moved row renders its unit's one key.
+            ("1 key x 1 col", keys(1, &one), c1.clone(), plain()),
+            ("1 key x 1 JSON col", keys(1, &one), c1.clone(), json()),
+            (
+                "1 key x 3 cols",
+                keys(1, &|_: i64| three(Datum::Int(2))),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1 key x 3 cols, NULL",
+                keys(1, &|_: i64| three(Datum::Null)),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1 key x 3 cols, TIME",
+                keys(1, &|_: i64| three(tm.clone())),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1 key x 3 cols, TIMESTAMP",
+                keys(1, &|_: i64| three(ts.clone())),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1 integer key",
+                UnitChunk::Ints(vec![7]),
+                c1.clone(),
+                plain(),
+            ),
+            (
+                "1 key x 0 cols",
+                UnitChunk::Keys(vec![Key::default()]),
+                Vec::new(),
+                plain(),
+            ),
+            // Per chunk or per DELETE statement.
+            ("40 keys x 1 col", keys(40, &one), c1.clone(), plain()),
+            ("40 keys x 1 JSON col", keys(40, &one), c1.clone(), json()),
+            (
+                "5 keys x 3 cols, mixed",
+                keys(5, &mixed),
+                c3.clone(),
+                k3.clone(),
+            ),
+            ("1000 keys x 1 col", keys(1000, &one), c1.clone(), plain()),
+            (
+                "1000 keys x 1 JSON col",
+                keys(1000, &one),
+                c1.clone(),
+                json(),
+            ),
+            (
+                "1000 keys x 3 cols, mixed",
+                keys(1000, &mixed),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "1000 integers, runs and gaps",
+                UnitChunk::Ints((0..1000).map(|i| i * 3 / 2).collect()),
+                c1.clone(),
+                plain(),
+            ),
+            (
+                "partial, 1000 keys at 2 of 3 positions",
+                UnitChunk::partial(
+                    vec![1, 2],
+                    keys(1000, &|i: i64| -> Key {
+                        let t = if i % 2 == 0 {
+                            ts.clone()
+                        } else {
+                            Datum::Int(i)
+                        };
+                        vec![t, Datum::Int(i)].into()
+                    }),
+                ),
+                c3.clone(),
+                k3.clone(),
+            ),
+            (
+                "60000 keys x 1 col",
+                keys(60_000, &one),
+                c1.clone(),
+                plain(),
+            ),
+            (
+                "20000 keys x 3 cols",
+                keys(20_000, &|i: i64| -> Key {
+                    vec![Datum::Int(i), Datum::Int(i), Datum::Int(3)].into()
+                }),
+                c3.clone(),
+                plain(),
+            ),
+        ];
+        for (what, c, exprs, kinds) in &cases {
+            let _ = (
+                c.filter_typed(exprs, kinds),
+                c.filter_typed_main(exprs, kinds),
+            );
+            let (now, after, after_bytes) =
+                crate::alloc_measure::count_bytes(|| c.filter_typed(exprs, kinds));
+            let (was, before, before_bytes) =
+                crate::alloc_measure::count_bytes(|| c.filter_typed_main(exprs, kinds));
+            assert_eq!(now, was, "{what}: the same filter, byte for byte");
+            let main = format!("main 55890ac5 {before}; bytes {after_bytes}, main {before_bytes}");
+            crate::alloc_measure::report(&format!("key filter, {what}"), after, &main);
+            assert!(
+                after <= before && after_bytes <= before_bytes,
+                "{what}: {after} allocations of {after_bytes} bytes, {main}"
+            );
         }
     }
 
@@ -5696,23 +7352,45 @@ mod tests {
         );
         assert_eq!(p.len(), 2);
         assert_eq!(p[0], j(r#"{"a":1.0}"#).to_value());
-        // Composite units bind per position.
-        let k = UnitChunk::Keys(vec![
-            Box::new([Datum::Int(1), j("[1, 2]")]),
-            Box::new([Datum::Int(2), j("[3]")]),
-            Box::new([Datum::Int(3), Datum::Null]),
-            Box::new([Datum::Null, j("4")]),
-        ]);
+        // Composite units bind per position, key by key: MySQL compares JSON by representation
+        // in a row IN of two or more tuples, so a JSON part never stands in one.
+        let composite = vec![
+            vec![Datum::Int(1), j("[1, 2]")],
+            vec![Datum::Int(2), j("[3]")],
+            vec![Datum::Int(3), Datum::Null],
+            vec![Datum::Null, j("4")],
+        ];
+        let k = UnitChunk::Keys(composite.iter().map(|d| d.clone().into()).collect());
         let (f, p) = k.filter_typed(
             &["g".into(), "doc".into()],
             &[UnitKind::Plain, UnitKind::Json],
         );
         assert_eq!(
             f,
-            "(((g), (doc)) IN ((?,CAST(? AS JSON)),(?,CAST(? AS JSON))) \
+            "(((g) <=> ? AND (doc) <=> CAST(? AS JSON)) \
+             OR ((g) <=> ? AND (doc) <=> CAST(? AS JSON)) \
              OR ((g) <=> ? AND (doc) IS NULL) OR ((g) IS NULL AND (doc) <=> CAST(? AS JSON)))"
         );
-        assert_eq!(p.len(), 6);
+        assert_eq!(
+            p,
+            vec![
+                Datum::Int(1).to_value(),
+                j("[1, 2]").to_value(),
+                Datum::Int(2).to_value(),
+                j("[3]").to_value(),
+                Datum::Int(3).to_value(),
+                j("4").to_value()
+            ]
+        );
+        // The keys shared with the hop answers render the same filter.
+        let shared = UnitChunk::SharedKeys(composite.into_iter().map(Arc::from).collect());
+        assert_eq!(
+            shared.filter_typed(
+                &["g".into(), "doc".into()],
+                &[UnitKind::Plain, UnitKind::Json]
+            ),
+            (f, p)
+        );
         // Plain kinds (MariaDB, where JSON is LONGTEXT) are unchanged.
         assert_eq!(
             k.filter_typed(
@@ -5784,18 +7462,254 @@ mod tests {
     #[test]
     fn key_count_adds_every_buffered_kind() {
         let mut d = ViewDirty::for_aliases(2);
-        d.units.insert_int(1);
-        d.units.insert_int(2);
-        d.images[0].insert(vec![Datum::UInt(9)].into());
-        d.images[1].extend([vec![Datum::UInt(8)].into(), vec![Datum::UInt(7)].into()]);
+        d.insert_unit_int(1);
+        d.insert_unit_int(2);
+        d.insert_image(0, vec![Datum::UInt(9)].into());
+        d.insert_image(1, vec![Datum::UInt(8)].into());
+        d.insert_image(1, vec![Datum::UInt(7)].into());
         let mut p = UnitSet::default();
         p.insert_int(10);
-        d.partial.push(p);
-        d.marks.push((0, Datum::Int(5)));
-        d.marks.push((1, Datum::Int(6)));
-        d.holds.push((0, Datum::Int(7)));
+        d.extend_partial(0, p);
+        d.push_mark((0, Datum::Int(5)));
+        d.push_mark((1, Datum::Int(6)));
+        d.push_hold((0, Datum::Int(7)));
         assert_eq!(d.key_count(), 2 + 3 + 1 + 2 + 1);
         assert_eq!(ViewDirty::for_aliases(1).key_count(), 0);
+    }
+
+    /// Running key, byte and pending totals do not walk the dirty collections on a check. The
+    /// counted mutation work is one entry per inserted or removed key at both sizes; aggregate
+    /// reads add zero visited entries, including through a UNION branch's parent link.
+    #[test]
+    fn dirty_totals_have_constant_counted_work_at_two_sizes() {
+        use std::hint::black_box;
+
+        for size in [1_000usize, 10_000] {
+            let mut dirty = ViewDirty::for_aliases(0);
+            dirty_work::take();
+            for i in 0..size {
+                dirty.branch_mut(0, 0).insert_unit_int(i as i64);
+            }
+            assert_eq!(dirty_work::take(), size as u64, "inserts at {size}");
+            assert_eq!(dirty.key_count(), size);
+            assert_eq!(dirty.buffer_bytes(), size * INT_KEY_BYTES);
+            assert_eq!(dirty.pending_count(), size);
+
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(dirty.key_count());
+                black_box(dirty.buffer_bytes());
+                black_box(dirty.pending_count());
+                black_box(dirty.is_empty());
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "aggregate checks walked entries at {size}"
+            );
+
+            dirty_work::take();
+            for i in 0..size {
+                dirty.branch_mut(0, 0).remove_unit_int(i as i64);
+            }
+            assert_eq!(dirty_work::take(), size as u64, "removals at {size}");
+            assert_eq!(dirty.key_count(), 0);
+            assert_eq!(dirty.buffer_bytes(), 0);
+            assert_eq!(dirty.pending_count(), 0);
+            assert!(dirty.is_empty());
+        }
+    }
+
+    /// A failed K-key batch is copied as K debt entries even when the branch owes N or 10N
+    /// keys. The other owed keys are deliberately present only in `all`, never in the batch.
+    #[test]
+    fn failed_batch_debt_cost_is_independent_of_owed_total() {
+        let plan = plan_for("CREATE VIEW v AS SELECT id FROM items");
+        for owed in [1_000usize, 10_000] {
+            let mut all = ViewDirty::for_aliases(plan.aliases.len());
+            for i in 0..owed {
+                all.insert_unit_int(i as i64);
+            }
+            let batch = UnitChunk::Ints((0..32).collect());
+            dirty_work::take();
+            let debt = ViewDirty::from_batch(&batch, &plan);
+            assert_eq!(
+                dirty_work::take(),
+                32,
+                "failed batch copied more than its keys with {owed} owed"
+            );
+            assert_eq!(debt.key_count(), 32);
+            assert_eq!(all.key_count(), owed);
+        }
+    }
+
+    /// The incremental image/derive merge path visits the incoming chunk, not the destination's
+    /// existing N or 10N entries. The lag fan-out that uses this merge is counted in
+    /// `engine::lag::tests::union_lag_fanout_work_is_independent_of_owed_total`.
+    #[test]
+    fn union_image_derive_merge_work_is_independent_at_two_sizes() {
+        const CHUNK: usize = 32;
+        let key = |i: usize| -> Key { vec![Datum::Int(i as i64)].into() };
+
+        for size in [1_000usize, 10_000] {
+            let mut destination = ViewDirty::for_aliases(1);
+            for i in 0..size {
+                destination.insert_image(0, key(i));
+                destination.insert_derive(0, key(i));
+            }
+            let mut incoming = ViewDirty::for_aliases(1);
+            for i in 0..CHUNK {
+                incoming.insert_image(0, key(size + i));
+                incoming.insert_derive(0, key(size + i));
+            }
+
+            dirty_work::take();
+            destination.merge_union_debt(incoming);
+            assert_eq!(
+                dirty_work::take(),
+                (2 * CHUNK) as u64,
+                "image/derive merge walked the destination at size {size}"
+            );
+            assert_eq!(destination.images[0].len(), size + CHUNK);
+            assert_eq!(destination.derive[0].len(), size + CHUNK);
+            assert_eq!(destination.key_count(), 2 * (size + CHUNK));
+        }
+    }
+
+    /// A retry claim's subtraction (`subtract_keys`, called by `Engine::lag_subtract_branches`) is
+    /// counted with marks, holds and pending names beside N and 10N destination entries. Only the
+    /// fixed claimed keys are visited (one set lookup and removal each); the counter is not reset
+    /// after the subtraction.
+    #[test]
+    fn union_claim_subtraction_is_independent_at_two_sizes() {
+        const CHUNK: usize = 32;
+        let key = |i: usize| -> Key { vec![Datum::Int(i as i64)].into() };
+
+        for size in [1_000usize, 10_000] {
+            let mut resolved = ViewDirty::for_aliases(0);
+            for i in 0..size {
+                resolved.push_mark((0, Datum::Int(i as i64)));
+                resolved.push_hold((1, Datum::Int(i as i64)));
+                resolved.push_name((2, key(i)));
+            }
+            let mut claimed = ViewDirty::for_aliases(0);
+            for i in 0..CHUNK {
+                claimed.push_mark((0, Datum::Int(i as i64)));
+                claimed.push_hold((1, Datum::Int(i as i64)));
+                claimed.push_name((2, key(i)));
+            }
+
+            dirty_work::take();
+            resolved.subtract_keys(&claimed);
+            assert_eq!(
+                dirty_work::take(),
+                (3 * CHUNK) as u64,
+                "subtraction walked the destination at size {size}"
+            );
+            assert_eq!(resolved.marks.len(), size - CHUNK);
+            assert_eq!(resolved.holds.len(), size - CHUNK);
+            assert_eq!(resolved.name_pending.len(), size - CHUNK);
+            assert_eq!(resolved.key_count(), 3 * (size - CHUNK));
+        }
+    }
+
+    /// A debt merge with every key shape and a nested branch visits the incoming entries, not the
+    /// destination's existing N or 10N entries. This covers the former conservative fallback and
+    /// its recursive branch path with one counted operation at both sizes.
+    #[test]
+    fn union_debt_merge_visits_only_incoming_shapes_at_two_sizes() {
+        const CHUNK: usize = 32;
+        let key = |i: usize| -> Key { vec![Datum::Int(i as i64)].into() };
+
+        for size in [1_000usize, 10_000] {
+            let mut destination = ViewDirty::for_aliases(1);
+            {
+                let branch = destination.branch_mut(0, 1);
+                for i in 0..size {
+                    branch.insert_unit_int(i as i64);
+                    branch.insert_image(0, key(i));
+                    branch.insert_derive(0, key(i));
+                    branch.push_mark((0, Datum::Int(i as i64)));
+                    branch.push_hold((1, Datum::Int(i as i64)));
+                    branch.push_name((2, key(i)));
+                }
+            }
+            for i in 0..size {
+                destination.insert_image(0, key(i));
+                destination.insert_derive(0, key(i));
+                destination.push_mark((0, Datum::Int(i as i64)));
+                destination.push_hold((1, Datum::Int(i as i64)));
+                destination.push_name((2, key(i)));
+            }
+
+            let mut incoming = ViewDirty::for_aliases(1);
+            {
+                let branch = incoming.branch_mut(0, 1);
+                for i in 0..CHUNK {
+                    branch.insert_unit_int((size + i) as i64);
+                    branch.insert_image(0, key(size + i));
+                    branch.insert_derive(0, key(size + i));
+                    branch.push_mark((0, Datum::Int((size + i) as i64)));
+                    branch.push_hold((1, Datum::Int((size + i) as i64)));
+                    branch.push_name((2, key(size + i)));
+                }
+            }
+            for i in 0..CHUNK {
+                incoming.insert_image(0, key(size + i));
+                incoming.insert_derive(0, key(size + i));
+                incoming.push_mark((0, Datum::Int((size + i) as i64)));
+                incoming.push_hold((1, Datum::Int((size + i) as i64)));
+                incoming.push_name((2, key(size + i)));
+            }
+
+            dirty_work::take();
+            destination.merge_union_debt(incoming);
+            assert_eq!(
+                dirty_work::take(),
+                (11 * CHUNK) as u64,
+                "debt merge walked the destination at size {size}"
+            );
+            assert_eq!(destination.images[0].len(), size + CHUNK);
+            assert_eq!(destination.derive[0].len(), size + CHUNK);
+            assert_eq!(destination.marks.len(), size + CHUNK);
+            assert_eq!(destination.holds.len(), size + CHUNK);
+            assert_eq!(destination.name_pending.len(), size + CHUNK);
+            let branch = &destination.branches[0];
+            assert_eq!(branch.units.len(), size + CHUNK);
+            assert_eq!(branch.images[0].len(), size + CHUNK);
+            assert_eq!(branch.derive[0].len(), size + CHUNK);
+            assert_eq!(branch.marks.len(), size + CHUNK);
+            assert_eq!(branch.holds.len(), size + CHUNK);
+            assert_eq!(branch.name_pending.len(), size + CHUNK);
+            assert_eq!(destination.key_count(), 11 * (size + CHUNK));
+        }
+    }
+
+    #[test]
+    fn branch_totals_survive_detach_take_and_merge() {
+        let mut root = ViewDirty::for_aliases(0);
+        root.branch_mut(0, 0).insert_unit_int(1);
+        root.branch_mut(1, 0).insert_unit_int(2);
+        assert_eq!(root.key_count(), 2);
+
+        let mut branch = root.take_branch(0);
+        assert_eq!(root.key_count(), 1);
+        assert_eq!(branch.key_count(), 1);
+        branch.insert_unit_int(3);
+        assert_eq!(
+            root.key_count(),
+            1,
+            "a detached branch must not charge its old root"
+        );
+        root.put_branch(0, branch);
+        assert_eq!(root.key_count(), 3);
+
+        let taken = root.take();
+        assert_eq!(taken.key_count(), 3);
+        assert!(root.is_empty());
+        root.merge(taken);
+        assert_eq!(root.key_count(), 3);
+        assert_eq!(root.buffer_bytes(), 3 * INT_KEY_BYTES);
     }
 
     /// A failed refresh's buffer goes back: nothing lost or dropped, images grown to the
@@ -5806,12 +7720,12 @@ mod tests {
         let mut b = ViewDirty::for_aliases(4);
         let k11: Key = vec![Datum::UInt(11)].into();
         let k99: Key = vec![Datum::UInt(99)].into();
-        a.units.insert_int(1);
-        a.images[0].insert(k11.clone());
-        b.images[3].insert(k99.clone());
+        a.insert_unit_int(1);
+        a.insert_image(0, k11.clone());
+        b.insert_image(3, k99.clone());
         b.all = true;
         b.rebuild = true;
-        b.marks.push((0, Datum::Int(5)));
+        b.push_mark((0, Datum::Int(5)));
         a.merge(b);
         assert_eq!(a.images.len(), 4);
         assert!(a.images[0].contains(&k11));
@@ -5823,8 +7737,8 @@ mod tests {
         let mut c = ViewDirty::for_aliases(4);
         let mut d = ViewDirty::for_aliases(2);
         let k88: Key = vec![Datum::UInt(88)].into();
-        c.images[3].insert(k88.clone());
-        d.marks.push((0, Datum::Int(5)));
+        c.insert_image(3, k88.clone());
+        d.push_mark((0, Datum::Int(5)));
         c.merge(d);
         assert_eq!(c.images.len(), 4);
         assert!(c.images[3].contains(&k88));
@@ -5832,32 +7746,33 @@ mod tests {
 
         let mut a = ViewDirty::for_aliases(1);
         let mut b = ViewDirty::for_aliases(1);
-        a.marks.push((0, Datum::Int(5)));
+        a.marks.insert((0, Datum::Int(5)));
         b.marks
             .extend([(0, Datum::Int(5)), (0, Datum::Int(6)), (0, Datum::Int(6))]);
         a.merge(b);
-        assert_eq!(a.marks, vec![(0, Datum::Int(5)), (0, Datum::Int(6))]);
+        assert_eq!(a.marks.len(), 2);
+        assert!(a.marks.contains(&(0, Datum::Int(5))));
+        assert!(a.marks.contains(&(0, Datum::Int(6))));
     }
 
-    /// The held-round merge is counted, not timed: at 1k and 10k distinct marks, each destination
-    /// and incoming element is visited once per pass (3n visits), with no growing `contains` scan.
+    /// The held-round merge is counted, not timed: at 1k and 10k distinct marks on each side, only
+    /// the n incoming marks are visited (one set insertion each); the destination is never walked.
     #[test]
     fn merge_work_is_linear_at_two_sizes() {
         for n in [1_000usize, 10_000] {
             let mut a = ViewDirty::for_aliases(1);
             let mut b = ViewDirty::for_aliases(1);
             for i in 0..n {
-                a.marks.push((0, Datum::Int(i as i64)));
-                b.marks.push((0, Datum::Int((i + n) as i64)));
+                a.marks.insert((0, Datum::Int(i as i64)));
+                b.marks.insert((0, Datum::Int((i + n) as i64)));
             }
             merge_work::take();
             a.merge(b);
             let visited = merge_work::take();
             assert_eq!(a.marks.len(), 2 * n, "both rounds survive at {n}");
             assert_eq!(
-                visited,
-                3 * n as u64,
-                "merge work per incoming mark must stay constant at {n}"
+                visited, n as u64,
+                "merge visited more than its incoming marks at {n}"
             );
         }
     }
@@ -5882,8 +7797,8 @@ mod tests {
     fn take_resets_the_buffer_and_back() {
         let mut d = ViewDirty::for_aliases(2);
         let k3: Key = vec![Datum::UInt(3)].into();
-        d.units.insert_int(1);
-        d.images[1].insert(k3.clone());
+        d.insert_unit_int(1);
+        d.insert_image(1, k3.clone());
         d.all = true;
         let taken = d.take();
         assert_eq!(taken.units.len(), 1);
@@ -6294,7 +8209,7 @@ mod tests {
     /// table (see [`CascadeRoute::name_cols`]). `ent` is a parent the view does not read; `notes`
     /// hangs under it on `eid` (a CASCADE delete), `eid` being the leading column of the primary
     /// key `(eid, seq)` and a projected column.
-    fn name_plan() -> ViewPlan {
+    pub(crate) fn name_plan() -> ViewPlan {
         use crate::catalog::Column;
         let int = |n: &str| Column::new(n, "int", "int unsigned", None, None, None, false);
         gate_plan(
@@ -6307,7 +8222,7 @@ mod tests {
 
     /// The nameable route: `Spj`, a map, and the projected FK `eid` gives its materialized column
     /// name — the fact the fix turns a gap-window `mark_all` into one bounded nameable read.
-    fn name_route(p: &ViewPlan) -> usize {
+    pub(crate) fn name_route(p: &ViewPlan) -> usize {
         let ci = p
             .cascades
             .iter()
@@ -6522,13 +8437,13 @@ mod tests {
         // alive through a child under another FK, so `mark_all` used to be the only recourse.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, ci, &mut d, None, Some(&full_row(&[7, 99, 5]))),
+            feed_map_with_image(&p, ci, &mut d, None, Some(&full_row(&[7, 99, 5])), None),
             Fed::Skipped,
             "a child under a different FK keeps the route cached without naming the deleted parent"
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(&p, ci, &mut d, Some(&full_row(&[10, 1])), None),
+            feed_cascade_with_image(&p, ci, &mut d, Some(&full_row(&[10, 1])), None, None),
             Fed::Recorded
         );
         assert!(
@@ -6540,7 +8455,7 @@ mod tests {
             1,
             "the vanished children are named once: {d:?}"
         );
-        let (route, old) = &d.name_pending[0];
+        let (route, old) = d.name_pending.iter().next().expect("one pending name");
         assert_eq!(*route, ci);
         assert_eq!(old.len(), 1, "one FK column: {d:?}");
         assert!(!old[0].is_null(), "the parent's old key, not a NULL: {d:?}");
@@ -6549,12 +8464,12 @@ mod tests {
         // set is named for the vanished ones — no whole-view refresh either way.
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, ci, &mut d, None, Some(&full_row(&[10, 1, 5]))),
+            feed_map_with_image(&p, ci, &mut d, None, Some(&full_row(&[10, 1, 5])), None),
             Fed::Skipped
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(&p, ci, &mut d, Some(&full_row(&[10, 1])), None),
+            feed_cascade_with_image(&p, ci, &mut d, Some(&full_row(&[10, 1])), None, None),
             Fed::Recorded
         );
         assert!(
@@ -6578,7 +8493,7 @@ mod tests {
             let mut d = ViewDirty::for_aliases(p.aliases.len());
             if keep {
                 assert_eq!(
-                    feed_map(&p, ci, &mut d, None, Some(&full_row(&[10, 1, 5]))),
+                    feed_map_with_image(&p, ci, &mut d, None, Some(&full_row(&[10, 1, 5])), None),
                     Fed::Skipped
                 );
             }
@@ -6635,12 +8550,13 @@ mod tests {
         );
         let ev = d.cascade_budget_events;
         assert_eq!(
-            feed_cascade(
+            feed_cascade_with_image(
                 &p,
                 ci,
                 &mut d,
                 Some(&full_row(&[10, 1])),
-                Some(&full_row(&[11, 1]))
+                Some(&full_row(&[11, 1])),
+                None,
             ),
             Fed::Recorded
         );
@@ -6668,7 +8584,7 @@ mod tests {
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         note_cascade_over_budget(&mut d, ci);
         assert_eq!(
-            feed_cascade(&p, ci, &mut d, Some(&full_row(&[10, 1])), None),
+            feed_cascade_with_image(&p, ci, &mut d, Some(&full_row(&[10, 1])), None, None),
             Fed::Recorded
         );
         assert_eq!(
@@ -6761,7 +8677,7 @@ mod tests {
             1,
             "drain, a delete: the vanished children are named by the bounded read: {d:?}"
         );
-        let (route, old) = &d.name_pending[0];
+        let (route, old) = d.name_pending.iter().next().expect("one pending name");
         assert_eq!(*route, ci, "the latched route answers for itself: {d:?}");
         assert_eq!(old.len(), 1, "one FK column: {d:?}");
         assert!(
@@ -6778,7 +8694,7 @@ mod tests {
     /// A cascade child grouped BY its FK (the `wc_notes_by_set` shape: `sets_notes` under a
     /// `SET NULL` parent, `GROUP BY set_id`) is a UNIT route, not a map route — the group key IS
     /// the FK, so `unit_from_parent` is `Some` and the parent's change marks the old and NULL
-    /// groups directly (see `feed_cascade`). It therefore never reaches `feed_mapped_cascade` or
+    /// groups directly (see `feed_cascade_with_image`). It therefore never reaches `feed_mapped_cascade` or
     /// the nameable read; the fix's `map.is_some()` gate leaves it alone. This pins why the gate
     /// does not need to cover it, and that a grouped view is never nameable.
     #[test]
@@ -6855,17 +8771,18 @@ mod tests {
         );
         let mut d = ViewDirty::for_aliases(p.aliases.len());
         assert_eq!(
-            feed_map(&p, notes, &mut d, None, Some(&full_row(&[1, 10, 5]))),
+            feed_map_with_image(&p, notes, &mut d, None, Some(&full_row(&[1, 10, 5])), None),
             Fed::Skipped
         );
         d.cache.gap = true;
         assert_eq!(
-            feed_cascade(
+            feed_cascade_with_image(
                 &p,
                 notes,
                 &mut d,
                 Some(&full_row(&[10, 1])),
-                Some(&full_row(&[11, 1]))
+                Some(&full_row(&[11, 1])),
+                None,
             ),
             Fed::Recorded
         );
@@ -7504,7 +9421,7 @@ mod tests {
         let dv = Derivation::of(t, &[6], p.family).unwrap();
         assert_eq!(dv.cols, vec![0]);
         let sql = dv.sql(2);
-        let ph = &t.columns[0].param;
+        let ph = t.columns[0].param.mysql();
         assert!(
             sql.starts_with("SELECT ")
                 && sql.contains("`_lv_d`.`a` + 2")
@@ -7543,7 +9460,7 @@ mod tests {
         let p = shifted_plan("CREATE VIEW v AS SELECT s, COUNT(*) AS n FROM t GROUP BY s");
         let t = &p.aliases[0].table;
         let dv = Derivation::of(t, &[6], p.family).unwrap();
-        let ph = &t.columns[0].param;
+        let ph = t.columns[0].param.mysql();
         let sql = dv.sql(1);
         assert!(
             sql.ends_with(&format!(
@@ -7607,7 +9524,8 @@ mod tests {
                 && sql.contains("`_lv_d`.`a` + 2")
                 && sql.ends_with(&format!(
                     "(SELECT {} AS `a` UNION ALL SELECT {}) AS `_lv_d`",
-                    a.table.columns[0].param, a.table.columns[0].param
+                    a.table.columns[0].param.mysql(),
+                    a.table.columns[0].param.mysql()
                 )),
             "the image over (a, s): {sql}"
         );

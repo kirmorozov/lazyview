@@ -1,57 +1,14 @@
 #!/usr/bin/env bash
-# #376: build ONE linux/<arch> image of the Dockerfile for the `image smoke + end-to-end`
-# (e2e) job of ci.yml, and let the step pass when the ONLY failure was the GitHub Actions
-# cache write on a run that outlived its pull request.
+# Build one linux/<arch> image for ci.yml's e2e job.
+# LV_IMAGE_ARCHIVE selects an OCI archive with max provenance and SBOM; without it,
+# the original loaded-image mode is retained. Only the exact #376 cache-write
+# denial is tolerated, and only when the required image output survives.
 #
-# The defect this exists for (issue #376; runs 45582567735 of #371 and 45548822450 of #364,
-# both on 2026-11-25): the two e2e build steps exported their per-platform build cache
-# unconditionally (`cache-to: type=gha,scope=image-<arch>,mode=max`). A pull_request run
-# whose PR is merged (and its head branch deleted) while this leg is still queued or
-# running gets a token with NO writable cache scopes, and buildx then dies in
-# `#25 exporting to GitHub Actions Cache` with
-#     ERROR: failed to reserve cache: cache write denied: token has no writable scopes
-# AFTER the image was already built and imported into docker (`#24 importing to docker
-# DONE`) -- so the job died on a cache write before its smoke test ever ran, red against a
-# head that had been green before the merge. A plain `continue-on-error` on the build step
-# would also swallow real build breaks, so the tolerance is an exact error-string match
-# PLUS the proof that the image is really loaded, and everything else stays red.
-#
-#   scripts/ci-image-build.sh [--self-test] <linux/amd64|linux/arm64> <image:tag>
-#
-# What it does, in order:
-#   1. `docker buildx build --platform <p> --load --tag <image> --build-arg REVISION=<rev>
-#      --provenance=false --sbom=false <cache flags> .`, tee'd to a log file
-#      (LV_IMAGE_BUILD_LOG, default build-<arch>.log) -- the same build docker/build-push-action
-#      ran here before (it is why the log exists at all: the action gave the job no log to
-#      match), with the SAME per-platform gha cache scopes the publish job builds from:
-#      amd64 restores image-amd64, arm64 restores image-amd64 + image-arm64 (warm cross-arch
-#     layers), and each exports its own scope with mode=max. publish-image.yml still only
-#      assembles from these caches, and scan-image still rebuilds as a cache hit;
-#   2. exit 0 while the build passed;
-#   3. when it failed: tolerate it -- and ONLY it -- when the log holds buildx's exact
-#      cache-export denial (DENIAL below) AND `docker image inspect` finds the tagged image.
-#      Both facts together prove the image was built and imported and the cache write was
-#      the thing that failed. A denial without a loaded image (the import itself broke) or a
-#      failure with an image but no denial is exit 1: the carve-out never widens.
-#
-# Exit codes:
-#   0  the image is built and loaded in docker (possibly without the cache write);
-#   1  the build failed for any other reason (real build red stays red);
-#   2  usage -- unknown platform, no image, no revision (a workflow bug, not a build one).
-#
-# Env (CI provides the first two):
-#   REVISION            the commit the image records (default $GITHUB_SHA)
-#   GITHUB_SHA          fallback for REVISION
-#   LV_IMAGE_BUILD_LOG  where the tee'd build log goes (default build-<arch>.log)
-#   LV_DOCKER           the docker binary (default "docker"; the --self-test seam)
-#
-# Run by the two build steps of ci.yml's e2e job. `scripts/ci-image-build.sh --self-test`
-# (run by `lint`) drives every case above through a stubbed docker -- no buildx, no daemon,
-# no cache service -- and checks the wiring in ci.yml and publish-image.yml the fix depends
-# on: the e2e job must keep calling this script, its build steps must not grow back an
-# unconditional cache-to or a continue-on-error, the smoke steps must stay unconditional
-# (exit 0 here is what lets them run), and the two cache scopes must still be the ones
-# publish-image.yml restores. So this gate cannot regress to #376 silently.
+# usage: scripts/ci-image-build.sh [--self-test] <linux/amd64|linux/arm64> <image:tag>
+# Env: REVISION/GITHUB_SHA, LV_IMAGE_BUILD_LOG, LV_IMAGE_ARCHIVE,
+# LV_IMAGE_METADATA, LV_IMAGE_PROVENANCE_BUILDER_ID, LV_DOCKER.
+# Exit codes: 0 output ready; 1 build failed; 2 usage or invalid metadata.
+# --self-test covers the build cases and the ci.yml/publish-image.yml wiring.
 set -uo pipefail
 
 # The exact buildx export failure of #376 (matched as a fixed string, never a pattern).
@@ -79,6 +36,12 @@ self_test() {
   cat >"$dir/docker" <<'STUB'
 #!/usr/bin/env bash
 d=${LV_STUB_DIR:?stub docker: LV_STUB_DIR unset}
+make_archive() {
+  [ -n "${LV_IMAGE_ARCHIVE:-}" ] || return 0
+  mkdir -p "$(dirname "$LV_IMAGE_ARCHIVE")" "$d/oci"
+  printf '%s\n' '{"schemaVersion":2,"manifests":[{"digest":"sha256:00"}]}' >"$d/oci/index.json"
+  tar -cf "$LV_IMAGE_ARCHIVE" -C "$d/oci" index.json
+}
 case "$1" in
   buildx)                        # docker buildx build ...
     [ "$2" = build ] || { echo "stub docker: unexpected buildx subcommand: $2" >&2; exit 64; }
@@ -96,12 +59,14 @@ case "$1" in
         echo "#22 exporting to docker image format DONE"
         echo "#24 importing to docker DONE"
         printf '%s\n' "$tag" >>"$d/have"
+        make_archive
         exit 0 ;;
       denied|denied-no-image)
         # the real #376 shape: the image imports first (#24 DONE), the cache export dies after
         echo "#22 exporting to docker image format DONE"
         echo "#24 importing to docker DONE"
         [ "$mode" = denied ] && printf '%s\n' "$tag" >>"$d/have"
+        [ "$mode" = denied-no-image ] || make_archive
         echo "#25 exporting to GitHub Actions Cache"
         echo "#25 ERROR: failed to reserve cache: cache write denied: token has no writable scopes" >&2
         echo "ERROR: failed to build: failed to solve: failed to reserve cache: cache write denied: token has no writable scopes" >&2
@@ -134,7 +99,7 @@ STUB
   chmod +x "$dir/docker"
   rev=1111111111111111111111111111111111111111
 
-  reset() { rm -f "$dir/buildx.args" "$dir/have"; }
+  reset() { rm -f "$dir/buildx.args" "$dir/have" "$dir/archive.tar"; rm -rf "$dir/oci"; }
   # run_case <name> <mode> <platform> <want rc> [expect-substring ...]
   run_case() {
     local name=$1 mode=$2 platform=$3 want=$4
@@ -142,7 +107,9 @@ STUB
     reset
     printf '%s\n' "$mode" >"$dir/mode"
     out=$(LV_STUB_DIR="$dir" LV_DOCKER="$dir/docker" REVISION="$rev" \
-          LV_IMAGE_BUILD_LOG="$dir/build.log" \
+          LV_IMAGE_BUILD_LOG="$dir/build.log" LV_IMAGE_ARCHIVE="${LV_TEST_ARCHIVE:-}" \
+          LV_IMAGE_METADATA="${LV_TEST_METADATA:-}" \
+          LV_IMAGE_PROVENANCE_BUILDER_ID="${LV_TEST_PROVENANCE_BUILDER_ID:-}" \
           bash "$self" "$platform" lazyview:ci-selftest 2>&1); rc=$?
     if [ "$rc" != "$want" ]; then
       n_fail=$((n_fail + 1)); echo "FAIL $name: rc $rc, want $want"
@@ -160,21 +127,27 @@ STUB
     n_pass=$((n_pass + 1)); echo "ok   $name (rc $rc)"
   }
 
-  # The decisions: only the cache-write denial on an already-loaded image passes.
+  # Default loaded-image and archive cases share the exact denial gate.
   run_case "build ok"                          ok               linux/amd64 0
   run_case "cache write denied, image loaded"  denied           linux/amd64 0 "::warning::" "#376"
   run_case "denied but image never imported"   denied-no-image  linux/amd64 1 "::error::"
   run_case "real build failure"                build-fail       linux/amd64 1 "::error::"
   run_case "failure after load, no denial"     fail-with-image  linux/amd64 1 "::error::"
   run_case "arm64 cache write denied"          denied           linux/arm64 0 "::warning::"
+  LV_TEST_ARCHIVE="$dir/archive.tar"
+  run_case "archive build ok"                  ok               linux/amd64 0
+  run_case "archive cache write denied"        denied           linux/amd64 0 "::warning::" "#376"
+  run_case "archive denial without archive"    denied-no-image  linux/amd64 1 "::error::"
+  unset LV_TEST_ARCHIVE
 
-  # The buildx call keeps everything the action did: the platform, the load, the tag, the
-  # revision, no provenance/SBOM, and the same per-platform cache scopes and mode=max export.
+  # Check both output modes, metadata flags, and the per-platform cache scopes.
   check_args() { # <name> <platform> <flag>...
     local name=$1 platform=$2
     shift 2
     reset; printf 'ok\n' >"$dir/mode"
     LV_STUB_DIR="$dir" LV_DOCKER="$dir/docker" REVISION="$rev" LV_IMAGE_BUILD_LOG="$dir/build.log" \
+      LV_IMAGE_ARCHIVE="${LV_TEST_ARCHIVE:-}" LV_IMAGE_METADATA="${LV_TEST_METADATA:-}" \
+      LV_IMAGE_PROVENANCE_BUILDER_ID="${LV_TEST_PROVENANCE_BUILDER_ID:-}" \
       bash "$self" "$platform" lazyview:ci-selftest >/dev/null 2>&1
     local a missing=0
     for a in "$@"; do
@@ -195,6 +168,27 @@ STUB
     --cache-from type=gha,scope=image-amd64 \
     --cache-from type=gha,scope=image-arm64 \
     --cache-to type=gha,scope=image-arm64,mode=max
+  LV_TEST_ARCHIVE="$dir/archive.tar"
+  LV_TEST_METADATA='{"labels":{"org.opencontainers.image.version":"edge","org.opencontainers.image.created":"2026-12-27T00:00:00Z","org.opencontainers.image.source":"https://github.com/kirmorozov/lazyview"},"annotations":["manifest:test.manifest=yes","index:test.index=yes"]}'
+  check_args "archive build call" linux/amd64 \
+    --platform linux/amd64 --output "type=oci,dest=$dir/archive.tar" \
+    --tag lazyview:ci-selftest --build-arg "REVISION=$rev" \
+    --provenance=mode=max --sbom=true \
+    --label org.opencontainers.image.version=edge \
+    --label org.opencontainers.image.created=2026-12-27T00:00:00Z \
+    --label org.opencontainers.image.source=https://github.com/kirmorozov/lazyview \
+    --annotation manifest:test.manifest=yes --annotation index:test.index=yes \
+    --build-arg VERSION=edge --build-arg CREATED=2026-12-27T00:00:00Z \
+    --build-arg SOURCE=https://github.com/kirmorozov/lazyview \
+    --cache-from type=gha,scope=image-amd64 \
+    --cache-to type=gha,scope=image-amd64,mode=max
+  if grep -qxF -- '--load' "$dir/buildx.args"; then
+    echo "FAIL archive build call: --load cannot export an attested index"
+    n_fail=$((n_fail + 1))
+  else
+    n_pass=$((n_pass + 1)); echo "ok   archive build call has no --load"
+  fi
+  unset LV_TEST_ARCHIVE LV_TEST_METADATA
 
   # Usage errors are exit 2 (a workflow bug fails loudly, before any build).
   for bad in "linux/riscv64 img" "linux/amd64"; do
@@ -217,7 +211,7 @@ STUB
     awk -v t="      - name: $1" '
       $0 == t { on = 1; print; next }
       on && (/^      (- |#)/ || /^    [^ ]/ || /^  [^ ]/) { exit }
-      on { print }' "$ci"
+      on { print }' "${step_file:-$ci}"
   }
   check_wiring() { # <name> <block-name> <must-have>...   (a '-' prefix: must-NOT-have)
     local name=$1 block; block=$(step_block "$2"); shift 2
@@ -232,34 +226,50 @@ STUB
     else n_fail=$((n_fail + 1)); fi
   }
   if [ -f "$ci" ] && [ -f "$pub" ]; then
-    # The build steps call this script and are NOT an action step with a tolerant outcome:
-    # the only tolerance is the exact one inside this script (#376).
-    check_wiring "e2e amd64 build uses the script" "build linux/amd64" \
-      'scripts/ci-image-build.sh linux/amd64 "$AMD64_IMAGE"' -build-push-action -'uses:' -continue-on-error
-    check_wiring "e2e arm64 build uses the script" "build linux/arm64" \
-      'scripts/ci-image-build.sh linux/arm64 "$ARM64_IMAGE"' -build-push-action -'uses:' -continue-on-error
-    # The smoke steps are unconditional and sit after the build: exit 0 here is exactly what
-    # lets them run -- the triage proof ("the smoke step actually executed").
+    step_file=$ci
+    check_wiring "e2e amd64 build uses archive script" "build linux/amd64" \
+      'scripts/ci-image-build.sh linux/amd64 "$AMD64_IMAGE"' 'LV_IMAGE_ARCHIVE: image-amd64.tar' 'LV_IMAGE_METADATA:' -build-push-action -'uses:' -continue-on-error
+    check_wiring "e2e arm64 build uses archive script" "build linux/arm64" \
+      'scripts/ci-image-build.sh linux/arm64 "$ARM64_IMAGE"' 'LV_IMAGE_ARCHIVE: image-arm64.tar' 'LV_IMAGE_METADATA:' -build-push-action -'uses:' -continue-on-error
+    check_wiring "amd64 archive is loaded" "load linux/amd64 archive" \
+      'skopeo copy --override-arch amd64 oci-archive:image-amd64.tar "docker-daemon:$AMD64_IMAGE"' -'if:'
+    check_wiring "arm64 archive is loaded" "load linux/arm64 archive" \
+      'skopeo copy --override-arch arm64 oci-archive:image-arm64.tar "docker-daemon:$ARM64_IMAGE"' -'if:'
     check_wiring "amd64 smoke runs unconditionally" "smoke test linux/amd64" \
       'make docker-smoke IMAGE="$AMD64_IMAGE"' -'if:'
     check_wiring "arm64 smoke runs unconditionally" "smoke test linux/arm64 (QEMU)" \
       'make docker-smoke IMAGE="$ARM64_IMAGE"' -'if:'
-    # No unconditional cache write ever comes back into the workflow (that was #376), and the
-    # readers keep their scopes: scan-image's warm-hit restore, and the scopes publish-image.yml
-    # assembles from ("the publish job ... only assembles and pushes" -- the #376 dependency note).
+    check_wiring "image archives are uploaded" "upload image archives" \
+      'name: image-archives' 'image-amd64.tar' 'image-arm64.tar' 'if-no-files-found: error'
+    check_wiring "scan downloads image archives" "download image archives" \
+      'actions/download-artifact@' 'name: image-archives' 'path: image-archives'
+    check_wiring "scan identifies the archive" "identify the scanned archive" \
+      'tar -xf "$SCAN_ARCHIVE" -C "$SCAN_ROOT"' 'skopeo inspect --raw "oci-archive:$SCAN_ARCHIVE"' 'scan archive digest='
+    check_wiring "scan uses the archive input" "scan the image" \
+      './trivy image --input "$SCAN_ROOT"' -build-push-action -'cache-from:'
     grep -qF 'cache-to:' "$ci" && { echo "FAIL ci.yml carries a cache-to key again (the unconditional export of #376)"; n_fail=$((n_fail + 1)); } \
       || { n_pass=$((n_pass + 1)); echo "ok   ci.yml has no cache-to key left"; }
-    grep -qF 'cache-from: type=gha,scope=image-amd64' "$ci" \
-      && { n_pass=$((n_pass + 1)); echo "ok   scan-image keeps its cache-from"; } \
-      || { echo "FAIL scan-image lost cache-from: type=gha,scope=image-amd64"; n_fail=$((n_fail + 1)); }
-    local scope
-    for scope in image-amd64 image-arm64; do
-      grep -qF "type=gha,scope=$scope" "$pub" \
-        && { n_pass=$((n_pass + 1)); echo "ok   publish-image.yml still restores $scope"; } \
-        || { echo "FAIL publish-image.yml no longer restores $scope: it would stop assembling from this build's cache"; n_fail=$((n_fail + 1)); }
-    done
-    # The script still matches the exact #376 string (a paraphrased match silently matches
-    # nothing and the leg goes back to red -- #374's drift class, checked from the inside).
+    grep -qF 'metadata: ${{ needs.e2e.outputs.metadata }}' "$ci" \
+      && { n_pass=$((n_pass + 1)); echo "ok   publish calls receive e2e metadata"; } \
+      || { echo "FAIL publish calls lack e2e metadata"; n_fail=$((n_fail + 1)); }
+    step_file=$pub
+    check_wiring "publish downloads image archives" "download image archives" \
+      'actions/download-artifact@' 'name: image-archives' 'path: image-archives'
+    check_wiring "publish pushes archived indexes" "push the archived images" \
+      'scripts/ci-image-publish.sh push' -build-push-action
+    check_wiring "publish assembles the archived indexes" "create and push the multi-arch index" \
+      'scripts/ci-image-publish.sh index'
+    grep -qF 'copy --all --preserve-digests' "$root/scripts/ci-image-publish.sh" \
+      && { n_pass=$((n_pass + 1)); echo "ok   publish script preserves archive digests"; } \
+      || { echo "FAIL publish script lost digest-preserving copy"; n_fail=$((n_fail + 1)); }
+    grep -qF 'buildx imagetools create' "$root/scripts/ci-image-publish.sh" \
+      && { n_pass=$((n_pass + 1)); echo "ok   publish script assembles the index"; } \
+      || { echo "FAIL publish script lost imagetools create"; n_fail=$((n_fail + 1)); }
+    check_wiring "publish attests the assembled index" "attest build provenance" \
+      'subject-digest: ${{ steps.index.outputs.digest }}'
+    grep -qF 'METADATA: ${{ inputs.metadata }}' "$pub" \
+      && { n_pass=$((n_pass + 1)); echo "ok   publish reads the caller metadata"; } \
+      || { echo "FAIL publish lacks the caller metadata input"; n_fail=$((n_fail + 1)); }
     grep -qF -- "$DENIAL" "$self" \
       && { n_pass=$((n_pass + 1)); echo "ok   the denial literal is still '$DENIAL'"; } \
       || { echo "FAIL the DENIAL literal drifted from the buildx export error"; n_fail=$((n_fail + 1)); }
@@ -315,6 +325,44 @@ fi
 
 arch=${platform#linux/}
 log=${LV_IMAGE_BUILD_LOG:-build-$arch.log}
+archive=${LV_IMAGE_ARCHIVE:-}
+output=(--load)
+attest=(--provenance=false --sbom=false)
+if [ -n "$archive" ]; then
+  output=(--output "type=oci,dest=$archive")
+  if [ -n "${LV_IMAGE_PROVENANCE_BUILDER_ID:-}" ]; then
+    attest=(--attest "type=provenance,mode=max,builder-id=$LV_IMAGE_PROVENANCE_BUILDER_ID" --sbom=true)
+  else
+    attest=(--provenance=mode=max --sbom=true)
+  fi
+fi
+metadata_args=()
+if [ -n "${LV_IMAGE_METADATA:-}" ]; then
+  if ! labels=$(jq -r '.labels | to_entries[] | "\(.key)=\(.value)"' <<<"$LV_IMAGE_METADATA") ||
+     ! annotations=$(jq -r '.annotations[]' <<<"$LV_IMAGE_METADATA") ||
+     ! version=$(jq -r '.labels["org.opencontainers.image.version"] // empty' <<<"$LV_IMAGE_METADATA") ||
+     ! created=$(jq -r '.labels["org.opencontainers.image.created"] // empty' <<<"$LV_IMAGE_METADATA") ||
+     ! source=$(jq -r '.labels["org.opencontainers.image.source"] // empty' <<<"$LV_IMAGE_METADATA"); then
+    echo "::error::ci-image-build: LV_IMAGE_METADATA is not metadata-action JSON" >&2
+    exit 2
+  fi
+  if [ -z "$version" ] || [ -z "$created" ] || [ -z "$source" ]; then
+    echo "::error::ci-image-build: LV_IMAGE_METADATA lacks version, created, or source" >&2
+    exit 2
+  fi
+  while IFS= read -r label; do
+    [ -z "$label" ] || metadata_args+=(--label "$label")
+  done <<<"$labels"
+  while IFS= read -r annotation; do
+    [ -z "$annotation" ] || metadata_args+=(--annotation "$annotation")
+  done <<<"$annotations"
+  metadata_args+=(--build-arg "VERSION=$version" --build-arg "CREATED=$created" --build-arg "SOURCE=$source")
+fi
+archive_ok() {
+  [ -n "$archive" ] && [ -s "$archive" ] &&
+    tar -xOf "$archive" index.json 2>/dev/null |
+      jq -e '.schemaVersion == 2 and (.manifests | length > 0)' >/dev/null 2>&1
+}
 
 # One buildx build, the log tee'd so the verdict below can match it (and the runner log shows
 # it live). pipefail: the build's exit status wins over tee's.
@@ -322,27 +370,32 @@ set -o pipefail
 if "$DOCKER" buildx build \
     --progress=plain \
     --platform "$platform" \
-    --load \
+    "${output[@]}" \
     --tag "$image" \
     --build-arg "REVISION=$revision" \
-    --provenance=false \
-    --sbom=false \
+    "${attest[@]}" \
+    "${metadata_args[@]}" \
     "${cache_from[@]}" \
     --cache-to "$cache_to" \
     . 2>&1 | tee "$log"; then
-  exit 0
+  if [ -z "$archive" ] || archive_ok; then
+    exit 0
+  fi
+  echo "::error::$image: buildx succeeded without a readable OCI archive at $archive" >&2
+  exit 1
 fi
 
-# The build failed. #376: a run whose pull request was merged or closed while this leg was
-# queued gets a token with no writable cache scopes; that export failure happens after
-# buildx imported the image, and the loaded image is all this job consumes (the smoke test
-# and the end-to-end run `docker run` it). Pass ONLY that one failure: the exact denial in
-# the log AND the tagged image in the daemon. A denial whose import never completed, or a
-# completed import with any other failure, is a red the run has to explain (#376: a silent
-# rerun or a wide continue-on-error is the wrong reflex).
-if grep -qF -- "$DENIAL" "$log" 2>/dev/null && "$DOCKER" image inspect "$image" >/dev/null 2>&1; then
-  echo "::warning::$image: the image was built and loaded into docker; only the GitHub Actions cache write failed ($DENIAL -- a run whose pull request was merged or closed before this leg). The loaded image is what the smoke test and the end-to-end check consume, so the leg passes without the cache (#376)."
-  exit 0
+# Tolerate only the exact #376 cache denial when the required image output survives.
+if grep -qF -- "$DENIAL" "$log" 2>/dev/null; then
+  if { [ -n "$archive" ] && archive_ok; } ||
+     { [ -z "$archive" ] && "$DOCKER" image inspect "$image" >/dev/null 2>&1; }; then
+    echo "::warning::$image: the image output survived; only the GitHub Actions cache write failed ($DENIAL -- a run whose pull request was merged or closed before this leg). The image output is what the smoke test and the end-to-end check consume, so the leg passes without the cache (#376)."
+    exit 0
+  fi
 fi
-echo "::error::$image: the $platform build failed for a reason other than the post-merge cache write (#376): the log needs '$DENIAL' AND the tagged image needs to be in docker -- missing either, this is a real build failure and stays red. The build log is above (tee'd to $log)." >&2
+if [ -n "$archive" ]; then
+  echo "::error::$image: the $platform build failed and no readable OCI archive survived (the log needs '$DENIAL' AND a valid archive); this is a real build failure and stays red. The build log is above (tee'd to $log)." >&2
+else
+  echo "::error::$image: the $platform build failed for a reason other than the post-merge cache write (#376): the log needs '$DENIAL' AND the tagged image needs to be in docker -- missing either, this is a real build failure and stays red. The build log is above (tee'd to $log)." >&2
+fi
 exit 1

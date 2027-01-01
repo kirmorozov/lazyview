@@ -297,7 +297,7 @@ fn serde_json_text(j: &mysql_async::binlog::jsonb::Value<'_>) -> Option<String> 
 
 /// The date family of the map — the columns D5's zero-date rule speaks of. One definition for
 /// both readers of PostgreSQL's text: the target's diff read asks the same question of the same
-/// `data_type` (`src/target/postgres.rs`'s `cell_value`), and the rule may not answer them
+/// `data_type` (`src/target/postgres.rs`'s `CellRead`), and the rule may not answer them
 /// differently. Case-insensitive, as that read has always been.
 pub(crate) fn is_date_family(data_type: &str) -> bool {
     data_type.eq_ignore_ascii_case("date")
@@ -399,11 +399,6 @@ impl<'a> PgRowImage<'a> {
     /// answers the question rather than assuming it away.
     pub fn partial_at(&self, c: usize) -> bool {
         matches!(self.cell(c), Some(crate::pgoutput::Column::Unchanged))
-    }
-
-    /// Whether column `c` can be read: [`Self::present_at`] and not [`Self::partial_at`].
-    pub fn readable_at(&self, c: usize) -> bool {
-        self.present_at(c) && !self.partial_at(c)
     }
 
     /// Column `c` as the [`Datum`] the core keys and binds it by, decoded as `col` declares it.

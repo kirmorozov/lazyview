@@ -733,3 +733,325 @@ fn reg_unreferenced_update_on_fk_parent() {
         eng.stop().await
     });
 }
+
+// ------------------------------------------------------------------------------------------------
+// Keyless rewrites: a unit of a view without row identity is rewritten as a multiset, its new
+// rows first, then each old value no new row carries deleted by its exact value (#399). The
+// delete compares as the server does, so the diff has to as well: a value the diff tells apart
+// from an old one but the server holds as the same value is deleted with the old one — the unit's
+// rows are lost. The views below are keyless: `l` maps straight to the unit (`l.item_id = i.id`)
+// and carries no lineage, so no row key identifies their rows.
+
+const KEYLESS_DDL: &[&str] = &[
+    "CREATE TABLE dk_item (id INT PRIMARY KEY, kind INT NOT NULL, sgn INT NOT NULL)",
+    "CREATE TABLE dk_grp (id INT PRIMARY KEY, rate DECIMAL(10,4) NOT NULL)",
+    "CREATE TABLE dk_link (item_id INT NOT NULL, grp_id INT NOT NULL, \
+     PRIMARY KEY (item_id, grp_id))",
+    "CREATE TABLE dk_extra (id INT PRIMARY KEY, item_id INT NOT NULL, grp_id INT NOT NULL, \
+     c DECIMAL(10,2) NULL, w DOUBLE NULL, \
+     label VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL)",
+    "INSERT INTO dk_item VALUES (1, 1, 1), (2, 2, 1), (3, 2, 1)",
+    "INSERT INTO dk_grp VALUES (10, 1.5), (20, 2)",
+    "INSERT INTO dk_link VALUES (1, 10), (2, 10), (3, 10), (3, 20)",
+    "INSERT INTO dk_extra VALUES (1, 2, 10, 5.25, 1.5, 'abc'), (2, 3, 20, NULL, 0, 'cafe')",
+];
+
+const KEYLESS_FROM: &str = "FROM dk_item i JOIN dk_link l ON l.item_id = i.id \
+                            LEFT JOIN dk_grp g ON g.id = l.grp_id \
+                            LEFT JOIN dk_extra x ON x.item_id = i.id AND x.grp_id = l.grp_id";
+
+/// One view of a keyless leg, read the way its table holds the values (the plain oracle compares
+/// the text the server sends, which for these values is not the text the column holds: the
+/// comparison the engine itself must not make): `expected` reads the definition's rows on the
+/// source, `mysql` and `pg` are the column list read from the view's table on the source or on a
+/// PostgreSQL target, in the same order and under the same names.
+struct HeldRead {
+    view: &'static str,
+    expected: String,
+    mysql: &'static str,
+    pg: &'static str,
+}
+
+/// The rows of a PostgreSQL query, every column read as text, under `columns`' names.
+async fn pg_rows(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    columns: &[String],
+) -> Result<oracle::Table> {
+    let rows = client
+        .query(sql, &[])
+        .await
+        .with_context(|| format!("PostgreSQL: {sql}"))?;
+    Ok(oracle::Table {
+        columns: columns.to_vec(),
+        rows: rows
+            .iter()
+            .map(|r| {
+                (0..columns.len())
+                    .map(|i| r.get::<_, Option<String>>(i).map(String::into_bytes))
+                    .collect()
+            })
+            .collect(),
+    })
+}
+
+/// One leg of a keyless rewrite test: the fixture, `specs` started (each view `reads` names on
+/// the PostgreSQL target `pgdb` when the leg has one, the others on the source), then each step's
+/// statements run as one batch and every read compared once the engine has applied everything,
+/// with no whole-view rebuild on the way (the rewrite under test is the unit's recompute).
+async fn keyless_leg(
+    ctx: &Ctx,
+    tag: &str,
+    specs: &[ViewSpec],
+    reads: &[HeldRead],
+    steps: &[(&[&str], &str)],
+    pgdb: Option<&pg::PgDb>,
+) -> Result<()> {
+    let db = ctx.new_db(tag).await?;
+    let mut c = db.conn().await?;
+    exec_all(&mut c, KEYLESS_DDL).await?;
+    let specs: Vec<ViewSpec> = specs
+        .iter()
+        .cloned()
+        .map(|s| match pgdb {
+            Some(_) if reads.iter().any(|r| r.view == s.name) => s.with_targets("pg"),
+            _ => s,
+        })
+        .collect();
+    let env = pgdb
+        .map(|p| target_env(&[("pg", &p.dsn)]))
+        .unwrap_or_default();
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &ov_refs(&env)).await?;
+    let on_pg = match pgdb {
+        Some(p) => Some((p.client().await?, p.schema.as_str())),
+        None => None,
+    };
+    held_as_defined(&mut eng, &mut c, reads, on_pg.as_ref(), "initial").await?;
+    for (statements, what) in steps {
+        let before = eng.snapshot();
+        exec_all(&mut c, statements).await?;
+        held_as_defined(&mut eng, &mut c, reads, on_pg.as_ref(), what).await?;
+        let d = eng.snapshot().since(&before);
+        ensure!(
+            d.full_rebuilds == 0,
+            "'{what}' rebuilt a view instead of recomputing its units: {}",
+            fmt_snapshot(&d)
+        );
+    }
+    eng.stop().await
+}
+
+/// Waits until the engine has applied everything, then compares each of `reads` (on the
+/// PostgreSQL target `pg`, its client and schema, when the leg has one).
+async fn held_as_defined(
+    eng: &mut Engine,
+    c: &mut mysql_async::Conn,
+    reads: &[HeldRead],
+    on_pg: Option<&(tokio_postgres::Client, &str)>,
+    what: &str,
+) -> Result<()> {
+    eng.wait_caught_up_progressive(c, t_catchup())
+        .await
+        .with_context(|| format!("catch-up before check '{what}'"))?;
+    eng.check_alive()?;
+    for r in reads {
+        let e = oracle::fetch(c, &r.expected).await?;
+        let a = match on_pg {
+            Some((client, schema)) => {
+                let sql = format!(
+                    "SELECT {} FROM {}.{}",
+                    r.pg,
+                    pg::qid(schema),
+                    pg::qid(r.view)
+                );
+                pg_rows(client, &sql, &e.columns).await?
+            }
+            None => oracle::fetch(c, &format!("SELECT {} FROM {}", r.mysql, r.view)).await?,
+        };
+        if let Some(d) = oracle::diff_tables(&e, &a, 15) {
+            bail!(
+                "check '{what}': view `{}` differs from its definition:\n{d}",
+                r.view
+            );
+        }
+    }
+    Ok(())
+}
+
+/// [`keyless_leg`] on the source, then over a PostgreSQL target when one is published (the
+/// target writes the same diff with the same keyless deletes, `crate::target::postgres`). The
+/// target leg runs whatever the source leg found, and the test reports both: each is its own
+/// evidence of the target's writes.
+async fn keyless_legs(
+    ctx: &Ctx,
+    tag: &str,
+    specs: &[ViewSpec],
+    reads: &[HeldRead],
+    steps: &[(&[&str], &str)],
+) -> Result<()> {
+    let source = keyless_leg(ctx, tag, specs, reads, steps, None).await;
+    let leg = format!("{tag} (postgres target)");
+    let target = match pg::pg_target_or_note(ctx, &leg, "regressions (postgres target)") {
+        Some(server) => {
+            let pgdb = pg::new_pg_db(&server, &format!("{tag}_pg")).await?;
+            pg::leg_ran(&ctx.test, &leg, &server);
+            let r = keyless_leg(ctx, &format!("{tag}_pg"), specs, reads, steps, Some(&pgdb)).await;
+            let _ = pg::drop_dbs(std::slice::from_ref(&pgdb)).await;
+            r
+        }
+        None => Ok(()),
+    };
+    match (source, target) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(e.context("source leg")),
+        (Ok(()), Err(e)) => Err(e.context("postgres target leg")),
+        (Err(s), Err(t)) => bail!("source leg: {s:#}\npostgres target leg: {t:#}"),
+    }
+}
+
+/// The DECIMAL views' reads: `pct` at its column's scale on the definition's side.
+fn decimal_reads(views: &[(&'static str, &str)]) -> Vec<HeldRead> {
+    views
+        .iter()
+        .map(|&(view, select)| HeldRead {
+            view,
+            expected: format!(
+                "SELECT id, grp_id, r, CAST(pct AS DECIMAL(10,2)) AS pct FROM ({select}) q"
+            ),
+            mysql: "id, grp_id, r, pct",
+            pg: "id::text, grp_id::text, r::text, pct::text",
+        })
+        .collect()
+}
+
+/// A DECIMAL the server sends in a shorter text than its column holds: `IF(x.c IS NULL, 0, x.c)`
+/// and `CASE WHEN x.c IS NULL THEN 0 ELSE x.c END` read `0` on MySQL where the `DECIMAL(10,2)`
+/// column holds `0.00` (`IFNULL` reads `0.00`). A change that reaches the units through a hop
+/// (`g`, joined to the unit through `l`) and leaves those rows as they are must keep them: the
+/// rows of a unit with no `x` row were lost on main@84bdf14f (and 0.2.0, the reporter's shape B).
+#[test]
+fn reg_keyless_rewrite_keeps_rows_whose_decimal_reads_shorter() {
+    scenario("reg_keyless_decimal", |ctx| async move {
+        let ifs = format!(
+            "SELECT i.id, l.grp_id, IF(i.kind = 1, g.rate, NULL) AS r, \
+             IF(x.c IS NULL, 0, x.c) AS pct {KEYLESS_FROM}"
+        );
+        let case = format!(
+            "SELECT i.id, l.grp_id, IF(i.kind = 1, g.rate, NULL) AS r, \
+             CASE WHEN x.c IS NULL THEN 0 ELSE x.c END AS pct {KEYLESS_FROM}"
+        );
+        let specs = [
+            ViewSpec::new("dk_dec_if", Kind::Incremental, &ifs),
+            ViewSpec::new("dk_dec_case", Kind::Incremental, &case),
+        ];
+        let reads = decimal_reads(&[("dk_dec_if", &ifs), ("dk_dec_case", &case)]);
+        let hop: &[&str] = &["UPDATE dk_grp SET rate = rate * 2 WHERE id = 10"];
+        keyless_legs(
+            &ctx,
+            "reg_keyless_decimal",
+            &specs,
+            &reads,
+            &[(hop, "a hop change keeps the rows it leaves as they are")],
+        )
+        .await
+    });
+}
+
+/// The reporter's shape A, neutral: a traced change of a unit (its rows change, `r` appears) and,
+/// in the same batch, a change that reaches the view through another view (`dk_scope`, read by the
+/// chained view in place of `dk_grp`): the engine recomputes the unit twice, and the second time
+/// leaves rows as the first wrote them. Those rows, whose `IF(x.c IS NULL, 0, x.c)` reads `0` where
+/// the column holds `0.00`, were lost on main@84bdf14f (all 14 rows of the reporter's product).
+#[test]
+fn reg_keyless_rewrite_keeps_rows_a_second_recompute_leaves() {
+    scenario("reg_keyless_twice", |ctx| async move {
+        let from = KEYLESS_FROM.replace("dk_grp g", "dk_scope g");
+        let chained = format!(
+            "SELECT i.id, l.grp_id, IF(i.kind = 1, g.rate, NULL) AS r, \
+             IF(x.c IS NULL, 0, x.c) AS pct {from}"
+        );
+        let specs = [
+            ViewSpec::new("dk_scope", Kind::Incremental, "SELECT id, rate FROM dk_grp"),
+            ViewSpec::new("dk_twice", Kind::Chained, &chained),
+        ];
+        let reads = decimal_reads(&[("dk_twice", &chained)]);
+        let both: &[&str] = &[
+            "UPDATE dk_item SET kind = 1 WHERE id = 3",
+            "UPDATE dk_grp SET rate = rate * 2 WHERE id = 10",
+        ];
+        keyless_legs(
+            &ctx,
+            "reg_keyless_twice",
+            &specs,
+            &reads,
+            &[(
+                both,
+                "a traced change and a change through another view, one batch",
+            )],
+        )
+        .await
+    });
+}
+
+/// A FLOAT or DOUBLE zero that only changes its sign: the server holds `-0` apart from `0` but
+/// deems them equal (`-0 <=> 0`), so the rows of a unit whose zero turned `-0` must stay (they
+/// were lost on main@84bdf14f: the new `-0` rows went in, then the delete of the old `0` took them).
+/// Compared as `w + 0`, the one value both signs are.
+#[test]
+fn reg_keyless_rewrite_keeps_rows_whose_zero_changes_sign() {
+    scenario("reg_keyless_zero", |ctx| async move {
+        let select = format!("SELECT i.id, l.grp_id, IFNULL(x.w, 0e0) * i.sgn AS w {KEYLESS_FROM}");
+        let specs = [ViewSpec::new("dk_zero", Kind::Incremental, &select)];
+        let reads = [HeldRead {
+            view: "dk_zero",
+            expected: format!("SELECT id, grp_id, w + 0e0 AS w FROM ({select}) q"),
+            mysql: "id, grp_id, w + 0e0 AS w",
+            pg: "id::text, grp_id::text, (w + 0)::text",
+        }];
+        let sign: &[&str] = &["UPDATE dk_item SET sgn = -1 WHERE id = 3"];
+        keyless_legs(
+            &ctx,
+            "reg_keyless_zero",
+            &specs,
+            &reads,
+            &[(sign, "a zero turned -0 keeps its rows")],
+        )
+        .await
+    });
+}
+
+/// Text that changes only where the column's collation does not look: case and accents under
+/// `utf8mb4_general_ci`, a trailing blank under its PAD SPACE. The server deems the old and the
+/// new value equal, the delete of the old one compares their bytes (`exact_conj`), so each change
+/// rewrites the rows and keeps them. Green on main@84bdf14f as well: it pins that the delete stays
+/// byte-exact for text, the other half of the diff's agreement with the server.
+#[test]
+fn reg_keyless_rewrite_keeps_rows_whose_text_changes_where_the_collation_does_not_look() {
+    scenario("reg_keyless_text", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "dk_text",
+            Kind::Incremental,
+            &format!("SELECT i.id, l.grp_id, x.label AS label {KEYLESS_FROM}"),
+        )];
+        let (db, mut eng) = setup_views(&ctx, "reg_keyless_text", KEYLESS_DDL, &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        for (change, what) in [
+            (
+                "UPDATE dk_extra SET label = 'ABC' WHERE id = 1",
+                "case only",
+            ),
+            (
+                "UPDATE dk_extra SET label = 'café' WHERE id = 2",
+                "accent only",
+            ),
+            (
+                "UPDATE dk_extra SET label = 'ABC ' WHERE id = 1",
+                "a trailing blank",
+            ),
+        ] {
+            exec_all(&mut c, &[change]).await?;
+            verify(&ctx, &mut eng, &db, &specs, what).await?;
+        }
+        eng.stop().await
+    });
+}

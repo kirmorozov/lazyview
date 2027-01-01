@@ -1,5 +1,6 @@
 //! Small sqlparser AST helpers shared by the analyzer passes.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -8,7 +9,7 @@ use sqlparser::ast::{
     FunctionArgExpr, FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, InTarget, Join,
     JoinConstraint, JoinOperator, NamedWindowExpr, ObjectName, ObjectNamePart, Query, Select,
     SelectItem, SetExpr, TableAlias, TableFactor, TableWithJoins, UnaryOperator, Value, Visit,
-    Visitor,
+    VisitMut, Visitor, VisitorMut,
 };
 
 use super::ir::Pos;
@@ -122,10 +123,23 @@ pub(crate) fn one_when(condition: Expr) -> Expr {
 }
 
 /// `value`, NULL where `key`, a NOT NULL column of the value's table, is NULL: where that table
-/// has no row.
-pub(crate) fn null_without_row(key: Expr, value: Expr) -> Expr {
+/// has no row. The MySQL family's `IF(key IS NULL, NULL, value)`; PostgreSQL, which has no `IF`,
+/// the same question as `CASE WHEN key IS NULL THEN NULL ELSE value END`.
+pub(crate) fn null_without_row(family: crate::dialect::Family, key: Expr, value: Expr) -> Expr {
     let no_row = Expr::IsNull(Box::new(key));
-    call("IF", [no_row, Expr::value(Value::Null), value])
+    match family {
+        crate::dialect::Family::Mysql => call("IF", [no_row, Expr::value(Value::Null), value]),
+        crate::dialect::Family::Postgres => Expr::Case {
+            case_token: AttachedToken::empty(),
+            end_token: AttachedToken::empty(),
+            operand: None,
+            conditions: vec![CaseWhen {
+                condition: no_row,
+                result: Expr::value(Value::Null),
+            }],
+            else_result: Some(Box::new(value)),
+        },
+    }
 }
 
 /// Wraps `e` in parentheses unless it is atomic.
@@ -451,4 +465,151 @@ pub(crate) fn function_name(f: &sqlparser::ast::Function) -> String {
         Some(ObjectNamePart::Identifier(i)) => ident_name(i).to_ascii_uppercase(),
         _ => String::new(),
     }
+}
+
+/// Visits each expression argument of a function list, retaining its zero-based position.
+fn for_each_function_arg<'a>(function: &'a Function, mut visit: impl FnMut(usize, &'a Expr)) {
+    let FunctionArguments::List(list) = &function.args else {
+        return;
+    };
+    for (index, arg) in list.args.iter().enumerate() {
+        let expr = match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::Expr(expr),
+                ..
+            }
+            | FunctionArg::ExprNamed {
+                arg: FunctionArgExpr::Expr(expr),
+                ..
+            } => expr,
+            _ => continue,
+        };
+        visit(index, expr);
+    }
+}
+
+/// The time-unit keyword arguments of one AST walk, by address (see [`register_time_unit_args`]).
+type KeywordSet = HashSet<*const Expr, foldhash::fast::RandomState>;
+
+/// Records exactly the argument expressions that the dialect declares to be time-unit keywords.
+/// The address is stable for the duration of an AST walk; using it avoids suppressing a same-named
+/// real column anywhere else in the statement.
+fn register_time_unit_args(
+    family: crate::dialect::Family,
+    function: &Function,
+    keywords: &mut KeywordSet,
+) {
+    let name = function_name(function);
+    for_each_function_arg(function, |index, expr| {
+        if crate::dialect::argument_kind(family, &name, index)
+            != Some(crate::dialect::ArgumentKind::TimeUnit)
+        {
+            return;
+        }
+        let is_keyword = match expr {
+            Expr::Identifier(id) if id.quote_style.is_none() => {
+                crate::dialect::is_time_unit(family, &ident_name(id))
+            }
+            _ => false,
+        };
+        if is_keyword {
+            keywords.insert(expr as *const Expr);
+        }
+    });
+}
+
+// Expression nodes the argument-kind visitor checked on this thread, keyword arguments included:
+// the callback is offered none of those, so the sizing tests count the checks here.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ARGUMENT_NODE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Like [`visit_expressions`], but does not offer dialect-declared keyword arguments to the
+/// callback as column expressions. Other arguments, including nested calls, are visited normally.
+pub(crate) fn visit_expressions_with_argument_kinds<V, E, F>(
+    root: &V,
+    family: crate::dialect::Family,
+    f: F,
+) -> ControlFlow<E>
+where
+    V: Visit,
+    F: FnMut(&Expr) -> ControlFlow<E>,
+{
+    struct Arguments<F> {
+        family: crate::dialect::Family,
+        f: F,
+        keywords: KeywordSet,
+    }
+
+    impl<F, E> Visitor for Arguments<F>
+    where
+        F: FnMut(&Expr) -> ControlFlow<E>,
+    {
+        type Break = E;
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<E> {
+            #[cfg(test)]
+            ARGUMENT_NODE_CHECKS.with(|c| c.set(c.get() + 1));
+            if let Expr::Function(function) = expr {
+                register_time_unit_args(self.family, function, &mut self.keywords);
+            }
+            if self.keywords.contains(&(expr as *const Expr)) {
+                return ControlFlow::Continue(());
+            }
+            (self.f)(expr)
+        }
+    }
+
+    root.visit(&mut Arguments {
+        family,
+        f,
+        keywords: KeywordSet::default(),
+    })
+}
+
+/// Mutable counterpart of [`visit_expressions_with_argument_kinds`]. The callback runs after the
+/// children, as sqlparser's mutable expression visitor does.
+pub(crate) fn visit_expressions_mut_with_argument_kinds<V, E, F>(
+    root: &mut V,
+    family: crate::dialect::Family,
+    f: F,
+) -> ControlFlow<E>
+where
+    V: VisitMut,
+    F: FnMut(&mut Expr) -> ControlFlow<E>,
+{
+    struct Arguments<F> {
+        family: crate::dialect::Family,
+        f: F,
+        keywords: KeywordSet,
+    }
+
+    impl<F, E> VisitorMut for Arguments<F>
+    where
+        F: FnMut(&mut Expr) -> ControlFlow<E>,
+    {
+        type Break = E;
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<E> {
+            if let Expr::Function(function) = expr {
+                register_time_unit_args(self.family, function, &mut self.keywords);
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<E> {
+            if self.keywords.contains(&(expr as *const Expr)) {
+                return ControlFlow::Continue(());
+            }
+            (self.f)(expr)
+        }
+    }
+
+    root.visit(&mut Arguments {
+        family,
+        f,
+        keywords: KeywordSet::default(),
+    })
 }

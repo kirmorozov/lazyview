@@ -533,17 +533,32 @@ impl Conn {
         }
     }
 
+    /// Adds the ownership marker to a pre-marker table after lazyview's metadata and layout have
+    /// identified it as its own. This is the upgrade path for tables made by an older build.
+    pub(crate) async fn mark_table(
+        &mut self,
+        schema: &str,
+        name: &str,
+        marker: &str,
+    ) -> Result<()> {
+        match self {
+            Conn::Mysql(c) => mysql::mark_table(c, schema, name, marker).await,
+            Conn::Postgres(c) => c.mark_table(schema, name, marker).await,
+        }
+    }
+
     /// `DROP TABLE IF EXISTS` (a shadow left by an interrupted build, a view's table after a
-    /// retarget), dispatched by family. One dispatch per statement.
+    /// retarget), dispatched by family. The marker check and the drop use this one connection.
     pub(crate) async fn drop_table(
         &mut self,
         schema: &str,
         name: &str,
+        marker: &str,
         metrics: &Metrics,
     ) -> Result<()> {
         match self {
-            Conn::Mysql(c) => mysql::drop_table(c, schema, name, metrics).await,
-            Conn::Postgres(c) => c.drop_table(schema, name).await,
+            Conn::Mysql(c) => mysql::drop_table(c, schema, name, marker, metrics).await,
+            Conn::Postgres(c) => c.drop_table(schema, name, marker).await,
         }
     }
 
@@ -628,6 +643,31 @@ pub(crate) fn schema_of(opts: &Opts, what: &str) -> Result<String> {
     }
 }
 
+/// A destructive target DDL refused because the table at that name is not lazyview's table.
+/// Callers use the type to emit the owner's single ERROR line instead of retrying a user mistake.
+#[derive(Debug)]
+pub(crate) struct ForeignTable(pub(crate) String);
+
+impl std::fmt::Display for ForeignTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ForeignTable {}
+
+pub(crate) fn foreign_table_error(schema: &str, name: &str) -> anyhow::Error {
+    ForeignTable(format!(
+        "refusing to drop or replace `{schema}`.`{name}`: the table has no matching lazyview ownership marker"
+    ))
+    .into()
+}
+
+pub(crate) fn is_foreign_table(e: &anyhow::Error) -> bool {
+    e.chain()
+        .any(|c| c.downcast_ref::<ForeignTable>().is_some())
+}
+
 /// Ownership marker prefix of the comment of every table lazyview creates (see [`marker`]).
 pub const MARKER_PREFIX: &str = "lazyview:v1 ";
 
@@ -677,17 +717,14 @@ fn side_name(name: &str, suffix: &str) -> String {
     }
 }
 
-/// The quoted form of one identifier of one family. The MySQL family answers through the
-/// copyable dialect ([`mysql::quote_ident`](crate::dialect::mysql::quote_ident)), PostgreSQL
-/// through this module's own [`postgres::quote_ident`]. One dispatch per plan / per connect,
-/// never per row. `HandMade::wanted` calls this seam for carried index declarations; the
+/// The quoted form of one identifier of one family: the dialect's one quoting rule per family
+/// ([`crate::dialect::quote_ident`]), which the AST constructors ask too. MySQL answers through
+/// the copyable dialect and PostgreSQL through the same dispatch. One dispatch per plan / per
+/// connect, never per row. `HandMade::wanted` calls this seam for carried index declarations; the
 /// family-local renderers (this module, `crate::fence`, `crate::analyzer::rename`) fold into it as
 /// their callers land.
 pub(crate) fn quote_ident(kind: Kind, id: &str) -> String {
-    match kind {
-        Kind::Mysql => crate::dialect::mysql::quote_ident(id),
-        Kind::Postgres => postgres::quote_ident(id),
-    }
+    crate::dialect::quote_ident(kind, id)
 }
 
 /// The multi-row INSERT of `n` rows into `table`, upserting by the row key with `upsert`.
@@ -838,6 +875,7 @@ pub(crate) async fn swap(
     kind: Kind,
     schema: &str,
     name: &str,
+    marker: &str,
     swap_lock_wait_s: u64,
     session_lock_wait_s: u64,
     single_try: bool,
@@ -849,6 +887,7 @@ pub(crate) async fn swap(
                 c,
                 schema,
                 name,
+                marker,
                 swap_lock_wait_s,
                 session_lock_wait_s,
                 single_try,
@@ -856,7 +895,7 @@ pub(crate) async fn swap(
             )
             .await
         }
-        (Conn::Postgres(c), Kind::Postgres) => c.swap(schema, name, swap_lock_wait_s).await,
+        (Conn::Postgres(c), Kind::Postgres) => c.swap(schema, name, marker, swap_lock_wait_s).await,
         _ => bail!("internal: target connection and family disagree"),
     }
 }
@@ -1332,6 +1371,39 @@ pub(crate) fn fit_key_prefixed(cols: &[(&MvCol, KeyPart)], plan: &KeyPlan) -> Op
     Some(parts.join(", "))
 }
 
+/// One non-unique `(_lv_branch, branch-unit...)` index per UNION ALL branch. The common layout
+/// has no single unit list, so the ordinary `unit_index` is not used for this shape.
+pub(crate) fn union_unit_indexes(layout: &Layout, plan: &KeyPlan) -> Vec<(String, String)> {
+    let Some(branch_col) = crate::mv::union_branch_col(layout) else {
+        return Vec::new();
+    };
+    crate::mv::union_branches(layout)
+        .into_iter()
+        .filter_map(|branch| {
+            let mut parts = vec![(
+                &layout.cols[branch_col],
+                plan.part(&layout.cols[branch_col]),
+            )];
+            for p in crate::mv::union_unit_positions(layout, branch) {
+                if parts.len() >= MAX_KEY_PARTS {
+                    break;
+                }
+                let part = plan.part(&layout.cols[p]);
+                if part == KeyPart::None {
+                    break;
+                }
+                parts.push((&layout.cols[p], part));
+            }
+            // A JSON or over-wide unit must not remove the branch index itself. Try the longest
+            // indexable prefix first, then the `_lv_branch`-only fallback.
+            (1..=parts.len()).rev().find_map(|n| {
+                fit_key_prefixed(&parts[..n], plan)
+                    .map(|parts| (format!("_lv_unit_b{branch}"), parts))
+            })
+        })
+        .collect()
+}
+
 /// The unit index as `(primary, key parts)`: the PRIMARY KEY when the unit is unique and its
 /// columns fit the plan, otherwise a non-unique index over as many leading unit columns as fit
 /// (long strings as prefixes, which only the MySQL family has). None when not even the first unit
@@ -1343,6 +1415,9 @@ pub(crate) fn fit_key_prefixed(cols: &[(&MvCol, KeyPart)], plan: &KeyPlan) -> Op
 /// everything that renders the key — [`row_index`] here, `row_index_name` and the inline
 /// `PRIMARY KEY (...)` of both families' `create_table_sql` — follows it.
 pub(crate) fn unit_index(layout: &Layout, plan: &KeyPlan) -> Option<(bool, String)> {
+    if crate::mv::union_branch_col(layout).is_some() {
+        return None;
+    }
     let parts: Vec<(&MvCol, KeyPart)> = layout
         .unit_pos
         .iter()
@@ -1566,11 +1641,62 @@ mod tests {
             declared_unique: Vec::new(),
             unique_proof: Default::default(),
             decl_pk: None,
+            union: None,
         };
         let plan = KeyPlan::for_layout(&layout, Kind::Mysql);
         assert_eq!(plan.widths, Kind::Postgres);
         assert_eq!(plan.dialect, Kind::Mysql);
         assert_eq!(plan.budget, PG_KEY_BYTES);
+    }
+
+    #[test]
+    fn union_branches_have_scoped_indexes_and_a_non_null_branch_column() {
+        let col = |name: &str, column_type: &str| crate::mv::MvCol {
+            name: name.into(),
+            src_name: name.into(),
+            column_type: column_type.into(),
+            data_type: column_type.split('(').next().unwrap().into(),
+            charset: None,
+            collation: None,
+            nullable: false,
+        };
+        let mut branch = col("_lv_branch", "tinyint unsigned");
+        branch.data_type = "tinyint".into();
+        let layout = Layout {
+            cols: vec![col("id", "int"), branch],
+            n_visible: 1,
+            hidden: Vec::new(),
+            unit_pos: Vec::new(),
+            primary: false,
+            lineage: Vec::new(),
+            epoch: Vec::new(),
+            reads: Default::default(),
+            identity: Vec::new(),
+            unique_proof: Default::default(),
+            partial: Vec::new(),
+            key_budget: MY_KEY_BYTES,
+            declared_unique: Vec::new(),
+            decl_pk: None,
+            union: Some(crate::mv::UnionLayout {
+                branch_col: 1,
+                branch_count: 2,
+                columns: Vec::new(),
+            }),
+        };
+        let indexes = union_unit_indexes(&layout, &KeyPlan::for_layout(&layout, Kind::Mysql));
+        assert_eq!(
+            indexes.len(),
+            2,
+            "every branch needs an index, even without units"
+        );
+        assert!(indexes.iter().all(|(_, parts)| parts == "`_lv_branch`"));
+        let mysql = layout.create_sql(Kind::Mysql, "db", "v");
+        assert!(
+            mysql.contains("`_lv_branch` tinyint unsigned NOT NULL DEFAULT 0 INVISIBLE"),
+            "{mysql}"
+        );
+        let pg = layout.create_sql(Kind::Postgres, "db", "v");
+        assert!(pg.contains("\"_lv_branch\" smallint NOT NULL"), "{pg}");
     }
 
     /// E11 (c): a declared key the engine's own key budget cannot hold is refused *before* anything is
@@ -1623,6 +1749,7 @@ mod tests {
                 declared_unique: Vec::new(),
                 unique_proof: Default::default(),
                 decl_pk: None,
+                union: None,
             };
             (KeyPlan::for_layout(&layout, Kind::Mysql), layout)
         };
@@ -1782,6 +1909,7 @@ mod tests {
                 declared_unique: Vec::new(),
                 unique_proof: Default::default(),
                 decl_pk: None,
+                union: None,
             };
             let plan = KeyPlan::for_layout(&layout, Kind::Postgres);
             let parts: Vec<(&MvCol, KeyPart)> =

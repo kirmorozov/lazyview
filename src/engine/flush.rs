@@ -20,7 +20,6 @@ use crate::pgsrc::stream::PgItem;
 use crate::source::liveness::Liveness;
 use crate::source::{mysql, Reader, SourceItem};
 use anyhow::{anyhow, Result};
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -34,6 +33,17 @@ pub(super) fn units_bytes(units: &UnitSet, partial: &[UnitSet]) -> usize {
     let ints = units.ints.len() + partial.iter().map(|p| p.ints.len()).sum::<u64>();
     let keys = units.keys.len() + partial.iter().map(|p| p.keys.len()).sum::<usize>();
     ints as usize * INT_KEY_BYTES + keys * KEY_BYTES
+}
+
+/// Fill a reusable target buffer, excluding targets in the lagging set. The caller owns both
+/// collections for the whole due-job loop, so this is not a per-job Vec allocation.
+fn dedup_target_list(all: &[String], lagging: &HashSet<String>, out: &mut Vec<String>) {
+    out.clear();
+    out.extend(
+        all.iter()
+            .filter(|t| !lagging.contains(t.as_str()))
+            .cloned(),
+    );
 }
 
 /// What one flush's catalog re-check of a PostgreSQL source asks the engine to do, in the engine's
@@ -105,15 +115,10 @@ fn named(tables: &[TableRef]) -> String {
         .join(", ")
 }
 
-/// Estimated memory of a change buffer, from the sizes of its sets (no walk over the keys).
+/// Estimated memory of a change buffer. `ViewDirty` maintains this total on every insert, remove,
+/// take and bulk merge, so a flush check is one atomic load rather than a recursive walk.
 pub(super) fn buffer_bytes(d: &ViewDirty) -> usize {
-    units_bytes(&d.units, &d.partial)
-        + (d.images.iter().map(HashSet::len).sum::<usize>()
-            + d.derive.iter().map(HashSet::len).sum::<usize>()
-            + d.marks.len()
-            + d.holds.len()
-            + d.name_pending.len())
-            * KEY_BYTES
+    d.buffer_bytes()
 }
 
 impl Engine {
@@ -319,11 +324,41 @@ impl Engine {
     /// further. The save is this flush's `persist_position`, already done, so the reader's save
     /// step has nothing left to write. A MySQL stream has no slot: one tag read per flush, no
     /// allocation and no query.
+    ///
+    /// Failover finding E (lv-super's S5 ruling): when the meta store is the source cluster
+    /// ([`Engine::pg_meta_on_source`]), the position acked is the newest save the stream has read
+    /// back — its own WAL position at or below the stream's WAL end — so a guarded standby holds
+    /// the status row before its copy of the slot can move past it ([`crate::pgsrc::ack`]). The
+    /// flush's own save is the newest and has rarely come back yet, so in steady state this acks
+    /// the save before it: the ack trails the saved cursor by one save, never more WAL than one
+    /// persist interval's. A held ack arms [`Engine::pg_ack_recheck`], one persist interval out, so
+    /// on a source that has gone quiet the flush looks again and the ack goes out within about one
+    /// interval of the stream reading the save back. Cost: one relaxed load and at most two
+    /// comparisons per flush, one `Option<Instant>` more among the flush deadline's candidates; nothing
+    /// else per event. A meta store elsewhere acks the saved position at once, as before.
     async fn ack_saved(&mut self, reader: &mut Reader) -> Result<()> {
         let Reader::Postgres(r) = reader else {
             return Ok(());
         };
-        let saved = self.persisted_at.pos;
+        let saved = if self.pg_meta_on_source {
+            let read = r.server_wal_end();
+            let at = self.pg_ack_hold.ackable(read);
+            self.pg_ack_recheck = self.pg_ack_hold.held().map(|(pos, save_wal)| {
+                debug!(
+                    saved = pos,
+                    save_wal,
+                    read,
+                    "the slot ack waits for the stream to read the status save back"
+                );
+                Instant::now() + self.cfg.position_persist_interval
+            });
+            match at {
+                Some(at) => at,
+                None => return Ok(()),
+            }
+        } else {
+            self.persisted_at.pos
+        };
         if saved <= self.pg_acked {
             return Ok(());
         }
@@ -597,6 +632,20 @@ impl Engine {
         }
         due.extend(self.defs_recheck);
         for (i, s) in self.slots.iter().enumerate() {
+            // The down arm below reads a maintained minimum: a change that was not followed by
+            // `Slot::sync_down_due` would schedule a retry late, or pin the deadline in the past
+            // (#419's spin). Debug builds compare it with the walk it stands for at every call.
+            debug_assert_eq!(
+                s.down_due,
+                s.down_due_now(),
+                "view {}: the maintained down-target deadline is stale (down={:?} asked={:?} \
+                 lag={:?} targets={:?})",
+                s.name,
+                s.down.keys().collect::<Vec<_>>(),
+                s.asked.keys().collect::<Vec<_>>(),
+                s.live.as_ref().map(|l| l.lag.keys().collect::<Vec<_>>()),
+                s.targets
+            );
             // A whole-view sweep in flight wakes the loop (R-02): its chunks are applied one round
             // per flush, and while the cursors run nothing else about the slot may be due — the
             // view's buffer holds only `all`, which no other deadline reads. The round is bounded
@@ -620,27 +669,16 @@ impl Engine {
                 // nothing else ever advances this entry's. Including one once its backoff had
                 // passed pinned the deadline in the past for as long as the target was behind:
                 // this is the ~1 kHz of empty flushes a fast-failing target costs the shared
-                // flush after its fifth failed write (#419, 63 164 per 60 s, 7 events).
+                // flush after its fifth failed write (#419, 63 164 per 60 s, 7 events). A target
+                // whose connect is out is skipped too (#789): its answer wakes the loop. That rule
+                // is `Slot::down_retryable`, the one `retry_down` applies.
                 // Cost (guard R3): per CALL, and the read loop calls this at every item boundary
                 // of the binlog stream — once for its wake and again through `flush_due` /
-                // `flush_due_within` (stream.rs) — so this work is on the per-item path, never a
-                // per-flush-round one. It is one pass over `s.down` per call: two borrowed set
-                // reads per entry (`s.targets`, then the slot's `lag` map), no allocation, over
-                // the slot's target list fixed at plan time — O(the slot's targets) per item.
-                // A third read for a target whose connect is out (#789): its answer wakes the loop.
-                due.extend(
-                    s.down
-                        .iter()
-                        .filter(|(t, _)| {
-                            s.targets.contains(t)
-                                && !s.asked.contains_key(t.as_str())
-                                && !s
-                                    .live
-                                    .as_ref()
-                                    .is_some_and(|l| l.lag.contains_key(t.as_str()))
-                        })
-                        .map(|(_, d)| d.retry_at),
-                );
+                // `flush_due_within` (stream.rs) — so this is the per-item path. It is ONE field
+                // read per slot, O(1) whatever `s.down` and `s.targets` hold, with no walk and
+                // no allocation: `Slot::down_deadline` (src/engine/mod.rs) returns the minimum
+                // `Slot::sync_down_due` maintains where its inputs change, never per item.
+                due.extend(s.down_deadline());
             }
             let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
                 continue;
@@ -729,7 +767,10 @@ impl Engine {
             .into_iter()
             .flatten()
             .max();
-        let next = [urgent, batch, persist, idle_save]
+        // Failover finding E: an ack held behind a status save the stream has not read back is
+        // looked at again one persist interval later (`ack_saved`), so a quiet source does not keep
+        // it waiting for the next change. Cost: one `Option<Instant>` more in this list.
+        let next = [urgent, batch, persist, idle_save, self.pg_ack_recheck]
             .into_iter()
             .flatten()
             .min();
@@ -835,6 +876,27 @@ impl Engine {
         // Changes buffered for building versions stay until their build is applied (never a
         // rebuild); past their byte budget the reader waits instead (see `hold_for_builds`).
         // Builds, refreshes and lookups below must see every transaction read so far.
+        // Cost (guard R3): this predicate runs once per flush invocation that reaches it, never per
+        // row or event. `ready.is_empty()` is O(1) and skips the rest when D > 0. Otherwise
+        // `pending_any` runs at most once, and the slot `any` runs only when it is false. Let S be
+        // slots, T the dedup target-vector length, Q the total pending/flight key-space sets visited,
+        // V the total dirty UNION branch buffers and their alias/image entries visited recursively
+        // by `has_whole_debt` and debug recounting, A the total
+        // asked entries visited, and W the per-IntSet `len`/`is_empty`/bytes bound (at least one;
+        // the default HashSet backend is O(1), while roaring walks its high-key partition map).
+        // `pending_any` is O((T + Q)*W) worst-case, reducing to O(T + Q) on the default backend: it
+        // stops at the first nonempty target; each visited target scans its pending and flight
+        // key-space vectors, while HashSet/Vec lengths and running ids/items emptiness are O(1). It
+        // does not walk individual pending ids, running ids or items. The slot pass is O(S+V+A) in
+        // release: O(1) option/map checks plus `ViewDirty::is_empty`, which recursively checks
+        // whole-debt flags in O(V), stopping at the first whole debt, then reads the running
+        // `key_count` in O(1). It does not scan `images`/`derive`/`partial` or individual keys in
+        // release. Debug assertions may recursively recount those vectors and branch buffers, adding
+        // O((S+V)*W+A), bounded by entries and IntSet partitions rather than individual keys.
+        // `asked.values().any` is O(A_s) only when `next` is None. Every `any`/`||` stops at the
+        // first true answer. These predicates allocate nothing and issue no SQL; the later `fence`
+        // is a separate step.
+        // pre-existing on main, unchanged by #1070.
         let has_reads = !ready.is_empty()
             || self.dedup.core.pending_any()
             || self.slots.iter().any(|s| {
@@ -853,19 +915,29 @@ impl Engine {
             self.first_dirty = Some(Instant::now());
         } else {
             for (id, freeze, reasons) in ready {
-                self.replan.remove(&id);
+                let Some((due, _, _)) = self.replan.remove(&id) else {
+                    continue;
+                };
                 if let Some(i) = self.idx_of(id) {
                     // The re-plan is one view's op behind the panic boundary (see
                     // [`Engine::view_panic`]): a panic while the view is planned, or while its new
-                    // version is started, is this view's error and its next re-plan, not the end of
-                    // the run. The entry is already out of `replan`, and `view_panic` puts a fresh
-                    // one with its backoff in its place, so the view is neither retried hot nor left
-                    // without a retry. The inner `Result` keeps main's ordinary error propagation;
-                    // only the outer `Err` is a caught panic.
-                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze, reasons))).await
+                    // version is started, is this view's error and an immediate halt, not the end of
+                    // the run. The entry is already out of `replan`, and `view_panic` removes any
+                    // queued re-plan and schedules none, so there is no automatic retry. The inner
+                    // `Result` keeps main's ordinary error propagation; only the outer `Err` is a
+                    // caught panic.
+                    // Cost: one catch_unwind and one on_heap Box per due re-plan, bounded by the
+                    // due re-plan list (at most one entry per definition), never per binlog event.
+                    match view_op(
+                        "re-plan",
+                        on_heap(|| self.replan_slot(i, due, freeze, reasons)),
+                    )
+                    .await
                     {
                         Ok(result) => result?,
-                        Err(e) => self.view_panic(i, &e).await,
+                        Err(e) => {
+                            self.view_panic(i, &e).await;
+                        }
                     }
                 }
             }
@@ -885,7 +957,7 @@ impl Engine {
                     warn!(view = %n.name, generation = n.generation, swapping = n.swapping,
                         "the build report never arrived: this build is abandoned, its changes \
                          stay buffered for the live version and the rebuild starts again");
-                    self.next_failed(i, n, anyhow!("the build report never arrived"))
+                    on_heap(|| self.next_failed(i, n, anyhow!("the build report never arrived")))
                         .await;
                 }
                 let t0 = Instant::now();
@@ -899,8 +971,10 @@ impl Engine {
                     // boundary. A panic here unwinds with the version out of the slot: the version
                     // is gone, and the task that was writing its shadow or renaming it goes with it
                     // (see [`Next`]'s `Drop`), so nothing of an abandoned version reaches a target.
-                    // What the version had buffered is covered by the rebuild `view_panic` arms, the
-                    // way `next_failed` covers a version whose apply task held its buffer.
+                    // What the version had buffered is left for the documented operator rebuild;
+                    // the panic itself creates no rebuild debt, unlike an ordinary `next_failed`.
+                    // Cost: one catch_unwind and one on_heap Box per finished version, bounded by
+                    // the slot loop, not by the number of binlog events in the flush.
                     if let Err(e) = view_op("swap", on_heap(|| self.finish_next(i))).await {
                         self.view_panic(i, &e).await;
                     }
@@ -910,6 +984,8 @@ impl Engine {
                 // the view's next regular rebuild can take the slot (#789): one panic in the answer
                 // of one target must not end the flush of all the others (it reaches the view's own
                 // error path, and the target's entry is what the next flush retries).
+                // Cost: one catch_unwind and one on_heap Box per slot's answer fold, bounded by the
+                // slot list and its asked-target map, never per binlog event.
                 if let Err(e) = view_op("swap", on_heap(|| self.take_answers(i))).await {
                     self.view_panic(i, &e).await;
                 }
@@ -917,9 +993,10 @@ impl Engine {
                     let t1 = Instant::now();
                     // The sequential path (`LAZYVIEW_SUPERVISOR=off`) has no `refresh_all_live` to
                     // hold the round, so the whole of one view's refresh is the guarded unit: a
-                    // panic inside it unwinds with its round, and the rebuild `view_panic` arms
-                    // re-derives the view from the source (the same argument its first bullet
-                    // makes for a supervised round nobody can hand back).
+                    // panic inside it unwinds with its round; `view_panic` halts the view and
+                    // leaves any source re-read to the documented operator rebuild.
+                    // Cost: one catch_unwind and one on_heap Box per sequential view refresh, bounded
+                    // by the slot list and that view's chunk/target work, never per binlog event.
                     if let Err(e) = view_op("refresh", on_heap(|| self.refresh_live(i))).await {
                         self.view_panic(i, &e).await;
                     }
@@ -935,7 +1012,8 @@ impl Engine {
                 slow.push((t1.elapsed(), "refresh (all views, from)", 0));
             }
             let t1 = Instant::now();
-            self.flush_dedup().await;
+            // One heap future for the whole due-job loop, not one Box per job.
+            on_heap(|| self.flush_dedup()).await;
             self.dedup.drained();
             // The jobs just ran: drain their reports too (`feed_core` drains the rest on the
             // next event; a gap noted by the last queued job would else wait for a row that
@@ -958,6 +1036,10 @@ impl Engine {
         // refreshes have been applied. Started, never waited for: each target's turn runs off the
         // binlog loop under the one liveness rule (`crate::engine::reconcile`), so a target that
         // stops answering costs its own turn and never this flush.
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: PER FLUSH, bounded: once per flush, reaching `desired` only through a completed
+        // pass's fold.
         self.idx_service().await;
         if let Err(e) = self.persist_position(false).await {
             self.meta_failed(e, "saving the binlog position").await?;
@@ -1031,14 +1113,22 @@ impl Engine {
     /// The caller has fenced ([`Self::fence`] answered `true`) since the last row was fed: these are
     /// the jobs of every view on the core, each reads its sources once and its marks are gone after
     /// it, so a read that comes before its transaction is visible is never repeated.
+    // Every caller boxes this whole loop once per flush; keeping the job future inline avoids a
+    // second allocation per due job without putting the large future on the caller's stack.
+    #[allow(clippy::large_futures)]
     pub(super) async fn flush_dedup(&mut self) {
+        // Reuse the exclusion set and target buffer for every due job in this flush. The filtering
+        // buffer itself does not grow per job; `note_refresh` makes its own owned snapshot for
+        // `flush_wrote`, as documented there.
+        let mut lagging = HashSet::new();
+        let mut targets = Vec::new();
         loop {
             let jobs = self.dedup.core.due(Instant::now());
             if jobs.is_empty() {
                 return;
             }
             for job in jobs {
-                self.run_dedup_job(job).await;
+                self.run_dedup_job(job, &mut lagging, &mut targets).await;
             }
         }
     }
@@ -1093,51 +1183,59 @@ impl Engine {
         Ok((by_hop.into_iter().collect(), stmts))
     }
 
-    /// One job: its hop items answered on the source (the caller's fence covers `Chunk::high`),
+    /// One job: its hop items answered on the source (the caller's fence covers the chunk),
     /// then its ids refreshed on every target database of the version through `refresh`, as
     /// executor (b) refreshes units.
     ///
     /// One panic boundary for the whole job, because the job IS one view's op: its hop lookups, its
-    /// chunked writes, the fold that reports them. A `panic!` anywhere in it is answered twice, in
-    /// this order: the core gets the job's failure (its chunk back, retried after the lane's
-    /// backoff — the executor stopped between two of the chunk's statements, and #399's write order
-    /// is what makes that redo safe), and the view gets the one funnel every other per-view op
-    /// reports through ([`Engine::view_panic`]: one ERROR, the `error` rows, the re-plan). The
-    /// rebuild is not the rule "a change the engine can trace is never rebuilt" broken: that rule
-    /// answers a target that refused a write, and here the op itself unwound partway through, so
-    /// the shape of the chunk it left is unknown. Without the boundary the panic ends the process,
-    /// the core waits forever for a job whose executor died, and the view serves rows it never
-    /// applied.
+    /// chunked writes, the fold that reports them. A `panic!` anywhere in it is answered twice:
+    /// the view gets the one funnel every other per-view op reports through ([`Engine::view_panic`]:
+    /// one ERROR, the `error` rows and an immediate halt), and the core gets the matching answer.
+    /// The halted view's chunk is retired; only its explicit operator rebuild re-reads the source.
+    /// Without the boundary the panic ends the process, the core waits forever for a job whose
+    /// executor died, and the view serves rows it never applied.
+    ///
+    /// Cost (guard R3): one `catch_unwind` per due job and no per-job Box here; every caller boxes
+    /// the whole `flush_dedup` loop once per flush. `due` is at most one job per target, and
+    /// `flush_dedup` repeats only while core work is due, so the job count is bounded by pending
+    /// core chunks rather than by a constant or by binlog events.
+    // The enclosing `flush_dedup` is heap-backed at every caller, so this large future stays off
+    // the stack without allocating a Box for each job.
+    #[allow(clippy::large_futures)]
     pub(super) async fn run_dedup_job(
         &mut self,
         job: crate::dedup::Job<Position, crate::dedup::NoItem, crate::dedup::NoJob>,
+        lagging: &mut HashSet<String>,
+        targets: &mut Vec<String>,
     ) {
         let id = job.id;
         let def_id = self.dedup.def_of(job.target);
         let i = def_id.and_then(|d| self.idx_of(d));
-        if let Err(e) = view_op("refresh", on_heap(|| self.run_dedup_job_work(job))).await {
-            // The core's answer first, because the core is waiting for it: the job failed, its
-            // chunk goes back to pending and is tried again after the lane's backoff. The executor
-            // stopped between two of the chunk's statements, which is the state #399's write order
-            // is for: a unit is its old rows or its new ones, so the redo is safe.
-            let delay = match def_id {
-                Some(d) => self.dedup.backoff(d, true),
-                None => Duration::from_millis(100),
-            };
-            self.dedup.core.complete(
-                id,
-                crate::dedup::JobResult::failed(Some(Instant::now() + delay)),
-            );
-            // Then the view's, at the one funnel every per-view op reports through: one ERROR
-            // naming the panic, the `error` rows on its targets, and the re-plan that rebuilds it.
-            // A rebuild is what the unknown shape of a half-run chunk costs — the rule
-            // "a change the engine can trace is never rebuilt" answers a server that refused a
-            // write, not an op that unwound partway through one.
+        if i.is_some_and(|i| self.panic_halted(i)) {
+            // The view is already halted in `error`. Do not run its op again: its explicit
+            // rebuild reads the source, so this chunk is retired rather than retried forever.
+            self.dedup.core.complete(id, crate::dedup::JobResult::ok());
+            return;
+        }
+        if let Err(e) = view_op("refresh", self.run_dedup_job_work(job, lagging, targets)).await {
             match i {
-                Some(i) => self.view_panic(i, &e).await,
+                Some(i) => {
+                    // A caught panic halts the view. Answer the core's job as done so the chunk is
+                    // retired; the explicit operator rebuild re-reads the source, not this chunk.
+                    self.view_panic(i, &e).await;
+                    self.dedup.core.complete(id, crate::dedup::JobResult::ok());
+                }
                 // The view is gone — dropped while its job ran, so its lane goes with it and there
-                // is no slot to record an error on. The job above is what the core needed.
-                None => warn!("the refresh of one view's job panicked: {e:#}"),
+                // is no slot to record an error on. The job still needs its failure answer.
+                None => {
+                    self.dedup.core.complete(
+                        id,
+                        crate::dedup::JobResult::failed(Some(
+                            Instant::now() + Duration::from_millis(100),
+                        )),
+                    );
+                    warn!("the refresh of one view's job panicked: {e:#}");
+                }
             }
         }
     }
@@ -1146,6 +1244,8 @@ impl Engine {
     async fn run_dedup_job_work(
         &mut self,
         job: crate::dedup::Job<Position, crate::dedup::NoItem, crate::dedup::NoJob>,
+        lagging: &mut HashSet<String>,
+        targets: &mut Vec<String>,
     ) {
         let chunk = match job.kind {
             crate::dedup::JobKind::Flush(c) => c,
@@ -1267,7 +1367,7 @@ impl Engine {
             );
             return;
         }
-        let (lagging, targets) = {
+        {
             let l = self.slots[i].live.as_ref().expect("live, checked above");
             // ONLY the `lag` map, deliberately — not `behind` as `live_begin` does. A target the
             // byte budget flagged behind answered every write it was given; on the core's path it
@@ -1279,22 +1379,27 @@ impl Engine {
             // target. A target whose writes really failed is in `lag` and IS excluded; the cost of
             // that is one connect timeout per backoff period, which is what `Target::retry_at` and
             // the `Policy::CONNECT` shape already bound.
-            let lagging: Vec<String> = l.lag.keys().cloned().collect();
-            let targets: Vec<String> = l
-                .targets
-                .iter()
-                .filter(|t| !lagging.contains(t))
-                .cloned()
-                .collect();
-            (lagging, targets)
-        };
+            //
+            // Cost (guard R3): `flush_dedup` owns one HashSet and one target Vec for the whole
+            // due-job loop; each job clears and reuses those filtering collections. Building the
+            // set is O(lag), each membership check in the target filter is average O(1), and there
+            // is no nested `lagging.contains` scan. `note_refresh` separately snapshots the selected
+            // targets into `flush_wrote`: `targets.to_vec()` allocates the inner target Vec when
+            // nonempty and clones O(targets) strings, and pushing may grow the outer Vec. The outer
+            // list is cleared at the start of the next flush, dropping those snapshots; their work is
+            // bounded by that flush's successful refreshes and target lists. No lagging Vec is
+            // constructed.
+            lagging.clear();
+            lagging.extend(l.lag.keys().cloned());
+            dedup_target_list(&l.targets, lagging, targets);
+        }
         let r = self
             .refresh(
                 i,
                 &plan,
                 &layout,
                 &mut dirty,
-                &targets,
+                &*targets,
                 &name,
                 &mut Lookback::default(),
                 None,
@@ -1305,7 +1410,7 @@ impl Engine {
             Ok(mut r) => {
                 r.work.ids_resolved += resolved;
                 r.work.lookup_queries += queries;
-                self.note_refresh(i, &name, r, &lagging, floor, &targets);
+                self.note_refresh(i, &name, r, &*lagging, floor, &*targets);
                 self.refreshed.insert(name.clone());
                 self.dedup.backoff(def_id, false);
                 let shown = std::mem::take(&mut self.slots[i].refresh_failures)
@@ -1427,6 +1532,155 @@ pub(super) mod tests {
         );
     }
 
+    /// Guard R3 on #1086: the down arm of the per-item deadline reads the slot's maintained minimum
+    /// ([`Slot::down_deadline`]), counted at the same site as its production call. At 1 and 50 down
+    /// targets over 1 and 10 targets of the definition, every call is one read and no allocation,
+    /// while the walk the arm used to be (the oracle below: one step per down entry and per target
+    /// compared) grows with both. After each change the read is the walk's answer: a lag entry
+    /// added and removed, a target asked and answered, a new backoff, the definition's targets
+    /// replaced — each followed by [`Slot::sync_down_due`], as the engine does where it makes it.
+    #[test]
+    fn down_deadline_work_is_constant_at_two_sizes() {
+        use crate::engine::lag::tests::lag;
+        const READS: u64 = 32;
+
+        // The old per-item shape: the filter of `retry_down`, walked, with its steps counted.
+        fn walked(s: &Slot) -> (Option<Instant>, u64) {
+            let mut steps = 0;
+            let mut due: Option<Instant> = None;
+            for (t, d) in &s.down {
+                steps += 1;
+                let mut listed = false;
+                for x in &s.targets {
+                    steps += 1;
+                    if x == t {
+                        listed = true;
+                        break;
+                    }
+                }
+                if listed
+                    && !s.asked.contains_key(t)
+                    && !s.live.as_ref().is_some_and(|l| l.lag.contains_key(t))
+                {
+                    due = Some(due.map_or(d.retry_at, |m| m.min(d.retry_at)));
+                }
+            }
+            (due, steps)
+        }
+        // The read the deadline makes, `READS` times: its answer, reads, allocations and bytes.
+        fn read(s: &Slot) -> (Option<Instant>, u64, usize, usize) {
+            crate::metrics::work::take_down_deadline_reads();
+            let (due, allocs, bytes) = crate::alloc_measure::count_bytes(|| {
+                let due = s.down_deadline();
+                for _ in 1..READS {
+                    assert_eq!(s.down_deadline(), due);
+                }
+                due
+            });
+            (
+                due,
+                crate::metrics::work::take_down_deadline_reads(),
+                allocs,
+                bytes,
+            )
+        }
+        let name = |k: usize| format!("t{k}");
+
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let base = Instant::now();
+        let mut per_call = Vec::new();
+        for (down, targets) in [(1usize, 1usize), (1, 10), (50, 1), (50, 10)] {
+            let mut s = slot(Some(live(&p, false, None)), None);
+            s.targets = (0..targets).map(name).collect();
+            // The later the name, the earlier its retry: the minimum is not the first entry.
+            for k in 0..down {
+                let retry_at = base + Duration::from_secs((down - k) as u64);
+                s.down.insert(
+                    name(k),
+                    Down {
+                        failures: 1,
+                        retry_at,
+                        maintained: true,
+                    },
+                );
+            }
+            s.sync_down_due();
+            let listed = down.min(targets);
+            let expected = Some(base + Duration::from_secs((down - listed + 1) as u64));
+            let (oracle, steps) = walked(&s);
+            assert_eq!(
+                oracle, expected,
+                "{down} down x {targets} targets: the oracle"
+            );
+            let (due, reads, allocs, bytes) = read(&s);
+            assert_eq!(
+                due, expected,
+                "{down} down x {targets} targets: the maintained read"
+            );
+            println!(
+                "down_deadline: {down} down targets x {targets} targets: walk {steps} steps per \
+                 call, maintained read {reads} reads / {allocs} allocations / {bytes} B over \
+                 {READS} calls"
+            );
+            per_call.push((steps, (reads, allocs, bytes)));
+
+            // Each input of the filter moves the maintained value, which stays the walk's.
+            let first = name(listed - 1);
+            let check = |s: &Slot, what: &str| {
+                assert_eq!(
+                    s.down_deadline(),
+                    walked(s).0,
+                    "{down} down x {targets} targets, {what}"
+                );
+            };
+            s.live
+                .as_mut()
+                .unwrap()
+                .lag
+                .insert(first.clone(), lag(("binlog.000001", 4), true));
+            s.sync_down_due();
+            check(&s, "a lag entry for the earliest");
+            assert_ne!(
+                s.down_deadline(),
+                expected,
+                "its lag entry schedules it instead"
+            );
+            s.live.as_mut().unwrap().lag.remove(&first);
+            s.sync_down_due();
+            check(&s, "the lag entry gone");
+            assert_eq!(s.down_deadline(), expected);
+            s.asked.insert(first.clone(), None);
+            s.sync_down_due();
+            check(&s, "the earliest asked");
+            assert_ne!(
+                s.down_deadline(),
+                expected,
+                "its answer wakes the loop instead"
+            );
+            s.asked.remove(&first);
+            s.sync_down_due();
+            check(&s, "the answer taken");
+            s.down.get_mut(&first).unwrap().retry_at = base + Duration::from_secs(3600);
+            s.sync_down_due();
+            check(&s, "a new backoff");
+            s.targets.clear();
+            s.sync_down_due();
+            check(&s, "no target listed");
+            assert_eq!(s.down_deadline(), None);
+        }
+        let reads: Vec<_> = per_call.iter().map(|(_, r)| *r).collect();
+        assert!(
+            reads.iter().all(|r| *r == (READS, 0, 0)),
+            "every call is one field read and allocates nothing, at every size: {reads:?}"
+        );
+        let steps: Vec<u64> = per_call.iter().map(|(w, _)| *w).collect();
+        // 1 x 1: one entry and one compare; 50 x 1: one compare per entry; 50 x 10: up to ten.
+        assert!(
+            steps[0] < steps[2] && steps[2] < steps[3],
+            "the oracle walk grows with the down entries and the target list: {steps:?}"
+        );
+    }
+
     /// The index follows deadline changes and removals, and the flush snapshot excludes future
     /// entries while retaining the reason bits and freeze flag of each due entry.
     #[test]
@@ -1496,6 +1750,127 @@ pub(super) mod tests {
         assert_eq!(queue.earliest(), None);
     }
 
+    /// The flush's two queue calls, `ReplanQueue::due` and then `remove` for each due entry, touch
+    /// only due entries: the ordered deadline range yields the keys at most `now`, and a removal
+    /// visits the removed entry plus at most one leftmost key. Counted at 1 and 1000 scheduled
+    /// re-plans with 0 and 1 due, the visits and the allocations are the same at both sizes. The
+    /// oracle walk (the map-scanning shape the ordered index replaces) visits every scheduled entry.
+    #[test]
+    fn replan_due_and_remove_work_follows_due_entries_at_two_sizes() {
+        use crate::metrics::work::{replan_queue_visit, take_replan_queue_visits};
+        use std::time::{Duration, Instant};
+
+        fn walked(queue: &ReplanQueue, now: Instant) -> usize {
+            queue
+                .entries
+                .values()
+                .filter(|entry| {
+                    replan_queue_visit();
+                    entry.0 <= now
+                })
+                .count()
+        }
+
+        // (scheduled, due, due visits, due allocations, remove visits, remove allocations)
+        let mut seen = Vec::new();
+        for size in [1usize, 1000] {
+            for due_now in [0usize, 1] {
+                let base = Instant::now();
+                let mut queue = ReplanQueue::default();
+                // Every deadline is after `base`; entry 0 is the earliest and is scheduled last.
+                for i in (0..size).rev() {
+                    let at = base + Duration::from_secs(10 * (i as u64 + 1));
+                    queue.schedule(i as u64, at, false, RebuildReason::DefinitionChange);
+                }
+                // None due before the earliest deadline; exactly entry 0 at it (the range is
+                // inclusive of `now`).
+                let now = base + Duration::from_secs(if due_now == 0 { 5 } else { 10 });
+
+                take_replan_queue_visits();
+                assert_eq!(walked(&queue, now), due_now);
+                assert_eq!(
+                    take_replan_queue_visits(),
+                    size as u64,
+                    "the oracle must really walk the {size} scheduled entries"
+                );
+
+                let (ready, due_allocations) = crate::alloc_measure::count(|| queue.due(now));
+                let due_visits = take_replan_queue_visits();
+                assert_eq!(ready.len(), due_now);
+                assert!(ready.iter().all(|(id, freeze, reasons)| *id == 0
+                    && !freeze
+                    && reasons.contains(RebuildReason::DefinitionChange)));
+
+                // As the flush does: one `remove` per entry of the due snapshot.
+                let ((), remove_allocations) = crate::alloc_measure::count(|| {
+                    for (id, _, _) in &ready {
+                        assert!(queue.remove(id).is_some());
+                    }
+                });
+                let remove_visits = take_replan_queue_visits();
+                assert_eq!(queue.entries.len(), size - due_now);
+                assert_eq!(queue.deadlines.len(), size - due_now);
+                let next =
+                    (size > due_now).then(|| base + Duration::from_secs(10 * (due_now as u64 + 1)));
+                assert_eq!(queue.earliest(), next);
+
+                println!(
+                    "scheduled replans={size} due={due_now}: due visits={due_visits} allocations={due_allocations}, remove visits={remove_visits} allocations={remove_allocations}, oracle walk visits={size}"
+                );
+                seen.push((
+                    size,
+                    due_now,
+                    due_visits,
+                    due_allocations,
+                    remove_visits,
+                    remove_allocations,
+                ));
+            }
+        }
+        for due_now in [0usize, 1] {
+            let work: Vec<_> = seen
+                .iter()
+                .filter(|s| s.1 == due_now)
+                .map(|s| (s.2, s.3, s.4, s.5))
+                .collect();
+            assert_eq!(
+                work[0], work[1],
+                "due/remove work with {due_now} due must not grow from 1 to 1000 scheduled: {seen:?}"
+            );
+        }
+        // Exact per-call work: one visited key per due entry in `due`; the removed entry and one
+        // leftmost read (it was the cached minimum) in `remove`; the snapshot allocates only when
+        // something is due, and removal allocates nothing.
+        assert!(
+            seen.iter()
+                .all(|s| s.2 == s.1 as u64 && s.4 == 2 * s.1 as u64 && s.5 == 0),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().all(|s| (s.3 == 0) == (s.1 == 0)),
+            "the due snapshot allocates only when an entry is due: {seen:?}"
+        );
+    }
+
+    /// The dedup target filter reuses its output Vec and uses set membership, rather than building
+    /// a lagging Vec and rescanning it for every target. After warming the buffer, the counted call
+    /// allocates only the two retained target strings; the Vec itself does not grow or allocate.
+    #[test]
+    fn dedup_target_filter_reuses_its_buffer() {
+        let all = vec!["t1".to_string(), "t2".to_string(), "t3".to_string()];
+        let lagging = HashSet::from(["t2".to_string()]);
+        let mut out = Vec::with_capacity(all.len());
+        dedup_target_list(&all, &lagging, &mut out);
+        let ((), allocations) = crate::alloc_measure::count(|| {
+            dedup_target_list(&all, &lagging, &mut out);
+        });
+        assert_eq!(out, vec!["t1".to_string(), "t3".to_string()]);
+        assert_eq!(
+            allocations, 2,
+            "the filtered strings are cloned, but the reusable Vec and set lookups allocate nothing"
+        );
+    }
+
     /// `Version::since` belongs to the buffer it is the oldest position of, so the round that
     /// applied the buffer gives the position up ([`since_after_round`]). The case that matters is
     /// the first: a live version with an empty buffer and a `since` eleven segments behind the
@@ -1522,14 +1897,13 @@ pub(super) mod tests {
                 0 => kept.rebuild = true,
                 1 => kept.all = true,
                 2 => {
-                    kept.units.insert_int(3);
+                    kept.insert_unit_int(3);
                 }
                 3 => {
-                    kept.images[0].insert(Key::from([Datum::Int(7), Datum::Null]));
+                    kept.insert_image(0, Key::from([Datum::Int(7), Datum::Null]));
                 }
                 _ => {
-                    kept.partial.push(UnitSet::default());
-                    kept.partial[0].insert_int(3);
+                    kept.insert_partial_int(0, 3);
                 }
             }
             assert!(
@@ -1549,13 +1923,12 @@ pub(super) mod tests {
     pub(crate) fn buffer_bytes_by_kind() {
         let mut d = ViewDirty::for_aliases(1);
         assert_eq!(buffer_bytes(&d), 0);
-        d.units.insert_int(1);
-        d.units.insert_int(2);
-        d.units.insert(Key::from([Datum::Bytes(b"k".to_vec())]));
-        d.images[0].insert(Key::from([Datum::Int(7), Datum::Null]));
-        d.partial.push(UnitSet::default());
-        d.partial[0].insert_int(3);
-        d.marks.push((0, Datum::Int(1)));
+        d.insert_unit_int(1);
+        d.insert_unit_int(2);
+        d.insert_unit(Key::from([Datum::Bytes(b"k".to_vec())]));
+        d.insert_image(0, Key::from([Datum::Int(7), Datum::Null]));
+        d.insert_partial_int(0, 3);
+        d.push_mark((0, Datum::Int(1)));
         assert_eq!(buffer_bytes(&d), 3 * INT_KEY_BYTES + 3 * KEY_BYTES);
         // With no container limit the budgets are the constants the engine carried before the
         // total existed (the property `crate::mem` exists to keep).
@@ -1570,6 +1943,36 @@ pub(super) mod tests {
             64 << 20,
             "the catch-up hold is a quarter of the build hold"
         );
+    }
+
+    #[test]
+    fn union_buffer_bytes_scale_with_branches_and_keys() {
+        use crate::accumulate::dirty_work;
+        use std::hint::black_box;
+
+        const BRANCHES: usize = 10;
+        for size in [1_000usize, 10_000] {
+            let mut dirty = ViewDirty::for_aliases(0);
+            dirty_work::take();
+            for b in 0..BRANCHES {
+                for k in 0..size / BRANCHES {
+                    dirty
+                        .branch_mut(b, 0)
+                        .insert_unit_int((b * (size / BRANCHES) + k) as i64);
+                }
+            }
+            assert_eq!(dirty_work::take(), size as u64, "inserts at {size}");
+            assert_eq!(buffer_bytes(&dirty), size * INT_KEY_BYTES);
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(buffer_bytes(&dirty));
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "byte checks walked buffered keys at {size}"
+            );
+        }
     }
 
     // ---- the per-flush catalog re-check of the PostgreSQL source (PR S3d) ------------------------

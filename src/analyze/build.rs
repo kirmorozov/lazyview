@@ -6,15 +6,69 @@ use super::{columns::*, expr::*, follow::Statements, parse::*, plan::*, routes::
 use crate::analyzer::and_all;
 use crate::dialect::text;
 
-/// Plans a definition: the query analyzer resolves CTEs, derived tables and subqueries and
-/// normalizes them into flat blocks it plans with [`plan_block`] (see `crate::analyzer`).
-/// `tables` must contain metadata for every table [`referenced_tables`] lists.
-pub fn plan(
+/// The legacy analyzer planning path. It remains the fallback for definitions for which the
+/// engine cannot build branch plans, and for the analyzer's own differential tests.
+fn plan_legacy(
     def: &ParsedDef,
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
     crate::analyzer::plan(def, default_schema, tables)
+}
+
+/// Plans a definition for the engine. Ordinary definitions keep the existing analyzer path;
+/// a UNION ALL chain asks the analyzer for its branch plans and wraps them in one synthetic
+/// plan. The synthetic plan's ordinary fields come from the old Full plan so catalog dependence,
+/// naming and state reporting keep their existing shape.
+pub fn plan(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
+    plan_engine(def, default_schema, tables)
+}
+
+/// The engine's planning entry point. This is kept as a named entry point for callers that want
+/// to make the engine choice explicit; [`plan`] is the same operation.
+pub fn plan_engine(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
+    if !matches!(def.query.body.as_ref(), SetExpr::SetOperation { .. }) {
+        return plan_legacy(def, default_schema, tables);
+    }
+    let outcome = match crate::analyzer::analyze(
+        def,
+        default_schema,
+        tables,
+        &crate::analyzer::Options {
+            branch_plans: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(outcome) => outcome,
+        // An unsupported set operation is still a Full view, not a definition that fails to
+        // plan. Ask the legacy planner for its established reason and diagnostics.
+        Err(_) => return plan_legacy(def, default_schema, tables),
+    };
+    match outcome {
+        crate::analyzer::Outcome::Branches(branches) => {
+            let mut base = plan_legacy(def, default_schema, tables)?;
+            base.mode = Mode::Spj;
+            base.branches = Some(crate::analyze::UnionBranches {
+                probe_sql: branches.probe_sql,
+                plans: branches.plans,
+            });
+            base.branch = None;
+            Ok(base)
+        }
+        // OTHER set operations and UNION ALL branches that cannot be planned keep the legacy
+        // result. In particular, do not let the branch-enabled analyzer rewrite their plan.
+        crate::analyzer::Outcome::Plan(_) | crate::analyzer::Outcome::NeedsInternal(_) => {
+            plan_legacy(def, default_schema, tables)
+        }
+    }
 }
 
 /// The block planner: plans one flat block (no CTE references or derived tables left).
@@ -55,16 +109,149 @@ pub(crate) fn plan_block_or_full(
 struct ProofState {
     distinct_outputs: Option<usize>,
     groups: Vec<Vec<usize>>,
+    /// R3: the projected whole keys of the one base table a plain SELECT reads
+    /// ([`source_key_outputs`]).
+    source_keys: Vec<Vec<usize>>,
 }
 
 impl ProofState {
     fn finish(&self) -> QueryProof {
         let mut alternatives = self.groups.clone();
+        alternatives.extend(self.source_keys.iter().cloned());
         if let Some(n) = self.distinct_outputs.filter(|n| *n > 0) {
             alternatives.push((0..n).collect());
         }
         QueryProof::new(alternatives)
     }
+}
+
+/// R3, the single-table key proof: the visible output positions of every whole key of the one
+/// base table a plain SELECT reads, when each column of that key is projected as itself.
+///
+/// The query qualifies only when it is a plain SELECT: no WITH, no set operation, no join (one
+/// FROM table, a base table rather than a SQL view or a derived table), no GROUP BY, DISTINCT or
+/// HAVING, no window function and no LIMIT/FETCH. Each such query returns at most one row per
+/// source row, so a key of the table identifies at most one output row. A key is one of
+/// [`TableInfo::keys`] — the primary key or a whole-column NOT NULL UNIQUE key, never a nullable,
+/// prefix or functional one — and qualifies only when every one of its columns is an output that
+/// is the column itself (an alias or a view column list renames it; `id + 0` or a `COLLATE` is
+/// another value), resolved by the block planner's own [`Scope::resolve`]; a VIRTUAL generated key
+/// column does not qualify. A wildcard expands exactly as the block planner expands it, so the
+/// positions are the materialized table's visible columns. Anything else yields no alternative,
+/// never a guessed one.
+///
+/// Cost: planning time only, once per plan or re-plan. With P projection items (after wildcard
+/// expansion, at most the table's C catalog columns per wildcard) and the table's keys holding K
+/// columns in all, the resolution is O(P*C) name comparisons and the key mapping O(K*P). It sends
+/// no statement, reads no row and adds nothing per binlog event or flush.
+fn source_key_outputs(
+    query: &Query,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+    names: crate::dialect::NameCase,
+    family: Family,
+) -> Vec<Vec<usize>> {
+    let plain = query.with.is_none() && query.limit_clause.is_none() && query.fetch.is_none();
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Vec::new();
+    };
+    let ungrouped = matches!(
+        &select.group_by,
+        GroupByExpr::Expressions(es, mods) if es.is_empty() && mods.is_empty()
+    );
+    if !plain
+        || !ungrouped
+        || select.distinct.is_some()
+        || select.top.is_some()
+        || select.having.is_some()
+        || select.qualify.is_some()
+        || !select.named_window.is_empty()
+        || select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+    {
+        return Vec::new();
+    }
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        ..
+    } = &select.from[0].relation
+    else {
+        return Vec::new();
+    };
+    let Some(info) = object_table_ref(name, default_schema).and_then(|t| tables.get(&t)) else {
+        return Vec::new();
+    };
+    if info.is_view {
+        return Vec::new();
+    }
+    let windowed = visit_expressions(&select.projection, |e: &Expr| match e {
+        Expr::Function(f) if f.over.is_some() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break();
+    if windowed {
+        return Vec::new();
+    }
+    let alias_name = alias
+        .as_ref()
+        .map(|a| ident_name(&a.name))
+        .unwrap_or_else(|| info.name.clone());
+    let aliases = [(alias_name, info.clone())];
+    let scope = Scope {
+        aliases: &aliases,
+        names,
+        family,
+    };
+    let visible: Vec<usize> = (0..info.columns.len())
+        .filter(|&c| !info.columns[c].invisible)
+        .collect();
+    let plain_star = |o: &sqlparser::ast::WildcardAdditionalOptions| {
+        o.opt_ilike.is_none()
+            && o.opt_exclude.is_none()
+            && o.opt_except.is_none()
+            && o.opt_replace.is_none()
+            && o.opt_rename.is_none()
+            && o.opt_alias.is_none()
+    };
+    // The base-table column each output is, if it is one.
+    let mut outputs: Vec<Option<usize>> = Vec::new();
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard(o) if plain_star(o) => {
+                outputs.extend(visible.iter().map(|&c| Some(c)))
+            }
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(on), o)
+                if plain_star(o) =>
+            {
+                match on.0.last() {
+                    Some(ObjectNamePart::Identifier(q))
+                        if names.alias_eq(&aliases[0].0, &ident_name(q)) =>
+                    {
+                        outputs.extend(visible.iter().map(|&c| Some(c)))
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                outputs.push(scope.resolve(e).map(|(_, c)| c).filter(|&c| {
+                    !info.columns[c]
+                        .generated
+                        .as_ref()
+                        .is_some_and(|g| !g.stored)
+                }))
+            }
+            _ => return Vec::new(),
+        }
+    }
+    info.keys()
+        .filter_map(|key| {
+            key.iter()
+                .map(|k| outputs.iter().position(|o| *o == Some(*k)))
+                .collect::<Option<Vec<usize>>>()
+        })
+        .collect()
 }
 
 /// The existing block planner's expression-to-projection matching, factored so both the written
@@ -282,6 +469,15 @@ fn plan_block_impl(
         } else {
             None
         },
+        // R3 reads the statement planned here: a lowered block's query is the flattened one, so a
+        // DISTINCT or GROUP BY of a merged derived table is still in it and keeps R3 out. The
+        // original shape is checked too, so a top-level DISTINCT turned into GROUP BY never counts.
+        // Cost: see `source_key_outputs` (planning time only, no statement, no row).
+        source_keys: if shape.was_distinct || shape.had_explicit_group_by {
+            Vec::new()
+        } else {
+            source_key_outputs(&def.query, default_schema, tables, def.names, def.family)
+        },
         ..ProofState::default()
     });
     let full_with = |reason: &str, watched: Vec<TableRef>, columns| ViewPlan {
@@ -310,6 +506,8 @@ fn plan_block_impl(
         lookup_where: None,
         semis: Vec::new(),
         sql: Statements::default(),
+        branches: None,
+        branch: None,
         alias_filters: Vec::new(),
         partial: PartialUnits::default(),
         presence: Vec::new(),
@@ -543,6 +741,7 @@ fn plan_block_impl(
     let scope = Scope {
         aliases: &aliases,
         names: def.names,
+        family: def.family,
     };
     strip_column_schemas(select, &scope);
     // VIRTUAL generated columns have no value in the row images (lookups substitute literal
@@ -559,19 +758,20 @@ fn plan_block_impl(
             continue;
         }
         let mut reads_virtual = false;
-        let _ = visit_expressions(&*e, |x: &Expr| {
-            if let Some((a, c)) = scope.resolve(x) {
-                if scope.aliases[a].1.columns[c]
-                    .generated
-                    .as_ref()
-                    .is_some_and(|g| !g.stored)
-                {
-                    reads_virtual = true;
-                    return ControlFlow::Break(());
+        let _ =
+            crate::analyzer::visit_expressions_with_argument_kinds(&*e, def.family, |x: &Expr| {
+                if let Some((a, c)) = scope.resolve(x) {
+                    if scope.aliases[a].1.columns[c]
+                        .generated
+                        .as_ref()
+                        .is_some_and(|g| !g.stored)
+                    {
+                        reads_virtual = true;
+                        return ControlFlow::Break(());
+                    }
                 }
-            }
-            ControlFlow::Continue(())
-        });
+                ControlFlow::Continue(())
+            });
         if !reads_virtual {
             continue;
         }
@@ -1043,7 +1243,10 @@ fn plan_block_impl(
     }
     // (BIT unit keys: binlog values become unsigned integers and are bound as such; both sides
     // of every comparison see the same number.)
-    let unit_exprs: Vec<String> = unit_refs.iter().map(|e| e.to_string()).collect();
+    let unit_exprs = unit_refs
+        .iter()
+        .map(|e| crate::dialect::text::print(def.family, e))
+        .collect::<std::result::Result<Vec<String>, _>>()?;
 
     let mut alias_plans = Vec::new();
     for (ai, (n, t)) in aliases.iter().enumerate() {
@@ -1134,7 +1337,10 @@ fn plan_block_impl(
             lineage.push(LineageKey {
                 alias: ai,
                 cols: (0..key.len()).map(|j| format!("_lv_a{ai}_pk{j}")).collect(),
-                exprs: keys.iter().map(Expr::to_string).collect(),
+                exprs: keys
+                    .iter()
+                    .map(|e| crate::dialect::text::print(def.family, e))
+                    .collect::<std::result::Result<_, _>>()?,
                 keys,
             });
             a.image_cols = key;
@@ -1308,9 +1514,10 @@ fn plan_block_impl(
                     grouped: mode == Mode::Grouped && !resolved_groups.is_empty() && !windowed,
                     having: select.having.is_some(),
                     null_side: &null_side,
+                    family: def.family,
                 },
                 &mut presence,
-            );
+            )?;
         }
         continuing.push(continues.is_ok());
     }
@@ -1352,14 +1559,18 @@ fn plan_block_impl(
         || has_collate(&*select)
         || order_usage.as_ref().is_some_and(has_collate);
     // Unaliased expressions as written: the server names the column after the text (or
-    // `Name_exp_<n>`, or a unique variant of a duplicate), as for the real view.
+    // `Name_exp_<n>`, or a unique variant of a duplicate), as for the real view. The text is the
+    // definition's, so a statement carries it only when it is the plan's own family's: a
+    // definition text of another family (the cross-family planner tests) is never printed into
+    // this family's statements, whose items then print from the tree.
+    let same_text = def.text_family == def.family;
     let written = select
         .projection
         .iter()
         .zip(&item_sql)
         .map(|(item, src)| match item {
             SelectItem::UnnamedExpr(Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => None,
-            SelectItem::UnnamedExpr(_) => src.map(str::to_string),
+            SelectItem::UnnamedExpr(_) if same_text => src.map(str::to_string),
             _ => None,
         })
         .collect();
@@ -1410,8 +1621,16 @@ fn plan_block_impl(
         unit_refs: unit_refs_cols,
         has_explicit_collate,
         sql: Statements::default(),
+        branches: None,
+        branch: None,
     };
-    plan.sql = Statements::of(&plan);
+    plan.sql = Statements::of(&plan)?;
+    if plan.family != Family::Mysql {
+        // What the refreshes read is the whole tree with every hidden column: printed once here,
+        // so a form the family cannot say refuses the view now, by name, and never a build.
+        let hidden: Vec<usize> = (0..plan.units.len()).collect();
+        plan.rows_template(&hidden, &[], true)?;
+    }
     Ok(plan)
 }
 

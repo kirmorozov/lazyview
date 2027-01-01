@@ -415,6 +415,9 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
             continue;
         }
         let extra = job.carry_wanted(kind);
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: an index pass run by its target's turn (`idx_turn`), off the binlog loop.
         let owed = target::decls::owed_online(
             &job.name,
             &job.layout,
@@ -430,6 +433,9 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
         // A table the converge will send a statement to has its record written first, and only by
         // an instance whose leadership gate is open (see the module note and `Engine::idx_fold`). One
         // that gets no statement only has its record refreshed, and does not wait for that.
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: an index pass run by its target's turn (`idx_turn`), off the binlog loop.
         let (drops, adds, _, _, waiting) = target::decls::online_plan(
             &job.name,
             &job.name,
@@ -466,6 +472,9 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
             }
         }
         let sent: Vec<String> = adds.iter().map(|w| w.name.clone()).collect();
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: an index pass run by its target's turn (`idx_turn`), off the binlog loop.
         let converge = target::decls::converge(
             &mut conn,
             &turn.srv,
@@ -900,6 +909,10 @@ impl Engine {
                     // wrote the record and whenever it was written, and is not one the view runs
                     // without either; while a pause holds a name nothing sends it again, so a record
                     // the moment outgrew would stand until the user edited the definition.
+                    // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log
+                    // 2U)) per UNIQUE declaration, summed over the view's declarations (D, n, S, k,
+                    // U as defined there). Runs: a completed index pass (`idx_fold_view`), not per
+                    // flush.
                     let carried = self.idx_carried(idx, t, &job, &have, &sent, &refused, &waiting);
                     self.clear_idx_failed_present(idx, t, &job, &carried).await;
                     self.clear_idx_owed_present(idx, t, &job, &carried).await;

@@ -201,8 +201,9 @@ impl Engine {
     pub(super) fn index_definitions(&mut self, defs: &[meta::DefRow]) {
         self.def_names.clear();
         self.def_owners.clear();
+        let family = self.cfg.source_family;
         for d in defs.iter().filter(|d| d.enabled) {
-            let Ok(p) = analyze::parse_definition(&d.effective_definition()) else {
+            let Ok(p) = analyze::parse_definition_in(family, &d.effective_definition()) else {
                 continue;
             };
             self.def_names.insert(p.name.clone(), d.id);
@@ -395,6 +396,9 @@ impl Engine {
         // Nothing has been sent yet in this pass, so this start's read is the whole witness.
         let carried = self.idx_carried(idx, t, &job, &have, &[], &[], &[]);
         self.clear_idx_failed_present(idx, t, &job, &carried).await;
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: start/resume (`record_owed_at_start`), once per target.
         let owed = target::decls::owed_online(
             name,
             layout,
@@ -411,6 +415,9 @@ impl Engine {
         self.set_decl_owed(idx, t, &owed.names).await;
         let covered = covered_keys(t, &owed, &job.decls, layout);
         self.seat_covered(idx, name, t, covered);
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: start/resume (`record_owed_at_start`), once per target.
         let (_, mut refused) = target::decls::desired(name, &job.decls, layout, &srv, &job.naming);
         if !refused.is_empty() {
             refused.extend(self.slots[idx].parse_refusals());
@@ -447,6 +454,9 @@ impl Engine {
             return;
         }
         let s = &self.slots[idx];
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: a completed index pass of the view and target (`idx_fold_view`); never per event.
         let (want, _) = target::decls::desired(
             &job.name,
             &s.decls,
@@ -478,6 +488,9 @@ impl Engine {
         waiting: &[String],
     ) -> Vec<String> {
         let s = &self.slots[idx];
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: start/resume and a completed index pass (`idx_carried`).
         let (want, _) = target::decls::desired(
             &job.name,
             &s.decls,
@@ -513,6 +526,9 @@ impl Engine {
         // which are exactly the ones this rule judges). The record's name is the DECLARATION's,
         // the table's is the PHYSICAL one, and the shape both sides agree on is the statement's.
         let s = &self.slots[idx];
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: start/resume and a completed index pass (`clear_idx_failed_present`).
         let (want, _) = target::decls::desired(
             &job.name,
             &s.decls,
@@ -575,6 +591,9 @@ impl Engine {
         // with the index `converge` just dropped. A hand-made index never enters it. The product
         // answer is the target's, which the pass's own connect keeps current.
         let srv = self.targets[t].srv.clone();
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: a completed index pass (`fold_converged`).
         let record = target::decls::built_record(
             &job.name,
             &job.decls,
@@ -1077,6 +1096,10 @@ impl Engine {
         // different product than the one the failing write rode.
         let srv = self.targets.get(target)?.srv.clone();
         let naming = self.decl_naming(target, &s.name);
+        // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+        // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined there).
+        // Runs: PER FLUSH, bounded: once per collision failure among a flush's writes
+        // (`refresh.rs:888`) and per failed lag retry (`lag.rs:2921`); never per event.
         let (want, _) = target::decls::desired(&s.name, &s.decls, &l.layout, &srv, &naming);
         let w = want
             .iter()
@@ -1194,6 +1217,7 @@ pub(super) fn covered_keys(
 /// 2026-12-03: each is one `not implemented yet` WARN, nothing more). A script whose view statement
 /// does not parse declares nothing: the view itself is in error.
 pub(super) fn index_decls(
+    family: crate::dialect::Family,
     def: &str,
 ) -> (
     Vec<analyze::IndexDecl>,
@@ -1201,7 +1225,7 @@ pub(super) fn index_decls(
     Vec<analyze::RefusedDecl>,
     Vec<analyze::IgnoredClause>,
 ) {
-    match analyze::parse_definition(def) {
+    match analyze::parse_definition_in(family, def) {
         Ok(p) => (p.decls, p.pk, p.refused, p.ignored),
         Err(_) => (Vec::new(), None, Vec::new(), Vec::new()),
     }

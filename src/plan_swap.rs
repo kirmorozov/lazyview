@@ -92,7 +92,16 @@ pub fn same_reads(old: &ViewPlan, new: &ViewPlan) -> Result<(), String> {
         // The text of what is compared here.
         unit_exprs: _,
         sql: _,
+        branches: _,
+        branch: _,
     } = old;
+    if old.branches.is_some()
+        || new.branches.is_some()
+        || old.branch.is_some()
+        || new.branch.is_some()
+    {
+        return Err("UNION ALL branch plans require an online rebuild".into());
+    }
     eq("server family", family, &new.family)?;
     eq("schema", schema, &new.schema)?;
     eq("name", name, &new.name)?;
@@ -182,7 +191,8 @@ pub fn adopt(old: &ViewPlan, new: &ViewPlan) -> ViewPlan {
         }
     }
     // The finished lookups name the image columns in their order.
-    out.sql = Statements::of(&out);
+    out.sql = Statements::of(&out)
+        .expect("the new plan's statements were printed when it was planned; the order is all");
     out
 }
 

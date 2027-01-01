@@ -16,6 +16,36 @@ use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
 
+use super::ArgumentKind;
+
+/// Date/time unit keywords accepted in the MySQL timestamp function argument positions below.
+pub(crate) const TIME_UNITS: &[&str] = &[
+    "MICROSECOND",
+    "SECOND",
+    "MINUTE",
+    "HOUR",
+    "DAY",
+    "WEEK",
+    "MONTH",
+    "QUARTER",
+    "YEAR",
+];
+
+/// Function arguments whose SQL role is a keyword rather than a column expression. The position
+/// is zero-based; keeping this table with the function vocabulary lets every analyzer pass apply
+/// the same rule without a function-name special case in the resolver.
+pub(crate) const FUNCTION_ARGUMENT_KINDS: &[(&str, usize, ArgumentKind)] = &[
+    ("TIMESTAMPDIFF", 0, ArgumentKind::TimeUnit),
+    ("TIMESTAMPADD", 0, ArgumentKind::TimeUnit),
+];
+
+pub(crate) fn argument_kind(function: &str, index: usize) -> Option<ArgumentKind> {
+    FUNCTION_ARGUMENT_KINDS
+        .iter()
+        .find(|(name, at, _)| *at == index && name.eq_ignore_ascii_case(function))
+        .map(|(_, _, kind)| *kind)
+}
+
 /// The name a (raw-tokenized) identifier stands for: a doubled quote character inside a quoted
 /// identifier is one character of the name. The owner of both readings of a name, shared with
 /// `crate::analyzer` (see [`ident_name`]).
@@ -102,7 +132,8 @@ pub(crate) fn normalize_row<'a>(
 /// A row read with the family's source SELECT in the form of [`normalize_row`]: that SELECT carries
 /// one `UNIX_TIMESTAMP` column per TIMESTAMP column, in front, so when `read_epochs` says the read
 /// included them and the row is the length such a read gives (`n_cols` + `n_epoch`), the epochs take
-/// the TIMESTAMP positions they were read for.
+/// the TIMESTAMP positions they were read for. In place, O(`n_cols` + `n_epoch`) per row and no
+/// allocation: the row is the build's per-row read (`mv::FillRows::chunk`).
 pub(crate) fn normalize_source_row(
     epoch: impl Iterator<Item = usize>,
     n_epoch: usize,
@@ -111,10 +142,13 @@ pub(crate) fn normalize_source_row(
     mut row: Vec<Value>,
 ) -> Vec<Value> {
     if read_epochs && row.len() == n_cols + n_epoch {
-        let epochs: Vec<Value> = row.drain(..n_epoch).collect();
-        for (p, e) in epoch.zip(epochs) {
-            row[p] = e;
+        // [e0 … ek, c0 … cn] -> [c0 … cn, e0 … ek]; epoch k then swaps into its column, and the
+        // values it replaced, now behind the columns, go with the truncate.
+        row.rotate_left(n_epoch);
+        for (k, p) in epoch.take(n_epoch).enumerate() {
+            row.swap(p, n_cols + k);
         }
+        row.truncate(n_cols);
     }
     row
 }
@@ -787,10 +821,17 @@ pub(crate) fn tokenize_view(sql: &str) -> anyhow::Result<Vec<TokenWithSpan>> {
             "the definition contains an executable comment (`/*!` or `/*M!`): the server would run its content; write the SQL without it"
         ));
     }
+    tokenize(sql).ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))
+}
+
+/// Tokens of any text of this family with locations, without unescaping and without the
+/// definition's refusals: a part of a definition already read (a select item, a follow-up
+/// statement), a generated column's expression.
+pub(crate) fn tokenize(sql: &str) -> Option<Vec<TokenWithSpan>> {
     Tokenizer::new(&PROFILE, sql)
         .with_unescape(false)
         .tokenize_with_location()
-        .map_err(|_| anyhow!("tokenize: the text does not tokenize"))
+        .ok()
 }
 
 /// A query parser over tokens with locations on the MySQL-family profile: the

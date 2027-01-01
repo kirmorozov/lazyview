@@ -596,11 +596,30 @@ pub(super) fn mysql_opts<'a>(opts: &'a target::Opts, what: &str) -> Result<&'a O
 }
 
 /// A PostgreSQL source session: the bare session (no target floor; the source's own floor is
-/// asked by [`SourceConnection::server_info`]) under the engine's connect bound.
+/// asked by [`SourceConnection::server_info`]) under the engine's connect bound, reading in the
+/// schema its DSN names (E3a). That is the place a MySQL session reads in, its default database:
+/// a plan keeps the operator's own unqualified table names (B2), so the session's `search_path`
+/// is what resolves them to the tables the planner loaded from that schema. `pg_catalog` stays
+/// first on the path (the server searches it before any schema it is not listed in), and every
+/// catalog read of `crate::pgsrc` qualifies its names anyway.
 pub(super) async fn connect_pg_source(dsn: &str, lock_wait_s: u64) -> Result<PgSource> {
-    PgSource::connect(dsn, lock_wait_s, None, supervisor::CONNECT_TIMEOUT)
+    let schema = target::schema_of(&target::Opts::Postgres(dsn.to_string()), "LAZYVIEW_DSN")?;
+    let conn = PgSource::connect(dsn, lock_wait_s, None, supervisor::CONNECT_TIMEOUT)
         .await
-        .context("connecting to the PostgreSQL source")
+        .context("connecting to the PostgreSQL source")?;
+    conn.client
+        .batch_execute(&pg_search_path(&schema))
+        .await
+        .with_context(|| format!("reading the PostgreSQL source in schema `{schema}`"))?;
+    Ok(conn)
+}
+
+/// The statement that puts a PostgreSQL source session in `schema`.
+pub(super) fn pg_search_path(schema: &str) -> String {
+    format!(
+        "SET search_path TO {}",
+        crate::target::postgres::quote_ident(schema)
+    )
 }
 
 /// Opens a *source* connection (always MySQL-family, §0.2) with the service's
@@ -1009,6 +1028,12 @@ impl<C> RoleConn<C> {
     pub(super) fn with_statement_deadline(mut self, bound: Duration) -> Self {
         self.statement_deadline = Some(bound);
         self
+    }
+
+    /// The endpoint options used by this role's liveness probes. Cloned for a streaming fill that
+    /// borrows the role and a separate set of target connections at the same time.
+    pub(super) fn peer_opts(&self) -> &target::Opts {
+        &self.peer
     }
 
     /// One round trip, `f` on the connection, while the endpoint answers (see [`RoleConn`]).

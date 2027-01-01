@@ -39,12 +39,10 @@ use tokio_postgres::types::FromSql;
 use tokio_postgres::{Client, Row};
 
 use crate::meta::{
-    def_row, render_built_indexes, render_carry_indexes, render_failed_indexes,
-    render_pending_indexes, required_cols, state_row, DefRow, SetupRequired, StateRow, StateUpdate,
-    DEFS, STATE, STATUS,
+    def_row, required_cols, state_row, DefRow, SetupRequired, StateRow, StateUpdate, DEFS, STATE,
+    STATUS,
 };
 use crate::source::Flavor;
-use crate::stats::{BuiltIndex, CarryIndex, FailedIndex, PendingIndex};
 use crate::target::postgres::quote_ident;
 
 /// The convenience view, named (the MySQL side spells it inline).
@@ -121,6 +119,7 @@ pub(crate) fn create_state(schema: &str) -> String {
   \"pending_indexes\" TEXT,
   \"built_indexes\" TEXT,
   \"carry_indexes\" TEXT,
+  \"resume_at\" TEXT,
   \"refreshed_at\" TIMESTAMPTZ,
   \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
   PRIMARY KEY (\"name\", \"target\")
@@ -200,6 +199,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
     (STATE, "pending_indexes", "TEXT"),
     (STATE, "built_indexes", "TEXT"),
     (STATE, "carry_indexes", "TEXT"),
+    (STATE, "resume_at", "TEXT"),
 ];
 
 /// One migration's `ALTER`, rendered the way [`ensure`] applies it: `IF NOT EXISTS`
@@ -247,9 +247,21 @@ pub(crate) fn save_position_sql(schema: &str) -> String {
 /// server says it returned, and asking for another width there is a panic in the service
 /// rather than an error (which is how the servers answered the first run of
 /// `tests/pgsrc_meta_ddl.rs` — the statement, and with it every position save, was dead).
+///
+/// The third column is where this server's WAL stands once the save is committed (failover finding
+/// E): `pg_current_wal_lsn()` read here, by the statement that already follows the `UPDATE`, costs
+/// no round trip of its own, and it is read AFTER the commit — the `UPDATE` ran in its own implicit
+/// transaction, which ended before this statement began. A `RETURNING` on the `UPDATE` would be
+/// evaluated before the commit record exists, so the reader passing it would say nothing about the
+/// save. With `synchronous_commit` on (the default; any value but `off` flushes locally) the commit
+/// is written by the time the `UPDATE` returns, so this position is at or past the save's commit
+/// record. When the meta store is the source cluster, a stream that has read up to it has read the
+/// save, and the engine holds the slot's ack of the saved position until then
+/// ([`crate::pgsrc::ack`]).
 pub(crate) fn saved_position_sql(schema: &str) -> String {
     format!(
-        "SELECT pg_catalog.octet_length(\"binlog_cursor\")::pg_catalog.int8, \"epoch\" \
+        "SELECT pg_catalog.octet_length(\"binlog_cursor\")::pg_catalog.int8, \"epoch\", \
+         pg_catalog.pg_current_wal_lsn()::pg_catalog.text \
          FROM {} WHERE \"instance_id\" = $1",
         qname(schema, STATUS)
     )
@@ -752,7 +764,7 @@ fn state_select_sql(schema: &str, for_definition: bool) -> String {
     let mut sql = format!(
         "SELECT \"name\", \"target\", \"definition_id\", \"definition_hash\", \"state\", \"managed\", \
          \"access\", \"rebuild_served\", \"pending_indexes\", \"failed_indexes\", \
-         \"built_indexes\", \"carry_indexes\" FROM {}",
+         \"built_indexes\", \"carry_indexes\", \"mode\" FROM {}",
         qname(schema, STATE)
     );
     if for_definition {
@@ -782,6 +794,7 @@ async fn load_state_where(
                 field::<i64>(r, 2, "_lazyview_state.definition_id")?.max(0) as u64,
                 field::<String>(r, 3, "_lazyview_state.definition_hash")?,
                 field::<String>(r, 4, "_lazyview_state.state")?,
+                field::<String>(r, 12, "_lazyview_state.mode")?,
                 field::<bool>(r, 5, "_lazyview_state.managed")?,
                 field::<Option<String>>(r, 6, "_lazyview_state.access")?,
                 field::<i64>(r, 7, "_lazyview_state.rebuild_served")?,
@@ -792,6 +805,30 @@ async fn load_state_where(
             ))
         })
         .collect()
+}
+
+/// The PostgreSQL arm of [`crate::meta::load_resume_at`]: every `(name, target)` whose state row
+/// records a resume position, with its text.
+pub async fn load_resume_at(
+    client: &Client,
+    schema: &str,
+) -> Result<HashMap<(String, String), String>> {
+    let sql = format!(
+        "SELECT \"name\", \"target\", \"resume_at\" FROM {} WHERE \"resume_at\" IS NOT NULL",
+        qname(schema, STATE)
+    );
+    let rows = client.query(&sql, &[]).await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in &rows {
+        out.insert(
+            (
+                field::<String>(r, 0, "_lazyview_state.name")?,
+                field::<String>(r, 1, "_lazyview_state.target")?,
+            ),
+            field::<String>(r, 2, "_lazyview_state.resume_at")?,
+        );
+    }
+    Ok(out)
 }
 
 /// `(name, target)` of every state row, on the PostgreSQL meta connection.
@@ -899,6 +936,7 @@ pub async fn load_position(
 /// the 63-byte database name, the numeric system identifier and the LSN), so no width bound is
 /// enforced here. `epoch` is `i64`: the row's `BIGINT` (a takeover counter, never near the sign
 /// bit), where the MySQL arm keeps the engine's `u64`.
+///
 pub async fn save_position(
     client: &Client,
     schema: &str,
@@ -906,6 +944,21 @@ pub async fn save_position(
     text: &str,
     epoch: i64,
 ) -> Result<String> {
+    Ok(save_position_at(client, schema, instance, text, epoch)
+        .await?
+        .0)
+}
+
+/// [`save_position`], and this server's WAL position once the save is committed (the read-back's
+/// third column, [`saved_position_sql`]): what the engine's slot ack waits for when this store is
+/// the source cluster ([`crate::pgsrc::ack`]).
+pub async fn save_position_at(
+    client: &Client,
+    schema: &str,
+    instance: &str,
+    text: &str,
+    epoch: i64,
+) -> Result<(String, u64)> {
     let at = Flavor::Postgres.parse_cursor(text).with_context(|| {
         format!(
             "the position a PostgreSQL source saves must be an LSN (`0/1C298628`), its `[g=…]` \
@@ -941,7 +994,11 @@ pub async fn save_position(
             qname(schema, STATUS)
         );
     }
-    Ok(canonical)
+    let wal = field::<Option<String>>(&row, 2, "pg_current_wal_lsn()")?
+        .context("pg_current_wal_lsn() answered NULL after the position save")?;
+    let wal = crate::pgsrc::slot::parse_cursor(&wal)
+        .context("the server's WAL position after the position save")?;
+    Ok((canonical, wal))
 }
 
 /// Marks the listed `targets` of one definition as served up to `served`, under the same guards as
@@ -1029,78 +1086,18 @@ pub async fn set_last_error(
     Ok(())
 }
 
-/// Writes the declared indexes the online pass still owes one view and target — the PostgreSQL
-/// arm of [`crate::meta::set_pending_indexes`]. Only this column and `updated_at` move; the record
-/// is `NULL` when the list is empty (`render_pending_indexes` answers `None`), and a row that does
-/// not exist yet is not created here.
-pub async fn set_pending_indexes(
+/// Executes one rendered index-record update on the PostgreSQL family.
+pub(super) async fn set_index_record(
     client: &Client,
     schema: &str,
+    column: &str,
     name: &str,
     target: &str,
-    list: &[PendingIndex],
+    rendered: Option<String>,
 ) -> Result<()> {
-    let rendered = render_pending_indexes(list);
     client
         .execute(
-            &set_index_list_sql(schema, "pending_indexes"),
-            &[&rendered.as_deref(), &name, &target],
-        )
-        .await?;
-    Ok(())
-}
-
-/// Writes the indexes lazyview built on one view and target — the PostgreSQL arm of
-/// [`crate::meta::set_built_indexes`]. One column and `updated_at`; `NULL` when nothing was built.
-pub async fn set_built_indexes(
-    client: &Client,
-    schema: &str,
-    name: &str,
-    target: &str,
-    list: &[BuiltIndex],
-) -> Result<()> {
-    let rendered = render_built_indexes(list);
-    client
-        .execute(
-            &set_index_list_sql(schema, "built_indexes"),
-            &[&rendered.as_deref(), &name, &target],
-        )
-        .await?;
-    Ok(())
-}
-
-/// Writes the hand-made indexes the online pass owes one view and target — the PostgreSQL arm of
-/// [`crate::meta::set_carry_indexes`]. One column and `updated_at`; `NULL` while nothing is owed.
-pub async fn set_carry_indexes(
-    client: &Client,
-    schema: &str,
-    name: &str,
-    target: &str,
-    list: &[CarryIndex],
-) -> Result<()> {
-    let rendered = render_carry_indexes(list);
-    client
-        .execute(
-            &set_index_list_sql(schema, "carry_indexes"),
-            &[&rendered.as_deref(), &name, &target],
-        )
-        .await?;
-    Ok(())
-}
-
-/// Writes the indexes that failed to build for one view and target — the PostgreSQL arm of
-/// [`crate::meta::set_failed_indexes`]. One column and `updated_at`; `NULL` when none failed.
-pub async fn set_failed_indexes(
-    client: &Client,
-    schema: &str,
-    name: &str,
-    target: &str,
-    list: &[FailedIndex],
-) -> Result<()> {
-    let rendered = render_failed_indexes(list);
-    client
-        .execute(
-            &set_index_list_sql(schema, "failed_indexes"),
+            &set_index_list_sql(schema, column),
             &[&rendered.as_deref(), &name, &target],
         )
         .await?;
@@ -1581,6 +1578,17 @@ mod tests {
         assert!(
             sql.contains("WHERE \"instance_id\" = $1"),
             "one row, by its key: {sql}"
+        );
+        // Failover finding E: the server's WAL position comes from the read-back, the statement
+        // that runs after the `UPDATE` committed, never from a `RETURNING` on the `UPDATE` (which
+        // the server evaluates before the commit record exists).
+        assert!(
+            sql.contains("pg_catalog.pg_current_wal_lsn()::pg_catalog.text"),
+            "the read-back reports where the WAL stands after the save: {sql}"
+        );
+        assert!(
+            !save_position_sql("app").contains("RETURNING"),
+            "the save's WAL position is read after its commit, not before it"
         );
     }
 

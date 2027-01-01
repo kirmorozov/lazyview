@@ -118,7 +118,7 @@ spec:
       # is reported by the rollout (`kubectl rollout undo deployment/lazyview`).
       initContainers:
         - name: setup
-          image: ghcr.io/kirmorozov/lazyview:edge
+          image: ghcr.io/kirmorozov/lazyview:0.2.0
           imagePullPolicy: IfNotPresent
           args: ["setup"]
           envFrom:
@@ -143,9 +143,9 @@ spec:
       containers:
         - name: lazyview
           # Distroless static image, runs as 65532, no shell (see Dockerfile). `edge` is the
-          # latest build of main; pin a release (0.1.0 once v0.1.0 is tagged), a sha-<commit> tag
+          # latest build of main; pin a release tag (for example 0.2.0), a sha-<commit> tag
           # or a digest with the `images:` field of your kustomization.
-          image: ghcr.io/kirmorozov/lazyview:edge
+          image: ghcr.io/kirmorozov/lazyview:0.2.0
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:

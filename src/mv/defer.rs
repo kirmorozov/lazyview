@@ -233,6 +233,7 @@ mod tests {
             },
             unique_proof: Default::default(),
             decl_pk: None,
+            union: None,
         }
     }
 

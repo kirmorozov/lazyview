@@ -11,6 +11,8 @@ macro_rules! counters {
         pub struct Metrics {
             $(pub $name: AtomicU64,)*
             applied: Mutex<Option<Position>>,
+            /// [`Metrics::views_applied`].
+            views_applied: Mutex<Option<Position>>,
             pub gauges: Gauges,
             /// Per-pool supervisor gauges (one entry per connection pool).
             pub pools: Mutex<Vec<Arc<PoolGauges>>>,
@@ -126,6 +128,10 @@ counters!(
     supervisor_retries,
     supervisor_zombie_kills,
     supervisor_cpu_offloads,
+    // Time spent waiting for the CPU permit before an offloaded diff/prepare, in nanoseconds.
+    // One acquisition is recorded per offload, including an immediately available permit.
+    supervisor_cpu_offload_wait_ns,
+    supervisor_cpu_offload_waits,
     // #1005: lock conflicts the server ANSWERED (a lock wait at its bound, a deadlock; MySQL
     // 1205 / 1213, PostgreSQL 55P03 / 40P01 / 40001) on any of the engine's retried statements —
     // a target write, or its own commit-order fence write, which a held metadata lock answers too —
@@ -448,7 +454,7 @@ pub struct HeldGauge {
 /// Test-only counts of the work the code that holds bytes does, counted AT the site that does it —
 /// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614). A timer says this host was
 /// fast on the day it ran; these counts say what the code touches, whatever the size of what it
-/// could touch. The first six count work that must not grow with what is held; the last records an
+/// could touch. All but the last count work that must not grow with what is held; the last records an
 /// executor decision for the overflow-path test:
 ///
 /// * [`load`]: one read of a kind's aggregate ([`HeldGauge::held`]), which the keep site of a
@@ -461,6 +467,14 @@ pub struct HeldGauge {
 /// * [`replan_deadline_ask`]: one earliest re-plan deadline read by the per-item flush check
 ///   (`crate::engine::ReplanQueue::earliest`) — the cached minimum is one field read, not every
 ///   scheduled re-plan (pinned by `replan_deadline_work_is_constant_at_two_sizes`);
+/// * [`replan_queue_visit`]: one queued re-plan touched by the flush's `ReplanQueue::due` and
+///   `remove` — the ordered deadline range yields only due entries, so the work grows with the due
+///   entries and not with the scheduled ones (pinned by
+///   `replan_due_and_remove_work_follows_due_entries_at_two_sizes`);
+/// * [`down_deadline_read`]: one earliest down-target retry read by the same check
+///   (`crate::engine::Slot::down_deadline`) — the maintained minimum is one field read, not a walk
+///   over the slot's down targets and its target list (pinned by
+///   `down_deadline_work_is_constant_at_two_sizes`);
 /// * [`registry_lock`]: one visit to this module's registry mutex and its linear scan
 ///   ([`held_gauge`]), which a path that runs per kept row image or per XA transaction must never
 ///   pay (review R-7.2; pinned by `xa_start_charges_the_cached_pot_and_locks_nothing`);
@@ -473,6 +487,8 @@ pub struct HeldGauge {
 /// * [`unfolded_update`]: one refresh fed to or removed from a target's unfolded byte aggregates
 ///   (`crate::engine::lag::Lag::feed` and `Lag::fold`; pinned by
 ///   `unfolded_byte_sums_keep_constant_counted_work`);
+/// * [`position_compare`]: one Position ordering comparison in the floor-lowering path, counted by
+///   `boundary_lowering_work_at_two_pin_counts`;
 /// * [`lag_overflow_ask`]: one executor decision about a behind target's kept keys, recorded by the
 ///   overflow-path test so a direct shed cannot pass as a hooked decision.
 #[cfg(test)]
@@ -483,10 +499,13 @@ pub(crate) mod work {
         static LOADS: Cell<u64> = const { Cell::new(0) };
         static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
         static REPLAN_DEADLINE_ASKS: Cell<u64> = const { Cell::new(0) };
+        static REPLAN_QUEUE_VISITS: Cell<u64> = const { Cell::new(0) };
+        static DOWN_DEADLINE_READS: Cell<u64> = const { Cell::new(0) };
         static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
         static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
         static UNIT_COPIES: Cell<u64> = const { Cell::new(0) };
         static UNFOLDED_UPDATES: Cell<u64> = const { Cell::new(0) };
+        static POSITION_COMPARES: Cell<u64> = const { Cell::new(0) };
         static LAG_OVERFLOW_ASKS: Cell<u64> = const { Cell::new(0) };
     }
 
@@ -519,6 +538,29 @@ pub(crate) mod work {
     /// The re-plan deadline reads made on this thread since the last call.
     pub(crate) fn take_replan_deadline_asks() -> u64 {
         REPLAN_DEADLINE_ASKS.with(|v| v.replace(0))
+    }
+
+    /// One queued re-plan touched by the flush's `ReplanQueue::due` / `remove`: a key the due
+    /// range yielded, a removed entry, or the leftmost key read that restores the cached minimum.
+    /// A walk over every scheduled re-plan would record one per scheduled entry instead.
+    pub(crate) fn replan_queue_visit() {
+        REPLAN_QUEUE_VISITS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The queued re-plans touched on this thread since the last call.
+    pub(crate) fn take_replan_queue_visits() -> u64 {
+        REPLAN_QUEUE_VISITS.with(|v| v.replace(0))
+    }
+
+    /// One down-target deadline read by the per-item flush check. The maintained minimum is one
+    /// field read; the walk it replaced visited every down entry of the slot.
+    pub(crate) fn down_deadline_read() {
+        DOWN_DEADLINE_READS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The down-target deadline reads made on this thread since the last call.
+    pub(crate) fn take_down_deadline_reads() -> u64 {
+        DOWN_DEADLINE_READS.with(|v| v.replace(0))
     }
 
     /// One trip through [`held_gauge`]: its mutex and the scan of the registered kinds.
@@ -559,6 +601,16 @@ pub(crate) mod work {
     /// The unfolded aggregate updates on this thread since the last call.
     pub(crate) fn take_unfolded_updates() -> u64 {
         UNFOLDED_UPDATES.with(|v| v.replace(0))
+    }
+
+    /// One Position ordering comparison in the floor-lowering path.
+    pub(crate) fn position_compare() {
+        POSITION_COMPARES.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The floor-lowering comparisons on this thread since the last call.
+    pub(crate) fn take_position_compares() -> u64 {
+        POSITION_COMPARES.with(|v| v.replace(0))
     }
 
     /// One call to the executor's lag-overflow hook.
@@ -787,12 +839,6 @@ pub struct PoolGauges {
     /// two would be a number nobody computed — and an unmaintained gauge is not shown at all
     /// (see [`PoolGauges::values`]), the same rule the limiter's round statistics follow.
     pub maintains_connections: AtomicBool,
-    /// Median op time of the last limiter round (float seconds).
-    pub rtt_seconds: AtomicU64,
-    /// Baseline of the bucket with the most samples in the last round (float seconds).
-    pub rtt_baseline_seconds: AtomicU64,
-    /// Last gradient g = median(rtt / baseline) (float).
-    pub gradient: AtomicU64,
 }
 
 impl PoolGauges {
@@ -817,10 +863,9 @@ impl PoolGauges {
         self.owns_connections_if(true)
     }
 
-    /// `(name, help, value)` of every gauge that is maintained. With fixed limits the limiter's
-    /// round statistics (`rtt_seconds`, `rtt_baseline_seconds`, `gradient`) are not maintained, so
-    /// they are not shown either; `connections` and `idle` join them for a pool that does not own
-    /// its backends (the `maintains_connections` of the two is exactly that question, #786).
+    /// `(name, help, value)` of every gauge that is maintained. `connections` and `idle` join the
+    /// others for a pool that does not own its backends (the `maintains_connections` of the two is
+    /// exactly that question, #786).
     /// `None` is "this pool has no such number", never "this pool has zero of them": every pool's
     /// list has the SAME shape, because `/metrics` takes the names from the first pool's list and
     /// indexes every other pool's by position (src/health/prometheus.rs), and a series with no
@@ -1148,13 +1193,36 @@ impl Metrics {
         record();
     }
 
-    /// Binlog position up to which every change has been applied to the views.
+    /// Binlog position up to which every change has been applied to the views kept incrementally
+    /// (the engine's floor): a full-mode view may still defer changes before it to its next
+    /// refresh slot, which its own `/stats` `since` shows, and every start rebuilds such a view
+    /// from a whole read instead of replaying them.
     pub fn applied(&self) -> Option<Position> {
         lock(&self.applied).clone()
     }
 
     pub fn set_applied(&self, p: Position) {
         *lock(&self.applied) = Some(p);
+    }
+
+    /// Binlog position up to which every change has been applied to EVERY view, full-mode ones
+    /// included: [`Self::applied`] lowered by the changes a full-mode view still defers to its
+    /// refresh slot. What `applied` meant before those stopped holding it.
+    pub fn views_applied(&self) -> Option<Position> {
+        lock(&self.views_applied).clone()
+    }
+
+    /// Moves [`Self::views_applied`] up to `p`, never down. Called once per transaction boundary
+    /// (`Engine::after_boundary`): one lock and one compare; a move copies into the position it
+    /// already holds (`Position::clone_from` reuses the file name's buffer), so only the first value
+    /// and a longer file name allocate.
+    pub fn raise_views_applied(&self, p: &Position) {
+        let mut at = lock(&self.views_applied);
+        match at.as_mut() {
+            Some(a) if *a >= *p => {}
+            Some(a) => a.clone_from(p),
+            None => *at = Some(p.clone()),
+        }
     }
 }
 

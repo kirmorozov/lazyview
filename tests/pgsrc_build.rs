@@ -31,11 +31,12 @@
 //! reads on *other* sessions while the export session sits idle (the protocol retires the
 //! snapshot at its next command), and only then drops it and tears the slot down.
 //!
-//! Where the read comes from: the plans are the analyzer's (`parse_definition` /
-//! `referenced_tables` / `plan` over a catalog read out of `pg_catalog`), the layout is
-//! `crate::mv::layout_from` over the columns as the source's own catalog names them, and the
-//! read text is `Layout::source_sql_family(Family::Postgres, …)` — the family branch S3b grows
-//! onto S3b1's seam, the same two calls `mv.rs` makes for the MySQL family. The cell codec is
+//! Where the read comes from: the plans are the analyzer's on the PostgreSQL profile
+//! (`parse_definition_in(Family::Postgres, …)` / `referenced_tables` / `plan` over a catalog read
+//! out of `pg_catalog`), the layout is `crate::mv::layout_from` over the columns as the source's own
+//! catalog names them, and the read text is `pgsrc::build::build_read_sql` — the plan's own
+//! whole-rows statement (B2's tree) cast to text by position (E3a), the call `BuildRead::start`
+//! makes. The cell codec is
 //! the target's `cell_value`, run by `BuildRead` itself: what these legs assert is the shipped
 //! path, not a copy of it.
 //!
@@ -50,18 +51,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use common::pg;
-use lazyview::analyze::{parse_definition, ViewPlan};
+use lazyview::analyze::{parse_definition_in, ViewPlan};
 use lazyview::analyzer::{plan, referenced_tables};
-use lazyview::catalog::{Column, TableInfo};
+use lazyview::catalog::TableInfo;
 use lazyview::mv::{layout_from, Layout, MvCol};
 use lazyview::pgsrc::build::{resume_from, BuildRead, ChunkRows, ExportSession, ExportedSnapshot};
+// The crate's own `pg_catalog` loader (E3a): these legs plan over the catalog the product reads, in
+// the PostgreSQL family, never over a test-side copy of it.
+use lazyview::pgsrc::load_table;
 use lazyview::pgsrc::slot::{cursor_text, parse_cursor, slot_name, Slot};
 use lazyview::pgsrc::stream::{Config as StreamConfig, PgItem, PgOp, PgReader, ResumeFrom};
 use lazyview::pgsrc::transport::Options;
 use mysql_async::Value;
-use tokio_postgres::Client;
 
 /// How long one `next_item` may take before the leg calls the stream dead (the same bound
 /// `tests/pgsrc_items.rs` uses — keepalives keep the session alive well inside it).
@@ -78,119 +81,6 @@ fn opts() -> Options {
     }
 }
 
-/// The `(data_type, column_type)` pair `crate::pgsrc::catalog`'s `catalog_types` answers for a
-/// `format_type` text — the target's type map read backwards, in the rows these fixtures use.
-/// Copied from `tests/pgsrc_source_select.rs` (the same map, so a cell that decodes there
-/// decodes here): an unmapped type is a fixture this suite does not know, so it fails rather
-/// than planning a column on a guessed kind.
-fn catalog_types(pg_type: &str) -> Result<(String, String)> {
-    let t = pg_type.trim().to_ascii_lowercase();
-    let paren = match (t.find('('), t.rfind(')')) {
-        (Some(o), Some(c)) if c > o => t[o..=c].to_string(),
-        _ => String::new(),
-    };
-    let base = t.split('(').next().unwrap_or(t.as_str()).trim();
-    let plain = |my: &str| Ok((my.to_string(), format!("{my}{paren}")));
-    if base.starts_with("timestamp") {
-        return if t.ends_with("with time zone") {
-            plain("timestamp")
-        } else {
-            plain("datetime")
-        };
-    }
-    if base.starts_with("time") {
-        return plain("time");
-    }
-    match base {
-        "smallint" => plain("smallint"),
-        "integer" => plain("integer"),
-        "bigint" => plain("bigint"),
-        "boolean" => Ok(("tinyint".into(), "tinyint(1)".into())),
-        "numeric" | "decimal" => plain("decimal"),
-        "real" => Ok(("float".into(), "float".into())),
-        "double precision" => Ok(("double".into(), "double".into())),
-        "date" => plain("date"),
-        "bytea" => Ok(("varbinary".into(), "varbinary".into())),
-        "json" | "jsonb" => Ok(("json".into(), "json".into())),
-        "character varying" => plain("varchar"),
-        "character" => plain("char"),
-        "text" | "uuid" => Ok(("text".into(), "text".into())),
-        other => bail!("the suite's catalog map has no row for {other:?}"),
-    }
-}
-
-/// One table as the loader reads it: `pg_catalog.pg_attribute` (name, `format_type`, NOT NULL)
-/// and `pg_catalog.pg_index` (primary key), every cell asked for as the catalog column's own
-/// type — the same loader `tests/pgsrc_source_select.rs` proves, so the layout here is built
-/// from what `pg_catalog` says, not from what the DDL asked for.
-async fn load_table(pg: &Client, schema: &str, name: &str) -> Result<TableInfo> {
-    let rows = pg
-        .query(
-            "SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)::text, \
-                    a.attnotnull \
-               FROM pg_catalog.pg_attribute a \
-               JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
-               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-              WHERE n.nspname::text = $1 AND c.relname::text = $2 \
-                AND a.attnum > 0 AND NOT a.attisdropped \
-              ORDER BY a.attnum",
-            &[&schema, &name],
-        )
-        .await
-        .with_context(|| format!("pg_attribute of {schema}.{name}"))?;
-    let mut columns = Vec::with_capacity(rows.len());
-    for r in &rows {
-        let att: Option<String> = r.try_get(0)?;
-        let ty: Option<String> = r.try_get(1)?;
-        let not_null: Option<bool> = r.try_get(2)?;
-        let (att, ty, not_null) = match (att, ty, not_null) {
-            (Some(n), Some(t), Some(nn)) => (n, t, nn),
-            _ => bail!("{schema}.{name}: a pg_attribute row came back NULL"),
-        };
-        let (data_type, column_type) = catalog_types(&ty)?;
-        let mut col = Column::new(&att, &data_type, &column_type, None, None, None, false);
-        col.nullable = !not_null;
-        columns.push(col);
-    }
-    anyhow::ensure!(!columns.is_empty(), "{schema}.{name} has no columns");
-    let pk_rows = pg
-        .query(
-            "SELECT a.attname::text \
-               FROM pg_catalog.pg_index i \
-               JOIN pg_catalog.pg_class tc ON tc.oid = i.indrelid \
-               JOIN pg_catalog.pg_namespace n ON n.oid = tc.relnamespace \
-               JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid \
-                 AND a.attnum = ANY(i.indkey) \
-              WHERE n.nspname::text = $1 AND tc.relname::text = $2 AND i.indisprimary \
-              ORDER BY array_position(i.indkey, a.attnum)",
-            &[&schema, &name],
-        )
-        .await
-        .with_context(|| format!("pg_index of {schema}.{name}"))?;
-    let mut pk = Vec::with_capacity(pk_rows.len());
-    for r in &pk_rows {
-        let col: Option<String> = r.try_get(0)?;
-        pk.push(
-            columns
-                .iter()
-                .position(|c| Some(&c.name) == col.as_ref())
-                .with_context(|| {
-                    format!("{schema}.{name}: a primary key column outside pg_attribute")
-                })?,
-        );
-    }
-    Ok(TableInfo {
-        schema: schema.into(),
-        name: name.into(),
-        columns,
-        pk,
-        unique_keys: vec![],
-        cascades: vec![],
-        is_view: false,
-        view_bases: vec![],
-    })
-}
-
 /// The plan of `def` over the catalog `cat` — the analyzer's, not a hand-written text — and the
 /// layout `crate::mv::layout_from` derives from the plan plus the columns the source's own
 /// catalog answers for the view's shape (`names`, in projection order). This is the PostgreSQL
@@ -203,8 +93,11 @@ async fn case_of(
     table: &str,
     names: &[&str],
 ) -> Result<(ViewPlan, Layout)> {
-    let d = parse_definition(&format!("CREATE VIEW lv_build_probe AS {def}"))
-        .with_context(|| format!("parse {def}"))?;
+    let d = parse_definition_in(
+        lazyview::dialect::Family::Postgres,
+        &format!("CREATE VIEW lv_build_probe AS {def}"),
+    )
+    .with_context(|| format!("parse {def}"))?;
     for r in referenced_tables(&d.query, schema) {
         anyhow::ensure!(
             cat.contains_key(&r),
@@ -238,13 +131,10 @@ async fn case_of(
     Ok((plan, layout))
 }
 
-/// The read text the build will run, taken from the layout's own family branch — the same call
-/// `BuildRead::start` makes, exposed here so the leg can inspect the rendered SQL and let the
-/// server describe it next to running it.
+/// The read text the build will run — the same call `BuildRead::start` makes, exposed here so the
+/// leg can inspect the rendered SQL and let the server describe it next to running it.
 fn build_read_text(layout: &Layout, plan: &ViewPlan) -> Result<String> {
-    layout
-        .source_sql_family(lazyview::dialect::Family::Postgres, plan, None)
-        .context("the PostgreSQL build read")
+    lazyview::pgsrc::build::build_read_sql(layout, plan).context("the PostgreSQL build read")
 }
 
 /// Runs the build read by `exported` on a session of its own: `BuildRead` to exhaustion, plus
@@ -276,16 +166,24 @@ async fn run_build_read(
         .with_context(|| format!("preparing the build read: {text}"))?;
     let names: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
     let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut chunk: Vec<Vec<Value>> = Vec::new();
     loop {
-        // Two rows per `FETCH`: the chunking path itself, not one big fetch.
-        let chunk = read
-            .next_chunk(ChunkRows::new(2)?)
+        // One row per `FETCH`, handed back the way the fill hands back a written chunk
+        // (`BuildRead::recycle`): the chunking path itself, not one big fetch, and every row after
+        // the first is read into a recycled row vector — a NULL cell and each decoded form included.
+        let got = read
+            .next_chunk(ChunkRows::new(1)?, &mut chunk)
             .await
             .with_context(|| format!("the build read after {} row(s)", rows.len()))?;
-        if chunk.is_empty() {
+        if got == 0 {
             break;
         }
-        rows.extend(chunk);
+        rows.extend(chunk.iter().cloned());
+        read.recycle(&mut chunk);
+        anyhow::ensure!(
+            chunk.is_empty(),
+            "recycle takes back every row of the chunk"
+        );
     }
     read.finish().await.context("finishing the build read")?;
     Ok((names, rows))
@@ -618,7 +516,7 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
     // One table, one column per shape — each column carries its own tagged value so a shifted
     // read cannot pass. `id` (folded), `Case`, `Weird Name`, `has"quote`, ``with`tick``,
     // `select` (a reserved word), `Ünïcodé` (non-ASCII). The names are written as PostgreSQL
-    // keeps them; the definitions reach the analyzer in the plan renderer's own backtick flavor.
+    // keeps them, and so is the definition: it is read on the PostgreSQL profile (E3a).
     let tbl = format!("lv_bld_shapes_{sfx}");
     let pg = db.client().await.unwrap();
     pg.batch_execute(&format!(
@@ -655,13 +553,11 @@ async fn pgsrc_build_read_labels_every_identifier_shape_the_live_server_holds() 
 
     let mut cat: HashMap<(String, String), Arc<TableInfo>> = HashMap::new();
     cat.insert((src.schema.clone(), src.name.clone()), Arc::new(src));
-    // The definition in the flavor the plan's renderer writes: this family's odd names arrive
-    // from a MySQL-flavored text between backticks — exactly what the requote exists to carry.
-    // Only the name's OWN quote character doubles in that flavor: a double quote inside a
-    // backtick name is an ordinary character (`with``tick` is the name with one backtick in it,
-    // as [`unquoted_name`] unfolds it), which is why the two shapes are written differently here.
+    // The definition as this family's server reads it (E3a: the PostgreSQL profile): each odd
+    // name quoted, a double quote inside one doubled, a backtick an ordinary character.
     let def = format!(
-        "SELECT id, `Case`, `Weird Name`, `has\"quote`, `with``tick`, `select`, `Ünïcodé` FROM {tbl}"
+        "SELECT id, \"Case\", \"Weird Name\", \"has\"\"quote\", \"with`tick\", \"select\", \
+         \"Ünïcodé\" FROM {tbl}"
     );
     let (plan, layout) = case_of(&cat, &db.schema, &def, &tbl, &want_cols)
         .await
@@ -751,7 +647,11 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
     // `Double X2` — the name a source probe with a column list gives it, in the case the view
     // was defined with.
     let def = format!("SELECT id, id * 2 FROM {tbl}");
-    let d = parse_definition(&format!("CREATE VIEW lv_build_probe AS {def}")).unwrap();
+    let d = parse_definition_in(
+        lazyview::dialect::Family::Postgres,
+        &format!("CREATE VIEW lv_build_probe AS {def}"),
+    )
+    .unwrap();
     let plan = plan(&d, &db.schema, &cat).unwrap();
     let id_col = src.columns.iter().find(|c| c.name == "id").unwrap();
     let cols = vec![
@@ -951,9 +851,12 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
             .unwrap();
         got.push((name.into(), v));
     }
-    read.next_chunk(ChunkRows::new(10).expect("10 rows is a chunk"))
-        .await
-        .unwrap();
+    read.next_chunk(
+        ChunkRows::new(10).expect("10 rows is a chunk"),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     read.finish().await.unwrap();
     drop(reader);
     drop(session);

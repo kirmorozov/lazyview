@@ -44,17 +44,47 @@ pub(super) fn columns_changed<'a, R: accumulate::FeedRow<'a>>(
 
 /// Target ids waiting in a buffer: its units and partial unit keys, or a global view's single
 /// row.
+///
+/// Cost (guard R3): for an ordinary plan, P_partial counts the units and partial entries inspected
+/// and W is the per-IntSet len/bytes bound (at least one; default backend O(1), roaring walks its
+/// high-key partitions), so this is O(P_partial*W), with the global flag and mode check O(1).
+/// For a synthetic UNION plan, N_union counts the analyzer branch plans and their alias/image
+/// entries visited recursively: each branch reads
+/// its running `pending_count` in O(1) in release and missing dirty buffers are skipped, so this is
+/// O(N_union), with no key walk, allocation or SQL. Debug assertions may additionally recount dirty
+/// vectors and branch buffers recursively, bounded by their entries and IntSet partitions rather
+/// than by individual keys. UNION branch handling is pre-existing on main, unchanged by #1070.
 pub(super) fn pending_ids(d: &ViewDirty, plan: &ViewPlan) -> u64 {
+    if let Some(branches) = &plan.branches {
+        return d.pending_for_branches(&branches.plans);
+    }
     (d.units.len() + d.partial.iter().map(UnitSet::len).sum::<usize>()) as u64
         + u64::from(d.all && matches!(plan.mode, Mode::Global))
 }
 
+/// The `mode` a full-mode view's state row and `/stats` show ([`mode_name`]).
+pub(super) const FULL_MODE: &str = "full";
+
 pub(super) fn mode_name(plan: &ViewPlan) -> (&'static str, Option<String>) {
+    if let Some(branches) = &plan.branches {
+        let detail = branches
+            .plans
+            .iter()
+            .map(|p| match &p.mode {
+                Mode::Spj => "spj".to_string(),
+                Mode::Grouped => "grouped".to_string(),
+                Mode::Global => "global".to_string(),
+                Mode::Full(reason) => format!("full({reason})"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return ("incremental", Some(format!("union all: {detail}")));
+    }
     match &plan.mode {
         Mode::Spj => ("incremental", Some("spj".into())),
         Mode::Grouped => ("incremental", Some("grouped".into())),
         Mode::Global => ("incremental", Some("global".into())),
-        Mode::Full(r) => ("full", Some(r.chars().take(255).collect())),
+        Mode::Full(r) => (FULL_MODE, Some(r.chars().take(255).collect())),
     }
 }
 
@@ -75,20 +105,48 @@ fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err:
 
 /// Defers a non-freezing re-plan while `slot.next` is running. This is the state transition used by
 /// `replan_slot(!freeze)`; keeping it pure makes the in-flight regression testable without a server.
-fn defer_replan(slot: &mut Slot, reasons: RebuildReasons) -> bool {
-    let since = slot.stale_since.clone();
+/// Deferral records a pending request, not rebuild debt: the running build keeps its buffered
+/// changes and the request retains the reasons and floor for the later plan comparison.
+///
+/// Cost (guard R3): once per non-freezing due re-plan entry, never per row or event. There is no
+/// collection walk or SQL. The fixed-u64 reason merge and deadline minimum are O(1). `stale_since`
+/// is cloned at most once (O(file-name bytes and one String allocation), even when `next` is None),
+/// and at most one further Position clone is made into `next.since`; `pending_replan.take` and the
+/// assignment move the fixed-size request and its Option<Position>, allocating no collection. The
+/// function returns true when `next` exists, stopping `replan_slot` before route rebuilding,
+/// planning and `start_next`; false lets that path continue. The `due` argument is the #1070
+/// change.
+fn defer_replan_at(slot: &mut Slot, reasons: RebuildReasons, due: Instant) -> bool {
     let Some(n) = slot.next.as_mut() else {
         return false;
     };
-    n.dirty.mark_rebuild(RebuildReason::InFlightReplan);
-    for reason in reasons.iter() {
-        n.dirty.mark_rebuild(reason);
+    let since = slot.stale_since.clone();
+    if let Some(p) = since.as_ref() {
+        if n.since.as_ref().is_none_or(|old| p < old) {
+            n.since = Some(p.clone());
+        }
     }
-    if let Some(p) = since {
-        n.since.get_or_insert(p);
-    }
-    slot.replan_after = true;
+    let mut reasons = reasons;
+    reasons.insert(RebuildReason::InFlightReplan);
+    let mut pending = slot.pending_replan.take().unwrap_or(PendingReplan {
+        freeze: false,
+        reasons: RebuildReasons::default(),
+        due,
+        since: None,
+    });
+    pending.reasons |= reasons;
+    pending.due = pending.due.min(due);
+    pending.since = match (pending.since, since) {
+        (Some(a), Some(b)) => Some(if a <= b { a } else { b }),
+        (a, b) => a.or(b),
+    };
+    slot.pending_replan = Some(pending);
     true
+}
+
+#[cfg(test)]
+fn defer_replan(slot: &mut Slot, reasons: RebuildReasons) -> bool {
+    defer_replan_at(slot, reasons, Instant::now())
 }
 
 impl Engine {
@@ -124,6 +182,110 @@ impl Engine {
     /// [`Self::parse_and_plan`], with the analyzer's reading the plan was made from: what the
     /// first build of the plan compares with the server's ([`ReadCheck`], the planning of a slot
     /// and its re-plans).
+    ///
+    /// Cost (guard R3): one call per non-deferred re-plan (`replan_slot`, plan.rs:1087), per initial
+    /// plan (`plan_slot`, plan.rs:784), and per start or swap-in through `parse_and_plan`
+    /// (plan.rs:174, called from `start` at startup.rs:1063 and from `swap_in_place` at
+    /// build.rs:667): never per row or event. Sizes, all fixed by the definition, the catalog or
+    /// the slot set: S slots; T targets of the view; G configured targets; P entries of one plan
+    /// (aliases, tables, cascades, columns, UNION branches); Al aliases of a plan; L lineage keys
+    /// (L <= Al); B tables the view reads (view bases, depth cap 16, and cascade parents, depth cap
+    /// 8); E_v view-base edges and E_c cascade edges of the loaded tables; Z distinct dependency
+    /// names; A AST nodes; L_def definition bytes; F call nodes (F <= A); C distinct function
+    /// calls; Rt stored routines; R_o retired generations of a slot; W catalog columns of a table;
+    /// Cc cascades of a plan; K_c key and FK columns of a cascade; M_c stored columns of its map
+    /// (at most the child's W); D dependency entries of a generated column; Lay layouts of the
+    /// server (1 to 3). Also: V = `VIRTUAL_BUDGET` = 256 references; Lg the text bytes of one
+    /// generation expression; E its AST nodes; Fd the function nesting depth of an expression
+    /// (Fd <= E); E_exp the AST nodes of one expanded expression. One line per callee; each
+    /// file:line is checked against this tree (origin/main a2d489dc merged).
+    /// `parse_definition_in` (plan.rs:295; analyze/parse.rs:180): O(L_def) to tokenize, then the
+    /// SELECT text and each select item are re-parsed from their own tokens (together at most
+    /// L_def); the AST is O(A). No SQL.
+    /// Target check (plan.rs:307-311): O(T log G) BTreeMap lookups; stops at the first unknown target.
+    /// `table_info` (plan.rs:152-161): a cache hit is no query; a miss runs the catalog loader
+    /// (`catalog_get`, source_session.rs:273) for that table.
+    /// Table loop (plan.rs:314-374): per table, one O(S) slot `find` (plan.rs:349) and, for an
+    /// upstream view, an O(T) target `any`; one `table_info` per table not pinned (a miss is a
+    /// catalog query); `infos` holds at most B. The self-named branch (plan.rs:315-343) always
+    /// bails: at most two catalog queries (`table_marker`, `table_kind`), on the error path only.
+    /// Total O(B*(S+T)).
+    /// View-base queue (plan.rs:376-388): each loaded base pushes its view bases once, so the pops
+    /// are O(B + E_v); a pop of a table not yet loaded is one `table_info`; depth cap 16.
+    /// `function_calls` (plan.rs:400; analyze/parse.rs:544): one O(A) walk; per call node a `parts`
+    /// Vec, one String per name part, and one cloned String for the BTreeSet insert (O(log C)): 3-4
+    /// allocations per call node. The result Vec holds at most C entries. Total O(A + F*log C) time.
+    /// `routines` (plan.rs:413-434; source_session.rs:286): MySQL family with C > 0 only: one
+    /// information_schema.ROUTINES query returns the server's Rt function rows, folded into a set
+    /// (lowercase Strings per row, O(Rt) expected). PostgreSQL and C = 0 make no query.
+    /// Call lookups (plan.rs:435-457): O(C) set lookups; at most two lowercase Strings per call.
+    /// Dependency walk (plan.rs:463-498): a name is borrowed and marked seen when it is pushed, so
+    /// it is pushed and popped once: at most P + Z pops, and the stack holds at most P + Z names.
+    /// Per pop, a scan of all S slots with `slot_uses` (startup.rs:2164: O(1 + R_o) compares per
+    /// slot, R_o the slot's retired generations); per matching slot, its live and next plans'
+    /// tables: at most 2P schema compares and 2P `seen` probes. Total O(Z*S*(1+R_o) + Z*S*P)
+    /// compares and probes; allocations O(1) amortized (the Vec and the set grow to P + Z entries);
+    /// no name is cloned. No SQL.
+    /// Cascade-parent queue (plan.rs:504-520): each loaded table pushes its cascade edges once, so
+    /// the pops are O(B + E_c); depth cap 8; one `table_info` per pop not yet loaded.
+    /// `infos.clone` (plan.rs:521): O(B) Arc refcounts and TableRef keys.
+    /// `plan_bounded` (plan.rs:557-598): `parsed.clone()` (plan.rs:563) is O(A); one new planner
+    /// thread with an 8 MiB stack (plan.rs:575); wall time is capped by `plan_timeout` (plan.rs:584).
+    /// `analyze::plan_engine` (analyze/build.rs:33-72): no connection, so no SQL. Its work is the
+    /// planner's, bounded by its own documented costs: projection matching O(E*n*R)
+    /// (analyze/build.rs:130), distinct outputs O(S+P+J+J*C^2+P*C^2) (analyze/build.rs:179), star
+    /// expansion over USING O(S+P+J+J*C^2+P*C) (analyze/build.rs:1603), and determinism
+    /// classification O(A^2) worst case (analyze/expr.rs:778). A set-operation definition that
+    /// `analyze` accepts is planned twice: `analyze` with branch plans (analyze/build.rs:41), then
+    /// `plan_legacy` (analyze/build.rs:57 or :69). So the total is not O(A+B+P). Main changed
+    /// `plan_block_impl` in analyze/build.rs after the earlier verification: this round re-checked
+    /// these anchors, not the planner's inner loops.
+    /// `refuse_for_source` (plan.rs:609-635): a UNION plan recurses into each branch (plan.rs:612),
+    /// so the cost is the sum over the leaf plans. Per non-Full leaf: `Dedup::map_refusal` (below),
+    /// then one `format!` String for the server name (plan.rs:630), allocated even when
+    /// `derive_refusal` returns at once, then `derive_refusal` (below). No SQL: no connection.
+    /// `Dedup::map_refusal` (exec.rs:560-593): O(1) when every layout is `Skip::None`
+    /// (exec.rs:562-565: the MySQL family, and a MariaDB release not measured base-only). Otherwise,
+    /// per cascade c with a map (exec.rs:567-568), the key scan over `child_cols` and `map.key`
+    /// (exec.rs:578; K_c columns) and the kept-column scan over `map.cols` (exec.rs:580; M_c
+    /// columns); each column test scans the layouts (exec.rs:575). The layout scan nests inside the
+    /// key/column scan: O(sum over c of (K_c + M_c) * Lay). `Skip::omits` is O(1)
+    /// (source/mod.rs:942-948). It allocates only on refusal (exec.rs:585).
+    /// `derive_refusal` (accumulate.rs:2745-2835): O(1) unless a stored generated column is omitted
+    /// (`any_stored_omitted`, passed from plan.rs:626: the layouts include `Skip::Base`, which is a
+    /// MariaDB release measured base-only and PostgreSQL) and the mode is Spj or Grouped
+    /// (accumulate.rs:2750). Then `measured_base_only_releases` (accumulate.rs:2760;
+    /// source/mod.rs:998-1004) builds one Vec and one joined String over the fixed 7-row
+    /// `MEASURED_BASE_ONLY` (source/mod.rs:966): O(1). Per alias (accumulate.rs:2770-2799):
+    /// `lineage_of` (accumulate.rs:2771; analyze/plan.rs:567) is O(L); the stored-column scan of
+    /// `image_cols` (accumulate.rs:2772, :2788) is O(W); `direct_unit` and `partial_of`
+    /// (accumulate.rs:2783-2785; analyze/plan.rs:725) are O(1). Cascades (accumulate.rs:2800-2834):
+    /// one `find` over `parent_cols` (accumulate.rs:2801), then `Derivation::of` per stored parent
+    /// column of a unit taken from the parent (accumulate.rs:2807).
+    /// `Derivation::of` (analyze/follow.rs:413), per stored target: (a) `virtual_expansion`
+    /// (analyze/columns.rs:403) of the target's expression, budget V = `VIRTUAL_BUDGET` = 256
+    /// references (a base column one, a nested VIRTUAL reference one plus its own references). The
+    /// sizing walk (`size`, columns.rs:415) parses and folds each distinct column it enters once
+    /// (O(Lg + E) per column; at most V + 1 columns, each reached through a counted reference) and
+    /// visits its nodes up to the first reference past V (the test `virtual_sizing_stops_at_the_budget`
+    /// counts the visits); each identifier costs one String and one O(W) `col_index` probe. The
+    /// expansion (`expand`, columns.rs:473) makes at most V nested calls (`nested_left`), each
+    /// parsing and folding its own expression (O(Lg + E)), `value_kind` (columns.rs:52: O(E*Fd): one
+    /// Expr clone per function argument, Fd the function nesting depth), and one visit and one clone
+    /// of the nested expansion per place of the conversion (a fixed count per type). A PostgreSQL
+    /// target adds one cast node per conversion (O(1)). Expansion work O((V + 1)*(Lg + E*Fd) + E_exp),
+    /// E_exp the nodes of the expanded expression. (b) `derive_cols` (analyze/follow.rs:384) over the
+    /// table's W columns with D dependency probes: O(W*D). (c) The statement: `Statement::new`, then
+    /// `template` (dialect/text.rs:204): the query is cloned, its projection rewritten, printed once
+    /// and split on the markers (one `cell` per placeholder): O(E_exp + W) time; allocations: the
+    /// clone, the printed text, the pieces and the output text; no query. Each column's parameter is
+    /// cloned once (`Cell::Param`).
+    /// Cascades total: O(Al*L + sum of W + N_s*(W*D + V*(Lg + E*Fd) + E_exp)), N_s = stored target
+    /// columns.
+    /// Cascade reasons (plan.rs:524-538) and `mapped` (plan.rs:539-544): O(P log P) sort and dedup
+    /// (plan.rs:537-538); at most P Strings each. `mapped` is built even when no log line follows.
+    /// Early exits (parse, schema, target, self-name, catalog, `WaitingFor`, reserved or stored
+    /// calls, cycles, source refusal) return first; queued or over-depth entries are skipped.
     pub(super) async fn plan_and_read(
         &mut self,
         definition: &str,
@@ -131,7 +293,9 @@ impl Engine {
         own_def: Option<u64>,
         pinned: &HashMap<TableRef, Arc<TableInfo>>,
     ) -> Result<(ViewPlan, ReadCheck)> {
-        let mut parsed = analyze::parse_definition(definition)?;
+        // The definition is SQL of the source's family: parsed, named and planned as that
+        // family's server reads it.
+        let mut parsed = analyze::parse_definition_in(self.cfg.source_family, definition)?;
         // Names are matched as this source matches them (its `lower_case_table_names`, its CTE
         // rule): the tables loaded below are the ones the analyzer then resolves (#979, #980).
         parsed.names = self.names;
@@ -295,41 +459,43 @@ impl Engine {
                 }
             }
         }
-        // Dependency cycles through other lazyview tables.
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut stack: Vec<String> = tables
-            .iter()
-            .filter(|t| t.0 == self.schema)
-            .map(|t| t.1.clone())
-            .collect();
-        while let Some(n) = stack.pop() {
-            if !seen.insert(n.clone()) {
-                continue;
+        // Dependency cycles through other lazyview tables. The names are borrowed from `tables` and
+        // the slot plans (both outlive the walk), and a name is marked seen when it is pushed, so it
+        // enters the stack once: no name is cloned, and the stack holds at most P + Z names (see the
+        // cost note above). The walk runs in its own scope, so no borrow reaches the later `&mut self`.
+        {
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut stack: Vec<&str> = Vec::new();
+            for t in tables.iter().filter(|t| t.0 == self.schema) {
+                if seen.insert(t.1.as_str()) {
+                    stack.push(t.1.as_str());
+                }
             }
-            if n == parsed.name {
-                bail!(
-                    "cyclic view dependency: `{}` (indirectly) reads itself",
-                    parsed.name
-                );
-            }
-            for o in self
-                .slots
-                .iter()
-                .filter(|o| Some(o.def_id) != own_def && Self::slot_uses(o, &n))
-            {
-                for p in [
-                    o.live.as_ref().map(|l| &l.plan),
-                    o.next.as_ref().map(|x| &x.plan),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    stack.extend(
-                        p.tables
-                            .iter()
-                            .filter(|t| t.0 == self.schema)
-                            .map(|t| t.1.clone()),
+            while let Some(n) = stack.pop() {
+                if n == parsed.name.as_str() {
+                    bail!(
+                        "cyclic view dependency: `{}` (indirectly) reads itself",
+                        parsed.name
                     );
+                }
+                for o in self
+                    .slots
+                    .iter()
+                    .filter(|o| Some(o.def_id) != own_def && Self::slot_uses(o, n))
+                {
+                    for p in [
+                        o.live.as_ref().map(|l| &l.plan),
+                        o.next.as_ref().map(|x| &x.plan),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        for t in p.tables.iter().filter(|t| t.0 == self.schema) {
+                            if seen.insert(t.1.as_str()) {
+                                stack.push(t.1.as_str());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -357,6 +523,24 @@ impl Engine {
         }
         let tables = infos.clone();
         let plan = self.plan_bounded(definition, &parsed, infos).await?;
+        // A PostgreSQL source's connect gate, the view's half (E3a; owner ruling 2026-12-04 #3): the
+        // publication covers every table the plan streams, whole, and each logs its whole old row.
+        // A refusal is this view's planning error, with the statement the DBA runs; the other views
+        // plan and run. The server's half ran once at connect. Per plan, never per event: the
+        // tables are the ones the plan was made over (no I/O for them), then three statements.
+        if self.src.is_postgres() {
+            let planned = crate::pgsrc::preflight::Planned::from_view(&plan, &tables)?;
+            let publication = self.cfg.publication.clone();
+            self.src
+                .pg_preflight_view(&publication, &planned)
+                .await
+                .with_context(|| {
+                    format!(
+                        "view `{}` cannot stream from the PostgreSQL source",
+                        plan.name
+                    )
+                })?;
+        }
         // Why each cascade the view rebuilds on cannot be traced (the analyzer's reason).
         let mut reasons: Vec<String> = plan
             .cascades
@@ -414,7 +598,7 @@ impl Engine {
                 if let Some(d) = delay {
                     std::thread::sleep(d);
                 }
-                let _ = tx.send(analyze::plan(&parsed, &schema, &infos));
+                let _ = tx.send(analyze::plan_engine(&parsed, &schema, &infos));
             })
             .context("starting the planner thread")?;
         self.metrics.beat();
@@ -426,7 +610,7 @@ impl Engine {
                 self.refuse_for_source(&plan)?;
                 Ok(plan)
             }
-            Ok(Err(_)) => Err(anyhow!("planning failed: the planner panicked")),
+            Ok(Err(_)) => Err(crate::engine::planner_panic_error()),
             Err(_) => {
                 Metrics::add(&self.metrics.plans_timed_out, 1);
                 Err(PlanTimedOut(self.cfg.plan_timeout).into())
@@ -444,6 +628,12 @@ impl Engine {
     /// #7): the reader maps an image of any logged width by name and the planner inlines the
     /// VIRTUAL column to its exact declared form, so such a plan is maintained like any other.
     pub(super) fn refuse_for_source(&self, plan: &ViewPlan) -> Result<()> {
+        if let Some(branches) = &plan.branches {
+            for branch in &branches.plans {
+                self.refuse_for_source(branch)?;
+            }
+            return Ok(());
+        }
         if matches!(plan.mode, Mode::Full(_)) {
             return Ok(());
         }
@@ -494,6 +684,17 @@ impl Engine {
         since: &Position,
         reason: RebuildReason,
     ) {
+        // A halted view has no automatic re-plan, including one requested by DDL, an incident,
+        // or reconciliation. An explicit operator rebuild and a changed definition clear the
+        // halt before reaching this function. The check is one slot walk per re-plan request,
+        // never per row event.
+        if self
+            .slots
+            .iter()
+            .any(|s| s.def_id == def_id && s.panic_halt)
+        {
+            return;
+        }
         let delay = if retry {
             let n = self.failures.entry(def_id).or_insert(0);
             *n += 1;
@@ -510,6 +711,48 @@ impl Engine {
                 if s.live.is_some() || s.next.is_some() {
                     s.stale_since.get_or_insert_with(|| since.clone());
                 }
+            }
+        }
+        self.first_dirty.get_or_insert_with(Instant::now);
+    }
+
+    /// Requeues a request deferred by `defer_replan_at` after its build finishes. The old floor
+    /// remains in the build buffer; as with `schedule_replan`, the new queue entry starts at the
+    /// current boundary rather than resurrecting a floor that build already consumed.
+    ///
+    /// Cost (guard R3): once per completed build that takes a pending request. The halt check scans
+    /// until a halted match or all S slots and returns before queue work on a match, dropping the
+    /// supplied fixed request and at most one Position file String without SQL. Otherwise iterating
+    /// the fixed-u64 reason bits is bounded by 64, with one expected-O(1) hash-map schedule and one
+    /// O(log R) deadline-index update per reason (R queued re-plan entries; O(log R) with that
+    /// fixed bound). The boundary Position clone is O(file-name bytes), followed by one O(S) slot
+    /// find and an O(1) first_dirty update. Queue nodes and the Position String allocate; there is
+    /// no row walk or SQL.
+    pub(super) fn schedule_pending_replan(&mut self, def_id: u64, pending: PendingReplan) {
+        // A halted view keeps no deferred request and its panic funnel has already removed the
+        // due entry. Do not arm another automatic re-plan after the build reports back.
+        if self
+            .slots
+            .iter()
+            .any(|s| s.def_id == def_id && s.panic_halt)
+        {
+            return;
+        }
+        let PendingReplan {
+            freeze,
+            reasons,
+            due,
+            since: _,
+        } = pending;
+        let mut reasons = reasons;
+        reasons.insert(RebuildReason::InFlightReplan);
+        for reason in reasons.iter() {
+            self.replan.schedule(def_id, due, freeze, reason);
+        }
+        let since = self.boundary.to_position();
+        if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
+            if s.live.is_some() || s.next.is_some() {
+                s.stale_since.get_or_insert(since);
             }
         }
         self.first_dirty.get_or_insert_with(Instant::now);
@@ -611,15 +854,29 @@ impl Engine {
         &mut self,
         r: RouteT,
     ) -> Option<(&ViewPlan, &mut ViewDirty, &mut Option<Position>)> {
+        self.version_parts(r)
+            .map(|(plan, dirty, since, _)| (plan, dirty, since))
+    }
+
+    /// [`Self::version_of`] and the version's lookback.
+    pub(super) fn version_parts(
+        &mut self,
+        r: RouteT,
+    ) -> Option<(
+        &ViewPlan,
+        &mut ViewDirty,
+        &mut Option<Position>,
+        &mut crate::lookback::Lookback,
+    )> {
         let s = self.slots.get_mut(r.slot)?;
         if r.next {
             s.next
                 .as_mut()
-                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since))
+                .map(|n| (&*n.plan, &mut n.dirty, &mut n.since, &mut n.recent))
         } else {
             s.live
                 .as_mut()
-                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since))
+                .map(|l| (&*l.plan, &mut l.dirty, &mut l.since, &mut l.recent))
         }
     }
 
@@ -647,6 +904,31 @@ impl Engine {
             RouteKind::Cascade(c) => Some(plan.cascades[c].parent.columns.len()),
             RouteKind::MapChild(c) => Some(plan.cascades[c].child_table.columns.len()),
             RouteKind::All(ti) => plan.table_columns[ti].as_ref().map(Vec::len),
+            RouteKind::UnionAlias(b, a) | RouteKind::UnionGlobal(b, a) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.aliases.get(a))
+                .map(|a| a.table.columns.len()),
+            RouteKind::UnionFull(b, ti) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.table_columns.get(ti))
+                .and_then(|c| c.as_ref())
+                .map(Vec::len),
+            RouteKind::UnionCascade(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.parent.columns.len()),
+            RouteKind::UnionMapChild(b, ci) => plan
+                .branches
+                .as_ref()
+                .and_then(|u| u.plans.get(b))
+                .and_then(|p| p.cascades.get(ci))
+                .map(|c| c.child_table.columns.len()),
             RouteKind::Any => None,
         };
         let mismatch =
@@ -727,16 +1009,63 @@ impl Engine {
             }
     }
 
+    /// Cost (guard R3): once per DUE entry of the flush's ready snapshot (flush.rs:933), so once
+    /// per queued re-plan, never per row or event. A due entry comes only from the 13
+    /// `schedule_replan`/`schedule_replan_at` call sites (build.rs:736, 803, 1746; plan.rs:942, 1125;
+    /// reconcile.rs:1157; refresh.rs:530; routes.rs:855; slots.rs:86, 194; state.rs:495; stream.rs:1525,
+    /// 2226) or from the deferred request (`schedule_pending_replan`, build.rs:2163). Sizes: S slots,
+    /// D due entries, R queued entries (one per definition, R <= S).
+    /// `panic_halted` (refresh.rs:164): O(1) slot index check.
+    /// `test_panic` (refresh.rs:155; test_panic_take refresh.rs:127): O(1) unset; only when a test
+    /// hook is configured, one marker scan of L bytes.
+    /// `defer_replan_at` (plan.rs:116-142): O(1) reason merge and at most two Position clones of
+    /// O(file-name bytes); a deferral returns before the calls below.
+    /// `rebuild_routes` (routes.rs:210-567): O(S*(P + Cc^2)) over the live and next versions. Per
+    /// version: the walk of its plan, routes and needs (O(P)); `hop_chain_tables` (lookback.rs:1001)
+    /// with `hop_uses` (lookback.rs:954, `AccessPlan::of`: O(P)) and a fixpoint over the cascades (at
+    /// most Cc + 1 passes; each pass clones two Strings per cascade): O(Cc^2) worst; `drop_hops` is
+    /// O(1). `Dedup::sync` (exec.rs:598) is O(S*P^2) worst case over plan entries; plan-sized maps;
+    /// no SQL. At most three rebuild_routes calls per due entry in this chain: plan.rs:1085,
+    /// build.rs:562 (`start_next`), refresh.rs:213 (a panic halt).
+    /// `restore_lost_caches` (routes.rs:581; called at routes.rs:248) and `move_core_caches`
+    /// (routes.rs:600; called at routes.rs:254): O(K*S) and O((W+N)*S + routes), all within S and plan
+    /// routes. `cache_bytes` (accumulate.rs:3790) and `Core::remove_target` (dedup/mod.rs:391) free or
+    /// re-price memory that the configured budgets bound.
+    /// `plan_and_read` (plan.rs:286-552): see its cost comment above; SQL only on catalog misses.
+    /// `catalog_head` (plan.rs:742): `RoleConn::current_position` (source_session.rs:443, via
+    /// `role_operation!`) -> `SourceConnection::current_position` (source_session.rs:151) ->
+    /// `binlog::current_position` (binlog/probe.rs:15). MySQL: at most two status statements
+    /// (source/mysql.rs:380), the second only after a parse error. PostgreSQL: one
+    /// `pg_current_wal_lsn()` query. One Position String; once per successful plan.
+    /// `start_next` (build.rs:254-567): O(T*(S*N + N^2 + T)) build specs (N index declarations); at
+    /// most T `DROP TABLE` shadows; at most two metadata statements per target (`set_state`,
+    /// state.rs:126); one state-row load (src/meta.rs:1383, not for a routine build); one read-barrier
+    /// target text per build (`executed_wait_text_owned`, fence.rs:1135: a cached text, cloned once)
+    /// and one `ReadBarrier`; one tokio spawn. No row walk.
+    /// Failure exits: `view_panic` (refresh.rs:270) once per caught panic, whose halt
+    /// (`halt_panicked_view`, refresh.rs:196) runs `sync_down_due` (engine/mod.rs:2501: O(down x
+    /// targets), fixed by the definition) and `rebuild_routes`; `plan_failed` (plan.rs:769);
+    /// `slot_error` and `slot_building` (state.rs:308, 364) with `update_blocked` (state.rs:443, at
+    /// most 17 passes of O(S)); `schedule_replan_at` (plan.rs:658-696): two O(S) slot walks
+    /// (plan.rs:670-674, 689) and one O(log R) queue update. A retry backs off from 1 s to 300 s
+    /// (plan.rs:677-685).
     pub(super) async fn replan_slot(
         &mut self,
         i: usize,
+        due: Instant,
         freeze: bool,
         reasons: RebuildReasons,
     ) -> Result<()> {
+        // A panic halt has no automatic re-plan left. Only an explicit operator rebuild (or a
+        // changed definition) clears the episode before scheduling this call; an automatic
+        // non-retry re-plan must not keep planning behind the error row.
+        if self.panic_halted(i) {
+            return Ok(());
+        }
         // The `LAZYVIEW_TEST_PANIC_VIEW=<marker>:replan` hook: the view's re-plan is the op that
         // retries it after a caught panic, so a panic inside the planner or the build it starts is
-        // the case that must not end the run — and must not leave the view without a next try
-        // either, which is what `view_panic`'s `schedule_replan` answers.
+        // the case that must not end the run. The panic funnel halts this view and leaves its
+        // recovery to the documented operator rebuild.
         self.test_panic(i, crate::config::TestPanicOp::Replan);
         let (def, targets, id) = {
             let s = &self.slots[i];
@@ -756,6 +1085,9 @@ impl Engine {
         if let Some(n) = self.slots[i].next.as_ref() {
             reasons |= n.dirty.reasons_for_build();
         }
+        if let Some(pending) = self.slots[i].pending_replan.as_ref() {
+            reasons |= pending.reasons;
+        }
         // Its targets refused its table for want of a primary key (#570, #945): not again until
         // the definition changes or a rebuild is asked for.
         if self.slots[i].key_refused.as_ref() == Some(&self.slots[i].hash) {
@@ -764,14 +1096,13 @@ impl Engine {
         }
         if !freeze {
             // Upstream data replaced / retry of a failed build: if a build is already running,
-            // let it finish and re-plan once more afterwards instead of restarting it.
-            if defer_replan(&mut self.slots[i], reasons) {
+            // let it finish and keep a pending request instead of restarting it or marking debt.
+            if defer_replan_at(&mut self.slots[i], reasons, due) {
                 return Ok(());
             }
         } else if let Some(l) = self.slots[i].live.as_mut() {
             l.frozen = true;
         }
-        self.slots[i].replan_after = false;
         self.rebuild_routes();
         match self
             .plan_and_read(&def, &targets, Some(id), &HashMap::new())
@@ -787,8 +1118,17 @@ impl Engine {
                 if freeze {
                     info!(view = %name, "source schema changed; rebuilding online");
                 }
+                // The request has been carried into this explicit re-plan. If planning failed,
+                // leave it pending so its reasons and floor are not lost.
+                self.slots[i].pending_replan = None;
                 self.start_next(i, plan, name, targets, BuildKind::Replace, reasons)
                     .await;
+            }
+            Err(e) if crate::engine::panic_parts(&e).is_some() => {
+                // A planner-thread panic is the same untrusted view state as a panic caught by
+                // view_op. Route it through the halt funnel instead of the ordinary infinite
+                // re-plan retry; initial planning still uses plan_failed and keeps its old text.
+                self.view_panic(i, &e).await;
             }
             Err(e)
                 if e.downcast_ref::<WaitingFor>().is_some()
@@ -858,11 +1198,71 @@ pub(super) mod tests {
         ));
     }
 
-    /// A non-freezing re-plan that arrives during a build must not silently turn into an incremental
-    /// resume. The current state machine owes another whole-view rebuild and records why; this is
-    /// the focused #1014 witness (the fix itself is deliberately left for lv-super).
     #[test]
-    fn in_flight_replan_defers_a_reasoned_whole_view_rebuild() {
+    fn union_pending_counts_are_independent_at_two_sizes() {
+        use crate::accumulate::dirty_work;
+        use crate::catalog::test_catalog::linked_catalog;
+        use crate::datum::Datum;
+        use std::hint::black_box;
+
+        const BRANCHES: usize = 2;
+        for size in [1_000usize, 10_000] {
+            let sql = format!(
+                "CREATE VIEW v AS {}",
+                (0..BRANCHES)
+                    .map(|i| format!("SELECT id FROM items WHERE id > {i}"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ")
+            );
+            let def = crate::analyze::parse_definition(&sql).unwrap();
+            let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
+            assert!(plan.branches.is_some(), "{sql}");
+            let mut dirty = ViewDirty::for_plan(&plan);
+            dirty_work::take();
+            for b in 0..BRANCHES {
+                for k in 0..size / BRANCHES {
+                    dirty
+                        .branch_mut(b, 0)
+                        .mark(vec![Datum::Int(k as i64)].into());
+                }
+            }
+            assert_eq!(
+                dirty_work::take(),
+                size as u64,
+                "one visited key per inserted pending id at {size}"
+            );
+            assert_eq!(pending_ids(&dirty, &plan), size as u64);
+            dirty_work::take();
+            for _ in 0..10 {
+                black_box(pending_ids(&dirty, &plan));
+            }
+            assert_eq!(
+                dirty_work::take(),
+                0,
+                "pending checks walked keys at {size}"
+            );
+            dirty
+                .branch_mut(0, 0)
+                .mark(vec![Datum::Int(999_999)].into());
+            assert_eq!(pending_ids(&dirty, &plan), size as u64 + 1);
+        }
+
+        let def = crate::analyze::parse_definition(
+            "CREATE VIEW v AS SELECT id FROM items UNION ALL SELECT id FROM kinds",
+        )
+        .unwrap();
+        let plan = crate::analyze::plan(&def, "db", &linked_catalog()).unwrap();
+        let mut dirty = ViewDirty::for_plan(&plan);
+        for i in 0..10 {
+            dirty.branch_mut(0, 0).mark(vec![Datum::Int(i)].into());
+        }
+        assert_eq!(pending_ids(&dirty, &plan), 10);
+    }
+
+    /// A non-freezing re-plan that arrives during a build is a request to reconsider the plan,
+    /// not a reason to mark the build's change buffer as a whole-view rebuild.
+    #[test]
+    fn in_flight_same_reads_replan_does_not_mark_rebuild() {
         let p = Arc::new(crate::engine::slots::tests::plan(
             "CREATE VIEW v AS SELECT i.id FROM items i",
         ));
@@ -882,12 +1282,54 @@ pub(super) mod tests {
             &mut s,
             RebuildReasons::one(RebuildReason::UpstreamReplaced),
         ));
-        assert!(s.replan_after);
+        assert!(s.pending_replan.is_some());
         let n = s.next.as_ref().expect("the build stays in flight");
-        assert!(n.dirty.rebuild, "the follow-up is a whole-view rebuild");
-        let reasons = n.dirty.reasons_for_build();
-        assert!(reasons.contains(RebuildReason::InFlightReplan));
-        assert!(reasons.contains(RebuildReason::UpstreamReplaced));
+        assert!(!n.dirty.rebuild, "deferral must not invent rebuild debt");
         assert_eq!(n.since, Some(stale));
+    }
+
+    /// Repeated deferrals coalesce into one request without dropping its action, reasons, earliest
+    /// deadline or oldest floor.
+    #[test]
+    fn deferred_replan_retains_pending_request_metadata() {
+        let p = Arc::new(crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id FROM items i",
+        ));
+        let first = crate::engine::slots::tests::pos("binlog.000005", 500);
+        let earlier = crate::engine::slots::tests::pos("binlog.000005", 400);
+        let n = crate::engine::slots::tests::next(
+            &p,
+            crate::engine::slots::tests::pos("binlog.000002", 200),
+            None,
+        );
+        let mut s = crate::engine::slots::tests::slot(
+            Some(crate::engine::slots::tests::live(&p, false, None)),
+            Some(n),
+        );
+        s.stale_since = Some(first);
+        let first_due = Instant::now();
+        let second_due = first_due + Duration::from_secs(1);
+        assert!(defer_replan_at(
+            &mut s,
+            RebuildReasons::one(RebuildReason::UpstreamReplaced),
+            first_due,
+        ));
+        s.stale_since = Some(earlier.clone());
+        assert!(defer_replan_at(
+            &mut s,
+            RebuildReasons::one(RebuildReason::PlanRetry),
+            second_due,
+        ));
+
+        let pending = s.pending_replan.as_ref().expect("a pending request");
+        assert!(!pending.freeze);
+        assert_eq!(pending.due, first_due);
+        assert!(pending.reasons.contains(RebuildReason::InFlightReplan));
+        assert!(pending.reasons.contains(RebuildReason::UpstreamReplaced));
+        assert!(pending.reasons.contains(RebuildReason::PlanRetry));
+        assert_eq!(pending.since, Some(earlier.clone()));
+        let n = s.next.as_ref().expect("the build stays in flight");
+        assert!(!n.dirty.rebuild);
+        assert_eq!(n.since, Some(earlier));
     }
 }

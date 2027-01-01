@@ -2177,7 +2177,7 @@ fn reg_cascade_window_ends_at_seed() {
         // only the parent's own row change (rows_seen 1) is expanded by the parent's event, so it
         // tallies the 2 kept rows. A source that also logs the rows its own FK cascade moved
         // (rows_seen 3: the parent's row and the two children's) feeds those child rows FIRST:
-        // `feed_map` moves them out of the old-key bucket, so the parent's event finds it empty
+        // `feed_map_with_image` moves them out of the old-key bucket, so the parent's event finds it empty
         // (its remedy, `kept_under_new`, is a gap-window remedy only) and the child rows are what
         // named the units. Either way the view is exact (`verify` below) and `ids_marked` says the
         // units of BOTH moved groups were named, so neither shape passes by doing nothing.
@@ -2527,11 +2527,11 @@ fn reg_cascade_refusal_seed_replay() {
         let ids =
             crate::common::soakwork::setup_soak(&db, SEED, crate::common::workload::Sizes::tiny())
                 .await?;
-        // This replays a soak seed, so its initial engine must use the same service defaults as
-        // `ChaosRun::start_engine` uses for the restart. `start_with_views` uses the suite's test
-        // defaults instead; mixing the two changes the instance id and turns the resume into a
-        // seed read, which produces the whole-view refresh this replay is meant to exclude.
-        let (mut eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &[]).await?;
+        // Keep ChaosRun's service defaults; mixing them changes the instance id and causes a seed
+        // read. Use the suite's short full-refresh cadence for full-mode waits, not ten minutes.
+        let full_refresh_ms = crate::common::test_full_refresh_ms().to_string();
+        let ov = [("LAZYVIEW_FULL_REFRESH_MS", full_refresh_ms.as_str())];
+        let (mut eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &ov).await?;
         let n_writers = crate::common::soakwork::soak_writers();
         let per_writer =
             ((crate::common::soakwork::soak_rate() as usize) / n_writers).max(1) as u32;
@@ -2575,7 +2575,7 @@ fn reg_cascade_refusal_seed_replay() {
                     targets: &targets,
                     specs: &specs,
                     writers: &mut writers,
-                    ov: &[],
+                    ov: &ov,
                     logs: &mut logs,
                     lives: &mut Vec::new(),
                     approved: &mut approved,
@@ -2777,8 +2777,11 @@ fn reg_cascade_window_seed_replay() {
             crate::common::soakwork::setup_soak(&db, SEED, crate::common::workload::Sizes::tiny())
                 .await?;
         // Keep the initial engine on the soak's service defaults, matching the restart in
-        // `ChaosRun::start_engine`; see the companion refusal replay above.
-        let (eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &[]).await?;
+        // `ChaosRun::start_engine`; see the companion refusal replay above. The cadence is the
+        // suite's short test setting, not the production default these replays used to inherit.
+        let full_refresh_ms = crate::common::test_full_refresh_ms().to_string();
+        let ov = [("LAZYVIEW_FULL_REFRESH_MS", full_refresh_ms.as_str())];
+        let (eng, _) = start_engine_with_views::<Engine>(&ctx, &db, &specs, &ov).await?;
         // The smoke's writers: same count, same TPS split, same derived seeds.
         let n = crate::common::soakwork::soak_writers();
         let per = ((crate::common::soakwork::soak_rate() as usize) / n).max(1) as u32;
@@ -2806,7 +2809,7 @@ fn reg_cascade_window_seed_replay() {
             targets: &targets,
             specs: &specs,
             writers: &mut writers,
-            ov: &[],
+            ov: &ov,
             logs: &mut logs,
             lives: &mut Vec::new(),
             approved: &mut approved,
@@ -3239,5 +3242,89 @@ fn reg_cascade_virtual_only_image() {
             ctx.flavor()
         ));
         eng.stop().await
+    });
+}
+
+#[test]
+fn reg_union_skips_supervised_catch_up() {
+    scenario("reg_union_supervisor", |ctx| async move {
+        let ddl = [
+            "CREATE TABLE items (id INT PRIMARY KEY, grp INT NOT NULL)",
+            "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+            "INSERT INTO items VALUES (1, 1), (2, 2)",
+            "INSERT INTO entities VALUES (1, 'one'), (2, 'two')",
+        ];
+        let specs = vec![ViewSpec::new(
+            "r_union_supervisor",
+            Kind::Incremental,
+            "SELECT i.id, i.grp FROM items i UNION ALL SELECT e.id, e.id FROM entities e",
+        )];
+        let db = ctx.new_db("reg_union_supervisor").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, &ddl).await?;
+        ensure_lazyview_table(&mut c).await?;
+        add_views(&mut c, &specs).await?;
+        let mut eng = ctx.start_engine(
+            &db,
+            &[
+                ("LAZYVIEW_SUPERVISOR", "adaptive"),
+                ("LAZYVIEW_TEST_CATCHUP_STALE_REPORT", "r_union_supervisor"),
+            ],
+        )?;
+        wait_ready_tolerant(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        ensure!(
+            !log.contains("test hook: sending a build-shaped report"),
+            "a UNION plan took the supervised catch-up path: {log}"
+        );
+        eng.stop().await
+    });
+}
+
+#[test]
+fn reg_union_build_skips_cascade_seed() {
+    scenario("reg_union_cache", |ctx| async move {
+        let ddl = [
+            "CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)",
+            "CREATE TABLE links (item_id INT NOT NULL, entity_id INT NOT NULL, val INT NOT NULL, \
+             PRIMARY KEY (item_id, entity_id), \
+             FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE ON UPDATE CASCADE)",
+            "INSERT INTO entities VALUES (1, 'one'), (2, 'two')",
+            "INSERT INTO links VALUES (1, 1, 10), (2, 2, 20)",
+        ];
+        let db = ctx.new_db("reg_union_cache").await?;
+        let mut c = db.conn().await?;
+        exec_all(&mut c, &ddl).await?;
+        let mut catalog = lazyview::catalog::Catalog::default();
+        let mut tables = std::collections::HashMap::new();
+        for name in ["entities", "links"] {
+            let t = catalog
+                .get(&mut c, &db.name, name, ctx.server().is_mariadb())
+                .await?
+                .with_context(|| format!("table {name}"))?;
+            tables.insert((db.name.clone(), name.to_string()), t);
+        }
+        let def = lazyview::analyze::parse_definition(
+            "CREATE VIEW r_union_cache AS SELECT l.item_id, l.entity_id, l.val FROM links l",
+        )?;
+        let mut plan = lazyview::analyzer::plan(&def, &db.name, &tables)?;
+        ensure!(
+            plan.cascades.iter().any(|c| c.map.is_some()),
+            "the fixture did not produce a mapped cascade route"
+        );
+        let branch = plan.clone();
+        plan.branches = Some(lazyview::analyze::UnionBranches {
+            probe_sql: String::new(),
+            plans: vec![branch],
+        });
+        let mut skipped = Vec::new();
+        let cache = lazyview::engine::seed_cache_for_test(&mut c, &plan, &mut skipped).await?;
+        c.disconnect().await.ok();
+        ensure!(
+            cache.routes.is_empty() && skipped.is_empty(),
+            "a UNION plan seeded the cascade cache: routes={} skipped={skipped:?}",
+            cache.routes.len()
+        );
+        Ok(())
     });
 }

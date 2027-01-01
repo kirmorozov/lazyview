@@ -29,16 +29,23 @@ static PROFILE: PostgreSqlDialect = PostgreSqlDialect {};
 /// here, so no definition of them can reach the plan. Which ones those are is [`super::Scoping`]
 /// ([`unsupported_construct`]), not a list of this file's own.
 pub(crate) fn tokenize_view(sql: &str) -> anyhow::Result<Vec<TokenWithSpan>> {
-    let tokens = Tokenizer::new(&PROFILE, sql)
-        .with_unescape(false)
-        .tokenize_with_location()
-        .map_err(|_| anyhow!("tokenize: the text does not tokenize"))?;
+    let tokens = tokenize(sql).ok_or_else(|| anyhow!("tokenize: the text does not tokenize"))?;
     if let Some(what) = unsupported_construct(&tokens, super::scoping(super::Family::Postgres)) {
         return Err(anyhow!(
             "the definition uses `{what}`, which only a PostgreSQL server has and lazyview does not accept yet: write the view without it"
         ));
     }
     Ok(tokens)
+}
+
+/// Tokens of any text of this family with locations, without unescaping and without the
+/// definition's refusals: a part of a definition already read (a select item, a follow-up
+/// statement), a generated column's expression.
+pub(crate) fn tokenize(sql: &str) -> Option<Vec<TokenWithSpan>> {
+    Tokenizer::new(&PROFILE, sql)
+        .with_unescape(false)
+        .tokenize_with_location()
+        .ok()
 }
 
 /// A query parser over tokens with locations on the PostgreSQL-family profile: the
@@ -385,9 +392,11 @@ pub(crate) const NULL_STRICT: &[&str] = &[
     "JUSTIFY_INTERVAL",
 ];
 
-/// The builtins whose value is text whatever their arguments are, including this family's ordered
-/// string aggregate (`string_agg`, MySQL's is `GROUP_CONCAT`) and `to_char`. The `->>` operator is
-/// text too, but it is a binary operator, not a call, so its kind is the operator path's answer.
+/// The builtins whose value is text, including this family's ordered string aggregate (`string_agg`,
+/// MySQL's is `GROUP_CONCAT`) and `to_char`. `string_agg` is text only over text: its
+/// `(bytea, bytea)` overload is bytea, which the kind reading answers by its first argument (E3a),
+/// and a layout reads either overload's type from the server. The `->>` operator is text too, but it
+/// is a binary operator, not a call, so its kind is the operator path's answer.
 pub(crate) const STR_FUNCTIONS: &[&str] = &[
     "STRING_AGG",
     "TO_CHAR",
@@ -493,7 +502,7 @@ const SET_OPS: [&str; 3] = ["UNION", "EXCEPT", "INTERSECT"];
 /// PostgreSQL counterpart (D1), because PostgreSQL needs none — a `timestamp` has exactly one
 /// text form, the `DateStyle = ISO` one that `crate::target::postgres::session_setup` asks a
 /// session for (with `TimeZone = 'UTC'`, `bytea_output = 'hex'` and `extra_float_digits = 1`),
-/// and `crate::target::postgres::cell_value` is that text's decoder. Three things follow, and
+/// and `crate::target::postgres::CellRead` is that text's decoder. Three things follow, and
 /// S3b's read is built on all three:
 ///
 /// * the read is the plan's `SELECT` with no column added, so the row a layout reads back has the
@@ -1083,7 +1092,30 @@ fn labeled_item(
 /// A double-quoted identifier: the name `a"b` renders as `"a""b"`, which is how this family's
 /// server writes a name that needs quotes and how [`tokenize_view`] leaves it.
 fn qident(id: &str) -> String {
-    format!("\"{}\"", id.replace('"', "\"\""))
+    quote_ident(id)
+}
+
+/// A double-quoted identifier (the case of a quoted name is kept, unlike an unquoted one), a
+/// doubled `"` inside: the name `a"b` renders as `"a""b"`. The family's one quoting rule, which
+/// `crate::target`'s dispatch and the AST constructors ask.
+pub(crate) fn quote_ident(id: &str) -> String {
+    let mut s = String::with_capacity(id.len() + 2);
+    s.push('"');
+    for c in id.chars() {
+        if c == '"' {
+            s.push('"');
+        }
+        s.push(c);
+    }
+    s.push('"');
+    s
+}
+
+/// A double-quoted identifier for the AST. The stored value keeps the doubled `"` a name needs
+/// inside quotes, exactly as [`tokenize_view`] leaves it (no unescaping), so a constructed
+/// identifier and a parsed one of the same name hold the same value.
+pub(crate) fn ast_ident(id: &str) -> sqlparser::ast::Ident {
+    sqlparser::ast::Ident::with_quote('"', id.replace('"', "\"\""))
 }
 
 /// A plan's text the way a refusal names it: whole when a message can hold it, its first
@@ -1475,7 +1507,7 @@ mod tests {
     /// Every column of the plan comes back as its own text under the name the plan gives it, and
     /// nothing else changes: that is what lets the read ask the driver for a `String` of every
     /// column (no `with-*` type feature, no per-type dispatch) and still hand the text to
-    /// `crate::target::postgres::cell_value`, the decoder the target's own read uses.
+    /// `crate::target::postgres::CellRead`, the decoder the target's own read uses.
     #[test]
     fn the_build_read_casts_every_column_to_text_and_names_it() {
         assert_eq!(

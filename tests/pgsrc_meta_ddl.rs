@@ -106,6 +106,7 @@ const DECLARED: &[(&str, &[Decl])] = &[
             ("pending_indexes", "text", false, None, ""),
             ("built_indexes", "text", false, None, ""),
             ("carry_indexes", "text", false, None, ""),
+            ("resume_at", "text", false, None, ""),
             ("refreshed_at", "timestamp with time zone", false, None, ""),
             (
                 "updated_at",
@@ -158,6 +159,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     (STATE, "pending_indexes"),
     (STATE, "built_indexes"),
     (STATE, "carry_indexes"),
+    (STATE, "resume_at"),
 ];
 
 /// The whole index footprint of the three tables: two primary keys, the definitions' name
@@ -858,7 +860,8 @@ async fn check_backfill(client: &Client, schema: &str, defs_schema: &str) -> Res
                 "SELECT \"name\", \"managed\", \"rebuild_served\", \"detail\" IS NULL, \
                         \"route\" IS NULL, \"access\" IS NULL, \"last_error\" IS NULL, \
                         \"failed_indexes\" IS NULL, \"pending_indexes\" IS NULL, \
-                        \"built_indexes\" IS NULL, \"carry_indexes\" IS NULL \
+                        \"built_indexes\" IS NULL, \"carry_indexes\" IS NULL, \
+                        \"resume_at\" IS NULL \
                  FROM {}.{} ORDER BY \"name\"",
                 qid(schema),
                 qid(STATE)
@@ -872,7 +875,7 @@ async fn check_backfill(client: &Client, schema: &str, defs_schema: &str) -> Res
         "the state table holds {} of the two rows: a key that folds case keeps only one",
         rows.len()
     );
-    const NULLABLE: [&str; 8] = [
+    const NULLABLE: [&str; 9] = [
         "detail",
         "route",
         "access",
@@ -881,6 +884,7 @@ async fn check_backfill(client: &Client, schema: &str, defs_schema: &str) -> Res
         "pending_indexes",
         "built_indexes",
         "carry_indexes",
+        "resume_at",
     ];
     for row in &rows {
         let name: String = row.get(0);
@@ -988,7 +992,23 @@ async fn position_round_trip(client: &Client, schema: &str) -> Result<()> {
         .parse_cursor(&canonical)
         .context("the canonical text is a cursor")?;
     let epoch = u64::try_from(EPOCH)?;
-    let saved = meta::save_position(arm(client, schema), INSTANCE, &cursor, epoch).await?;
+    // Failover finding E: the save also reports where this server's WAL stood once it was
+    // committed (the read-back's `pg_current_wal_lsn()`), which is past a position read before it,
+    // since the save is itself WAL. The engine holds the slot's ack until the stream reads that far.
+    let before: String = client
+        .query_one("SELECT pg_catalog.pg_current_wal_lsn()::text", &[])
+        .await?
+        .try_get(0)?;
+    let before = lazyview::pgsrc::slot::parse_cursor(&before)?;
+    let (saved, wal) =
+        meta::save_position_at(arm(client, schema), INSTANCE, &cursor, epoch).await?;
+    let wal = wal.context("a PostgreSQL store's save reports its WAL position")?;
+    ensure!(
+        wal > before,
+        "the save reported WAL position {} — not past {}, read before the save",
+        cursor_text(wal),
+        cursor_text(before)
+    );
     let loaded = meta::load_position(arm(client, schema), INSTANCE, Flavor::Postgres).await?;
     ensure!(
         saved == cursor && loaded.as_ref() == Some(&cursor),

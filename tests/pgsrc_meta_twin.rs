@@ -213,7 +213,16 @@ impl Fam<'_> {
                 meta::set_pending_indexes(MetaConn::Mysql(conn), name, target, list).await?
             }
             Fam::Pg { client, schema } => {
-                postgres::set_pending_indexes(client, schema, name, target, list).await?
+                meta::set_pending_indexes(
+                    MetaConn::Postgres {
+                        client,
+                        schema: schema.as_str(),
+                    },
+                    name,
+                    target,
+                    list,
+                )
+                .await?
             }
         }
         Ok(())
@@ -230,7 +239,16 @@ impl Fam<'_> {
                 meta::set_built_indexes(MetaConn::Mysql(conn), name, target, list).await?
             }
             Fam::Pg { client, schema } => {
-                postgres::set_built_indexes(client, schema, name, target, list).await?
+                meta::set_built_indexes(
+                    MetaConn::Postgres {
+                        client,
+                        schema: schema.as_str(),
+                    },
+                    name,
+                    target,
+                    list,
+                )
+                .await?
             }
         }
         Ok(())
@@ -247,7 +265,16 @@ impl Fam<'_> {
                 meta::set_carry_indexes(MetaConn::Mysql(conn), name, target, list).await?
             }
             Fam::Pg { client, schema } => {
-                postgres::set_carry_indexes(client, schema, name, target, list).await?
+                meta::set_carry_indexes(
+                    MetaConn::Postgres {
+                        client,
+                        schema: schema.as_str(),
+                    },
+                    name,
+                    target,
+                    list,
+                )
+                .await?
             }
         }
         Ok(())
@@ -264,7 +291,16 @@ impl Fam<'_> {
                 meta::set_failed_indexes(MetaConn::Mysql(conn), name, target, list).await?
             }
             Fam::Pg { client, schema } => {
-                postgres::set_failed_indexes(client, schema, name, target, list).await?
+                meta::set_failed_indexes(
+                    MetaConn::Postgres {
+                        client,
+                        schema: schema.as_str(),
+                    },
+                    name,
+                    target,
+                    list,
+                )
+                .await?
             }
         }
         Ok(())
@@ -353,6 +389,7 @@ fn line(
         definition_id,
         hash,
         state,
+        mode,
         managed,
         access,
         rebuild_served,
@@ -362,7 +399,7 @@ fn line(
         carry_indexes,
     } = r;
     format!(
-        "{name}|{target}|state={state}|managed={managed}|served={rebuild_served}|hash={hash}\
+        "{name}|{target}|state={state}|mode={mode}|managed={managed}|served={rebuild_served}|hash={hash}\
          |def={definition_id}|access={access:?}|pending={pending_indexes:?}|built={built_indexes:?}\
          |carry={carry_indexes:?}|failed={failed_indexes:?}|refreshed_set={refreshed_set}\
          |updated_set={updated_set}|last_error={last_error:?}"

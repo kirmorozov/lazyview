@@ -6,11 +6,11 @@ changes operator-visible behaviour carries its own line here. The GitHub Release
 **links the section for that release** instead of restating it, so nobody has to keep two copies
 of the same text.
 
-A version named below is the release the change arrives in. *v0.2* is the release that makes the
-definitions table read-only for the service
-([server setup](server-setup.md#advanced-setup-recommended-for-production)); `Cargo.toml` still
-says `0.1.0` and no tag beyond `v0.1.0` exists, so until that release is tagged these are the
-planned names.
+**State of the project:** [version 0.2.0](https://github.com/kirmorozov/lazyview/releases/tag/v0.2.0)
+is published (2026-12-27). Test it beside your existing queries first: lazyview only ever reads your
+source tables. The release makes the definitions table read-only for the service
+([server setup](server-setup.md#advanced-setup-recommended-for-production)). A version named below is
+the release the change arrives in; the section below describes upgrading from v0.1.0 to that release.
 
 ## Upgrading from v0.1 to v0.2
 
@@ -21,8 +21,8 @@ planned names.
   `_lazyview.rebuild` to `BIGINT UNSIGNED` and adds every column v0.2 needs (the bullets below list
   them); the operations run checks them and exits `2` naming the setup run until they exist
   (`ensure` widens and adds, `verify` checks, [`src/meta.rs`](../src/meta.rs)). The
-  widening is an `ALTER TABLE` on your definitions table, so on a large `_lazyview` plan the upgrade
-  like any `ALTER TABLE`.
+  widening is an `ALTER TABLE` on your definitions table, so on a large `_lazyview` table the upgrade
+  is like any `ALTER TABLE`.
 * Repeating `lazyview setup`, or running two of them at once, converges on the same schema instead
   of failing. What an overlapping setup run added between this run's `information_schema` read and
   its own statement — `1060 Duplicate column name`, `1061 Duplicate key name` — is read back and
@@ -61,9 +61,10 @@ planned names.
   of an over-long value in a `TEXT` column and say nothing, so a stopped view could read `stale:
   lazyview stopped: saved binlog position …` with no verdict after it, and an edge install whose
   `binlog_cursor` is still `TEXT` resumes from a **cut** position after a restart. `lazyview setup`
-  widens `last_error`, `binlog_cursor`, `failed_indexes`, `pending_indexes`, `built_indexes` and
-  `carry_indexes`; the operations run refuses to start on a narrow one; and a value too long for even
-  `MEDIUMTEXT` is refused with an error, never cut (`MEDIUMTEXT_RULES`, [`src/meta.rs`](../src/meta.rs)).
+  widens `last_error`, `binlog_cursor`, `failed_indexes`, `pending_indexes`, `built_indexes`,
+  `carry_indexes` and `access`; the operations run refuses to start on a narrow one. An over-long
+  cursor is refused, and other over-long state values are dropped with an ERROR and a marker rather
+  than silently cut (`MEDIUMTEXT_RULES` and `state_text`, [`src/meta.rs`](../src/meta.rs)).
 * A request the previous release left unserved is served once after the upgrade: `rebuild = 1`
   with a new `rebuild_served` row at `0` is a pending request. Expect one rebuild per view that had
   a flag set when you stopped the old service, and no others.
@@ -114,10 +115,10 @@ planned names.
   new server by the adoption rules and resumes from the saved GTID set, or stops with the one ERROR
   naming why that set cannot prove the new server holds what the views consumed. What you must not do
   is treat exit `3` as a crash-loop and roll back: the views were not fed anything wrong.
-* `LAZYVIEW_SYNC=false` is now a **deprecated alias of `lazyview setup`** (one release, then it is
-  gone): it logs a `WARN` and does what the setup run does. Write `lazyview setup` with the setup
-  account instead; used as a CI check, give it its own `LAZYVIEW_INSTANCE_ID` (for example `ci`) so it
-  does not take the instance lock from a running instance
+* `LAZYVIEW_SYNC=false` is a **deprecated alias of `lazyview setup`**: it logs a `WARN` and does what
+  the setup run does. Write `lazyview setup` with the setup account instead; when used as a CI check,
+  give it its own `LAZYVIEW_INSTANCE_ID` (for example `ci`) so it does not take the instance lock from
+  a running instance
   ([the two runs](operations.md#the-two-runs),
   [`LAZYVIEW_SYNC`](configuration.md#the-two-runs-and-their-accounts)).
 * On a host with no container limit, the memory budget is `MemTotal × 3/8` rather than the historical
@@ -151,17 +152,18 @@ planned names.
   set is read from the server again, with one WARN saying
   `the server no longer has the binlogs the saved GTID set needs (…)`. Nothing to do
   ([restart and resume](operations.md#restart-and-resume)).
-* A target write the PostgreSQL server deadlocked (SQLSTATE 40P01) or answered with a serialization
-  failure (40001) rides the same statement retry as a MySQL 1213: the try is repeated inside the same
-  flush under `Policy::STATEMENTS`, its `WARN` names the target and the server's own
-  `deadlock detected`, and `supervisor_retries` moves. Edge builds before 2026-12-17 failed such a
-  write where it stood and left the next flush to re-run it, so the sign there was the refresh's own
-  `refresh failed: …; retrying in …` line coming back on every flush; v0.1.0 is not affected, because
-  it had no PostgreSQL target at all
-  ([#772](https://github.com/kirmorozov/lazyview/issues/772), `pg_transient`,
-  [`src/supervisor.rs`](../src/supervisor.rs)). Nothing for you to do; a `lock_not_available` (55P03)
-  stays outside that retry on purpose, being contention the lag reports (`Lag::lock_waits`, #763), and
-  what the retry costs is in [concurrent refreshes](configuration.md#concurrent-refreshes).
+* A supervised target write a server answers with a lock conflict — MySQL 1213/1205 or PostgreSQL
+  40P01/40001/55P03 — rides `Policy::STATEMENTS` on the same connection and permit, without taking
+  the zombie fence. A successful retry moves `supervisor_retries` and `lock_conflicts_retried` and
+  emits the rate-limited INFO line when due (#1005). Edge builds before 2026-12-17 failed
+  PostgreSQL deadlocks and serialization failures where they stood and left the next flush to
+  re-run them, so the sign there was the refresh's own `refresh failed: …; retrying in …` line
+  coming back on every flush; v0.1.0 is not affected, because it had no PostgreSQL target at all
+  ([#772](https://github.com/kirmorozov/lazyview/issues/772),
+  [#1005](https://github.com/kirmorozov/lazyview/issues/1005),
+  [`src/supervisor.rs`](../src/supervisor.rs), [`src/metrics.rs`](../src/metrics.rs)). Nothing for you
+  to do; if the retries are spent, a lock wait remains contention the lag reports (`Lag::lock_waits`,
+  #763). The retry policy and its backoff are in [`src/supervisor.rs`](../src/supervisor.rs).
 * A behind target that never takes its rows is now given up, and the give-up is an ERROR:
   `LAZYVIEW_LAG_HOLD_MAX_MS` (new in v0.2, default 1 h) bounds how long the keys kept for ONE
   target that is behind are held; at the deadline they are shed and reported, the target is owed

@@ -3,9 +3,13 @@
 Several systems keep query results fresh as the underlying data changes. They differ in **where the result
 lives** (in the source database, in a separate engine, in a cache in front of the database), **how it is kept
 fresh** (recomputed on a schedule, maintained in the writer's transaction, maintained from a change log) and
-**what you have to run**. lazyview is one point in that space: a small service that reads the MySQL / MariaDB
-binlog as a replica and maintains plain tables, on the source server or on others. This page places it next to
-the alternatives so you can pick the right tool.
+**what you have to run**. lazyview is one point in that space: a small service that reads the
+MySQL-family binlog (MySQL, Percona Server or MariaDB) as a replica and maintains plain tables, on the
+source server or on others. This page places it next to the alternatives so you can pick the right tool.
+
+For MySQL-family systems of record that want aggregates, roll-ups and pre-joined reads served from
+plain tables without a second database to feed, lazyview is not a caching proxy: you query the view
+tables explicitly.
 
 Facts about other projects are as of 2026-11; check their documentation for the current state.
 
@@ -30,15 +34,16 @@ options for a MySQL / MariaDB source.
 
 ## What lazyview does differently (true today, per the code and docs)
 
-* **Results are plain tables in your database, maintained from the binlog, with the source never locked.**
+* **Results are plain tables in your database, maintained from the binlog, with non-locking source reads.**
   lazyview connects as a replica, re-reads only the affected rows or groups with non-locking `SELECT`s and writes
-  only what differs (`README.md` "How it works"; `docs/internals.md` "Non-blocking reads, diff writes"). There
+  only what differs (`docs/internals.md` "How it works" and "Non-blocking reads, diff writes"). There
   is no trigger, no proxy, no extension, no queue, and no second query engine: readers run `SELECT … FROM
   customer_totals`.
-* **Incremental by default, for a wide SQL subset.** Select/join views (with DISTINCT, subqueries, CTEs and derived
-  tables), GROUP BY with aggregates, window functions and top-N (`ORDER BY … LIMIT`) are maintained per unit from
-  the binlog. A view is `full` (rebuilt into a shadow table and swapped in) only for constructs where a change
-  cannot be traced to the rows it affects, and the reason is shown in `_lazyview_overview.detail`
+* **Incremental by default, for a wide SQL subset.** Select/join views (with DISTINCT, subqueries,
+  non-recursive CTEs and derived tables), GROUP BY with aggregates, window functions and top-N
+  (`ORDER BY … LIMIT`) are maintained per unit from the binlog. A view is `full` (rebuilt into a
+  shadow table and swapped in) where lazyview cannot trace a change to the rows it affects, or does
+  not support that construct yet; the reason is shown in `_lazyview_overview.detail`
   (`docs/views.md` "Incremental or full", "What makes a view full").
 * **Per-unit refresh with de-duplication.** Changes are buffered per unit (a row key or a group key) for a short
   window and refreshed once: "30 writes to order 42 across orders, order_items and payments become one refresh of
@@ -48,25 +53,34 @@ options for a MySQL / MariaDB source.
 * **Exact visibility before reading.** Binlog events arrive before their transaction is visible to readers;
   lazyview waits for it with `WAIT_FOR_EXECUTED_GTID_SET`, the consistent-snapshot binlog position, or a
   commit-order fence of its own, and only falls back to a configured delay where none of these exists
-  (`docs/internals.md` "Visibility fence"). Old rows are resolved by lineage columns, not by joining old images
-  with the current state (`docs/internals.md` "Lineage, not the current state, for old rows").
-* **Foreign-key cascades are followed** although MySQL and MariaDB do not log the child rows a cascading foreign
-  key changes: through the parent's row where the plan can trace it, otherwise through an in-memory cascade cache
+  (`docs/internals.md` "Visibility fence"). Select/join views use lineage columns where available;
+  other lookups, including grouped views, use the documented current-state and bounded image-lookback
+  rules instead of an unbounded join with current state (`docs/internals.md` "Lineage, not the
+  current state, for old rows").
+* **Foreign-key cascades are followed** where the server does not log the child rows a cascading foreign
+  key changes: through the parent's row where the plan can trace it or through an in-memory cascade cache
+  when it can keep the child. Over its byte budget, a route latched as a gap costs a bounded naming read
+  or one in-place whole-view refresh per flush, never a rebuild. When the logged row images do not carry
+  what the cascade needs (for example `binlog_row_image` not `FULL`, or a partial JSON update), lazyview
+  cannot tell which child rows moved, logs a WARN and rebuilds that view from the source, which also
+  re-seeds the cache
   (`docs/views.md` "Foreign-key cascades"; `docs/internals.md` "Cascade cache").
 * **Online changes, many targets, resume.** A changed definition or an `ALTER` / `TRUNCATE` / `RENAME` of a source
-  table builds a new table next to the live one and swaps it in with an atomic `RENAME TABLE`; a view can be
-  written to several servers from one binlog read; after a crash or restart lazyview resumes from the saved
-  position (`docs/internals.md` "Online changes", "Targets", "Crash, restart, resume"; `docs/views.md`
+  table builds a new table next to the live one and swaps it in online (an atomic `RENAME TABLE` on
+  MySQL-family targets, a transactional rename on PostgreSQL targets); a view can be written to several
+  servers from one binlog read; after a crash or restart lazyview resumes from the saved position
+  (`docs/internals.md` "Online changes", "Targets", "Crash, restart, resume"; `docs/views.md`
   "Targets: one source, many servers"). It is one static binary or a distroless container with
   health endpoints and Prometheus metrics (`docs/operations.md`, `docs/kubernetes.md`).
 
 ## When not to use lazyview
 
-* **You need the view to be transaction-consistent with the source.** lazyview is asynchronous: a view lags the
-  binlog by the batch window plus the refresh (`docs/internals.md` "De-duplication"). Use a plain `VIEW`, triggers,
+* **You need the view to be transaction-consistent with the source.** lazyview is not
+  transaction-consistent: a view lags the binlog by the batch window plus the refresh (`docs/internals.md` "De-duplication"). Use a plain `VIEW`, triggers,
   or (on Postgres) `pg_ivm`.
-* **Your source is not MySQL, MariaDB or Percona Server.** Postgres and others are not supported today
-  (`README.md` "Supported servers").
+* **Your source is not MySQL, MariaDB or Percona Server.** PostgreSQL as a source is in development;
+  the published build refuses a `postgres://` source DSN, and other sources are not supported
+  (`docs/server-setup.md` "Supported servers").
 * **The definition is `full`-mode and expensive.** `UNION`, non-deterministic functions such as `NOW()`,
   recursive CTEs, `LIMIT` without `ORDER BY` and the other constructs listed in `docs/views.md` "What makes a view
   full" are rebuilt whole, at most once per `LAZYVIEW_FULL_REFRESH_MS`. If most of your views are of that kind, a

@@ -148,6 +148,21 @@ impl Engine {
         }
     }
 
+    /// Lets go the one-shot fence gate of `LAZYVIEW_TEST_FENCE_PARK` after the test has healed
+    /// the source. The gate is the harness's, not a delay in the engine.
+    pub fn release_fence_park(&self) -> Result<()> {
+        match self.cfg.fence_park.as_ref() {
+            Some(gate) => {
+                gate.add_permits(1);
+                Ok(())
+            }
+            None => bail!(
+                "release_fence_park: LAZYVIEW_TEST_FENCE_PARK was not set for this engine, so \
+                 nothing is parked to release"
+            ),
+        }
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         self.metrics.snapshot()
     }
@@ -162,8 +177,11 @@ impl Engine {
             .map(|(_, count)| count)
     }
 
+    /// The position every view reflects, full-mode views included (`Metrics::views_applied`): what
+    /// a test means by "caught up". The engine's own floor, which the resume point follows and a
+    /// full-mode view's deferred changes do not hold, is `metrics.applied()`.
     pub fn applied(&self) -> Option<Position> {
-        self.metrics.applied()
+        self.metrics.views_applied()
     }
 
     async fn wait_exit(&mut self, timeout: Duration) -> Result<std::result::Result<(), String>> {
@@ -281,7 +299,7 @@ impl Engine {
     pub async fn wait_applied(&mut self, target: &Position, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(a) = self.metrics.applied() {
+            if let Some(a) = self.applied() {
                 if &a >= target {
                     return Ok(());
                 }
@@ -297,7 +315,7 @@ impl Engine {
                 bail!(
                     "engine {} not caught up within {timeout:?}: applied={:?} target={target} metrics={:?} — log {}",
                     self.label,
-                    self.metrics.applied().map(|p| p.to_string()),
+                    self.applied().map(|p| p.to_string()),
                     self.metrics.snapshot(),
                     self.log_path.display()
                 );
@@ -352,7 +370,7 @@ impl Engine {
         let start = Instant::now();
         let mut rule = CatchUp::new(start, floor, engine_bounds::stall(timeout));
         loop {
-            let applied = self.metrics.applied();
+            let applied = self.applied();
             if let Some(a) = &applied {
                 if a >= target {
                     return Ok(());
@@ -369,7 +387,7 @@ impl Engine {
                 bail!(
                     "engine {} not caught up: applied={:?} target={target} metrics={:?} — log {}\n{why}",
                     self.label,
-                    self.metrics.applied().map(|p| p.to_string()),
+                    self.applied().map(|p| p.to_string()),
                     self.metrics.snapshot(),
                     self.log_path.display(),
                 );
@@ -850,7 +868,7 @@ impl ReattachReader {
                 + Metrics::get(&m.stream_reconnect_silence)
                 + Metrics::get(&m.stream_reconnect_undecodable),
             statements: self.lines(),
-            applied: m.applied(),
+            applied: m.views_applied(),
         }
     }
 
@@ -1365,6 +1383,40 @@ mod tests {
             None
         );
         assert_eq!(from as usize, text.len() - unfinished.len());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// #1052: a refusal can be visible before its writer has finished the line. The reader must
+    /// leave that partial line for the next poll, then return the complete line with its position.
+    #[test]
+    fn an_unfinished_refusal_is_not_a_complete_error_line() {
+        let dir = super::super::logs_root().join("harness-selftest");
+        std::fs::create_dir_all(&dir).expect("the harness's own log dir");
+        let path = dir.join(format!(
+            "first-line-with-refusal-{}.log",
+            std::process::id()
+        ));
+        let prefix = "2026-12-27T07:03:52.571848Z ERROR lazyview::engine::stream: binlog event cannot be decoded";
+        std::fs::write(&path, prefix).expect("write the partial refusal");
+
+        let mut from = 0;
+        assert_eq!(
+            engineproc::first_line_with(&path, "binlog event cannot be decoded", &mut from),
+            None,
+            "a partial line is not a complete refusal"
+        );
+        assert_eq!(from, 0, "the partial line stays for the next poll");
+
+        let complete = format!(
+            "{prefix}; the reader stays here position=binlog.000003:554076 read_to=binlog.000003:554383\n"
+        );
+        std::fs::write(&path, complete).expect("finish the refusal");
+        let line = engineproc::first_line_with(&path, "binlog event cannot be decoded", &mut from)
+            .expect("the completed refusal");
+        assert!(
+            line.contains("position=binlog.000003:554076"),
+            "the completed refusal names its position: {line}"
+        );
         std::fs::remove_file(&path).ok();
     }
 

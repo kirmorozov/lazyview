@@ -41,6 +41,27 @@ pub fn to_i64(u: u64) -> i64 {
     (u ^ (1 << 63)) as i64
 }
 
+/// Test-only count of the keys this thread's sets copied whole, outside any chunk being built:
+/// the sorted-cache rebuild of `pop_smallest` and the `Vec` of `to_sorted_vec`. The counted
+/// lookup tests check that a streamed read of a set copies none of its keys this way.
+#[cfg(test)]
+pub(crate) mod copy_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COPIED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn copied(n: usize) {
+        COPIED.with(|v| v.set(v.get() + n as u64));
+    }
+
+    /// The keys copied since the last call.
+    pub(crate) fn take() -> u64 {
+        COPIED.with(|v| v.replace(0))
+    }
+}
+
 #[cfg(not(feature = "roaring"))]
 #[derive(Default, Clone, Debug)]
 pub struct IntSet {
@@ -95,6 +116,11 @@ impl IntSet {
         self.set.len() as u64
     }
 
+    /// Iterates the keys without building a sorted copy of the set.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.set.iter().copied()
+    }
+
     /// Whether the set has no elements.
     pub fn is_empty(&self) -> bool {
         self.set.is_empty()
@@ -127,6 +153,8 @@ impl IntSet {
 
     /// The elements, ascending.
     pub fn to_sorted_vec(&self) -> Vec<u64> {
+        #[cfg(test)]
+        copy_work::copied(self.set.len());
         if self.fresh {
             // One linear merge of two ascending runs: `sorted` walked from
             // its end, and the pending values sorted once.
@@ -167,6 +195,8 @@ impl IntSet {
         if !self.fresh {
             // One sort rebuilds the cache; `pending` is empty whenever
             // stale.
+            #[cfg(test)]
+            copy_work::copied(self.set.len());
             self.sorted = self.set.iter().copied().collect();
             self.sorted.sort_unstable();
             self.sorted.reverse();
@@ -191,6 +221,43 @@ impl IntSet {
             out.push(v);
         }
         out
+    }
+}
+
+/// The elements of an [`IntSet`] moved out, in the hash set's own order (no order at all): the
+/// set's table, never a copy of it. Its sorted cache is dropped unread. Cost: O(1) per element;
+/// the table stays allocated until the iterator is dropped (std's `IntoIter` frees it then).
+#[cfg(not(feature = "roaring"))]
+pub struct IntoIter(std::collections::hash_set::IntoIter<u64>);
+
+/// The elements of an [`IntSet`] moved out, ascending (the treemap's own order): the treemap's
+/// containers, never a copy of them. Cost: one pass over the bitmaps' lengths when it starts (the
+/// treemap's size hint: its containers, not its keys), then O(1) per element; each container is
+/// freed once its elements have been handed out.
+#[cfg(feature = "roaring")]
+pub struct IntoIter(roaring::treemap::IntoIter);
+
+impl Iterator for IntoIter {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        self.0.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+/// Moves the elements out (see [`IntoIter`]): for a reader that needs them in no order, such as
+/// a lookup that streams them in bounded chunks. A reader that needs them ascending pops them
+/// with `pop_smallest`.
+impl IntoIterator for IntSet {
+    type Item = u64;
+    type IntoIter = IntoIter;
+
+    fn into_iter(self) -> IntoIter {
+        IntoIter(self.set.into_iter())
     }
 }
 
@@ -224,6 +291,11 @@ impl IntSet {
         self.set.len()
     }
 
+    /// Iterates the keys without building a sorted copy of the set.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        self.set.iter()
+    }
+
     /// Whether the set has no elements.
     pub fn is_empty(&self) -> bool {
         self.set.is_empty()
@@ -246,6 +318,8 @@ impl IntSet {
 
     /// The elements, ascending.
     pub fn to_sorted_vec(&self) -> Vec<u64> {
+        #[cfg(test)]
+        copy_work::copied(self.set.len() as usize);
         self.set.iter().collect()
     }
 

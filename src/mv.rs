@@ -13,12 +13,13 @@ use mysql_async::prelude::*;
 use mysql_async::{BinaryProtocol, Conn, QueryResult, Row, Value};
 
 use crate::accumulate::{UnitChunk, UnitKind};
-use crate::analyze::{follow, quote_ident as q, Mode, ParsedDef, QueryProof, ViewPlan};
+use crate::analyze::{follow, qident, quote_ident as q, Mode, ParsedDef, QueryProof, ViewPlan};
 use crate::datum::{Datum, Key};
 use crate::dialect::text::Template;
 use crate::metrics::Metrics;
+use crate::target;
 use crate::target::Kind;
-use sqlparser::ast::Expr;
+use sqlparser::ast::{Expr, SelectItem, SetExpr, Value as SqlValue};
 
 // The JSON canonical form is the dialect's answer (A4); the forwarder keeps the old path (the ADDED
 // rule for the files in flight), `crate::dialect::mysql` is the owner.
@@ -113,6 +114,8 @@ pub struct Layout {
     /// physical key, the upsert's conflict target and the resume check cannot disagree about which
     /// key the table has.
     pub decl_pk: Option<DeclPk>,
+    /// Structural metadata of a UNION ALL layout. `None` for an ordinary plan.
+    pub union: Option<UnionLayout>,
 }
 
 /// The statements that read a view from its source and depend on the types of its columns.
@@ -251,22 +254,24 @@ impl Layout {
         !self.epoch.is_empty()
     }
 
-    /// Finishes the reads of the source for `plan`, once the layout is known.
-    pub fn finish(&mut self, plan: &ViewPlan) {
+    /// Finishes the reads of the source for `plan`, once the layout is known: printed here, once,
+    /// in the plan's family. `Err`: a form the family cannot say, named.
+    pub fn finish(&mut self, plan: &ViewPlan) -> Result<()> {
         let rows = |keyed| plan.rows_template(&self.hidden, &self.epoch, keyed);
         let mut reads = Reads {
-            whole: rows(false),
-            keyed: rows(true),
+            whole: rows(false)?,
+            keyed: rows(true)?,
             ..Reads::default()
         };
         if streamable(plan, self).is_ok() {
             let (cols, unit) = unit_cols(plan, self);
             let units = |keyed| follow::units(plan, &cols, keyed).template(&[]);
-            reads.units = units(false);
-            reads.chunk_units = units(true);
+            reads.units = units(false)?;
+            reads.chunk_units = units(true)?;
             reads.unit = unit;
         }
         self.reads = Arc::new(reads);
+        Ok(())
     }
 
     /// The SELECT that reads the source rows (filtered by a unit predicate): the plan's SELECT
@@ -275,6 +280,25 @@ impl Layout {
         match filter {
             Some(f) => self.reads.keyed.with_keys(f),
             None => self.reads.whole.with_keys(""),
+        }
+    }
+
+    /// The source read of one borrowed UNION branch. Ordinary plans use [`Self::source_sql`]'s
+    /// finished templates; a branch needs its own hidden-column projection and `_lv_branch` scope.
+    pub fn source_sql_for_plan(&self, plan: &ViewPlan, filter: Option<&str>) -> String {
+        let Some(branch) = plan.branch else {
+            return self.source_sql(filter);
+        };
+        let hidden: Vec<String> = self
+            .cols
+            .iter()
+            .skip(self.n_visible + 1)
+            .map(|c| c.name.clone())
+            .collect();
+        let select = branch_select(plan, &hidden, branch);
+        match filter {
+            Some(filter) => format!("SELECT * FROM ({select}) AS _lv_branch_scope WHERE {filter}"),
+            None => select,
         }
     }
 
@@ -297,6 +321,12 @@ impl Layout {
         plan: &ViewPlan,
         filter: Option<&str>,
     ) -> Result<String> {
+        if plan.branch.is_some() {
+            if family == crate::dialect::Family::Mysql {
+                return Ok(self.source_sql_for_plan(plan, filter));
+            }
+            bail!("a UNION ALL branch read on a PostgreSQL source is not supported")
+        }
         match family {
             crate::dialect::Family::Mysql => Ok(self.source_sql(filter)),
             crate::dialect::Family::Postgres => crate::dialect::postgres::source_select_labeled(
@@ -353,6 +383,12 @@ impl Layout {
     /// [`Layout::create_sql`]). Without one, unit DELETEs scan the table and concurrent writes of
     /// disjoint units would wait on each other's row locks.
     pub fn has_unit_index(&self) -> bool {
+        if let Some(union) = &self.union {
+            return union
+                .columns
+                .iter()
+                .any(|(_, kind)| matches!(kind, HiddenKind::Unit(_)));
+        }
         let plan = crate::target::KeyPlan::for_layout(self, self.key_kind());
         crate::target::unit_index(self, &plan).is_some()
     }
@@ -372,7 +408,11 @@ impl Layout {
     }
 
     pub fn unit_key(&self, row: &[Datum]) -> Key {
-        self.unit_pos.iter().map(|&p| row[p].clone()).collect()
+        union_branch_col(self)
+            .into_iter()
+            .map(|p| row[p].clone())
+            .chain(self.unit_pos.iter().map(|&p| row[p].clone()))
+            .collect()
     }
 }
 
@@ -469,7 +509,9 @@ fn lineage_keys(cols: &[MvCol], from: usize) -> Option<Vec<Vec<usize>>> {
 /// The TIMESTAMP columns of a probed layout (see [`Layout::epoch`]), or none unless each is an
 /// expression of the plan.
 fn epoch_cols(plan: &ViewPlan, cols: &[MvCol], hidden: &[usize]) -> Vec<usize> {
-    if matches!(plan.mode, Mode::Full(_)) {
+    // A PostgreSQL source's TIMESTAMP is `timestamptz` read as text in a UTC session: exact, with
+    // no fall-back hour to tell apart, so its layout reads no epoch (D1 of the source plan).
+    if matches!(plan.mode, Mode::Full(_)) || plan.family == crate::dialect::Family::Postgres {
         return Vec::new();
     }
     let ts: Vec<usize> = (0..cols.len())
@@ -486,23 +528,114 @@ fn epoch_cols(plan: &ViewPlan, cols: &[MvCol], hidden: &[usize]) -> Vec<usize> {
 /// Derives the materialized layout by creating a temporary view on the source and reading its
 /// column types from `information_schema`.
 pub async fn probe(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Layout> {
+    if plan.branches.is_some() {
+        return probe_union(src, src_schema, plan).await;
+    }
     let cols = probe_columns(src, src_schema, plan).await?;
     layout_from(plan, cols)
 }
 
-/// The server round trip of [`probe`]: create the temporary probe view, read its columns back
-/// from `information_schema`, drop the view.
-#[allow(clippy::type_complexity)] // probe_columns: the probe row has six fixed columns, including nullable charset and collation.
-async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Vec<MvCol>> {
+/// The layout of `plan` on a PostgreSQL source (E3a): read-only, nothing created on the source.
+///
+/// The server describes the plan's own whole-rows statement (B2's tree, printed in the plan's family
+/// when it was planned, every hidden column included) without running it: `PREPARE` answers each
+/// column's name, type and type modifier. One `pg_catalog.format_type` read turns those pairs into
+/// the text the source's catalog loader reads for a table column, and the loader's own type map
+/// ([`crate::pgsrc::catalog::catalog_types`]) makes them a layout's types — one map for a table
+/// column and a view column alike. Nullability is not the server's to say (it answers NULL-able for
+/// every column of a statement): it is the plan's and the catalog's
+/// ([`crate::analyze::follow::not_null_at`]). Two columns of one name are refused by name, as
+/// PostgreSQL's own `CREATE VIEW` refuses them: a target table cannot hold both.
+///
+/// No probe view, no `information_schema`, and no definition read check: those are the MySQL
+/// family's reading of a view (`VIEW_DEFINITION`), which this server does not have. Cost: two
+/// statements per build or resume, never per event.
+pub async fn probe_pg(client: &tokio_postgres::Client, plan: &ViewPlan) -> Result<Layout> {
     let hidden: Vec<usize> = (0..plan.unit_exprs.len())
         .filter(|&u| plan.unit_in_projection[u].is_none())
         .collect();
-    let probe = format!("_lv_probe_{}", plan.hash);
-    let select = plan.select_sql(&hidden, None);
+    let select = plan
+        .rows_template(&hidden, &[], false)
+        .map_err(|e| anyhow::anyhow!("view `{}`: {e}", plan.name))?
+        .with_keys("");
+    let described = client
+        .prepare(&select)
+        .await
+        .with_context(|| format!("view SELECT is invalid: {select}"))?;
+    let columns = described.columns();
+    let mut seen = HashSet::new();
+    for c in columns {
+        if !seen.insert(c.name()) {
+            bail!(
+                "view `{}` has two columns named `{}`: a table cannot hold both, so give each its \
+                 own name with AS",
+                plan.name,
+                c.name()
+            );
+        }
+    }
+    let oids: Vec<u32> = columns.iter().map(|c| c.type_().oid()).collect();
+    let mods: Vec<i32> = columns.iter().map(|c| c.type_modifier()).collect();
+    let printed = client
+        .query(
+            // `ROWS FROM` of two one-array calls, each `pg_catalog`-qualified: the multi-array
+            // `unnest(a, b)` is FROM-clause syntax the parser expands only unqualified.
+            "SELECT pg_catalog.format_type(t.oid, t.typmod) \
+             FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), \
+                             pg_catalog.unnest($2::pg_catalog.int4[])) \
+             WITH ORDINALITY AS t(oid, typmod, n) ORDER BY t.n",
+            &[&oids, &mods],
+        )
+        .await
+        .with_context(|| format!("reading the column types of view `{}`", plan.name))?;
+    anyhow::ensure!(
+        printed.len() == columns.len(),
+        "view `{}`: {} column types read for {} columns",
+        plan.name,
+        printed.len(),
+        columns.len()
+    );
+    let mut cols = Vec::with_capacity(columns.len());
+    for (at, (c, row)) in columns.iter().zip(&printed).enumerate() {
+        let pg_type: Option<String> = row
+            .try_get(0)
+            .with_context(|| format!("the type of column `{}` (format_type: text)", c.name()))?;
+        let pg_type = pg_type.with_context(|| {
+            format!(
+                "view `{}`: the server names no type for column `{}` (oid {})",
+                plan.name,
+                c.name(),
+                c.type_().oid()
+            )
+        })?;
+        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(&pg_type);
+        cols.push(MvCol {
+            name: c.name().to_string(),
+            src_name: c.name().to_string(),
+            column_type,
+            data_type,
+            charset: None,
+            collation: None,
+            nullable: !follow::not_null_at(plan, &hidden, at),
+        });
+    }
+    layout_from(plan, cols)
+}
+
+/// The server round trip of [`probe_select`]: create a temporary view, read its columns from
+/// `information_schema`, and drop it. Keeping this SQL-text entry point separate lets the UNION
+/// probe use the same server facts as an ordinary plan.
+#[allow(clippy::type_complexity)] // probe_select: the probe row has six fixed columns, including nullable charset and collation.
+async fn probe_select(
+    src: &mut Conn,
+    src_schema: &str,
+    select: &str,
+    probe: &str,
+) -> Result<Vec<MvCol>> {
     src.query_drop(format!(
         "CREATE OR REPLACE VIEW {}.{} AS {select}",
         q(src_schema),
-        q(&probe)
+        q(probe)
     ))
     .await
     .with_context(|| format!("view SELECT is invalid: {select}"))?;
@@ -511,17 +644,17 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
             "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), CAST(DATA_TYPE AS CHAR), CAST(IS_NULLABLE AS CHAR), \
              CAST(CHARACTER_SET_NAME AS CHAR), CAST(COLLATION_NAME AS CHAR) \
              FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? ORDER BY ORDINAL_POSITION",
-            (src_schema, &probe),
+            (src_schema, probe),
         )
         .await
         .map_err(Into::into);
     src.query_drop(format!(
         "DROP VIEW IF EXISTS {}.{}",
         q(src_schema),
-        q(&probe)
+        q(probe)
     ))
     .await?;
-    let cols: Vec<MvCol> = rows?
+    Ok(rows?
         .into_iter()
         .map(
             |(name, column_type, data_type, nullable, charset, collation)| MvCol {
@@ -534,8 +667,329 @@ async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Res
                 nullable: nullable.eq_ignore_ascii_case("YES"),
             },
         )
+        .collect())
+}
+
+/// The server round trip of [`probe`].
+async fn probe_columns(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Vec<MvCol>> {
+    let hidden: Vec<usize> = (0..plan.unit_exprs.len())
+        .filter(|&u| plan.unit_in_projection[u].is_none())
         .collect();
-    Ok(cols)
+    let probe = format!("_lv_probe_{}", plan.hash);
+    let select = plan.select_sql(&hidden, None);
+    probe_select(src, src_schema, &select, &probe).await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HiddenKind {
+    Unit(usize),
+    Lineage { alias: usize, index: usize },
+    Presence(usize),
+}
+
+/// Structural metadata of the hidden columns following `_lv_branch` in a common UNION layout.
+/// The vector order is the column order after `branch_col`; each entry carries its branch and
+/// kind, so no behavior is inferred by parsing a column name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnionLayout {
+    pub branch_col: usize,
+    /// Number of analyzer branches, including branches with no hidden unit columns.
+    pub branch_count: usize,
+    pub columns: Vec<(usize, HiddenKind)>,
+}
+
+fn hidden_name(branch: usize, kind: HiddenKind) -> String {
+    match kind {
+        HiddenKind::Unit(i) => format!("_lv_b{branch}_u{i}"),
+        HiddenKind::Lineage { alias, index } => {
+            format!("_lv_b{branch}_a{alias}_pk{index}")
+        }
+        HiddenKind::Presence(i) => format!("_lv_b{branch}_c{i}"),
+    }
+}
+
+fn append_hidden_names(plan: &ViewPlan, branch: usize, out: &mut Vec<String>) {
+    out.extend((0..plan.unit_exprs.len()).map(|i| hidden_name(branch, HiddenKind::Unit(i))));
+    for key in &plan.lineage {
+        for j in 0..key.keys.len() {
+            out.push(hidden_name(
+                branch,
+                HiddenKind::Lineage {
+                    alias: key.alias,
+                    index: j,
+                },
+            ));
+        }
+    }
+    out.extend((0..plan.presence.len()).map(|i| hidden_name(branch, HiddenKind::Presence(i))));
+}
+
+fn hidden_names(plans: &[ViewPlan]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (b, plan) in plans.iter().enumerate() {
+        append_hidden_names(plan, b, &mut out);
+    }
+    out
+}
+
+fn hidden_metadata(plans: &[ViewPlan]) -> Vec<(usize, HiddenKind)> {
+    let mut out = Vec::new();
+    for (b, plan) in plans.iter().enumerate() {
+        out.extend((0..plan.unit_exprs.len()).map(|i| (b, HiddenKind::Unit(i))));
+        for key in &plan.lineage {
+            for j in 0..key.keys.len() {
+                out.push((
+                    b,
+                    HiddenKind::Lineage {
+                        alias: key.alias,
+                        index: j,
+                    },
+                ));
+            }
+        }
+        out.extend((0..plan.presence.len()).map(|i| (b, HiddenKind::Presence(i))));
+    }
+    out
+}
+
+/// One branch SELECT with the visible columns, `_lv_branch`, and every branch's hidden columns
+/// in the same order. Other branches' hidden columns are NULL, which preserves bag multiplicity
+/// and lets one physical table serve all branches.
+fn branch_select(plan: &ViewPlan, hidden: &[String], branch: usize) -> String {
+    let mut own: HashMap<String, Expr> = HashMap::new();
+    for (i, expr) in plan.units.iter().enumerate() {
+        own.insert(hidden_name(branch, HiddenKind::Unit(i)), expr.clone());
+    }
+    for key in &plan.lineage {
+        for (j, expr) in key.keys.iter().enumerate() {
+            own.insert(
+                hidden_name(
+                    branch,
+                    HiddenKind::Lineage {
+                        alias: key.alias,
+                        index: j,
+                    },
+                ),
+                expr.clone(),
+            );
+        }
+    }
+    for (i, p) in plan.presence.iter().enumerate() {
+        own.insert(hidden_name(branch, HiddenKind::Presence(i)), p.expr.clone());
+    }
+    let hidden_items = || {
+        hidden
+            .iter()
+            .map(|name| SelectItem::ExprWithAlias {
+                expr: own
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| Expr::value(SqlValue::Null)),
+                alias: qident(name),
+            })
+            .collect::<Vec<_>>()
+    };
+    if matches!(plan.mode, Mode::Full(_)) {
+        let full = plan
+            .full_select
+            .clone()
+            .unwrap_or_else(|| plan.query.to_string());
+        let mut items = vec!["*".to_string(), format!("{branch} AS {}", q("_lv_branch"))];
+        items.extend(hidden_items().iter().map(ToString::to_string));
+        return format!(
+            "SELECT {} FROM ({}) AS {}",
+            items.join(", "),
+            full,
+            q(&format!("_lv_branch_{branch}"))
+        );
+    }
+    let mut query = plan.query.clone();
+    let SetExpr::Select(select) = query.body.as_mut() else {
+        unreachable!("an incremental UNION branch is one SELECT")
+    };
+    let mut items: Vec<SelectItem> = follow::items(plan).collect();
+    items.push(SelectItem::ExprWithAlias {
+        expr: Expr::value(SqlValue::Number(branch.to_string(), false)),
+        alias: qident("_lv_branch"),
+    });
+    items.extend(hidden_items());
+    select.projection = items;
+    query.to_string()
+}
+
+fn union_select(plan: &ViewPlan) -> String {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let hidden = hidden_names(&branches.plans);
+    branches
+        .plans
+        .iter()
+        .enumerate()
+        .map(|(b, p)| branch_select(p, &hidden, b))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ")
+}
+
+/// The common physical layout of a UNION ALL view. `unit_pos` is deliberately empty here: each
+/// branch layout made by [`branch_layout`] carries its own unit positions. The branch column is
+/// recognised by its position/name, so no second layout shape is needed by the target writers.
+fn union_layout_from(plan: &ViewPlan, visible: Vec<MvCol>, mut cols: Vec<MvCol>) -> Result<Layout> {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let hidden = hidden_names(&branches.plans);
+    let expected = visible.len() + 1 + hidden.len();
+    if cols.len() != expected {
+        bail!(
+            "UNION ALL probe of view `{}` has {} columns, expected {expected}",
+            plan.name,
+            cols.len()
+        );
+    }
+    let mut out = Vec::with_capacity(expected);
+    for (i, mut c) in cols.drain(..visible.len()).enumerate() {
+        // The whole-union probe owns the visible names and types; the generated branch probe
+        // owns the source names used by the branch SELECT renderer.
+        let source_name = c.src_name.clone();
+        c.name = visible[i].name.clone();
+        c.src_name = source_name;
+        c.column_type = visible[i].column_type.clone();
+        c.data_type = visible[i].data_type.clone();
+        c.charset = visible[i].charset.clone();
+        c.collation = visible[i].collation.clone();
+        c.nullable = visible[i].nullable;
+        out.push(c);
+    }
+    let mut branch = cols.remove(0);
+    branch.name = "_lv_branch".into();
+    branch.src_name = "_lv_branch".into();
+    branch.column_type = "tinyint unsigned".into();
+    branch.data_type = "tinyint".into();
+    branch.charset = None;
+    branch.collation = None;
+    branch.nullable = false;
+    out.push(branch);
+    for name in hidden {
+        let mut c = cols.remove(0);
+        c.name = name.clone();
+        c.src_name = name;
+        out.push(c);
+    }
+    Ok(Layout {
+        cols: out,
+        n_visible: visible.len(),
+        hidden: Vec::new(),
+        unit_pos: Vec::new(),
+        primary: false,
+        lineage: Vec::new(),
+        epoch: Vec::new(),
+        reads: Arc::default(),
+        identity: Vec::new(),
+        unique_proof: plan.unique_proof.clone(),
+        partial: Vec::new(),
+        key_budget: crate::target::MY_KEY_BYTES,
+        declared_unique: Vec::new(),
+        decl_pk: None,
+        union: Some(UnionLayout {
+            branch_col: visible.len(),
+            branch_count: branches.plans.len(),
+            columns: hidden_metadata(&branches.plans),
+        }),
+    })
+}
+
+async fn probe_union(src: &mut Conn, src_schema: &str, plan: &ViewPlan) -> Result<Layout> {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let visible = probe_select(
+        src,
+        src_schema,
+        &branches.probe_sql,
+        &format!("_lv_probe_v_{}", plan.hash),
+    )
+    .await?;
+    let select = union_select(plan);
+    let cols = probe_select(
+        src,
+        src_schema,
+        &select,
+        &format!("_lv_probe_u_{}", plan.hash),
+    )
+    .await?;
+    union_layout_from(plan, visible, cols)
+}
+
+/// A branch's view of the common layout: its unit and lineage positions, with no row key. The
+/// keyless diff is intentional: equal rows from different branches, and duplicate rows within a
+/// branch, remain distinct multiplicities.
+pub(crate) fn branch_layout(layout: &Layout, plan: &ViewPlan, branch: usize) -> Layout {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let bp = &branches.plans[branch];
+    let mut out = layout.clone();
+    let start = layout.n_visible + 1;
+    let union = layout
+        .union
+        .as_ref()
+        .expect("branch layout without UNION metadata");
+    let mut units = Vec::new();
+    let mut lineage: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, (b, kind)) in union.columns.iter().enumerate() {
+        if *b != branch {
+            continue;
+        }
+        let p = start + i;
+        match *kind {
+            HiddenKind::Unit(_) => units.push(p),
+            HiddenKind::Lineage { alias, index } => {
+                if lineage
+                    .last()
+                    .is_some_and(|(a, key)| *a == alias && key.len() == index)
+                {
+                    lineage.last_mut().expect("lineage key").1.push(p);
+                } else {
+                    lineage.push((alias, vec![p]));
+                }
+            }
+            HiddenKind::Presence(_) => {}
+        }
+    }
+    out.hidden = units.clone();
+    out.unit_pos = units;
+    out.lineage = lineage.into_iter().map(|(_, key)| key).collect();
+    out.partial = bp.partial.sets.clone();
+    out.primary = false;
+    out.identity = Vec::new();
+    out.epoch = Vec::new();
+    out.declared_unique = Vec::new();
+    out.decl_pk = None;
+    out
+}
+
+/// Is this a common UNION ALL layout (the hidden branch column immediately follows the visible
+/// columns)?
+pub(crate) fn union_branch_col(layout: &Layout) -> Option<usize> {
+    layout.union.as_ref().map(|u| u.branch_col)
+}
+
+/// Branch and unit positions of the hidden columns of one branch.
+pub(crate) fn union_unit_positions(layout: &Layout, branch: usize) -> Vec<usize> {
+    let Some(union) = &layout.union else {
+        return Vec::new();
+    };
+    union
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (b, kind))| {
+            (*b == branch && matches!(kind, HiddenKind::Unit(_)))
+                .then_some(union.branch_col + 1 + i)
+        })
+        .collect()
+}
+
+/// Every analyzer branch, including a Full or Global branch with no hidden unit columns. Each
+/// one still needs its own `_lv_branch` index for branch-scoped reads and writes.
+pub(crate) fn union_branches(layout: &Layout) -> Vec<usize> {
+    let Some(union) = &layout.union else {
+        return Vec::new();
+    };
+    (0..union.branch_count).collect()
 }
 
 /// The server's own reading of a definition, for [`crate::analyzer::validate`]: a view created
@@ -691,8 +1145,9 @@ pub fn layout_from(plan: &ViewPlan, cols: Vec<MvCol>) -> Result<Layout> {
         key_budget: crate::target::MY_KEY_BYTES,
         declared_unique: Vec::new(),
         decl_pk: None,
+        union: None,
     };
-    layout.finish(plan);
+    layout.finish(plan)?;
     Ok(layout)
 }
 
@@ -865,21 +1320,39 @@ fn open_gate() -> Result<()> {
 /// own whenever the connection's statement cache does not hold the text yet, and a freeze in it would
 /// otherwise send the execute out on the wake unasked. The two steps are the ones `exec_drop` took on
 /// a text: the cached statement, prepared and cached if it was not, then its execute. Split, they
-/// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row.
+/// cost one more boxed future of the driver per statement (`prep`'s), and nothing per row. A
+/// statement of more parameters than [`PREPARED_PARAMS_KEPT`] is closed after it, refused, failed
+/// or done, so a burst's large batches do not stay prepared on the target.
+///
+/// Cost per write statement (one per batch of a flush chunk): at most 64 parameters, unchanged.
+/// More: the same prepare and execute, the prepare a round trip because a closed text is never
+/// cached (an identical large batch is no longer reused), then the close: one COM_STMT_CLOSE the
+/// server does not answer (no round trip), the driver's O(1) cache removal (one hash of the text,
+/// as its insert did) and its boxed future; nothing per row.
 async fn exec_write<C: Queryable>(
     conn: &mut C,
     sql: String,
     params: Vec<Value>,
     gate: Gate<'_>,
 ) -> Result<()> {
+    let keep = keeps_prepared(params.len());
     let stmt = conn
         .prep(sql.as_str())
         .await
         .map_err(|e| LockConflict::attach(&sql, e.into()))?;
-    gate.check()?;
-    conn.exec_drop(&stmt, params)
-        .await
-        .map_err(|e| LockConflict::attach(&sql, e.into()))
+    let done = match gate.check() {
+        Ok(()) => conn
+            .exec_drop(&stmt, params)
+            .await
+            .map_err(|e| LockConflict::attach(&sql, e.into())),
+        Err(refused) => Err(refused),
+    };
+    if keep {
+        return done;
+    }
+    let closed = conn.close(stmt).await;
+    done?;
+    Ok(closed?)
 }
 
 /// Multi-row parameterized INSERTs (upserts with `upsert`, see [`Layout::row_key`]), at most
@@ -1146,7 +1619,12 @@ fn is_text_type(data_type: &str) -> bool {
 /// take the new row with the old one when the server deems two byte-different spellings equal
 /// (case, trailing spaces). JSON compares as a JSON value and a TIMESTAMP of a local-time
 /// session keeps the hour-widening of [`crate::accumulate::UnitChunk::filter_typed`], whose
-/// null-key form (`IS NULL`, never `<=> ?`) this shares.
+/// null-key form (`IS NULL`, never `<=> ?`) this shares. Every other column compares by value,
+/// which is as exact as the diff only because the diff compares values the same way ([`compared`]):
+/// a DECIMAL by its value (the `0` the server sent for `IF(c IS NULL, 0, c)` and the `0.00` the
+/// column holds are one value on both sides), a float zero as `0` whatever its sign. Where the two
+/// ever disagree, the row loss of a keyless rewrite follows (its new rows go in first, then this
+/// delete takes them with the old ones), and [`row_deletes`]' cap bounds it.
 fn exact_conj(layout: &Layout, positions: &[usize], datums: &[Datum]) -> (String, Vec<Value>) {
     let mut parts: Vec<String> = Vec::with_capacity(positions.len());
     let mut params: Vec<Value> = Vec::new();
@@ -1245,10 +1723,11 @@ async fn delete_vanished_keys<C: Queryable>(
 
 /// Deletes the surplus old copies of a keyless chunk (see [`write_tx_mysql`], #399), one
 /// statement per [`row_deletes`] step: the unit filter (which takes the row locks in the unit
-/// order and uses the unit index) ANDed with the byte-exact whole-row match of [`exact_conj`]
-/// of the step's values, capped by `LIMIT` only where the new state keeps copies of a value.
-/// The chunk's new copies are already in the table, and a value deleted uncapped is one no new
-/// row carries, so the delete can only reach the old ones.
+/// order and uses the unit index) ANDed with the exact whole-row match of [`exact_conj`] of the
+/// step's values, capped by `LIMIT` at the copies the step deletes. The chunk's new copies are
+/// already in the table, and a value of a step that keeps no copies is one no new row carries as
+/// the server compares (the diff compares as it does), so the delete reaches only the old ones;
+/// the cap bounds it to the surplus all the same.
 async fn delete_rows_exact<C: Queryable>(
     conn: &mut C,
     schema: &str,
@@ -1323,6 +1802,7 @@ pub(crate) fn fill_hold(name: &str, at: &str) -> anyhow::Error {
 /// their index in the `targets` it was given, with the error. Each of those is that target's
 /// failure alone, exactly like a target the build task could not prepare: the build reports it,
 /// and the view goes live on the rest (issue #439).
+#[derive(Default)]
 pub struct Filled {
     pub rows: u64,
     pub failed: Vec<(usize, anyhow::Error)>,
@@ -1381,6 +1861,176 @@ pub async fn fill(
     metrics: &Metrics,
     hold: &(dyn Fn() -> bool + Sync),
 ) -> Result<Filled> {
+    fill_inner(
+        src,
+        src_opts,
+        None,
+        layout,
+        targets,
+        name,
+        batch_rows,
+        bound,
+        metrics,
+        hold,
+        &HashSet::new(),
+    )
+    .await
+}
+
+/// [`fill`] over a PostgreSQL source (E3a): the same shadow writes, the same gates and the same
+/// per-target failure contract, with the rows taken from the build's exported-snapshot read
+/// ([`crate::pgsrc::build::BuildRead`], already open on its snapshot) in chunks of the rows one batch
+/// writes. Its cells are the row values the target's own decoder made of the read's text, so no
+/// MySQL normalization applies. Cost: [`fill_rows`]'s, with one Bind/Execute of the read's prepared
+/// `FETCH FORWARD` per chunk; the chunk's rows are the batch the targets write, so memory stays one
+/// batch. Called once per build of the first wave (`engine::build::build_task`); a PostgreSQL build
+/// outside it is refused before its read starts.
+#[allow(clippy::too_many_arguments)] // fill_pg: the same call-site contract as `fill`.
+pub async fn fill_pg(
+    read: &mut crate::pgsrc::build::BuildRead<'_>,
+    src_opts: &crate::target::Opts,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+) -> Result<Filled> {
+    fill_rows(
+        FillSource::Postgres(read),
+        src_opts,
+        layout,
+        targets,
+        name,
+        batch_rows,
+        bound,
+        metrics,
+        hold,
+        &HashSet::new(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fill_inner(
+    src: &mut Conn,
+    src_opts: &crate::target::Opts,
+    plan: Option<&ViewPlan>,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+    skip: &HashSet<usize>,
+) -> Result<Filled> {
+    let sql = match plan {
+        Some(plan) => layout.source_sql_for_plan(plan, None),
+        None => layout.source_sql(None),
+    };
+    fill_rows(
+        FillSource::Mysql { conn: src, sql },
+        src_opts,
+        layout,
+        targets,
+        name,
+        batch_rows,
+        bound,
+        metrics,
+        hold,
+        skip,
+    )
+    .await
+}
+
+/// Where a fill's rows come from: the MySQL family's one `SELECT`, or a PostgreSQL build read.
+enum FillSource<'a, 'c> {
+    Mysql { conn: &'a mut Conn, sql: String },
+    Postgres(&'a mut crate::pgsrc::build::BuildRead<'c>),
+}
+
+/// The rows of a started [`FillSource`].
+enum FillRows<'a, 'c> {
+    Mysql(mysql_async::QueryResult<'a, 'static, mysql_async::BinaryProtocol>),
+    Postgres(&'a mut crate::pgsrc::build::BuildRead<'c>),
+}
+
+impl FillRows<'_, '_> {
+    /// Tops `buf` up to `per` rows in the form [`Layout::normalize`] gives; `true` when the read is
+    /// over. `buf` is empty at every call of [`fill_rows`] (written and recycled), so a chunk is
+    /// `per` rows.
+    ///
+    /// - MySQL family (unchanged from main, moved here): one `next()` of the open binary result per
+    ///   row, no query; per row the driver's row vector, which [`Layout::normalize_source`] keeps.
+    /// - PostgreSQL: one Bind/Execute of the read's prepared `FETCH FORWARD per`
+    ///   ([`crate::pgsrc::build::BuildRead::next_chunk`]), its rows appended to `buf` in row
+    ///   vectors the read takes back in [`Self::recycle`]. A cursor answers fewer rows than asked
+    ///   only at its end.
+    async fn chunk(
+        &mut self,
+        layout: &Layout,
+        buf: &mut Vec<Vec<Value>>,
+        per: usize,
+    ) -> Result<bool> {
+        match self {
+            FillRows::Mysql(res) => {
+                while buf.len() < per {
+                    let Some(r) = res.next().await? else {
+                        return Ok(true);
+                    };
+                    buf.push(layout.normalize_source(r.unwrap()));
+                }
+                Ok(false)
+            }
+            FillRows::Postgres(read) => {
+                let want = per - buf.len();
+                let got = read
+                    .next_chunk(crate::pgsrc::build::ChunkRows::new(want)?, buf)
+                    .await?;
+                Ok(got < want)
+            }
+        }
+    }
+
+    /// Empties `buf` once every target has written it. A PostgreSQL read takes the row vectors
+    /// back for its next chunk; the MySQL family's rows are the driver's own, so they are dropped.
+    /// O(rows of the chunk), no allocation after a read's first chunk.
+    fn recycle(&mut self, buf: &mut Vec<Vec<Value>>) {
+        match self {
+            FillRows::Mysql(_) => buf.clear(),
+            FillRows::Postgres(read) => read.recycle(buf),
+        }
+    }
+}
+
+/// The fill loop both families share: read a chunk, write it to every live target's shadow, hand
+/// its rows back. Once per whole-view read: a build ([`fill`], [`fill_pg`]), a branch refresh
+/// ([`refresh_branch`]) or a union branch ([`fill_union`]).
+///
+/// Per chunk: one [`FillRows::chunk`] (PostgreSQL one `FETCH`, MySQL family no statement: the rows
+/// stream on the one `exec_iter`); one `hold()` ask; per live target one `insert_rows` of the chunk,
+/// split by that target's `WriteOpts` limits into its own INSERT statements; per target a scan of
+/// `failed` (failed targets only, empty in a healthy fill) and one `skip` lookup, so
+/// O(targets × failed); then [`FillRows::recycle`]. Allocations of the
+/// loop's own per chunk: none (`buf` has capacity `per`, made once per fill; `failed` grows only
+/// when a target fails). Bounds: a chunk is `per` = [`rows_per_insert`] = `MAX_PARAMS / columns`
+/// capped by `batch_rows` (`LAZYVIEW_WRITE_BATCH_ROWS`, `Config::write_batch_rows`, default 500),
+/// at least 1; `targets` is the view's target list, fixed when the build starts.
+#[allow(clippy::too_many_arguments)]
+async fn fill_rows(
+    source: FillSource<'_, '_>,
+    src_opts: &crate::target::Opts,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+    skip: &HashSet<usize>,
+) -> Result<Filled> {
     if hold() {
         return Err(fill_hold(
             name,
@@ -1405,7 +2055,6 @@ pub async fn fill(
         }
     };
     let gate = Gate::new(&refused);
-    let sql = layout.source_sql(None);
     // Read in pieces of a batch; each target splits them by its own limits.
     let per = rows_per_insert(layout, batch_rows);
     let mut failed: Vec<(usize, anyhow::Error)> = Vec::new();
@@ -1426,31 +2075,32 @@ pub async fn fill(
         }
     }
     let n = targets.len();
-    if n > 0 && failed.len() == n {
-        return Err(failed.remove(0).1);
+    let active = (0..n).filter(|k| !skip.contains(k)).count();
+    if active == 0 {
+        return Ok(Filled::default());
     }
     // The source's half (#531), under the rule of the targets' half below: the statement, then
     // each chunk of its rows, runs while the source answers a connect of its own.
-    let conn = &mut *src;
-    let started = async move { Ok(conn.exec_iter(sql, ()).await?) };
-    let mut res = crate::target::while_answering(src_opts, Kind::Mysql, bound, metrics, started)
-        .await
-        .context("the source read stopped after 0 row(s)")?;
+    let src_kind = src_opts.kind();
+    let mut res = match source {
+        FillSource::Mysql { conn, sql } => {
+            let started = async move { Ok(conn.exec_iter(sql, ()).await?) };
+            FillRows::Mysql(
+                crate::target::while_answering(src_opts, src_kind, bound, metrics, started)
+                    .await
+                    .context("the source read stopped after 0 row(s)")?,
+            )
+        }
+        // Its statement already ran: `BuildRead::start` declared the cursor on its snapshot.
+        FillSource::Postgres(read) => FillRows::Postgres(read),
+    };
     Metrics::add(&metrics.source_queries, 1);
     let mut buf: Vec<Vec<Value>> = Vec::with_capacity(per);
     let mut total = 0u64;
     let mut last_log = std::time::Instant::now();
     loop {
-        let chunk = async {
-            while buf.len() < per {
-                let Some(r) = res.next().await? else {
-                    return Ok(true);
-                };
-                buf.push(layout.normalize_source(r.unwrap()));
-            }
-            Ok::<_, anyhow::Error>(false)
-        };
-        let done = crate::target::while_answering(src_opts, Kind::Mysql, bound, metrics, chunk)
+        let chunk = res.chunk(layout, &mut buf, per);
+        let done = crate::target::while_answering(src_opts, src_kind, bound, metrics, chunk)
             .await
             .with_context(|| format!("the source read stopped after {total} row(s)"))?;
         if !buf.is_empty() {
@@ -1463,7 +2113,7 @@ pub async fn fill(
                 return Err(fill_hold(name, &format!("stopped after {total} row(s)")));
             }
             for (k, t) in targets.iter_mut().enumerate() {
-                if failed.iter().any(|(f, _)| *f == k) {
+                if failed.iter().any(|(f, _)| *f == k) || skip.contains(&k) {
                     continue;
                 }
                 // Plain INSERTs into the shadow, in the target's own dialect (T4.7): MySQL's
@@ -1493,12 +2143,12 @@ pub async fn fill(
                     ));
                 }
             }
-            if n > 0 && failed.len() == n {
+            if failed.len() == active {
                 // No target is left to take a row: the rest of the read would be thrown away.
                 return Err(failed.remove(0).1);
             }
             total += buf.len() as u64;
-            buf.clear();
+            res.recycle(&mut buf);
             if last_log.elapsed() >= std::time::Duration::from_secs(10) {
                 tracing::info!(view = %name, rows = total, "building: rows copied so far");
                 last_log = std::time::Instant::now();
@@ -1514,6 +2164,353 @@ pub async fn fill(
     })
 }
 
+/// The result of one branch-local, streaming refresh. Only the live table's writes are counted;
+/// the temporary shadow used to stream the source is an implementation detail.
+#[derive(Default)]
+pub struct BranchFilled {
+    pub inserted: u64,
+    pub deleted: u64,
+    pub failed: Vec<(usize, anyhow::Error)>,
+    pub source_queries: u64,
+}
+
+#[allow(clippy::too_many_arguments)] // branch_sql_count: the target, statement bound and metrics are explicit call-site inputs.
+async fn branch_sql_count(
+    conn: &mut crate::target::Conn,
+    kind: Kind,
+    schema: &str,
+    table: &str,
+    branch: usize,
+    opts: &crate::target::Opts,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+) -> Result<u64> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM {}.{} WHERE {} = {branch}",
+        crate::target::quote_ident(kind, schema),
+        crate::target::quote_ident(kind, table),
+        crate::target::quote_ident(kind, "_lv_branch")
+    );
+    Metrics::add(&metrics.mv_queries, 1);
+    target::while_answering(opts, kind, bound, metrics, async {
+        match conn {
+            crate::target::Conn::Mysql(c) => {
+                let n = c.exec_first::<i64, _, _>(sql, ()).await?.unwrap_or(0);
+                Ok(n as u64)
+            }
+            crate::target::Conn::Postgres(c) => {
+                let row = c.client.query_one(&sql, &[]).await?;
+                let n: i64 = row.get(0);
+                Ok(n as u64)
+            }
+        }
+    })
+    .await
+}
+
+async fn branch_sql_execute(
+    conn: &mut crate::target::Conn,
+    kind: Kind,
+    sql: String,
+    opts: &crate::target::Opts,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    gate: Gate<'_>,
+) -> Result<()> {
+    Metrics::add(&metrics.mv_queries, 1);
+    target::while_answering(opts, kind, bound, metrics, async {
+        match conn {
+            crate::target::Conn::Mysql(c) => {
+                gate.check()?;
+                c.query_drop(sql).await?;
+                Ok(())
+            }
+            crate::target::Conn::Postgres(c) => {
+                gate.check()?;
+                c.client.batch_execute(&sql).await?;
+                Ok(())
+            }
+        }
+    })
+    .await
+}
+
+/// Copy one already-filled branch shadow into the live table in bounded INSERT batches. The temp
+/// identity column makes OFFSET pagination stable without ordering by JSON/BLOB values. The source
+/// was streamed into the shadow by `fill_inner`; neither side is collected in this process.
+#[allow(clippy::too_many_arguments)]
+async fn copy_branch(
+    target: &mut BuildTarget<'_>,
+    live_name: &str,
+    temp_base: &str,
+    layout: &Layout,
+    branch: usize,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    gate: Gate<'_>,
+) -> Result<(u64, u64)> {
+    let kind = target.kind;
+    let schema = target.schema.clone();
+    let temp = crate::target::shadow_name(temp_base);
+    let deleted = branch_sql_count(
+        target.conn,
+        kind,
+        &schema,
+        live_name,
+        branch,
+        target.opts,
+        bound,
+        metrics,
+    )
+    .await?;
+    let inserted = branch_sql_count(
+        target.conn,
+        kind,
+        &schema,
+        &temp,
+        branch,
+        target.opts,
+        bound,
+        metrics,
+    )
+    .await?;
+    let live = format!(
+        "{}.{}",
+        crate::target::quote_ident(kind, &schema),
+        crate::target::quote_ident(kind, live_name)
+    );
+    let remote = format!(
+        "{}.{}",
+        crate::target::quote_ident(kind, &schema),
+        crate::target::quote_ident(kind, &temp)
+    );
+    let branch_col = crate::target::quote_ident(kind, "_lv_branch");
+    branch_sql_execute(
+        target.conn,
+        kind,
+        format!("DELETE FROM {live} WHERE {branch_col} = {branch}"),
+        target.opts,
+        bound,
+        metrics,
+        gate,
+    )
+    .await?;
+    let cols = layout
+        .cols
+        .iter()
+        .map(|c| crate::target::quote_ident(kind, &c.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    let identity = crate::target::quote_ident(kind, "_lv_temp_id");
+    let batch = batch_rows.max(1) as u64;
+    let mut offset = 0u64;
+    while offset < inserted {
+        branch_sql_execute(
+            target.conn,
+            kind,
+            format!(
+                "INSERT INTO {live} ({cols}) SELECT {cols} FROM {remote} \
+                 WHERE {branch_col} = {branch} ORDER BY {identity} LIMIT {batch} OFFSET {offset}"
+            ),
+            target.opts,
+            bound,
+            metrics,
+            gate,
+        )
+        .await?;
+        offset += batch;
+    }
+    Ok((inserted, deleted))
+}
+
+/// Stream one Full (or branch-all) UNION branch through per-target shadow tables, then copy only
+/// that branch into the live table in bounded batches. No branch or UNION rows are collected in
+/// engine memory. Target-local failures are returned by index so the caller can retain branch debt.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn refresh_branch(
+    src: &mut Conn,
+    src_opts: &crate::target::Opts,
+    plan: &ViewPlan,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    live_name: &str,
+    branch: usize,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+) -> Result<BranchFilled> {
+    let temp_base = format!("{live_name}__lv_branch_{branch}");
+    let marker = crate::target::marker(live_name, 0);
+    let temp = crate::target::shadow_name(&temp_base);
+    let refused = || {
+        if hold() {
+            Err(fill_hold(
+                live_name,
+                "is left to the instance that holds the lock",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    let gate = Gate::new(&refused);
+    let mut out = BranchFilled::default();
+    let mut active = Vec::new();
+    let mut original = Vec::new();
+
+    for (i, t) in targets.iter_mut().enumerate() {
+        if hold() {
+            out.failed.push((
+                i,
+                fill_hold(live_name, "is left to the instance that holds the lock"),
+            ));
+            continue;
+        }
+        let prepared = async {
+            crate::target::create_shadow_marked(
+                t.conn, t.kind, &t.schema, &temp_base, layout, &marker, metrics,
+            )
+            .await?;
+            let remote = format!(
+                "{}.{}",
+                crate::target::quote_ident(t.kind, &t.schema),
+                crate::target::quote_ident(t.kind, &temp)
+            );
+            let id = crate::target::quote_ident(t.kind, "_lv_temp_id");
+            let alter = match t.kind {
+                Kind::Mysql => format!(
+                    "ALTER TABLE {remote} ADD COLUMN {id} BIGINT UNSIGNED NOT NULL \
+                     AUTO_INCREMENT, ADD UNIQUE KEY {id} ({id})"
+                ),
+                Kind::Postgres => format!(
+                    "ALTER TABLE {remote} ADD COLUMN {id} BIGINT GENERATED BY DEFAULT AS IDENTITY"
+                ),
+            };
+            branch_sql_execute(t.conn, t.kind, alter, t.opts, bound, metrics, gate).await
+        }
+        .await;
+        match prepared {
+            Ok(()) => {
+                original.push(i);
+                active.push(BuildTarget {
+                    conn: &mut *t.conn,
+                    schema: t.schema.clone(),
+                    write: t.write,
+                    opts: t.opts,
+                    kind: t.kind,
+                });
+            }
+            Err(e) => out.failed.push((i, e)),
+        }
+    }
+    if active.is_empty() {
+        return Ok(out);
+    }
+
+    // The shadow fill is deliberately metered separately: its INSERTs are not writes to the live
+    // view. The one source stream and the live copy below are the work reported to the engine.
+    let fill_metrics = Metrics::default();
+    let filled = fill_inner(
+        src,
+        src_opts,
+        Some(plan),
+        layout,
+        &mut active,
+        &temp_base,
+        batch_rows,
+        bound,
+        &fill_metrics,
+        hold,
+        &HashSet::new(),
+    )
+    .await?;
+    out.source_queries = 1;
+    Metrics::add(&metrics.source_queries, 1);
+    for (j, e) in filled.failed {
+        out.failed.push((original[j], e));
+    }
+
+    for j in 0..active.len() {
+        let original_index = original[j];
+        let schema = active[j].schema.clone();
+        if !out.failed.iter().any(|(i, _)| *i == original_index) {
+            match copy_branch(
+                &mut active[j],
+                live_name,
+                &temp_base,
+                layout,
+                branch,
+                batch_rows,
+                bound,
+                metrics,
+                gate,
+            )
+            .await
+            {
+                Ok((inserted, deleted)) => {
+                    out.inserted += inserted;
+                    out.deleted += deleted;
+                }
+                Err(e) => out.failed.push((original_index, e)),
+            }
+        }
+        // A failed copy leaves the live branch owing a fresh attempt; the next attempt drops and
+        // recreates this shadow. Best-effort cleanup must not hide the original write error.
+        let _ = active[j]
+            .conn
+            .drop_table(&schema, &temp, &marker, metrics)
+            .await;
+    }
+    Ok(out)
+}
+
+/// Fill every branch of a UNION ALL into the one shadow table. Each branch uses the common column
+/// layout with its own unit positions; a target that failed one branch is skipped for the others.
+#[allow(clippy::too_many_arguments)]
+pub async fn fill_union(
+    src: &mut Conn,
+    src_opts: &crate::target::Opts,
+    plan: &ViewPlan,
+    layout: &Layout,
+    targets: &mut [BuildTarget<'_>],
+    name: &str,
+    batch_rows: usize,
+    bound: std::time::Duration,
+    metrics: &Metrics,
+    hold: &(dyn Fn() -> bool + Sync),
+) -> Result<Filled> {
+    let branches = plan.branches.as_ref().expect("UNION plan without branches");
+    let mut out = Filled::default();
+    let mut skip = HashSet::new();
+    for (b, branch) in branches.plans.iter().enumerate() {
+        let mut bp = branch.clone();
+        bp.branches = None;
+        bp.branch = Some(b);
+        let branch_layout = branch_layout(layout, plan, b);
+        let filled = fill_inner(
+            src,
+            src_opts,
+            Some(&bp),
+            &branch_layout,
+            targets,
+            name,
+            batch_rows,
+            bound,
+            metrics,
+            hold,
+            &skip,
+        )
+        .await?;
+        out.rows += filled.rows;
+        for (k, e) in filled.failed {
+            skip.insert(k);
+            out.failed.push((k, e));
+        }
+    }
+    Ok(out)
+}
+
 /// Current source rows for a chunk of units, grouped by unit (`None` = whole view). `fresh`:
 /// see [`exec_source`].
 pub async fn read_source(
@@ -1524,19 +2521,59 @@ pub async fn read_source(
     metrics: &Metrics,
     fresh: bool,
 ) -> Result<Vec<Vec<Value>>> {
+    let scoped = UnitChunk::scoped(plan, chunk.cloned());
+    let chunk = scoped.as_ref();
     match chunk {
         Some(c) => {
-            let (f, p) = c.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
-            read_source_filtered(src, layout, Some(&f), p, metrics, fresh).await
+            // A branch SELECT is wrapped in a subquery so its hidden columns and `_lv_branch`
+            // can be filtered from the outside. The unit expressions therefore name the hidden
+            // columns, not the source tables of the branch.
+            let exprs = if plan.branch.is_some() {
+                layout.unit_cols()
+            } else {
+                plan.unit_exprs.clone()
+            };
+            let (f, p) = c.filter_typed(&exprs, &layout.unit_kinds());
+            read_source_filtered_for_plan(src, plan, layout, Some(&f), p, metrics, fresh).await
         }
-        None => read_source_filtered(src, layout, None, Vec::new(), metrics, fresh).await,
+        None => {
+            read_source_filtered_for_plan(src, plan, layout, None, Vec::new(), metrics, fresh).await
+        }
     }
+}
+
+/// The most parameters a statement may bind and still stay prepared on its connection once it has
+/// run ([`keeps_prepared`]).
+///
+/// The driver keeps the last 32 statements of a connection prepared on the server (its statement
+/// cache), and the server holds each one's whole parse tree for as long as it stays prepared: about
+/// 0.6 KB per parameter of an `IN` list and 4.8 to 10.8 KB per row of a lookup's changed-rows table
+/// (one to six columns), so 7.2 MB for a lookup of one chunk of 1,000 three-column rows
+/// (`Prepared_statement::main_mem_root`, measured on MySQL 8.0.46 and 8.4.13). Those statements are
+/// as many texts as there are chunk lengths and alias sets, so a burst filled the cache with its
+/// largest ones and the session held them all: 410 MB on one source session after a burst of 2,000
+/// parent rows of the shape `reg_prepared_statement_memory_is_bounded_under_a_burst`
+/// (tests/regressions/stmt_memory.rs) loads, 2.2 GB in the report it reproduces. Bound by this,
+/// what a connection keeps is at most 32 statements
+/// of the view's own size plus this many parameters each, whatever the burst; a statement with more
+/// is prepared, run once and closed. That costs no round trip (the close is a packet the server
+/// does not answer), only the reuse of the same large text, which a statement of more than this
+/// many parameters pays for with as many keys. The one-row changes of a steady stream bind far
+/// fewer and stay cached.
+pub(crate) const PREPARED_PARAMS_KEPT: usize = 64;
+
+/// Whether a statement binding `params` parameters stays prepared on its connection once it has run
+/// (see [`PREPARED_PARAMS_KEPT`]); otherwise it is closed right after its execution.
+pub(crate) fn keeps_prepared(params: usize) -> bool {
+    params <= PREPARED_PARAMS_KEPT
 }
 
 /// Runs a read of the sources. `fresh` (MariaDB): the statement is prepared for this execution
 /// only and closed after it. MariaDB returns a stale result for a re-executed prepared statement
 /// with `NOT IN (subquery)` once the subquery's result changes between empty and non-empty (it
-/// keeps answering as before; docs/server-setup.md). Without `fresh` the statement is cached.
+/// keeps answering as before; docs/server-setup.md). A statement of more parameters than
+/// [`PREPARED_PARAMS_KEPT`] is closed after it too, on every server, so a burst's large lookups
+/// do not stay prepared. Any other statement is cached. Cost: [`exec_rows`]'s, nothing more.
 pub async fn exec_source<T>(
     src: &mut Conn,
     sql: String,
@@ -1546,15 +2583,89 @@ pub async fn exec_source<T>(
 where
     T: FromRow + Send + 'static,
 {
-    if !fresh {
-        return Ok(src.exec(sql, params).await?);
+    exec_rows(src, sql, params, !fresh).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`. With `cache`, a statement [`keeps_prepared`]
+/// allows is run through the connection's statement cache; any other is prepared for this
+/// execution only and closed after it, failed or not.
+///
+/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
+/// per [`read_old`]): cached and at most 64 parameters, unchanged: the cached statement (a prepare
+/// round trip only on a cache miss) and one execute, its rows into the returned `Vec` as before.
+/// Otherwise one prepare (a round trip: a closed text is never cached), one execute and one
+/// COM_STMT_CLOSE the server does not answer (no round trip), plus the driver's O(1) cache removal
+/// (one hash of the text); nothing per row. The prepare caches the text first, so in a full cache
+/// it pushes out the least recently used statement, as any new text did before; the close frees
+/// that slot again, so large statements evict at most one cached statement per refill of the
+/// cache instead of one each.
+pub(crate) async fn exec_rows<C, T>(
+    conn: &mut C,
+    sql: String,
+    params: Vec<Value>,
+    cache: bool,
+) -> Result<Vec<T>>
+where
+    C: Queryable,
+    T: FromRow + Send + 'static,
+{
+    if cache && keeps_prepared(params.len()) {
+        return Ok(conn.exec(sql, params).await?);
     }
-    let stmt = src.prep(sql).await?;
-    let rows = src.exec(&stmt, params).await;
-    let closed = src.close(stmt).await;
+    let stmt = conn.prep(sql).await?;
+    let rows = conn.exec(&stmt, params).await;
+    let closed = conn.close(stmt).await;
     let rows = rows?;
     closed?;
     Ok(rows)
+}
+
+/// Runs a source statement and hands each row to `on_row` as it arrives. Unlike
+/// [`exec_source`], this does not collect the result set: the hop-answer cache uses it to keep
+/// only its bounded input chunk and the cache entries admitted by the byte pot.
+///
+/// With `fresh`, the prepared statement stays open until the stream is exhausted and is closed
+/// afterwards, preserving MariaDB's fresh-statement rule. A stream error is returned after the
+/// statement close; the connection's other bounded-read error handling remains unchanged.
+pub async fn exec_source_rows<F>(
+    src: &mut Conn,
+    sql: String,
+    params: Vec<Value>,
+    fresh: bool,
+    mut on_row: F,
+) -> Result<()>
+where
+    F: FnMut(Row),
+{
+    if !fresh {
+        let mut result = src.exec_iter(sql, params).await?;
+        while let Some(row) = result.next().await? {
+            on_row(row);
+        }
+        return Ok(());
+    }
+
+    let stmt = src.prep(sql).await?;
+    let mut result = match src.exec_iter(&stmt, params).await {
+        Ok(result) => result,
+        Err(e) => {
+            let closed = src.close(stmt).await;
+            closed?;
+            return Err(e.into());
+        }
+    };
+    let streamed = async {
+        while let Some(row) = result.next().await? {
+            on_row(row);
+        }
+        Ok::<(), mysql_async::Error>(())
+    }
+    .await;
+    drop(result);
+    let closed = src.close(stmt).await;
+    streamed?;
+    closed?;
+    Ok(())
 }
 
 /// Current source rows matching `filter` (any predicate over the view's FROM clause, with
@@ -1568,6 +2679,29 @@ pub async fn read_source_filtered(
     fresh: bool,
 ) -> Result<Vec<Vec<Value>>> {
     let sql = layout.source_sql(filter);
+    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    Metrics::add(&metrics.source_queries, 1);
+    Ok(rows
+        .into_iter()
+        .map(|r| layout.normalize_source(r.unwrap()))
+        .collect())
+}
+
+/// The plan-aware form of [`read_source_filtered`]. Ordinary plans delegate to the upstream
+/// template read unchanged; only a borrowed UNION branch needs its own SELECT renderer.
+async fn read_source_filtered_for_plan(
+    src: &mut Conn,
+    plan: &ViewPlan,
+    layout: &Layout,
+    filter: Option<&str>,
+    params: Vec<Value>,
+    metrics: &Metrics,
+    fresh: bool,
+) -> Result<Vec<Vec<Value>>> {
+    if plan.branch.is_none() {
+        return read_source_filtered(src, layout, filter, params, metrics, fresh).await;
+    }
+    let sql = layout.source_sql_for_plan(plan, filter);
     let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
     Metrics::add(&metrics.source_queries, 1);
     Ok(rows
@@ -1612,6 +2746,9 @@ pub(crate) enum UnitRead {
 /// `Mode::Global` (one unit, its read the whole statement) and a top-N is one too: neither
 /// reaches this guard as a sweep candidate.
 pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
+    if plan.branches.is_some() || plan.branch.is_some() {
+        bail!("UNION ALL plans use branch-scoped refreshes, not unit cursors")
+    }
     if !plan.is_incremental() {
         bail!(
             "view `{}`: the unit cursor reads an incremental plan's FROM clause",
@@ -1666,8 +2803,12 @@ fn unit_cols(plan: &ViewPlan, layout: &Layout) -> (Vec<Expr>, Vec<UnitRead>) {
         .map(|(e, p)| match follow::column(plan, &layout.hidden, *p) {
             // (The very expression `source_sql` reads, so the key of a TIMESTAMP unit is the key
             // a chunk read gives.)
-            Some(read) if layout.epoch.contains(p) => (follow::epoch(read), UnitRead::Epoch),
-            _ if layout.cols[*p].data_type == "json" => (follow::json_text(e), UnitRead::Json),
+            Some(read) if layout.epoch.contains(p) => {
+                (follow::epoch(plan.family, read), UnitRead::Epoch)
+            }
+            _ if layout.cols[*p].data_type == "json" => {
+                (follow::json_text(plan.family, e), UnitRead::Json)
+            }
             _ => (e.clone(), UnitRead::Raw),
         })
         .unzip()
@@ -1699,9 +2840,9 @@ fn target_unit_cols(layout: &Layout) -> (Vec<String>, Vec<UnitRead>) {
     (cols, read)
 }
 
-/// The data type of each unit column, in the unit order: what [`unit_datums`] normalizes a cursor's
-/// row by, the same names [`Layout::unit_kinds`] classifies. Both cursors read the same unit
-/// columns, so one list serves the source's expressions and the target's columns.
+/// The data type of each unit column, in the unit order: what [`unit_datums`] normalizes and
+/// compares a cursor's row by, the same names [`Layout::unit_kinds`] classifies. Both cursors read
+/// the same unit columns, so one list serves the source's expressions and the target's columns.
 fn unit_types(layout: &Layout) -> Vec<String> {
     layout
         .unit_pos
@@ -1720,15 +2861,17 @@ pub(crate) fn units_sql(plan: &ViewPlan, layout: &Layout) -> Result<(String, Vec
     Ok((sql, layout.reads.unit.clone()))
 }
 
-/// The statement of [`vanished`]: [`units_sql`] for the units of `chunk` alone, with its parameters.
-/// The caller has checked [`streamable`].
+/// The statement of [`vanished`]: [`units_sql`] for the units of `chunk` alone, with its parameters,
+/// in the plan's family (its key filter numbered from 1: the template has no parameter of its own).
+/// The caller has checked [`streamable`]. `Err`: a key the family has no certain way to match.
 pub(crate) fn chunk_units_sql(
     plan: &ViewPlan,
     layout: &Layout,
     chunk: &UnitChunk,
-) -> (String, Vec<Value>) {
-    let (filter, params) = chunk.filter_typed(&plan.unit_exprs, &layout.unit_kinds());
-    (layout.reads.chunk_units.with_keys(&filter), params)
+) -> std::result::Result<(String, Vec<Value>), crate::dialect::Unsupported> {
+    let kinds = layout.unit_kinds();
+    let (filter, params) = chunk.filter_in(plan.family, &plan.unit_exprs, &kinds, 1)?;
+    Ok((layout.reads.chunk_units.with_keys(&filter), params))
 }
 
 /// The unit key of one row of a units cursor ([`units_sql`], [`target_units_sql`], the existence
@@ -1737,7 +2880,8 @@ pub(crate) fn chunk_units_sql(
 /// unit on both sides. `types` are the unit columns' data types ([`unit_types`]): [`to_datums`]
 /// sees them through [`crate::dialect::mysql::normalize_row`], which a cursor's row goes through
 /// here too (a BIT comes back as the integer the row holds, a TIME as the text every server
-/// accepts as its parameter), and the epoch and JSON entries then read as they do there.
+/// accepts as its parameter), and the epoch, JSON and other entries then compare as they do
+/// there ([`compared`]: a DECIMAL by its value, a float zero as `0`).
 fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
     let mut row = vals;
     crate::dialect::mysql::normalize_row(
@@ -1750,15 +2894,16 @@ fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
         crate::dialect::mysql::epoch_to_utc,
     );
     read.iter()
+        .zip(types)
         .zip(row)
-        .map(|(r, v)| match r {
+        .map(|((r, t), v)| match r {
             // (The epoch is the UTC datetime `normalize_row` made of it, as in `to_datums`.)
             UnitRead::Epoch => Datum::from_value(v),
             UnitRead::Json => match v {
                 Value::Bytes(b) => Datum::Bytes(json_canonical(&b)),
                 v => Datum::from_value(v),
             },
-            UnitRead::Raw => Datum::from_value(v),
+            UnitRead::Raw => compared(t, v),
         })
         .collect()
 }
@@ -1999,19 +3144,13 @@ pub async fn vanished(
             MAX_PARAMS
         );
     }
-    let keys: Vec<Key> = match chunk {
-        UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
-        UnitChunk::Keys(k) => k.to_vec(),
-        // (A partial chunk constrains only some unit columns: it cannot say which *units* are
-        // there, which is the one question this read answers.)
-        UnitChunk::Partial(..) => {
-            bail!(
-                "view `{}`: the vanished-unit read needs a whole unit chunk, not a partial one",
-                plan.name
-            )
-        }
+    let Some(keys) = chunk.whole_keys() else {
+        bail!(
+            "view `{}`: the vanished-unit read needs a whole unit chunk, not a partial one",
+            plan.name
+        )
     };
-    let (sql, params) = chunk_units_sql(plan, layout, chunk);
+    let (sql, params) = chunk_units_sql(plan, layout, chunk)?;
     let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
     Metrics::add(&metrics.source_queries, 1);
     let types = unit_types(layout);
@@ -2032,15 +3171,84 @@ pub async fn vanished(
 }
 
 /// The datums a row is compared and grouped by in [`diff`]: JSON values (MySQL/Percona `json`
-/// columns) as [`json_canonical`] text, everything else as read.
+/// columns) as [`json_canonical`] text, everything else as [`compared`] reads it.
 fn to_datums(layout: &Layout, r: &[Value]) -> Vec<Datum> {
     r.iter()
         .zip(&layout.cols)
         .map(|(v, c)| match v {
             Value::Bytes(b) if c.data_type == "json" => Datum::Bytes(json_canonical(b)),
-            v => Datum::from_value(v.clone()),
+            v => compared(&c.data_type, v.clone()),
         })
         .collect()
+}
+
+/// A value of a column of type `data_type` as the diff compares it: as the server does in the
+/// exact match of a keyless delete ([`exact_conj`]'s `<=>`), which runs after the chunk's new rows
+/// are in, so a value the diff tells apart from an old one must not be the old one to the server
+/// (and its rows go with it, #399's order). Both sides of a diff come through here, the rows the
+/// source sends and those a target reads back, on either family.
+///
+/// * A DECIMAL by its value ([`decimal_value`]): the server sends a DECIMAL expression's value in
+///   the text of the operand it took, not at the expression's scale — `IF(c IS NULL, 0, c)` and
+///   `CASE WHEN c IS NULL THEN 0 ELSE c END` send `0` for a `DECIMAL(20,6)` the column holds as
+///   `0.000000` (`IFNULL` and `COALESCE` send `0.000000`; measured on mysql 8.4.13). The value
+///   never has more fraction digits than its type's scale (the server sizes the type to its
+///   operands), so two texts of one value are the one value the column holds.
+/// * A FLOAT or DOUBLE zero as `0`: the server holds `-0` and `0` apart but deems them equal
+///   (`-0 <=> 0`), so a row whose zero only changed its sign is unchanged (the sign flip alone is
+///   not written: the value is equal).
+///
+/// Everything else as [`Datum::from_value`] reads it. Cost: one match per value. For a DECIMAL
+/// text of B bytes, at most four linear scans over it (the point, the digit check, the leading
+/// and the trailing zeros): O(B). One allocation and copy of at most B bytes, only when the text
+/// is not already its value's text. B is bounded by the column type: MySQL `DECIMAL(65,30)` has at
+/// most 67 bytes; PostgreSQL `numeric(p,s)` at most p + 2; unconstrained `numeric` at most 147,457
+/// (PostgreSQL's 131,072 digits before the point and 16,383 after, plus sign and point).
+fn compared(data_type: &str, v: Value) -> Datum {
+    match (data_type, v) {
+        ("decimal", Value::Bytes(b)) => Datum::Bytes(decimal_value(&b).unwrap_or(b)),
+        (_, v) => match Datum::from_value(v) {
+            Datum::Float(b) if f64::from_bits(b) == 0.0 => Datum::Float(0f64.to_bits()),
+            d => d,
+        },
+    }
+}
+
+/// The text of a DECIMAL's value: no trailing zero in the fraction, no fraction left empty, no
+/// leading zero but the one before the point, no sign on a zero (`0.000000`, `0` and `-0.00` are
+/// `0`; `2.500000` is `2.5`; `-0.50` is `-0.5`). `None`: the text is that already, or is not a plain
+/// decimal text (kept as it is). The same notation on both families (PostgreSQL prints `numeric`
+/// as MySQL prints DECIMAL).
+fn decimal_value(text: &[u8]) -> Option<Vec<u8>> {
+    let (neg, body) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, text),
+    };
+    let (int, frac) = match body.iter().position(|&b| b == b'.') {
+        Some(i) => (&body[..i], &body[i + 1..]),
+        None => (body, &body[body.len()..]),
+    };
+    if int.is_empty() || !int.iter().chain(frac).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let int = &int[int.iter().position(|&b| b != b'0').unwrap_or(int.len() - 1)..];
+    let frac = &frac[..frac.iter().rposition(|&b| b != b'0').map_or(0, |i| i + 1)];
+    let sign = neg && !(int == b"0" && frac.is_empty());
+    let point = !frac.is_empty();
+    // The value's text only drops characters of the text, so one of the same length is the text.
+    if usize::from(sign) + int.len() + usize::from(point) + frac.len() == text.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    if sign {
+        out.push(b'-');
+    }
+    out.extend_from_slice(int);
+    if point {
+        out.push(b'.');
+        out.extend_from_slice(frac);
+    }
+    Some(out)
 }
 
 /// Rows of one or more units, grouped by unit key: `(datums, original values)` per row.
@@ -2154,8 +3362,6 @@ pub struct Diff {
     /// [`insert_new_rows`]) and upserts on PostgreSQL, whose conflict target is the row key alone
     /// and whose keys compare by their bytes. Empty for every other table.
     pub inserts_new: Vec<Vec<Value>>,
-    /// Rows compared (old + new), for statistics.
-    pub compared: usize,
     /// With a declared UNIQUE only (#650, see [`order`]): the changed rows of the first group that
     /// keep a unique value, each moved in place by one UPDATE, after its inserts and before its
     /// vanished keys (keyless: its surplus old copies).
@@ -2282,14 +3488,14 @@ pub struct Surplus {
     /// Old copies beyond the new ones: the rows of this value that go.
     pub copies: u64,
     /// Copies of this value the new state keeps. `0` says no new row carries it, so the delete
-    /// may take every copy and one statement can cover a whole unit's values (see
-    /// [`row_deletes`]).
+    /// takes every copy and one statement can cover a whole unit's values, capped at their copies
+    /// together (see [`row_deletes`]).
     pub keeps: u64,
 }
 
 /// One statement of the keyless surplus delete (see [`row_deletes`]): the unit's whole values
 /// (empty for a global aggregate, whose one unit is the whole table), the row values it deletes,
-/// and the cap when one is needed.
+/// and the cap: the copies they lose, the most rows the statement may remove.
 pub(crate) struct RowDelete<'a> {
     pub(crate) unit: Key,
     pub(crate) rows: Vec<&'a Surplus>,
@@ -2300,8 +3506,13 @@ pub(crate) struct RowDelete<'a> {
 /// `crate::target::postgres::PgConn::write_tx`), one [`RowDelete`] per statement:
 ///
 /// * the values no new row carries (`keeps == 0`) share one statement per unit: every copy of
-///   such a value is surplus, so no cap is needed and the unit's whole surplus is one DELETE,
-///   bounded by the parameter budget the way [`delete_vanished_keys`] bounds its own;
+///   such a value is surplus, so the unit's whole surplus is one DELETE, bounded by the parameter
+///   budget the way [`delete_vanished_keys`] bounds its own, and capped at the copies its values
+///   have — exactly the rows it is meant to reach. The cap changes nothing while the diff compares
+///   as the server does ([`exact_conj`]); it is the bound that keeps a value the two ever see
+///   apart from taking the chunk's own new rows with the old ones: a statement never removes
+///   more rows than the surplus it deletes (the rows of a unit could be lost that way, #399's
+///   order puts the new copies in first);
 /// * a value the new state keeps copies of stands alone, capped at its copies: the statement has
 ///   to leave `keeps` copies in the table, and one cap cannot say that per value.
 ///
@@ -2355,7 +3566,7 @@ pub(crate) fn row_deletes<'a>(
                     .map(|piece| RowDelete {
                         unit: unit.clone(),
                         rows: piece.iter().collect(),
-                        limit: None,
+                        limit: Some(piece.iter().map(|s| s.copies).sum()),
                     }),
             );
             i = stop;
@@ -2366,6 +3577,12 @@ pub(crate) fn row_deletes<'a>(
 }
 
 /// Current MV rows of the units in `chunk` (all rows when `None`).
+///
+/// Cost per call (once per flush chunk; `chunk` holds at most `query_chunk` units, `None` is the
+/// whole-view refresh): one statement through [`exec_rows`] (its cost there; the close only when
+/// the unit filter binds more than 64 parameters), then the walk as before: [`Layout::normalize`]
+/// of each row read, O(columns), collected into the returned `Vec`, as many rows as the chunk's
+/// units hold; nothing added per row.
 pub async fn read_old(
     conn: &mut Conn,
     schema: &str,
@@ -2380,17 +3597,14 @@ pub async fn read_old(
         Some(c) => crate::target::unit_filter(kind, c, &unit_cols, &layout.unit_kinds()),
         None => ("TRUE".to_string(), Vec::new()),
     };
-    let old: Vec<Row> = conn
-        .exec(
-            format!(
-                "SELECT {} FROM {}.{} WHERE {filter}",
-                layout.read_list(),
-                q(schema),
-                q(table)
-            ),
-            params,
-        )
-        .await?;
+    let sql = format!(
+        "SELECT {} FROM {}.{} WHERE {filter}",
+        layout.read_list(),
+        q(schema),
+        q(table)
+    );
+    // A chunk's read stays prepared only while it is small (see [`PREPARED_PARAMS_KEPT`]).
+    let old: Vec<Row> = exec_rows(conn, sql, params, true).await?;
     Metrics::add(&metrics.mv_queries, 1);
     Ok(old
         .into_iter()
@@ -2414,8 +3628,60 @@ fn same_rows(a: &[&Row2], b: &[&Row2]) -> bool {
 
 /// Compares old MV rows with the prepared new rows per unit, and within a changed unit per row
 /// key when the layout has one (pure CPU work).
+///
+/// Cost (guard R3; file:line references are to 043f9634): `diff` itself does 0 queries and runs
+/// once per apply/diff chunk invocation, never per binlog event (`src/mv.rs:3271-3273`). Let R =
+/// old + new rows of the chunk, m = the diff's row-level ops (`ops.len()` when `order::plan` runs),
+/// U = the target's declared UNIQUE sets, E = the edges `order::plan` builds, and B = bytes of
+/// values read by an operation; B_row is the combined bytes of the values inspected in two compared
+/// rows and B_key that of a compared/hashed key. `Datum::Bytes(Vec<u8>)` ordering/hash
+/// (`src/datum.rs:18-28`) and collate's text walk (`src/mv/collate.rs:46-65,197-225`) make the
+/// value walk of one row comparison O(B_row), not O(W) columns, and one key hash O(B_key).
+/// ENUM/SET label lookup can additionally scan the column's `column_type` string
+/// (`src/mv/collate.rs:325-373`), so that schema-dependent cost is separate.
+///
+/// Grouping old rows at `src/mv.rs:2049-2054,2424-2429`, the unit lookups at
+/// `src/mv.rs:2442-2448`, and new rows in `prepare` at `src/mv.rs:2079-2091` perform O(R) expected
+/// HashMap operations, with key construction/hash costing O(B_key) (O(B_row) for a whole-row key).
+/// The keyless counts/left maps and keyed `by_key` maps (`src/mv.rs:2461-2466,2500-2506,2565-2572`)
+/// add O(R) expected inserts/lookups, with whole-row hashes O(B_row) or row-key hashes O(B_key).
+/// `same_rows` (`src/mv.rs:2402-2410`) sorts two
+/// vectors in O(k log k) comparisons for a unit with k rows, plus O(k) equality comparisons; the
+/// unit and row-key calls at `src/mv.rs:2449,2587,2633` sum to O(R log R) comparisons, each
+/// O(B_row). The other diff/result sorts at `src/mv.rs:2475-2476,2540-2554` are O(R log R)
+/// comparisons, or O(m log m) for planned op/result vectors, with the same byte-aware cost.
+/// One keyless planned Delete does `o.iter().filter(...).take(1)` per surplus value
+/// (`src/mv.rs:2486`), so that nested scan can cost O(R*m) row comparisons (O(R^2) since m=O(R)).
+///
+/// `order::plan` (`src/mv/order.rs:132-227`) has O(m) passes over ops in `pair_moves`
+/// (`src/mv/order.rs:265-330`), `locked_units` (`src/mv/order.rs:144-148`), the `by_unit`/`after`
+/// pass (`src/mv/order.rs:151-169`), and `emit` (`src/mv/order.rs:545-553`). `pair_moves` and
+/// `frees_before_takes` also iterate the U sets (`src/mv/order.rs:282-297,343-388`), hence O(U*m)
+/// op iterations; the latter also visits old-row values, at most R per set. HashMap inserts and
+/// lookups are expected O(1) each: an ordinary pass has O(m) expected map work for the by-unit/left
+/// maps, and the per-set maps together have O(U*(m+R)) entries/operations (including old-row
+/// values) (`src/mv/order.rs:279-285,304-315,344-378`), with each key hash O(B_key). The `.find`
+/// over a takers vector (`src/mv/order.rs:290-297`) can scan O(U*m^2) entries in the worst case.
+/// Keyless pair sorts (`src/mv/order.rs:317-318`) and emit's per-group key/row/move/delete sorts
+/// (`src/mv/order.rs:557-597`) take O(m log m) comparisons in total, each O(B_row) or O(B_key).
+///
+/// `after` edges and the two per-unit barriers add O(m) edges (`src/mv/order.rs:154-192`).
+/// `frees_before_takes` expands a free list only for a singleton taker
+/// (`src/mv/order.rs:376-387`), so its edges are bounded by the per-set free-entry count; with at
+/// most R old-row references, E is O(m + U*(m+R)) (the R term is needed because an op can carry
+/// multiple old rows). `levels` (`src/mv/order.rs:393-413`) is a topological traversal in
+/// O(n+E)=O(m+E) node/edge operations per call, n=O(m), called once and again after cycle removal;
+/// its `step` callback can add O(E) byte-aware comparisons. `emit` (`src/mv/order.rs:543-621`)
+/// allocates O(m) group/output vectors and does the sorts above. Cycle-only `describe`
+/// (`src/mv/order.rs:418-539`) adds an O(E) edge pass, an O(m) op scan/min, an O(c log c) row sort
+/// for c<=m, O(m*U) name-list checks, and byte-proportional error formatting.
+///
+/// Allocation counts (entries, not cloned byte payloads): diff's individual vectors/maps are O(R);
+/// plan's per-pass vectors/maps are O(m), while the combined per-set maps (including `takers`) are
+/// O(U*(m+R)) and edge/adjacency/cycle-map storage is O(E). Cloned keys/rows also allocate their
+/// byte payloads. All these passes, sorts, maps, edges, and levels/emit are pre-existing on main;
+/// this change is comment-only.
 pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
-    let compared = old.len() + new.rows;
     let old = group(
         layout,
         old.into_iter()
@@ -2425,7 +3691,6 @@ pub fn diff(layout: &Layout, old: Vec<Vec<Value>>, new: &Prepared) -> Diff {
     let row_key = layout.row_key();
     let mut d = Diff {
         by_unit: row_key.is_none(),
-        compared,
         ..Default::default()
     };
     let none: Vec<Row2> = Vec::new();
@@ -3251,7 +4516,7 @@ async fn flush_parked_mysql(
 /// Brings `table` in line with the already-converted new rows of a chunk, for the units in
 /// `chunk` (all rows when `None`), writing only units whose rows differ. `new` comes from
 /// [`prepare`] and is immutable ([`diff`] only reads it), so one chunk prepares once and every
-/// target of the chunk shares it (see [`apply`] for rows that are not converted yet).
+/// target of the chunk shares it.
 #[allow(clippy::too_many_arguments)] // apply_prepared: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub async fn apply_prepared(
     conn: &mut Conn,
@@ -3280,25 +4545,6 @@ pub async fn apply_prepared(
     .await
 }
 
-/// [`apply_prepared`] for new rows that still need converting: one copy of `new_rows` for
-/// [`prepare`]. A caller with several targets of the same chunk prepares once and calls
-/// [`apply_prepared`] per target instead.
-#[allow(clippy::too_many_arguments)] // apply: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
-pub async fn apply(
-    conn: &mut Conn,
-    schema: &str,
-    table: &str,
-    layout: &Layout,
-    chunk: Option<&UnitChunk>,
-    new_rows: &[Vec<Value>],
-    w: &WriteOpts,
-    metrics: &Metrics,
-    gate: Gate<'_>,
-) -> Result<Applied> {
-    let new = prepare(layout, new_rows.to_vec());
-    apply_prepared(conn, schema, table, layout, chunk, &new, w, metrics, gate).await
-}
-
 /// [`apply_prepared`] on a target connection of either family (the unsupervised refresh, M-02):
 /// the MySQL arm is [`apply_prepared`] itself; the PostgreSQL arm is the same read-diff-write on
 /// the target's own connection - [`crate::target::postgres::PgConn::read_old`], [`diff`],
@@ -3311,12 +4557,15 @@ pub async fn apply_prepared_on(
     schema: &str,
     table: &str,
     layout: &Layout,
+    plan: &ViewPlan,
     chunk: Option<&UnitChunk>,
     new: &Prepared,
     w: &WriteOpts,
     metrics: &Metrics,
     gate: Gate<'_>,
 ) -> Result<Applied> {
+    let scoped = UnitChunk::scoped(plan, chunk.cloned());
+    let chunk = scoped.as_ref();
     match conn {
         crate::target::Conn::Mysql(c) => {
             apply_prepared(c, schema, table, layout, chunk, new, w, metrics, gate).await
@@ -3402,6 +4651,7 @@ mod tests {
             declared_unique: Vec::new(),
             unique_proof: Default::default(),
             decl_pk: None,
+            union: None,
         }
     }
 
@@ -3442,10 +4692,84 @@ mod tests {
         plan(&parse_definition(sql).unwrap(), "db", &tables).unwrap()
     }
 
+    /// [`ev_plan`] on the PostgreSQL profile (E3a): the plan a PostgreSQL source makes.
+    fn ev_plan_pg(sql: &str) -> ViewPlan {
+        let t = TableInfo {
+            schema: "db".into(),
+            name: "ev".into(),
+            columns: vec![
+                Column::simple("id", "int"),
+                Column::simple("g", "int"),
+                Column::new("ts", "timestamp", "timestamp", None, None, None, false),
+            ],
+            pk: vec![0],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        };
+        let tables: HashMap<_, _> = [(("db".to_string(), "ev".to_string()), Arc::new(t))]
+            .into_iter()
+            .collect();
+        let def =
+            crate::analyze::parse_definition_in(crate::dialect::Family::Postgres, sql).unwrap();
+        plan(&def, "db", &tables).unwrap()
+    }
+
+    /// E3a: a PostgreSQL plan's layout reads no epoch (its `timestamptz` is exact text in a UTC
+    /// session), and its build read is the plan's own whole-rows statement, cast to text by
+    /// position under the layout's names — no epoch, no requote, nothing MySQL's.
+    #[test]
+    fn a_postgres_layout_reads_no_epoch_and_its_build_read_wraps_the_plan() {
+        let p = ev_plan_pg("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) FROM ev GROUP BY g");
+        let cols = vec![
+            col("g", "int", "int", None),
+            col("mx", "timestamp", "timestamp", None),
+            col("count", "bigint", "bigint", None),
+        ];
+        let l = layout_from(&p, cols).unwrap();
+        assert!(l.epoch.is_empty(), "no epoch on a PostgreSQL plan");
+        let rows = l.source_sql(None);
+        assert!(!rows.contains("EXTRACT") && !rows.contains('`'), "{rows}");
+        let read = crate::pgsrc::build::build_read_sql(&l, &p).unwrap();
+        assert_eq!(
+            read,
+            format!(
+                "SELECT _lv_read.c1::text AS \"g\", _lv_read.c2::text AS \"mx\", \
+                 _lv_read.c3::text AS \"count\" FROM ({rows}) AS _lv_read(c1, c2, c3)"
+            )
+        );
+        // A plan of the other family is not this source's to read.
+        let my = ev_plan("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM ev GROUP BY g");
+        let lm = layout_from(
+            &my,
+            vec![
+                col("g", "int", "int", None),
+                col("n", "bigint", "bigint", None),
+            ],
+        )
+        .unwrap();
+        let e = crate::pgsrc::build::build_read_sql(&lm, &my).unwrap_err();
+        assert!(e.to_string().contains("planned as Mysql SQL"), "{e:#}");
+    }
+
+    /// E3a: a fill over a PostgreSQL build read never asks its cursor for zero rows — the count is
+    /// the rows of one insert batch, which is at least one whatever the batch setting says.
+    #[test]
+    fn a_postgres_fill_never_asks_for_zero_rows() {
+        let l = layout(vec![col("id", "int", "int", None)], 1, vec![0], true);
+        for batch in [0, 1, 5000] {
+            let per = rows_per_insert(&l, batch);
+            assert!(per >= 1, "batch {batch}: {per}");
+            crate::pgsrc::build::ChunkRows::new(per).expect("a chunk");
+        }
+        assert!(crate::pgsrc::build::ChunkRows::new(0).is_err());
+    }
+
     /// `l` with the reads of `p`.
     fn finished(l: &Layout, p: &ViewPlan) -> Layout {
         let mut l = l.clone();
-        l.finish(p);
+        l.finish(p).unwrap();
         l
     }
 
@@ -3462,7 +4786,7 @@ mod tests {
         ];
         let mut l = layout(cols, 3, vec![0], true);
         l.epoch = epoch_cols(&p, &l.cols, &[]);
-        l.finish(&p);
+        l.finish(&p).unwrap();
         assert_eq!(l.epoch, vec![1]);
         let plain = p.select_sql(&[], Some("(g) IN (1)"));
         let sql = l.source_sql(Some("(g) IN (1)"));
@@ -3548,7 +4872,7 @@ mod tests {
         ];
         let mut l = layout(cols, 3, vec![0], true);
         l.epoch = epoch_cols(&p, &l.cols, &[]);
-        l.finish(&p);
+        l.finish(&p).unwrap();
         assert!(!l.epoch.is_empty(), "the fixture carries epochs");
         assert_eq!(
             l.source_sql_family(crate::dialect::Family::Mysql, &p, Some("(g) IN (1)"))
@@ -5339,9 +6663,73 @@ mod tests {
         assert!(other.downcast_ref::<LockConflict>().is_none());
     }
 
+    /// The diff compares a value as the server's `<=>` does (see [`compared`]): the `0` MySQL sends
+    /// for `IF(c IS NULL, 0, c)` and the `0.000000` its `DECIMAL(20,6)` column holds are one value
+    /// (measured on mysql 8.4.13, 2026-12-31: `SELECT IF(c IS NULL, 0, c), IFNULL(c, 0)` gives `0 |
+    /// 0.000000`), as are `-0` and `0` of a DOUBLE (`-0 <=> 0` holds); values that differ stay apart,
+    /// and only a DECIMAL column's text is read as a number.
+    #[test]
+    fn the_diff_compares_values_as_the_server_does() {
+        let text = |t: &str| Value::Bytes(t.as_bytes().to_vec());
+        let dec = |t: &str| compared("decimal", text(t));
+        for (a, b) in [
+            ("0", "0.000000"),
+            ("0.0", "0.00"),
+            ("-0", "0.00"),
+            ("-0.000", "0"),
+            ("2.5", "2.500000"),
+            ("-0.50", "-0.5"),
+            ("12", "12.00"),
+            ("0012.10", "12.1"),
+        ] {
+            assert_eq!(dec(a), dec(b), "{a} and {b} are one DECIMAL value");
+        }
+        for (a, b) in [
+            ("0", "0.01"),
+            ("2.5", "25"),
+            ("-1", "1"),
+            ("10", "1"),
+            ("1.05", "1.5"),
+        ] {
+            assert_ne!(dec(a), dec(b), "{a} and {b} differ");
+        }
+        assert_eq!(dec("0.000000"), Datum::Bytes(b"0".to_vec()));
+        assert_eq!(dec("-0.50"), Datum::Bytes(b"-0.5".to_vec()));
+        assert_eq!(
+            decimal_value(b"2.5"),
+            None,
+            "already the value's text: nothing allocated"
+        );
+        for kept in ["1e5", "", "-", ".5", "abc"] {
+            assert_eq!(
+                dec(kept),
+                Datum::Bytes(kept.as_bytes().to_vec()),
+                "{kept:?} kept as it is"
+            );
+        }
+        assert_ne!(
+            compared("varchar", text("0")),
+            compared("varchar", text("0.00")),
+            "text is compared as its bytes"
+        );
+        assert_eq!(
+            compared("double", Value::Double(-0.0)),
+            compared("double", Value::Double(0.0))
+        );
+        assert_eq!(
+            compared("float", Value::Float(-0.0)),
+            compared("float", Value::Float(0.0))
+        );
+        assert_ne!(
+            compared("double", Value::Double(-1.5)),
+            compared("double", Value::Double(1.5))
+        );
+    }
+
     /// The plan of the keyless surplus deletes (#399): the values no new row carries share one
-    /// statement per unit (every copy of them is surplus, so no cap is needed), while a value the
-    /// new state keeps copies of needs its own statement, capped at its copies. One unit's rows
+    /// statement per unit, capped at their copies together (every copy of them is surplus, and no
+    /// statement may remove more), while a value the new state keeps copies of needs its own
+    /// statement, capped at its copies. One unit's rows
     /// are one statement's locks, so the statements of two units keep the unit order of #331, and
     /// the batch budget splits a unit's values without ever crossing to the next unit.
     #[test]
@@ -5385,7 +6773,11 @@ mod tests {
         );
         assert_eq!(plan[0].unit, Key::from([Datum::Int(1)]));
         assert_eq!(plan[0].rows.len(), 3);
-        assert_eq!(plan[0].limit, None, "no new row carries these values");
+        assert_eq!(
+            plan[0].limit,
+            Some(3),
+            "no new row carries these values: capped at their copies together"
+        );
         assert_eq!(plan[1].rows.len(), 1);
         assert_eq!(
             plan[1].limit,
@@ -5394,7 +6786,7 @@ mod tests {
         );
         assert_eq!(plan[2].unit, Key::from([Datum::Int(2)]));
         assert_eq!(plan[2].rows.len(), 1);
-        assert_eq!(plan[2].limit, None);
+        assert_eq!(plan[2].limit, Some(1));
         // The budget splits a big unit into several statements, never across units.
         let many: Vec<Surplus> = (0..200).map(|i| s(1 + i / 100, i, 1, 0)).collect();
         let tight = WriteOpts {
@@ -5404,6 +6796,10 @@ mod tests {
         let plan = row_deletes(&l, &tight, &many);
         assert!(plan.len() > 2, "a 64-byte statement budget splits it");
         assert_eq!(plan.iter().map(|st| st.rows.len()).sum::<usize>(), 200);
+        assert!(
+            plan.iter().all(|st| st.limit == Some(st.rows.len() as u64)),
+            "each piece is capped at its own copies"
+        );
         assert!(
             plan.windows(2).all(|p| p[0].unit <= p[1].unit),
             "the statements go in the unit order"
@@ -5947,7 +7343,7 @@ mod tests {
         let cols = &p.unit_exprs;
         let build = |c: &UnitChunk| {
             let (f, _) = c.filter_typed(&p.unit_exprs, &l.unit_kinds());
-            let (sql, ps) = chunk_units_sql(&p, &l, c);
+            let (sql, ps) = chunk_units_sql(&p, &l, c).unwrap();
             (sql, f, ps)
         };
         // The integer fast path: literals, no parameters, and one bounded index lookup per unit.

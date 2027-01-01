@@ -22,10 +22,11 @@
 //! renamed that column, and FLUSHED is the honest bar anyway: only flushed WAL survives a promote).
 //!
 //! Two facts about PG17 measured on this pair shaped this file, and each has a method for it: a
-//! freshly created idle failover slot is NOT synchronizable until it has decoded a newer snapshot record
-//! on the primary ([`advance_until_synchronized`](Self::advance_until_synchronized)), and a promoted
-//! node keeps naming the vanished standby in `synchronized_standby_slots`, which makes logical
-//! decoding wait for a confirmation that can never arrive until the entry is cleared
+//! freshly created idle failover slot can be refused until it has decoded a newer snapshot record
+//! on the primary ([`advance_until_synchronized`](Self::advance_until_synchronized)); synchronization
+//! remains asynchronous, so a slot need not be consumed before its copy becomes persistent. A
+//! promoted node also keeps naming the vanished standby in `synchronized_standby_slots`, which makes
+//! logical decoding wait for a confirmation that can never arrive until the entry is cleared
 //! ([`clear_synchronized_standby_slots`](Self::clear_synchronized_standby_slots)).
 
 use std::cell::Cell;
@@ -169,7 +170,7 @@ impl HaPair {
     /// for this purpose (it takes the rows that push the slot forward).
     ///
     /// This is the step the intuitive recipe gets wrong. Waiting for the copy right after creating the
-    /// slot hangs forever, because a fresh idle failover slot is REFUSED on every worker cycle —
+    /// slot can hang, because a fresh idle failover slot can be REFUSED on every worker cycle —
     /// measured on this pair, repeated every ~30 s:
     /// `LOG: could not synchronize replication slot "..."` / `DETAIL: Synchronization could lead to
     /// data loss, because the remote slot needs WAL at LSN 0/3000060 and catalog xmin 740, but the
@@ -375,41 +376,60 @@ impl HaPair {
     /// the value's `pg_settings.source`, so the caller can pin THAT too: `configuration file` is what
     /// makes the restart-free fix possible.
     pub async fn clear_synchronized_standby_slots(&self) -> Result<String> {
-        let c = self.standby().await?;
-        let source: String = c
-            .query_one(
-                "SELECT source FROM pg_settings WHERE name = 'synchronized_standby_slots'",
-                &[],
-            )
-            .await
-            .context("read where synchronized_standby_slots came from")?
-            .get(0);
-        c.execute("ALTER SYSTEM SET synchronized_standby_slots = ''", &[])
-            .await
-            .context("clear the promoted node's synchronized_standby_slots")?;
-        c.query_one("SELECT pg_reload_conf()", &[])
-            .await
-            .context("reload the promoted node's configuration")?;
-        drop(c);
-        let probe = self.standby().await?;
-        wait_until(
-            "the promoted node to apply the cleared synchronized_standby_slots",
-            WAIT,
-            || async {
-                let setting: String = probe
-                    .query_one(
-                        "SELECT setting FROM pg_settings \
-                         WHERE name = 'synchronized_standby_slots'",
-                        &[],
-                    )
-                    .await?
-                    .get(0);
-                Ok(setting.is_empty())
-            },
-        )
-        .await?;
-        Ok(source)
+        clear_guard(&self.standby_dsn, "the promoted node").await
     }
+
+    /// The same entry on the OLD primary, which a switchover leaves alive and writing. After the
+    /// promote the standby it names streams from nobody, so its physical slot there never confirms
+    /// again, and a walsender decoding a failover slot on the old primary waits for it forever. A
+    /// test that needs the old primary to hand out changes past the fork clears it the same way.
+    pub async fn clear_old_primary_synchronized_standby_slots(&self) -> Result<String> {
+        clear_guard(&self.primary_dsn, "the old primary").await
+    }
+}
+
+/// `ALTER SYSTEM SET synchronized_standby_slots = ''` + `pg_reload_conf()` on the node `dsn`
+/// reaches, then a bounded wait until the node applies it. Returns where the value came from
+/// (`pg_settings.source`): only `configuration file` can be cleared without a restart.
+async fn clear_guard(dsn: &str, node: &str) -> Result<String> {
+    let c = pg::connect(dsn)
+        .await
+        .with_context(|| format!("connect to {node}"))?;
+    let source: String = c
+        .query_one(
+            "SELECT source FROM pg_settings WHERE name = 'synchronized_standby_slots'",
+            &[],
+        )
+        .await
+        .context("read where synchronized_standby_slots came from")?
+        .get(0);
+    c.execute("ALTER SYSTEM SET synchronized_standby_slots = ''", &[])
+        .await
+        .with_context(|| format!("clear {node}'s synchronized_standby_slots"))?;
+    c.query_one("SELECT pg_reload_conf()", &[])
+        .await
+        .with_context(|| format!("reload {node}'s configuration"))?;
+    drop(c);
+    let probe = pg::connect(dsn)
+        .await
+        .with_context(|| format!("connect to {node}"))?;
+    wait_until(
+        &format!("{node} to apply the cleared synchronized_standby_slots"),
+        WAIT,
+        || async {
+            let setting: String = probe
+                .query_one(
+                    "SELECT setting FROM pg_settings \
+                     WHERE name = 'synchronized_standby_slots'",
+                    &[],
+                )
+                .await?
+                .get(0);
+            Ok(setting.is_empty())
+        },
+    )
+    .await?;
+    Ok(source)
 }
 
 /// One round of [`HaPair::advance_until_synchronized`]: `transactions` new committed transactions and

@@ -1,18 +1,47 @@
-//! Statements as text: the one place that prints a tree for a server, and the finished templates a
-//! flush fills.
+//! Statements as text: the one place that prints a tree for a server ([`print`]), and the finished
+//! templates a flush fills.
 //!
 //! A tree holds a node where a flush puts something of its own: [`keys_place`], [`rows`].
-//! [`Statement::template`] prints the tree once, when the view is planned, and cuts the text at
-//! those nodes; [`Template::fill`] only puts strings together.
+//! [`Statement::template`] prints the tree once, when the view is planned, in the statement's
+//! family, and cuts the text at those nodes; [`Template::fill`] only puts strings together and, for
+//! a family that numbers its parameters (PostgreSQL's `$n`), counts them in the order they stand.
 
 use sqlparser::ast::{
     Expr, GroupByExpr, Ident, Query, Select, SelectFlavor, SelectItem, SetExpr, SetOperator,
-    SetQuantifier, TableAlias, TableFactor, TableWithJoins, Value,
+    SetQuantifier, TableAlias, TableFactor, TableWithJoins, Value, VisitMut,
 };
+
+use super::param::Param;
+use super::rewrite::Unsupported;
+use super::Family;
+
+/// `node`, a tree of `family`'s SQL, as the text its server reads: the ONE printer of a statement
+/// (clean AST rule 5), called when a view is planned or a build starts, never in a flush.
+///
+/// The MySQL family's text is the tree's `Display`, byte for byte. A PostgreSQL tree is printed the
+/// same way once [`super::rewrite::spell_in`] has quoted the names the planner minted (a name the
+/// planner makes is a quoted name, its quote the family's) and refused, by name, a form the planner
+/// mints only for the MySQL family. Cost: one clone and one walk of the tree per printed
+/// statement, at planning.
+pub(crate) fn print<N>(family: Family, node: &N) -> Result<String, Unsupported>
+where
+    N: VisitMut + Clone + std::fmt::Display,
+{
+    match family {
+        Family::Mysql => Ok(node.to_string()),
+        Family::Postgres => Ok(super::rewrite::spell_in(node.clone(), family)?.to_string()),
+    }
+}
 
 /// Stands before and after a place's name in the printed tree. A private-use character: text of
 /// the view's own is taken for a place only if it spells a whole name between two of them.
 const MARK: char = '\u{E000}';
+
+/// Whether `text` (a name or a parameter of a tree) holds a place of a template rather than a name
+/// of the statement: [`super::rewrite`] leaves such a node as it is.
+pub(crate) fn holds_place(text: &str) -> bool {
+    text.contains(MARK)
+}
 
 /// What a flush puts into a statement.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,6 +89,15 @@ pub(crate) fn keys_place() -> Expr {
 /// Where the number of a branch goes, also inside a name.
 pub(crate) fn nth_place() -> Expr {
     Place::Nth.node()
+}
+
+/// What stands in one column of a row of changed rows ([`rows`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Cell {
+    /// A value bound for the column, as the column's parameter takes it.
+    Param(Param),
+    /// A literal: a constant row, no value bound.
+    Literal(&'static str),
 }
 
 /// The changed rows `at` as a derived table: one row of parameters under the names `cols`, and the
@@ -142,25 +180,28 @@ pub(crate) fn query(body: SetExpr) -> Query {
     }
 }
 
-/// A statement's tree and, beside it, the operator's own text of the select items the server names
-/// a column after (`None`: the item's tree says it all).
+/// A statement's tree, the family whose SQL it is, and, beside it, the operator's own text of the
+/// select items the server names a column after (`None`: the item's tree says it all). That text
+/// is the definition's, so it is the plan's family's: a plan never carries another family's.
 #[derive(Debug, Clone)]
 pub(crate) struct Statement {
+    pub(crate) family: Family,
     pub(crate) query: Query,
     pub(crate) written: Vec<Option<String>>,
 }
 
 impl Statement {
-    pub(crate) fn new(select: Select) -> Statement {
+    pub(crate) fn new(family: Family, select: Select) -> Statement {
         Statement {
+            family,
             query: query(SetExpr::Select(Box::new(select))),
             written: Vec::new(),
         }
     }
 
-    /// The finished text. `params[at][c]` is how the parameter of column `c` of the rows `at` is
-    /// written.
-    pub(crate) fn template(&self, params: &[Vec<String>]) -> Template {
+    /// The finished text in the statement's family. `params[at][c]` is what stands in column `c`
+    /// of the rows `at`. `Err`: a form the family cannot say, named.
+    pub(crate) fn template(&self, params: &[Vec<Cell>]) -> Result<Template, Unsupported> {
         let mut q = self.query.clone();
         if let SetExpr::Select(s) = q.body.as_mut() {
             for (item, written) in s.projection.iter_mut().zip(&self.written) {
@@ -169,14 +210,21 @@ impl Statement {
                 }
             }
         }
-        template(&q, params)
+        template(self.family, &q, params)
     }
 }
 
-/// [`Statement::template`] for a part of a statement.
-pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) -> Template {
+/// [`Statement::template`] for a part of a statement of `family`.
+pub(crate) fn template<N>(
+    family: Family,
+    node: &N,
+    params: &[Vec<Cell>],
+) -> Result<Template, Unsupported>
+where
+    N: VisitMut + Clone + std::fmt::Display,
+{
     const MORE: &str = " UNION ALL SELECT ";
-    let text = node.to_string();
+    let text = print(family, node)?;
     let (mut out, mut sql) = (Vec::new(), String::new());
     let mut rest = text.as_str();
     while let Some((before, after)) = rest.split_once(MARK) {
@@ -192,7 +240,7 @@ pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) ->
         rest = after;
         let piece = match place {
             Place::Param(at, c) => {
-                sql.push_str(&params[at][c]);
+                cell(family, &params[at][c], &mut out, &mut sql)?;
                 continue;
             }
             Place::Keys => Piece::Keys,
@@ -200,7 +248,18 @@ pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) ->
             Place::More(at) => {
                 // (`rows` puts the place right behind it.)
                 sql.truncate(sql.len() - MORE.len());
-                Piece::More(at, format!("{MORE}{}", params[at].join(", ")))
+                let (mut row, mut text) = (Vec::new(), MORE.to_string());
+                for (c, p) in params[at].iter().enumerate() {
+                    text.push_str(if c == 0 { "" } else { ", " });
+                    cell(family, p, &mut row, &mut text)?;
+                }
+                match row.is_empty() {
+                    true => Piece::More(at, text),
+                    false => {
+                        row.push(Piece::Sql(text));
+                        Piece::Row(at, row)
+                    }
+                }
             }
         };
         out.push(Piece::Sql(std::mem::take(&mut sql)));
@@ -208,7 +267,30 @@ pub(crate) fn template(node: &impl std::fmt::Display, params: &[Vec<String>]) ->
     }
     sql.push_str(rest);
     out.push(Piece::Sql(sql));
-    Template(out)
+    Ok(Template(out))
+}
+
+/// Appends `c` to the text `sql` being cut into `out`. The MySQL family writes a parameter as text
+/// (`?`, with its casts); a numbered one (PostgreSQL) ends the text with a [`Piece::Param`] the fill
+/// numbers.
+fn cell(
+    family: Family,
+    c: &Cell,
+    out: &mut Vec<Piece>,
+    sql: &mut String,
+) -> Result<(), Unsupported> {
+    match (c, family) {
+        (Cell::Literal(l), _) => sql.push_str(l),
+        (Cell::Param(p), Family::Mysql) => p.write(family, 0, sql)?,
+        (Cell::Param(p), Family::Postgres) => {
+            let (before, after) = p.around(family)?;
+            sql.push_str(before);
+            out.push(Piece::Sql(std::mem::take(sql)));
+            out.push(Piece::Param);
+            sql.push_str(&after);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,6 +300,10 @@ enum Piece {
     Nth,
     /// One further row of the rows `0`.
     More(usize, String),
+    /// A numbered parameter (PostgreSQL's `$n`): the fill writes the next number.
+    Param,
+    /// One further row of the rows `0` that holds numbered parameters.
+    Row(usize, Vec<Piece>),
 }
 
 /// A finished statement, or a part of one, cut where a flush fills it.
@@ -256,6 +342,19 @@ impl Template {
         self.branch(out, 0, keys, n);
     }
 
+    /// [`Self::write`] for a statement put together of several templates: the numbered parameters
+    /// (PostgreSQL's `$n`) of this one start at `*next`, which is left behind its last one. A
+    /// MySQL-family template has none and leaves `next` as it is.
+    pub(crate) fn write_from(
+        &self,
+        out: &mut String,
+        next: &mut usize,
+        keys: &str,
+        n: impl Fn(usize) -> usize,
+    ) {
+        self.branch_from(out, next, 0, keys, n);
+    }
+
     /// [`Self::write`] for branch `nth` of a statement that holds several.
     ///
     /// Cost (guard R3): once per labelled hop link in `Dedup::hop_sql` (and once per derive chunk
@@ -273,17 +372,47 @@ impl Template {
         keys: &str,
         n: impl Fn(usize) -> usize,
     ) {
+        self.branch_from(out, &mut 1, nth, keys, n);
+    }
+
+    /// [`Self::branch`] with the numbered parameters from `*next` ([`Self::write_from`]). A
+    /// numbered parameter costs the digits of its number, written into `out`: no allocation.
+    fn branch_from(
+        &self,
+        out: &mut String,
+        next: &mut usize,
+        nth: usize,
+        keys: &str,
+        n: impl Fn(usize) -> usize,
+    ) {
+        fn pieces(ps: &[Piece], out: &mut String, next: &mut usize, nth: usize, keys: &str) {
+            for p in ps {
+                match p {
+                    Piece::Sql(s) => out.push_str(s),
+                    Piece::Keys => out.push_str(keys),
+                    Piece::Nth => out.push_str(&nth.to_string()),
+                    Piece::Param => {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "${next}");
+                        *next += 1;
+                    }
+                    Piece::More(..) | Piece::Row(..) => unreachable!("a row stands at the top"),
+                }
+            }
+        }
         for p in &self.0 {
             match p {
-                Piece::Sql(s) => out.push_str(s),
-                Piece::Keys => out.push_str(keys),
-                Piece::Nth => out.push_str(&nth.to_string()),
                 Piece::More(at, row) => {
                     // A one-row derived table of parameters is refused by the measured server
                     // quirk. Emit the first row twice when there is only one changed row.
                     let rows = n(*at);
                     (1..rows.max(2)).for_each(|_| out.push_str(row));
                 }
+                Piece::Row(at, row) => {
+                    let rows = n(*at);
+                    (1..rows.max(2)).for_each(|_| pieces(row, out, next, nth, keys));
+                }
+                p => pieces(std::slice::from_ref(p), out, next, nth, keys),
             }
         }
     }
@@ -309,20 +438,50 @@ mod tests {
     /// A text of the view's own is a place only if it spells one.
     #[test]
     fn only_a_place_is_a_place() {
-        let t = |s: &str| template(&s, &[]).with_keys("K");
-        assert_eq!(t("a \u{E000} b"), "a \u{E000} b");
-        assert_eq!(t("a \u{E000}x\u{E000}keys\u{E000} b"), "a \u{E000}xK b");
-        assert_eq!(t(&format!("{} = 'é'", keys_place())), "K = 'é'");
+        let t = |e: Expr| template(Family::Mysql, &e, &[]).unwrap().with_keys("K");
+        let text = |s: &str| Expr::Identifier(Ident::new(s));
+        assert_eq!(t(text("a \u{E000} b")), "a \u{E000} b");
+        assert_eq!(
+            t(text("a \u{E000}x\u{E000}keys\u{E000} b")),
+            "a \u{E000}xK b"
+        );
+        let place = crate::analyzer::binary(
+            keys_place(),
+            sqlparser::ast::BinaryOperator::Eq,
+            Expr::value(Value::SingleQuotedString("é".into())),
+        );
+        assert_eq!(t(place), "K = 'é'");
     }
 
     #[test]
     fn rows_repeat() {
         let cols = vec![Ident::with_quote('`', "a"), Ident::with_quote('`', "b")];
-        let params = [vec!["CAST(? AS DATE)".to_string(), "?".to_string()]];
-        let t = template(&rows(0, cols, Ident::new("r")), &params);
+        let params = [vec![Cell::Param(Param::Date), Cell::Param(Param::Plain)]];
+        let t = template(Family::Mysql, &rows(0, cols, Ident::new("r")), &params).unwrap();
         let one = "(SELECT CAST(? AS DATE) AS `a`, ? AS `b`";
         let more = " UNION ALL SELECT CAST(? AS DATE), ?";
         assert_eq!(t.fill("", |_| 1), format!("{one}{more}) AS r"));
         assert_eq!(t.fill("", |_| 3), format!("{one}{more}{more}) AS r"));
+    }
+
+    /// A PostgreSQL template numbers its parameters in the order they stand, its further rows
+    /// included, and a statement of several templates goes on counting.
+    #[test]
+    fn postgres_numbers_its_rows() {
+        let cols = vec![Ident::with_quote('`', "a"), Ident::with_quote('`', "B")];
+        let params = [vec![Cell::Param(Param::Date), Cell::Literal("1")]];
+        let t = template(Family::Postgres, &rows(0, cols, Ident::new("r")), &params).unwrap();
+        let one = "(SELECT CAST($1 AS DATE) AS \"a\", 1 AS \"B\"";
+        assert_eq!(
+            t.fill("", |_| 1),
+            format!("{one} UNION ALL SELECT CAST($2 AS DATE), 1) AS r")
+        );
+        let mut out = String::new();
+        let mut next = 4;
+        t.write_from(&mut out, &mut next, "", |_| 3);
+        assert_eq!(next, 7);
+        assert!(
+            out.contains("CAST($4 AS DATE) AS \"a\"") && out.ends_with("CAST($6 AS DATE), 1) AS r")
+        );
     }
 }

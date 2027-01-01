@@ -1,6 +1,6 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
-use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, ViewDirty};
-use crate::analyze::{self, ViewPlan};
+use crate::accumulate::{RebuildReason, RebuildReasons, ViewDirty};
+use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
@@ -11,7 +11,7 @@ use crate::engine::connect::{
     source_opts, with_access_hint, HealBackoff, RoleConn, SourceConn, SourceConnection,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
-use crate::engine::plan::mode_name;
+use crate::engine::plan::{mode_name, FULL_MODE};
 use crate::engine::*;
 use crate::engine::{
     BuildKind, CatalogFailures, Engine, ImageRefusals, LeaderState, LeaderWriteGate,
@@ -97,8 +97,9 @@ pub(super) fn retention_warning(hours: Option<&str>) -> Option<String> {
     match hours.and_then(|h| h.trim().parse::<u64>().ok()) {
         Some(h) if h >= 12 => None,
         other => Some(format!(
-            "Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume and \
-             rebuilds all views. Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);",
+            "Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume: \
+             the start stops with an error and the views need a rebuild (LAZYVIEW_START_MODE=rebuild). \
+             Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);",
             other
                 .map(|h| format!("{h} hours"))
                 .unwrap_or_else(|| "not set (binlogs are purged within minutes)".into())
@@ -799,6 +800,7 @@ impl Engine {
         // (R-01, budget PR M4): the counter and stop-keep at the put/child/parent call sites of
         // `crate::accumulate` read it as one relaxed load per keep, never resolve anything.
         crate::accumulate::set_cascade_budget(cfg.mem.cascade_hold_bytes as u64);
+        crate::lookback::set_hop_budget(cfg.mem.hop_hold_bytes as u64);
         // The XA pot's bound travels with them (review R-01 / R-7.2, PR #588): the shared `xa` kind
         // publishes the bound it enforces next to the bytes it holds, and the two are written from
         // this one call, so `/metrics` cannot show an operator a budget the engine does not apply.
@@ -822,7 +824,25 @@ impl Engine {
         // (`SourceCaps::generated_in_image`) has the full-catalog layout only, whatever its
         // flavor measured, so the reader's image map and the refused-layout guard have nothing to
         // reconcile. Nothing else about a row event reads a flag, and none of this is per event.
-        let caps = info.flavor.detect();
+        // A PostgreSQL source's are its connect gate's (E3a): the server's half runs here, once,
+        // and refuses the run (settings, role, publication); the view's half runs when each view
+        // is planned (`Engine::plan_and_read`), so the caps hold of every view that runs.
+        let caps = if src.is_postgres() {
+            let report = src
+                .pg_preflight_server(&cfg.publication)
+                .await
+                .context("the PostgreSQL source's connect gate")?;
+            info!(
+                publication = %cfg.publication,
+                max_slot_wal_keep_size = ?report.max_slot_wal_keep_size,
+                max_replication_slots = ?report.max_replication_slots,
+                max_wal_senders = ?report.max_wal_senders,
+                "the PostgreSQL source passed its connect gate"
+            );
+            report.caps
+        } else {
+            info.flavor.detect()
+        };
         let image_layouts: &'static [source::Skip] = if caps.generated_in_image {
             &[source::Skip::None]
         } else {
@@ -866,6 +886,7 @@ impl Engine {
         let (stats_tx, stats_task) = crate::stats::spawn_aggregator(metrics.view_stats.clone());
         drop(stats_task);
         let catchup_hooks = crate::engine::catchup::CatchupHooks::from_cfg(&cfg);
+        let fence_park = cfg.fence_park.clone();
         // The recheck grid's anchor, published with the clock it is anchored on: the two clock
         // reads below happen one after the other, so `idx_epoch` and the gauge are the same
         // instant for every purpose the grid has (`idx_next_due` rounds to it, and anyone reading
@@ -876,6 +897,13 @@ impl Engine {
             &metrics.gauges.index_recheck_epoch_ms,
             crate::metrics::unix_millis(),
         );
+        // Failover finding E: a PostgreSQL metadata store on the source's own endpoint writes every
+        // status save into the source's WAL, so the slot's ack of a saved position waits until the
+        // stream has read that save back (`crate::pgsrc::ack`). The metadata role resolves to
+        // `LAZYVIEW_DSN` unless its own DSN is set, so the same text is the same endpoint; a store on
+        // another endpoint keeps acks following saves.
+        let pg_meta_on_source = family == crate::dialect::Family::Postgres
+            && matches!(&meta_opts, target::Opts::Postgres(d) if *d == cfg.dsn);
         let mut e = Engine {
             cfg,
             metrics,
@@ -913,6 +941,9 @@ impl Engine {
             table_ids: HashMap::new(),
             shapes: HashMap::new(),
             readahead: HashMap::new(),
+            resume_points: HashMap::new(),
+            resume_wait: None,
+            resume_recorded: HashSet::new(),
             idx_read: HashMap::new(),
             idx_epoch,
             idx_tx,
@@ -979,7 +1010,12 @@ impl Engine {
             stream_server: String::new(),
             pg_identity: None,
             pg_acked: 0,
+            pg_meta_on_source,
+            pg_ack_hold: Default::default(),
+            pg_ack_recheck: None,
             pg_reopen: false,
+            pg_first_build: None,
+            pg_delivered: false,
             replay_until: None,
             catchup_hooks,
             unread: Vec::new(),
@@ -995,6 +1031,7 @@ impl Engine {
             generation: 0,
             build_tx,
             build_rx: Some(build_rx),
+            fence_park,
             build_slots: Arc::new(tokio::sync::Semaphore::new(cfg_build_concurrency)),
             said: Default::default(),
             leader,
@@ -1019,6 +1056,7 @@ impl Engine {
             stats_tx,
             sup,
             lag_holders_logged: (0, 0, Instant::now()),
+            feed_blind: Vec::new(),
             lag_retries: Vec::new(),
             lag_claim_seq: 0,
             lag_tx,
@@ -1129,13 +1167,36 @@ impl Engine {
         // saved one is still served in one admission by the stream's own gates. With nothing to
         // resume from it makes the slot (or takes the one there), and the run starts at the slot's
         // own point, saved below before the stream opens.
+        //
+        // E3a: what this start is decides how: [`crate::pgsrc::resume::start_admission`] over the
+        // saved cursor, the definitions and the state rows, all read here, before the slot is
+        // touched. A first build (or the operator's rebuild) creates the slot WITH its exported
+        // snapshot, the one moment every build of the wave reads at, and the stream is admitted on
+        // that snapshot's own position; only an instance with no view ever takes E2's plain slot.
         let mut pg_stop = None;
         let mut pg_identity = String::new();
+        let mut pg_defs = None;
         if e.stream_is_postgres() {
-            let claim = stored.as_ref().filter(|_| !rebuild_all);
-            match e.pg_admit(claim).await {
+            use crate::pgsrc::resume::StartAdmission;
+            let (defs, admission) = e.pg_start_admission(stored.as_ref()).await?;
+            let slot = crate::pgsrc::slot::slot_name(&e.cfg.instance_id);
+            if let Some(line) = admission.stop_line(&slot) {
+                bail!(line);
+            }
+            let claim = match &admission {
+                StartAdmission::Resume(_) => stored.clone(),
+                StartAdmission::FirstBuild | StartAdmission::Rebuild => {
+                    let first = e.pg_export().await?;
+                    let claim = first.claim();
+                    e.pg_first_build = Some(Arc::new(first));
+                    Some(claim)
+                }
+                // Nothing defined, nothing applied: E2's zero-view stream.
+                StartAdmission::FirstStream | StartAdmission::MissingCursor => None,
+            };
+            match e.pg_admit(claim.as_ref()).await {
                 Ok((at, id)) => {
-                    if claim.is_none() {
+                    if !matches!(admission, StartAdmission::Resume(_)) {
                         start = at;
                     }
                     pg_identity = id;
@@ -1145,6 +1206,12 @@ impl Engine {
                     None => return Err(err).context("cannot open the PostgreSQL source's slot"),
                 },
             }
+            // The stream starts at or above the snapshot's point, never below it: below, it would
+            // replay what the read already holds (`crate::pgsrc::build::resume_from`).
+            if let (Some(first), None) = (&e.pg_first_build, &pg_stop) {
+                crate::pgsrc::build::resume_from(&first.snapshot, Some(start.to_position().pos))?;
+            }
+            pg_defs = Some(defs);
         }
         // A position saved on another server (failover, restore, RESET MASTER) may name a file
         // that exists here too, with other contents.
@@ -1173,6 +1240,11 @@ impl Engine {
             .run(async |c| meta::load_identity(c, &e.cfg.instance_id).await)
             .await?
             .filter(|s| !s.is_empty());
+        // #1089: the cursor was written by another server, whose binlog positions the views'
+        // `resume_at` records name too: none of them means anything here.
+        let other_server = saved_identity
+            .as_ref()
+            .is_some_and(|s| !identity.is_empty() && *s != identity);
         // `(why, gone)`: `gone` = the saved file verifiably no longer exists on the source.
         let unusable = if pg_stop.is_some() {
             pg_stop
@@ -1386,15 +1458,34 @@ impl Engine {
             source: (!identity.is_empty()).then_some(identity.as_str()),
         });
         e.boundary = start.clone();
+        // #1089: the views' own resume positions, in this server's coordinates only (a rebuild
+        // resumes no table; an adopted cursor, or one still in another server's coordinates, makes
+        // every record meaningless here; the PostgreSQL family adopts no DDL in place).
+        if !rebuild_all && !other_server && !e.foreign_start && !e.stream_is_postgres() {
+            e.load_resume_points().await?;
+        }
         // Read the definitions only now that `start` is fixed: a definition committed while the engine
         // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
         // definition is a no-op). Read before the position, a commit in between was in neither and its
         // view was never built.
-        let defs = e
-            .meta
-            .run(async |c| meta::load_definitions(c, &e.defs_schema).await)
-            .await?;
+        // A PostgreSQL source's definitions were read for its admission, above: definitions reach a
+        // PostgreSQL run by the definitions poll, never by the stream, so the one read misses nothing
+        // a second one would catch, and the builds it starts are the wave the snapshot was taken for.
+        let defs = match pg_defs {
+            Some(defs) => defs,
+            None => {
+                e.meta
+                    .run(async |c| meta::load_definitions(c, &e.defs_schema).await)
+                    .await?
+            }
+        };
         e.load_slots(defs, !rebuild_all, rebuild_all_reason).await?;
+        // The wave's builds hold their own clones; the engine keeps none (the export session closes
+        // with the last read that took the snapshot).
+        e.pg_first_build = None;
+        // #1089: the records describe this start's resume only; a view resumed later in the run
+        // (a definition reloaded) resumes at the boundary it is resumed at.
+        e.resume_points.clear();
         e.rebuild_routes();
 
         if e.slots.is_empty() {
@@ -1839,6 +1930,20 @@ impl Engine {
             // rebuild on every start (guard R1 of #320).
             self.slots[idx].rebuild_served = served_sofar(&states, d.id, &plan.name, &d.targets);
             let mut build = d.targets.clone();
+            // A table kept in full mode is never resumed: by this plan, or by the last run whatever
+            // the plan is now (its rows' `mode`, e.g. a source DDL while the engine was stopped made
+            // the definition incremental). The changes such a table deferred to its refresh slot
+            // are not in the saved position: the engine's floor leaves a maintained full-mode
+            // version's own buffer out (`lag::engine_floor_skips`), so no replay from that
+            // position has them and a resumed table would miss them for good. A whole read has
+            // them ([`BuildKind::Start`]).
+            let kept_full = matches!(plan.mode, Mode::Full(_))
+                || d.targets.iter().any(|t| {
+                    states
+                        .get(&(plan.name.clone(), t.clone()))
+                        .is_some_and(|r| r.mode == FULL_MODE)
+                });
+            let mut start_read = false;
             let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
             let mut build_reasons = if resume {
                 RebuildReasons::default()
@@ -1850,6 +1955,10 @@ impl Engine {
                 info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                 self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                 self.slots[idx].rebuild_ack = Some(d.rebuild);
+            } else if resume && kept_full {
+                info!(view = %plan.name, "kept in full mode: built from a whole read at the start, \
+                      not resumed (the changes it deferred are not in the saved position)");
+                start_read = true;
             } else if resume {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
@@ -1882,7 +1991,12 @@ impl Engine {
             let name = plan.name.clone();
             if self.slots[idx].live.is_none() {
                 // Nothing was resumed: the view's first build.
-                self.start_next(idx, plan, name, build, BuildKind::Replace, build_reasons)
+                let kind = if start_read {
+                    BuildKind::Start
+                } else {
+                    BuildKind::Replace
+                };
+                self.start_next(idx, plan, name, build, kind, build_reasons)
                     .await;
                 continue;
             }
@@ -1936,7 +2050,10 @@ impl Engine {
             .collect();
         for (name, t) in orphans {
             info!(view = %name, target = %t, "definition no longer exists; removing its table");
-            self.drop_owned(&name, &t).await;
+            let def_id = states
+                .get(&(name.clone(), t.clone()))
+                .map(|r| r.definition_id);
+            self.drop_owned(&name, &t, def_id).await;
         }
         // State rows without a table of definitions deleted or disabled while lazyview was
         // stopped (views in error, waiting or never built): nothing else removes them.
@@ -1985,11 +2102,21 @@ impl Engine {
                 let schema = self.schema.clone();
                 let dropped = self
                     .on_target(SOURCE_TARGET, async |c, _| {
-                        c.drop_table(&schema, &table, &Metrics::default()).await
+                        let marker = c
+                            .table_marker(&schema, &table)
+                            .await?
+                            .filter(|m| m.starts_with(crate::target::MARKER_PREFIX))
+                            .ok_or_else(|| crate::target::foreign_table_error(&schema, &table))?;
+                        c.drop_table(&schema, &table, &marker, &Metrics::default())
+                            .await
                     })
                     .await;
                 if let Err(e) = dropped {
-                    warn!("dropping {table}: {e:#}");
+                    if crate::target::is_foreign_table(&e) {
+                        error!("{e:#}");
+                    } else {
+                        warn!("dropping {table}: {e:#}");
+                    }
                 }
             }
         }
@@ -1998,7 +2125,9 @@ impl Engine {
 
     pub(super) fn new_slot(&mut self, d: &meta::DefRow) -> usize {
         let def = d.effective_definition();
-        let parsed = analyze::parse_definition(&def).ok();
+        // SQL of the source's family: its name and hashes are read on that family's profile.
+        let family = self.cfg.source_family;
+        let parsed = analyze::parse_definition_in(family, &def).ok();
         // #278 (D1/D6): the declared index set rides with the slot, and the pass that converges
         // the view's tables to it is due at once — every live view is re-checked after a restart
         // (E5 (c), E6 (c)), and a view that declares nothing waits on nothing.
@@ -2016,7 +2145,7 @@ impl Engine {
         // reconcile pass decides what the view's tables do with it, exactly as it decides what to do
         // with the indexes the same script declares.
         let pk_decl = parsed.as_ref().and_then(|p| p.pk.clone());
-        let decl_hash = analyze::decls_hash(&def).unwrap_or_default();
+        let decl_hash = analyze::decls_hash_in(family, &def).unwrap_or_default();
         // A definition that does not parse (any more) keeps the name it had — in its own row, or
         // in the state row the last run left — so its last good table stays (it is in error, not
         // deleted) and its error is visible under the name users know it by.
@@ -2029,7 +2158,7 @@ impl Engine {
         let name = parsed
             .as_ref()
             .map(|p| p.name.clone())
-            .or_else(|| analyze::definition_name(&def))
+            .or_else(|| analyze::definition_name_in(family, &def))
             .or_else(|| d.name.clone())
             .or_else(|| self.prior_names.get(&d.id).cloned())
             .unwrap_or_else(|| format!("#{}", d.id));
@@ -2040,7 +2169,8 @@ impl Engine {
             wanted: parsed
                 .map(|p| analyze::referenced_tables(&p.query, &self.schema))
                 .unwrap_or_default(),
-            hash: analyze::body_hash(&def).unwrap_or_else(|_| analyze::definition_hash(&def)),
+            hash: analyze::body_hash_in(family, &def)
+                .unwrap_or_else(|_| analyze::definition_hash(&def)),
             definition: def,
             decls,
             decl_hash,
@@ -2081,6 +2211,7 @@ impl Engine {
             live: None,
             next: None,
             error: None,
+            panic_halt: false,
             retired: Vec::new(),
             last_full: None,
             shown_since: None,
@@ -2090,6 +2221,8 @@ impl Engine {
             retry_at: None,
             down: BTreeMap::new(),
             asked: BTreeMap::new(),
+            // Nothing is down yet.
+            down_due: None,
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
@@ -2098,7 +2231,7 @@ impl Engine {
             test_panics: Default::default(),
             whole_refusals: 0,
             loud_global_read: false,
-            replan_after: false,
+            pending_replan: None,
             rebuild_asked: None,
             // The value that decides a rebuild request is set after the plan (load_slots,
             // `served_sofar`); a slot without a plan never asks, and `reload_definitions`
@@ -2131,20 +2264,70 @@ impl Engine {
             || s.retired.iter().any(|(n, _)| n == name)
     }
 
+    /// #1089: reads the views' `resume_at` records ([`meta::load_resume_at`]) into
+    /// [`Engine::resume_points`], keeping the ones past the run's resume position and not past the
+    /// binlog's end the start read (`replay_until`). Any other record says nothing this run can
+    /// use, and could only mislead a later one (a position that is behind the saved one now would
+    /// read as ahead of it once the binlog numbering started over), so it is cleared. One read per
+    /// start, plus one statement per record cleared.
+    pub(super) async fn load_resume_points(&mut self) -> Result<()> {
+        let rows = self
+            .meta
+            .run(async |c| meta::load_resume_at(c).await)
+            .await?;
+        let start = self.boundary.to_position();
+        for ((name, target), text) in rows {
+            let at = self.flavor.parse_cursor(&text).map(|c| c.to_position());
+            match at {
+                Some(at) if at > start && self.replay_until.as_ref().is_some_and(|u| at <= *u) => {
+                    self.resume_points.insert((name, target), at);
+                }
+                _ => {
+                    self.meta
+                        .run(async |c| meta::set_resume_at(c, &name, &target, None).await)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// #1089: the position a resumed version of view `name` on `targets` starts being fed from: the
+    /// lowest of the targets' [`Engine::resume_points`], `None` unless every target has one (a
+    /// target without a record holds only what the run's resume position promises).
+    pub(super) fn resume_at_of(&self, name: &str, targets: &[String]) -> Option<Position> {
+        let mut lowest: Option<&Position> = None;
+        for t in targets {
+            let at = self.resume_points.get(&(name.to_string(), t.clone()))?;
+            if lowest.is_none_or(|l| at < l) {
+                lowest = Some(at);
+            }
+        }
+        lowest.cloned()
+    }
+
     /// Existing tables are reused per target: a ready state with the same definition hash and a
     /// table whose columns match the plan's layout. Returns the targets that still need a build
     /// (unreachable ones included: they are built once they answer).
+    ///
+    /// Never for a table kept in full mode, by the plan or by the last run's rows: `load_slots`
+    /// builds those from a whole read ([`BuildKind::Start`] says why).
     pub(super) async fn try_resume(
         &mut self,
         idx: usize,
         plan: &Arc<ViewPlan>,
     ) -> Result<Vec<String>> {
+        debug_assert!(
+            !matches!(plan.mode, Mode::Full(_)),
+            "a full-mode view is built at a start, never resumed"
+        );
         let s = &self.slots[idx];
+        let def_id = s.def_id;
         let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
         // #471: the hashes this view's own statement may have been saved under (a one-statement
         // definition is saved whole, its `;` included; one with declarations, by the statement
         // alone), so a declaration appended or removed while the engine was stopped resumes.
-        let saved = analyze::body_hashes(&s.definition);
+        let saved = analyze::body_hashes_in(self.cfg.source_family, &s.definition);
         let state = self.meta.run(async |c| meta::load_state(c).await).await?;
         let candidates: Vec<String> = targets
             .iter()
@@ -2186,6 +2369,7 @@ impl Engine {
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
             let kind = self.targets[&t].kind;
+            let marker = target::marker(&name, def_id);
             // #278 (E7 (c) PG): the physical names this view's declarations take on this target.
             let naming = self.decl_naming(&t, &name);
             // The names lazyview built here from a declaration (kind 2), computed before the
@@ -2205,19 +2389,32 @@ impl Engine {
                             // a key refusal is propagated as an operator action, never collapsed to
                             // `false` and sent to the build path.
                             match conn.has_row_index(&ts, &name, &layout).await {
-                                Ok(true) => Ok(target::decls::shape_matches(
-                                    conn,
-                                    &srv,
-                                    &ts,
-                                    &name,
-                                    &name,
-                                    &layout,
-                                    &slot_decls,
-                                    &naming,
-                                    &built,
-                                )
-                                .await
-                                .unwrap_or(false)),
+                                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log
+                                // k + k log 2U)) per UNIQUE declaration, summed over the view's
+                                // declarations (D, n, S, k, U as defined there). Runs: start/resume
+                                // of a view (`try_resume`), once per target.
+                                Ok(true) => {
+                                    let fits = target::decls::shape_matches(
+                                        conn,
+                                        &srv,
+                                        &ts,
+                                        &name,
+                                        &name,
+                                        &layout,
+                                        &slot_decls,
+                                        &naming,
+                                        &built,
+                                    )
+                                    .await
+                                    .unwrap_or(false);
+                                    if !fits {
+                                        return Ok(false);
+                                    }
+                                    crate::engine::build::own_table_for_build(
+                                        conn, kind, &ts, &name, &marker, &layout, true,
+                                    )
+                                    .await
+                                }
                                 Ok(false) => Ok(false),
                                 Err(e) if target::is_key_refused(&e) => Err(e),
                                 // Other catalog failures retain the old resume behaviour: this
@@ -2260,8 +2457,20 @@ impl Engine {
         // so under the read split the position is read on the writer connection.
         self.read_barrier().await?;
         let mut seed_gap = Vec::new();
-        let mut cache = self.src.seed_cache(plan, &mut seed_gap).await?;
-        cache.gap_until = Some(self.stream_role().current_position().await?);
+        let mut cache = if plan.branches.is_some() || self.caps.cascades_logged {
+            // UNION cascade routes use the whole-UNION rebuild fallback; there is no single
+            // cache shared by differently shaped branch plans. A source that logs the child rows
+            // a cascade takes (`SourceCaps::cascades_logged`, a PostgreSQL source) has nothing to
+            // seed: the stream carries every child row that moves (E3a).
+            cascade::Cache::default()
+        } else {
+            self.src.seed_cache(plan, &mut seed_gap).await?
+        };
+        // The gap window closes at the position read after the seed, so a source with no seed has
+        // no window to close.
+        if !self.caps.cascades_logged {
+            cache.gap_until = Some(self.stream_role().current_position().await?);
+        }
         let rest: Vec<String> = targets
             .iter()
             .filter(|t| !resumed.contains(t))
@@ -2314,6 +2523,9 @@ impl Engine {
                 }
             }
             // A target that goes silent here ends its own turn, never the resume (#530).
+            // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+            // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined
+            // there). Runs: start/resume of a view (`try_resume`), once per target.
             if let Err(e) = self.record_owed_at_start(idx, t, &name, &layout).await {
                 self.drop_decl_conn_on(t, &e);
                 warn!(view = %name, target = %t, "reading the index set at resume got no answer; the online pass retries it: {t}: {e:#}");
@@ -2321,16 +2533,32 @@ impl Engine {
         }
         self.save_idx_records(idx).await;
         let catalog_head = self.plan_head(idx, plan);
+        let mut dirty = ViewDirty::for_plan(plan);
+        dirty.cache = cache;
+        // #1089: where every resumed target's table is known to hold all changes before, when the
+        // run before recorded one past this run's resume position (a same-reads swap whose save
+        // another view held, [`Engine::record_resume_at`]). The lowest of them; none unless every
+        // resumed target has one.
+        let resume_at = self.resume_at_of(&name, &resumed);
+        if let Some(at) = &resume_at {
+            self.resume_recorded.insert(self.slots[idx].def_id);
+            if self.resume_wait.as_ref().is_none_or(|w| at < w) {
+                self.resume_wait = Some(at.clone());
+            }
+            info!(
+                view = %name,
+                position = %at,
+                resume = %self.boundary,
+                "the view's table holds every change before a position past the run's resume \
+                 position: what the stream replays before it is history, and the view is fed from it"
+            );
+        }
         self.slots[idx].live = Some(Version {
             plan: plan.clone(),
             layout,
             name,
             targets: resumed,
-            dirty: ViewDirty {
-                images: vec![KeySet::default(); plan.aliases.len()],
-                cache,
-                ..Default::default()
-            },
+            dirty,
             frozen: false,
             since: None,
             lag: BTreeMap::new(),
@@ -2341,8 +2569,13 @@ impl Engine {
             table_heads: HashMap::new(),
             // The run's resume position (`boundary` is the start until the stream opens, and only
             // the start resumes): the run before this one applied every change before it here.
-            table_from: self.boundary.to_position(),
+            table_from: resume_at
+                .clone()
+                .unwrap_or_else(|| self.boundary.to_position()),
+            resume_at,
         });
+        // A new live version, with no lag entry yet.
+        self.slots[idx].sync_down_due();
         self.slots[idx].sync_declared_keys();
         // The seed read above enforced the cascade cache's byte budget (R-01, budget PR M4):
         // account the resumed version's cache with the one walk and latch the gap on every route
@@ -2380,7 +2613,15 @@ pub(super) mod managed_service_tests {
     pub(crate) fn retention_below_twelve_hours_warns() {
         assert!(retention_warning(Some("12")).is_none());
         assert!(retention_warning(Some(" 24 ")).is_none());
-        assert!(retention_warning(Some("11")).unwrap().contains("11 hours"));
+        let warning = retention_warning(Some("11")).unwrap();
+        assert!(warning.contains("11 hours"));
+        assert!(warning.contains("cannot resume"));
+        assert!(warning.contains("start stops with an error"));
+        assert!(warning.contains("views need a rebuild"));
+        assert!(warning.contains("LAZYVIEW_START_MODE=rebuild"));
+        assert!(warning.contains("CALL mysql.rds_set_configuration('binlog retention hours', 24)"));
+        assert!(!warning.contains("rebuilds all views"));
+        assert!(!warning.contains('\n'));
         assert!(retention_warning(Some("0")).unwrap().contains("0 hours"));
         for unset in [None, Some(""), Some("NULL"), Some("x")] {
             assert!(

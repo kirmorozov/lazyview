@@ -8,6 +8,11 @@
 //! do either. It lives here rather than under
 //! `src/source/` for exactly that reason, and `src/lib.rs` declares it.
 
+/// The slot ack that waits for the replicated status save (failover finding E): when lazyview's own
+/// tables are on the source cluster, the ack of a saved position waits until the stream has read
+/// the save's own WAL back, so a promoted standby never holds a copy of the slot ahead of the
+/// status row it holds. Public for the engine's flush, its one caller.
+pub mod ack;
 /// The first build of a PostgreSQL source (PR S3b): the slot created `SNAPSHOT 'export'`, the
 /// plain `REPEATABLE READ` transaction that reads by that exported snapshot, and the read itself
 /// — the plan rendered once and fetched in chunks over a server-side cursor, its cells decoded
@@ -17,6 +22,20 @@
 /// kept to.
 pub mod build;
 pub(crate) mod catalog;
+
+/// One source table as the catalog loader reads it from `pg_catalog` ([`catalog`] itself stays
+/// `pub(crate)`): the one seam the gated statement legs (`tests/pgsrc_source_select.rs`) need to
+/// plan a view over the catalog a PostgreSQL source really gives, every column with its parameter
+/// and generated-column facts. Test support (`#[doc(hidden)]`); E3a loads the same tables through
+/// the engine's catalog.
+#[doc(hidden)]
+pub async fn load_table<C: tokio_postgres::GenericClient>(
+    client: &C,
+    schema: &str,
+    name: &str,
+) -> anyhow::Result<crate::catalog::TableInfo> {
+    catalog::load_table_pg(client, schema, name).await
+}
 /// The catalog re-check per flush (PR S3d): the one `pg_catalog.pg_attribute` query that notices a
 /// DDL the stream never carried, what its answer means per table, and what the caller has to drop
 /// because of it. Public, not `pub(crate)`: like [`stream`], it is the surface the gated live leg

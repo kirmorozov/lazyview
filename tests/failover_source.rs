@@ -63,9 +63,14 @@ const T_SAVE: Duration = Duration::from_secs(30);
 // ---------------------------------------------------------------------------------------------
 
 /// The env every engine of this suite runs with: a position save every 500 ms, so a resume proof
-/// reads the saved cursor without waiting on an arbitrary window.
+/// reads the saved cursor without waiting on an arbitrary window. The idle backstop has a
+/// production 60 s floor (#853); lower that test-only floor too, so the bounded wait never depends
+/// on the production cadence.
 fn engine_env<'a>(extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
-    let mut v = vec![("LAZYVIEW_POSITION_PERSIST_MS", "500")];
+    let mut v = vec![
+        ("LAZYVIEW_POSITION_PERSIST_MS", "500"),
+        ("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "50"),
+    ];
     v.extend_from_slice(extra);
     v
 }

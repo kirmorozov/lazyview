@@ -1,6 +1,7 @@
 use super::*;
 use super::{expr::*, parse::*, vocab::*};
 use crate::analyzer::{binary, call, cast, number};
+use crate::catalog::is_integer_type;
 use sqlparser::ast::{DataType, ExactNumberInfo, TimezoneInfo, TrimWhereField};
 
 /// What an expression's value is, as far as converting it to a column type goes.
@@ -33,9 +34,11 @@ impl std::fmt::Display for ValueKind {
 }
 
 fn column_value_kind(c: &crate::catalog::Column) -> ValueKind {
+    if is_integer_type(&c.data_type) {
+        return ValueKind::Num;
+    }
     match c.data_type.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "decimal"
-        | "numeric" => ValueKind::Num,
+        "decimal" | "numeric" => ValueKind::Num,
         "float" | "double" | "real" => ValueKind::Dbl,
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => ValueKind::Str,
         "date" => ValueKind::Date,
@@ -45,7 +48,8 @@ fn column_value_kind(c: &crate::catalog::Column) -> ValueKind {
     }
 }
 
-/// The kind of value of a generation expression over the columns of `t` (named unqualified).
+/// The kind of value of a generation expression over the columns of `t` (named unqualified). One
+/// `TableInfo::col_index` (a scan of C columns, catalog.rs) per identifier: see [`virtual_expansion`].
 fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
     use ValueKind::*;
     let numeric = |k: ValueKind| match k {
@@ -151,6 +155,12 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
             // The name groups are the dialect's answer; what a group means for a column's type
             // is this module's (`ValueKind`), and the order of the groups below is its rule.
             match function_name(f).as_str() {
+                // PostgreSQL's `string_agg` has two overloads, `(text, text) → text` and
+                // `(bytea, bytea) → bytea`: its value is text only when its first argument is.
+                "STRING_AGG" if family == Family::Postgres => match a.first() {
+                    Some(x) if value_kind(x, t, family) == Str => Str,
+                    _ => Unknown,
+                },
                 n if crate::dialect::str_functions(family).contains(&n) => Str,
                 n if crate::dialect::numeric_functions(family).contains(&n) => a
                     .first()
@@ -272,7 +282,7 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
         call("LEAST", [call("GREATEST", [e, number(min)]), number(max)])
     };
     Some(match c.data_type.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" => {
+        _ if is_integer_type(&c.data_type) => {
             let bits = match c.data_type.as_str() {
                 "tinyint" => 8,
                 "smallint" => 16,
@@ -373,8 +383,26 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
     })
 }
 
-/// Most base-column references the inlined form of one VIRTUAL column may have.
+/// Most references the inlined form of one VIRTUAL column may have, counted as
+/// [`virtual_expansion`] replaces them: a base column is one reference, and a nested VIRTUAL
+/// column is one reference plus the references of its own inlined form (one `expand` call each,
+/// so the budget also bounds the nested expansions).
 const VIRTUAL_BUDGET: usize = 256;
+
+// Expression nodes the sizing walk visited on this thread. Tests count them: the walk stops at
+// the budget, so a huge expression is refused after about `VIRTUAL_BUDGET` references.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SIZE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The refusal of a VIRTUAL column whose inlined form has more than `VIRTUAL_BUDGET` references.
+fn over_budget(t: &TableInfo, c: usize) -> String {
+    format!(
+        "VIRTUAL generated column `{}`.`{}` expands to more than {VIRTUAL_BUDGET} references (budget {VIRTUAL_BUDGET}): its nested VIRTUAL columns are copied per reference",
+        t.name, t.columns[c].name
+    )
+}
 
 /// What a reference to VIRTUAL column `c` of `t` (named `alias` in the query) stands for: its
 /// generation expression over the alias's columns, nested VIRTUAL columns expanded the same
@@ -385,11 +413,26 @@ pub(crate) fn virtual_expansion(
     c: usize,
     family: Family,
 ) -> std::result::Result<Expr, String> {
-    // Nested VIRTUAL columns are copied per reference (fan-out^depth, F4): the size is measured
-    // first, memoized per column, so an expansion past the budget is refused before it is built.
+    // Nested VIRTUAL columns are copied per reference (fan-out^depth, F4): the references are
+    // counted first, memoized per column, and the count stops at the first reference past the
+    // budget (or at an unreadable nested column), so a huge expression is refused after about
+    // VIRTUAL_BUDGET visits, not after its whole text. Cost of one call, plan time only (nothing
+    // here runs per row): each distinct column the walk enters is parsed and folded once (O(L + E)
+    // of its text and nodes). That walk, visit_expressions_with_argument_kinds, makes O(E) node
+    // visits up to the stop, one expected O(1) keyword-set hash op per node (ast.rs:558), and one
+    // insert per time-unit keyword argument (ast.rs:498-519; K <= E) into one set per walk that
+    // grows with K. Each identifier the callback sees costs one `TableInfo::col_index`
+    // (catalog.rs, a linear scan of the table's C columns), so the sizing walk is O(L + E + I*C)
+    // with I <= E the identifier nodes and C at most the server's column limit (MySQL 4096,
+    // PostgreSQL 1600). The kind walk (`value_kind`, one `col_index` per identifier) and `expand`
+    // (at most VIRTUAL_BUDGET + 1 calls, each over its column's text, one `col_index` per
+    // identifier) make the same lookups. Allocations: function_name makes two Strings per function
+    // node, ident_name one per identifier the callback sees and one per unquoted time-unit-slot
+    // identifier; the FUNCTION_ARGUMENT_KINDS and TIME_UNITS scans are constant-size.
     fn size(
         t: &TableInfo,
         c: usize,
+        family: Family,
         memo: &mut HashMap<usize, Option<usize>>,
         depth: usize,
     ) -> Option<usize> {
@@ -400,45 +443,59 @@ pub(crate) fn virtual_expansion(
         let n = if depth > 16 {
             None
         } else {
-            parse_sql(&g.expr, |p| p.parse_expr()).and_then(|e| {
+            parse_sql_in(family, &g.expr, |p| p.parse_expr()).and_then(|mut e| {
+                crate::dialect::fold_names(family, &mut e);
                 let mut n = 0usize;
                 let mut ok = true;
-                let _ = visit_expressions(&e, |x: &Expr| {
-                    let name = match x {
-                        Expr::Identifier(i) => Some(ident_name(i)),
-                        Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
-                        _ => None,
-                    };
-                    if let Some(i) = name.and_then(|n| t.col_index(&n)) {
-                        let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                        match nested.then(|| size(t, i, memo, depth + 1)) {
-                            Some(Some(k)) => n = n.saturating_add(k),
-                            Some(None) => ok = false,
-                            None => n = n.saturating_add(1),
+                let _ = crate::analyzer::visit_expressions_with_argument_kinds(
+                    &e,
+                    family,
+                    |x: &Expr| {
+                        #[cfg(test)]
+                        SIZE_VISITS.with(|v| v.set(v.get() + 1));
+                        let name = match x {
+                            Expr::Identifier(i) => Some(ident_name(i)),
+                            Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
+                            _ => None,
+                        };
+                        // One catalog lookup per identifier: a scan of the table's C columns
+                        // (TableInfo::col_index, catalog.rs), counted in COLUMN_PROBES by tests.
+                        if let Some(i) = name.and_then(|n| t.col_index(&n)) {
+                            n += 1;
+                            let nested = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
+                            if nested {
+                                match size(t, i, family, memo, depth + 1) {
+                                    Some(k) => n = n.saturating_add(k),
+                                    None => ok = false,
+                                }
+                            }
+                            if !ok || n > VIRTUAL_BUDGET {
+                                return ControlFlow::Break(());
+                            }
                         }
-                    }
-                    ControlFlow::<()>::Continue(())
-                });
+                        ControlFlow::Continue(())
+                    },
+                );
                 ok.then_some(n)
             })
         };
         memo.insert(c, n);
         n
     }
-    if let Some(n) = size(t, c, &mut HashMap::new(), 0) {
+    if let Some(n) = size(t, c, family, &mut HashMap::new(), 0) {
         if n > VIRTUAL_BUDGET {
-            return Err(format!(
-                "VIRTUAL generated column `{}`.`{}` expands to {n} base-column references (budget {VIRTUAL_BUDGET}): its nested VIRTUAL columns are copied per reference",
-                t.name, t.columns[c].name
-            ));
+            return Err(over_budget(t, c));
         }
     }
+    // The nested expansions `expand` makes, counted against the same budget: a call the sizing walk
+    // did not measure (an unreadable nested column) cannot expand more than VIRTUAL_BUDGET forms.
     fn expand(
         alias: &str,
         t: &TableInfo,
         c: usize,
         family: Family,
         depth: usize,
+        nested_left: &mut usize,
     ) -> std::result::Result<Expr, String> {
         let col = &t.columns[c];
         let g = col.generated.as_ref().expect("generated column");
@@ -451,37 +508,59 @@ pub(crate) fn virtual_expansion(
         if g.deps.is_none() || depth > 16 {
             return Err(unreadable());
         }
-        let mut e = parse_sql(&g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
+        let mut e = parse_sql_in(family, &g.expr, |p| p.parse_expr()).ok_or_else(unreadable)?;
+        crate::dialect::fold_names(family, &mut e);
         let kind = value_kind(&e, t, family);
-        let mut converted = virtual_conversion(col, kind).ok_or_else(|| {
+        // PostgreSQL stores a generated value as its expression assigned to the column's type:
+        // the expression cast to the type as the server names it ([`crate::catalog::Param::Typed`],
+        // the PostgreSQL catalog's parameter of the column). A column without that name (bytea)
+        // has no conversion here.
+        let converted = match (family, &col.param) {
+            (Family::Postgres, crate::catalog::Param::Typed(ty)) => {
+                let name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(ty))]);
+                Some(cast(value_place(), DataType::Custom(name, vec![])))
+            }
+            (Family::Postgres, _) => None,
+            (Family::Mysql, _) => virtual_conversion(col, kind),
+        };
+        let mut converted = converted.ok_or_else(|| {
             format!(
                 "VIRTUAL generated column `{}`.`{}` of type {}: no exact SQL conversion of its expression ({kind}) to that type",
                 t.name, col.name, col.column_type
             )
         })?;
         let mut failed = None;
-        let _ = visit_expressions_mut(&mut e, |x: &mut Expr| {
-            let name = match &*x {
-                Expr::Identifier(i) => Some(ident_name(i)),
-                Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
-                _ => None,
-            };
-            if let Some(i) = name.and_then(|n| t.col_index(&n)) {
-                let nested_virtual = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
-                *x = if nested_virtual {
-                    match expand(alias, t, i, family, depth + 1) {
-                        Ok(v) => v,
-                        Err(r) => {
-                            failed.get_or_insert(r);
-                            return ControlFlow::Break(());
-                        }
-                    }
-                } else {
-                    Expr::CompoundIdentifier(vec![qident(alias), qident(&t.columns[i].name)])
+        let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+            &mut e,
+            family,
+            |x: &mut Expr| {
+                let name = match &*x {
+                    Expr::Identifier(i) => Some(ident_name(i)),
+                    Expr::CompoundIdentifier(parts) => parts.last().map(ident_name),
+                    _ => None,
                 };
-            }
-            ControlFlow::Continue(())
-        });
+                if let Some(i) = name.and_then(|n| t.col_index(&n)) {
+                    let nested_virtual = t.columns[i].generated.as_ref().is_some_and(|g| !g.stored);
+                    *x = if nested_virtual {
+                        let Some(left) = nested_left.checked_sub(1) else {
+                            failed.get_or_insert(over_budget(t, c));
+                            return ControlFlow::Break(());
+                        };
+                        *nested_left = left;
+                        match expand(alias, t, i, family, depth + 1, nested_left) {
+                            Ok(v) => v,
+                            Err(r) => {
+                                failed.get_or_insert(r);
+                                return ControlFlow::Break(());
+                            }
+                        }
+                    } else {
+                        Expr::CompoundIdentifier(vec![qident(alias), qident(&t.columns[i].name)])
+                    };
+                }
+                ControlFlow::Continue(())
+            },
+        );
         if let Some(r) = failed {
             return Err(r);
         }
@@ -490,15 +569,20 @@ pub(crate) fn virtual_expansion(
             _ => Expr::Nested(Box::new(e)),
         };
         let place = value_place();
-        let _ = visit_expressions_mut(&mut converted, |x: &mut Expr| {
-            if *x == place {
-                *x = value.clone();
-            }
-            ControlFlow::<()>::Continue(())
-        });
+        let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+            &mut converted,
+            family,
+            |x: &mut Expr| {
+                if *x == place {
+                    *x = value.clone();
+                }
+                ControlFlow::<()>::Continue(())
+            },
+        );
         Ok(Expr::Nested(Box::new(converted)))
     }
-    expand(alias, t, c, family, 0)
+    let mut nested_left = VIRTUAL_BUDGET;
+    expand(alias, t, c, family, 0, &mut nested_left)
 }
 
 /// Replaces every reference to a VIRTUAL generated column in the SELECT (and in the top-N
@@ -573,10 +657,15 @@ pub(crate) fn inline_virtual_columns(
         }
         ControlFlow::<()>::Continue(())
     };
-    let _ = visit_expressions_mut(select, &mut replace);
+    let _ =
+        crate::analyzer::visit_expressions_mut_with_argument_kinds(select, family, &mut replace);
     if let Some(OrderByKind::Expressions(es)) = order_by.map(|o| &mut o.kind) {
         for e in es.iter_mut().filter(|e| !has_subquery(&e.expr)) {
-            let _ = visit_expressions_mut(&mut e.expr, &mut replace);
+            let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+                &mut e.expr,
+                family,
+                &mut replace,
+            );
         }
     }
     if failed.is_some() {
@@ -595,18 +684,22 @@ pub(crate) fn inline_virtual_columns(
 /// `db.t.col` -> `t`.`col` for columns of the FROM clause: lookups replace a table by derived
 /// rows, which can only be referenced through the alias.
 pub(crate) fn strip_column_schemas(select: &mut Select, scope: &Scope) {
-    let _ = visit_expressions_mut(select, |e: &mut Expr| {
-        let resolved = match &*e {
-            Expr::CompoundIdentifier(parts) if parts.len() == 3 => {
-                scope.resolve(e).map(|(a, _)| (a, parts[2].clone()))
+    let _ = crate::analyzer::visit_expressions_mut_with_argument_kinds(
+        select,
+        scope.family,
+        |e: &mut Expr| {
+            let resolved = match &*e {
+                Expr::CompoundIdentifier(parts) if parts.len() == 3 => {
+                    scope.resolve(e).map(|(a, _)| (a, parts[2].clone()))
+                }
+                _ => None,
+            };
+            if let Some((a, col)) = resolved {
+                *e = Expr::CompoundIdentifier(vec![qident(&scope.aliases[a].0), col]);
             }
-            _ => None,
-        };
-        if let Some((a, col)) = resolved {
-            *e = Expr::CompoundIdentifier(vec![qident(&scope.aliases[a].0), col]);
-        }
-        ControlFlow::<()>::Continue(())
-    });
+            ControlFlow::<()>::Continue(())
+        },
+    );
 }
 
 /// Statement for full rebuilds: the SELECT as written, with the view's column list applied by a
@@ -737,4 +830,49 @@ pub(crate) fn expand_views(
         }
     }
     out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::Column;
+
+    /// PostgreSQL's `string_agg` is text over text and bytea over bytea (E3a): the kind follows the
+    /// first argument, and the bytea overload is never read as text.
+    #[test]
+    fn string_agg_is_text_only_over_text() {
+        let t = TableInfo {
+            schema: "s".into(),
+            name: "t".into(),
+            columns: vec![
+                Column::simple("label", "text"),
+                Column::simple("blob", "varbinary"),
+            ],
+            pk: vec![],
+            unique_keys: vec![],
+            cascades: vec![],
+            is_view: false,
+            view_bases: vec![],
+        };
+        let kind = |sql: &str, family| {
+            let e = sqlparser::parser::Parser::new(&sqlparser::dialect::PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut p| p.parse_expr())
+                .expect("an expression");
+            value_kind(&e, &t, family)
+        };
+        assert_eq!(
+            kind("string_agg(label, ',')", Family::Postgres),
+            ValueKind::Str
+        );
+        assert_eq!(
+            kind("string_agg(blob, '\\x2c'::bytea)", Family::Postgres),
+            ValueKind::Unknown,
+            "the bytea overload is bytea, not text"
+        );
+        assert_eq!(
+            kind("to_char(label, 'x')", Family::Postgres),
+            ValueKind::Str
+        );
+    }
 }
