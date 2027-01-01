@@ -733,8 +733,15 @@ impl TargetUnitPagesPg {
         self.cursor.is_exhausted()
     }
 
-    fn page_params(&self) -> Result<PgPageParams> {
-        pg_page_params(self.cursor.after(), &self.types)
+    fn page_params(&self) -> Result<(String, Vec<Param>)> {
+        pg_page(
+            &self.statement,
+            &self.units,
+            self.cursor.after(),
+            &self.types,
+            self.cursor.limit(),
+            None,
+        )
     }
 
     /// Execute one page on `conn`; the cursor retains only its owned last text key.
@@ -746,15 +753,7 @@ impl TargetUnitPagesPg {
         if self.cursor.is_exhausted() {
             return Ok(None);
         }
-        let (after, params) = self.page_params()?;
-        let sql = follow::page_sql(
-            &self.statement,
-            &self.units,
-            after.as_deref(),
-            self.cursor.limit(),
-            follow::NullOrder::Last,
-            None,
-        )?;
+        let (sql, params) = self.page_params()?;
         let rows = conn
             .client
             .query(sql.as_str(), &refs(&params))
@@ -851,8 +850,15 @@ impl SourceUnitPagesPg {
         self.cursor.is_exhausted()
     }
 
-    fn page_params(&self) -> Result<PgPageParams> {
-        pg_page_params(self.cursor.after(), &self.types)
+    fn page_params(&self) -> Result<(String, Vec<Param>)> {
+        pg_page(
+            &self.statement,
+            &self.units,
+            self.cursor.after(),
+            &self.types,
+            self.cursor.limit(),
+            Some(self.units.len()),
+        )
     }
 
     /// Execute one source page on `conn`, with the output-text wrapper rendered from the tree.
@@ -864,15 +870,7 @@ impl SourceUnitPagesPg {
         if self.cursor.is_exhausted() {
             return Ok(None);
         }
-        let (after, params) = self.page_params()?;
-        let sql = follow::page_sql(
-            &self.statement,
-            &self.units,
-            after.as_deref(),
-            self.cursor.limit(),
-            follow::NullOrder::Last,
-            Some(self.units.len()),
-        )?;
+        let (sql, params) = self.page_params()?;
         let rows = conn
             .client
             .query(sql.as_str(), &refs(&params))
@@ -958,33 +956,65 @@ fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
 }
 
-type PgPageParams = (Option<Vec<Option<Expr>>>, Vec<Param>);
-
-fn pg_page_params(after: Option<&[Datum]>, types: &[MvCol]) -> Result<PgPageParams> {
-    let Some(after) = after else {
-        return Ok((None, Vec::new()));
-    };
-    if after.len() != types.len() {
+fn pg_page(
+    statement: &crate::dialect::text::Statement,
+    units: &[Expr],
+    after: Option<&[Datum]>,
+    types: &[MvCol],
+    limit: usize,
+    text_units: Option<usize>,
+) -> Result<(String, Vec<Param>)> {
+    if units.len() != types.len() {
         bail!(
-            "a PostgreSQL page cursor holds {} components for {} unit columns",
-            after.len(),
+            "a PostgreSQL page has {} unit expressions for {} column types",
+            units.len(),
             types.len()
         );
     }
-    let mut next = 1;
-    let mut exprs = Vec::with_capacity(after.len());
-    let mut params = Vec::with_capacity(after.len());
-    for (value, col) in after.iter().zip(types) {
-        match bind_key(value, Some(col)) {
-            Some(text) => {
-                exprs.push(Some(Expr::value(SqlValue::Placeholder(format!("${next}")))));
-                params.push(Param(Some(text)));
-                next += 1;
-            }
-            None => exprs.push(None),
+    if let Some(values) = after {
+        if values.len() != types.len() {
+            bail!(
+                "a PostgreSQL page cursor holds {} components for {} unit columns",
+                values.len(),
+                types.len()
+            );
         }
     }
-    Ok((Some(exprs), params))
+    let indices = after.map(|values| {
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| bind_key(value, types.get(i)).map(|_| i))
+            .collect::<Vec<_>>()
+    });
+    let mut order = Vec::new();
+    let mut next = 1;
+    let sql = follow::page_sql(
+        statement,
+        units,
+        indices.as_deref(),
+        limit,
+        follow::NullOrder::Last,
+        text_units,
+        |i| {
+            order.push(i);
+            let n = next;
+            next += 1;
+            Expr::value(SqlValue::Placeholder(format!("${n}")))
+        },
+    )?;
+    let params = match after {
+        Some(values) => order
+            .into_iter()
+            .map(|i| {
+                let text = bind_key(&values[i], types.get(i))
+                    .expect("a non-NULL page component has a text binding");
+                Param(Some(text))
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    Ok((sql, params))
 }
 
 /// The quoted predicate expressions of `pos` and the columns behind them: a filter binds its keys
@@ -4326,16 +4356,41 @@ mod tests {
             col("_lv_u1", "varchar", "varchar(20)"),
             col("_lv_u2", "datetime", "datetime(6)"),
         ];
-        let after = vec![Datum::Int(5), Datum::Null, Datum::Date(0, 0, 0, 0, 0, 0, 0)];
-        let (exprs, params) = pg_page_params(Some(&after), &types).unwrap();
-        let exprs = exprs.expect("a resumed page has cursor expressions");
-        assert_eq!(params.len(), 1);
-        assert_eq!(params[0].0.as_deref(), Some("5"));
-        assert!(exprs[0].is_some());
-        assert!(exprs[1].is_none());
-        assert!(exprs[2].is_none());
-        let (first, empty) = pg_page_params(None, &types).unwrap();
-        assert!(first.is_none());
+        let units = types
+            .iter()
+            .map(|c| {
+                Expr::Identifier(crate::dialect::qident(
+                    crate::dialect::Family::Postgres,
+                    &c.name,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let statement = follow::target_units(
+            crate::dialect::Family::Postgres,
+            "s",
+            "items",
+            &units,
+            &units,
+            true,
+        );
+        let after = vec![Datum::Int(5), Datum::Bytes(b"x".to_vec()), Datum::Null];
+        let (sql, params) = pg_page(&statement, &units, Some(&after), &types, 64, None).unwrap();
+        assert_eq!(
+            params.iter().map(|p| p.0.as_deref()).collect::<Vec<_>>(),
+            vec![Some("5"), Some("5"), Some("x")]
+        );
+        assert!(sql.contains("$1") && sql.contains("$2") && sql.contains("$3"), "{sql}");
+
+        let zero_date = vec![
+            Datum::Int(5),
+            Datum::Null,
+            Datum::Date(0, 0, 0, 0, 0, 0, 0),
+        ];
+        let (_, params) = pg_page(&statement, &units, Some(&zero_date), &types, 64, None).unwrap();
+        assert_eq!(params.len(), 1, "NULL and zero-date components bind as NULL");
+        assert!(pg_page(&statement, &units, Some(&after[..2]), &types, 64, None).is_err());
+        let (first, empty) = pg_page(&statement, &units, None, &types, 64, None).unwrap();
+        assert!(first.contains("LIMIT 64"), "{first}");
         assert!(empty.is_empty());
     }
 
@@ -6875,6 +6930,8 @@ mod unit_pages_live {
     use super::*;
     use crate::livetest::{servers, Db};
 
+    type PageParity = (Vec<Key>, Vec<Key>, Vec<Key>, Vec<Key>);
+
     fn decoders(layout: &Layout) -> Vec<Column> {
         layout
             .unit_pos
@@ -6927,7 +6984,7 @@ mod unit_pages_live {
         };
         for server in &servers {
             let db = Db::new(server, "unit_pages").await.unwrap();
-            let result: Result<(Vec<Key>, Vec<Key>, Vec<Key>, Vec<Key>)> = async {
+            let result: Result<PageParity> = async {
                 db.client
                     .batch_execute(&format!(
                         "SET search_path TO {}; SET TimeZone='UTC'; SET DateStyle='ISO'",

@@ -2930,36 +2930,6 @@ fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
 /// The owned state of one keyset page walk. It owns the last page's raw values and the page size;
 /// it borrows neither a driver result nor a connection. A caller supplies a connection for each
 /// individual page, which is what lets B2 release a pool permit between pages.
-type PageParams = (Option<Vec<Option<Expr>>>, Vec<Value>);
-
-/// The cursor-value indices of the `?` placeholders in statement order. `resume` reuses one AST
-/// expression for the equality and inequality tests; PostgreSQL can share its numbered `$n`, but
-/// every MySQL `?` consumes a separate value. This mirrors the terms built by `follow::resume`.
-fn mysql_param_order(after: &[Value], units_len: usize, nulls: follow::NullOrder) -> Vec<usize> {
-    let mut order = Vec::new();
-    for (i, current) in after.iter().enumerate() {
-        if matches!(current, Value::NULL) && nulls == follow::NullOrder::Last {
-            continue;
-        }
-        for (j, previous) in after.iter().enumerate().take(i) {
-            if !matches!(previous, Value::NULL) {
-                order.push(j);
-            }
-        }
-        if !matches!(current, Value::NULL) {
-            order.push(i);
-        }
-    }
-    if after.len() < units_len {
-        for (j, value) in after.iter().enumerate() {
-            if !matches!(value, Value::NULL) {
-                order.push(j);
-            }
-        }
-    }
-    order
-}
-
 pub(crate) struct PageCursor<V> {
     after: Option<Vec<V>>,
     limit: usize,
@@ -3081,30 +3051,45 @@ impl UnitPages {
         self.cursor.is_exhausted()
     }
 
-    fn page_params(&self) -> Result<PageParams> {
-        let Some(after) = self.cursor.after() else {
-            return Ok((None, Vec::new()));
-        };
-        if after.len() != self.units.len() {
-            bail!(
-                "a page cursor holds {} components for {} unit expressions",
-                after.len(),
-                self.units.len()
-            );
-        }
-        let mut exprs = Vec::with_capacity(after.len());
-        for value in after {
-            if matches!(value, Value::NULL) {
-                exprs.push(None);
-            } else {
-                exprs.push(Some(Expr::value(SqlValue::Placeholder("?".into()))));
+    fn page_params(&self) -> Result<(String, Vec<Value>)> {
+        let values = self.cursor.after();
+        if let Some(values) = values {
+            if values.len() != self.units.len() {
+                bail!(
+                    "a page cursor holds {} components for {} unit expressions",
+                    values.len(),
+                    self.units.len()
+                );
             }
         }
-        let params = mysql_param_order(after, self.units.len(), follow::NullOrder::First)
-            .into_iter()
-            .map(|i| Datum::from_value(after[i].clone()).to_value())
-            .collect();
-        Ok((Some(exprs), params))
+        let after = values.map(|values| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (!matches!(value, Value::NULL)).then_some(i))
+                .collect::<Vec<_>>()
+        });
+        let mut order = Vec::new();
+        let sql = follow::page_sql(
+            &self.statement,
+            &self.units,
+            after.as_deref(),
+            self.cursor.limit(),
+            follow::NullOrder::First,
+            None,
+            |i| {
+                order.push(i);
+                Expr::value(SqlValue::Placeholder("?".into()))
+            },
+        )?;
+        let params = match values {
+            Some(values) => order
+                .into_iter()
+                .map(|i| Datum::from_value(values[i].clone()).to_value())
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok((sql, params))
     }
 
     /// Read one page on `conn`; no result set or connection is retained between calls.
@@ -3116,15 +3101,7 @@ impl UnitPages {
         if self.cursor.is_exhausted() {
             return Ok(None);
         }
-        let (after, params) = self.page_params()?;
-        let sql = follow::page_sql(
-            &self.statement,
-            &self.units,
-            after.as_deref(),
-            self.cursor.limit(),
-            follow::NullOrder::First,
-            None,
-        )?;
+        let (sql, params) = self.page_params()?;
         let rows: Vec<Row> = conn.exec(sql, params).await?;
         if self.source {
             Metrics::add(&metrics.source_queries, 1);
@@ -7434,27 +7411,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mysql_page_parameters_follow_every_placeholder_occurrence() {
-        let values = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
-        assert_eq!(
-            mysql_param_order(&values, 3, follow::NullOrder::First),
-            vec![0, 0, 1, 0, 1, 2]
-        );
-        assert_eq!(
-            mysql_param_order(&values[..2], 3, follow::NullOrder::First),
-            vec![0, 0, 1, 0, 1]
-        );
-        let with_null = vec![Value::Int(1), Value::NULL];
-        assert_eq!(
-            mysql_param_order(&with_null, 2, follow::NullOrder::First),
-            vec![0, 0]
-        );
-        assert_eq!(
-            mysql_param_order(&with_null, 2, follow::NullOrder::Last),
-            vec![0]
-        );
-    }
 
     /// A chunk is a chunk filter: at least one key, at most what its parameters allow.
     #[test]

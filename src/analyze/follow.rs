@@ -102,44 +102,69 @@ fn or_all(parts: Vec<Expr>) -> Expr {
     }
 }
 
-/// The strict lexicographic predicate after `after`. Each `Some` is the parameter expression for
-/// one non-NULL cursor component; `None` is a NULL component. The expressions are reused for the
-/// equality and inequality tests, so a component has exactly one bind value, as in
-/// `UnitChunk::filter_in`. A short cursor is a strict prefix and closes the walk on its prefix.
-pub(crate) fn resume(units: &[Expr], after: &[Option<Expr>], nulls: NullOrder) -> Option<Expr> {
+fn resume_prefix<F>(prefix: &[Option<usize>], units: &[Expr], param: &mut F) -> Vec<Expr>
+where
+    F: FnMut(usize) -> Expr,
+{
+    prefix
+        .iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let expr = Expr::Nested(Box::new(units[i].clone()));
+            match part {
+                Some(&at) => binary(expr, BinaryOperator::Eq, param(at)),
+                None => Expr::IsNull(Box::new(expr)),
+            }
+        })
+        .collect()
+}
+
+/// The strict lexicographic predicate after `after`. `Some(i)` names cursor component `i`;
+/// `None` is a NULL component. `param(i)` is called for every placeholder occurrence, so MySQL
+/// can bind one value per `?` and PostgreSQL can number every occurrence independently. A short
+/// cursor is a strict prefix and closes the walk on its prefix.
+pub(crate) fn resume<F>(
+    units: &[Expr],
+    after: &[Option<usize>],
+    nulls: NullOrder,
+    mut param: F,
+) -> Option<Expr>
+where
+    F: FnMut(usize) -> Expr,
+{
     if after.is_empty() {
         return None;
     }
     let mut terms = Vec::new();
-    let mut prefix = Vec::new();
+    let mut prefix: Vec<Option<usize>> = Vec::new();
     for (unit, after) in units.iter().zip(after) {
         let expr = Expr::Nested(Box::new(unit.clone()));
         match after {
-            Some(param) => {
+            Some(&at) => {
+                let mut term = resume_prefix(&prefix, units, &mut param);
                 let later = match nulls {
                     NullOrder::Last => or_all(vec![
-                        binary(expr.clone(), BinaryOperator::Gt, param.clone()),
+                        binary(expr.clone(), BinaryOperator::Gt, param(at)),
                         Expr::IsNull(Box::new(expr.clone())),
                     ]),
-                    NullOrder::First => binary(expr.clone(), BinaryOperator::Gt, param.clone()),
+                    NullOrder::First => binary(expr.clone(), BinaryOperator::Gt, param(at)),
                 };
-                let mut term = prefix.clone();
                 term.push(later);
                 terms.push(and_all(term));
-                prefix.push(binary(expr, BinaryOperator::Eq, param.clone()));
+                prefix.push(Some(at));
             }
             None => {
                 if nulls == NullOrder::First {
-                    let mut term = prefix.clone();
+                    let mut term = resume_prefix(&prefix, units, &mut param);
                     term.push(Expr::IsNotNull(Box::new(expr.clone())));
                     terms.push(and_all(term));
                 }
-                prefix.push(Expr::IsNull(Box::new(expr)));
+                prefix.push(None);
             }
         }
     }
     if prefix.len() < units.len() {
-        terms.push(and_all(prefix));
+        terms.push(and_all(resume_prefix(&prefix, units, &mut param)));
     }
     Some(or_all(terms))
 }
@@ -422,13 +447,17 @@ pub(crate) fn target_units(
 /// retained; only the selection, explicit NULL ordering and LIMIT change. `after == None` is the
 /// first page. The returned tree is printed by the dialect's one printer, never assembled as SQL
 /// text here.
-fn page_query(
+fn page_query<F>(
     st: &Statement,
     units: &[Expr],
-    after: Option<&[Option<Expr>]>,
+    after: Option<&[Option<usize>]>,
     limit: usize,
     nulls: NullOrder,
-) -> Result<Query, Unsupported> {
+    param: &mut F,
+) -> Result<Query, Unsupported>
+where
+    F: FnMut(usize) -> Expr,
+{
     if after.is_some_and(|a| a.len() > units.len()) {
         return Err(Unsupported {
             form: format!(
@@ -460,7 +489,7 @@ fn page_query(
             *item = SelectItem::UnnamedExpr(Expr::Identifier(Ident::new(w)));
         }
     }
-    let predicate = resume(units, after.unwrap_or(&[]), nulls);
+    let predicate = resume(units, after.unwrap_or(&[]), nulls, param);
     s.selection = both(s.selection.as_ref(), predicate);
     let mut order = Vec::with_capacity(units.len() * 2);
     for unit in units {
@@ -564,15 +593,19 @@ fn text_page(q: Query, units: usize) -> Result<Query, Unsupported> {
 /// Render one page of `st` in its own family's SQL. `text_units` is used by the PostgreSQL source:
 /// its ordinary session reads the inner units query through an output-text wrapper, while the
 /// MySQL family and the PostgreSQL target use the statement directly.
-pub(crate) fn page_sql(
+pub(crate) fn page_sql<F>(
     st: &Statement,
     units: &[Expr],
-    after: Option<&[Option<Expr>]>,
+    after: Option<&[Option<usize>]>,
     limit: usize,
     nulls: NullOrder,
     text_units: Option<usize>,
-) -> Result<String, Unsupported> {
-    let q = page_query(st, units, after, limit, nulls)?;
+    mut param: F,
+) -> Result<String, Unsupported>
+where
+    F: FnMut(usize) -> Expr,
+{
+    let q = page_query(st, units, after, limit, nulls, &mut param)?;
     let q = match text_units {
         Some(n) => text_page(q, n)?,
         None => q,
@@ -1030,7 +1063,7 @@ mod page_tests {
             .collect()
     }
 
-    fn param(family: Family, n: usize) -> Expr {
+    fn placeholder(family: Family, n: usize) -> Expr {
         let text = match family {
             Family::Mysql => "?".to_string(),
             Family::Postgres => format!("${n}"),
@@ -1038,19 +1071,64 @@ mod page_tests {
         Expr::value(Value::Placeholder(text))
     }
 
+    fn resume_for_test(
+        family: Family,
+        units: &[Expr],
+        after: &[Option<usize>],
+        nulls: NullOrder,
+    ) -> (String, Vec<usize>) {
+        let mut order = Vec::new();
+        let mut next = 1;
+        let expr = resume(units, after, nulls, |i| {
+            order.push(i);
+            let n = next;
+            next += 1;
+            placeholder(family, n)
+        })
+        .unwrap();
+        (print(family, &expr).unwrap(), order)
+    }
+
+    fn page_for_test(
+        family: Family,
+        st: &Statement,
+        units: &[Expr],
+        after: Option<&[Option<usize>]>,
+        limit: usize,
+        nulls: NullOrder,
+        text_units: Option<usize>,
+    ) -> Result<(String, Vec<usize>), Unsupported> {
+        let mut order = Vec::new();
+        let mut next = 1;
+        let sql = page_sql(st, units, after, limit, nulls, text_units, |i| {
+            order.push(i);
+            let n = next;
+            next += 1;
+            placeholder(family, n)
+        })?;
+        Ok((sql, order))
+    }
+
     #[test]
-    fn resume_follows_the_declared_null_order() {
+    fn resume_follows_the_declared_null_order_and_binds_every_occurrence() {
         for family in [Family::Mysql, Family::Postgres] {
             let units = units(family);
-            let after = vec![Some(param(family, 1)), None];
-            let first = resume(&units, &after, NullOrder::First).unwrap();
-            let first = print(family, &first).unwrap();
+            let after = vec![Some(0), None];
+            let (first, first_order) = resume_for_test(family, &units, &after, NullOrder::First);
             assert!(first.contains(">"), "{family:?}: {first}");
             assert!(first.contains("IS NOT NULL"), "{family:?}: {first}");
-            let last = resume(&units, &after, NullOrder::Last).unwrap();
-            let last = print(family, &last).unwrap();
+            assert_eq!(first_order, vec![0, 0], "{family:?}: {first}");
+            let (last, last_order) = resume_for_test(family, &units, &after, NullOrder::Last);
             assert!(last.contains(">"), "{family:?}: {last}");
             assert!(last.contains("IS NULL"), "{family:?}: {last}");
+            assert_eq!(last_order, vec![0], "{family:?}: {last}");
+
+            let full = vec![Some(0), Some(1)];
+            let (_, order) = resume_for_test(family, &units, &full, NullOrder::First);
+            assert_eq!(order, vec![0, 0, 1], "{family:?}: full composite key");
+            let prefix = vec![Some(0)];
+            let (_, order) = resume_for_test(family, &units, &prefix, NullOrder::First);
+            assert_eq!(order, vec![0, 0], "{family:?}: strict prefix");
         }
     }
 
@@ -1059,7 +1137,8 @@ mod page_tests {
         for family in [Family::Mysql, Family::Postgres] {
             let units = units(family);
             let st = target_units(family, "s", "t", &units, &units, false);
-            let sql = page_sql(
+            let (sql, _) = page_for_test(
+                family,
                 &st,
                 &units,
                 None,
@@ -1086,7 +1165,7 @@ mod page_tests {
     fn postgres_source_pages_use_the_output_text_wrapper() {
         let units = units(Family::Postgres);
         let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
-        let sql = page_sql(&st, &units, None, 2, NullOrder::Last, Some(2)).unwrap();
+        let (sql, _) = page_for_test(Family::Postgres, &st, &units, None, 2, NullOrder::Last, Some(2)).unwrap();
         assert!(sql.contains("pg_catalog.format"), "{sql}");
         assert!(sql.contains("_lv_page"), "{sql}");
         assert!(sql.contains("c1"), "{sql}");
@@ -1096,7 +1175,10 @@ mod page_tests {
     fn a_cursor_longer_than_the_unit_is_refused() {
         let units = units(Family::Postgres);
         let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
-        let after = vec![Some(param(Family::Postgres, 1)); 3];
-        assert!(page_sql(&st, &units, Some(&after), 2, NullOrder::Last, None).is_err());
+        let after = vec![Some(0); 3];
+        assert!(
+            page_for_test(Family::Postgres, &st, &units, Some(&after), 2, NullOrder::Last, None)
+                .is_err()
+        );
     }
 }
