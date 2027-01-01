@@ -78,11 +78,15 @@ fn cell_text(value: mysql_async::Value) -> String {
     }
 }
 
-fn tree_rows(text: &str) -> u64 {
+fn actual_rows_max(text: &str) -> u64 {
     let mut max = 0;
     let mut rest = text;
-    while let Some(i) = rest.find("rows=") {
-        rest = &rest[i + 5..];
+    while let Some(i) = rest.find("actual time=") {
+        rest = &rest[i + "actual time=".len()..];
+        let Some(j) = rest.find(" rows=") else {
+            break;
+        };
+        rest = &rest[j + " rows=".len()..];
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
         if let Ok(n) = digits.parse::<u64>() {
             max = max.max(n);
@@ -95,47 +99,39 @@ fn tree_rows(text: &str) -> u64 {
 #[derive(Debug)]
 struct Count {
     examined: u64,
+    sent: u64,
     temp: bool,
     plan: String,
 }
 
-async fn explain_count(c: &mut mysql_async::Conn, sql: &str) -> Result<Count> {
-    let rs: Vec<mysql_async::Row> = c.query(format!("EXPLAIN ANALYZE {sql}")).await?;
-    let mut examined = 0;
-    let mut estimated = 0;
-    let mut temp = false;
+async fn status_value(c: &mut mysql_async::Conn, name: &str) -> Result<u64> {
+    let rs = rows(c, &format!("SHOW SESSION STATUS LIKE '{name}'")).await?;
+    let value = rs
+        .first()
+        .and_then(|r| r.get(1))
+        .and_then(Clone::clone)
+        .context("missing session status value")?;
+    Ok(value.parse()?)
+}
+
+async fn measure(c: &mut mysql_async::Conn, sql: &str) -> Result<Count> {
+    let before = status_value(c, "Created_tmp_tables").await?;
+    let result: Vec<mysql_async::Row> = c.query(sql).await?;
+    let after = status_value(c, "Created_tmp_tables").await?;
+    let plan_rows: Vec<mysql_async::Row> = c.query(format!("EXPLAIN ANALYZE {sql}")).await?;
     let mut plan = String::new();
-    for r in rs {
-        for (i, col) in r.columns_ref().iter().enumerate() {
-            let name = col.name_str().to_ascii_lowercase();
-            let Some(value) = r.get::<Option<mysql_async::Value>, _>(i).flatten() else {
-                continue;
-            };
-            let text = cell_text(value);
-            plan.push_str(&text);
-            plan.push('\n');
-            let lower = text.to_ascii_lowercase();
-            temp |= lower.contains("temporary") || lower.contains("temp table");
-            if name == "explain" || text.contains("rows=") {
-                examined = examined.max(tree_rows(&text));
-            }
-            if name.contains("r_rows") || name == "rows_examined" {
-                if let Ok(n) = text.parse::<f64>() {
-                    examined = examined.max(n as u64);
-                }
-            } else if name == "rows" {
-                if let Ok(n) = text.parse::<f64>() {
-                    estimated = estimated.max(n as u64);
-                }
+    for r in plan_rows {
+        for i in 0..r.columns_ref().len() {
+            if let Some(value) = r.get::<Option<mysql_async::Value>, _>(i).flatten() {
+                plan.push_str(&cell_text(value));
+                plan.push('\n');
             }
         }
     }
-    if examined == 0 {
-        examined = estimated;
-    }
     Ok(Count {
-        examined,
-        temp,
+        examined: actual_rows_max(&plan),
+        sent: result.len() as u64,
+        temp: after > before,
         plan,
     })
 }
@@ -218,6 +214,18 @@ async fn assert_lookup_oracle(
         actual,
         expected
     );
+    if spec.name == "r_target_fanout" && filter == "unit IN (1, 2, 999)" {
+        let plain: Vec<mysql_async::Row> = c
+            .query(format!("SELECT {list} FROM `{}` WHERE {filter}", spec.name))
+            .await?;
+        let distinct: Vec<mysql_async::Row> = c.query(main.as_str()).await?;
+        ensure!(
+            plain.len() > distinct.len(),
+            "the 1:N fixture must show why DISTINCT is retained: {} plain rows vs {} distinct rows",
+            plain.len(),
+            distinct.len()
+        );
+    }
     Ok(())
 }
 
@@ -255,54 +263,86 @@ fn reg_target_unit_reads_match_main_statements() {
 #[test]
 fn reg_target_lookup_cost_is_flat_without_a_temp_table() {
     scenario("reg_target_lookup_cost", |ctx| async move {
-        let ddl = [
-            "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL)",
-            "INSERT INTO entities VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)",
+        let ddl: Vec<String> = vec![
+            "CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL)".into(),
+            "CREATE TABLE items (id INT PRIMARY KEY, entity_id INT NOT NULL, qty INT NOT NULL)"
+                .into(),
+            "INSERT INTO entities VALUES (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)"
+                .into(),
+            "INSERT INTO items VALUES (1, 1, 1), (2, 2, 1), (3, 3, 1), (4, 4, 1), (5, 5, 1), (6, 6, 1), (7, 7, 1), (8, 8, 1), (9, 9, 1), (10, 10, 1)"
+                .into(),
         ];
+        let ddl_refs: Vec<&str> = ddl.iter().map(String::as_str).collect();
         let specs = vec![ViewSpec::new(
-            "r_cost_keyed",
+            "r_cost_grouped",
             Kind::Incremental,
-            "SELECT id, grp FROM entities",
+            "SELECT e.id AS unit, COUNT(i.id) AS n FROM entities e JOIN items i ON i.entity_id = e.id GROUP BY e.id",
         )];
-        let (db, mut eng) = setup(&ctx, "reg_target_lookup_cost", &ddl, &specs, &[]).await?;
+        let (db, mut eng) = setup(
+            &ctx,
+            "reg_target_lookup_cost",
+            &ddl_refs,
+            &specs,
+            &[],
+        )
+        .await?;
         let mut c = db.conn().await?;
-        let rewritten = "SELECT id FROM r_cost_keyed WHERE id = 1";
-        let main = "SELECT DISTINCT id FROM r_cost_keyed WHERE id = 1";
-        let mut small: Option<Count> = None;
+        let plan = plan_of(&db, "r_cost_grouped", &specs[0].definition).await?;
+        let layout = mv::probe(&mut c, &db.name, &plan).await?;
+        let list = layout.unit_cols().join(", ");
+        ensure!(
+            layout.identity == layout.unit_pos,
+            "the counted fixture must have one target row per unit"
+        );
+        let mut small: std::collections::HashMap<String, Count> = Default::default();
         for (label, first, last) in [("N", 11, 10), ("10N", 11, 100)] {
             if first <= last {
                 let values = (first..=last)
-                    .map(|id| format!("({id}, {})", id % 7))
+                    .map(|id| format!("({id}, {}, 1)", (id - 11) / 9 + 1))
                     .collect::<Vec<_>>()
                     .join(",");
-                exec(&mut c, &format!("INSERT INTO entities VALUES {values}")).await?;
+                exec(&mut c, &format!("INSERT INTO items VALUES {values}")).await?;
             }
             eng.wait_caught_up(&mut c, t_catchup()).await?;
             verify(&ctx, &mut eng, &db, &specs, label).await?;
-            exec(&mut c, "ANALYZE TABLE r_cost_keyed").await?;
-            let new = explain_count(&mut c, rewritten).await?;
-            let old = explain_count(&mut c, main).await?;
-            let sent = scalar_i64(&mut c, &format!("SELECT COUNT(*) FROM ({rewritten}) q")).await?;
-            ctx.log(format!(
-                "[{label}] rewritten examined={} sent={sent} temp={} plan={:?}; main examined={} temp={} plan={:?}",
-                new.examined, new.temp, new.plan, old.examined, old.temp, old.plan
-            ));
-            ensure!(
-                !new.temp,
-                "rewritten lookup created a temp table: {}",
-                new.plan
-            );
-            ensure!(
-                new.examined <= old.examined,
-                "rewritten examined more: {new:?} vs {old:?}"
-            );
-            if let Some(small) = &small {
+            exec(&mut c, "ANALYZE TABLE r_cost_grouped").await?;
+            let filter = "unit IN (1, 2, 999)";
+            let statements = [
+                (
+                    "lookup",
+                    format!("SELECT {list} FROM `r_cost_grouped` WHERE {filter}"),
+                    format!("SELECT DISTINCT {list} FROM `r_cost_grouped` WHERE {filter}"),
+                ),
+                (
+                    "cursor",
+                    format!("SELECT {list} FROM `r_cost_grouped` ORDER BY {list}"),
+                    format!("SELECT DISTINCT {list} FROM `r_cost_grouped` ORDER BY {list}"),
+                ),
+            ];
+            for (kind, rewritten, main) in statements {
+                let new = measure(&mut c, &rewritten).await?;
+                let old = measure(&mut c, &main).await?;
+                let expected = if kind == "lookup" { 2 } else { 10 };
+                ctx.log(format!(
+                    "[{label}/{kind}] rewritten examined={} sent={} temp={} plan={:?}; main examined={} sent={} temp={} plan={:?}",
+                    new.examined, new.sent, new.temp, new.plan, old.examined, old.sent, old.temp, old.plan
+                ));
+                ensure!(new.examined > 0, "no actual row count in {new:?}");
+                ensure!(new.sent == expected, "{kind}: expected {expected} rows sent");
+                ensure!(old.sent == new.sent, "{kind}: main sent a different unit count");
+                ensure!(!new.temp, "rewritten {kind} created a temp table: {}", new.plan);
                 ensure!(
-                    new.examined == small.examined,
-                    "rows examined grew from N to 10N: {small:?} vs {new:?}"
+                    new.examined <= old.examined,
+                    "rewritten {kind} examined more: {new:?} vs {old:?}"
                 );
-            } else {
-                small = Some(new);
+                if let Some(previous) = small.get(kind) {
+                    ensure!(
+                        new.examined == previous.examined,
+                        "{kind}: rows examined grew from N to 10N: {previous:?} vs {new:?}"
+                    );
+                } else {
+                    small.insert(kind.to_string(), new);
+                }
             }
         }
         eng.stop().await

@@ -5366,6 +5366,26 @@ mod live {
         got.len() == want.len() && want.iter().all(|key| got.contains(key.as_ref()))
     }
 
+    fn plan_actual_rows(text: &str) -> (u64, u64) {
+        let mut first = None;
+        let mut max = 0;
+        let mut rest = text;
+        while let Some(i) = rest.find("actual time=") {
+            rest = &rest[i + "actual time=".len()..];
+            let Some(j) = rest.find(" rows=") else {
+                break;
+            };
+            rest = &rest[j + " rows=".len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                first.get_or_insert(n);
+                max = max.max(n);
+            }
+            rest = &rest[digits.len()..];
+        }
+        (first.unwrap_or(0), max)
+    }
+
     struct CountedRead {
         units: UnitSet,
         peak: usize,
@@ -6870,6 +6890,29 @@ mod live {
             );
             drop(cursor);
 
+            let mut loose_cursor = TargetUnitsPg::new(&c, &s, "wn", &loose, 2, &m);
+            let mut loose_actual = UnitSet::default();
+            while let Some(keys) = loose_cursor.next_keys().await.unwrap() {
+                for key in keys {
+                    loose_actual.insert(key);
+                }
+            }
+            let loose_want = sql_unit_keys(
+                &db,
+                &format!(
+                    "SELECT (id)::text FROM {s}.wn GROUP BY id ORDER BY (id) NULLS LAST"
+                ),
+                &loose,
+            )
+            .await
+            .unwrap();
+            assert!(
+                same_units(&loose_actual, &loose_want),
+                "non-unique whole-view cursor: {loose_actual:?} vs {loose_want:?}"
+            );
+            drop(loose_cursor);
+
+            let mut small = None;
             for n in [3, 30] {
                 let table = format!("cost_{n}");
                 let create = create_table_sql(&unique, &s, &table, None);
@@ -6879,21 +6922,47 @@ mod live {
                     .join(",");
                 let insert = format!("INSERT INTO {s}.{table} VALUES {values}");
                 db.exec(&[create.as_str(), insert.as_str()]).await.unwrap();
-                let rewritten = format!(
-                    "EXPLAIN (ANALYZE, FORMAT TEXT) SELECT id FROM {s}.{table} WHERE id = 1"
-                );
-                let rows = db.rows(&rewritten).await.unwrap();
-                let plan = rows
+                let rewritten = format!("SELECT id FROM {s}.{table} WHERE id = 1");
+                let main = format!("SELECT DISTINCT id FROM {s}.{table} WHERE id = 1");
+                let new_plan = db
+                    .rows(&format!("EXPLAIN (ANALYZE, FORMAT TEXT) {rewritten}"))
+                    .await
+                    .unwrap()
                     .into_iter()
                     .flatten()
                     .flatten()
                     .collect::<Vec<_>>()
                     .join("\n");
-                assert!(plan.contains("rows=1"), "{n}: {plan}");
-                assert!(
-                    !plan.contains("Sort") && !plan.contains("Hash Aggregate"),
-                    "{n}: deduplication remained in the plan: {plan}"
+                let old_plan = db
+                    .rows(&format!("EXPLAIN (ANALYZE, FORMAT TEXT) {main}"))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (new_sent, new_examined) = plan_actual_rows(&new_plan);
+                let (old_sent, old_examined) = plan_actual_rows(&old_plan);
+                println!(
+                    "PG-COST n={n} rewritten sent={new_sent} examined={new_examined} main sent={old_sent} examined={old_examined}\n{new_plan}\n{old_plan}"
                 );
+                assert_eq!(new_sent, 1, "{n}: {new_plan}");
+                assert_eq!(old_sent, new_sent, "{n}: {old_plan}");
+                assert!(new_examined > 0, "{n}: {new_plan}");
+                assert!(
+                    new_examined <= old_examined,
+                    "{n}: rewritten examined more: {new_examined} vs {old_examined}"
+                );
+                assert!(
+                    !new_plan.contains("Sort") && !new_plan.contains("Hash Aggregate"),
+                    "{n}: deduplication remained in the plan: {new_plan}"
+                );
+                if let Some((_, previous)) = small {
+                    assert_eq!(new_examined, previous, "{n}: rows examined grew");
+                } else {
+                    small = Some((new_sent, new_examined));
+                }
             }
             drop(c);
             db.cleanup().await;
