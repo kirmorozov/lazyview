@@ -6,6 +6,7 @@ fix=$(mktemp -d "${TMPDIR:-/tmp}/ci-test-bin-selftest.XXXXXX")
 trap 'rm -rf "$fix"' EXIT
 mkdir -p "$fix/ci-bins/deps"
 passes=0
+prefix=alpha::
 fail() { echo "FAIL: $*" >&2; exit 1; }
 run_case() {
   local label=$1 want_rc=$2 want_text=$3; shift 3
@@ -45,7 +46,9 @@ cat >"$fix/ci-bins/deps/shared" <<'STUB'
 set -u
 if [ "${1:-}" = "--list" ]; then
   case ${0##*/} in
-    shared) printf '%s\n' 'alpha::alpha_case: test' 'alpha::alpha_case_extra: test' 'beta::beta_case: test' ;;
+    shared)
+      alpha_prefix=alpha:: beta_prefix=beta::
+      printf '%s\n' "${alpha_prefix}alpha_case: test" "${alpha_prefix}alpha_case_extra: test" "${beta_prefix}beta_case: test" ;;
     gamma) printf '%s\n' 'gamma_case: test' ;;
   esac
   exit 0
@@ -66,33 +69,33 @@ printf 'integration-a\talpha beta\nintegration-b\tgamma\n' >"$fix/groups.tsv"
 
 : >"$fix/record"
 run_case 'exact filter rewrite' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --exact alpha_case
-assert_eq "$(cat "$fix/record")" 'shared|--exact alpha::alpha_case' 'exact filter was not qualified'
+assert_eq "$(cat "$fix/record")" "shared|--exact ${prefix}alpha_case" 'exact filter was not qualified'
 : >"$fix/record"
 run_case 'substring filter rewrite' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --color never alpha_sub
-assert_eq "$(cat "$fix/record")" 'shared|--color never alpha::alpha_sub' 'substring filter was not qualified'
+assert_eq "$(cat "$fix/record")" "shared|--color never ${prefix}alpha_sub" 'substring filter was not qualified'
 : >"$fix/record"
 run_case 'whole-suite filter and skip rewrite' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --test-threads=1 --skip old_skip
-assert_eq "$(cat "$fix/record")" 'shared|--test-threads=1 --skip alpha::old_skip alpha::' 'whole-suite filter or skip was not qualified'
+assert_eq "$(cat "$fix/record")" "shared|--test-threads=1 --skip ${prefix}old_skip ${prefix}" 'whole-suite filter or skip was not qualified'
 : >"$fix/record"
 run_case 'equals-form skip rewrite' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --skip=old_skip
-assert_eq "$(cat "$fix/record")" 'shared|--skip=alpha::old_skip alpha::' 'equals-form skip was not qualified'
+assert_eq "$(cat "$fix/record")" "shared|--skip=${prefix}old_skip ${prefix}" 'equals-form skip was not qualified'
 printf 'gamma\tci-bins/deps/gamma\n' >"$fix/legacy.tsv"
 : >"$fix/record"
 run_case 'legacy manifest remains 1:1' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" legacy.tsv gamma -- --exact gamma_case
 assert_eq "$(cat "$fix/record")" 'gamma|--exact gamma_case' 'legacy exact filter changed'
 : >"$fix/record"
-run_case 'already qualified exact name is not prefixed twice' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --exact alpha::alpha_case
-assert_eq "$(cat "$fix/record")" 'shared|--exact alpha::alpha_case' 'qualified exact name changed'
+run_case 'already qualified exact name is not prefixed twice' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --exact "${prefix}alpha_case"
+assert_eq "$(cat "$fix/record")" "shared|--exact ${prefix}alpha_case" 'qualified exact name changed'
 : >"$fix/record"
 run_case 'short libtest option is not a filter' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- -h
-assert_eq "$(cat "$fix/record")" 'shared|-h alpha::' 'short option was qualified as a test name'
+assert_eq "$(cat "$fix/record")" "shared|-h ${prefix}" 'short option was qualified as a test name'
 : >"$fix/record"
 run_case 'missing skip value is red' 1 '--skip needs a test name' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --skip
 : >"$fix/record"
 run_case 'missing option value is red' 1 'an option is missing its value' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --color --exact alpha_case
 : >"$fix/record"
 run_case 'missing suite does not stop later suites' 1 'suite "missing"' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha missing gamma -- --exact alpha_case
-assert_contains "$(cat "$fix/record")" 'shared|--exact alpha::alpha_case' 'first suite did not run'
+assert_contains "$(cat "$fix/record")" "shared|--exact ${prefix}alpha_case" 'first suite did not run'
 assert_contains "$(cat "$fix/record")" 'gamma|--exact alpha_case' 'later suite did not run after a missing suite'
 
 printf 'alpha alpha_case\nbeta beta_case\n' >"$fix/slow.txt"
