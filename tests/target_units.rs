@@ -280,6 +280,85 @@ fn target_unit_pages_match_the_streaming_cursor_without_holding_a_connection() {
     });
 }
 
+#[test]
+fn unit_pages_match_cursors_for_composite_null_collation_timestamp_and_time_keys() {
+    scenario("mv_unit_pages_type_matrix", |ctx| async move {
+        let db = ctx.new_db("mv_tu_type_matrix").await?;
+        let mut c = db.conn().await?;
+        exec(
+            &mut c,
+            "CREATE TABLE page_types (id INT PRIMARY KEY, a INT NULL, \
+             b VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL, \
+             ts TIMESTAMP NULL, t TIME(6) NULL)",
+        )
+        .await?;
+        exec(
+            &mut c,
+            "INSERT INTO page_types VALUES \
+             (1, NULL, 'Alpha', '2024-01-01 00:00:00', '02:03:04.000005'), \
+             (2, NULL, 'alpha', '2024-01-01 00:00:00', '02:03:04.000005'), \
+             (3, 1, 'Beta', '2024-01-02 03:04:05.000006', '-01:02:03.000004'), \
+             (4, 1, 'beta', '2024-01-02 03:04:05.000006', '-01:02:03.000004'), \
+             (5, 2, NULL, NULL, NULL), \
+             (6, 2, 'Gamma', '2024-01-03 00:00:00', '25:00:00.000001'), \
+             (7, NULL, NULL, '2024-01-04 00:00:00', '00:00:00.000001')",
+        )
+        .await?;
+        let plan = plan_of(
+            &db,
+            "mv_tu_type_matrix",
+            "SELECT a, b, ts, t, COUNT(*) AS n FROM page_types GROUP BY a, b, ts, t",
+        )
+        .await?;
+        let layout = mv::probe(&mut c, &db.name, &plan).await?;
+        assert_eq!(layout.unit_pos.len(), 4, "{:?}", plan.unit_exprs);
+        assert!(layout.epoch.contains(&layout.unit_pos[2]), "{:?}", layout.epoch);
+        let m = lazyview::Metrics::default();
+        let table = "mv_tu_type_matrix_target";
+        build_target(&db, &plan, &layout, table, &m).await?;
+
+        let mut source_pages = mv::UnitPages::source(&plan, &layout, 2)?;
+        let mut paged_source = Vec::new();
+        while let Some(keys) = source_pages.next_keys(&mut c, &m).await? {
+            assert!(keys.len() <= 2);
+            paged_source.extend(keys);
+        }
+        let mut source_cursor_conn = db.conn().await?;
+        let mut source_cursor =
+            mv::source_units(&mut source_cursor_conn, &plan, &layout, 2, &m).await?;
+        let mut streamed_source = Vec::new();
+        while let Some(keys) = source_cursor.next_keys().await? {
+            streamed_source.extend(keys);
+        }
+        assert_eq!(paged_source, streamed_source, "source page/cursor parity");
+
+        let mut target_pages = mv::UnitPages::target(&plan, &layout, &db.name, table, 2)?;
+        let mut paged_target = Vec::new();
+        while let Some(keys) = target_pages.next_keys(&mut c, &m).await? {
+            assert!(keys.len() <= 2);
+            paged_target.extend(keys);
+        }
+        let mut target_cursor_conn = db.conn().await?;
+        let mut target_cursor = mv::target_units(
+            &mut target_cursor_conn,
+            &db.name,
+            table,
+            &plan,
+            &layout,
+            2,
+            &m,
+        )
+        .await?;
+        let mut streamed_target = Vec::new();
+        while let Some(keys) = target_cursor.next_keys().await? {
+            streamed_target.extend(keys);
+        }
+        assert_eq!(paged_target, streamed_target, "target page/cursor parity");
+        assert_eq!(paged_source, paged_target, "source and target unit keys agree");
+        Ok(())
+    });
+}
+
 /// The vanished-unit delete: of a chunk of the target's units, only the ones the source has no row
 /// for any more are deleted. The units the source answers for keep their rows — a unit it still has
 /// but spells differently (a case variant under this case-insensitive collation) included — and the

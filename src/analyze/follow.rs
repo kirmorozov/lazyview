@@ -622,17 +622,38 @@ pub(crate) fn page_sql<F>(
     limit: usize,
     nulls: NullOrder,
     text_units: Option<usize>,
-    mut param: F,
+    param: F,
 ) -> Result<String, Unsupported>
 where
     F: FnMut(usize) -> Expr,
 {
+    let (inner, outer) = page_sql_parts(st, units, after, limit, nulls, text_units, param)?;
+    Ok(outer.unwrap_or(inner))
+}
+
+/// The inner page and, when requested, its output-text outer page. Both are printed from the same
+/// tree and share one parameter-numbering pass, so a PostgreSQL source can describe the inner
+/// statement for its decoders and execute the outer statement without rendering the resume
+/// predicate twice.
+pub(crate) fn page_sql_parts<F>(
+    st: &Statement,
+    units: &[Expr],
+    after: Option<&[Option<usize>]>,
+    limit: usize,
+    nulls: NullOrder,
+    text_units: Option<usize>,
+    mut param: F,
+) -> Result<(String, Option<String>), Unsupported>
+where
+    F: FnMut(usize) -> Expr,
+{
     let q = page_query(st, units, after, limit, nulls, &mut param)?;
-    let q = match text_units {
-        Some(n) => text_page(q, n)?,
-        None => q,
+    let inner = print(st.family, &q)?;
+    let outer = match text_units {
+        Some(n) => Some(print(st.family, &text_page(q, n)?)?),
+        None => None,
     };
-    print(st.family, &q)
+    Ok((inner, outer))
 }
 
 /// The changed rows of alias `a`: its image columns.

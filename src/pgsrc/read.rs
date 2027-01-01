@@ -223,7 +223,28 @@ impl Statements {
     /// `sql` prepared on `client` for reading: from the cache, or described, typed and wrapped now
     /// (see the module doc for the round trips).
     pub(crate) async fn prepared(&mut self, client: &Client, sql: &str) -> Result<Arc<Prepared>> {
-        if let Some(p) = self.by_text.get(sql) {
+        self.prepared_impl(client, sql, None).await
+    }
+
+    /// The inner page's decoders and parameter types, with a caller-rendered outer page as the
+    /// executable statement. The outer page carries the same parameters as the inner one.
+    pub(crate) async fn prepared_page(
+        &mut self,
+        client: &Client,
+        inner: &str,
+        outer: &str,
+    ) -> Result<Arc<Prepared>> {
+        self.prepared_impl(client, inner, Some(outer)).await
+    }
+
+    async fn prepared_impl(
+        &mut self,
+        client: &Client,
+        sql: &str,
+        outer: Option<&str>,
+    ) -> Result<Arc<Prepared>> {
+        let key = cache_key(sql, outer);
+        if let Some(p) = self.by_text.get(&key) {
             return Ok(p.clone());
         }
         let described = client
@@ -259,18 +280,26 @@ impl Statements {
                 )
             })
             .collect();
-        let labels: Vec<String> = (1..=cols.len()).map(|i| format!("c{i}")).collect();
         let params = described.params().to_vec();
-        let text = text_read(sql, &labels);
-        let read = client
-            .prepare_typed(&text, &params)
-            .await
-            .with_context(|| format!("preparing a source read: {text}"))?;
+        let read = match outer {
+            Some(outer) => client
+                .prepare_typed(outer, &params)
+                .await
+                .with_context(|| format!("preparing a source page: {outer}"))?,
+            None => {
+                let labels: Vec<String> = (1..=cols.len()).map(|i| format!("c{i}")).collect();
+                let text = text_read(sql, &labels);
+                client
+                    .prepare_typed(&text, &params)
+                    .await
+                    .with_context(|| format!("preparing a source read: {text}"))?
+            }
+        };
         let p = Arc::new(Prepared { read, params, cols });
         if self.by_text.len() >= CACHED {
             self.by_text.clear();
         }
-        self.by_text.insert(sql.to_string(), p.clone());
+        self.by_text.insert(key, p.clone());
         Ok(p)
     }
 
@@ -278,6 +307,13 @@ impl Statements {
     /// changed relation's statement answers `cached plan must not change result type` until then).
     pub(crate) fn forget(&mut self, sql: &str) {
         self.by_text.remove(sql);
+    }
+}
+
+fn cache_key(sql: &str, outer: Option<&str>) -> String {
+    match outer {
+        Some(outer) => format!("\0page\0{sql}\0{outer}"),
+        None => sql.to_string(),
     }
 }
 
@@ -309,6 +345,40 @@ pub(crate) async fn query(
     let mut rows = Vec::new();
     query_each(client, cache, sql, params, |row| rows.push(row)).await?;
     Ok(rows)
+}
+
+/// Execute an already rendered outer page while keeping the inner statement's decoders and
+/// server-inferred parameter types. The inner SQL is used only for description and binding; the
+/// outer SQL is the statement sent to the server, so its explicit ordering is preserved.
+pub(crate) async fn query_page(
+    client: &Client,
+    cache: &mut Statements,
+    inner: &str,
+    outer: &str,
+    units: usize,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>> {
+    let p = cache.prepared_page(client, inner, outer).await?;
+    anyhow::ensure!(
+        p.cols.len() >= units,
+        "a source page has {} decoders for {units} unit columns",
+        p.cols.len()
+    );
+    let r = async {
+        let bound = bind(&p, params, inner)?;
+        let rows = client
+            .query(&p.read, &refs(&bound))
+            .await
+            .with_context(|| format!("a source page: {outer}"))?;
+        rows.iter()
+            .map(|row| decode_row(row, &p.cols[..units], "a source page"))
+            .collect::<Result<Vec<_>>>()
+    }
+    .await;
+    if r.is_err() {
+        cache.by_text.remove(&cache_key(inner, Some(outer)));
+    }
+    r
 }
 
 /// [`query`] with each decoded row handed to `on_row` as it arrives instead of collected: the

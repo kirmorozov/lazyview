@@ -7444,6 +7444,7 @@ mod tests {
             true,
         );
         assert!(UnitPages::source(&json, &json_layout, 2).is_err());
+        assert!(UnitPages::target(&json, &json_layout, "db", "items_target", 2).is_err());
 
         let timestamp = ev_plan("CREATE VIEW v AS SELECT ts, COUNT(*) AS n FROM ev GROUP BY ts");
         let mut timestamp_layout = layout(
@@ -7456,8 +7457,10 @@ mod tests {
             true,
         );
         assert!(UnitPages::source(&timestamp, &timestamp_layout, 2).is_err());
+        assert!(UnitPages::target(&timestamp, &timestamp_layout, "db", "ev_target", 2).is_err());
         timestamp_layout.epoch = vec![0];
         assert!(UnitPages::source(&timestamp, &timestamp_layout, 2).is_ok());
+        assert!(UnitPages::target(&timestamp, &timestamp_layout, "db", "ev_target", 2).is_ok());
     }
 
     /// The plans the cursor cannot stream: no unit to list, or a row set that is not a set of

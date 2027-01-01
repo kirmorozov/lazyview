@@ -24,7 +24,6 @@ use tokio_postgres::GenericClient;
 
 use crate::accumulate::{UnitChunk, UnitKind, UnitSet};
 use crate::analyze::{follow, Presence};
-use crate::catalog::Column;
 use crate::datum::{Datum, Key};
 use crate::metrics::{self, Metrics, PoolGauges};
 use crate::mv::{Applied, Diff, Layout, MvCol, PageCursor, Upsert, WriteOpts};
@@ -813,9 +812,7 @@ impl TargetUnitPagesPg {
 pub struct SourceUnitPagesPg {
     statement: crate::dialect::text::Statement,
     units: Vec<Expr>,
-    decoders: Vec<Column>,
     cursor: PageCursor<Datum>,
-    types: Vec<MvCol>,
 }
 
 impl SourceUnitPagesPg {
@@ -824,34 +821,17 @@ impl SourceUnitPagesPg {
         if plan.family != crate::dialect::Family::Postgres {
             bail!("a PostgreSQL source page requires a PostgreSQL plan")
         }
+        if layout.unit_pos.iter().any(|&p| layout.cols[p].data_type == "json") {
+            bail!(
+                "view `{}`: a PostgreSQL JSON unit cannot be proven equivalent to the chunk filter's JSON-value matching; use the bounded fallback",
+                plan.name
+            );
+        }
         let (units, _) = crate::mv::unit_cols(plan, layout);
-        let decoders = layout
-            .unit_pos
-            .iter()
-            .map(|&p| {
-                let c = &layout.cols[p];
-                Column::new(
-                    &c.name,
-                    &c.data_type,
-                    &c.column_type,
-                    c.charset.as_deref(),
-                    c.collation.as_deref(),
-                    None,
-                    crate::pgsrc::preflight::pg_caps(),
-                )
-            })
-            .collect();
-        let types = layout
-            .unit_pos
-            .iter()
-            .map(|&p| layout.cols[p].clone())
-            .collect();
         Ok(Self {
             statement: follow::units(plan, &units, false),
             units,
-            decoders,
             cursor: PageCursor::new(plan.unit_exprs.len(), chunk),
-            types,
         })
     }
 
@@ -863,49 +843,94 @@ impl SourceUnitPagesPg {
         self.cursor.is_exhausted()
     }
 
-    fn page_params(&self) -> Result<(String, Vec<Param>)> {
-        pg_page(
+    fn page_params(&self) -> Result<(String, String, Vec<Value>)> {
+        let values = self.cursor.after();
+        if let Some(values) = values {
+            if values.len() != self.units.len() {
+                bail!(
+                    "a PostgreSQL page cursor holds {} components for {} unit columns",
+                    values.len(),
+                    self.units.len()
+                );
+            }
+        }
+        let indices = values.map(|values| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (!value.is_null()).then_some(i))
+                .collect::<Vec<_>>()
+        });
+        let mut slots = vec![None; self.units.len()];
+        let mut order = Vec::new();
+        let (inner, outer) = follow::page_sql_parts(
             &self.statement,
             &self.units,
-            self.cursor.after(),
-            &self.types,
+            indices.as_deref(),
             self.cursor.limit(),
+            follow::NullOrder::Last,
             Some(self.units.len()),
-        )
+            |i| {
+                if slots[i].is_none() {
+                    slots[i] = Some(order.len() + 1);
+                    order.push(i);
+                }
+                let n = slots[i].expect("a page parameter slot was assigned");
+                Expr::value(SqlValue::Placeholder(format!("${n}")))
+            },
+        )?;
+        let params = match values {
+            Some(values) => order
+                .into_iter()
+                .map(|i| values[i].to_value())
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok((inner, outer.expect("a source page has an outer statement"), params))
     }
 
     /// Execute one source page on `conn`, with the output-text wrapper rendered from the tree.
     pub async fn next_keys(
         &mut self,
-        conn: &PgConn,
+        conn: &mut PgConn,
         metrics: &Metrics,
     ) -> Result<Option<Vec<Key>>> {
         if self.cursor.is_exhausted() {
             return Ok(None);
         }
-        let (sql, params) = self.page_params()?;
-        let rows = conn
-            .client
-            .query(sql.as_str(), &refs(&params))
-            .await
-            .with_context(|| "reading a PostgreSQL source unit page")?;
+        let (inner, outer, params) = self.page_params()?;
+        let (client, reads) = conn.reader();
+        let rows = crate::pgsrc::read::query_page(
+            client,
+            reads,
+            &inner,
+            &outer,
+            self.units.len(),
+            &params,
+        )
+        .await?;
         Metrics::add(&metrics.source_queries, 1);
+        self.decode_page(rows)
+    }
+
+    fn decode_page(&mut self, rows: Vec<Vec<Value>>) -> Result<Option<Vec<Key>>> {
         if rows.is_empty() {
             self.cursor.complete(Vec::new(), 0);
             return Ok(None);
         }
+        let n = self.units.len();
         let mut keys = Vec::with_capacity(rows.len());
-        let mut last = Vec::with_capacity(self.units.len());
-        for row in &rows {
-            let mut key = Vec::with_capacity(self.units.len());
-            for (j, decoder) in self.decoders.iter().enumerate() {
-                let text = row.try_get::<_, Option<String>>(j).with_context(|| {
-                    format!("decoding source unit column {j} of a PostgreSQL page")
-                })?;
-                key.push(Datum::from_pg_text(text.as_deref(), decoder));
+        let mut last = Vec::with_capacity(n);
+        for row in rows {
+            if row.len() < n {
+                bail!(
+                    "a PostgreSQL source page answered {} columns for {n} unit columns",
+                    row.len()
+                );
             }
-            last = key.clone();
-            keys.push(key.into_boxed_slice());
+            let key: Key = row[..n].iter().cloned().map(Datum::from_value).collect();
+            last = key.to_vec();
+            keys.push(key);
         }
         let count = keys.len();
         self.cursor.complete(last, count);
@@ -914,7 +939,7 @@ impl SourceUnitPagesPg {
 
     pub async fn next_chunk(
         &mut self,
-        conn: &PgConn,
+        conn: &mut PgConn,
         metrics: &Metrics,
     ) -> Result<Option<UnitChunk>> {
         Ok(self
@@ -977,6 +1002,17 @@ fn pg_page(
     limit: usize,
     text_units: Option<usize>,
 ) -> Result<(String, Vec<Param>)> {
+    let max_resume_params = units
+        .len()
+        .saturating_mul(units.len().saturating_add(1))
+        / 2;
+    if max_resume_params > crate::mv::MAX_PARAMS {
+        bail!(
+            "a PostgreSQL page with {} unit columns exceeds the {} parameter bound",
+            units.len(),
+            crate::mv::MAX_PARAMS
+        );
+    }
     if units.len() != types.len() {
         bail!(
             "a PostgreSQL page has {} unit expressions for {} column types",
@@ -7022,6 +7058,7 @@ mod unit_pages_live {
     use anyhow::Result;
 
     use super::*;
+    use crate::catalog::Column;
     use crate::livetest::{servers, Db};
 
     type PageParity = (Vec<Key>, Vec<Key>, Vec<Key>, Vec<Key>);
@@ -7051,9 +7088,13 @@ mod unit_pages_live {
             .query(
                 "SELECT CASE WHEN a IS NULL THEN NULL ELSE pg_catalog.format('%s', a) END, \
                  CASE WHEN b IS NULL THEN NULL ELSE pg_catalog.format('%s', b) END, \
-                 CASE WHEN ts IS NULL THEN NULL ELSE pg_catalog.format('%s', ts) END \
-                 FROM items GROUP BY a, b, ts \
-                 ORDER BY a NULLS LAST, b NULLS LAST, ts NULLS LAST",
+                 CASE WHEN ts IS NULL THEN NULL ELSE pg_catalog.format('%s', ts) END, \
+                 CASE WHEN d IS NULL THEN NULL ELSE pg_catalog.format('%s', d) END, \
+                 CASE WHEN by IS NULL THEN NULL ELSE pg_catalog.format('%s', by) END, \
+                 CASE WHEN num IS NULL THEN NULL ELSE pg_catalog.format('%s', num) END \
+                 FROM items GROUP BY a, b, ts, d, by, num \
+                 ORDER BY a NULLS LAST, b NULLS LAST, ts NULLS LAST, d NULLS LAST, \
+                 by NULLS LAST, num NULLS LAST",
                 &[],
             )
             .await?;
@@ -7086,13 +7127,14 @@ mod unit_pages_live {
                     ))
                     .await?;
                 db.exec(&[
-                    "CREATE TABLE items (id int PRIMARY KEY, a int NULL, b text NULL, ts timestamp NULL)",
+                    "CREATE TABLE items (id int PRIMARY KEY, a int NULL, b text NULL, \
+                     ts timestamp NULL, d date NULL, by bytea NULL, num numeric(20,0) NULL)",
                     "INSERT INTO items VALUES \
-                     (1, NULL, NULL, NULL), \
-                     (2, 1, 'Alpha', '2024-01-01 00:00:00+00'), \
-                     (3, 1, 'alpha', '2024-01-02 00:00:00+00'), \
-                     (4, 2, NULL, '2024-01-03 00:00:00+00'), \
-                     (5, 3, 'Beta', NULL)",
+                     (1, NULL, NULL, NULL, NULL, NULL, NULL), \
+                     (2, 1, 'Alpha', '2024-01-01 00:00:00+00', '2024-01-01', '\\x0001ff', 18446744073709551615), \
+                     (3, 1, 'alpha', '2024-01-02 00:00:00+00', '2024-01-02', '\\x0001ff', 18446744073709551615), \
+                     (4, 2, NULL, '2024-01-03 00:00:00+00', NULL, NULL, NULL), \
+                     (5, 3, 'Beta', NULL, '2024-01-04', '\\x00', 0)",
                 ])
                 .await?;
                 let info = crate::pgsrc::load_table(&db.client, &db.schema, "items").await?;
@@ -7102,7 +7144,8 @@ mod unit_pages_live {
                 )]);
                 let def = crate::analyze::parse_definition_in(
                     crate::dialect::Family::Postgres,
-                    "CREATE VIEW v AS SELECT a, b, ts, COUNT(*) AS n FROM items GROUP BY a, b, ts",
+                    "CREATE VIEW v AS SELECT a, b, ts, d, by, num, COUNT(*) AS n \
+                     FROM items GROUP BY a, b, ts, d, by, num",
                 )?;
                 let plan = crate::analyze::plan(&def, &db.schema, &tables)?;
                 let layout = crate::mv::probe_pg(&db.client, &plan).await?;
@@ -7112,7 +7155,8 @@ mod unit_pages_live {
                     .await?;
                 db.client
                     .batch_execute(&format!(
-                        "INSERT INTO {}.{} SELECT a, b, ts, COUNT(*) FROM items GROUP BY a, b, ts",
+                        "INSERT INTO {}.{} SELECT a, b, ts, d, by, num, COUNT(*) \
+                         FROM items GROUP BY a, b, ts, d, by, num",
                         quote_ident(&db.schema),
                         quote_ident(target)
                     ))
@@ -7124,7 +7168,7 @@ mod unit_pages_live {
                     Duration::from_secs(30),
                 )
                 .await?;
-                let source_conn = PgConn::connect(
+                let mut source_conn = PgConn::connect(
                     &server.dsn,
                     0,
                     None,
@@ -7158,7 +7202,7 @@ mod unit_pages_live {
                 }
                 let mut source_pages = SourceUnitPagesPg::new(&plan, &layout, 2)?;
                 let mut source_keys = Vec::new();
-                while let Some(keys) = source_pages.next_keys(&source_conn, &metrics).await? {
+                while let Some(keys) = source_pages.next_keys(&mut source_conn, &metrics).await? {
                     source_keys.extend(keys);
                 }
                 let oracle = source_oracle(&db, &layout).await?;
@@ -7173,6 +7217,40 @@ mod unit_pages_live {
                 "{}: source page/oracle parity",
                 server.flavor
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn postgresql_json_units_are_refused_for_the_bounded_fallback() {
+        let Some(servers) = servers("target::postgres::unit_pages_live::postgresql_json_units_are_refused_for_the_bounded_fallback")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "unit_pages_json").await.unwrap();
+            let result: Result<()> = async {
+                db.exec(&[
+                    "CREATE TABLE json_items (doc jsonb)",
+                    "INSERT INTO json_items VALUES ('{\"a\": 1}'), ('{\"a\": 1.0}')",
+                ])
+                .await?;
+                let info = crate::pgsrc::load_table(&db.client, &db.schema, "json_items").await?;
+                let tables = HashMap::from([(
+                    (db.schema.clone(), "json_items".to_string()),
+                    Arc::new(info),
+                )]);
+                let def = crate::analyze::parse_definition_in(
+                    crate::dialect::Family::Postgres,
+                    "CREATE VIEW v AS SELECT doc, COUNT(*) AS n FROM json_items GROUP BY doc",
+                )?;
+                let plan = crate::analyze::plan(&def, &db.schema, &tables)?;
+                let layout = crate::mv::probe_pg(&db.client, &plan).await?;
+                assert!(SourceUnitPagesPg::new(&plan, &layout, 2).is_err());
+                Ok(())
+            }
+            .await;
+            db.cleanup().await;
+            result.unwrap();
         }
     }
 }
