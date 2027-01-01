@@ -372,6 +372,99 @@ fn reg_grouped_chain_long_catch_up_is_chunked() {
     });
 }
 
+/// Rows of the chain that one round of [`chain_round`] changes: each round changes its own
+/// payment, order and customer, so every image of a round is a new one.
+const CHAIN_ROWS: usize = 40;
+
+/// [`CHAIN_DDL`] plus [`CHAIN_ROWS`] payments, orders and customers, one chain each.
+fn chain_rows() -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 0..CHAIN_ROWS {
+        let id = 100 + i;
+        out.push(format!(
+            "INSERT INTO custs VALUES ({id}, {}, 'c{id}')",
+            1 + i % 3
+        ));
+        out.push(format!("INSERT INTO orders VALUES ({id}, {id}, 'new')"));
+        out.push(format!("INSERT INTO pays VALUES ({id}, {id}, 1.00)"));
+    }
+    out
+}
+
+/// One transaction that changes a payment, an order and a customer of chain `i`: every lookup
+/// table of the view gets one new image in the flush that reads it.
+fn chain_round(i: usize) -> Vec<String> {
+    let id = 100 + i;
+    vec![
+        "START TRANSACTION".into(),
+        format!("UPDATE pays SET amount = amount + 1 WHERE id = {id}"),
+        format!(
+            "UPDATE orders SET customer_id = {} WHERE id = {id}",
+            100 + (i + 1) % CHAIN_ROWS
+        ),
+        format!(
+            "UPDATE custs SET reg_id = {} WHERE id = {id}",
+            1 + (i + 1) % 3
+        ),
+        "COMMIT".into(),
+    ]
+}
+
+/// A catch-up whose flushes each bring new images of the view's lookup tables (one round per
+/// flush, all of them visible before the first is read). Its lookups cost as many statements as
+/// its changes need, whatever the catch-up's distance: twice the rounds cost about twice the
+/// statements. One image per statement chunk makes the statement count the image count, as at
+/// the default chunk with a thousand times the images.
+#[test]
+fn reg_grouped_catch_up_lookups_follow_the_changes() {
+    scenario("reg_chain_growth", |ctx| async move {
+        let specs = vec![region_revenue()];
+        let seed = chain_rows();
+        let ddl: Vec<&str> = CHAIN_DDL
+            .iter()
+            .copied()
+            .chain(seed.iter().map(String::as_str))
+            .collect();
+        let (db, mut eng) = setup(&ctx, "reg_chain_growth", &ddl, &specs, &[]).await?;
+        let ov = [
+            ("LAZYVIEW_QUERY_CHUNK", "1"),
+            ("LAZYVIEW_BATCH_MAX_KEYS", "1"),
+        ];
+        let mut cost = Vec::new();
+        for (first, rounds) in [(0, 10), (10, 20)] {
+            let stmts: Vec<String> = (first..first + rounds).flat_map(chain_round).collect();
+            let stmts: Vec<&str> = stmts.iter().map(String::as_str).collect();
+            eng = replay_after_restart(&ctx, &db, eng, &stmts, &ov).await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                &specs,
+                "after a catch-up of chain rounds",
+            )
+            .await?;
+            let d = eng.snapshot();
+            ensure!(
+                d.full_rebuilds == 0,
+                "the view was rebuilt: {}",
+                fmt_snapshot(&d)
+            );
+            eprintln!(
+                "catch-up of {rounds} rounds: {} lookup statements in {} flushes",
+                d.lookup_queries, d.flushes
+            );
+            cost.push((rounds, d.lookup_queries));
+        }
+        let [(n, a), (m, b)] = [cost[0], cost[1]];
+        ensure!(
+            b <= a * (m as u64) / (n as u64) * 3 / 2,
+            "{m} rounds cost {b} lookup statements, {n} rounds cost {a}: the statements grow with \
+             the catch-up's distance, not with its changes"
+        );
+        eng.stop().await
+    });
+}
+
 /// E6, select/join: old rows are traced through the lineage columns of the materialized table.
 /// A region and then its customer are deleted in separate transactions, both visible before the
 /// first is read: joining either old row with the current state of the other finds nothing.
