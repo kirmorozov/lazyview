@@ -97,11 +97,9 @@ fn refused_lineage_template_is_formulation_neutral() {
          JOIN kinds k ON k.id IN (i.kind_id) JOIN item_links l ON l.parent_id IN (k.id)"
             .to_string(),
     ];
-    defs.push(format!(
-        "WITH w AS (SELECT i.id AS item_id, k.name AS kind_name, l.parent_id AS link_parent \
+    defs.push("WITH w AS (SELECT i.id AS item_id, k.name AS kind_name, l.parent_id AS link_parent \
          FROM items i JOIN kinds k ON k.id = i.kind_id JOIN item_links l ON l.parent_id = k.id) \
-         SELECT w.item_id, w.kind_name, w.link_parent FROM w"
-    ));
+         SELECT w.item_id, w.kind_name, w.link_parent FROM w".to_string());
     defs.push(
         "SELECT d.item_id, d.kind_name, d.link_parent FROM (SELECT i.id AS item_id, \
          k.name AS kind_name, l.parent_id AS link_parent FROM items i \

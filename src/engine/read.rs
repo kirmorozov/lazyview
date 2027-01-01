@@ -1220,7 +1220,7 @@ fn constant_lookup_sql(
     exprs: &[String],
 ) -> Option<(String, Vec<Value>)> {
     let chunks = single_key_chunks(chunk)?;
-    if chunk.len() == 0 {
+    if chunk.is_empty() {
         return None;
     }
     let mut sql = String::new();
