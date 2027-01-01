@@ -1508,6 +1508,10 @@ jobs:
         run: |
           scripts/ci-image-build.sh --self-test
           scripts/ci-image-publish.sh --self-test
+      - name: ghcr cleanup shellcheck and selection self-test
+        run: |
+          shellcheck scripts/ghcr-cleanup.sh
+          python3 scripts/ghcr-cleanup-self-test.py
       - name: ci map self-test
         # scripts/ci-cells.sh decides what every run runs, so its gaps are checked before anything
         # else: every tracked src/ and tests/ path has its own rule (none falls to the full set
