@@ -198,6 +198,40 @@ async fn assert_cursor_oracle(
         actual,
         expected
     );
+    let unique = !layout.unit_pos.is_empty() && layout.identity == layout.unit_pos;
+    let plain_count = scalar_i64(
+        c,
+        &format!(
+            "SELECT COUNT(*) FROM (SELECT {list} FROM `{}`) q",
+            spec.name
+        ),
+    )
+    .await?;
+    let distinct_count = scalar_i64(
+        c,
+        &format!(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT {list} FROM `{}`) q",
+            spec.name
+        ),
+    )
+    .await?;
+    if unique {
+        ensure!(
+            plain_count == distinct_count,
+            "{}: a unique unit has {} plain rows but {} distinct rows",
+            spec.name,
+            plain_count,
+            distinct_count
+        );
+    } else {
+        ensure!(
+            plain_count > distinct_count,
+            "{}: a non-unique unit has {} plain rows and {} distinct rows; DISTINCT is still required",
+            spec.name,
+            plain_count,
+            distinct_count
+        );
+    }
     Ok(())
 }
 
