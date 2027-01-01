@@ -2676,31 +2676,42 @@ fn window_partitions_are_units() {
 
 #[test]
 fn global_window_metadata_distinguishes_window_shapes() {
-    for (sql, expected) in [
+    for (sql, windowed, global) in [
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn FROM orders",
+            true,
+            false,
+        ),
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)",
+            true,
+            false,
+        ),
         (
             "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn, SUM(total) OVER (PARTITION BY status ORDER BY id) AS s FROM orders",
+            true,
             true,
         ),
         (
             "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w1 AS rn, SUM(total) OVER w2 AS s FROM orders WINDOW w1 AS (PARTITION BY customer_id ORDER BY id), w2 AS (PARTITION BY status ORDER BY id)",
             true,
+            true,
         ),
         (
             "CREATE VIEW v AS SELECT customer_id, SUM(total), RANK() OVER (ORDER BY SUM(total)) FROM orders GROUP BY customer_id",
             true,
+            true,
         ),
-        ("CREATE VIEW v AS SELECT COUNT(*) FROM orders", false),
-        (
-            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn FROM orders",
-            false,
-        ),
-        ("CREATE VIEW v AS SELECT id FROM orders ORDER BY id LIMIT 2", false),
+        ("CREATE VIEW v AS SELECT COUNT(*) FROM orders", false, false),
+        ("CREATE VIEW v AS SELECT id FROM orders ORDER BY id LIMIT 2", false, false),
         (
             "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM orders ORDER BY id LIMIT 2",
+            true,
             false,
         ),
         (
             "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (ORDER BY id) ORDER BY id LIMIT 2",
+            true,
             false,
         ),
     ] {
@@ -2709,8 +2720,10 @@ fn global_window_metadata_distinguishes_window_shapes() {
         let block = plan_block(&d, "db", &cat).unwrap();
         let analyzed = crate::analyzer::plan(&d, "db", &cat).unwrap();
         for v in [block, analyzed] {
-            assert_eq!(v.global_window, expected, "{sql}: {:?}", v.mode);
-            if expected {
+            assert_eq!(v.windowed, windowed, "{sql}: {:?}", v.mode);
+            assert_eq!(v.named_windows(), windowed, "{sql}");
+            assert_eq!(v.global_window, global, "{sql}: {:?}", v.mode);
+            if global {
                 assert_eq!(v.mode, Mode::Global, "{sql}");
             }
         }

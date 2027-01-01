@@ -343,6 +343,7 @@ pub(crate) fn full_plan(
         p = analyze::plan_block_or_full(def, schema, tables, Some(reason))?;
     }
     p.mode = Mode::Full(reason.to_string());
+    p.windowed = false;
     p.global_window = false;
     let scoped = def.tables(schema);
     if p.tables != scoped {

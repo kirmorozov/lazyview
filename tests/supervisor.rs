@@ -5007,6 +5007,99 @@ async fn global_window_route(
     eng.stop().await
 }
 
+/// An inline window is window metadata too. A HAVING over its result can remove rows inside a
+/// partition, so the partition is not the unit the unit cursors can safely enumerate. This case
+/// keeps the small chunk size and the replayed cascade gap of the grouped-window proof, but expects
+/// the in-place whole read and an exact oracle rather than a sweep.
+#[test]
+fn sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle() {
+    scenario(
+        "sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle",
+        |ctx| async move {
+            let db = ctx.new_db("sup_inline_win").await?;
+            let groups: i64 = 12;
+            let mut ddl = vec![
+                "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .to_string(),
+                "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
+                    .to_string(),
+                "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES items (gid))"
+                    .to_string(),
+            ];
+            let items: Vec<String> = (1..=groups)
+                .map(|g| format!("({g}, 'i{g}')"))
+                .collect();
+            ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+            ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".to_string());
+            let mut links = Vec::new();
+            for g in 1..=groups {
+                let eid = if g % 4 == 0 { 6 } else { 5 };
+                links.push(format!("({g}, {eid}, {})", g * 10));
+                links.push(format!("({g}, {eid}, {})", g * 10 + 1));
+            }
+            ddl.push(format!(
+                "INSERT INTO links (gid, eid, pos) VALUES {}",
+                links.join(", ")
+            ));
+            let mut c = db.conn().await?;
+            exec_all(&mut c, &ddl).await?;
+            drop(c);
+            let specs = vec![ViewSpec::new(
+                "s_inline_win",
+                Kind::Incremental,
+                "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER (PARTITION BY l.gid ORDER BY l.pos) AS rn \
+                 FROM links l HAVING l.pos > 10",
+            )];
+            let (mut eng, _) = start_with_views(
+                &ctx,
+                &db,
+                &specs,
+                &[("LAZYVIEW_SUPERVISOR", "fixed")],
+            )
+            .await?;
+            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
+            let mut sc = db.conn().await?;
+            eng.stop().await?;
+            exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
+            let mut eng = ctx.start_engine(
+                &db,
+                &[
+                    ("LAZYVIEW_SUPERVISOR", "fixed"),
+                    ("LAZYVIEW_QUERY_CHUNK", "2"),
+                    ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+                ],
+            )?;
+            wait_ready(
+                &mut sc,
+                &mut eng,
+                &common::workload::names(&specs),
+                t_ready(),
+            )
+            .await?;
+            eng.wait_caught_up(&mut sc, t_catchup()).await?;
+            verify(
+                &ctx,
+                &mut eng,
+                &db,
+                &specs,
+                "after the inline-window whole read",
+            )
+            .await?;
+            let s = eng.stats_of(&db, "s_inline_win")?;
+            ensure!(
+                s.whole_view_sweeps == 0
+                    && s.sweep_chunks == 0
+                    && s.sweep_max_chunk_rows == 0
+                    && s.whole_view_reads >= 1
+                    && s.whole_view_refreshes == 0,
+                "an inline window with HAVING must not be swept as if its partition were the unit: {s:?}"
+            );
+            eng.check_alive()?;
+            eng.stop().await
+        },
+    );
+}
+
 /// The whole read the sweep does not take, on the **supervised** route: see
 /// [`global_window_route`] for the shape and for why one route is one case.
 #[test]

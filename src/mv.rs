@@ -7240,12 +7240,10 @@ mod tests {
         // than whole partitions (and, in a units statement that projects only the unit expressions,
         // names a column the server never heard of).
         //
-        // The window is the NAMED form (`WINDOW w AS (…)`) because that is the shape the sweep's window
-        // class is: the plan's `window_sql` (its `Clauses`, printed from `select.named_window` alone)
-        // is what the sweep's window rules read (`engine::sweep.rs`, through `named_windows`). An
-        // inline `OVER (…)` plan is `Mode::Grouped` as well but carries `window_sql = None`, so twins
-        // written that way would exercise a plan the sweep never classifies as windowed — the first
-        // draft of this test did exactly that. And `HAVING` is spelled BEFORE the `WINDOW` clause,
+        // The window is written in the NAMED form (`WINDOW w AS (…)`) so the plan's `window_sql`
+        // also carries the clause. `named_windows` and the sweep's window rules use the planner's
+        // unified window metadata, which covers both this form and inline `OVER (…)`.
+        // `HAVING` is spelled BEFORE the `WINDOW` clause,
         // which is SQL's clause order and sqlparser's: spelling it
         // `… WINDOW w AS (…) HAVING …` dies in the parser ("unexpected `HAVING` after the end of the
         // SELECT statement"), which would have tested the tokenizer instead of the bail.
@@ -7316,6 +7314,29 @@ mod tests {
         assert!(
             why.contains("HAVING"),
             "it must be the HAVING that refused the plan, not some other conjunct of the guard: {why}"
+        );
+
+        let inline_without = ev_plan(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev",
+        );
+        assert!(inline_without.named_windows());
+        assert!(
+            streamable(&inline_without, &lay(&inline_without)).is_ok(),
+            "an inline window without HAVING keeps the same grouped-window route"
+        );
+        let inline_with = ev_plan(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev HAVING rn > 2",
+        );
+        assert!(inline_with.named_windows());
+        let refused_inline = streamable(&inline_with, &lay(&inline_with));
+        assert!(
+            refused_inline.is_err(),
+            "an inline OVER with HAVING must not be swept: {:?}",
+            refused_inline
+        );
+        assert!(
+            refused_inline.unwrap_err().to_string().contains("HAVING"),
+            "the inline window must be refused by the HAVING guard"
         );
     }
 

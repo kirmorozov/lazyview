@@ -486,6 +486,7 @@ fn plan_block_impl(
         name: def.name.clone(),
         hash: def.hash.clone(),
         mode: Mode::Full(reason.to_string()),
+        windowed: false,
         global_window: false,
         cascades: cascade_routes(
             &watched
@@ -1600,6 +1601,7 @@ fn plan_block_impl(
         name: def.name.clone(),
         hash: def.hash.clone(),
         mode,
+        windowed,
         global_window,
         table_columns: vec![None; all_tables.len()],
         tables: all_tables.clone(),
