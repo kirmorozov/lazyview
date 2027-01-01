@@ -454,7 +454,7 @@ pub struct HeldGauge {
 /// Test-only counts of the work the code that holds bytes does, counted AT the site that does it —
 /// the counted-work pattern of `crate::dedup::buffer::work` (#607/#614). A timer says this host was
 /// fast on the day it ran; these counts say what the code touches, whatever the size of what it
-/// could touch. The first eight count work that must not grow with what is held; the last records an
+/// could touch. All but the last count work that must not grow with what is held; the last records an
 /// executor decision for the overflow-path test:
 ///
 /// * [`load`]: one read of a kind's aggregate ([`HeldGauge::held`]), which the keep site of a
@@ -467,6 +467,10 @@ pub struct HeldGauge {
 /// * [`replan_deadline_ask`]: one earliest re-plan deadline read by the per-item flush check
 ///   (`crate::engine::ReplanQueue::earliest`) — the cached minimum is one field read, not every
 ///   scheduled re-plan (pinned by `replan_deadline_work_is_constant_at_two_sizes`);
+/// * [`replan_queue_visit`]: one queued re-plan touched by the flush's `ReplanQueue::due` and
+///   `remove` — the ordered deadline range yields only due entries, so the work grows with the due
+///   entries and not with the scheduled ones (pinned by
+///   `replan_due_and_remove_work_follows_due_entries_at_two_sizes`);
 /// * [`down_deadline_read`]: one earliest down-target retry read by the same check
 ///   (`crate::engine::Slot::down_deadline`) — the maintained minimum is one field read, not a walk
 ///   over the slot's down targets and its target list (pinned by
@@ -495,6 +499,7 @@ pub(crate) mod work {
         static LOADS: Cell<u64> = const { Cell::new(0) };
         static PREPARED_ASKS: Cell<u64> = const { Cell::new(0) };
         static REPLAN_DEADLINE_ASKS: Cell<u64> = const { Cell::new(0) };
+        static REPLAN_QUEUE_VISITS: Cell<u64> = const { Cell::new(0) };
         static DOWN_DEADLINE_READS: Cell<u64> = const { Cell::new(0) };
         static REGISTRY_LOCKS: Cell<u64> = const { Cell::new(0) };
         static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
@@ -533,6 +538,18 @@ pub(crate) mod work {
     /// The re-plan deadline reads made on this thread since the last call.
     pub(crate) fn take_replan_deadline_asks() -> u64 {
         REPLAN_DEADLINE_ASKS.with(|v| v.replace(0))
+    }
+
+    /// One queued re-plan touched by the flush's `ReplanQueue::due` / `remove`: a key the due
+    /// range yielded, a removed entry, or the leftmost key read that restores the cached minimum.
+    /// A walk over every scheduled re-plan would record one per scheduled entry instead.
+    pub(crate) fn replan_queue_visit() {
+        REPLAN_QUEUE_VISITS.with(|v| v.set(v.get() + 1));
+    }
+
+    /// The queued re-plans touched on this thread since the last call.
+    pub(crate) fn take_replan_queue_visits() -> u64 {
+        REPLAN_QUEUE_VISITS.with(|v| v.replace(0))
     }
 
     /// One down-target deadline read by the per-item flush check. The maintained minimum is one

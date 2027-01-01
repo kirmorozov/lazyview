@@ -99,6 +99,19 @@ pub(super) async fn view_op<T>(
     })
 }
 
+/// A caught panic removes both the queued re-plan and any request deferred into it. Keeping the
+/// two updates together makes the halt invariant testable without a database.
+///
+/// Cost (guard R3): once per caught panic episode. `ReplanQueue::remove` is expected-O(1) for the
+/// hash map plus O(log R) for the deadline tree (R queued re-plan entries), with at most one
+/// leftmost-edge read to restore the cached minimum. Dropping `pending_replan` moves the fixed
+/// request and deallocates at most one Position file String; it allocates no collection and issues
+/// no SQL.
+fn halt_replan_state(slot: &mut Slot, queue: &mut ReplanQueue) {
+    queue.remove(&slot.def_id);
+    slot.pending_replan = None;
+}
+
 impl Engine {
     /// The `LAZYVIEW_TEST_PANIC_VIEW` hook, asked for one call of one op of slot `i`: `Some` with the
     /// message the first `fire` matching calls panic with, `None` for every call after them — and
@@ -165,23 +178,24 @@ impl Engine {
     /// `dirty.rebuild` or `dirty.all`: an explicit operator rebuild reads the source and is the only
     /// recovery, so no automatic rebuild debt is created by the panic itself.
     ///
-    /// Cost (guard R3): once per caught panic, never per event. Taking/cancelling the version is
-    /// O(1). `asked.clear()` (the BTreeMap at `src/engine/mod.rs:638`, cleared at line 171) is
-    /// O(Q) for Q outstanding answers: it drops every key and any error payload, freeing those
-    /// allocations, and issues no query. The target loop is bounded by T unswapped targets; each
-    /// `drop_shadow` (`src/engine/build.rs:84-93`) does a BTreeMap lookup in `Engine.targets`
-    /// (`src/engine/mod.rs:1523`, O(log global-targets)), clones schema/name, and issues at most
-    /// one best-effort target DROP TABLE with the existing connect/timeout bound, never a source
-    /// or binlog query. `rebuild_routes` is called once at line 175 and is not merely O(routes):
-    /// its slot pass is O(S), its plan/access/column walks are O(P), its route/map work is O(R+U),
-    /// and its core/cache/refused-id helper walks are O(E + (F+K+W+N)*S) because `idx_of` and the
-    /// slot finds are linear (`src/engine/startup.rs:1570-1572`, `src/engine/routes.rs:369-425`). It allocates
-    /// vectors, cloned table names, route/need masks and core specs, but issues no SQL itself.
-    /// The complete walk and allocation sites are at `src/engine/routes.rs:141-355` and
-    /// `src/exec.rs:578-725`. No target state write happens in this helper; `slot_error` owns those.
+    /// Cost (guard R3): once per caught panic, never per event. `halt_replan_state` removes the due
+    /// entry in expected-O(1) hash-map plus O(log R) deadline-tree work (R queued re-plan entries)
+    /// and drops at most one pending Position file String; `failures.remove` is expected-O(1).
+    /// Taking/cancelling the version is O(1), and destruction of the taken Next/sweep is bounded by
+    /// the owned-entry bounds V_old, F_sweep and Q_sweep documented at `start_next`.
+    /// `asked.clear()` is O(Q+Q_bytes) for Q outstanding answers and Q_bytes key/error payload
+    /// bytes: it drops every key and any error payload, freeing those allocations, and issues no
+    /// query. The target loop walks T old-next target entries, skips swapped ones with average-O(1)
+    /// hash lookups, and calls `drop_shadow` for at most T unswapped targets. Each `drop_shadow`
+    /// does an O(log G) BTreeMap lookup in `Engine.targets` (G global target-map entries), clones
+    /// schema/name/error text in O(their bytes), and issues at most one best-effort target DROP
+    /// TABLE with the existing connect/timeout bound, never a source or binlog query.
+    /// `rebuild_routes` runs once; its slot, plan/access, target and cache walks, early exits,
+    /// allocations and lack of SQL are bounded at its own cost comment in routes.rs. No target
+    /// state write happens in this helper; `slot_error` owns those.
     async fn halt_panicked_view(&mut self, i: usize, n: Option<Next>) {
         let def_id = self.slots[i].def_id;
-        self.replan.remove(&def_id);
+        halt_replan_state(&mut self.slots[i], &mut self.replan);
         self.failures.remove(&def_id);
         let n = match n {
             Some(n) => Some(n),
@@ -194,7 +208,6 @@ impl Engine {
         self.slots[i].retry_at = None;
         self.slots[i].asked.clear();
         self.slots[i].sync_down_due();
-        self.slots[i].replan_after = false;
         // Suppress routes before any target cleanup can await. The next version was taken above;
         // the halted-live filter in rebuild_routes also covers a late route rebuild.
         self.rebuild_routes();
@@ -2524,4 +2537,36 @@ fn take_looked_up(
     };
     looked_up.rebalance();
     looked_up
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A halt removes the deferred request as well as the queue entry that could run it later.
+    #[test]
+    fn panic_halt_clears_pending_replan_and_due_entry() {
+        let mut slot = crate::engine::slots::tests::slot(None, None);
+        slot.pending_replan = Some(PendingReplan {
+            freeze: false,
+            reasons: RebuildReasons::one(RebuildReason::InFlightReplan),
+            due: Instant::now(),
+            since: None,
+        });
+        let mut queue = ReplanQueue::default();
+        queue.schedule(
+            slot.def_id,
+            Instant::now(),
+            false,
+            RebuildReason::InFlightReplan,
+        );
+        assert!(slot.pending_replan.is_some());
+        assert!(queue.contains_key(&slot.def_id));
+
+        halt_replan_state(&mut slot, &mut queue);
+
+        assert!(slot.pending_replan.is_none());
+        assert!(!queue.contains_key(&slot.def_id));
+        assert!(queue.due(Instant::now()).is_empty());
+    }
 }

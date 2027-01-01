@@ -141,28 +141,72 @@ pub(super) fn answer_refusal(
 impl Engine {
     /// Rebuild the route maps after a plan or core-target change.
     ///
-    /// Cost (guard R3), including the panic-halt call (once per caught panic, never per event):
-    /// let S be the slot count, P all plan/access-plan/column/cache/layout walks below, R emitted
-    /// route entries, U distinct table keys, E core entries, F refused ids, K lost-cache ids,
-    /// W waiting-cache ids, and N added/replaced ids.
-    /// The live vector pass is O(S), with at most one Arc clone per eligible live version
-    /// (`src/engine/routes.rs:145-155`); `Dedup::sync` walks that vector and the E core entries
-    /// (`src/exec.rs:578-725`), with its plan/access/refusal walks included in P. The route pass
-    /// is O(S) slots and at most two versions per slot (`src/engine/routes.rs:186-198`), then walks
-    /// aliases (207-212 and 228-250), whole-view tables (252-273), untraced cascades (276-294), and
-    /// mapped children (295-314). `NeedAcc` walks the referenced columns/masks
-    /// (`src/engine/stream.rs:40-113`), included in P, so this portion is O(P+R+U), not O(R) alone.
-    /// Each route clones schema/name strings and pushes a RouteT; routes/needs are HashMaps of
-    /// Vecs and are Arc-wrapped at lines 326-352. NeedAcc allocates unit vectors/boxes and optional
-    /// column masks (`src/engine/mod.rs:862-870`, `src/engine/stream.rs:40-59`). The refused-name
-    /// loop at lines 157-163 does one linear slot find per F id. `restore_lost_caches` does one
-    /// linear `idx_of` per K lost cache (`src/engine/routes.rs:369-386`;
-    /// `src/engine/startup.rs:1570-1572`), and `move_core_caches` does a linear slot find for each
-    /// W and N id plus cache-route walks (`src/engine/routes.rs:388-425`): O((F+K+W+N)*S). A
-    /// conservative total is O(S + P + R + U + E + (F+K+W+N)*S), with hash lookups average O(1),
-    /// plus cache-content walks included in P. Allocations are the live/stale/waiting vectors and
-    /// sets, Arc clones (refcount only), cloned TableRef/refused names, RouteT/NeedAcc vectors and
-    /// masks, and core TargetSpec/refusal allocations. This function issues no SQL itself.
+    /// Cost (guard R3): called once before `plan_and_read` for each non-deferred due re-plan and
+    /// once at the end of `start_next`, with one more from a subsequent panic halt (at most three
+    /// for one DUE entry); other plan/core changes call it too, never per row/event. Each helper
+    /// below runs once per such call, with the early exits noted. It issues no SQL itself. The
+    /// walks are bounded separately rather than hidden in one O(routes) claim. Let S be slots, E
+    /// core entries, F refused ids and their name/text bytes, K lost caches, W waiting-cache ids, N added/replaced ids, R
+    /// route entries emitted or replaced, U distinct table keys emitted or replaced (including name
+    /// bytes), and P_route the top-level plan/alias/table/cascade entries and name/text bytes
+    /// inspected by the direct route pass. For that pass, Y counts column/mask entries including equality
+    /// comparisons, Z column×layout/per-call layout checks, and V the source layout count. For
+    /// synthetic UNION plans, N_union counts branch plans visited, P_union their plan/alias/table/
+    /// cascade/column entries and name/text bytes, and A_union their alias/image entries. For the
+    /// helper walks, P counts plan/access/column/key-space entries inspected by sync, Q
+    /// pending/flight/running key-space/id/item entries and nested bytes plus IntSet high-key
+    /// partition visits, X watched-table slots and their occurrence/cascade/map entries and nested
+    /// bytes, H hop-plan slots/metadata and cached/in-flight entries and nested bytes inspected,
+    /// created or dropped, G staged/starting slots and their staged id/item entries and nested
+    /// bytes, C kept cache rows, datum parts and nested bytes priced by `cache_bytes`, C_route
+    /// cache-route entries, C_old owned entries/nested bytes in caches replaced or dropped by these
+    /// operations, I table_ids entries and key bytes, and B rendered access-plan/refusal text and
+    /// cloned plan-metadata bytes. The initial live vector pass is O(S), allocates one Vec of at
+    /// most S entries and at most S Arc clones (refcount only). Synthetic UNION plans are filtered
+    /// out of this live vector by `plan.branches.is_none()`, so P+B applies to ordinary plans; their
+    /// branch route pass is bounded separately below. `Dedup::sync` walks L<=S live plans and E core
+    /// entries. Its linear plan/access/refusal and consumer/target construction walks
+    /// are O(P+B) entries/text bytes; `AccessPlan::of` also renders and allocates/destroys O(P+B).
+    /// For each unordered list of n entries with nested predicate cost C_pred (including fields and
+    /// string bytes), `same_unordered` is O(n^2*(C_pred+1)): it allocates an O(n) rest Vec and can
+    /// stop on a length mismatch or first unmatched item; the unit_exprs/partial.sets equality
+    /// precheck and an Arc-identical registered plan skip replacement work on a mismatch or pointer
+    /// match. `may_hold_replace` applies that bound separately to aliases, cascades, occurrences
+    /// and map filters, with two `AccessPlan::of` walks and allocation/destruction in O(P+B);
+    /// nested predicate costs are included in C_pred rather than hidden in a whole-plan O(P+B)
+    /// claim. Core pending checks and target-removal drains walk Q pending/flight/running
+    /// key-space, id, item and integer-partition entries/nested bytes; consumer/hop removal walks X
+    /// watched-table/metadata and H hop-plan/metadata/cache entries, and stage/starting removal
+    /// walks G staged/starting entries. Refusal/consumer errors return early for the current plan
+    /// or target. Those helpers can allocate drained buffer/hop/consumer collections, space/cache
+    /// vectors, and AccessPlan/TargetSpec vectors, but issue no SQL. The refused-name loop is
+    /// O(F*S) linear slot finds (each stops at the first matching id) and clones at most F names.
+    /// `restore_lost_caches` is O(K*S + C), where C is kept cache rows, datum parts and nested
+    /// bytes priced by `cache_bytes`; each `idx_of` stops at the first matching id. It moves K
+    /// cache entries without allocating a new collection and issues no SQL. `move_core_caches`
+    /// collects W waiting ids in an O(W) Vec, then does O((W+N)*S) linear slot finds (each stops at
+    /// the first match) and O(C_route) cache-route checks, with `any` stopping at the first
+    /// nonempty route. It moves caches; allocations are that Vec and any waiting/gap map growth,
+    /// and it issues no SQL. Replacing or dropping caches destroys C_old owned entries/nested bytes
+    /// in O(C_old), with no SQL or new collection allocation. The direct route pass is O(S +
+    /// P_route + P_union + N_union + Y + Z + R + U) with average-O(1) hash lookups plus
+    /// table/name-byte hashing: at most two versions per slot, aliases, whole-view tables, untraced
+    /// and mapped cascades, and NeedAcc referenced columns/masks/layouts. For a synthetic UNION
+    /// plan, the branch loop visits N_union branch plans and P_union branch metadata entries
+    /// (including aliases, tables, cascades, columns and name/text bytes), then continues past the
+    /// ordinary route arms. In particular, `NeedAcc::omits` can inspect a
+    /// column×layout product and `agree` can compare masks, so Z and Y are named separately rather
+    /// than folded into a linear plan-only claim; Z is at most Y*V + (P_route+P_union)*V (the
+    /// latter is the per-call layout scan). It clones schema/name strings and allocates RouteT, NeedAcc
+    /// vectors/boxes, masks, route/need/core-read maps and Arc wrappers, and the stolen_cache Vec,
+    /// with replaced collections destroyed in the same P_route/P_union/N_union/Y/Z/R/U bound; the
+    /// on_core `continue` and frozen/halted filters skip route arms early. `stolen_cache` has at most
+    /// S entries, each able to clone one Position (file-name bytes) when `since` is None. For a UNION
+    /// live version, the stolen_cache loop visits N_union branch buffers and A_union alias/image
+    /// entries, calling `branch_mut` in O(N_union+A_union), allocating/resizing those buffers and
+    /// linking totals, with no key walk or SQL. Final map
+    /// conversions are O(R+U), and `table_ids.clear` drops I entries in O(I).
+    /// pre-existing on main, unchanged by #1070.
     pub(super) fn rebuild_routes(&mut self) {
         // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
         // A panicking view is omitted until an explicit rebuild clears the halt; otherwise its

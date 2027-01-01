@@ -503,7 +503,7 @@ pub(super) mod tests {
             test_panics: [(0, 0); 5],
             whole_refusals: 0,
             loud_global_read: false,
-            replan_after: false,
+            pending_replan: None,
             rebuild_asked: None,
             rebuild_served: 0,
             rebuild_ack: None,

@@ -30,6 +30,8 @@ use crate::analyze::{self, Mode, ParsedDef, ViewPlan};
 pub(crate) use normalize::expr_key;
 pub(crate) use normalize::is_semi_marker;
 
+#[cfg(test)]
+pub(crate) use ast::ARGUMENT_NODE_CHECKS;
 pub(crate) use ast::{
     and_all, binary, call, cast, exists, function_name, has_subquery, is_in, number,
     object_table_ref, one_when, table_factor, visit_expressions_mut_with_argument_kinds,

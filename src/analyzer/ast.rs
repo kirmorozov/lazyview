@@ -1,5 +1,6 @@
 //! Small sqlparser AST helpers shared by the analyzer passes.
 
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 
 use sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -488,13 +489,16 @@ fn for_each_function_arg<'a>(function: &'a Function, mut visit: impl FnMut(usize
     }
 }
 
+/// The time-unit keyword arguments of one AST walk, by address (see [`register_time_unit_args`]).
+type KeywordSet = HashSet<*const Expr, foldhash::fast::RandomState>;
+
 /// Records exactly the argument expressions that the dialect declares to be time-unit keywords.
 /// The address is stable for the duration of an AST walk; using it avoids suppressing a same-named
 /// real column anywhere else in the statement.
 fn register_time_unit_args(
     family: crate::dialect::Family,
     function: &Function,
-    keywords: &mut Vec<*const Expr>,
+    keywords: &mut KeywordSet,
 ) {
     let name = function_name(function);
     for_each_function_arg(function, |index, expr| {
@@ -510,9 +514,16 @@ fn register_time_unit_args(
             _ => false,
         };
         if is_keyword {
-            keywords.push(expr as *const Expr);
+            keywords.insert(expr as *const Expr);
         }
     });
+}
+
+// Expression nodes the argument-kind visitor checked on this thread, keyword arguments included:
+// the callback is offered none of those, so the sizing tests count the checks here.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ARGUMENT_NODE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Like [`visit_expressions`], but does not offer dialect-declared keyword arguments to the
@@ -529,7 +540,7 @@ where
     struct Arguments<F> {
         family: crate::dialect::Family,
         f: F,
-        keywords: Vec<*const Expr>,
+        keywords: KeywordSet,
     }
 
     impl<F, E> Visitor for Arguments<F>
@@ -539,6 +550,8 @@ where
         type Break = E;
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<E> {
+            #[cfg(test)]
+            ARGUMENT_NODE_CHECKS.with(|c| c.set(c.get() + 1));
             if let Expr::Function(function) = expr {
                 register_time_unit_args(self.family, function, &mut self.keywords);
             }
@@ -552,7 +565,7 @@ where
     root.visit(&mut Arguments {
         family,
         f,
-        keywords: Vec::new(),
+        keywords: KeywordSet::default(),
     })
 }
 
@@ -570,7 +583,7 @@ where
     struct Arguments<F> {
         family: crate::dialect::Family,
         f: F,
-        keywords: Vec<*const Expr>,
+        keywords: KeywordSet,
     }
 
     impl<F, E> VisitorMut for Arguments<F>
@@ -597,6 +610,6 @@ where
     root.visit(&mut Arguments {
         family,
         f,
-        keywords: Vec::new(),
+        keywords: KeywordSet::default(),
     })
 }
