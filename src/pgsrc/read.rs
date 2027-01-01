@@ -11,8 +11,8 @@
 //! stream keeps — and a key read here must be the key the stream gives for the same value, or a
 //! changed row would never find its unit. `format` answers `''` for NULL, so the item keeps NULL
 //! itself: `CASE WHEN c IS NULL THEN NULL ELSE pg_catalog.format('%s', c) END`. The build read
-//! ([`super::build::build_read_sql`]) is the same wrapper, so a built row and a refreshed row of one
-//! source row are the same values.
+//! ([`super::build::build_read_sql`]) applies the same output-text rule through the plan-tree
+//! renderer, so a built row and a refreshed row of one source row are the same values.
 //!
 //! **Decoded as the stream decodes.** Each column's decoder is the catalog column the loader builds
 //! for the server's type of that column ([`super::catalog::catalog_types`] of its `format_type`),
@@ -138,8 +138,8 @@ pub(crate) fn decoder_of(name: &str, data_type: &str, column_type: &str, nullabl
     }
 }
 
-/// One row of a [`text_read`] as values: cell `i` through `cols[i]` ([`decoder`]), read with
-/// `try_get` as the exact `Option<&str>` the wrapper answers. `what` names the read in an error.
+/// One row of a PostgreSQL read as values: cell `i` through `cols[i]` ([`decoder`]), read with
+/// `try_get` as the exact `Option<&str>` the read answers. `what` names the read in an error.
 pub(crate) fn decode_row(
     row: &tokio_postgres::Row,
     cols: &[Column],

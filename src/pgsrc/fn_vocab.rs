@@ -280,8 +280,8 @@ async fn deterministic_names_are_immutable_on_the_server() {
     }
 }
 
-/// The function→kind table against the server: `string_agg` and `to_char` return `text` (the STR
-/// group) and the `jsonb_*` builders return `jsonb` (the JSON-producing group).
+/// The function→kind table against the server: `to_char` returns `text`, the `string_agg` text
+/// and bytea overloads return their respective types, and the `jsonb_*` builders return `jsonb`.
 #[tokio::test]
 async fn kind_table_return_types_match_the_server() {
     let Some(servers) = servers("pgsrc::fn_vocab::kind_table_return_types_match_the_server") else {
@@ -304,13 +304,14 @@ async fn kind_table_return_types_match_the_server() {
             let ret = r[1].as_deref().unwrap_or_default().to_string();
             seen.entry(name).or_default().push(ret);
         }
-        // string_agg: the text overload returns text (the bytea overload returns bytea; text must be
-        // among the results and STR_FUNCTIONS lists string_agg as a text producer).
-        assert!(STR_FUNCTIONS.contains(&"STRING_AGG"));
+        // string_agg has one text-returning and one bytea-returning overload. It must not be in
+        // the name-level text list, which would hide the bytea result type.
+        assert!(!STR_FUNCTIONS.contains(&"STRING_AGG"));
         assert!(
-            seen.get("string_agg")
-                .is_some_and(|v| v.iter().any(|t| t == "text")),
-            "{}: string_agg must have a text-returning overload, saw {:?}",
+            seen.get("string_agg").is_some_and(|v| {
+                v.iter().any(|t| t == "text") && v.iter().any(|t| t == "bytea")
+            }),
+            "{}: string_agg must have text and bytea overloads, saw {:?}",
             server.flavor,
             seen.get("string_agg")
         );

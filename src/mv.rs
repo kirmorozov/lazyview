@@ -302,19 +302,11 @@ impl Layout {
         }
     }
 
-    /// The SELECT a build read runs on a source of `family` — the family branch this layout's
-    /// MySQL-only [`Layout::source_sql`] predates (PR S3b). The MySQL arm is that answer exactly;
-    /// the PostgreSQL one is the plan's text requoted and every item cast to `text` and named by
-    /// **this layout's own column names** ([`crate::dialect::postgres::source_select_labeled`]: an item
-    /// written without `AS` is named from the layout, every label is quoted so a mixed-case name
-    /// survives the server's fold, and the read maps cells by position). A PostgreSQL layout
-    /// carries no epochs (D1), so none is read.
-    ///
-    /// A `Result` because the PostgreSQL answer refuses a plan it cannot render as text rather
-    /// than handing back the plan's own (the other family's quoting on its way to this family's
-    /// server); the caller names the view in its context. One call per build read, never per
-    /// chunk or event — see [`crate::pgsrc::build`] for the once-per-build rule that keeps the
-    /// requote off every hot path.
+    /// The SELECT a build read runs on a source of `family`. The MySQL arm is the existing answer
+    /// byte for byte. The PostgreSQL arm is made from the plan's tree: a derived table keeps the
+    /// plan's query and clauses, and the outer items read each positional column as its output text
+    /// under this layout's labels. A key filter is filled into the finished template, not parsed.
+    /// One call per build read, never per chunk or event.
     pub fn source_sql_family(
         &self,
         family: crate::dialect::Family,
@@ -329,11 +321,15 @@ impl Layout {
         }
         match family {
             crate::dialect::Family::Mysql => Ok(self.source_sql(filter)),
-            crate::dialect::Family::Postgres => crate::dialect::postgres::source_select_labeled(
-                &plan.select_sql(&self.hidden, filter),
-                &[],
-                &self.column_labels(),
-            ),
+            crate::dialect::Family::Postgres => {
+                if plan.family != family && filter.is_some() {
+                    bail!("a key filter written in another family cannot be used in a PostgreSQL build read")
+                }
+                let keyed = filter.is_some() && plan.full_select.is_none();
+                let read =
+                    follow::build_read(plan, &self.hidden, keyed, &self.column_labels(), family)?;
+                Ok(read.template(&[])?.with_keys(filter.unwrap_or_default()))
+            }
         }
     }
 
@@ -1853,11 +1849,12 @@ pub async fn fill(
 /// [`fill`] over a PostgreSQL source (E3a): the same shadow writes, the same gates and the same
 /// per-target failure contract, with the rows taken from the build's exported-snapshot read
 /// ([`crate::pgsrc::build::BuildRead`], already open on its snapshot) in chunks of the rows one batch
-/// writes. Its cells are the row values the target's own decoder made of the read's text, so no
+/// writes. Its cells are the row values the stream's decoder made of the read's output text, so no
 /// MySQL normalization applies. Cost: [`fill_rows`]'s, with one Bind/Execute of the read's prepared
-/// `FETCH FORWARD` per chunk; the chunk's rows are the batch the targets write, so memory stays one
-/// batch. Called once per build of the first wave (`engine::build::build_task`); a PostgreSQL build
-/// outside it is refused before its read starts.
+/// `FETCH FORWARD` per chunk; the read prepares that statement on the first cached use of the chunk
+/// size and again after a full-cache clear. The chunk's rows are the batch the targets write, so
+/// memory stays one batch. Called once per build of the first wave (`engine::build::build_task`);
+/// a PostgreSQL build outside it is refused before its read starts.
 #[allow(clippy::too_many_arguments)] // fill_pg: the same call-site contract as `fill`.
 pub async fn fill_pg(
     read: &mut crate::pgsrc::build::BuildRead<'_>,
@@ -1938,7 +1935,8 @@ impl FillRows<'_, '_> {
     /// - MySQL family (unchanged from main, moved here): one `next()` of the open binary result per
     ///   row, no query; per row the driver's row vector, which [`Layout::normalize_source`] keeps.
     /// - PostgreSQL: one Bind/Execute of the read's prepared `FETCH FORWARD per`
-    ///   ([`crate::pgsrc::build::BuildRead::next_chunk`]), its rows appended to `buf` in row
+    ///   ([`crate::pgsrc::build::BuildRead::next_chunk`]), with a render and prepare on the first
+    ///   cached use of `per` and after a full-cache clear; its rows are appended to `buf` in row
     ///   vectors the read takes back in [`Self::recycle`]. A cursor answers fewer rows than asked
     ///   only at its end.
     async fn chunk(
@@ -4679,7 +4677,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::analyze::{parse_definition, plan};
+    use crate::analyze::{parse_definition, parse_definition_in, plan};
     use crate::catalog::{Column, TableInfo};
 
     fn col(name: &str, data_type: &str, column_type: &str, charset: Option<&str>) -> MvCol {
@@ -4730,7 +4728,7 @@ mod tests {
         assert!(!sql.contains("_lv_p1"), "a prefix of the unit index: {sql}");
     }
 
-    fn ev_plan(sql: &str) -> ViewPlan {
+    fn ev_plan_in(sql: &str, family: crate::dialect::Family) -> ViewPlan {
         let t = TableInfo {
             schema: "db".into(),
             name: "ev".into(),
@@ -4748,7 +4746,11 @@ mod tests {
         let tables: HashMap<_, _> = [(("db".to_string(), "ev".to_string()), Arc::new(t))]
             .into_iter()
             .collect();
-        plan(&parse_definition(sql).unwrap(), "db", &tables).unwrap()
+        plan(&parse_definition_in(family, sql).unwrap(), "db", &tables).unwrap()
+    }
+
+    fn ev_plan(sql: &str) -> ViewPlan {
+        ev_plan_in(sql, crate::dialect::Family::Mysql)
     }
 
     /// [`ev_plan`] on the PostgreSQL profile (E3a): the plan a PostgreSQL source makes.
@@ -4776,8 +4778,8 @@ mod tests {
     }
 
     /// E3a: a PostgreSQL plan's layout reads no epoch (its `timestamptz` is exact text in a UTC
-    /// session), and its build read is the plan's own whole-rows statement, read by position as
-    /// each column's output text (E3b, `crate::pgsrc::read::text_read`) under the layout's names —
+    /// session), and its build read is the plan-tree read with positional output-text items and
+    /// labels (E3b's `Datum::from_pg_text` decoding) under the layout's names —
     /// no epoch, no requote, nothing MySQL's.
     #[test]
     fn a_postgres_layout_reads_no_epoch_and_its_build_read_wraps_the_plan() {
@@ -4792,21 +4794,21 @@ mod tests {
         let rows = l.source_sql(None);
         assert!(!rows.contains("EXTRACT") && !rows.contains('`'), "{rows}");
         let read = crate::pgsrc::build::build_read_sql(&l, &p).unwrap();
-        let item = |c: &str, label: &str| {
-            format!(
-                "CASE WHEN _lv_read.{c} IS NULL THEN NULL ELSE pg_catalog.format('%s', \
-                 _lv_read.{c}) END AS \"{label}\""
-            )
-        };
         assert_eq!(
             read,
-            format!(
-                "SELECT {}, {}, {} FROM ({rows}) AS _lv_read(c1, c2, c3)",
-                item("c1", "g"),
-                item("c2", "mx"),
-                item("c3", "count")
-            )
+            l.source_sql_family(crate::dialect::Family::Postgres, &p, None)
+                .unwrap()
         );
+        assert!(
+            read.contains("FROM (") && read.contains("GROUP BY"),
+            "{read}"
+        );
+        assert!(read.contains("pg_catalog.format('%s'"), "{read}");
+        assert!(
+            read.contains("CASE WHEN") && read.contains("IS NULL"),
+            "{read}"
+        );
+        assert!(!read.contains("::text"), "{read}");
         // A plan of the other family is not this source's to read.
         let my = ev_plan("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM ev GROUP BY g");
         let lm = layout_from(
@@ -4819,6 +4821,39 @@ mod tests {
         .unwrap();
         let e = crate::pgsrc::build::build_read_sql(&lm, &my).unwrap_err();
         assert!(e.to_string().contains("planned as Mysql SQL"), "{e:#}");
+    }
+
+    /// The build read's composition: the rows statement stays intact inside a derived table, its
+    /// columns are renamed by position (including repeated or unnamed labels), and each is read as
+    /// its output text under its layout label quoted the PostgreSQL way.
+    #[test]
+    fn the_build_read_reads_the_plans_columns_by_position() {
+        let p = ev_plan_pg("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) FROM ev GROUP BY g");
+        let l = layout(
+            vec![
+                col("Id", "int", "int", None),
+                col("count", "bigint", "bigint", None),
+                col("count_2", "bigint", "bigint", None),
+            ],
+            3,
+            vec![],
+            false,
+        );
+        let read = crate::pgsrc::build::build_read_sql(&l, &p).unwrap();
+        let normalized = read.to_ascii_lowercase();
+        for (i, label) in ["Id", "count", "count_2"].iter().enumerate() {
+            assert!(read.contains(&format!("AS \"{label}\"")), "{read}");
+            assert!(normalized.contains(&format!("\"c{i}\"")), "{read}");
+        }
+        assert_eq!(
+            normalized.matches("pg_catalog.format('%s'").count(),
+            3,
+            "{read}"
+        );
+        assert!(
+            read.contains("FROM (") && read.contains("GROUP BY"),
+            "{read}"
+        );
     }
 
     /// E3a: a fill over a PostgreSQL build read never asks its cursor for zero rows — the count is
@@ -4921,13 +4956,8 @@ mod tests {
         assert!(epoch_cols(&p, &cols, &[]).is_empty());
     }
 
-    /// The family branch of the first build read (PR S3b): the MySQL arm is `source_sql`
-    /// byte for byte — epochs and quoting and all — and the PostgreSQL arm is the plan's text
-    /// requoted with every item cast to `text` and named by **this layout's own column names**:
-    /// the labels are quoted (the server folds an unquoted alias, the layout keeps the case),
-    /// and an item written without `AS` — which the unlabeled read refuses — takes its name from
-    /// the layout. Epochs belong to the MySQL arm alone: a PostgreSQL source has no counterpart
-    /// to read them through (D1).
+    /// The MySQL arm stays byte-identical. The PostgreSQL arm is built from the plan tree and
+    /// labels every positional result with the layout's own name; epochs belong to MySQL alone.
     #[test]
     fn source_sql_family_labels_the_postgres_read_and_keeps_the_mysql_one() {
         // The MySQL arm: byte-identical to `source_sql`, epochs included.
@@ -4947,8 +4977,13 @@ mod tests {
                 .unwrap(),
             l.source_sql(Some("(g) IN (1)"))
         );
-        let pg = l
+        assert!(l
             .source_sql_family(crate::dialect::Family::Postgres, &p, Some("(g) IN (1)"))
+            .unwrap_err()
+            .to_string()
+            .contains("another family"));
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
         assert!(
             !pg.contains("UNIX_TIMESTAMP"),
@@ -4957,29 +4992,140 @@ mod tests {
         for name in ["\"g\"", "\"mx\"", "\"n\""] {
             assert!(pg.contains(&format!("AS {name}")), "{pg}");
         }
-        // The layout labels: a view whose second item is written without `AS` (its probe names
-        // it from the source server). The unlabeled read refuses that item — the shape has no
-        // name in the text — and the build read names it with the layout's column, quoted.
+        // An expression without its own alias still takes the layout's label by position.
         let p = ev_plan("CREATE VIEW v AS SELECT id, g+1 FROM ev");
         let cols = vec![
             col("id", "int", "int", None),
             col("expr", "int", "int", None),
         ];
         let l = layout(cols, 2, vec![0], true);
-        assert!(
-            crate::dialect::postgres::source_select(&p.select_sql(&[], None), &[]).is_err(),
-            "the plan's text carries an item with no name of its own"
-        );
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
         assert!(
-            pg.contains(&format!(
-                "({})::text AS \"expr\"",
-                p.clauses().projection[1]
-            )),
+            pg.contains("pg_catalog.format('%s'") && pg.contains("AS \"expr\""),
             "the layout names the item the plan left nameless: {pg}"
         );
+    }
+
+    /// A native PostgreSQL plan keeps every positional result on the text read path and uses the
+    /// layout's labels, including labels that need PostgreSQL quotes.
+    #[test]
+    fn postgres_build_read_reads_and_labels_every_column() {
+        let p = ev_plan_in(
+            "CREATE VIEW v AS SELECT DISTINCT id, g + 1 AS ignored, ts FROM ev",
+            crate::dialect::Family::Postgres,
+        );
+        let l = layout(
+            vec![
+                col("id", "int", "int", None),
+                col("Double X2", "int", "int", None),
+                col("Ünïcode", "timestamp", "timestamp(6)", None),
+            ],
+            3,
+            vec![0],
+            true,
+        );
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
+            .unwrap();
+        assert_eq!(pg.matches("pg_catalog.format('%s'").count(), 3, "{pg}");
+        for label in ["\"id\"", "\"Double X2\"", "\"Ünïcode\""] {
+            assert!(pg.contains(&format!("AS {label}")), "{pg}");
+        }
+        assert!(
+            pg.contains("GROUP BY"),
+            "the DISTINCT plan's normalized grouping survives the outer rewrite: {pg}"
+        );
+        assert!(
+            pg.contains("g + 1") || pg.contains("g+1"),
+            "the inner expression survives the outer rewrite: {pg}"
+        );
+        assert!(pg.contains("_lv_build"), "{pg}");
+    }
+
+    /// PostgreSQL has no MySQL epoch projection: even a layout carrying TIMESTAMP epochs renders
+    /// exactly one output-text item and one layout label per result column.
+    #[test]
+    fn postgres_build_read_adds_no_epoch_columns() {
+        let p = ev_plan_in(
+            "CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) AS n FROM ev GROUP BY g",
+            crate::dialect::Family::Postgres,
+        );
+        let mut l = layout(
+            vec![
+                col("g", "int", "int", None),
+                col("mx", "timestamp", "timestamp(6)", None),
+                col("n", "bigint", "bigint", None),
+            ],
+            3,
+            vec![0],
+            true,
+        );
+        // Keep an epoch on the fixture explicitly: epoch_cols now correctly returns none for a
+        // PostgreSQL plan, while this test pins that even a carried epoch is not rendered.
+        l.epoch = vec![1];
+        assert!(!l.epoch.is_empty(), "the fixture carries epochs");
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
+            .unwrap();
+        for name in ["UNIX_TIMESTAMP", "_lv_ts", "__lv_ep_"] {
+            assert!(!pg.contains(name), "{name} in {pg}");
+        }
+        assert_eq!(pg.matches("pg_catalog.format('%s'").count(), 3, "{pg}");
+    }
+
+    /// The outer read is the only rewritten projection: the full query, including its clauses and
+    /// LIMIT, remains inside the derived table.
+    #[test]
+    fn postgres_build_read_keeps_the_inner_query_tree() {
+        let p = ev_plan_in(
+            "CREATE VIEW v AS SELECT id, g FROM ev WHERE g > 0 ORDER BY id LIMIT 2",
+            crate::dialect::Family::Postgres,
+        );
+        let l = layout(
+            vec![col("id", "int", "int", None), col("g", "int", "int", None)],
+            2,
+            vec![0],
+            true,
+        );
+        let pg = l
+            .source_sql_family(crate::dialect::Family::Postgres, &p, None)
+            .unwrap();
+        assert_eq!(pg.matches("pg_catalog.format('%s'").count(), 2, "{pg}");
+        let from = pg.find("FROM (").expect("the derived inner query");
+        assert!(pg[from..].contains("WHERE"), "{pg}");
+        assert!(pg[from..].contains("ORDER BY"), "{pg}");
+        assert!(pg[from..].contains("LIMIT"), "{pg}");
+        assert!(!pg[..from].contains("WHERE"), "{pg}");
+    }
+
+    /// A short probe cannot supply labels positionally, and a PostgreSQL UNION branch is not
+    /// silently rendered as an ordinary build read.
+    #[test]
+    fn postgres_build_read_refuses_inconsistent_layout_and_branch_reads() {
+        let p = ev_plan_in(
+            "CREATE VIEW v AS SELECT id, g FROM ev",
+            crate::dialect::Family::Postgres,
+        );
+        let err = layout_from(&p, vec![col("id", "int", "int", None)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expected at least 2"), "{err}");
+
+        let mut branch = p.clone();
+        branch.branch = Some(0);
+        let l = layout(
+            vec![col("id", "int", "int", None), col("g", "int", "int", None)],
+            2,
+            vec![0],
+            true,
+        );
+        let err = l
+            .source_sql_family(crate::dialect::Family::Postgres, &branch, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("UNION ALL branch"), "{err}");
     }
 
     #[test]

@@ -11,6 +11,8 @@ enum ValueKind {
     Num,
     Dbl,
     Str,
+    /// Binary bytes, such as PostgreSQL `bytea`.
+    Binary,
     Date,
     DateTime,
     Time,
@@ -24,6 +26,7 @@ impl std::fmt::Display for ValueKind {
             ValueKind::Num => "an exact number",
             ValueKind::Dbl => "a floating-point number",
             ValueKind::Str => "a string",
+            ValueKind::Binary => "bytes",
             ValueKind::Date => "a date",
             ValueKind::DateTime => "a datetime",
             ValueKind::Time => "a time",
@@ -41,6 +44,9 @@ fn column_value_kind(c: &crate::catalog::Column) -> ValueKind {
         "decimal" | "numeric" => ValueKind::Num,
         "float" | "double" | "real" => ValueKind::Dbl,
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => ValueKind::Str,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+            ValueKind::Binary
+        }
         "date" => ValueKind::Date,
         "datetime" => ValueKind::DateTime,
         "time" => ValueKind::Time,
@@ -156,11 +162,17 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
             // is this module's (`ValueKind`), and the order of the groups below is its rule.
             match function_name(f).as_str() {
                 // PostgreSQL's `string_agg` has two overloads, `(text, text) → text` and
-                // `(bytea, bytea) → bytea`: its value is text only when its first argument is.
-                "STRING_AGG" if family == Family::Postgres => match a.first() {
-                    Some(x) if value_kind(x, t, family) == Str => Str,
-                    _ => Unknown,
-                },
+                // `(bytea, bytea) → bytea`: the kind follows both arguments, so the bytea
+                // overload is bytes rather than text.
+                "STRING_AGG" if family == Family::Postgres => {
+                    let first = a.first().map(|x| value_kind(x, t, family));
+                    let second = a.get(1).map(|x| value_kind(x, t, family));
+                    match (first, second) {
+                        (Some(Str), Some(Str)) => Str,
+                        (Some(Binary), Some(Binary)) => Binary,
+                        _ => Unknown,
+                    }
+                }
                 n if crate::dialect::str_functions(family).contains(&n) => Str,
                 n if crate::dialect::numeric_functions(family).contains(&n) => a
                     .first()
@@ -202,6 +214,12 @@ fn value_kind(e: &Expr, t: &TableInfo, family: Family) -> ValueKind {
                 Dbl
             } else if ty.starts_with("CHAR") || ty.starts_with("VARCHAR") {
                 Str
+            } else if ty.starts_with("BYTEA")
+                || ty.starts_with("VARBINARY")
+                || ty.starts_with("BINARY")
+                || ty.starts_with("BLOB")
+            {
+                Binary
             } else if ty.starts_with("DATETIME") {
                 DateTime
             } else if ty.starts_with("DATE") {
@@ -366,7 +384,7 @@ fn virtual_conversion(c: &crate::catalog::Column, kind: ValueKind) -> Option<Exp
             let fits = match kind {
                 Str | Null => true,
                 Date | DateTime | Time => n >= 26,
-                Num | Dbl | Unknown => false,
+                Num | Dbl | Binary | Unknown => false,
             };
             if !fits {
                 return None;
@@ -837,8 +855,8 @@ mod tests {
     use super::*;
     use crate::catalog::Column;
 
-    /// PostgreSQL's `string_agg` is text over text and bytea over bytea (E3a): the kind follows the
-    /// first argument, and the bytea overload is never read as text.
+    /// PostgreSQL's `string_agg` is text over text and bytea over bytea (E3a): the kind follows
+    /// both arguments, and the bytea overload is bytes rather than text.
     #[test]
     fn string_agg_is_text_only_over_text() {
         let t = TableInfo {
@@ -867,8 +885,8 @@ mod tests {
         );
         assert_eq!(
             kind("string_agg(blob, '\\x2c'::bytea)", Family::Postgres),
-            ValueKind::Unknown,
-            "the bytea overload is bytea, not text"
+            ValueKind::Binary,
+            "the bytea overload is bytes, not text"
         );
         assert_eq!(
             kind("to_char(label, 'x')", Family::Postgres),
