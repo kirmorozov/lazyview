@@ -51,7 +51,7 @@
 use crate::accumulate::{UnitChunk, ViewDirty};
 use crate::analyze::{Mode, ViewPlan};
 use crate::datum::Key;
-use crate::engine::connect::{connect_source, connect_target};
+use crate::engine::connect::{connect_pg_source, connect_source, connect_target};
 use crate::engine::read;
 use crate::engine::Engine;
 use crate::metrics::Metrics;
@@ -156,20 +156,45 @@ impl Sweep {
             let r: Result<()> = async {
                 // Pass S: the units the source has now. Its own connection, because the cursor IS
                 // an open result set and the flush reads the chunk rows on the engine's.
-                let src_opts = super::connect::mysql_opts(&src_opts, "the sweep")?;
-                let mut sc = connect_source(src_opts, lock_wait_s, &metrics).await?;
-                let mut cur = mv::source_units(&mut sc, &plan, &layout, chunk, &metrics).await?;
-                while let Some(keys) = cur.next_keys().await? {
-                    if tx
-                        .send(Ok(Chunk::Source(mv::keys_chunk(&keys))))
-                        .await
-                        .is_err()
-                    {
-                        return Ok(()); // the sweep ended with its receiver
+                match &src_opts {
+                    Opts::Mysql(o) => {
+                        let mut sc = connect_source(o, lock_wait_s, &metrics).await?;
+                        let mut cur =
+                            mv::source_units(&mut sc, &plan, &layout, chunk, &metrics).await?;
+                        while let Some(keys) = cur.next_keys().await? {
+                            if tx
+                                .send(Ok(Chunk::Source(mv::keys_chunk(&keys))))
+                                .await
+                                .is_err()
+                            {
+                                return Ok(()); // the sweep ended with its receiver
+                            }
+                        }
+                        cur.finish().await?; // (consumes the cursor: the connection is free again)
+                        drop(sc);
+                    }
+                    // E3b: the same pass on a PostgreSQL source — the plan's units statement
+                    // through a server-side cursor on a session of the sweep's own, `chunk` keys
+                    // a fetch ([`crate::pgsrc::read::UnitCursor`]), keyed by the stream's decoder.
+                    Opts::Postgres(dsn) => {
+                        let sc = connect_pg_source(dsn, lock_wait_s).await?;
+                        let mut cur = crate::pgsrc::read::source_units(
+                            &sc.client, &plan, &layout, chunk, &metrics,
+                        )
+                        .await?;
+                        while let Some(keys) = cur.next_keys().await? {
+                            if tx
+                                .send(Ok(Chunk::Source(mv::keys_chunk(&keys))))
+                                .await
+                                .is_err()
+                            {
+                                return Ok(()); // the sweep ended with its receiver
+                            }
+                        }
+                        cur.finish().await?;
+                        drop(sc);
                     }
                 }
-                cur.finish().await?; // (consumes the cursor: the connection is free again)
-                drop(sc);
                 // Pass T: the units each target holds, one target at a time, so one cursor
                 // connection serves the whole pass.
                 for p in passes {

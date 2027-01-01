@@ -1812,7 +1812,7 @@ struct Engine {
     /// (target, table) → (when it was read, its index set as the catalog reported it). The engine's
     /// side of the owner's bound on the reconcile of 2026-12-04 — **one catalog read per target per
     /// RECHECK period, whatever number of views that target holds**: a table whose entry is younger
-    /// than [`IDX_READ_TTL`](crate::engine::indexes::Engine::IDX_READ_TTL) — half the period, so a
+    /// than the effective half-period read window — half the period, so a
     /// pass can never be answered forever out of one read — is answered from here, and
     /// only the tables without a young entry go into the one batched read a turn makes
     /// ([`crate::engine::reconcile`]). N views of one target come round on one tick of the grid
@@ -2015,6 +2015,11 @@ struct Engine {
     pg_ack_recheck: Option<Instant>,
     /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
     pg_reopen: bool,
+    /// The visibility answer of the PostgreSQL flush running now (E3b, lv-super's ruling: the
+    /// minimal flush fence): what `flush_draining` asked the stream's [`crate::pgsrc::fence`] once
+    /// before the flush, mapped by `pgsrc::fence::flush_step`, and what [`Engine::fence`] answers for
+    /// the whole of that flush. `None` outside it (and always on the MySQL family).
+    pg_fence: Option<crate::pgsrc::fence::FlushStep>,
     /// A PostgreSQL source's first build wave (E3a): the ONE exported snapshot every build the
     /// start begins reads at, `Some` only while the start begins those builds
     /// (`Engine::load_slots`). Each build holds its own clone until its read has taken the snapshot;
