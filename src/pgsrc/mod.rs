@@ -64,6 +64,7 @@ pub mod ha;
 /// its own tables, and the live test reads the `None` of their two columns off a table the server
 /// does not have), and what they take and return.
 pub mod preflight;
+pub(crate) mod read;
 /// The `Relation` message → catalog cache and the old-image rule (PR S2f). `pub(crate)`: like the
 /// loader, it is reached only from the crate's own reader, which S2g's stream becomes.
 pub(crate) mod relation;

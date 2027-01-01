@@ -284,15 +284,26 @@ impl SourceConnection {
     }
 
     pub(super) async fn routines(&mut self) -> Result<Vec<(String, String)>> {
-        self.mysql("stored routine list", async move |c| {
-            let rows: Vec<(String, String)> = c
-                .query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'")
-                .await?;
-            Ok(rows)
-        })
-        .await
+        match self {
+            SourceConnection::Mysql(c) => {
+                let rows: Vec<(String, String)> = c
+                    .query("SELECT CAST(ROUTINE_SCHEMA AS CHAR), CAST(ROUTINE_NAME AS CHAR) FROM information_schema.ROUTINES WHERE ROUTINE_TYPE = 'FUNCTION'")
+                    .await?;
+                Ok(rows)
+            }
+            // `information_schema.ROUTINES` is the MySQL family's catalog: a PostgreSQL plan names
+            // its functions by the dialect's allow-list (`engine::plan`), which never asks this.
+            SourceConnection::Postgres(_) => bail!(
+                "a PostgreSQL source is not asked for the MySQL family's routine catalog: its \
+                 planner identifies functions by the PostgreSQL allow-list"
+            ),
+        }
     }
 
+    /// The source rows of `chunk` (`None`: the whole view), in the form the diff compares. MySQL
+    /// family: [`mv::read_source`]. PostgreSQL (E3b): the plan's own template and key filter
+    /// ([`mv::read_source_pg`]) on this session's prepared reads ([`crate::pgsrc::read`]); its
+    /// cells are already the values a built row holds, so no normalization follows.
     pub(super) async fn read_source(
         &mut self,
         plan: &ViewPlan,
@@ -301,41 +312,66 @@ impl SourceConnection {
         metrics: &Metrics,
         fresh: bool,
     ) -> Result<Vec<Vec<Value>>> {
-        self.mysql("source rows", async move |c| {
-            mv::read_source(c, plan, layout, chunk, metrics, fresh).await
-        })
-        .await
+        match self {
+            SourceConnection::Mysql(c) => {
+                mv::read_source(c, plan, layout, chunk, metrics, fresh).await
+            }
+            SourceConnection::Postgres(c) => {
+                crate::pgsrc::read::source_rows(c, plan, layout, chunk, metrics).await
+            }
+        }
     }
 
+    /// One statement of a lookup, a derivation or a hop, its rows as values in statement order:
+    /// the neutral rows every family answers (E3b). MySQL family: [`mv::exec_source_map`], each row
+    /// unwrapped as the driver reads it. PostgreSQL: [`crate::pgsrc::read::query`] (`fresh` is
+    /// MariaDB's and means nothing there). Cost, both families: one walk of the result set into
+    /// the one returned `Vec` (O(rows), bounded by the statement's result: a lookup, derivation or
+    /// hop chunk), no second `Vec` of driver rows.
     pub(super) async fn exec_source(
         &mut self,
         sql: String,
         params: Vec<Value>,
         fresh: bool,
-    ) -> Result<Vec<Row>> {
-        self.mysql("source statement", async move |c| {
-            mv::exec_source(c, sql, params, fresh).await
-        })
-        .await
+    ) -> Result<Vec<Vec<Value>>> {
+        match self {
+            SourceConnection::Mysql(c) => {
+                mv::exec_source_map(c, sql, params, fresh, Row::unwrap).await
+            }
+            SourceConnection::Postgres(c) => {
+                let (client, reads) = c.reader();
+                crate::pgsrc::read::query(client, reads, &sql, &params).await
+            }
+        }
     }
 
-    /// Streams one source statement's rows to `on_row`, rather than collecting the result set.
+    /// One statement of a hop, each row handed to `on_row` as it arrives rather than collected:
+    /// the neutral rows of [`Self::exec_source`]. MySQL family: [`mv::exec_source_rows`], each row
+    /// unwrapped. PostgreSQL: [`crate::pgsrc::read::query_each`] (`fresh` means nothing there).
     pub(super) async fn exec_source_rows<F>(
         &mut self,
         sql: String,
         params: Vec<Value>,
         fresh: bool,
-        on_row: F,
+        mut on_row: F,
     ) -> Result<()>
     where
-        F: FnMut(Row),
+        F: FnMut(Vec<Value>),
     {
-        self.mysql("source statement", async move |c| {
-            mv::exec_source_rows(c, sql, params, fresh, on_row).await
-        })
-        .await
+        match self {
+            SourceConnection::Mysql(c) => {
+                mv::exec_source_rows(c, sql, params, fresh, |row: Row| on_row(row.unwrap())).await
+            }
+            SourceConnection::Postgres(c) => {
+                let (client, reads) = c.reader();
+                crate::pgsrc::read::query_each(client, reads, &sql, &params, on_row).await
+            }
+        }
     }
 
+    /// Which units of a target chunk the source no longer has ([`mv::vanished`]). PostgreSQL (E3b):
+    /// the same statement ([`mv::vanished_statement`]) on this session, its answers keyed by the
+    /// stream's decoder (the unit columns lead each row).
     pub(super) async fn vanished(
         &mut self,
         plan: &ViewPlan,
@@ -344,10 +380,14 @@ impl SourceConnection {
         metrics: &Metrics,
         fresh: bool,
     ) -> Result<Vanished> {
-        self.mysql("vanished source keys", async move |c| {
-            mv::vanished(c, plan, layout, chunk, metrics, fresh).await
-        })
-        .await
+        match self {
+            SourceConnection::Mysql(c) => {
+                mv::vanished(c, plan, layout, chunk, metrics, fresh).await
+            }
+            SourceConnection::Postgres(c) => {
+                crate::pgsrc::read::vanished(c, plan, layout, chunk, metrics).await
+            }
+        }
     }
 
     /// The layout of `plan`: the MySQL family's probe view, or a PostgreSQL source's read-only
@@ -513,7 +553,9 @@ impl RoleConn<SourceConnection> {
             fresh: bool,
         ) -> Result<Vec<Vec<Value>>>
     );
-    role_operation!(exec_source(sql: String, params: Vec<Value>, fresh: bool) -> Result<Vec<Row>>);
+    role_operation!(
+        exec_source(sql: String, params: Vec<Value>, fresh: bool) -> Result<Vec<Vec<Value>>>
+    );
     role_operation!(
         vanished(
             plan: &ViewPlan,
