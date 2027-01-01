@@ -53,7 +53,13 @@ fn filters_for(name: &str) -> Vec<String> {
         "r_target_keyed" => vec!["id IN (1, 2, 999)", "id = 999"],
         "r_target_grouped" => vec!["unit IN (1, 2, 999)", "unit = 999"],
         "r_target_fanout" => vec!["unit IN (1, 2, 999)", "item = 999"],
-        "r_target_left" => vec!["unit = 1", "unit = 4", "kind IS NULL", "kind = 'k1'", "unit = 999"],
+        "r_target_left" => vec![
+            "unit = 1",
+            "unit = 4",
+            "kind IS NULL",
+            "kind = 'k1'",
+            "unit = 999",
+        ],
         "r_target_composite" => vec![
             "a IN (1, 2, 999)",
             "(a, b) IN ((1, 1), (2, 1), (9, 9))",
