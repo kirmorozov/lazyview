@@ -8,7 +8,7 @@ use crate::config::LagOverBudget;
 use crate::datum::{Datum, Key};
 use crate::engine::connect::connect_retry_delay;
 use crate::engine::fence::{is_leader_hold, leader_holds};
-use crate::engine::flush::units_bytes;
+use crate::engine::flush::{units_bytes, units_carried};
 use crate::engine::refresh::{finish_refresh, run_pending, view_op};
 use crate::engine::slots::{full_due_of, waits_for_refresh_slot};
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
@@ -359,9 +359,8 @@ impl Lag {
         self.branch_dirty = std::mem::take(&mut self.branch_posted);
         self.branch_dirty.retain(|_, d| !d.is_empty());
         self.answered();
-        let nothing_owed = self.units.is_empty()
-            && self.partial.iter().all(UnitSet::is_empty)
-            && self.branch_dirty.is_empty();
+        let nothing_owed =
+            !units_carried(&self.units, &self.partial) && self.branch_dirty.is_empty();
         nothing_owed.then(ViewDirty::default)
     }
 
@@ -618,6 +617,10 @@ pub(super) struct Fed {
 
 impl Fed {
     /// Moves a refresh's sets into one to share: no copy, and the size from the lengths of the sets.
+    ///
+    /// Cost (guard R3), `src/engine/lag.rs:626`: `units_bytes` reads the whole-unit set in O(1)
+    /// and makes one pass over at most `P = partial.len()` plan partial sets (`src/engine/flush.rs:37`).
+    /// It does not walk pending keys, and this happens once when the refresh is moved, not per target.
     fn moved(units: &mut UnitSet, partial: &mut Vec<UnitSet>) -> Arc<Fed> {
         let (units, partial) = (std::mem::take(units), std::mem::take(partial));
         let bytes = units_bytes(&units, &partial);
@@ -626,6 +629,20 @@ impl Fed {
             partial,
             bytes,
         })
+    }
+}
+
+/// Puts an excluded round's unit sets into the one shared representation used by
+/// [`hand_kept_keys`]. Moving them here, rather than cloning them for each target, is the whole
+/// bounded-memory rule of `RoundDebt::Units`.
+pub(super) fn shared_units_debt(
+    mut units: UnitSet,
+    mut partial: Vec<UnitSet>,
+    all: bool,
+) -> RoundDebt {
+    RoundDebt::Units {
+        fed: Fed::moved(&mut units, &mut partial),
+        all,
     }
 }
 
@@ -706,15 +723,17 @@ fn copy_units(
 /// and its re-fed marks alike. An entry copies them into its own sets where those are read
 /// ([`Lag::settle`]), so the caller counts them before this call (the view's statistics do).
 ///
-/// Cost (guard R3), per refresh: the refresh's unit sets moved into one shared [`Fed`], no copy, and
-/// their size read from the lengths of the sets (two per set of the plan's partial units). Then per
-/// target it did not write (targets of the view, fixed by its definition): two map lookups, an `Arc`
-/// clone, a push and three adds, and for a target that answers for its own rows what
-/// [`keep_looked_up`] costs. None of that grows with the refresh's sets. One step keeps the measure
-/// honest: a target whose refreshes held by reference count for more than `budget`, its own share,
-/// copies them in at once ([`Lag::settle`]): at most one share and one refresh, once per share's worth
-/// handed, so what the bound and the gauge read ([`lag_entry_held`]) never runs ahead of what the
-/// target holds by more than that.
+/// Cost (guard R3), per refresh: `units_carried` (`src/engine/lag.rs:747`) checks the whole-unit set
+/// and at most `P = r.partial.len()` plan partial sets, stopping at the first non-empty one; when
+/// anything is carried, [`Fed::moved`] makes one `units_bytes` pass over those same `P` sets
+/// (`src/engine/flush.rs:37`). Neither walk visits pending keys. Then per target it did not write
+/// (targets of the view, fixed by its definition): two map lookups, an `Arc` clone, a push and three
+/// adds, and for a target that answers for its own rows what [`keep_looked_up`] costs. The target
+/// work is bounded by the view's target list, not by the refresh's pending keys. One step keeps the
+/// measure honest: a target whose refreshes held by reference count for more than `budget`, its own
+/// share, copies them in at once ([`Lag::settle`]): at most one share and one refresh, once per
+/// share's worth handed, so what the bound and the gauge read ([`lag_entry_held`]) never runs ahead
+/// of what the target holds by more than that.
 pub(super) fn hand_kept_keys<'a, I>(
     l: &mut Version,
     r: &mut Refreshed,
@@ -725,7 +744,7 @@ where
     I: IntoIterator<Item = &'a String>,
 {
     let mut over = Vec::new();
-    let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty);
+    let carried = units_carried(&r.units, &r.partial);
     let mut fed: Option<Arc<Fed>> = None;
     macro_rules! hand_one {
         ($t:expr) => {{
@@ -809,7 +828,7 @@ where
 pub(super) fn owe_excluded_target(
     l: &mut Version,
     t: &str,
-    debt: &RoundDebt<'_>,
+    debt: &RoundDebt,
     since: &Position,
     now: Instant,
 ) -> bool {
@@ -855,19 +874,12 @@ pub(super) fn owe_excluded_target(
                 g.posted_all = true;
             }
         }
-        RoundDebt::Units {
-            units,
-            partial,
-            all,
-        } => {
-            g.units.extend((*units).clone());
-            extend_partial(&mut g.partial, partial.to_vec());
+        RoundDebt::Units { fed, all } => {
+            // The one `Arc` reference carries both the debt and #214's re-fed marks. `fold(true)`
+            // copies them only when the target reads its sets; no target receives a second copy of
+            // the round's buffer at this hand-off.
+            g.feed(fed, true);
             g.all |= *all;
-            // Same rule as `note_refresh` (#214): if this target's retry is claimed and runs
-            // detached, its read predates these changes, so they must survive the fold of its
-            // claim — `lag_subtract` re-adds exactly what was posted.
-            g.posted.extend((*units).clone());
-            extend_partial(&mut g.posted_partial, partial.to_vec());
             if *all {
                 g.posted_all_bounded = sweepable;
                 g.posted_all = true;
@@ -900,10 +912,70 @@ pub(super) fn owe_excluded_target(
 /// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
 /// one target, or the lag retry that reports it down), never per binlog event and never per
 /// refresh: one lookup and one insert in `lag` (keyed by the view's targets), the O(1) plan and
-/// layout checks of [`crate::engine::sweep::whole_read_reason`], one O(1) `is_empty` per entry
-/// of the buffer's plan-sized vectors `images` (one per alias) and `derive` (one per derivation
-/// site), and three more on `marks`, `holds` and `name_pending`. No key of the buffer is read or
-/// copied; what is allocated is the target's name and the floor's copy, whatever the buffer holds.
+/// layout checks of [`crate::engine::sweep::whole_read_reason`], and `ViewDirty::has_unresolved`
+/// (`src/engine/lag.rs:937`). That reads the maintained key and pending totals instead of walking
+/// the plan-sized `images`/`derive` vectors or the `marks`, `holds`, `name_pending` sets: release
+/// work is O(1), with UNION branches included and debug-only invariant recounts. No key of the
+/// buffer is read or copied; what is allocated is the target's name and the floor's copy,
+/// whatever the buffer holds.
+fn seed_target(
+    l: &mut Version,
+    t: &str,
+    failures: u32,
+    retry_at: Instant,
+    now: Instant,
+    boundary: &Position,
+    down: bool,
+) {
+    if l.lag.contains_key(t) {
+        return;
+    }
+    let sweepable = crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
+    let d = &l.dirty;
+    // Changes the buffer holds that are not yet unit keys: images to look up, rows to derive,
+    // cascade marks and holds, names still pending. The cached totals include UNION branches.
+    let unresolved = d.has_unresolved();
+    // Known units, none at all included: the keys reach the entry by the round that writes them.
+    let traceable = !unresolved && !d.all && !d.rebuild;
+    let bounded_all = d.all && !d.rebuild && sweepable;
+    let unknown = d.rebuild || (!traceable && !bounded_all);
+    let whole = !traceable;
+    // A down target classifies the buffer's debt now. A due behind flag keeps its original
+    // seed flags and waits for the ordinary refresh hand-off, which records the keys by reference.
+    let (all, posted_all, posted_all_bounded, unknown) = if down {
+        (whole, whole, bounded_all, unknown)
+    } else {
+        (d.all, false, false, false)
+    };
+    let since = l.since.clone().unwrap_or_else(|| boundary.clone());
+    l.lag.insert(
+        t.to_string(),
+        Lag {
+            units: UnitSet::default(),
+            partial: Vec::new(),
+            all,
+            since,
+            failures,
+            lock_waits: 0,
+            retry_at,
+            down,
+            held_since: now,
+            last_try: false,
+            shed: false,
+            keys_shed: false,
+            posted: UnitSet::default(),
+            posted_partial: Vec::new(),
+            posted_all,
+            posted_all_bounded,
+            unknown,
+            fed: Default::default(),
+            branch_dirty: BTreeMap::new(),
+            branch_posted: BTreeMap::new(),
+        },
+    );
+}
+
+/// Seeds a target that went down before it had a lag entry, without copying the live buffer.
 pub(super) fn seed_down_target(
     l: &mut Version,
     t: &str,
@@ -912,49 +984,13 @@ pub(super) fn seed_down_target(
     now: Instant,
     boundary: &Position,
 ) {
-    if l.lag.contains_key(t) {
-        return;
-    }
-    let sweepable = crate::engine::sweep::whole_read_reason(&l.plan, &l.layout).is_none();
-    let d = &l.dirty;
-    // Changes the buffer holds that are not yet unit keys: images to look up, rows to derive,
-    // cascade marks and holds, names still pending.
-    let unresolved = !(d.images.iter().all(KeySet::is_empty)
-        && d.derive.iter().all(KeySet::is_empty)
-        && d.marks.is_empty()
-        && d.holds.is_empty()
-        && d.name_pending.is_empty());
-    // Known units, none at all included: the keys reach the entry by the round that writes them.
-    let traceable = !unresolved && !d.all && !d.rebuild;
-    let bounded_all = d.all && !d.rebuild && sweepable;
-    let unknown = d.rebuild || (!traceable && !bounded_all);
-    let whole = !traceable;
-    let since = l.since.clone().unwrap_or_else(|| boundary.clone());
-    l.lag.insert(
-        t.to_string(),
-        Lag {
-            units: UnitSet::default(),
-            partial: Vec::new(),
-            all: whole,
-            since,
-            failures,
-            lock_waits: 0,
-            retry_at,
-            down: true,
-            held_since: now,
-            last_try: false,
-            shed: false,
-            keys_shed: false,
-            posted: UnitSet::default(),
-            posted_partial: Vec::new(),
-            posted_all: whole,
-            posted_all_bounded: bounded_all,
-            unknown,
-            fed: Default::default(),
-            branch_dirty: BTreeMap::new(),
-            branch_posted: BTreeMap::new(),
-        },
-    );
+    seed_target(l, t, failures, retry_at, now, boundary, true);
+}
+
+/// Seeds a due behind flag with the same no-copy representation. Its `behind` flag remains as the
+/// hand-off marker until the ordinary refresh feeds the shared sets to this entry.
+fn seed_due_target(l: &mut Version, t: &str, now: Instant, boundary: &Position) {
+    seed_target(l, t, 0, now, now, boundary, false);
 }
 
 /// A UNION retry's claim ([`Engine::lag_due`]): at most `chunk` keyed entries of each owed branch
@@ -2108,6 +2144,94 @@ fn route_kept_overflow(
     slots[i].sync_down_due();
 }
 
+/// Seeds the due behind flags of one live version from its current buffer.
+///
+/// This is the seed phase of [`Engine::lag_due`], kept separate so its allocation cost can be
+/// measured without starting a retry. The buffer remains in the live version: a healthy target
+/// still has to receive it in the next refresh.
+///
+/// Cost (guard R3), `src/engine/lag.rs:2164`: one pass over at most `B = behind.len()` behind
+/// flags, cloning only the due names. `pending_count` is one maintained subtree total, so the
+/// whole/partial unit check is O(1) in release (the debug invariant may recount pending keys), not
+/// a walk of `partial`; `B` is bounded by the view's behind/target list, never by pending keys.
+fn seed_due_targets(l: &mut Version, now: Instant, boundary: &Position) {
+    let flagged: Vec<String> = l
+        .behind
+        .iter()
+        .filter(|(_, at)| **at <= now)
+        .map(|(t, _)| t.clone())
+        .collect();
+    let pending = !flagged.is_empty() && l.dirty.pending_count() > 0;
+    let all = l.dirty.all;
+    let name = l.name.clone();
+    for t in flagged {
+        let existing = l.lag.contains_key(t.as_str());
+        let owed = existing || pending || all;
+        if !owed {
+            l.behind.remove(&t);
+            debug!(view = %name, target = %t,
+                   "behind flag resolved with nothing owed: back to the flush path");
+            continue;
+        }
+        if existing {
+            // The entry already has its own debt; there is no seed to make and no reason to hold
+            // the flag back from its due claim.
+            l.behind.remove(&t);
+            continue;
+        }
+        // The entry starts empty. The behind flag stays as the marker that this pass must not
+        // claim it before the next live round hands the shared buffer to it.
+        seed_due_target(l, &t, now, boundary);
+    }
+}
+
+/// Collects the due target names for one claim. A filtered pass borrows its `only` names into one
+/// foldhash set, so each of the `L = lag.len()` lag entries needs one expected-O(1) membership
+/// lookup instead of scanning all `S = only.len()` names.
+///
+/// Cost (guard R3), `src/engine/lag.rs:2203`: expected O(S) to build the borrowed set plus O(L)
+/// lag-entry visits; the `behind` and `asked` BTreeMap probes are O(log T), where T is the view's
+/// target list. There is no O(L × S) nested walk and no pending-key collection is visited. The set
+/// is built once per filtered due pass and borrows the names, so it adds no per-name allocation.
+fn due_target_names(
+    lag: &BTreeMap<String, Lag>,
+    behind: &BTreeMap<String, Instant>,
+    asked: &BTreeMap<String, Option<Result<()>>>,
+    now: Instant,
+    only: Option<&[String]>,
+) -> Vec<String> {
+    let only = only.map(|names| {
+        #[cfg(test)]
+        crate::metrics::work::due_pass(names.len());
+        names
+            .iter()
+            .map(String::as_str)
+            .collect::<HashSet<_, foldhash::fast::RandomState>>()
+    });
+    lag.iter()
+        .filter(|(t, g)| {
+            #[cfg(test)]
+            crate::metrics::work::due_pass(1);
+            // A target the bound reported `shed` holds nothing by decision: a retry has no keys
+            // to apply, and a build of the live view is never the answer to a dropped key set
+            // (owner rule). It stays behind, at the capped backoff, until an operator acts, and
+            // `hand_kept_keys` hands it nothing in the meantime.
+            // One asked for a connect has its attempt under way (#789).
+            !g.shed
+                && !g.unknown
+                && g.retry_at <= now
+                && !asked.contains_key(t.as_str())
+                // A newly seeded due entry waits for the refresh that hands it the live
+                // buffer; its behind flag is the marker of that hand-off still being due.
+                && !behind.contains_key(t.as_str())
+                && only
+                    .as_ref()
+                    .is_none_or(|names| names.contains(t.as_str()))
+        })
+        .map(|(t, _)| t.clone())
+        .collect()
+}
+
 impl Engine {
     /// Reports the position the views reflect: everything up to it is applied to every live
     /// table, except views in error, new versions still building (those hold it at their start,
@@ -2420,10 +2544,20 @@ impl Engine {
     /// view goes to [`Self::lag_build`] (the streamed build) instead, in either maintenance mode
     /// — a lag catch-up is never the whole-view read of `prepare_refresh` (guard R1).
     pub(super) async fn retry_lag(&mut self, i: usize) {
+        self.retry_lag_inner(i, None).await;
+    }
+
+    /// Retries only the targets whose no-copy seed was handed off by the current live round. This
+    /// keeps their retry in the same sequential flush without retrying an unrelated remainder.
+    pub(super) async fn retry_lag_filtered(&mut self, i: usize, only: &[String]) {
+        self.retry_lag_inner(i, Some(only)).await;
+    }
+
+    async fn retry_lag_inner(&mut self, i: usize, only: Option<&[String]>) {
         if self.panic_halted(i) || self.lag_retries_held(i) {
             return;
         }
-        for g in self.lag_due(i, true) {
+        for g in self.lag_due_filtered(i, true, only) {
             // The same rule as on the supervised path: what the target owes is the WHOLE view, so
             // its catch-up is the slot's streamed build and never a refresh that reads the view
             // into memory (`Self::lag_build`, #265's R1). `lag_due` left the entry in the map, and
@@ -2521,7 +2655,11 @@ impl Engine {
     /// One flush cannot pick the same target twice: its retry is awaited before the next one
     /// begins.
     pub(super) fn lag_due(&mut self, i: usize, take: bool) -> Vec<LagRetry> {
-        let due = self.claim_lag_due(i, take);
+        self.lag_due_filtered(i, take, None)
+    }
+
+    fn lag_due_filtered(&mut self, i: usize, take: bool, only: Option<&[String]>) -> Vec<LagRetry> {
+        let due = self.claim_lag_due(i, take, only);
         // The entries a due behind flag seeded, and the groups `take` moved out of the map.
         self.slots[i].sync_down_due();
         due
@@ -2529,7 +2667,7 @@ impl Engine {
 
     /// [`Self::lag_due`]'s claims, every return of it: the caller brings [`Slot::down_due`] up to
     /// date once it returns.
-    fn claim_lag_due(&mut self, i: usize, take: bool) -> Vec<LagRetry> {
+    fn claim_lag_due(&mut self, i: usize, take: bool, only: Option<&[String]>) -> Vec<LagRetry> {
         // A routine rebuild is being swapped in: its changes wait for it (see `finish_next`),
         // and with them its retries (as in `live_begin`).
         if self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
@@ -2537,11 +2675,11 @@ impl Engine {
         }
         let now = Instant::now();
         let chunk_size = self.cfg.query_chunk.max(1);
-        // Behind flags whose retry time came without a refresh handing them their units (a
-        // one-target view: the skipped refresh has no target left to read the materialized
-        // table from) become lag entries on their own (#215): the changes buffered now are what
-        // the target is owed at this moment, so the entry seeds itself from them and the pass
-        // below catches it up.
+        // Behind flags whose retry time came without a refresh handing them their units become
+        // no-copy lag entries (#215). The entry waits for the next live round: `note_refresh` (or
+        // the no-target arm) moves the buffer's unit sets into the one shared Fed used by
+        // `hand_kept_keys`, and the behind flag remains as the marker that this pass must not claim
+        // the entry empty. The live buffer stays in place for healthy targets.
         //
         // An empty buffer is NOT the verdict, and neither is it the reason to keep the flag
         // (#214, lv-super ruling 2026-11-22): what decides is whether anything is owed, which is
@@ -2555,76 +2693,25 @@ impl Engine {
         // buffer alone while `note_refresh` made the entry only on a surviving flag, so the
         // record of a debt could be discarded with the flag — `chaos_tgt_blackhole_during_flush`
         // saw the healthy direct `t2` left stale on exactly this while the black-holed `t1` was
-        // unresponsive. `or_insert` keeps an entry that already holds owed keys and adds the
-        // buffer to the catch-up otherwise. The seed's `all` is main's, and only ever the buffer's
-        // own verdict (a gap window, an XA COMMIT the reader never saw, a change no trace could
-        // follow): a flag never invents a whole-view debt the engine cannot name — where it knows
-        // the units, it feeds units (ruling 2026-11-22). Whatever of it is `all` is caught up by
-        // the streamed build below, never by a refresh ([`Self::lag_build`], guard R1). Cost
-        // (guard R3): one clone of the slot's buffer per due flag that owes something, off the
-        // binlog event path (this runs in `lag_service`/`retry_lag`).
+        // unresponsive. An existing entry already holds its own debt and is left for the due pass.
+        // The seed's `all` is only ever the buffer's own verdict (a gap window, an XA COMMIT the
+        // reader never saw, a change no trace could follow): a flag never invents a whole-view debt
+        // the engine cannot name — where it knows the units, it feeds units (ruling 2026-11-22).
+        // Whatever of it is `all` is caught up by the streamed build below, never by a refresh
+        // ([`Self::lag_build`], guard R1). Cost (guard R3), `src/engine/lag.rs:2714`: the seed walks
+        // at most the due behind flags; its cached shape checks are O(1) in release. The due walk
+        // then visits `L = lag.len()` entries and, for a filtered pass, builds one borrowed foldhash
+        // set of `S = only.len()` names before expected-O(1) lookups (`due_target_names`,
+        // `src/engine/lag.rs:2203`). Thus the filtered claim is O(S + L), apart from logarithmic
+        // target-map probes, never O(L × S); no key is read or cloned by the seed. The hand-off moves
+        // the buffer's sets into one Arc<Fed> once and takes an Arc reference per target; copying is
+        // deferred to the target's claim.
         if let Some(l) = self.slots[i].live.as_mut().filter(|l| !l.frozen) {
-            let flagged: Vec<String> = l
-                .behind
-                .iter()
-                .filter(|(_, at)| **at <= now)
-                .map(|(t, _)| t.clone())
-                .collect();
-            let name = l.name.clone();
-            for t in flagged {
-                let owed = l.lag.contains_key(t.as_str())
-                    || !l.dirty.units.is_empty()
-                    || !l.dirty.partial.iter().all(UnitSet::is_empty)
-                    || l.dirty.all;
-                l.behind.remove(&t);
-                if !owed {
-                    debug!(view = %name, target = %t,
-                           "behind flag resolved with nothing owed: back to the flush path");
-                    continue;
-                }
-                let seed = Lag {
-                    units: l.dirty.units.clone(),
-                    partial: l.dirty.partial.clone(),
-                    all: l.dirty.all,
-                    since: l
-                        .since
-                        .clone()
-                        .unwrap_or_else(|| self.boundary.to_position()),
-                    failures: 0,
-                    lock_waits: 0,
-                    retry_at: now,
-                    down: false,
-                    held_since: now,
-                    last_try: false,
-                    shed: false,
-                    keys_shed: false,
-                    posted: UnitSet::default(),
-                    posted_partial: Vec::new(),
-                    posted_all: false,
-                    posted_all_bounded: false,
-                    unknown: false,
-                    fed: Default::default(),
-                    branch_dirty: BTreeMap::new(),
-                    branch_posted: BTreeMap::new(),
-                };
-                l.lag.entry(t).or_insert(seed);
-            }
+            seed_due_targets(l, now, &self.boundary.to_position());
         }
         let asked = &self.slots[i].asked;
         let due: Vec<String> = match self.slots[i].live.as_ref().filter(|l| !l.frozen) {
-            Some(l) => l
-                .lag
-                .iter()
-                // A target the bound reported `shed` holds nothing by decision: a retry has no keys
-                // to apply, and a build of the live view is never the answer to a dropped key set
-                // (owner rule). It stays behind, at the capped backoff, until an operator acts, and
-                // `hand_kept_keys` hands it nothing in the meantime.
-                // One asked for a connect has its attempt under way (#789).
-                .filter(|(t, g)| {
-                    !g.shed && !g.unknown && g.retry_at <= now && !asked.contains_key(t.as_str())
-                })
-                .map(|(t, _)| t.clone())
-                .collect(),
+            Some(l) => due_target_names(&l.lag, &l.behind, asked, now, only),
             None => return Vec::new(),
         };
         let mut out = Vec::new();
@@ -2853,10 +2940,9 @@ impl Engine {
             g.feed_union_branch(branch, dirty, false);
         }
         g.branch_dirty.retain(|_, dirty| !dirty.is_empty());
-        g.branch_dirty.is_empty()
-            && g.units.is_empty()
-            && g.partial.iter().all(UnitSet::is_empty)
-            && !g.all
+        // The final unit check is `units_carried`: at most the plan's `P = partial.len()`
+        // partial sets, with no walk of their keys.
+        g.branch_dirty.is_empty() && !units_carried(&g.units, &g.partial) && !g.all
     }
 
     /// Subtracts what a retry carried (the bounded claim-time snapshot) from the group: while the
@@ -2909,7 +2995,7 @@ impl Engine {
         g.all |= std::mem::take(&mut g.posted_all);
         // The following streamed build starts after this fold and reads that whole-view debt.
         g.posted_all_bounded = false;
-        g.units.is_empty() && g.partial.iter().all(UnitSet::is_empty) && !g.all
+        !units_carried(&g.units, &g.partial) && !g.all
     }
 
     /// The target of a Full-mode view's maintained live version that a build or swap failed on
@@ -5129,11 +5215,7 @@ pub(super) mod tests {
     fn excluded_whole_view_debt_uses_the_plan_sweep_bound() {
         let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
         let units = UnitSet::default();
-        let debt = RoundDebt::Units {
-            units: &units,
-            partial: &[],
-            all: true,
-        };
+        let debt = shared_units_debt(units, Vec::new(), true);
         let mut bounded = live(&p, false, None);
         bounded.layout.unit_pos = vec![0; p.unit_exprs.len()];
         assert!(owe_excluded_target(
@@ -6438,11 +6520,7 @@ pub(super) mod tests {
         );
 
         // The units arm, and the case the guard must NOT touch: a target with no entry.
-        let owed = RoundDebt::Units {
-            units: &units,
-            partial: &[],
-            all: false,
-        };
+        let owed = shared_units_debt(units, Vec::new(), false);
         assert!(
             !owe_excluded_target(&mut l, "t1", &owed, &since, now),
             "a released target is not owed a round's units either"
@@ -6572,11 +6650,7 @@ pub(super) mod tests {
         let k = p.lineage[0].alias;
         let mut l = live(&p, false, None);
         let now = Instant::now();
-        let units = RoundDebt::Units {
-            units: &UnitSet::default(),
-            partial: &[],
-            all: false,
-        };
+        let units = shared_units_debt(UnitSet::default(), Vec::new(), false);
         for t in ["own", "flushed", "whole"] {
             owe_excluded_target(&mut l, t, &units, &pos("binlog.000003", 42), now);
         }
@@ -6626,11 +6700,7 @@ pub(super) mod tests {
         let k = p.lineage[0].alias;
         let kept = |asked: &[&str]| {
             let mut l = live(&p, false, None);
-            let nothing = RoundDebt::Units {
-                units: &UnitSet::default(),
-                partial: &[],
-                all: false,
-            };
+            let nothing = shared_units_debt(UnitSet::default(), Vec::new(), false);
             let at = pos("binlog.000003", 42);
             owe_excluded_target(&mut l, "out", &nothing, &at, Instant::now());
             l.reads_alone("own");
@@ -6691,11 +6761,7 @@ pub(super) mod tests {
         // (keys compared, bytes held per target, targets past their share) after two equal refreshes.
         let run = |kind: usize, size: usize, budget: usize| {
             let mut l = live(&p, false, None);
-            let nothing = RoundDebt::Units {
-                units: &UnitSet::default(),
-                partial: &[],
-                all: false,
-            };
+            let nothing = shared_units_debt(UnitSet::default(), Vec::new(), false);
             let at = pos("binlog.000003", 42);
             for t in &out {
                 owe_excluded_target(&mut l, t, &nothing, &at, Instant::now());
@@ -6828,11 +6894,7 @@ pub(super) mod tests {
         // (keys copied at the hand-off, (owed, re-fed) per target, keys copied as they are read).
         let run = |size: usize| {
             let mut l = live(&p, false, None);
-            let nothing = RoundDebt::Units {
-                units: &UnitSet::default(),
-                partial: &[],
-                all: false,
-            };
+            let nothing = shared_units_debt(UnitSet::default(), Vec::new(), false);
             let at = pos("binlog.000003", 42);
             for t in &out {
                 owe_excluded_target(&mut l, t, &nothing, &at, Instant::now());
@@ -6955,6 +7017,117 @@ pub(super) mod tests {
         );
     }
 
+    /// A filtered due pass builds its borrowed foldhash set once, then examines each lag entry once.
+    /// At a fixed eight-entry lag map, two and eight `only` names therefore cost 10 and 16 counted
+    /// visits respectively: linear in the only-list, with no lag-by-only nested scan.
+    #[test]
+    pub(crate) fn filtered_due_claim_work_is_linear_in_only_at_two_sizes() {
+        const LAG: usize = 8;
+        let entries: BTreeMap<String, Lag> = (0..LAG)
+            .map(|n| (format!("t{n}"), lag(("binlog.000003", 42), false)))
+            .collect();
+        let behind: BTreeMap<String, Instant> = BTreeMap::new();
+        let asked: BTreeMap<String, Option<Result<()>>> = BTreeMap::new();
+        let run = |only_len: usize| {
+            let only: Vec<String> = (0..only_len).map(|n| format!("t{n}")).collect();
+            crate::metrics::work::take_due_pass();
+            let due = due_target_names(&entries, &behind, &asked, Instant::now(), Some(&only));
+            let work = crate::metrics::work::take_due_pass();
+            (due.len(), work)
+        };
+        assert_eq!(run(2), (2, (LAG + 2) as u64));
+        assert_eq!(run(8), (8, (LAG + 8) as u64));
+    }
+
+    /// The due-flag seed of [`Engine::lag_due`] has the same bounded-memory rule as the down-target
+    /// seed: one and three due targets at 1 000 and 100 000 pending keys must not make the seed or
+    /// its hand-off grow with the buffer. The hand-off is the ordinary refresh hand-off; the due
+    /// entry waits for it instead of owning a second copy of the live buffer.
+    #[test]
+    pub(crate) fn a_due_target_is_seeded_without_a_copy_of_the_live_buffer() {
+        let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
+        let at = pos("binlog.000003", 42);
+        // ((seed allocations, seed bytes), (hand-off allocations, hand-off bytes), keys copied),
+        // plus the owed counts and the flags that mark the hand-off still pending.
+        let run = |size: usize, due: usize| {
+            let mut l = live(&p, false, Some(at.clone()));
+            for i in 0..size as i64 {
+                l.dirty.insert_unit_int(i);
+            }
+            let names: Vec<String> = (0..due).map(|d| format!("t{d}")).collect();
+            let now = Instant::now();
+            for t in &names {
+                l.behind.insert(t.clone(), now);
+            }
+            let ((), seed_allocs, seed_bytes) = crate::alloc_measure::count_bytes(|| {
+                seed_due_targets(&mut l, now, &at);
+            });
+            // The next live round carries the buffer to the due entries by reference.
+            let mut dirty = l.dirty.take();
+            let mut r = Refreshed {
+                units: std::mem::take(&mut dirty.units),
+                partial: std::mem::take(&mut dirty.partial),
+                ..Default::default()
+            };
+            crate::metrics::work::take_unit_copies();
+            let (over, hand_allocs, hand_bytes) = crate::alloc_measure::count_bytes(|| {
+                hand_kept_keys(&mut l, &mut r, &names, usize::MAX)
+            });
+            assert!(over.is_empty());
+            let copied = crate::metrics::work::take_unit_copies();
+            let owed: Vec<usize> = names.iter().map(|t| l.lag[t].owed_len()).collect();
+            let deferred: Vec<bool> = names.iter().map(|t| l.behind.contains_key(t)).collect();
+            println!(
+                "lag_due seed: {size} pending keys, {due} due targets: seed {seed_allocs} \
+                 allocations / {seed_bytes} B, hand-off {hand_allocs} allocations / {hand_bytes} B, \
+                 {copied} keys copied, owed={owed:?}, deferred={deferred:?}"
+            );
+            (
+                ((seed_allocs, seed_bytes), (hand_allocs, hand_bytes), copied),
+                owed,
+                deferred,
+            )
+        };
+        let small = [run(1_000, 1), run(1_000, 3)];
+        let large = [run(100_000, 1), run(100_000, 3)];
+        let small_measures = small.each_ref().map(|(m, _, _)| *m);
+        let large_measures = large.each_ref().map(|(m, _, _)| *m);
+        assert_eq!(
+            small_measures, large_measures,
+            "the due seed and its hand-off do not grow with pending keys"
+        );
+        assert_eq!(large_measures.map(|m| m.2), [0, 0], "no key copied");
+        let copy = 100_000 * INT_KEY_BYTES;
+        let seed_one = large_measures[0].0;
+        let seed_three = large_measures[1].0;
+        let hand_one = large_measures[0].1;
+        let hand_three = large_measures[1].1;
+        let per_target = (seed_three.1 - seed_one.1) / 2;
+        assert!(
+            per_target * 1_000 < copy && seed_three.1 * 10 < copy,
+            "a due target's seed is its name and floor, not the buffer: {per_target} B each, \
+             {} B for three",
+            seed_three.1
+        );
+        assert!(
+            (hand_three.1 - hand_one.1) * 1_000 < copy,
+            "a due target takes a reference to the round's sets: {hand_one:?} -> {hand_three:?}"
+        );
+        let [(_, owed_one, deferred_one), (_, owed_three, deferred_three)] = large;
+        assert_eq!(
+            owed_one,
+            vec![100_000],
+            "the first target is owed every key"
+        );
+        assert_eq!(
+            owed_three,
+            vec![100_000; 3],
+            "every due target is owed every key"
+        );
+        assert!(deferred_one.into_iter().all(|pending| pending));
+        assert!(deferred_three.into_iter().all(|pending| pending));
+    }
+
     /// #910, guard R3: what a behind target holds of refreshes it was handed by reference is counted
     /// at their size, and the same keys refreshed again count again until they are folded into its
     /// own sets. A target whose unfolded refreshes pass its share has them folded at the hand-off, so
@@ -6965,11 +7138,7 @@ pub(super) mod tests {
         const SIZE: usize = 100;
         let p = Arc::new(plan("CREATE VIEW v AS SELECT i.id FROM items i"));
         let mut l = live(&p, false, None);
-        let nothing = RoundDebt::Units {
-            units: &UnitSet::default(),
-            partial: &[],
-            all: false,
-        };
+        let nothing = shared_units_debt(UnitSet::default(), Vec::new(), false);
         owe_excluded_target(
             &mut l,
             "a",
