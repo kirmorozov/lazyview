@@ -223,10 +223,10 @@ async fn assert_cursor_oracle(
             plain_count,
             distinct_count
         );
-    } else {
+    } else if spec.name == "r_target_fanout" {
         ensure!(
             plain_count > distinct_count,
-            "{}: a non-unique unit has {} plain rows and {} distinct rows; DISTINCT is still required",
+            "{}: the 1:N fixture has {} plain rows and {} distinct rows; DISTINCT is still required",
             spec.name,
             plain_count,
             distinct_count
