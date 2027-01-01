@@ -1508,8 +1508,12 @@ jobs:
         # unnoticed), every suite's own path selects every job that runs it (#358: PostgreSQL legs
         # that ran in no job), the binaries each ci.yml job runs are the ones its LEGS table names,
         # and the check names --required prints are ci.yml's. No cargo, no servers; the test-level
-        # half (every listed test has a job) runs in build-tests, which has the binaries.
-        run: scripts/ci-cells.sh --self-test
+        # half (every listed test has a job) runs in build-tests, which has the binaries. The second
+        # command exercises logical/physical aliases, exact filters, and archive deduplication with
+        # synthetic executables, without moving a real test file.
+        run: |
+          scripts/ci-cells.sh --self-test
+          scripts/ci-test-bin-self-test.sh
       - name: named-flakes check (#374)
         # CI trusts names it never proves: the entries of tests/*-known-red.txt, the
         # `grep -q "^test <name> ... ok$"` gates and the LAZYVIEW_TEST_STRICT values of this
@@ -2379,22 +2383,34 @@ jobs:
           cargo build --locked --bins
           cargo test --locked --no-run --message-format=json > build.json
           mkdir -p ci-bins/deps
-          # One manifest line per suite: "<name>\t<exe>", relative paths. kind ["test"] = a tests/*.rs
-          # binary (its target name is the file stem); kind ["lib"] with profile.test = the lib tests,
-          # named "lib". Plain lib/bin builds (profile.test false) are the cargo cache, not suites.
+          # One artifact line per physical Cargo test target: "<target>\t<exe>". The logical map
+          # below turns those targets into one row per logical suite, retaining aliases and prefixes.
           jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test == true)
                  | [(if .target.kind == ["lib"] then "lib" else .target.name end), .executable] | @tsv' \
-            build.json | sort -u -k1,1 > ci-bins/ci-manifest.tsv
-          while IFS=$'\t' read -r name exe; do
+            build.json | sort -u -k1,1 > ci-artifacts.tsv
+          [ -s ci-artifacts.tsv ] || { echo "::error::ci-artifacts.tsv is empty: the jq above matched no compiler-artifact in build.json (first lines):"; head -5 build.json; exit 1; }
+          wait "$groups_pid" || { echo "::error::scripts/ci-cells.sh --bin-groups failed" >&2; exit 1; }
+          CI_BIN_GROUPS=ci-bin-groups.tsv scripts/ci-cells.sh --suite-map \
+            scripts/ci-test-bin-map.map ci-artifacts.tsv > ci-bins/ci-manifest.mapped.tsv
+          mv ci-bins/ci-manifest.mapped.tsv ci-bins/ci-manifest.tsv
+          # Strip each physical executable once, then give every logical alias that same archive path.
+          declare -A stripped_executables=() strip_destinations=()
+          : > ci-bins/ci-manifest.new
+          while IFS=$'\t' read -r name exe prefix groups; do
             [ -n "$name" ] || continue
             dest="ci-bins/deps/$(basename "$exe")"
-            strip --strip-debug -o "$dest" "$exe"
-            printf '%s\t%s\n' "$name" "$dest"
-          done < ci-bins/ci-manifest.tsv > ci-bins/ci-manifest.new
+            if [ -z "${stripped_executables[$exe]+yes}" ]; then
+              if [ -n "${strip_destinations[$dest]+yes}" ] && [ "${strip_destinations[$dest]}" != "$exe" ]; then
+                echo "::error::two physical test targets have the same archive name $(basename "$exe")" >&2
+                exit 1
+              fi
+              strip --strip-debug -o "$dest" "$exe"
+              stripped_executables[$exe]=1
+              strip_destinations[$dest]=$exe
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$name" "$dest" "${prefix:--}" "${groups:--}" >> ci-bins/ci-manifest.new
+          done < ci-bins/ci-manifest.tsv
           mv ci-bins/ci-manifest.new ci-bins/ci-manifest.tsv
-          # An empty manifest here would turn into 18 confusing "suite not in manifest" errors in
-          # the run jobs; fail at the source instead.
-          [ -s ci-bins/ci-manifest.tsv ] || { echo "::error::ci-manifest.tsv is empty: the jq above matched no compiler-artifact in build.json (first lines):"; head -5 build.json; exit 1; }
           # The engine the harness spawns (tests/common/engineproc.rs engine_binary(): no cargo in the
           # run jobs, so they name it with LAZYVIEW_TEST_ENGINE_BIN, which points here).
           strip --strip-debug -o ci-bins/lazyview target/debug/lazyview
@@ -2420,7 +2436,6 @@ jobs:
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
           scripts/ci-cells.sh --self-test-manifest ci-bins/ci-manifest.tsv
-          wait "$groups_pid" || { echo "::error::scripts/ci-cells.sh --bin-groups failed" >&2; exit 1; }
       - name: pack the test binaries (one tar.zst per job group)
         # One archive per job group (scripts/ci-pack-bins.sh), zstd -3 -T0: the fast level, this step is on every run's critical path (#484).
         run: |
