@@ -980,15 +980,22 @@ fn pg_page(
             );
         }
     }
-    let indices = after.map(|values| {
+    let texts = after.map(|values| {
         values
             .iter()
             .enumerate()
-            .map(|(i, value)| bind_key(value, types.get(i)).map(|_| i))
+            .map(|(i, value)| bind_key(value, types.get(i)))
             .collect::<Vec<_>>()
     });
-    let mut order = Vec::new();
-    let mut next = 1;
+    let indices = texts.as_ref().map(|texts| {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| text.is_some().then_some(i))
+            .collect::<Vec<_>>()
+    });
+    let mut slots = vec![None; units.len()];
+    let mut params = Vec::new();
     let sql = follow::page_sql(
         statement,
         units,
@@ -997,23 +1004,19 @@ fn pg_page(
         follow::NullOrder::Last,
         text_units,
         |i| {
-            order.push(i);
-            let n = next;
-            next += 1;
+            if slots[i].is_none() {
+                let n = params.len() + 1;
+                slots[i] = Some(n);
+                let text = texts
+                    .as_ref()
+                    .and_then(|texts| texts[i].clone())
+                    .expect("a non-NULL page component has a text binding");
+                params.push(Param(Some(text)));
+            }
+            let n = slots[i].expect("a page parameter slot was assigned");
             Expr::value(SqlValue::Placeholder(format!("${n}")))
         },
     )?;
-    let params = match after {
-        Some(values) => order
-            .into_iter()
-            .map(|i| {
-                let text = bind_key(&values[i], types.get(i))
-                    .expect("a non-NULL page component has a text binding");
-                Param(Some(text))
-            })
-            .collect(),
-        None => Vec::new(),
-    };
     Ok((sql, params))
 }
 
@@ -4377,12 +4380,10 @@ mod tests {
         let (sql, params) = pg_page(&statement, &units, Some(&after), &types, 64, None).unwrap();
         assert_eq!(
             params.iter().map(|p| p.0.as_deref()).collect::<Vec<_>>(),
-            vec![Some("5"), Some("5"), Some("x")]
+            vec![Some("5"), Some("x")]
         );
-        assert!(
-            sql.contains("$1") && sql.contains("$2") && sql.contains("$3"),
-            "{sql}"
-        );
+        assert!(sql.contains("$1") && sql.contains("$2"), "{sql}");
+        assert!(!sql.contains("$3"), "{sql}");
 
         let zero_date = vec![Datum::Int(5), Datum::Null, Datum::Date(0, 0, 0, 0, 0, 0, 0)];
         let (_, params) = pg_page(&statement, &units, Some(&zero_date), &types, 64, None).unwrap();

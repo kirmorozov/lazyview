@@ -3052,6 +3052,18 @@ impl UnitPages {
     }
 
     fn page_params(&self) -> Result<(String, Vec<Value>)> {
+        let max_resume_params = self
+            .units
+            .len()
+            .saturating_mul(self.units.len().saturating_add(1))
+            / 2;
+        if max_resume_params > MAX_PARAMS {
+            bail!(
+                "view has {} unit columns: its keyset resume predicate exceeds the {} parameter bound; use the bounded fallback",
+                self.units.len(),
+                MAX_PARAMS
+            );
+        }
         let values = self.cursor.after();
         if let Some(values) = values {
             if values.len() != self.units.len() {
@@ -3102,7 +3114,7 @@ impl UnitPages {
             return Ok(None);
         }
         let (sql, params) = self.page_params()?;
-        let rows: Vec<Row> = conn.exec(sql, params).await?;
+        let rows: Vec<Row> = exec_source(conn, sql, params, false).await?;
         if self.source {
             Metrics::add(&metrics.source_queries, 1);
         } else {

@@ -580,14 +580,29 @@ fn text_page(q: Query, units: usize) -> Result<Query, Unsupported> {
             SelectItem::UnnamedExpr(output_text(col))
         })
         .collect();
-    Ok(query(SetExpr::Select(Box::new(select(
+    let order = (0..units)
+        .map(|i| OrderByExpr {
+            expr: Expr::CompoundIdentifier(vec![alias.clone(), id(format!("c{}", i + 1))]),
+            options: OrderByOptions {
+                sort: None,
+                nulls_first: Some(false),
+            },
+            with_fill: None,
+        })
+        .collect();
+    let mut outer = query(SetExpr::Select(Box::new(select(
         items,
         vec![TableWithJoins {
             relation,
             joins: vec![],
         }],
         None,
-    )))))
+    ))));
+    outer.order_by = Some(OrderBy {
+        kind: OrderByKind::Expressions(order),
+        interpolate: None,
+    });
+    Ok(outer)
 }
 
 /// Render one page of `st` in its own family's SQL. `text_units` is used by the PostgreSQL source:
