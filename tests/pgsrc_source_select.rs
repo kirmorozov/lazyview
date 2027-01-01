@@ -6,9 +6,10 @@
 //!
 //! The session runs the GUCs `crate::target::postgres::session_setup` asks a PostgreSQL session
 //! for (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`, `extra_float_digits=1`) and
-//! asserts them back: those texts are what `crate::target::postgres::cell_value` decodes, and they
-//! are only those forms when the session asks for them — which is why a source build read has to
-//! set them too (`src/pgsrc/transport.rs` carries `DateStyle=ISO` on the source sessions for the
+//! asserts them back: those texts are what `crate::datum::Datum::from_pg_text` decodes through
+//! `crate::pgsrc::read`, and they are only those forms when the session asks for them — which is
+//! why a source build read has to set them too (`src/pgsrc/transport.rs` carries `DateStyle=ISO`
+//! on the source sessions for the
 //! same reason).
 //!
 //! Gated like every other pgsrc leg: the server comes from `LAZYVIEW_TEST_PG_DSNS`, and
@@ -167,11 +168,11 @@ fn row_cells(r: &Row) -> Vec<Option<String>> {
         .collect()
 }
 
-/// A plan the read rewrote: the outer tree has a text cast and layout label for every result, no
-/// epoch column in front of the list (`UNIX_TIMESTAMP` has no PostgreSQL counterpart, D1). The
-/// server describes every result as text in `run_read`; an unnamed expression may legitimately
-/// carry PostgreSQL's `?column?` label. The comparison with the plan's own tree SQL catches a
-/// fallback that returned the unrewritten statement.
+/// A plan the read rewrote: the outer tree has a NULL-preserving output-text item and layout label
+/// for every result, no epoch column in front of the list (`UNIX_TIMESTAMP` has no PostgreSQL
+/// counterpart, D1). The server describes every result as text in `run_read`; an unnamed expression
+/// may legitimately carry PostgreSQL's `?column?` label. The comparison with the plan's own tree SQL
+/// catches a fallback that returned the unrewritten statement.
 fn assert_rewritten(c: &Case, columns: usize) {
     assert_ne!(
         c.read,
@@ -181,8 +182,13 @@ fn assert_rewritten(c: &Case, columns: usize) {
     );
     let read = c.read.to_ascii_lowercase();
     assert!(
-        read.matches("::text as").count() >= columns,
-        "one text cast and layout label per column, in:\n  {}",
+        read.matches("pg_catalog.format('%s'").count() >= columns,
+        "one output-text item and layout label per column, in:\n  {}",
+        c.read
+    );
+    assert!(
+        read.matches(" is null then null else ").count() >= columns,
+        "every output-text item keeps NULL, in:\n  {}",
         c.read
     );
     for name in ["UNIX_TIMESTAMP", "_lv_ts"] {
@@ -306,7 +312,8 @@ async fn seed(pg: &Client, table: &str) -> Result<()> {
 /// A join view, the shape an incremental build read is made for: the plan's projection plus the
 /// join's lineage column. The `id` unit key is already projected, so no separate hidden unit
 /// column is needed. The analyzer names the items itself, and the read answers with this family's
-/// names and a `::text` on each; the row has the layout's own columns at the layout's own positions.
+/// names and an output-text item on each; the row has the layout's own columns at the layout's own
+/// positions.
 #[tokio::test]
 async fn pgsrc_source_select_reads_a_join_plan_as_text() {
     const TEST: &str = "pgsrc_source_select_reads_a_join_plan_as_text";
@@ -395,8 +402,8 @@ async fn pgsrc_source_select_reads_a_full_refresh_plan() {
 }
 
 /// Aliases, expressions and `DISTINCT`: the name the plan gives an item is the label the read
-/// returns (`(expr)::text` alone would come back `?column?`), an expression keeps its own
-/// parentheses, and a name the plan wrote unquoted — a column or an alias — is kept as written and
+/// returns (an expression without a layout label would come back `?column?`), an expression keeps
+/// its own parentheses, and a name the plan wrote unquoted — a column or an alias — is kept as written and
 /// folded by the server, which is what makes the read's names the layout's names (`Next` in the
 /// plan is the column `next` on the server, exactly as `GRP` would be `grp`).
 #[tokio::test]
@@ -435,7 +442,7 @@ async fn pgsrc_source_select_reads_aliased_expressions_and_distinct() {
 
 /// The NULL-extension of a `LEFT JOIN`: a row with nothing on the other side reads back NULL in
 /// that side's columns, the primary-key column of the joined alias included — the form
-/// `crate::target::postgres::cell_value` decodes, and the form the target's own diff read
+/// `crate::datum::Datum::from_pg_text` decodes, and the form the target's own diff read
 /// (`read_old`) asks the driver for.
 #[tokio::test]
 async fn pgsrc_source_select_reads_a_left_join_extension_as_null() {
@@ -468,10 +475,10 @@ async fn pgsrc_source_select_reads_a_left_join_extension_as_null() {
 }
 
 /// Every type the read has to carry, one row with a value in each and one row with NULLs, read from
-/// the session of `session_setup`: `true` and not `t`, `12345.6789` and not `1.23456789e4`, the
+/// the session of `session_setup`: `t` and not `true`, `12345.6789` and not `1.23456789e4`, the
 /// `+00` of a `timestamptz` in UTC, the hex of `bytea`, the `jsonb` the server sorted — every one
-/// the text `cell_value` is written for, and every one of them NULL in the second row. The second
-/// column is `Case`, which the definition quotes (the only way a name of that case reaches a plan)
+/// the text `Datum::from_pg_text` is written for, and every one of them NULL in the second row. The
+/// second column is `Case`, which the definition quotes (the only way a name of that case reaches a plan)
 /// and which the read therefore answers with this family's own quotes: the label keeps the case the
 /// server keeps, while every unquoted name of the list comes back folded.
 #[tokio::test]
@@ -516,7 +523,7 @@ async fn pgsrc_source_select_reads_every_type_as_its_server_text() {
         "-42",
         "12345.6789",
         "1.5",
-        "true",
+        "t",
         "Ünïcode \"q\"",
         "0001-01-01",
         "2026-12-10 12:34:56",

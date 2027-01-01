@@ -603,23 +603,7 @@ pub(super) fn mysql_opts<'a>(opts: &'a target::Opts, what: &str) -> Result<&'a O
 /// first on the path (the server searches it before any schema it is not listed in), and every
 /// catalog read of `crate::pgsrc` qualifies its names anyway.
 pub(super) async fn connect_pg_source(dsn: &str, lock_wait_s: u64) -> Result<PgSource> {
-    let schema = target::schema_of(&target::Opts::Postgres(dsn.to_string()), "LAZYVIEW_DSN")?;
-    let conn = PgSource::connect(dsn, lock_wait_s, None, supervisor::CONNECT_TIMEOUT)
-        .await
-        .context("connecting to the PostgreSQL source")?;
-    conn.client
-        .batch_execute(&pg_search_path(&schema))
-        .await
-        .with_context(|| format!("reading the PostgreSQL source in schema `{schema}`"))?;
-    Ok(conn)
-}
-
-/// The statement that puts a PostgreSQL source session in `schema`.
-pub(super) fn pg_search_path(schema: &str) -> String {
-    format!(
-        "SET search_path TO {}",
-        crate::target::postgres::quote_ident(schema)
-    )
+    crate::pgsrc::read::connect_source(dsn, lock_wait_s).await
 }
 
 /// Opens a *source* connection (always MySQL-family, §0.2) with the service's

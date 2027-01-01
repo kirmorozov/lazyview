@@ -19,12 +19,12 @@
 //!   (an unquoted alias would come back folded and the assert would fire);
 //! - an unaliased expression item is labelled by the layout's column name and still computes
 //!   the plan's own expression (the mixed-case name comes back unfolded);
-//! - every nullable column arrives as NULL through `try_get` + `cell_value` (the read's own
-//!   panic rule — `Row::get` would have died here instead of decoding);
+//! - every nullable column arrives as NULL through `try_get` + `Datum::from_pg_text` (the read's
+//!   own panic rule — `Row::get` would have died here instead of decoding);
 //! - the resume cursor equals the slot's position, and the slot the export made is failover
 //!   ready and persistent the moment the export answered (`pg_replication_slots` on a session
 //!   that never touched the exporter);
-//! - the read's session carries exactly the text forms `cell_value` decodes (`SHOW`, on the
+//! - the read's session carries exactly the text forms the source decoder decodes (`SHOW`, on the
 //!   read's own session, from the server).
 //!
 //! The export session's quiet rule is exercised, not narrated: every leg exports, runs its
@@ -35,10 +35,9 @@
 //! (`parse_definition_in(Family::Postgres, …)` / `referenced_tables` / `plan` over a catalog read
 //! out of `pg_catalog`), the layout is `crate::mv::layout_from` over the columns as the source's own
 //! catalog names them, and the read text is `pgsrc::build::build_read_sql` — the plan's own
-//! whole-rows statement (B2's tree) cast to text by position (E3a), the call `BuildRead::start`
-//! makes. The cell codec is
-//! the target's `cell_value`, run by `BuildRead` itself: what these legs assert is the shipped
-//! path, not a copy of it.
+//! whole-rows statement (B2's tree) read as output text by position (E3a), the call
+//! `BuildRead::start` makes. The cell codec is the source's `Datum::from_pg_text`, run by
+//! `BuildRead` itself: what these legs assert is the shipped path, not a copy of it.
 //!
 //! Gated like every other pgsrc leg: the server comes from `LAZYVIEW_TEST_PG_DSNS`, and
 //! `LAZYVIEW_TEST_REQUIRE_PG=1` (CI's `integration-pgsrc` job always sets it) turns a missing
@@ -168,12 +167,14 @@ async fn run_build_read(
     let names: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut chunk: Vec<Vec<Value>> = Vec::new();
+    let mut fetch_rows = 1;
     loop {
-        // One row per `FETCH`, handed back the way the fill hands back a written chunk
-        // (`BuildRead::recycle`): the chunking path itself, not one big fetch, and every row after
-        // the first is read into a recycled row vector — a NULL cell and each decoded form included.
+        // Alternate one- and two-row `FETCH`s on the same read, handed back the way the fill hands
+        // back a written chunk (`BuildRead::recycle`): the chunking path itself, not one big fetch,
+        // and every row after the first is read into a recycled row vector — a NULL cell and each
+        // decoded form included. The alternating sizes also exercise the per-size fetch cache.
         let got = read
-            .next_chunk(ChunkRows::new(1)?, &mut chunk)
+            .next_chunk(ChunkRows::new(fetch_rows)?, &mut chunk)
             .await
             .with_context(|| format!("the build read after {} row(s)", rows.len()))?;
         if got == 0 {
@@ -181,6 +182,7 @@ async fn run_build_read(
         }
         rows.extend(chunk.iter().cloned());
         read.recycle(&mut chunk);
+        fetch_rows = if fetch_rows == 1 { 2 } else { 1 };
         anyhow::ensure!(
             chunk.is_empty(),
             "recycle takes back every row of the chunk"
@@ -720,8 +722,8 @@ async fn pgsrc_build_unaliased_expression_item_takes_the_layout_name() {
 }
 
 /// Every nullable column, live, in one row of all-NULL: each arrives as `Value::NULL` through
-/// `try_get` + `cell_value` (the exact `Option<&str>` read the module promises — `Row::get`
-/// would have panicked this leg down), beside a row with a value in every one of them, and the
+/// `try_get` + `Datum::from_pg_text` (the exact `Option<&str>` read the module promises —
+/// `Row::get` would have panicked this leg down), beside a row with a value in every one of them, and the
 /// NOT NULL key never NULL.
 #[tokio::test]
 async fn pgsrc_build_nullable_columns_arrive_as_nulls() {
@@ -870,6 +872,6 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
             ("bytea_output".into(), "hex".into()),
             ("extra_float_digits".into(), "1".into()),
         ],
-        "the read's own session carries the forms cell_value decodes"
+        "the read's own session carries the forms the source decoder decodes"
     );
 }

@@ -4,13 +4,13 @@
 //! condition. They are printed once, with the plan ([`Statements`]).
 
 use sqlparser::ast::{
-    CastKind, DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind,
-    OrderByOptions, SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableAliasColumnDef,
-    TableFactor, TableWithJoins, Value,
+    DataType, Distinct, Expr, GroupByExpr, OrderBy, OrderByExpr, OrderByKind, OrderByOptions,
+    SelectItem, SelectItemQualifiedWildcardKind, TableAlias, TableAliasColumnDef, TableFactor,
+    TableWithJoins, Value,
 };
 
 use super::*;
-use crate::analyzer::{binary, call, cast, exists, is_in, number, table_factor};
+use crate::analyzer::{binary, call, cast, exists, is_in, null_without_row, number, table_factor};
 use crate::dialect::rewrite::Unsupported;
 use crate::dialect::text::{
     keys_place, nth_place, print, rows as changed_rows, select, template, Cell, Statement, Template,
@@ -253,13 +253,14 @@ pub(crate) fn rows(v: &ViewPlan, hidden: &[usize], epochs: &[usize], keyed: bool
 }
 
 /// The build read as a tree. The plan's rows, or the full query for a full plan, stays intact in
-/// a derived table; the outer projection casts each positional column to text and gives it the
-/// layout's label. Keeping the inner query intact preserves its clauses, aliases and LIMIT.
+/// a derived table; the outer projection reads each positional column as its output text and gives
+/// it the layout's label. Keeping the inner query intact preserves its clauses, aliases and LIMIT.
 pub(crate) fn build_read(
     v: &ViewPlan,
     hidden: &[usize],
     keyed: bool,
     labels: &[String],
+    family: Family,
 ) -> anyhow::Result<Statement> {
     if labels.is_empty() {
         anyhow::bail!("a build read needs at least one output column");
@@ -273,31 +274,36 @@ pub(crate) fn build_read(
     } else {
         rows(v, hidden, &[], keyed)
     };
-    let scope = crate::dialect::qident(v.family, "_lv_build");
-    let columns: Vec<_> = (0..labels.len())
-        .map(|i| crate::dialect::qident(v.family, &format!("c{i}")))
-        .collect();
-    let text_type = match v.family {
-        Family::Mysql => DataType::Char(None),
-        Family::Postgres => DataType::Text,
+    let query = if v.family == family {
+        inner.query
+    } else {
+        crate::dialect::rewrite::rewrite(inner.query, v.family, family)?
     };
+    let scope = crate::dialect::qident(family, "_lv_build");
+    let columns: Vec<_> = (0..labels.len())
+        .map(|i| crate::dialect::qident(family, &format!("c{i}")))
+        .collect();
     let projection = columns
         .iter()
         .zip(labels)
         .map(|(column, label)| {
             let expr = Expr::CompoundIdentifier(vec![scope.clone(), column.clone()]);
-            let expr = match v.family {
-                Family::Mysql => cast(expr, text_type.clone()),
-                Family::Postgres => Expr::Cast {
-                    kind: CastKind::DoubleColon,
-                    expr: Box::new(expr),
-                    data_type: text_type.clone(),
-                    format: None,
-                },
+            let expr = match family {
+                Family::Mysql => cast(expr, DataType::Char(None)),
+                Family::Postgres => {
+                    let output = call(
+                        "pg_catalog.format",
+                        [
+                            Expr::value(Value::SingleQuotedString("%s".into())),
+                            expr.clone(),
+                        ],
+                    );
+                    null_without_row(Family::Postgres, expr, output)
+                }
             };
             SelectItem::ExprWithAlias {
                 expr,
-                alias: crate::dialect::qident(v.family, label),
+                alias: crate::dialect::qident(family, label),
             }
         })
         .collect();
@@ -311,7 +317,7 @@ pub(crate) fn build_read(
         .collect();
     let relation = TableFactor::Derived {
         lateral: false,
-        subquery: Box::new(inner.query),
+        subquery: Box::new(query),
         alias: Some(TableAlias {
             explicit: true,
             name: scope,
@@ -324,10 +330,7 @@ pub(crate) fn build_read(
         relation,
         joins: Vec::new(),
     };
-    Ok(Statement::new(
-        v.family,
-        select(projection, vec![from], None),
-    ))
+    Ok(Statement::new(family, select(projection, vec![from], None)))
 }
 
 /// `SELECT DISTINCT <units> FROM from WHERE selection`.

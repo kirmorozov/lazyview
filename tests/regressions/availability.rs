@@ -1970,6 +1970,86 @@ fn reg_panic_replan_halts_until_operator_rebuild() {
     });
 }
 
+/// P-01c: repeated re-plan panics are bounded explicit episodes, not an automatic retry loop.
+/// The hook has three firings available; after each panic the view must stay halted until a newer
+/// operator counter starts the next episode, and no build or fourth panic appears on its own.
+#[test]
+fn reg_panic_repeated_replan_is_bounded() {
+    scenario("reg_panic_repeated", |ctx| async move {
+        let specs = vec![ViewSpec::new(
+            "r_boom",
+            Kind::Incremental,
+            "SELECT id, grp, status FROM entities /*boom*/",
+        )];
+        let ov = [("LAZYVIEW_TEST_PANIC_VIEW", "/*boom*/:replan:0:3")];
+        let (db, mut eng) = setup(&ctx, "reg_panic_repeated", ENTITIES, &specs, &ov).await?;
+        let mut c = db.conn().await?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        let builds_before = view_builds(&eng, "r_boom");
+
+        request_rebuild(&mut c, "r_boom").await?;
+        wait_until("first repeated re-plan panic", t_catchup(), || async {
+            Ok(replan_panics(&eng) == 1)
+        })
+        .await?;
+        let automatic_retry = wait_until(
+            "automatic retry after the first repeated panic",
+            Duration::from_secs(15),
+            || async { Ok(view_builds(&eng, "r_boom") > builds_before || replan_panics(&eng) > 1) },
+        )
+        .await
+        .is_ok();
+        ensure!(
+            !automatic_retry,
+            "the first panic started an automatic retry: log {}",
+            eng.log_path.display()
+        );
+
+        // A newer explicit counter is a new episode. The hook fires twice more, then stays quiet.
+        for expected in 2..=3 {
+            request_rebuild(&mut c, "r_boom").await?;
+            wait_until(
+                &format!("re-plan panic {expected}"),
+                t_catchup(),
+                || async { Ok(replan_panics(&eng) == expected) },
+            )
+            .await?;
+        }
+        let automatic_retry = wait_until(
+            "automatic retry after the third repeated panic",
+            Duration::from_secs(15),
+            || async { Ok(view_builds(&eng, "r_boom") > builds_before || replan_panics(&eng) > 3) },
+        )
+        .await
+        .is_ok();
+        ensure!(
+            !automatic_retry,
+            "the repeated panics started an automatic retry: log {}",
+            eng.log_path.display()
+        );
+        ensure!(
+            replan_panics(&eng) == 3,
+            "the panic counter is {} instead of 3: log {}",
+            replan_panics(&eng),
+            eng.log_path.display()
+        );
+        ensure!(
+            view_builds(&eng, "r_boom") == builds_before,
+            "a repeated panic started a build: log {}",
+            eng.log_path.display()
+        );
+        let row = wait_state(&mut c, &mut eng, "r_boom", "error", t_ready()).await?;
+        ensure!(
+            row.last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("hook panicked the replan of")),
+            "the halted view's error row does not name the panic: {row:?}"
+        );
+        eng.check_alive()?;
+        eng.stop().await
+    });
+}
+
 /// P-02: the round a panic stopped halfway through its writes is safe to write again. With
 /// `LAZYVIEW_QUERY_CHUNK=1` each row is its own statement group, so `write:1` lets one chunk land
 /// and panics at the next: the target is left holding part of the round, which is exactly the state

@@ -108,6 +108,7 @@ impl PgConn {
             dsn,
             server_version_num,
             session_open: AtomicBool::new(false),
+            reads: None,
         })
     }
 

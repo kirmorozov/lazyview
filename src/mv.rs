@@ -304,8 +304,8 @@ impl Layout {
 
     /// The SELECT a build read runs on a source of `family`. The MySQL arm is the existing answer
     /// byte for byte. The PostgreSQL arm is made from the plan's tree: a derived table keeps the
-    /// plan's query and clauses, and the outer items cast each positional column to text under
-    /// this layout's labels. A key filter is filled into the finished template, not parsed.
+    /// plan's query and clauses, and the outer items read each positional column as its output text
+    /// under this layout's labels. A key filter is filled into the finished template, not parsed.
     /// One call per build read, never per chunk or event.
     pub fn source_sql_family(
         &self,
@@ -326,17 +326,8 @@ impl Layout {
                     bail!("a key filter written in another family cannot be used in a PostgreSQL build read")
                 }
                 let keyed = filter.is_some() && plan.full_select.is_none();
-                let read = follow::build_read(plan, &self.hidden, keyed, &self.column_labels())?;
-                let read = if plan.family == family {
-                    read
-                } else {
-                    let query = crate::dialect::rewrite::rewrite(read.query, plan.family, family)?;
-                    crate::dialect::text::Statement {
-                        family,
-                        query,
-                        written: Vec::new(),
-                    }
-                };
+                let read =
+                    follow::build_read(plan, &self.hidden, keyed, &self.column_labels(), family)?;
                 Ok(read.template(&[])?.with_keys(filter.unwrap_or_default()))
             }
         }
@@ -581,39 +572,12 @@ pub async fn probe_pg(client: &tokio_postgres::Client, plan: &ViewPlan) -> Resul
     }
     let oids: Vec<u32> = columns.iter().map(|c| c.type_().oid()).collect();
     let mods: Vec<i32> = columns.iter().map(|c| c.type_modifier()).collect();
-    let printed = client
-        .query(
-            // `ROWS FROM` of two one-array calls, each `pg_catalog`-qualified: the multi-array
-            // `unnest(a, b)` is FROM-clause syntax the parser expands only unqualified.
-            "SELECT pg_catalog.format_type(t.oid, t.typmod) \
-             FROM ROWS FROM (pg_catalog.unnest($1::pg_catalog.oid[]), \
-                             pg_catalog.unnest($2::pg_catalog.int4[])) \
-             WITH ORDINALITY AS t(oid, typmod, n) ORDER BY t.n",
-            &[&oids, &mods],
-        )
+    let printed = crate::pgsrc::read::type_names(client, &oids, &mods)
         .await
         .with_context(|| format!("reading the column types of view `{}`", plan.name))?;
-    anyhow::ensure!(
-        printed.len() == columns.len(),
-        "view `{}`: {} column types read for {} columns",
-        plan.name,
-        printed.len(),
-        columns.len()
-    );
     let mut cols = Vec::with_capacity(columns.len());
-    for (at, (c, row)) in columns.iter().zip(&printed).enumerate() {
-        let pg_type: Option<String> = row
-            .try_get(0)
-            .with_context(|| format!("the type of column `{}` (format_type: text)", c.name()))?;
-        let pg_type = pg_type.with_context(|| {
-            format!(
-                "view `{}`: the server names no type for column `{}` (oid {})",
-                plan.name,
-                c.name(),
-                c.type_().oid()
-            )
-        })?;
-        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(&pg_type);
+    for (at, (c, pg_type)) in columns.iter().zip(&printed).enumerate() {
+        let (data_type, column_type) = crate::pgsrc::catalog::catalog_types(pg_type);
         cols.push(MvCol {
             name: c.name().to_string(),
             src_name: c.name().to_string(),
@@ -1624,7 +1588,12 @@ fn is_text_type(data_type: &str) -> bool {
 /// take the new row with the old one when the server deems two byte-different spellings equal
 /// (case, trailing spaces). JSON compares as a JSON value and a TIMESTAMP of a local-time
 /// session keeps the hour-widening of [`crate::accumulate::UnitChunk::filter_typed`], whose
-/// null-key form (`IS NULL`, never `<=> ?`) this shares.
+/// null-key form (`IS NULL`, never `<=> ?`) this shares. Every other column compares by value,
+/// which is as exact as the diff only because the diff compares values the same way ([`compared`]):
+/// a DECIMAL by its value (the `0` the server sent for `IF(c IS NULL, 0, c)` and the `0.00` the
+/// column holds are one value on both sides), a float zero as `0` whatever its sign. Where the two
+/// ever disagree, the row loss of a keyless rewrite follows (its new rows go in first, then this
+/// delete takes them with the old ones), and [`row_deletes`]' cap bounds it.
 fn exact_conj(layout: &Layout, positions: &[usize], datums: &[Datum]) -> (String, Vec<Value>) {
     let mut parts: Vec<String> = Vec::with_capacity(positions.len());
     let mut params: Vec<Value> = Vec::new();
@@ -1723,10 +1692,11 @@ async fn delete_vanished_keys<C: Queryable>(
 
 /// Deletes the surplus old copies of a keyless chunk (see [`write_tx_mysql`], #399), one
 /// statement per [`row_deletes`] step: the unit filter (which takes the row locks in the unit
-/// order and uses the unit index) ANDed with the byte-exact whole-row match of [`exact_conj`]
-/// of the step's values, capped by `LIMIT` only where the new state keeps copies of a value.
-/// The chunk's new copies are already in the table, and a value deleted uncapped is one no new
-/// row carries, so the delete can only reach the old ones.
+/// order and uses the unit index) ANDed with the exact whole-row match of [`exact_conj`] of the
+/// step's values, capped by `LIMIT` at the copies the step deletes. The chunk's new copies are
+/// already in the table, and a value of a step that keeps no copies is one no new row carries as
+/// the server compares (the diff compares as it does), so the delete reaches only the old ones;
+/// the cap bounds it to the surplus all the same.
 async fn delete_rows_exact<C: Queryable>(
     conn: &mut C,
     schema: &str,
@@ -1879,11 +1849,12 @@ pub async fn fill(
 /// [`fill`] over a PostgreSQL source (E3a): the same shadow writes, the same gates and the same
 /// per-target failure contract, with the rows taken from the build's exported-snapshot read
 /// ([`crate::pgsrc::build::BuildRead`], already open on its snapshot) in chunks of the rows one batch
-/// writes. Its cells are the row values the target's own decoder made of the read's text, so no
+/// writes. Its cells are the row values the stream's decoder made of the read's output text, so no
 /// MySQL normalization applies. Cost: [`fill_rows`]'s, with one Bind/Execute of the read's prepared
-/// `FETCH FORWARD` per chunk; the chunk's rows are the batch the targets write, so memory stays one
-/// batch. Called once per build of the first wave (`engine::build::build_task`); a PostgreSQL build
-/// outside it is refused before its read starts.
+/// `FETCH FORWARD` per chunk; the read prepares that statement on the first cached use of the chunk
+/// size and again after a full-cache clear. The chunk's rows are the batch the targets write, so
+/// memory stays one batch. Called once per build of the first wave (`engine::build::build_task`);
+/// a PostgreSQL build outside it is refused before its read starts.
 #[allow(clippy::too_many_arguments)] // fill_pg: the same call-site contract as `fill`.
 pub async fn fill_pg(
     read: &mut crate::pgsrc::build::BuildRead<'_>,
@@ -1964,7 +1935,8 @@ impl FillRows<'_, '_> {
     /// - MySQL family (unchanged from main, moved here): one `next()` of the open binary result per
     ///   row, no query; per row the driver's row vector, which [`Layout::normalize_source`] keeps.
     /// - PostgreSQL: one Bind/Execute of the read's prepared `FETCH FORWARD per`
-    ///   ([`crate::pgsrc::build::BuildRead::next_chunk`]), its rows appended to `buf` in row
+    ///   ([`crate::pgsrc::build::BuildRead::next_chunk`]), with a render and prepare on the first
+    ///   cached use of `per` and after a full-cache clear; its rows are appended to `buf` in row
     ///   vectors the read takes back in [`Self::recycle`]. A cursor answers fewer rows than asked
     ///   only at its end.
     async fn chunk(
@@ -2456,7 +2428,10 @@ pub(crate) async fn refresh_branch(
         }
         // A failed copy leaves the live branch owing a fresh attempt; the next attempt drops and
         // recreates this shadow. Best-effort cleanup must not hide the original write error.
-        let _ = active[j].conn.drop_table(&schema, &temp, metrics).await;
+        let _ = active[j]
+            .conn
+            .drop_table(&schema, &temp, &marker, metrics)
+            .await;
     }
     Ok(out)
 }
@@ -2538,6 +2513,40 @@ pub async fn read_source(
     }
 }
 
+/// The statement of [`read_source`] on a PostgreSQL source (E3b): the plan's own family template
+/// ([`Layout::source_sql`], B2) with the chunk's key filter in that family, numbered from `$1`, and
+/// the values it binds. `None` reads the whole view, as [`read_source`] does for a plan the caller
+/// reads whole. A borrowed UNION branch is refused by name, as the build read refuses it
+/// ([`Layout::source_sql_family`]): no MySQL renderer stands in for it.
+pub(crate) fn read_source_pg(
+    plan: &ViewPlan,
+    layout: &Layout,
+    chunk: Option<&UnitChunk>,
+) -> Result<(String, Vec<Value>)> {
+    anyhow::ensure!(
+        plan.family == crate::dialect::Family::Postgres,
+        "view `{}` was planned as {:?} SQL: a PostgreSQL source reads only a plan of its own family",
+        plan.name,
+        plan.family
+    );
+    if plan.branch.is_some() || plan.branches.is_some() {
+        bail!(
+            "view `{}`: a UNION ALL read on a PostgreSQL source is not supported",
+            plan.name
+        );
+    }
+    let scoped = UnitChunk::scoped(plan, chunk.cloned());
+    match scoped.as_ref() {
+        Some(c) => {
+            let (f, p) = c
+                .filter_in(plan.family, &plan.unit_exprs, &layout.unit_kinds(), 1)
+                .map_err(|e| anyhow::anyhow!("view `{}`: {e}", plan.name))?;
+            Ok((layout.source_sql(Some(&f)), p))
+        }
+        None => Ok((layout.source_sql(None), Vec::new())),
+    }
+}
+
 /// The most parameters a statement may bind and still stay prepared on its connection once it has
 /// run ([`keeps_prepared`]).
 ///
@@ -2582,19 +2591,26 @@ where
     exec_rows(src, sql, params, !fresh).await
 }
 
-/// The rows of `sql` run once on `conn` with `params`. With `cache`, a statement [`keeps_prepared`]
-/// allows is run through the connection's statement cache; any other is prepared for this
-/// execution only and closed after it, failed or not.
-///
-/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
-/// per [`read_old`]): cached and at most 64 parameters, unchanged: the cached statement (a prepare
-/// round trip only on a cache miss) and one execute, its rows into the returned `Vec` as before.
-/// Otherwise one prepare (a round trip: a closed text is never cached), one execute and one
-/// COM_STMT_CLOSE the server does not answer (no round trip), plus the driver's O(1) cache removal
-/// (one hash of the text); nothing per row. The prepare caches the text first, so in a full cache
-/// it pushes out the least recently used statement, as any new text did before; the close frees
-/// that slot again, so large statements evict at most one cached statement per refill of the
-/// cache instead of one each.
+/// [`exec_source`] with each row turned into the caller's form by `f` as the driver reads it: one
+/// walk of the result set into the one returned `Vec`, with no `Vec` of the driver's rows beside
+/// it. Cost: [`exec_rows_map`]'s.
+pub(crate) async fn exec_source_map<T, U, F>(
+    src: &mut Conn,
+    sql: String,
+    params: Vec<Value>,
+    fresh: bool,
+    f: F,
+) -> Result<Vec<U>>
+where
+    T: FromRow + Send + 'static,
+    F: FnMut(T) -> U + Send,
+    U: Send,
+{
+    exec_rows_map(src, sql, params, !fresh, f).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`: [`exec_rows_map`] keeping each row as the
+/// driver decodes it.
 pub(crate) async fn exec_rows<C, T>(
     conn: &mut C,
     sql: String,
@@ -2605,11 +2621,41 @@ where
     C: Queryable,
     T: FromRow + Send + 'static,
 {
+    exec_rows_map(conn, sql, params, cache, |row: T| row).await
+}
+
+/// The rows of `sql` run once on `conn` with `params`, each handed to `f` as it is read and its
+/// answer pushed into the returned `Vec`. With `cache`, a statement [`keeps_prepared`] allows is
+/// run through the connection's statement cache; any other is prepared for this execution only and
+/// closed after it, failed or not.
+///
+/// Cost per call (once per source read: lookup, derivation, chunk read, vanished check; and once
+/// per [`read_old`]): cached and at most 64 parameters: the cached statement (a prepare round trip
+/// only on a cache miss) and one execute, one call of `f` per row into the one returned `Vec`
+/// (O(rows), bounded by the statement's result). Otherwise one prepare (a round trip: a closed
+/// text is never cached), one execute and one COM_STMT_CLOSE the server does not answer (no round
+/// trip), plus the driver's O(1) cache removal (one hash of the text); nothing more per row. The
+/// prepare caches the text first, so in a full cache it pushes out the least recently used
+/// statement, as any new text did before; the close frees that slot again, so large statements
+/// evict at most one cached statement per refill of the cache instead of one each.
+pub(crate) async fn exec_rows_map<C, T, U, F>(
+    conn: &mut C,
+    sql: String,
+    params: Vec<Value>,
+    cache: bool,
+    f: F,
+) -> Result<Vec<U>>
+where
+    C: Queryable,
+    T: FromRow + Send + 'static,
+    F: FnMut(T) -> U + Send,
+    U: Send,
+{
     if cache && keeps_prepared(params.len()) {
-        return Ok(conn.exec(sql, params).await?);
+        return Ok(conn.exec_map(sql, params, f).await?);
     }
     let stmt = conn.prep(sql).await?;
-    let rows = conn.exec(&stmt, params).await;
+    let rows = conn.exec_map(&stmt, params, f).await;
     let closed = conn.close(stmt).await;
     let rows = rows?;
     closed?;
@@ -2675,12 +2721,12 @@ pub async fn read_source_filtered(
     fresh: bool,
 ) -> Result<Vec<Vec<Value>>> {
     let sql = layout.source_sql(filter);
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    let rows = exec_source_map(src, sql, params, fresh, |r: Row| {
+        layout.normalize_source(r.unwrap())
+    })
+    .await?;
     Metrics::add(&metrics.source_queries, 1);
-    Ok(rows
-        .into_iter()
-        .map(|r| layout.normalize_source(r.unwrap()))
-        .collect())
+    Ok(rows)
 }
 
 /// The plan-aware form of [`read_source_filtered`]. Ordinary plans delegate to the upstream
@@ -2698,12 +2744,12 @@ async fn read_source_filtered_for_plan(
         return read_source_filtered(src, layout, filter, params, metrics, fresh).await;
     }
     let sql = layout.source_sql_for_plan(plan, filter);
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    let rows = exec_source_map(src, sql, params, fresh, |r: Row| {
+        layout.normalize_source(r.unwrap())
+    })
+    .await?;
     Metrics::add(&metrics.source_queries, 1);
-    Ok(rows
-        .into_iter()
-        .map(|r| layout.normalize_source(r.unwrap()))
-        .collect())
+    Ok(rows)
 }
 
 /// How one unit column of [`units_sql`] comes back from the server, and what turns it into the
@@ -2836,9 +2882,9 @@ fn target_unit_cols(layout: &Layout) -> (Vec<String>, Vec<UnitRead>) {
     (cols, read)
 }
 
-/// The data type of each unit column, in the unit order: what [`unit_datums`] normalizes a cursor's
-/// row by, the same names [`Layout::unit_kinds`] classifies. Both cursors read the same unit
-/// columns, so one list serves the source's expressions and the target's columns.
+/// The data type of each unit column, in the unit order: what [`unit_datums`] normalizes and
+/// compares a cursor's row by, the same names [`Layout::unit_kinds`] classifies. Both cursors read
+/// the same unit columns, so one list serves the source's expressions and the target's columns.
 fn unit_types(layout: &Layout) -> Vec<String> {
     layout
         .unit_pos
@@ -2876,7 +2922,8 @@ pub(crate) fn chunk_units_sql(
 /// unit on both sides. `types` are the unit columns' data types ([`unit_types`]): [`to_datums`]
 /// sees them through [`crate::dialect::mysql::normalize_row`], which a cursor's row goes through
 /// here too (a BIT comes back as the integer the row holds, a TIME as the text every server
-/// accepts as its parameter), and the epoch and JSON entries then read as they do there.
+/// accepts as its parameter), and the epoch, JSON and other entries then compare as they do
+/// there ([`compared`]: a DECIMAL by its value, a float zero as `0`).
 fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
     let mut row = vals;
     crate::dialect::mysql::normalize_row(
@@ -2889,15 +2936,16 @@ fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
         crate::dialect::mysql::epoch_to_utc,
     );
     read.iter()
+        .zip(types)
         .zip(row)
-        .map(|(r, v)| match r {
+        .map(|((r, t), v)| match r {
             // (The epoch is the UTC datetime `normalize_row` made of it, as in `to_datums`.)
             UnitRead::Epoch => Datum::from_value(v),
             UnitRead::Json => match v {
                 Value::Bytes(b) => Datum::Bytes(json_canonical(&b)),
                 v => Datum::from_value(v),
             },
-            UnitRead::Raw => Datum::from_value(v),
+            UnitRead::Raw => compared(t, v),
         })
         .collect()
 }
@@ -3125,6 +3173,25 @@ pub async fn vanished(
     metrics: &Metrics,
     fresh: bool,
 ) -> Result<Vanished> {
+    let (sql, params, keys) = vanished_statement(plan, layout, chunk)?;
+    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
+    Metrics::add(&metrics.source_queries, 1);
+    let types = unit_types(layout);
+    let answers: HashSet<Key> = rows
+        .into_iter()
+        .map(|r| unit_datums(&layout.reads.unit, &types, r.unwrap()))
+        .collect();
+    Ok(vanished_of(keys, &answers))
+}
+
+/// The checks and the statement of [`vanished`], in the plan's family, with the chunk's keys the
+/// answer is compared with ([`vanished_of`]). A PostgreSQL source runs the same statement on its
+/// own session (`crate::pgsrc::read`, E3b) and keys its answers with the stream's decoder.
+pub(crate) fn vanished_statement(
+    plan: &ViewPlan,
+    layout: &Layout,
+    chunk: &UnitChunk,
+) -> Result<(String, Vec<Value>, Vec<Key>)> {
     streamable(plan, layout)?;
     let n_units = plan.unit_exprs.len();
     // (The chunk filter binds a parameter per key column, as `read_source` does. A chunk of its own
@@ -3145,35 +3212,100 @@ pub async fn vanished(
         )
     };
     let (sql, params) = chunk_units_sql(plan, layout, chunk)?;
-    let rows: Vec<Row> = exec_source(src, sql, params, fresh).await?;
-    Metrics::add(&metrics.source_queries, 1);
-    let types = unit_types(layout);
-    let answers: HashSet<Key> = rows
-        .into_iter()
-        .map(|r| unit_datums(&layout.reads.unit, &types, r.unwrap()))
-        .collect();
+    Ok((sql, params, keys))
+}
+
+/// What [`vanished`] answers for the chunk `keys` given the unit keys the source `answers` with.
+pub(crate) fn vanished_of(keys: Vec<Key>, answers: &HashSet<Key>) -> Vanished {
     // (Every answer that is one of the chunk's own keys settles that key: it has rows. An answer
     // that is none of them is a key the server matched to a chunk key without spelling it the same
     // way — a collation variant — and no key of this chunk can be trusted to be absent then.)
     let asked: HashSet<&Key> = keys.iter().collect();
     if answers.iter().any(|a| !asked.contains(a)) {
-        return Ok(Vanished::Ambiguous);
+        return Vanished::Ambiguous;
     }
-    Ok(Vanished::Keys(
-        keys.into_iter().filter(|k| !answers.contains(k)).collect(),
-    ))
+    Vanished::Keys(keys.into_iter().filter(|k| !answers.contains(k)).collect())
 }
 
 /// The datums a row is compared and grouped by in [`diff`]: JSON values (MySQL/Percona `json`
-/// columns) as [`json_canonical`] text, everything else as read.
+/// columns) as [`json_canonical`] text, everything else as [`compared`] reads it.
 fn to_datums(layout: &Layout, r: &[Value]) -> Vec<Datum> {
     r.iter()
         .zip(&layout.cols)
         .map(|(v, c)| match v {
             Value::Bytes(b) if c.data_type == "json" => Datum::Bytes(json_canonical(b)),
-            v => Datum::from_value(v.clone()),
+            v => compared(&c.data_type, v.clone()),
         })
         .collect()
+}
+
+/// A value of a column of type `data_type` as the diff compares it: as the server does in the
+/// exact match of a keyless delete ([`exact_conj`]'s `<=>`), which runs after the chunk's new rows
+/// are in, so a value the diff tells apart from an old one must not be the old one to the server
+/// (and its rows go with it, #399's order). Both sides of a diff come through here, the rows the
+/// source sends and those a target reads back, on either family.
+///
+/// * A DECIMAL by its value ([`decimal_value`]): the server sends a DECIMAL expression's value in
+///   the text of the operand it took, not at the expression's scale — `IF(c IS NULL, 0, c)` and
+///   `CASE WHEN c IS NULL THEN 0 ELSE c END` send `0` for a `DECIMAL(20,6)` the column holds as
+///   `0.000000` (`IFNULL` and `COALESCE` send `0.000000`; measured on mysql 8.4.13). The value
+///   never has more fraction digits than its type's scale (the server sizes the type to its
+///   operands), so two texts of one value are the one value the column holds.
+/// * A FLOAT or DOUBLE zero as `0`: the server holds `-0` and `0` apart but deems them equal
+///   (`-0 <=> 0`), so a row whose zero only changed its sign is unchanged (the sign flip alone is
+///   not written: the value is equal).
+///
+/// Everything else as [`Datum::from_value`] reads it. Cost: one match per value. For a DECIMAL
+/// text of B bytes, at most four linear scans over it (the point, the digit check, the leading
+/// and the trailing zeros): O(B). One allocation and copy of at most B bytes, only when the text
+/// is not already its value's text. B is bounded by the column type: MySQL `DECIMAL(65,30)` has at
+/// most 67 bytes; PostgreSQL `numeric(p,s)` at most p + 2; unconstrained `numeric` at most 147,457
+/// (PostgreSQL's 131,072 digits before the point and 16,383 after, plus sign and point).
+fn compared(data_type: &str, v: Value) -> Datum {
+    match (data_type, v) {
+        ("decimal", Value::Bytes(b)) => Datum::Bytes(decimal_value(&b).unwrap_or(b)),
+        (_, v) => match Datum::from_value(v) {
+            Datum::Float(b) if f64::from_bits(b) == 0.0 => Datum::Float(0f64.to_bits()),
+            d => d,
+        },
+    }
+}
+
+/// The text of a DECIMAL's value: no trailing zero in the fraction, no fraction left empty, no
+/// leading zero but the one before the point, no sign on a zero (`0.000000`, `0` and `-0.00` are
+/// `0`; `2.500000` is `2.5`; `-0.50` is `-0.5`). `None`: the text is that already, or is not a plain
+/// decimal text (kept as it is). The same notation on both families (PostgreSQL prints `numeric`
+/// as MySQL prints DECIMAL).
+fn decimal_value(text: &[u8]) -> Option<Vec<u8>> {
+    let (neg, body) = match text.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, text),
+    };
+    let (int, frac) = match body.iter().position(|&b| b == b'.') {
+        Some(i) => (&body[..i], &body[i + 1..]),
+        None => (body, &body[body.len()..]),
+    };
+    if int.is_empty() || !int.iter().chain(frac).all(u8::is_ascii_digit) {
+        return None;
+    }
+    let int = &int[int.iter().position(|&b| b != b'0').unwrap_or(int.len() - 1)..];
+    let frac = &frac[..frac.iter().rposition(|&b| b != b'0').map_or(0, |i| i + 1)];
+    let sign = neg && !(int == b"0" && frac.is_empty());
+    let point = !frac.is_empty();
+    // The value's text only drops characters of the text, so one of the same length is the text.
+    if usize::from(sign) + int.len() + usize::from(point) + frac.len() == text.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    if sign {
+        out.push(b'-');
+    }
+    out.extend_from_slice(int);
+    if point {
+        out.push(b'.');
+        out.extend_from_slice(frac);
+    }
+    Some(out)
 }
 
 /// Rows of one or more units, grouped by unit key: `(datums, original values)` per row.
@@ -3413,14 +3545,14 @@ pub struct Surplus {
     /// Old copies beyond the new ones: the rows of this value that go.
     pub copies: u64,
     /// Copies of this value the new state keeps. `0` says no new row carries it, so the delete
-    /// may take every copy and one statement can cover a whole unit's values (see
-    /// [`row_deletes`]).
+    /// takes every copy and one statement can cover a whole unit's values, capped at their copies
+    /// together (see [`row_deletes`]).
     pub keeps: u64,
 }
 
 /// One statement of the keyless surplus delete (see [`row_deletes`]): the unit's whole values
 /// (empty for a global aggregate, whose one unit is the whole table), the row values it deletes,
-/// and the cap when one is needed.
+/// and the cap: the copies they lose, the most rows the statement may remove.
 pub(crate) struct RowDelete<'a> {
     pub(crate) unit: Key,
     pub(crate) rows: Vec<&'a Surplus>,
@@ -3431,8 +3563,13 @@ pub(crate) struct RowDelete<'a> {
 /// `crate::target::postgres::PgConn::write_tx`), one [`RowDelete`] per statement:
 ///
 /// * the values no new row carries (`keeps == 0`) share one statement per unit: every copy of
-///   such a value is surplus, so no cap is needed and the unit's whole surplus is one DELETE,
-///   bounded by the parameter budget the way [`delete_vanished_keys`] bounds its own;
+///   such a value is surplus, so the unit's whole surplus is one DELETE, bounded by the parameter
+///   budget the way [`delete_vanished_keys`] bounds its own, and capped at the copies its values
+///   have — exactly the rows it is meant to reach. The cap changes nothing while the diff compares
+///   as the server does ([`exact_conj`]); it is the bound that keeps a value the two ever see
+///   apart from taking the chunk's own new rows with the old ones: a statement never removes
+///   more rows than the surplus it deletes (the rows of a unit could be lost that way, #399's
+///   order puts the new copies in first);
 /// * a value the new state keeps copies of stands alone, capped at its copies: the statement has
 ///   to leave `keeps` copies in the table, and one cap cannot say that per value.
 ///
@@ -3486,7 +3623,7 @@ pub(crate) fn row_deletes<'a>(
                     .map(|piece| RowDelete {
                         unit: unit.clone(),
                         rows: piece.iter().collect(),
-                        limit: None,
+                        limit: Some(piece.iter().map(|s| s.copies).sum()),
                     }),
             );
             i = stop;
@@ -4641,7 +4778,8 @@ mod tests {
     }
 
     /// E3a: a PostgreSQL plan's layout reads no epoch (its `timestamptz` is exact text in a UTC
-    /// session), and its build read is the plan-tree read with positional text casts and labels —
+    /// session), and its build read is the plan-tree read with positional output-text items and
+    /// labels (E3b's `Datum::from_pg_text` decoding) under the layout's names —
     /// no epoch, no requote, nothing MySQL's.
     #[test]
     fn a_postgres_layout_reads_no_epoch_and_its_build_read_wraps_the_plan() {
@@ -4665,6 +4803,12 @@ mod tests {
             read.contains("FROM (") && read.contains("GROUP BY"),
             "{read}"
         );
+        assert!(read.contains("pg_catalog.format('%s'"), "{read}");
+        assert!(
+            read.contains("CASE WHEN") && read.contains("IS NULL"),
+            "{read}"
+        );
+        assert!(!read.contains("::text"), "{read}");
         // A plan of the other family is not this source's to read.
         let my = ev_plan("CREATE VIEW v AS SELECT g, COUNT(*) AS n FROM ev GROUP BY g");
         let lm = layout_from(
@@ -4680,10 +4824,10 @@ mod tests {
     }
 
     /// The build read's composition: the rows statement stays intact inside a derived table, its
-    /// columns are renamed by position (including repeated or unnamed labels), and each is cast to
-    /// text under its layout label quoted the PostgreSQL way.
+    /// columns are renamed by position (including repeated or unnamed labels), and each is read as
+    /// its output text under its layout label quoted the PostgreSQL way.
     #[test]
-    fn the_build_read_casts_the_plans_columns_by_position() {
+    fn the_build_read_reads_the_plans_columns_by_position() {
         let p = ev_plan_pg("CREATE VIEW v AS SELECT g, MAX(ts) AS mx, COUNT(*) FROM ev GROUP BY g");
         let l = layout(
             vec![
@@ -4699,8 +4843,13 @@ mod tests {
         let normalized = read.to_ascii_lowercase();
         for (i, label) in ["Id", "count", "count_2"].iter().enumerate() {
             assert!(read.contains(&format!("AS \"{label}\"")), "{read}");
-            assert!(normalized.contains(&format!("\"c{i}\"::text")), "{read}");
+            assert!(normalized.contains(&format!("\"c{i}\"")), "{read}");
         }
+        assert_eq!(
+            normalized.matches("pg_catalog.format('%s'").count(),
+            3,
+            "{read}"
+        );
         assert!(
             read.contains("FROM (") && read.contains("GROUP BY"),
             "{read}"
@@ -4854,7 +5003,7 @@ mod tests {
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
         assert!(
-            pg.contains("AS TEXT") && pg.contains("AS \"expr\""),
+            pg.contains("pg_catalog.format('%s'") && pg.contains("AS \"expr\""),
             "the layout names the item the plan left nameless: {pg}"
         );
     }
@@ -4862,7 +5011,7 @@ mod tests {
     /// A native PostgreSQL plan keeps every positional result on the text read path and uses the
     /// layout's labels, including labels that need PostgreSQL quotes.
     #[test]
-    fn postgres_build_read_casts_and_labels_every_column() {
+    fn postgres_build_read_reads_and_labels_every_column() {
         let p = ev_plan_in(
             "CREATE VIEW v AS SELECT DISTINCT id, g + 1 AS ignored, ts FROM ev",
             crate::dialect::Family::Postgres,
@@ -4880,7 +5029,7 @@ mod tests {
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
-        assert_eq!(pg.to_ascii_lowercase().matches("::text").count(), 3, "{pg}");
+        assert_eq!(pg.matches("pg_catalog.format('%s'").count(), 3, "{pg}");
         for label in ["\"id\"", "\"Double X2\"", "\"Ünïcode\""] {
             assert!(pg.contains(&format!("AS {label}")), "{pg}");
         }
@@ -4896,7 +5045,7 @@ mod tests {
     }
 
     /// PostgreSQL has no MySQL epoch projection: even a layout carrying TIMESTAMP epochs renders
-    /// exactly one text cast and one layout label per result column.
+    /// exactly one output-text item and one layout label per result column.
     #[test]
     fn postgres_build_read_adds_no_epoch_columns() {
         let p = ev_plan_in(
@@ -4923,7 +5072,7 @@ mod tests {
         for name in ["UNIX_TIMESTAMP", "_lv_ts", "__lv_ep_"] {
             assert!(!pg.contains(name), "{name} in {pg}");
         }
-        assert_eq!(pg.to_ascii_lowercase().matches("::text").count(), 3, "{pg}");
+        assert_eq!(pg.matches("pg_catalog.format('%s'").count(), 3, "{pg}");
     }
 
     /// The outer read is the only rewritten projection: the full query, including its clauses and
@@ -4943,7 +5092,7 @@ mod tests {
         let pg = l
             .source_sql_family(crate::dialect::Family::Postgres, &p, None)
             .unwrap();
-        assert_eq!(pg.to_ascii_lowercase().matches("::text").count(), 2, "{pg}");
+        assert_eq!(pg.matches("pg_catalog.format('%s'").count(), 2, "{pg}");
         let from = pg.find("FROM (").expect("the derived inner query");
         assert!(pg[from..].contains("WHERE"), "{pg}");
         assert!(pg[from..].contains("ORDER BY"), "{pg}");
@@ -6728,9 +6877,73 @@ mod tests {
         assert!(other.downcast_ref::<LockConflict>().is_none());
     }
 
+    /// The diff compares a value as the server's `<=>` does (see [`compared`]): the `0` MySQL sends
+    /// for `IF(c IS NULL, 0, c)` and the `0.000000` its `DECIMAL(20,6)` column holds are one value
+    /// (measured on mysql 8.4.13, 2026-12-31: `SELECT IF(c IS NULL, 0, c), IFNULL(c, 0)` gives `0 |
+    /// 0.000000`), as are `-0` and `0` of a DOUBLE (`-0 <=> 0` holds); values that differ stay apart,
+    /// and only a DECIMAL column's text is read as a number.
+    #[test]
+    fn the_diff_compares_values_as_the_server_does() {
+        let text = |t: &str| Value::Bytes(t.as_bytes().to_vec());
+        let dec = |t: &str| compared("decimal", text(t));
+        for (a, b) in [
+            ("0", "0.000000"),
+            ("0.0", "0.00"),
+            ("-0", "0.00"),
+            ("-0.000", "0"),
+            ("2.5", "2.500000"),
+            ("-0.50", "-0.5"),
+            ("12", "12.00"),
+            ("0012.10", "12.1"),
+        ] {
+            assert_eq!(dec(a), dec(b), "{a} and {b} are one DECIMAL value");
+        }
+        for (a, b) in [
+            ("0", "0.01"),
+            ("2.5", "25"),
+            ("-1", "1"),
+            ("10", "1"),
+            ("1.05", "1.5"),
+        ] {
+            assert_ne!(dec(a), dec(b), "{a} and {b} differ");
+        }
+        assert_eq!(dec("0.000000"), Datum::Bytes(b"0".to_vec()));
+        assert_eq!(dec("-0.50"), Datum::Bytes(b"-0.5".to_vec()));
+        assert_eq!(
+            decimal_value(b"2.5"),
+            None,
+            "already the value's text: nothing allocated"
+        );
+        for kept in ["1e5", "", "-", ".5", "abc"] {
+            assert_eq!(
+                dec(kept),
+                Datum::Bytes(kept.as_bytes().to_vec()),
+                "{kept:?} kept as it is"
+            );
+        }
+        assert_ne!(
+            compared("varchar", text("0")),
+            compared("varchar", text("0.00")),
+            "text is compared as its bytes"
+        );
+        assert_eq!(
+            compared("double", Value::Double(-0.0)),
+            compared("double", Value::Double(0.0))
+        );
+        assert_eq!(
+            compared("float", Value::Float(-0.0)),
+            compared("float", Value::Float(0.0))
+        );
+        assert_ne!(
+            compared("double", Value::Double(-1.5)),
+            compared("double", Value::Double(1.5))
+        );
+    }
+
     /// The plan of the keyless surplus deletes (#399): the values no new row carries share one
-    /// statement per unit (every copy of them is surplus, so no cap is needed), while a value the
-    /// new state keeps copies of needs its own statement, capped at its copies. One unit's rows
+    /// statement per unit, capped at their copies together (every copy of them is surplus, and no
+    /// statement may remove more), while a value the new state keeps copies of needs its own
+    /// statement, capped at its copies. One unit's rows
     /// are one statement's locks, so the statements of two units keep the unit order of #331, and
     /// the batch budget splits a unit's values without ever crossing to the next unit.
     #[test]
@@ -6774,7 +6987,11 @@ mod tests {
         );
         assert_eq!(plan[0].unit, Key::from([Datum::Int(1)]));
         assert_eq!(plan[0].rows.len(), 3);
-        assert_eq!(plan[0].limit, None, "no new row carries these values");
+        assert_eq!(
+            plan[0].limit,
+            Some(3),
+            "no new row carries these values: capped at their copies together"
+        );
         assert_eq!(plan[1].rows.len(), 1);
         assert_eq!(
             plan[1].limit,
@@ -6783,7 +7000,7 @@ mod tests {
         );
         assert_eq!(plan[2].unit, Key::from([Datum::Int(2)]));
         assert_eq!(plan[2].rows.len(), 1);
-        assert_eq!(plan[2].limit, None);
+        assert_eq!(plan[2].limit, Some(1));
         // The budget splits a big unit into several statements, never across units.
         let many: Vec<Surplus> = (0..200).map(|i| s(1 + i / 100, i, 1, 0)).collect();
         let tight = WriteOpts {
@@ -6793,6 +7010,10 @@ mod tests {
         let plan = row_deletes(&l, &tight, &many);
         assert!(plan.len() > 2, "a 64-byte statement budget splits it");
         assert_eq!(plan.iter().map(|st| st.rows.len()).sum::<usize>(), 200);
+        assert!(
+            plan.iter().all(|st| st.limit == Some(st.rows.len() as u64)),
+            "each piece is capped at its own copies"
+        );
         assert!(
             plan.windows(2).all(|p| p[0].unit <= p[1].unit),
             "the statements go in the unit order"

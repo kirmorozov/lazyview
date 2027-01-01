@@ -1759,6 +1759,26 @@ impl ViewDirty {
         count
     }
 
+    /// Whether this buffer subtree has an unresolved key shape: an image, derivation row, cascade
+    /// mark/hold, or pending cascade name, rather than a whole/partial unit key.
+    ///
+    /// The running totals satisfy `keys = units + partial + unresolved` and
+    /// `pending = units + partial`, including UNION branch buffers. Comparing them therefore needs
+    /// two atomic loads in release, not walks of `images`, `derive`, `partial`, or any key set.
+    /// UNION branches are included deliberately: an unresolved branch must not be classified as
+    /// traceable unit debt. Debug builds retain the full recount as an invariant assertion.
+    pub fn has_unresolved(&self) -> bool {
+        let keys = self.totals.keys.load(Ordering::Relaxed);
+        let pending = self.totals.pending.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        {
+            let recounted = self.recounted();
+            debug_assert_eq!(keys, recounted.0, "key total");
+            debug_assert_eq!(pending, recounted.2, "pending total");
+        }
+        keys != pending
+    }
+
     /// Pending counts for a synthetic plan. The analyzer branch list is fixed at plan time; each
     /// branch reads its own running total, and a Global branch adds its one-row flag.
     pub fn pending_for_branches(&self, plans: &[ViewPlan]) -> u64 {

@@ -378,6 +378,16 @@ commit that never merged
 written by `main` alone), and a rate from a development host — least of all a debug one,
 which measures the harness and not the engine — is yours, not the project's.
 
+### Earlier end-to-end measurements
+
+**Speed** (measured, not a budget; nightly run
+[49808858785](https://github.com/kirmorozov/lazyview/actions/runs/49808858785) of 2026-12-16 on a
+shared GitHub runner, MySQL 9.7 source leg): a view over one table 13,252 events/s and 48,895
+rows/s, a join of three tables 12,111 and 23,451, a view chained on another view and kept current
+through cascading foreign-key deletes 13,696 and 42,434 — `events/s` is binlog events the engine
+applied per second, `rows/s` the materialized rows it wrote over the same window (medians of three
+rounds, spreads ≤ 13 %). Shapes, table, method: [the nightly tables](#throughput-the-nightly-report).
+
 The rest of the machinery, for measuring rather than publishing:
 
 * `tests/bench_throughput.rs` has the two legs by name (`bench_throughput_shapes`,

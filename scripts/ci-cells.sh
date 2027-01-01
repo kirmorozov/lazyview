@@ -6,6 +6,7 @@
 #
 #   scripts/ci-cells.sh --select [PATH...]      the units the paths select (args, or one path per line on stdin)
 #   scripts/ci-cells.sh --cells UNIT...         the `integration` matrix (compact JSON) of those units
+#   scripts/ci-cells.sh --blocking-dsns         the blocking MySQL-family DSNs used by the Makefile fallback
 #   scripts/ci-cells.sh --jobs UNIT...          the check names those units run on a ready pull request
 #   scripts/ci-cells.sh --names JOB...          the workflow `name:` of those job ids, from ci.yml or
 #                                               soak.yml (for a check no unit set names on a PR)
@@ -997,6 +998,18 @@ CHAOS2="mysql84:33084 mariadb1011:33111"
 SOAK_FLAVORS="mysql84 mariadb1011"   # soak-pr and soak-smoke matrices (checked against ci.yml)
 UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc multi e2e cluster full own"
 
+# MYSQL and MARIA are the blocking source matrix; ADV is the advisory pre-release set.
+blocking_dsns() {
+  local server flavor port
+  local out=()
+  for server in $MYSQL $MARIA; do
+    flavor=${server%%:*}
+    port=${server##*:}
+    out+=("$flavor=mysql://lv:lv@127.0.0.1:$port/lvtest")
+  done
+  (IFS=,; printf '%s\n' "${out[*]}")
+}
+
 # ci.yml job ids per unit: the jobs that run a leg's tests (checked against ci.yml's invocations).
 # `lint` is one of base's jobs because it runs a filtered lib test of its own (the copy-set guard
 # under the embedder's serde_json features, #315); unit tests and the feature builds are the others.
@@ -1317,7 +1330,7 @@ cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl)
 # ---- the test-binary archives: one per job group, test-bins-<group> (scripts/ci-pack-bins.sh) -------
 # The integration cells group by run (SHARDS); every other job's suites are its own ci-run-binaries.sh lines.
 CELL_RUNS="a b c d excl chaos"
-ARCHIVE_JOBS="unit golden-plans integration-multi integration-pg integration-pg-multi integration-pgsrc soak-pr"
+ARCHIVE_JOBS="unit golden-plans cluster integration-multi integration-pg integration-pg-multi integration-pgsrc soak-pr"
 cell_archive() { # run -> the suites the integration cells of that run exec
   case $1 in
     a|b|c|excl) binaries "$1";;
@@ -1329,6 +1342,7 @@ cell_archive() { # run -> the suites the integration cells of that run exec
 job_archive() { # job id [invocations()] -> the suites its steps exec from the artifact
   case $1 in
     golden-plans) echo lib;;   # reads the lib manifest line itself
+    cluster) awk -F'\t' '$1 ~ /^(failover-async|galera114|pxc84|gr84)$/ && $7 == "run" { print $2 }' <<<"${2:-$(invocations)}" | sort -u | tr '\n' ' ' | sed 's/ $//';;
     *) awk -F'\t' -v j="$1" '$1 == j && $7 == "run" { print $2 }' <<<"${2:-$(invocations)}" | sort -u | tr '\n' ' ' | sed 's/ $//';;
   esac
 }
@@ -1934,6 +1948,13 @@ self_test() {
     local fl; fl=$(awk -v id="$j" '$0 ~ "^  " id ":" { f = 1; next } f && /^  [^ #]/ { exit } f && /- flavor:/ { printf "%s ", $3 }' "$(yml_of_job "$j")")
     [ "$fl" = "$SOAK_FLAVORS " ] || err "$(yml_of_job "$j")'s $j matrix flavors are '$fl', SOAK_FLAVORS is '$SOAK_FLAVORS'"
   done
+  # 4a. The Makefile fallback is rendered from this same matrix, not a second hand-kept list.
+  # `make -n` does not run cargo or any server; it only expands COMPOSE_DSNS for this comparison.
+  local fallback_dsns fallback_rc=0
+  fallback_dsns=$(make -n test-integration | sed -n "s/.*dsns='\([^']*\)'.*/\1/p") || fallback_rc=$?
+  [ "$fallback_rc" = 0 ] || err "make -n test-integration failed (rc $fallback_rc), so the fallback drift check could not run"
+  [ "$fallback_dsns" = "$(blocking_dsns)" ] \
+    || err "Makefile's COMPOSE_DSNS fallback differs from scripts/ci-cells.sh --blocking-dsns; derive it from MYSQL + MARIA instead of keeping a literal"
   [ -n "$(features_of)" ] || err "no features: [..] matrix in ci.yml's features job"
   # 5. with the build: every test of every binary belongs to a leg, and a job of that leg really runs
   #    it (the cells: unless a cell --skip matches it; any other job: its invocation's own filters);
@@ -2420,7 +2441,7 @@ src/totally_new_module.rs                 | full                                
   #     established): the ADVISORY nightly job that publishes the rates docs/performance.md cites from
   #     tests/bench_throughput.rs. It has one contract and four things that must stay true: it runs on
   #     the schedule and a manual run ONLY (never a pull request, never required), it is continue-on-error
-  #     and needs nothing, it runs scripts/throughput-check.sh (the script that refuses to publish a run
+  #     and depends only on build-release, it runs scripts/throughput-check.sh (the script that refuses to publish a run
   #     that cannot be trusted and holds no rate budget at all), and it measures the three legs of the
   #     flavor families in release, with the rounds the script is told to require. A job can drift out of
   #     every one of those without any test failing, which is what this rule is for: the report a doc
@@ -2444,19 +2465,18 @@ src/totally_new_module.rs                 | full                                
   [ -n "$tp" ] || err "$nl has no throughput job: the nightly publishes no throughput table, so docs/performance.md has no run id to cite"
   grep -qxF '    continue-on-error: true' <<<"$tp" \
     || err "the nightly throughput job is not continue-on-error: an advisory report that cannot be trusted is an ::error:: to read, never a red that blocks (the owner: a slower number is never red)"
-  grep -qxF '    needs: []' <<<"$tp" \
-    || err "the nightly throughput job needs another job: an advisory report is judged on nothing (the same shape as the scale job)"
+  grep -qxF '    needs: [build-release]' <<<"$tp" \
+    || err "the nightly throughput job does not need build-release: its release binaries would come from a different run"
   tp_if=$(awk '/^  throughput:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }' "$nl" 2>/dev/null)
   case $tp_if in *pull_request*) err "the nightly throughput job's if names pull_request ($tp_if): no pull request runs it";; esac
-  # The three jobs are the whole nightly (the two reports here and the `soak` call of soak.yml, #327),
-  # and each manual `*_only` input gates the OTHER two: a branch that
-  # proves one report must not pay the runner minutes of the other two (a cold release build of the lib
-  # tests is ~40 min of it). A dropped gate is not wrong, it is just a nightly that costs three times what
+  # Each manual `*_only` input gates the other jobs: a branch that proves one report must not pay the
+  # runner minutes of the others. A dropped gate is not wrong, it is just a nightly that costs more than
   # it was asked for, so nothing but this pin would ever notice.
   job_block() { awk -v key="  $1:" 'index($0, key) == 1 { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl"; }
-  local jb j want_if block
+  local jb j want_if block br
   for jb in 'scale:inputs.throughput_only != true' \
-            'throughput:inputs.scale_only != true' \
+            'throughput:!cancelled() && inputs.scale_only != true' \
+            'build-release:inputs.scale_only != true' \
             'soak:inputs.scale_only != true && inputs.throughput_only != true'; do
     j=${jb%%:*}; want_if=${jb#*:}
     block=$(job_block "$j")
@@ -2464,10 +2484,19 @@ src/totally_new_module.rs                 | full                                
     grep -qF -- "if: \${{ $want_if }}" <<<"$block" \
       || err "$nl's $j job is not gated by 'if: \${{ $want_if }}': a manual run of the other report(s) would run it anyway, so proving one advisory report pays for all three"
   done
+  br=$(job_block build-release)
+  grep -qxF '    continue-on-error: true' <<<"$br" \
+    || err "the nightly release build is not advisory: a failed build must reach the throughput report"
+  for want in 'cargo build --locked --release --bins --test bench_throughput' \
+              'name: nightly-release-bins' 'release-bins/bench_throughput' 'release-bins/lazyview' \
+              'if-no-files-found: error'; do
+    grep -qF -- "$want" <<<"$br" \
+      || err "the nightly release build lost '$want': the shared artifact would not contain both release binaries"
+  done
   unset -f job_block 2>/dev/null || true
   for want in 'scripts/throughput-check.sh' '--summary "$GITHUB_STEP_SUMMARY"' '--leg' '--flavor' '--rounds 3' '--json' \
-              'cargo build --locked --release --bins --test bench_throughput' 'cargo test --locked --release --test bench_throughput' \
-              'LAZYVIEW_TEST_ENGINE_BIN: target/release/lazyview' 'LAZYVIEW_TEST_BENCH_REPS: "3"' \
+              'nightly-release-bins' 'release-bins/bench_throughput' \
+              'LAZYVIEW_TEST_ENGINE_BIN: release-bins/lazyview' 'LAZYVIEW_TEST_BENCH_REPS: "3"' \
               'flavor: mysql97' 'flavor: mariadb123' 'leg: source' 'leg: pg' 'pg_dsn: pg19=' \
               'name: throughput-${{ matrix.name }}'; do
     grep -qF -- "$want" <<<"$tp" \
@@ -2487,7 +2516,7 @@ src/totally_new_module.rs                 | full                                
               '--cells "$LV_TEST_LOGS/cells-${{ matrix.name }}.tsv"' \
               '--legs "${{ matrix.leg }}"' '--verdict "$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict"' \
               '--issue-body' 'if: ${{ !cancelled() }}' \
-              '--remeasure-cmd' 'tee "$LV_GUARD_REMEASURE_LOG"' \
+              '--remeasure-cmd' 'release-bins/bench_throughput --exact' 'tee "$LV_GUARD_REMEASURE_LOG"' \
               'tmp/out/ci-test-logs/'; do
     grep -qF -- "$want" <<<"$tp" \
       || err "the nightly throughput job lost '$want': the guard, the committed band it gates on, the cells of the run it may judge, the leg it gates, the verdict the report job reads, or the second independent draw a red needs -- a guard that lost one of these still prints green"
@@ -2577,6 +2606,11 @@ src/totally_new_module.rs                 | full                                
     case $bgn in
       integration-*) grep -qxF 'integration	test-bins-integration-${{ matrix.run }}' <<<"$bdl" \
         || err "the integration cells do not download test-bins-integration-\${{ matrix.run }}: the archives of the cells are per run";;
+      cluster)
+        for bj in failover-async galera114 pxc84 gr84; do
+          grep -qE "^${bj}[[:space:]]+test-bins-cluster$" <<<"$bdl" \
+            || err "cluster lane $bj does not download test-bins-cluster: all four lanes use the shared archive"
+        done;;
       *) grep -qxF "$bgn	test-bins-$bgn" <<<"$bdl" || err "job $bgn does not download test-bins-$bgn, its own archive (or it is no job of $CI_YML any more: drop it from ARCHIVE_JOBS)";;
     esac
   done <<<"$bg"
@@ -2584,6 +2618,9 @@ src/totally_new_module.rs                 | full                                
     [ -n "$bj" ] && [ "$bj" != build-tests ] || continue
     case $bj in
       integration) [ "$bn" = 'test-bins-integration-${{ matrix.run }}' ] || err "the integration cells download '$bn': their archive is test-bins-integration-\${{ matrix.run }}";;
+      failover-async|galera114|pxc84|gr84)
+        [ "$bn" = test-bins-cluster ] && grep -qE '^cluster[[:space:]]' <<<"$bg" \
+          || err "cluster lane $bj downloads '$bn': expected the shared test-bins-cluster archive";;
       *) [ "$bn" = "test-bins-$bj" ] && grep -q "^$bj	" <<<"$bg" || err "job $bj downloads '$bn': a job downloads only its own archive, test-bins-<job id>, and its id is in ARCHIVE_JOBS";;
     esac
   done <<<"$bdl"
@@ -2602,6 +2639,7 @@ src/totally_new_module.rs                 | full                                
 case ${1:-} in
   --select) shift; select_units "$@";;
   --cells) shift; cells_json "$@";;
+  --blocking-dsns) blocking_dsns;;
   --jobs) shift; jobs_of "$@";;
   --names) shift; for j in "$@"; do job_name "$j"; done;;
   --nightly-jobs) echo $NIGHTLY_JOBS;;   # the job ids of soak.yml, the graph nightly.yml calls (#327)
