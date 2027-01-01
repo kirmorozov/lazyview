@@ -412,10 +412,8 @@ impl Engine {
         let Some(upstream) = s.waiting.clone() else {
             return;
         };
-        let blocked = self
-            .slots
-            .iter()
-            .find(|o| o.def_id != s.def_id && o.name == upstream)
+        let blocked = chain::upstream_slot(&self.slots, Some(s.def_id), &upstream)
+            .map(|u| &self.slots[u])
             .and_then(|o| o.error.as_deref().or(o.blocked.as_deref()))
             .map(|e| format!("upstream view `{upstream}` is in error: {e}"));
         if !force && blocked == s.blocked {

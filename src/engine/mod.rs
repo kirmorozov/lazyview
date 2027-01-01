@@ -40,6 +40,7 @@ mod build;
 #[doc(hidden)]
 pub use build::seed_cache as seed_cache_for_test;
 mod catchup;
+mod chain;
 pub(crate) mod connect;
 mod fence;
 mod flush;
@@ -2168,6 +2169,9 @@ struct Engine {
     #[allow(clippy::type_complexity)]
     // Engine::lag_retries: each slot map entry owns its retry task and claim/byte counters.
     lag_retries: Vec<HashMap<String, (tokio::task::JoinHandle<()>, u64, usize)>>,
+    /// Which live views read which (clean cutoffs, #1136): made with the routes
+    /// ([`Engine::rebuild_routes`]), read by the live round's waves and by `live_begin`.
+    chains: chain::Chains,
     /// The next claim id for [`Self::lag_retries`]: every claim of a (view, target) is unique,
     /// which is what lets a fold tell its own retry from a newer one (#391).
     lag_claim_seq: u64,

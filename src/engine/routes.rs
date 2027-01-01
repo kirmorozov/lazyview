@@ -208,6 +208,9 @@ impl Engine {
     /// conversions are O(R+U), and `table_ids.clear` drops I entries in O(I).
     /// pre-existing on main, unchanged by #1070.
     pub(super) fn rebuild_routes(&mut self) {
+        // The chains of the live views (clean cutoffs, #1136), made when the routes are: both say
+        // what each live plan reads, and both carry slot indices. Cost: [`chain::Chains::rebuild`].
+        self.chains.rebuild(&self.slots, &self.schema);
         // Executor (a): live versions on the Dedup route have a core target (src/exec.rs).
         // A panicking view is omitted until an explicit rebuild clears the halt; otherwise its
         // error row would keep receiving events and due jobs without a rebuild.

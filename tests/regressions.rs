@@ -7,6 +7,8 @@ mod availability;
 mod builds;
 #[path = "regressions/catchup.rs"]
 mod catchup;
+#[path = "regressions/chains.rs"]
+mod chains;
 mod common;
 #[path = "regressions/full_mode.rs"]
 mod full_mode;

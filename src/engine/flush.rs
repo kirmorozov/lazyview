@@ -1035,6 +1035,12 @@ impl Engine {
                     slow.push((t1.elapsed(), "refresh", i));
                 }
             }
+            if !together {
+                // Clean cutoffs (#1136): a chained Full-mode view's rebuild starts once every view
+                // of this flush has written ([`Engine::start_chain_builds`]); the supervised round
+                // starts them after its last wave.
+                on_heap(|| self.start_chain_builds()).await;
+            }
             if together && !self.slots.is_empty() {
                 let t1 = Instant::now();
                 // Once per flush, so the heap (`engine::on_heap`, `clippy.toml`'s `future-size-

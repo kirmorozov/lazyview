@@ -1059,6 +1059,7 @@ impl Engine {
             lag_holders_logged: (0, 0, Instant::now()),
             feed_blind: Vec::new(),
             lag_retries: Vec::new(),
+            chains: Default::default(),
             lag_claim_seq: 0,
             lag_tx,
             lag_rx,
