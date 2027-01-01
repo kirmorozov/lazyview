@@ -28,6 +28,8 @@ mod short_image;
 mod state;
 #[path = "regressions/stmt_memory.rs"]
 mod stmt_memory;
+#[path = "regressions/target_reads.rs"]
+mod target_reads;
 
 use std::time::Duration;
 
