@@ -1,6 +1,6 @@
 use super::*;
 use common::units::plan_of;
-use lazyview::datum::{Datum, Key};
+
 use lazyview::mv;
 use mysql_async::prelude::Queryable;
 use std::collections::BTreeSet;
@@ -142,14 +142,11 @@ async fn measure(c: &mut mysql_async::Conn, sql: &str) -> Result<Count> {
     })
 }
 
-async fn row_keys(c: &mut mysql_async::Conn, sql: &str) -> Result<BTreeSet<String>> {
+async fn row_keys(c: &mut mysql_async::Conn, sql: &str) -> Result<BTreeSet<Vec<String>>> {
     let rs: Vec<mysql_async::Row> = c.query(sql).await?;
     Ok(rs
         .into_iter()
-        .map(|r| {
-            let key: Key = r.unwrap().into_iter().map(Datum::from_value).collect();
-            format!("{key:?}")
-        })
+        .map(|r| r.unwrap().into_iter().map(cell_text).collect())
         .collect())
 }
 
@@ -158,13 +155,17 @@ async fn cursor_keys(
     db: &Db,
     spec: &ViewSpec,
     metrics: &lazyview::Metrics,
-) -> Result<BTreeSet<String>> {
+) -> Result<BTreeSet<Vec<String>>> {
     let plan = plan_of(db, &spec.name, &spec.select).await?;
     let layout = mv::probe(c, &db.name, &plan).await?;
     let mut stream = mv::target_units(c, &db.name, &spec.name, &plan, &layout, 64, metrics).await?;
     let mut out = BTreeSet::new();
     while let Some(keys) = stream.next_keys().await? {
-        out.extend(keys.into_iter().map(|key| format!("{key:?}")));
+        out.extend(keys.into_iter().map(|key| {
+            key.iter()
+                .map(|datum| cell_text(datum.to_value()))
+                .collect::<Vec<_>>()
+        }));
     }
     stream.finish().await?;
     Ok(out)
