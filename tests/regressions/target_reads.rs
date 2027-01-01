@@ -159,7 +159,7 @@ async fn cursor_keys(
     spec: &ViewSpec,
     metrics: &lazyview::Metrics,
 ) -> Result<BTreeSet<String>> {
-    let plan = plan_of(db, &spec.name, &spec.definition).await?;
+    let plan = plan_of(db, &spec.name, &spec.select).await?;
     let layout = mv::probe(c, &db.name, &plan).await?;
     let mut stream = mv::target_units(c, &db.name, &spec.name, &plan, &layout, 64, metrics).await?;
     let mut out = BTreeSet::new();
@@ -176,7 +176,7 @@ async fn assert_cursor_oracle(
     spec: &ViewSpec,
     metrics: &lazyview::Metrics,
 ) -> Result<()> {
-    let plan = plan_of(db, &spec.name, &spec.definition).await?;
+    let plan = plan_of(db, &spec.name, &spec.select).await?;
     let layout = mv::probe(c, &db.name, &plan).await?;
     let list = layout.unit_cols().join(", ");
     let main = format!(
@@ -244,7 +244,7 @@ fn reg_target_unit_reads_match_main_statements() {
         let metrics = lazyview::Metrics::default();
         for spec in &specs {
             assert_cursor_oracle(&mut c, &db, spec, &metrics).await?;
-            let plan = plan_of(&db, &spec.name, &spec.definition).await?;
+            let plan = plan_of(&db, &spec.name, &spec.select).await?;
             let layout = mv::probe(&mut c, &db.name, &plan).await?;
             for filter in filters_for(&spec.name) {
                 assert_lookup_oracle(&mut c, spec, &layout, &filter).await?;
@@ -286,7 +286,7 @@ fn reg_target_lookup_cost_is_flat_without_a_temp_table() {
         )];
         let (db, mut eng) = setup(&ctx, "reg_target_lookup_cost", &ddl_refs, &specs, &[]).await?;
         let mut c = db.conn().await?;
-        let plan = plan_of(&db, "r_cost_grouped", &specs[0].definition).await?;
+        let plan = plan_of(&db, "r_cost_grouped", &specs[0].select).await?;
         let layout = mv::probe(&mut c, &db.name, &plan).await?;
         let list = layout.unit_cols().join(", ");
         ensure!(
