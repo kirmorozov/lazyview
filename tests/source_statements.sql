@@ -2515,7 +2515,7 @@ CREATE TABLE vg (id INT NOT NULL PRIMARY KEY, a BIGINT NULL, h0 BIGINT AS (a) VI
 CREATE VIEW v AS SELECT id, h2 FROM vg
 -- = Spj build=fa593e2476fe3852 refresh=839e642541e8be74 chunk-units=a6642ac09d8038e6 units=2b7f268763739049
 CREATE VIEW v AS SELECT id, h6 FROM vg
--- = Full("VIRTUAL generated column `vg`.`h6` expands to 262144 base-column references (budget 256): its nested VIRTUAL columns are copied per reference") full=bcda347d1d6967b4
+-- = Full("VIRTUAL generated column `vg`.`h6` expands to more than 256 references (budget 256): its nested VIRTUAL columns are copied per reference") full=bcda347d1d6967b4
 -- tests/ddl.rs
 CREATE TABLE item (id INT PRIMARY KEY, eid INT NULL, hid VARCHAR(10) NULL INVISIBLE, attr VARCHAR(10) NULL)
 CREATE VIEW v AS SELECT * FROM item
