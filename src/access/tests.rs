@@ -50,6 +50,162 @@ fn lineage_alias_is_viewplan() {
 }
 
 #[test]
+fn refused_lineage_has_a_key_only_template() {
+    let p = plan(
+        "SELECT i.id, k.name, l.parent_id FROM items i LEFT JOIN kinds k ON k.id = i.kind_id \
+         LEFT JOIN item_links l ON l.parent_id = k.id",
+    );
+    assert_eq!(p.lineage_of(2).unwrap().cols.len(), 2);
+    let template = p.constant_keys[2]
+        .as_ref()
+        .expect("the refused composite lineage alias has a per-key template");
+    let (sql, params) = template.fill_keyed(|_| {
+        (
+            "(`l`.`child_id`, `l`.`parent_id`) IN ((1, 2))".to_string(),
+            vec![],
+        )
+    });
+    assert!(sql.contains("JOIN (SELECT"), "{sql}");
+    assert!(
+        sql.contains("(`l`.`child_id`, `l`.`parent_id`) IN ((1, 2))"),
+        "{sql}"
+    );
+    assert!(
+        !sql.contains("SELECT (SELECT"),
+        "the keyed row was rewritten recursively: {sql}"
+    );
+    assert!(params.is_empty());
+}
+
+fn refused_lineage_formulations() -> Vec<String> {
+    vec![
+        "SELECT c.id AS child_id, a.kind_id AS ancestor_id FROM items c \
+         JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id"
+            .to_string(),
+        "SELECT c.id AS child_id, a.kind_id AS ancestor_id FROM items a \
+         JOIN items c ON a.id = c.id OR c.kind_id = a.owner_id"
+            .to_string(),
+        "SELECT c.id AS child_id, a.kind_id AS ancestor_id FROM items c, items a \
+         WHERE a.id = c.id OR c.kind_id = a.owner_id"
+            .to_string(),
+        "SELECT c.id AS child_id, a.kind_id AS ancestor_id FROM items c \
+         JOIN items a ON c.id = a.id OR a.owner_id = c.kind_id"
+            .to_string(),
+        "SELECT c.id AS child_id, a.kind_id AS ancestor_id FROM items c \
+         JOIN items a ON a.id IN (c.id) OR c.kind_id IN (a.owner_id)"
+            .to_string(),
+        "WITH w AS (SELECT c.id AS child_id, a.kind_id AS ancestor_id FROM items c \
+         JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id) \
+         SELECT w.child_id, w.ancestor_id FROM w"
+            .to_string(),
+        "SELECT d.child_id, d.ancestor_id FROM (SELECT c.id AS child_id, \
+         a.kind_id AS ancestor_id FROM items c JOIN items a \
+         ON a.id = c.id OR c.kind_id = a.owner_id) d"
+            .to_string(),
+    ]
+}
+
+#[test]
+fn refused_lineage_template_is_formulation_neutral() {
+    let mut expected = None;
+    for def in refused_lineage_formulations() {
+        let mut d = crate::analyze::parse_select(&def, "v").unwrap();
+        d.id_outputs = vec!["child_id".to_string()];
+        let p = crate::analyzer::plan(&d, "db", &linked_catalog()).unwrap();
+        let alias = p
+            .aliases
+            .iter()
+            .enumerate()
+            .find(|(i, a)| a.table.name == "items" && p.lineage_of(*i).is_some())
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| panic!("no lineage alias: {def}\n{:?}", p.tracing()));
+        let ap = AccessPlan::of(&p);
+        assert_eq!(ap.route_name(), "viewplan", "{def}: {ap}");
+        let occurrence = ap
+            .occurrences
+            .iter()
+            .find(|o| o.alias == p.aliases[alias].name)
+            .unwrap();
+        assert!(
+            matches!(occurrence.path, Path::Lineage { .. }),
+            "{def}: {:?}",
+            occurrence.path
+        );
+        let template = p.constant_keys[alias]
+            .as_ref()
+            .unwrap_or_else(|| panic!("no template for {def}"));
+        let (sql, _) = template.fill_keyed(|_| ("KEY".to_string(), vec![]));
+        assert!(sql.contains("KEY"), "{def}: {sql}");
+        assert!(!sql.contains("SELECT (SELECT"), "{def}: {sql}");
+        let signature = (ap.route_name().to_string(), template.key_count());
+        if let Some(want) = &expected {
+            assert_eq!(&signature, want, "different route or keyed shape for {def}");
+        } else {
+            expected = Some(signature);
+        }
+    }
+}
+
+fn refused_lineage_fallback_formulations() -> Vec<String> {
+    let select = "SELECT c.id AS child_id, a.id AS ancestor_id";
+    let semi = "EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)";
+    vec![
+        format!("{select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}"),
+        format!("{select} FROM items c JOIN kinds k ON k.id = c.kind_id JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id WHERE {semi}"),
+        format!("{select} FROM items c, items a, kinds k WHERE (a.id = c.id OR c.kind_id = a.owner_id) AND k.id IN (c.kind_id) AND {semi}"),
+        format!("WITH w AS ({select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}) SELECT w.child_id, w.ancestor_id FROM w"),
+        format!("SELECT d.child_id, d.ancestor_id FROM ({select} FROM items c JOIN items a ON a.id = c.id OR c.kind_id = a.owner_id JOIN kinds k ON k.id = c.kind_id WHERE {semi}) d"),
+        format!("{select} FROM items c JOIN items a ON a.id IN (c.id) OR c.kind_id IN (a.owner_id) JOIN kinds k ON k.id IN (c.kind_id) WHERE {semi}"),
+        format!("{select} FROM items c JOIN items a ON c.id = a.id OR a.owner_id = c.kind_id JOIN kinds k ON c.kind_id = k.id WHERE EXISTS (SELECT 1 FROM item_links l WHERE c.id = l.child_id)"),
+    ]
+}
+
+#[test]
+fn refused_lineage_fallback_is_formulation_neutral() {
+    let mut expected = None;
+    for def in refused_lineage_fallback_formulations() {
+        let d = parse_definition(&format!("CREATE VIEW v AS {def}")).unwrap();
+        let p = crate::analyzer::plan(&d, "db", &linked_catalog()).unwrap();
+        let alias = p
+            .aliases
+            .iter()
+            .enumerate()
+            .find(|(i, a)| a.table.name == "items" && p.lineage_of(*i).is_some())
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| panic!("no lineage alias: {def}\n{:?}", p.tracing()));
+        assert!(!p.semis.is_empty(), "fixture lost its semi-join: {def}");
+        assert!(
+            p.constant_keys[alias].is_none(),
+            "unexpected template for {def}"
+        );
+        let ap = AccessPlan::of(&p);
+        assert_eq!(ap.route_name(), "viewplan", "{def}: {ap}");
+        let occurrence = ap
+            .occurrences
+            .iter()
+            .find(|o| o.alias == p.aliases[alias].name)
+            .unwrap();
+        assert!(
+            matches!(occurrence.path, Path::Lineage { .. }),
+            "{def}: {:?}",
+            occurrence.path
+        );
+        let reason = crate::analyze::follow::constant_key_refusal(&p, alias)
+            .unwrap_or_else(|| panic!("missing plan-fact refusal for {def}"));
+        assert!(reason.contains("semi-join predicates"), "{def}: {reason}");
+        assert!(
+            p.key_lookup_sql("1").contains("items"),
+            "no fallback SQL for {def}"
+        );
+        if let Some(want) = &expected {
+            assert_eq!(&reason, want, "different plan-fact refusal for {def}");
+        } else {
+            expected = Some(reason);
+        }
+    }
+}
+
+#[test]
 fn union_all_uses_the_branch_plan_route() {
     let d = parse_definition(
         "CREATE VIEW v AS SELECT i.id, i.owner_id FROM items i WHERE i.kind_id = 1 \
@@ -287,6 +443,7 @@ fn partial_plan() -> ViewPlan {
     let o = cat[&("db".into(), "owners".into())].clone();
     ViewPlan {
         family: crate::dialect::Family::Mysql,
+        names: Default::default(),
         schema: "db".into(),
         name: "v".into(),
         hash: "h".into(),
@@ -306,6 +463,7 @@ fn partial_plan() -> ViewPlan {
         written: vec![],
         semis: vec![],
         sql: Default::default(),
+        constant_keys: Vec::new(),
         unique_proof: Default::default(),
         unit_unique: false,
         lineage: vec![],
@@ -474,6 +632,7 @@ fn three_alias_plan(
     };
     ViewPlan {
         family: crate::dialect::Family::Mysql,
+        names: Default::default(),
         schema: "db".into(),
         name: "v".into(),
         hash: "h".into(),
@@ -493,6 +652,7 @@ fn three_alias_plan(
         written: vec![],
         semis: vec![],
         sql: Default::default(),
+        constant_keys: Vec::new(),
         unique_proof: Default::default(),
         unit_unique: false,
         lineage: vec![],

@@ -360,6 +360,17 @@ fn chain(
     Ok((c.aliases, c.links, c.positions))
 }
 
+/// Whether a lineage alias needs the per-key forward lookup rather than its equality hop. The
+/// hop is deliberately the strict one here; lineage exists only for SPJ plans.
+pub(crate) fn needs_constant_key(p: &ViewPlan, y: usize) -> bool {
+    let a = &p.aliases[y];
+    a.semi.is_none()
+        && a.pos.0 != usize::MAX
+        && a.table.row_key().is_some()
+        && p.lineage_of(y).is_some()
+        && hop(p, y).is_err()
+}
+
 /// The SELECT reads the chain's tables only, not the occurrence's: the executor fills in
 /// `(<partner>) IN (<link values from the occurrence's images>)`, so a link row deleted or
 /// moved in the same window still finds the ids its old value reached (the chain rows exist

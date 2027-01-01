@@ -421,6 +421,58 @@ impl Template {
     pub fn with_keys(&self, keys: &str) -> String {
         self.fill(keys, |_| 1)
     }
+
+    /// Static SQL bytes of a key-only template, excluding the repeated key filters.
+    /// Cost (guard R3): O(T) template-piece work, no allocation and no query; T is plan-sized.
+    pub(crate) fn key_only_len(&self) -> usize {
+        self.0.iter().fold(0usize, |n, piece| match piece {
+            Piece::Sql(sql) => n.saturating_add(sql.len()),
+            Piece::Nth => n.saturating_add(1),
+            _ => n,
+        })
+    }
+
+    /// Number of key-filter places in a key-only template.
+    /// Cost (guard R3): O(T) template-piece work, no allocation and no query; T is plan-sized.
+    pub(crate) fn key_count(&self) -> usize {
+        self.0
+            .iter()
+            .filter(|piece| matches!(piece, Piece::Keys))
+            .count()
+    }
+
+    /// Fill a key-only template, asking for a fresh key filter at every `keys` place. The closure
+    /// receives the next parameter number, so a family that numbers parameters keeps the order of
+    /// the returned values aligned with the SQL. Such a template has no row or value parameters;
+    /// the lineage forward lookup uses exactly that shape.
+    ///
+    /// Cost (guard R3): O(T+F) work over T template pieces and F filled key values. It allocates
+    /// one output SQL String and one params Vec, with F bounded by the caller's key chunk and
+    /// MAX_FILTER_PARAMS; it issues no query and retains no rows. The caller checks the rendered
+    /// SQL against MAX_CONSTANT_SQL_BYTES before sending the statement.
+    pub(crate) fn fill_keyed(
+        &self,
+        mut key: impl FnMut(usize) -> (String, Vec<mysql_async::Value>),
+    ) -> (String, Vec<mysql_async::Value>) {
+        let mut out = String::new();
+        let mut params = Vec::new();
+        let mut next = 1;
+        for piece in &self.0 {
+            match piece {
+                Piece::Sql(sql) => out.push_str(sql),
+                Piece::Keys => {
+                    let (filter, values) = key(next);
+                    out.push_str(&filter);
+                    next += values.len();
+                    params.extend(values);
+                }
+                Piece::Nth | Piece::Param | Piece::More(..) | Piece::Row(..) => {
+                    unreachable!("a key-only template contains no other place")
+                }
+            }
+        }
+        (out, params)
+    }
 }
 
 /// The statement for logs and plan dumps, `?` marking the place of its key filter. That `?` is

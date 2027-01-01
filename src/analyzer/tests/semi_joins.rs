@@ -89,6 +89,28 @@ fn semi_join_subqueries_never_capture_outer_aliases() {
     );
 }
 
+/// Derived per-key templates are built after semi-join lowering, never with marker calls or old
+/// alias indices left in them.
+#[test]
+fn constant_key_templates_follow_semi_join_lowering() {
+    let v = p(
+        "CREATE VIEW v AS SELECT c.id AS child_id, a.id AS ancestor_id FROM orders c \
+         JOIN orders a ON a.id = c.id OR c.status LIKE CONCAT(a.status, '/%') \
+         WHERE EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = c.id)",
+    );
+    assert!(v.is_incremental(), "{:?}", v.mode);
+    assert!(!v.semis.is_empty(), "the fixture must retain a semi-join");
+    let alias = v.aliases.iter().position(|a| a.name == "a").unwrap();
+    if let Some(template) = v.constant_keys[alias].as_ref() {
+        let sql = template.to_string();
+        assert!(!sql.contains("__lv_semi_"), "stale marker in {sql}");
+        assert!(
+            sql.contains("order_items"),
+            "lowered predicate missing in {sql}"
+        );
+    }
+}
+
 /// F5: NOT IN semi-joins are rendered in the refresh SELECT as their exact NULL-aware NOT EXISTS
 /// form (MariaDB re-uses a stale NOT IN result in re-executed prepared statements); the lookups
 /// keep their NULL-relating conditions.

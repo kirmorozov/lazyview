@@ -2,7 +2,15 @@ use std::cell::RefCell;
 
 use super::pg_types::CallTypes;
 use super::*;
-use super::{columns::*, expr::*, follow::Statements, parse::*, plan::*, routes::*, vocab::*};
+use super::{
+    columns::*,
+    expr::*,
+    follow::{self, Statements},
+    parse::*,
+    plan::*,
+    routes::*,
+    vocab::*,
+};
 use crate::analyzer::and_all;
 use crate::dialect::text;
 
@@ -100,7 +108,9 @@ pub(crate) fn plan_block_or_full(
     why_full: Option<&str>,
 ) -> Result<ViewPlan> {
     let shape = QueryShape::of_query(&def.query);
-    plan_block_impl(def, default_schema, tables, why_full, true, shape)
+    let mut plan = plan_block_impl(def, default_schema, tables, why_full, true, shape)?;
+    plan.constant_keys = follow::constant_key_templates(&plan)?;
+    Ok(plan)
 }
 
 /// The proof pieces collected by the block planner. `distinct_outputs` is filled separately from
@@ -482,6 +492,7 @@ fn plan_block_impl(
     });
     let full_with = |reason: &str, watched: Vec<TableRef>, columns| ViewPlan {
         family: def.family,
+        names: def.names,
         schema: schema.clone(),
         name: def.name.clone(),
         hash: def.hash.clone(),
@@ -506,6 +517,7 @@ fn plan_block_impl(
         lookup_where: None,
         semis: Vec::new(),
         sql: Statements::default(),
+        constant_keys: Vec::new(),
         branches: None,
         branch: None,
         alias_filters: Vec::new(),
@@ -1594,6 +1606,7 @@ fn plan_block_impl(
     }
     let mut plan = ViewPlan {
         family: def.family,
+        names: def.names,
         schema,
         name: def.name.clone(),
         hash: def.hash.clone(),
@@ -1621,6 +1634,7 @@ fn plan_block_impl(
         unit_refs: unit_refs_cols,
         has_explicit_collate,
         sql: Statements::default(),
+        constant_keys: Vec::new(),
         branches: None,
         branch: None,
     };

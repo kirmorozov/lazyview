@@ -342,6 +342,8 @@ pub struct UnionBranches {
 pub struct ViewPlan {
     /// The server family the statements of this plan are for: the definition's.
     pub family: crate::dialect::Family,
+    /// Source alias-case rules used when rewriting plan expressions.
+    pub names: crate::dialect::NameCase,
     pub schema: String,
     pub name: String,
     pub hash: String,
@@ -406,6 +408,10 @@ pub struct ViewPlan {
     pub has_explicit_collate: bool,
     /// The finished statements of the refreshes.
     pub sql: Statements,
+    /// Per-lineage-alias, per-key forward lookups for a refused equality hop. This is derived
+    /// planning metadata, not another read; it is deliberately absent from the debug shape and
+    /// from `plan_swap`'s read comparison.
+    pub constant_keys: Vec<Option<Template>>,
     /// `Some` on the synthetic plan of a UNION ALL maintained as branch plans.
     pub branches: Option<UnionBranches>,
     /// The zero-based branch of a plan borrowed from [`Self::branches`]. Ordinary plans and the

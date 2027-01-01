@@ -791,23 +791,14 @@ pub(super) trait Reads {
     /// One statement on a source session, counted as a lookup query of whoever runs it (and beat
     /// by the loop, which owns the liveness gauge — see [`Reads for Engine`]).
     fn source(&mut self, sql: String, params: Vec<Value>) -> RowsFut<'_>;
-    /// One statement consumed row by row. The default keeps the existing buffered implementation
-    /// for readers that cannot keep hop answers; the engine overrides it with a real stream.
+    /// One statement consumed row by row, without collecting its result set. Every reader must
+    /// provide the stream; there is no buffered fallback that could retain a whole lookup answer.
     fn source_rows<'a>(
         &'a mut self,
         sql: String,
         params: Vec<Value>,
         on_row: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
-    ) -> SourceRowsFut<'a> {
-        let rows = self.source(sql, params);
-        Box::pin(async move {
-            let rows = rows.await?;
-            for row in rows {
-                on_row(row);
-            }
-            Ok(())
-        })
-    }
+    ) -> SourceRowsFut<'a>;
     /// The binlog position every change the lookups above could see is in the binlog before.
     fn snapshot(&mut self) -> PosFut<'_>;
     /// The chunk bound of the lookup statements (`Config::query_chunk`).
@@ -856,6 +847,10 @@ impl Reads for Engine {
         })
     }
 
+    /// Cost (guard R3): one source statement per call, with rows streamed to `on_row` and no
+    /// result Vec. The callback does its per-row work; the lookup caller bounds its input chunk
+    /// and retains only its own bounded state plus distinct units. The read endpoint's existing
+    /// cancel bound covers the whole stream.
     fn source_rows<'a>(
         &'a mut self,
         sql: String,
@@ -1147,9 +1142,126 @@ pub(super) async fn name_lookups<R: Reads + ?Sized>(
     Ok(())
 }
 
+/// Independent key branches are capped so a wide plan cannot turn one flush into an unbounded
+/// statement. The parameter budget below is the tighter bound for wide keys.
+const MAX_CONSTANT_KEY_BRANCHES: usize = 128;
+/// A hard rendered-statement bound for the per-key union form. The branch estimate below also
+/// keeps wide key expressions from turning this into an unbounded statement.
+const MAX_CONSTANT_SQL_BYTES: usize = 256 * 1024;
+
+/// Conservative rendered size of one key branch, including every repeated key filter.
+///
+/// Cost (guard R3): one call per candidate chunk does O(E+T) work, where E is the number of
+/// lineage key expressions and T the number of template pieces (two linear template passes).
+/// It allocates no string or Vec and issues no query. E and T are fixed by the plan; the
+/// saturating result is used only for the MAX_CONSTANT_SQL_BYTES check, not retained as a
+/// collection.
+fn constant_branch_len(template: &crate::dialect::text::Template, exprs: &[String]) -> usize {
+    let filters = exprs
+        .iter()
+        .fold(0usize, |n, e| n.saturating_add(e.len().saturating_add(32)));
+    template
+        .key_only_len()
+        .saturating_add(filters.saturating_mul(template.key_count()))
+}
+
+/// One single-key view of a bounded chunk. The iterator keeps only the source chunk and its
+/// position; each next value owns one key, never a Vec of all single-key chunks.
+///
+/// Cost (guard R3): construction is O(1) and allocation-free. Each `next` is O(1) plus one
+/// one-element Vec and, for an owned key, one key clone; at most one single-key chunk is alive.
+/// It issues no query and never calls `whole_keys`, so no whole-chunk key Vec is made.
+struct SingleKeyChunks<'a> {
+    chunk: &'a UnitChunk,
+    next: usize,
+}
+
+impl Iterator for SingleKeyChunks<'_> {
+    type Item = UnitChunk;
+
+    fn next(&mut self) -> Option<UnitChunk> {
+        let i = self.next;
+        self.next += 1;
+        match self.chunk {
+            UnitChunk::Ints(v) => v.get(i).map(|i| UnitChunk::Ints(vec![*i])),
+            UnitChunk::Keys(v) => v.get(i).cloned().map(|k| UnitChunk::Keys(vec![k])),
+            UnitChunk::SharedKeys(v) => v.get(i).cloned().map(|k| UnitChunk::SharedKeys(vec![k])),
+            UnitChunk::Partial(..) | UnitChunk::Branch(..) => None,
+        }
+    }
+}
+
+/// Split one bounded key chunk into single-key chunks lazily. Integer chunks keep their literal
+/// fast path; other whole-key chunks are visited one key at a time.
+///
+/// Cost (guard R3): construction is O(1), borrows the chunk and allocates nothing. The iterator
+/// owns only its position; each item is one key in a one-element Vec, with no whole-chunk Vec and
+/// no query. Partial and branch chunks are refused without allocating.
+fn single_key_chunks(chunk: &UnitChunk) -> Option<SingleKeyChunks<'_>> {
+    match chunk {
+        UnitChunk::Partial(..) | UnitChunk::Branch(..) => None,
+        _ => Some(SingleKeyChunks { chunk, next: 0 }),
+    }
+}
+
+/// One statement containing independent per-key branches. The special templates are MySQL-only;
+/// `?` parameters therefore remain in branch order when the branches are concatenated.
+///
+/// Cost (guard R3): for C <= per keys, each key renders one branch in O(T+E) work; concatenation
+/// is linear in the emitted SQL. Each branch allocates its filter String, parameter Vec and the
+/// template's output String/params, plus O(E) expression strings inside `filter_in`; only one
+/// branch and one single-key chunk are alive, never a Vec of all branches. The accumulated SQL
+/// String and params Vec are bounded by MAX_CONSTANT_SQL_BYTES and MAX_FILTER_PARAMS. `per` is
+/// capped by LAZYVIEW_QUERY_CHUNK, 128 branches, the parameter estimate and the SQL estimate; the
+/// actual SQL is checked before every append. This function issues no query; its caller issues
+/// exactly one source statement for the returned SQL, or falls back if it is too large.
+fn constant_lookup_sql(
+    template: &crate::dialect::text::Template,
+    chunk: &UnitChunk,
+    exprs: &[String],
+) -> Option<(String, Vec<Value>)> {
+    let chunks = single_key_chunks(chunk)?;
+    if chunk.is_empty() {
+        return None;
+    }
+    let mut sql = String::new();
+    let mut params = Vec::new();
+    for (i, chunk) in chunks.enumerate() {
+        let (branch, values) = template.fill_keyed(|next| {
+            chunk
+                .filter_in(crate::dialect::Family::Mysql, exprs, &[], next)
+                .unwrap_or_else(|_| unreachable!("the MySQL family spells every key filter"))
+        });
+        let separator = if i > 0 { " UNION DISTINCT " } else { "" };
+        if sql
+            .len()
+            .saturating_add(separator.len())
+            .saturating_add(branch.len())
+            > MAX_CONSTANT_SQL_BYTES
+        {
+            return None;
+        }
+        sql.push_str(separator);
+        sql.push_str(&branch);
+        params.extend(values);
+    }
+    Some((sql, params))
+}
+
 /// Lineage lookup of alias `alias` on any [`Reads`]: the materialized rows that hold the old keys
 /// and, with `current`, the current source rows that hold them. Without `current`, the hop answers
 /// have already supplied the current units (see [`Engine::lineage_lookup`]).
+///
+/// Cost (guard R3): cloning the input KeySet into `set` is O(K) work and one owned copy of K
+/// keys, where K is this flush's changed-key collection. `into_chunks(per)` then materializes one
+/// chunk of at most `per` keys at a time. Each chunk costs one indexed materialized lookup and at
+/// most one source statement (the bounded UNION or its ordinary fallback), never a whole-view
+/// read. SQL and parameters have the bounds of `constant_lookup_sql`; each statement has at most
+/// `per` keys (LAZYVIEW_QUERY_CHUNK and the parameter/SQL caps). Source rows are consumed one at
+/// a time directly into `units`, with no Vec<Row> result and no whole-answer batch. Retained state
+/// is the K-key `set`, one bounded chunk and SQL/params, plus the caller's UnitSet of distinct
+/// unit keys, as with the existing keyed lookups. Per-key work is linear in the input and emitted
+/// statements; no result-set-sized collection is added.
 #[allow(clippy::too_many_arguments)] // lineage_lookup: the operation's explicit inputs are its call-site contract; grouping them would hide that flow.
 pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     r: &mut R,
@@ -1168,10 +1280,28 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
     for key in keys {
         set.insert(key.clone());
     }
-    let per = r
-        .query_chunk()
-        .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
-        .max(1);
+    let constant = plan
+        .constant_keys
+        .get(alias)
+        .and_then(|t| t.as_ref())
+        .filter(|t| {
+            t.key_count().saturating_mul(k.cols.len().max(1)) <= MAX_FILTER_PARAMS
+                && constant_branch_len(t, &k.exprs) <= MAX_CONSTANT_SQL_BYTES
+        });
+    let per = if let Some(template) = constant {
+        let places = template.key_count().max(1);
+        let width = k.cols.len().max(1);
+        let branch_len = constant_branch_len(template, &k.exprs).max(1);
+        r.query_chunk()
+            .min(MAX_CONSTANT_KEY_BRANCHES)
+            .min((MAX_FILTER_PARAMS / places.saturating_mul(width)).max(1))
+            .min((MAX_CONSTANT_SQL_BYTES / branch_len).max(1))
+            .max(1)
+    } else {
+        r.query_chunk()
+            .min(MAX_FILTER_PARAMS / k.cols.len().max(1))
+            .max(1)
+    };
     // One chunk alive at a time: each is built when the previous one has been read.
     for chunk in set.into_chunks(per) {
         // Old rows: the materialized rows that contain them.
@@ -1189,10 +1319,18 @@ pub(super) async fn lineage_lookup<R: Reads + ?Sized>(
         .await?;
         drop(sink);
         if current {
-            // New rows: the current rows that contain them.
-            let (f, p) = chunk.filter(&k.exprs);
-            let rows = r.source(plan.key_lookup_sql(&f), p).await?;
-            units_add_source_rows(units, rows);
+            // New rows: the current rows that contain them. A refused equality hop uses one
+            // key per statement, with each changed-row value made constant for the optimizer.
+            let special =
+                constant.and_then(|template| constant_lookup_sql(template, &chunk, &k.exprs));
+            let (sql, p) = if let Some((sql, p)) = special {
+                (sql, p)
+            } else {
+                let (f, p) = chunk.filter(&k.exprs);
+                (plan.key_lookup_sql(&f), p)
+            };
+            let mut add = |row| units_add_source_row(units, row);
+            r.source_rows(sql, p, &mut add).await?;
         }
     }
     Ok(())
@@ -1301,12 +1439,19 @@ pub(super) async fn lookup<R: Reads + ?Sized>(
     Ok(())
 }
 
-/// The units of the rows a source read answered (the statements here select the unit columns of
-/// rows that exist), so an answered row is a unit.
+/// The units of the rows a source read answered: each row is its values in statement order, so an
+/// answered row is a unit.
+/// Cost (guard R3): one row is converted in O(C) work into one owned Key of C values and inserted
+/// into `units`; no row Vec or statement result is retained here. The caller streams rows, so only
+/// the distinct units in `units` and the current row/key remain alive.
+fn units_add_source_row(units: &mut UnitSet, row: Vec<Value>) {
+    let key: Key = row.into_iter().map(Datum::from_value).collect();
+    units.insert(key);
+}
+
 pub(super) fn units_add_source_rows(units: &mut UnitSet, rows: Vec<Vec<Value>>) {
-    for r in rows {
-        let key: Key = r.into_iter().map(Datum::from_value).collect();
-        units.insert(key);
+    for row in rows {
+        units_add_source_row(units, row);
     }
 }
 
@@ -1635,6 +1780,59 @@ pub(super) mod tests {
         }
     }
 
+    /// A source reader that records the statements instead of executing them.
+    struct RecordingReads {
+        per: usize,
+        sql: Vec<String>,
+        params: Vec<Vec<Value>>,
+    }
+
+    impl RecordingReads {
+        fn new(per: usize) -> Self {
+            Self {
+                per,
+                sql: vec![],
+                params: vec![],
+            }
+        }
+    }
+
+    impl Reads for RecordingReads {
+        fn mv_read<'a>(
+            &'a mut self,
+            _: &'a Layout,
+            _: &'a [String],
+            _: &'a str,
+            _: target::MvFilter<'a>,
+            _: &'a mut target::MaterializedSink<'a>,
+        ) -> MvFut<'a> {
+            Box::pin(async { Ok(0) })
+        }
+
+        fn source(&mut self, _: String, _: Vec<Value>) -> RowsFut<'_> {
+            panic!("lineage lookups must not collect a source result")
+        }
+
+        fn source_rows<'a>(
+            &'a mut self,
+            sql: String,
+            params: Vec<Value>,
+            _: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
+        ) -> SourceRowsFut<'a> {
+            self.sql.push(sql);
+            self.params.push(params);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn snapshot(&mut self) -> PosFut<'_> {
+            unreachable!("the regression only asks for source lookups")
+        }
+
+        fn query_chunk(&self) -> usize {
+            self.per
+        }
+    }
+
     /// A [`Reads`] that answers every statement with nothing and counts, at each materialized
     /// read, the keys read and the unit chunks alive: built so far ([`accumulate::chunk_work`])
     /// and not read yet (a lookup drops each chunk once it has read it); and, over the whole
@@ -1693,6 +1891,15 @@ pub(super) mod tests {
             Box::pin(async { Ok(Vec::new()) })
         }
 
+        fn source_rows<'a>(
+            &'a mut self,
+            _: String,
+            _: Vec<Value>,
+            _: &'a mut (dyn FnMut(Vec<Value>) + Send + 'a),
+        ) -> SourceRowsFut<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
         fn snapshot(&mut self) -> PosFut<'_> {
             unreachable!("a chunked lookup asks for no position")
         }
@@ -1700,6 +1907,58 @@ pub(super) mod tests {
         fn query_chunk(&self) -> usize {
             self.per
         }
+    }
+
+    /// A refused equality hop must not turn each changed key into a full source scan. The
+    /// statement is split into independent key branches; the base planner has no special template
+    /// and emits the ordinary key lookup instead, so this is also the red-before regression.
+    #[tokio::test]
+    async fn refused_lineage_lookup_uses_independent_key_branches() {
+        let p = crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id, k.name, l.parent_id FROM items i \
+             LEFT JOIN kinds k ON k.id = i.kind_id \
+             LEFT JOIN item_links l ON l.parent_id = k.id",
+        );
+        // `item_links` is the third occurrence and has a composite row key. Its only path to the
+        // item id is not an equality path, so this is the lineage lookup that needs the special
+        // per-key form.
+        assert!(p.lineage_of(2).is_some(), "fixture: {:?}", p.lineage);
+        assert_eq!(p.lineage_of(2).unwrap().cols.len(), 2);
+        let keys: KeySet = [
+            Key::from([Datum::Int(10), Datum::Int(20)]),
+            Key::from([Datum::Int(30), Datum::Int(40)]),
+        ]
+        .into_iter()
+        .collect();
+        let mut r = RecordingReads::new(8);
+        let mut units = UnitSet::default();
+        lineage_lookup(
+            &mut r,
+            &p,
+            &crate::engine::slots::tests::layout(),
+            2,
+            &keys,
+            (&[], "t"),
+            true,
+            &mut units,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.sql.len(), 1, "statements: {:?}", r.sql);
+        assert_eq!(r.params.len(), 1);
+        // Two key places in each of two branches, two columns per place.
+        assert_eq!(r.params[0].len(), 8, "parameters: {:?}", r.params[0]);
+        assert_eq!(r.sql[0].matches('?').count(), 8);
+        assert!(
+            r.sql[0].contains(" UNION DISTINCT "),
+            "the lookup was not split into independent key branches: {}",
+            r.sql[0]
+        );
+        assert!(
+            r.sql[0].matches("`item_links`").count() >= 2,
+            "the key filter must be repeated inside each branch: {}",
+            r.sql[0]
+        );
     }
 
     /// Bounded memory (guard R3): both chunked lookups — [`lineage_lookup`] over tuple keys and

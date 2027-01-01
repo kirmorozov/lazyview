@@ -664,6 +664,311 @@ fn reg_and_as_the_column_of_an_in_subquery() {
     );
 }
 
+/// A refused self-join hop keeps its exact oracle rows while its forward lineage lookup is
+/// split by key. The second view has a composite source key and a nullable path, so the same
+/// path covers key updates, deletes, reinsertion and NULL transitions.
+#[test]
+fn reg_refused_lineage_self_join_oracle() {
+    scenario("reg_refused_lineage_self_join", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "r_entity_ancestry",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers c JOIN customers a ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_permuted",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers a JOIN customers c ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_swapped",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers c JOIN customers a \
+                 ON c.id = a.id OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_comma",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers c, customers a \
+                 WHERE c.id = a.id OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_cte",
+                Kind::Incremental,
+                "WITH w AS (SELECT c.id AS child_id, a.id AS ancestor_id, \
+                 IF(a.id = c.id, 1, 0) AS is_self FROM customers c JOIN customers a \
+                 ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')) \
+                 SELECT child_id, ancestor_id, is_self FROM w",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_derived",
+                Kind::Incremental,
+                "SELECT d.child_id, d.ancestor_id, d.is_self FROM (SELECT c.id AS child_id, \
+                 a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self FROM customers c \
+                 JOIN customers a ON a.id = c.id OR c.note LIKE CONCAT(a.note, '/%')) d",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_in",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id, IF(a.id = c.id, 1, 0) AS is_self \
+                 FROM customers c JOIN customers a \
+                 ON c.id IN (a.id) OR c.note LIKE CONCAT(a.note, '/%')",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN customers a ON a.id = c.id OR c.name = a.name \
+                 JOIN orders o ON o.customer_id = c.id \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_permuted",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN orders o ON o.customer_id = c.id \
+                 JOIN customers a ON a.id = c.id OR c.name = a.name \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_comma",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c, customers a, orders o \
+                 WHERE (a.id = c.id OR c.name = a.name) \
+                 AND o.customer_id IN (c.id) \
+                 AND EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_cte",
+                Kind::Incremental,
+                "WITH w AS (SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN customers a ON a.id = c.id OR c.name = a.name \
+                 JOIN orders o ON o.customer_id = c.id \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)) \
+                 SELECT w.child_id, w.ancestor_id FROM w",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_derived",
+                Kind::Incremental,
+                "SELECT d.child_id, d.ancestor_id FROM (SELECT c.id AS child_id, a.id AS ancestor_id \
+                 FROM customers c JOIN customers a ON a.id = c.id OR c.name = a.name \
+                 JOIN orders o ON o.customer_id = c.id \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)) d",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_in",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN customers a ON a.id IN (c.id) OR c.name IN (a.name) \
+                 JOIN orders o ON o.customer_id IN (c.id) \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE l.child_id = c.id)",
+            ),
+            ViewSpec::new(
+                "r_entity_ancestry_fallback_swapped",
+                Kind::Incremental,
+                "SELECT c.id AS child_id, a.id AS ancestor_id FROM customers c \
+                 JOIN customers a ON c.id = a.id OR a.name = c.name \
+                 JOIN orders o ON c.id = o.customer_id \
+                 WHERE EXISTS (SELECT 1 FROM item_links l WHERE c.id = l.child_id)",
+            ),
+            ViewSpec::new(
+                "r_link_ancestry",
+                Kind::Incremental,
+                "SELECT c.child_id, c.parent_id, a.child_id AS ancestor_child, \
+                 a.parent_id AS ancestor_parent FROM item_links c JOIN item_links a \
+                 ON (a.child_id = c.child_id AND a.parent_id = c.parent_id) \
+                 OR c.path LIKE CONCAT(a.path, '/%')",
+            ),
+        ];
+        let ddl = [
+            "UPDATE customers SET note = '1' WHERE id = 1",
+            "UPDATE customers SET note = '1/1' WHERE id = 2",
+            "UPDATE customers SET note = '1/1/1' WHERE id = 3",
+            "CREATE TABLE item_links (child_id INT NOT NULL, parent_id INT NOT NULL, \
+             path VARCHAR(64) NULL, PRIMARY KEY (child_id, parent_id))",
+            "INSERT INTO item_links VALUES (1, 1, '1'), (1, 2, '1/1'), \
+             (2, 1, '1/1/1'), (2, 2, NULL)",
+        ];
+        let (db, mut eng) = setup(&ctx, "reg_refused_lineage", &ddl, &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        let mut sc = db.conn().await?;
+
+        // Check the route, not just the final rows: this test must exercise the new lookup.
+        for s in &specs {
+            let mut catalog = lazyview::catalog::Catalog::default();
+            let mut tables = std::collections::HashMap::new();
+            for name in ["customers", "orders", "item_links"] {
+                let t = catalog
+                    .get(&mut c, &db.name, name, ctx.server().is_mariadb())
+                    .await?
+                    .with_context(|| format!("table {name}"))?;
+                tables.insert((db.name.clone(), name.to_string()), t);
+            }
+            let p = lazyview::analyze::plan(
+                &lazyview::analyze::parse_definition(&s.definition).unwrap(),
+                &db.name,
+                &tables,
+            )
+            .unwrap();
+            let ap = lazyview::access::AccessPlan::of(&p);
+            let table = if s.name.starts_with("r_entity_") {
+                "customers"
+            } else {
+                "item_links"
+            };
+            let occurrence = ap
+                .occurrences
+                .iter()
+                .find(|o| {
+                    o.table.1 == table && matches!(&o.path, lazyview::access::Path::Lineage { .. })
+                })
+                .with_context(|| format!("{}: no lineage occurrence", s.name))?;
+            assert!(
+                matches!(&occurrence.path, lazyview::access::Path::Lineage { .. }),
+                "{}: {:?}",
+                s.name,
+                occurrence.path
+            );
+            let alias = p
+                .aliases
+                .iter()
+                .position(|a| a.name == occurrence.alias)
+                .unwrap();
+            if s.name.contains("_fallback") {
+                assert!(
+                    p.constant_keys[alias].is_none(),
+                    "{}: unexpected per-key template",
+                    s.name
+                );
+                assert!(
+                    matches!(occurrence.path, lazyview::access::Path::Lineage { .. }),
+                    "{}: expected lineage, got {:?}",
+                    s.name,
+                    occurrence.path
+                );
+            } else {
+                assert!(
+                    p.constant_keys[alias].is_some(),
+                    "{}: no per-key template",
+                    s.name
+                );
+            }
+        }
+        verify(&ctx, &mut eng, &db, &specs, "initial self joins").await?;
+        let baseline: Vec<(i64, i64, i64)> = typed_rows(
+            &mut c,
+            "SELECT child_id, ancestor_id, is_self FROM r_entity_ancestry \
+             ORDER BY child_id, ancestor_id, is_self",
+        )
+        .await?;
+        let fallback_baseline: Vec<(i64, i64)> = typed_rows(
+            &mut c,
+            "SELECT child_id, ancestor_id FROM r_entity_ancestry_fallback \
+             ORDER BY child_id, ancestor_id",
+        )
+        .await?;
+        for name in [
+            "r_entity_ancestry_permuted",
+            "r_entity_ancestry_swapped",
+            "r_entity_ancestry_comma",
+            "r_entity_ancestry_cte",
+            "r_entity_ancestry_derived",
+            "r_entity_ancestry_in",
+        ] {
+            let got: Vec<(i64, i64, i64)> = typed_rows(
+                &mut c,
+                &format!(
+                    "SELECT child_id, ancestor_id, is_self FROM {name} \
+                     ORDER BY child_id, ancestor_id, is_self"
+                ),
+            )
+            .await?;
+            ensure!(
+                got == baseline,
+                "{name} returned different rows: {got:?} != {baseline:?}"
+            );
+        }
+        for name in [
+            "r_entity_ancestry_fallback_permuted",
+            "r_entity_ancestry_fallback_comma",
+            "r_entity_ancestry_fallback_cte",
+            "r_entity_ancestry_fallback_derived",
+            "r_entity_ancestry_fallback_in",
+            "r_entity_ancestry_fallback_swapped",
+        ] {
+            let got: Vec<(i64, i64)> = typed_rows(
+                &mut c,
+                &format!(
+                    "SELECT child_id, ancestor_id FROM {name} \
+                     ORDER BY child_id, ancestor_id"
+                ),
+            )
+            .await?;
+            ensure!(
+                got == fallback_baseline,
+                "{name} returned different fallback rows: {got:?} != {fallback_baseline:?}"
+            );
+        }
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        let before = eng.snapshot();
+        let steps: &[(&str, &[&str])] = &[
+            (
+                "NULL path removes the descendant match",
+                &["UPDATE customers SET note = NULL WHERE id = 2"],
+            ),
+            (
+                "restored path restores the descendant match",
+                &["UPDATE customers SET note = '1/1' WHERE id = 2"],
+            ),
+            (
+                "single-column key update",
+                &["UPDATE customers SET id = 10 WHERE id = 1"],
+            ),
+            (
+                "single-column key delete",
+                &["DELETE FROM customers WHERE id = 10"],
+            ),
+            (
+                "single-column key reinsertion",
+                &["INSERT INTO customers VALUES (1, 'ann', '1')"],
+            ),
+            (
+                "composite row NULL path",
+                &["UPDATE item_links SET path = NULL WHERE child_id = 1 AND parent_id = 2"],
+            ),
+            (
+                "composite key update",
+                &["UPDATE item_links SET parent_id = 3 WHERE child_id = 1 AND parent_id = 1"],
+            ),
+            (
+                "composite key delete",
+                &["DELETE FROM item_links WHERE child_id = 2 AND parent_id = 1"],
+            ),
+            (
+                "composite key reinsertion",
+                &["INSERT INTO item_links VALUES (2, 1, '1/1/1')"],
+            ),
+        ];
+        for (what, statements) in steps {
+            exec_all(&mut c, statements).await?;
+            verify(&ctx, &mut eng, &db, &specs, what).await?;
+        }
+        eng.wait_caught_up(&mut sc, t_catchup()).await?;
+        let d = eng.snapshot().since(&before);
+        ensure!(
+            d.full_rebuilds == 0,
+            "self-join lineage caused a whole-view rebuild: {}",
+            fmt_snapshot(&d)
+        );
+        eng.stop().await
+    });
+}
+
 /// Updating a column no view reads, on the parent of a cascading FK, must cost nothing (it
 /// cannot cascade); it caused two full rebuilds of the child views.
 #[test]

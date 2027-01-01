@@ -15,7 +15,7 @@ use super::names::{finish_view_names, ident_name};
 use super::normalize::{
     fill_placeholders, marker_args, marker_name, not_in_as_not_exists, query_of, semi_renamed,
 };
-use crate::analyze::follow::Statements;
+use crate::analyze::follow::{self, Statements};
 use crate::analyze::{self, AliasPlan, Mode, ParsedDef, SemiJoin, ViewPlan};
 use crate::catalog::{TableInfo, TableRef};
 
@@ -113,6 +113,12 @@ pub(crate) fn plan_block(
     if let Err(why) = attach_semis(&mut plan, b, tables) {
         return Ok(Err(why));
     }
+    // The normalized plan still has semi-join markers until `attach_semis` finishes. Build the
+    // derived per-key templates only now, after aliases and the WHERE clause are final.
+    plan.constant_keys = match follow::constant_key_templates(&plan) {
+        Ok(templates) => templates,
+        Err(e) => return Ok(Err(Refused::Reason(e.to_string()))),
+    };
     Ok(Ok(plan))
 }
 
