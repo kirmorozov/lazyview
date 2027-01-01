@@ -189,10 +189,7 @@ fn refused_lineage_fallback_is_formulation_neutral() {
             Path::Lineage { reason, .. } => reason.clone(),
             other => panic!("{def}: {other:?}"),
         };
-        assert!(
-            reason.contains("semi-join predicates"),
-            "{def}: {reason}"
-        );
+        assert!(reason.contains("semi-join predicates"), "{def}: {reason}");
         assert!(
             p.key_lookup_sql("1").contains("items"),
             "no fallback SQL for {def}"
