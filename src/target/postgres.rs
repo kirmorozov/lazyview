@@ -7239,10 +7239,7 @@ mod unit_pages_live {
             let db = Db::new(server, "unit_pages_json").await.unwrap();
             let result: Result<()> = async {
                 db.client
-                    .batch_execute(&format!(
-                        "SET search_path TO {}",
-                        quote_ident(&db.schema)
-                    ))
+                    .batch_execute(&format!("SET search_path TO {}", quote_ident(&db.schema)))
                     .await?;
                 db.exec(&[
                     "CREATE TABLE json_items (doc jsonb)",
