@@ -1501,6 +1501,93 @@ fn targets_pg_global_aggregate() {
     });
 }
 
+/// The shared drop guard also covers a PostgreSQL target: a foreign table restored under the
+/// removed view's name keeps its rows, while the metadata row is still cleaned up.
+#[test]
+fn targets_pg_removed_definition_preserves_foreign_table() {
+    let Some(pgs) = pg::servers_or_skip("targets_pg_removed_definition_preserves_foreign_table")
+    else {
+        return;
+    };
+    scenario("tg_pgdrop", move |ctx| {
+        let pgs1 = pgs.clone();
+        async move {
+            let src = ctx.new_db("tg_pgdrop_src").await?;
+            let pgdb = pg::new_pg_db(&pgs1[0], "tg_pgdrop").await?;
+            let mut c = src.conn().await?;
+            exec_all(
+                &mut c,
+                &[
+                    "CREATE TABLE guard_source (id INT PRIMARY KEY, value INT NOT NULL)",
+                    "INSERT INTO guard_source VALUES (1, 10), (2, 20)",
+                ],
+            )
+            .await?;
+            ensure_lazyview_table(&mut c).await?;
+            let id = add_definition(
+                &mut c,
+                "CREATE VIEW guard_pg AS SELECT id, value FROM guard_source",
+                Some("pg"),
+            )
+            .await?;
+            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let mut eng = ctx.start_engine(&src, &ov_refs(&env))?;
+            wait_ready(&mut c, &mut eng, &["guard_pg"], t_ready()).await?;
+
+            let client = pgdb.client().await?;
+            let schema = pg::qid(&pgdb.schema);
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE {schema}.guard_foreign (id integer PRIMARY KEY, value integer NOT NULL);\
+                     INSERT INTO {schema}.guard_foreign VALUES (91, 910), (92, 920)"
+                ))
+                .await?;
+            client
+                .batch_execute(&format!(
+                    "BEGIN;\
+                     ALTER TABLE {schema}.guard_pg RENAME TO guard_pg_old;\
+                     ALTER TABLE {schema}.guard_foreign RENAME TO guard_pg;\
+                     COMMIT;"
+                ))
+                .await?;
+            drop(client);
+            exec(&mut c, &format!("DELETE FROM _lazyview WHERE id = {id}")).await?;
+            wait_until(
+                "the PostgreSQL definition removal finishes",
+                t_ready(),
+                || {
+                    let dsn = src.dsn.clone();
+                    async move {
+                        let mut c = connect(&dsn).await?;
+                        let left: Option<i64> = typed_first(
+                            &mut c,
+                            "SELECT COUNT(*) FROM _lazyview_state WHERE name = 'guard_pg'",
+                        )
+                        .await?;
+                        c.disconnect().await.ok();
+                        Ok::<bool, anyhow::Error>(left == Some(0))
+                    }
+                },
+            )
+            .await?;
+            ensure!(
+                exists_on_pg(&pgdb, "guard_pg").await?,
+                "the PostgreSQL removal dropped the foreign table"
+            );
+            let client = pgdb.client().await?;
+            let rows = pg::fetch(&client, &pgdb.schema, "guard_pg").await?;
+            ensure!(
+                rows.rows.len() == 2,
+                "the PostgreSQL removal changed the foreign rows: {:?}",
+                rows.rows
+            );
+            drop(client);
+            eng.stop().await?;
+            pg::drop_dbs(std::slice::from_ref(&pgdb)).await
+        }
+    });
+}
+
 /// The transactional swap under a reader: while a reader holds the MV table open, a definition
 /// edit forces a whole-view rebuild and its swap — which must either complete or fail with a
 /// lock_timeout and retry, never leaving `links__lv_new` behind ([`wait_exists`]'s rule).

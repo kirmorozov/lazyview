@@ -217,7 +217,7 @@ impl Engine {
         n.task.abort();
         for t in &n.targets {
             if !n.swapped.contains(t) {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, self.slots[i].def_id).await;
             }
         }
         // Do not merge n.dirty here and do not set rebuild/all on the live version. The view is
@@ -461,7 +461,7 @@ impl Engine {
         }
         for t in &n.targets {
             if !n.swapped.contains(t) {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, self.slots[i].def_id).await;
             }
         }
         let def_id = self.slots[i].def_id;
