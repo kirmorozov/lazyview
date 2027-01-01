@@ -7416,6 +7416,33 @@ mod tests {
             Some(crate::engine::sweep::WholeReason::Window),
             "the engine's whole-read reason must see the inline HAVING window"
         );
+        let pg_without = ev_plan_pg(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev",
+        );
+        assert!(pg_without.named_windows());
+        assert!(
+            streamable(&pg_without, &lay(&pg_without)).is_ok(),
+            "a PostgreSQL inline window without HAVING keeps the grouped-window route"
+        );
+        let pg_with = ev_plan_pg(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev HAVING rn > 2",
+        );
+        assert!(pg_with.named_windows());
+        let refused_pg = streamable(&pg_with, &lay(&pg_with));
+        assert!(
+            refused_pg.is_err(),
+            "a PostgreSQL inline OVER with HAVING must not be swept: {:?}",
+            refused_pg
+        );
+        assert!(
+            refused_pg.unwrap_err().to_string().contains("HAVING"),
+            "the PostgreSQL inline window must be refused by the HAVING guard"
+        );
+        assert_eq!(
+            crate::engine::sweep::whole_read_reason(&pg_with, &lay(&pg_with)),
+            Some(crate::engine::sweep::WholeReason::Window),
+            "the PostgreSQL whole-read reason must see the inline HAVING window"
+        );
         let disjoint = ev_plan(
             "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn_id FROM ev",
         );
