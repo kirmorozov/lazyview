@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::access::{AccessPlan, Path, Route, Via};
 use crate::analyze::{CascadeRoute, ConstFilter, ViewPlan};
 use crate::cascade;
-use crate::catalog::{FkAction, TableInfo, TableRef};
+use crate::catalog::{Column, FkAction, TableInfo, TableRef};
 use crate::datum::{Datum, Key as Tuple, RowImage};
 use crate::intset;
 
@@ -158,6 +158,11 @@ pub struct Source {
 }
 
 impl Source {
+    /// Whether an occurrence, cascade or map of the table was compiled for another column count.
+    pub fn skips(&self) -> bool {
+        !(self.skip.is_empty() && self.skip_cas.is_empty() && self.skip_maps.is_empty())
+    }
+
     /// The shape [`Consumer::source`] would have produced for `idx`'s table, with these mismatch
     /// lists. Test-only seam for the engine's per-row allocation pin
     /// (`Engine::cached_row_entry`'s pin in `src/engine/stream.rs`), which has to count the copy of
@@ -440,6 +445,23 @@ impl Consumer {
             skip_cas,
             skip_maps,
         })
+    }
+
+    /// The column lists of what `s` skips, as their plans were compiled: each skipped
+    /// occurrence's table, cascade's parent and map's child.
+    pub fn skipped_layouts<'a>(&'a self, s: &'a Source) -> impl Iterator<Item = &'a [Column]> {
+        let w = &self.watched[s.idx];
+        s.skip
+            .iter()
+            .map(|&i| w.occs[i].table.columns.as_slice())
+            .chain(s.skip_cas.iter().map(|&i| {
+                let c = &w.cascades[i];
+                c.plan.cascades[c.ci].parent.columns.as_slice()
+            }))
+            .chain(s.skip_maps.iter().map(|&i| {
+                let m = &w.maps[i];
+                m.plan.cascades[m.ci].child_table.columns.as_slice()
+            }))
     }
 
     /// The targets with an occurrence, cascade or map that `s` skips, ascending, once each.

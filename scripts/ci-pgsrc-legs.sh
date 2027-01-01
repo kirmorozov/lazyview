@@ -154,6 +154,7 @@ PGSRC_LEGS_PINNED=(
   ddl-check
   engine-build
   engine-reads
+  engine-repair
   engine-stream
   export-snapshot
   failover-engine-branch-stop

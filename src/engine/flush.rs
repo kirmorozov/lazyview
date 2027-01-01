@@ -212,24 +212,7 @@ impl Engine {
             None
         };
         self.otel_batch = otel_flush.as_ref().and_then(otel::Span::trace_parent);
-        // The minimal PostgreSQL flush fence (#57, E3b; lv-super's ruling of 2026-12-29): before
-        // this flush reads anything, the stream asks its server once whether every transaction it
-        // delivered is visible now, and the existing verdict mapping (`pgsrc::fence::flush_step`,
-        // #1071) says what the flush does — `Engine::fence` answers that one step for the whole
-        // flush. A MySQL stream pays the one match below and nothing else. Cost: one snapshot
-        // statement per flush when the stream delivered a transaction no snapshot has proven yet,
-        // none otherwise; never per event (`PgReader::flush_step`).
-        #[cfg(feature = "service")]
-        if let Reader::Postgres(r) = reader {
-            let (step, outcome) = r.flush_step().await;
-            if let Some(why) = outcome.reason() {
-                debug!(
-                    ?step,
-                    "the PostgreSQL visibility fence could not answer: {why}"
-                );
-            }
-            self.pg_fence = Some(step);
-        }
+        self.pg_ask_fence(reader).await;
         let r = {
             let mut flush = on_heap(|| self.flush());
             loop {
@@ -279,8 +262,6 @@ impl Engine {
                 }
             }
         };
-        // The answer was this flush's; the next one asks again.
-        self.pg_fence = None;
         // A flush that outran its writes: while it ran the stream moved past what it applied by
         // more than the budget of the changes kept for targets that are behind — the targets
         // answered every write, yet demonstrably fall behind (a starved link; #215). Reported
@@ -347,8 +328,33 @@ impl Engine {
                 warn!("the catalog re-check at the flush boundary could not run: {e:#}");
             }
         }
+        // The answer was this flush's (its re-check included); the next one asks again.
+        self.pg_fence = None;
         reader.end_read_batch();
         r
+    }
+
+    /// The PostgreSQL flush fence (#57): before a flush reads anything, the stream asks its server
+    /// once whether every transaction it delivered is visible now, and `pgsrc::fence::flush_step`
+    /// says what the flush does; [`Engine::fence`] answers that one step until the flush (and its
+    /// catalog re-check) is over. Asked by the stream flush and by the final flush at shutdown.
+    ///
+    /// Cost: one snapshot statement when the stream delivered a transaction no snapshot has proven
+    /// yet, none otherwise; never per event. A MySQL stream pays one tag test.
+    pub(super) async fn pg_ask_fence(&mut self, reader: &mut Reader) {
+        #[cfg(feature = "service")]
+        if let Reader::Postgres(r) = reader {
+            let (step, outcome) = r.flush_step().await;
+            if let Some(why) = outcome.reason() {
+                debug!(
+                    ?step,
+                    "the PostgreSQL visibility fence could not answer: {why}"
+                );
+            }
+            self.pg_fence = Some(step);
+        }
+        #[cfg(not(feature = "service"))]
+        let _ = reader;
     }
 
     /// The PostgreSQL slot's half of a flush: once the fence has answered for what the stream
@@ -531,6 +537,11 @@ impl Engine {
         since: &Position,
     ) -> Result<()> {
         if self.caps.ddl_in_stream {
+            return Ok(());
+        }
+        // A swap in place reads the sources under this flush's fence answer: a flush that may not
+        // read leaves the re-check to the next one that may.
+        if self.pg_fence != Some(crate::pgsrc::fence::FlushStep::Read) {
             return Ok(());
         }
         for action in catalog_recheck_actions(&reader.ddl_recheck().await?) {

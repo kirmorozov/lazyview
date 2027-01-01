@@ -1186,12 +1186,27 @@ impl Engine {
             }
             let claim = match &admission {
                 StartAdmission::Resume(_) => stored.clone(),
-                StartAdmission::FirstBuild | StartAdmission::Rebuild => {
-                    let first = e.pg_export().await?;
-                    let claim = first.claim();
-                    e.pg_first_build = Some(Arc::new(first));
-                    Some(claim)
-                }
+                // A slot already there (one the operator made after a loss, or one a first start
+                // left before it saved) cannot export a snapshot: the stream starts at its own point
+                // once the gate has examined it, and every view is built at a later snapshot of its
+                // own with the stream replaying what follows by key.
+                StartAdmission::FirstBuild | StartAdmission::Rebuild => match e.pg_export().await {
+                    Ok(first) => {
+                        let claim = first.claim();
+                        e.pg_first_build = Some(Arc::new(first));
+                        Some(claim)
+                    }
+                    Err(err) if crate::pgsrc::stream::is_already_there(&err) => {
+                        info!(
+                            slot = %slot,
+                            "the slot is already there, so no snapshot can be exported with it: the \
+                             stream starts at the slot's own point and the views are built at a \
+                             later snapshot"
+                        );
+                        None
+                    }
+                    Err(err) => return Err(err),
+                },
                 // Nothing defined, nothing applied: E2's zero-view stream.
                 StartAdmission::FirstStream | StartAdmission::MissingCursor => None,
             };
@@ -1203,7 +1218,9 @@ impl Engine {
                     pg_identity = id;
                 }
                 Err(err) => match crate::pgsrc::stream::resume_stop(&err) {
-                    Some(stop) => pg_stop = Some((stop.line.clone(), stop.slot)),
+                    // Only a lost or gone slot makes the views stale; every other stop leaves
+                    // their state rows as they are.
+                    Some(stop) => pg_stop = Some((stop.line.clone(), stop.gone)),
                     None => return Err(err).context("cannot open the PostgreSQL source's slot"),
                 },
             }
@@ -1469,9 +1486,9 @@ impl Engine {
         // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
         // definition is a no-op). Read before the position, a commit in between was in neither and its
         // view was never built.
-        // A PostgreSQL source's definitions were read for its admission, above: definitions reach a
-        // PostgreSQL run by the definitions poll, never by the stream, so the one read misses nothing
-        // a second one would catch, and the builds it starts are the wave the snapshot was taken for.
+        // A PostgreSQL source's definitions were read for its admission, above: no stream carries the
+        // definitions table to a PostgreSQL run, so they are read at a start only, and the builds this
+        // read starts are the wave the snapshot was taken for.
         let defs = match pg_defs {
             Some(defs) => defs,
             None => {

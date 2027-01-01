@@ -1655,7 +1655,7 @@ fn position_at(at: u64) -> crate::source::Position {
 /// 42710 `duplicate_object` is what `CreateInitReplicationSlot` answers for a name this instance
 /// holds, and it is the server's own category rather than its wording. The words stay as the
 /// fallback for a cause the driver did not hand back as a database error.
-fn is_already_there(e: &anyhow::Error) -> bool {
+pub(crate) fn is_already_there(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<tokio_postgres::Error>()
             .and_then(|e| e.as_db_error())

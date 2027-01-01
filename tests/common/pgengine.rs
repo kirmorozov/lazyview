@@ -143,13 +143,13 @@ impl SrcDb {
     }
 
     /// The view's table on the `source` target (this schema) holds exactly the oracle's rows: both
-    /// read as text, by position, ordered by their first column (in its own type).
+    /// read as text, by position, compared as sorted lists (a duplicated or a lost row differs).
     pub async fn same_rows(&self, oracle: &str, view: &str, cols: &str) -> Result<()> {
         let cols: Vec<&str> = cols.split(", ").collect();
         let names: Vec<String> = (1..=cols.len()).map(|i| format!("c{i}")).collect();
-        let want = self
+        let mut want = self
             .text_rows(&format!(
-                "SELECT {} FROM ({oracle}) AS o({}) ORDER BY o.c1",
+                "SELECT {} FROM ({oracle}) AS o({})",
                 names
                     .iter()
                     .map(|c| format!("o.{c}::text"))
@@ -158,18 +158,19 @@ impl SrcDb {
                 names.join(", ")
             ))
             .await?;
-        let got = self
+        let mut got = self
             .text_rows(&format!(
-                "SELECT {} FROM {}.{} ORDER BY {}",
+                "SELECT {} FROM {}.{}",
                 cols.iter()
                     .map(|c| format!("({c})::text"))
                     .collect::<Vec<_>>()
                     .join(", "),
                 qid(&self.name),
-                qid(view),
-                cols[0]
+                qid(view)
             ))
             .await?;
+        want.sort();
+        got.sort();
         if want.is_empty() || got != want {
             bail!(
                 "[{}] {view} holds {got:?}, the source answers {want:?}",
@@ -527,4 +528,105 @@ pub fn lsn_of(cursor: &str) -> Result<u64> {
 pub fn count_in(path: &std::path::Path, needle: &str) -> Result<usize> {
     let log = std::fs::read_to_string(path)?;
     Ok(log.matches(needle).count())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Waits on the views
+// ---------------------------------------------------------------------------------------------
+
+/// The view's `/stats`, failing when the engine does not list it.
+pub fn stats(eng: &super::Engine, src: &SrcDb, view: &str) -> Result<super::ViewStats> {
+    eng.view_stats_in(&src.name, view)
+        .with_context(|| format!("view `{view}` is not listed in /stats"))
+}
+
+/// Waits (bounded) until the view's `/stats` satisfies `ok`, and answers them.
+pub async fn wait_stats(
+    eng: &mut super::Engine,
+    src: &SrcDb,
+    view: &str,
+    ok: impl Fn(&super::ViewStats) -> bool,
+) -> Result<super::ViewStats> {
+    let ok = &ok;
+    super::wait_until(&format!("{view}'s /stats"), BOUND, || {
+        let alive = eng.check_alive();
+        let st = eng.view_stats_in(&src.name, view);
+        async move {
+            alive?;
+            Ok(st.as_ref().is_some_and(ok))
+        }
+    })
+    .await?;
+    stats(eng, src, view)
+}
+
+/// Waits until every view of `views` holds its oracle's rows.
+pub async fn all_same(
+    eng: &mut super::Engine,
+    src: &SrcDb,
+    views: &[(&str, &str, &str, &str)],
+) -> Result<()> {
+    for (name, _, oracle, cols) in views {
+        wait_same(eng, src, oracle, name, cols).await?;
+    }
+    Ok(())
+}
+
+/// Waits (bounded, on the condition) until the view's table holds exactly the rows `oracle`
+/// answers on the source: both read as text, by position, compared as sorted lists (a multiset, so
+/// a duplicated or a lost row is a difference). The session reads in UTC, as the engine's do.
+pub async fn wait_same(
+    eng: &mut super::Engine,
+    src: &SrcDb,
+    oracle: &str,
+    view: &str,
+    cols: &str,
+) -> Result<()> {
+    let cols: Vec<&str> = cols.split(", ").collect();
+    let want_sql = format!(
+        "SELECT {} FROM ({oracle}) AS o({})",
+        (1..=cols.len())
+            .map(|i| format!("o.c{i}::text"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        (1..=cols.len())
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let got_sql = format!(
+        "SELECT {} FROM {}.{}",
+        cols.iter()
+            .map(|c| format!("({c})::text"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        qid(&src.name),
+        qid(view)
+    );
+    src.exec(&["SET TimeZone = 'UTC'"]).await?;
+    type Rows = Vec<Vec<Option<String>>>;
+    let last: std::sync::Mutex<(Rows, Rows)> = Default::default();
+    let r = super::wait_until(&format!("{view} to hold the source's rows"), BOUND, || {
+        let alive = eng.check_alive();
+        let (want_sql, got_sql, last) = (&want_sql, &got_sql, &last);
+        async move {
+            alive?;
+            let mut want = src.text_rows(want_sql).await?;
+            let mut got = src.text_rows(got_sql).await?;
+            want.sort();
+            got.sort();
+            let same = want == got;
+            *last.lock().expect("one leg's own lock") = (want, got);
+            Ok(same)
+        }
+    })
+    .await;
+    if let Err(e) = r {
+        let (want, got) = last.into_inner().expect("one leg's own lock");
+        bail!(
+            "[{}] {view} holds {got:?}, the source answers {want:?}: {e:#}",
+            src.flavor
+        );
+    }
+    Ok(())
 }

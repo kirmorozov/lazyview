@@ -566,6 +566,27 @@ impl<'c> BuildRead<'c> {
         plan: &ViewPlan,
         exported: &ExportedSnapshot,
     ) -> Result<Self> {
+        Self::open(client, layout, plan, Some(exported)).await
+    }
+
+    /// [`BuildRead::start`] for a build outside the first wave: the read's own `REPEATABLE READ`
+    /// snapshot, taken by its first statement. The caller starts such a build only where every
+    /// transaction the stream delivered so far is proven visible (the flush fence), so this snapshot
+    /// holds all of them and the stream replays what comes after by key.
+    pub async fn start_fresh(
+        client: &'c tokio_postgres::Client,
+        layout: &'c Layout,
+        plan: &ViewPlan,
+    ) -> Result<Self> {
+        Self::open(client, layout, plan, None).await
+    }
+
+    async fn open(
+        client: &'c tokio_postgres::Client,
+        layout: &'c Layout,
+        plan: &ViewPlan,
+        exported: Option<&ExportedSnapshot>,
+    ) -> Result<Self> {
         for guc in READ_GUCS {
             client
                 .batch_execute(guc)
@@ -576,12 +597,14 @@ impl<'c> BuildRead<'c> {
             .batch_execute(BEGIN_SQL)
             .await
             .context("the build read's snapshot transaction")?;
-        let set = set_snapshot_sql(&exported.snapshot)
-            .with_context(|| format!("the snapshot `{}` the export answered", exported.snapshot))?;
-        client
-            .batch_execute(&set)
-            .await
-            .with_context(|| format!("setting the exported snapshot `{}`", exported.snapshot))?;
+        if let Some(exported) = exported {
+            let set = set_snapshot_sql(&exported.snapshot).with_context(|| {
+                format!("the snapshot `{}` the export answered", exported.snapshot)
+            })?;
+            client.batch_execute(&set).await.with_context(|| {
+                format!("setting the exported snapshot `{}`", exported.snapshot)
+            })?;
+        }
         // The one rendering per build — see the module doc's cost rule. The first build reads the
         // whole view; a filtered read is an incremental lookup's, and this module has none.
         let read = build_read_sql(layout, plan)

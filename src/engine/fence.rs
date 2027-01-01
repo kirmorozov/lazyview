@@ -547,12 +547,13 @@ enum PgFenceAnswer {
 /// buffers' existing bounds, with no visibility delay standing in; `Reopen` (an xid-0 batch, a
 /// closed fence session) reads nothing and re-opens the stream at the saved cursor.
 ///
-/// `None` is a fence asked outside a stream flush (the DDL drain and the shutdown flush, which E3c
-/// threads the reader into): E3a's one exact answer there. While the stream has `delivered` no
-/// change of a table the views read since this run began (nor is one open now), there is no
-/// delivered transaction a read could miss — every read sees at least the state the run started
-/// from (the first wave's exported snapshot, or the saved position a resumed run's views were
-/// applied to). From the first delivered change on, the refusal stands. One match, no I/O.
+/// `None` is a fence asked where no stream answered one: the stream flush, its catalog re-check and
+/// the final flush at shutdown all ask the reader first (`Engine::pg_ask_fence`), so this is a run
+/// with no reader (before its stream opens, or after a refused reconnect). While the stream has
+/// `delivered` no change of a table the views read since this run began (nor is one open now),
+/// there is no delivered transaction a read could miss — every read sees at least the state the run
+/// started from (the first wave's exported snapshot, or the saved position a resumed run's views
+/// were applied to). From the first delivered change on, the refusal stands. One match, no I/O.
 fn pg_fence_answer(step: Option<crate::pgsrc::fence::FlushStep>, delivered: bool) -> PgFenceAnswer {
     use crate::pgsrc::fence::FlushStep;
     match step {

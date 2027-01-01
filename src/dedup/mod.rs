@@ -663,6 +663,14 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         self.consumer.source(table, columns)
     }
 
+    /// The column lists of what `s` skips ([`Consumer::skipped_layouts`]).
+    pub fn skipped_layouts<'a>(
+        &'a self,
+        s: &'a Source,
+    ) -> impl Iterator<Item = &'a [crate::catalog::Column]> {
+        self.consumer.skipped_layouts(s)
+    }
+
     /// The targets with an occurrence of another shape in `s` (the caller re-plans them).
     pub fn mismatched(&self, s: &Source) -> Vec<TargetId> {
         self.consumer
