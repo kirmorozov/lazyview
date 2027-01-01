@@ -240,6 +240,54 @@ fn target_units_streams_the_view_s_own_units_in_chunks() {
     });
 }
 
+#[test]
+fn target_unit_pages_match_the_streaming_cursor_without_holding_a_connection() {
+    scenario("mv_target_unit_pages_parity", |ctx| async move {
+        let db = ctx.new_db("mv_tu_pages").await?;
+        let mut c = db.conn().await?;
+        for s in DDL {
+            exec(&mut c, s).await?;
+        }
+        seed_units(&mut c, 37, 3).await?;
+        let plan = plan_of(&db, "mv_tu_pages", JOIN).await?;
+        let layout = mv::probe(&mut c, &db.name, &plan).await?;
+        let table = "mv_tu_pages_target";
+        let m = lazyview::Metrics::default();
+        build_target(&db, &plan, &layout, table, &m).await?;
+        let mut pages = mv::UnitPages::target(&plan, &layout, &db.name, table, 7)?;
+        let mut paged = Vec::new();
+        let mut first = true;
+        while let Some(keys) = pages.next_keys(&mut c, &m).await? {
+            assert!(keys.len() <= 7);
+            if first {
+                assert_eq!(scalar(&mut c, "SELECT 1").await?.as_deref(), Some("1"));
+                first = false;
+            }
+            paged.extend(keys);
+        }
+        assert!(pages.is_exhausted());
+        assert_eq!(pages.units(), paged.len());
+
+        let mut cursor_conn = db.conn().await?;
+        let mut cursor = mv::target_units(
+            &mut cursor_conn,
+            &db.name,
+            table,
+            &plan,
+            &layout,
+            7,
+            &m,
+        )
+        .await?;
+        let mut streamed = Vec::new();
+        while let Some(keys) = cursor.next_keys().await? {
+            streamed.extend(keys);
+        }
+        assert_eq!(paged, streamed);
+        Ok(())
+    });
+}
+
 /// The vanished-unit delete: of a chunk of the target's units, only the ones the source has no row
 /// for any more are deleted. The units the source answers for keep their rows — a unit it still has
 /// but spells differently (a case variant under this case-insensitive collation) included — and the

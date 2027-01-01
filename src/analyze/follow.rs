@@ -7,7 +7,7 @@ use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
     CaseWhen, DataType, Distinct, Expr, GroupByExpr, LimitClause, OrderBy, OrderByExpr,
     OrderByKind, OrderByOptions, SelectItem, SelectItemQualifiedWildcardKind, TableAlias,
-    TableFactor, TableWithJoins, Value,
+    TableAliasColumnDef, TableFactor, TableWithJoins, Value,
 };
 
 use super::*;
@@ -105,11 +105,7 @@ fn or_all(parts: Vec<Expr>) -> Expr {
 /// one non-NULL cursor component; `None` is a NULL component. The expressions are reused for the
 /// equality and inequality tests, so a component has exactly one bind value, as in
 /// `UnitChunk::filter_in`. A short cursor is a strict prefix and closes the walk on its prefix.
-pub(crate) fn resume(
-    units: &[Expr],
-    after: &[Option<Expr>],
-    nulls: NullOrder,
-) -> Option<Expr> {
+pub(crate) fn resume(units: &[Expr], after: &[Option<Expr>], nulls: NullOrder) -> Option<Expr> {
     if after.is_empty() {
         return None;
     }
@@ -124,9 +120,7 @@ pub(crate) fn resume(
                         binary(expr.clone(), BinaryOperator::Gt, param.clone()),
                         Expr::IsNull(Box::new(expr.clone())),
                     ]),
-                    NullOrder::First => {
-                        binary(expr.clone(), BinaryOperator::Lt, param.clone())
-                    }
+                    NullOrder::First => binary(expr.clone(), BinaryOperator::Gt, param.clone()),
                 };
                 let mut term = prefix.clone();
                 term.push(later);
@@ -394,13 +388,8 @@ pub(crate) fn target_units(
     order: &[Expr],
     grouped: bool,
 ) -> Statement {
-    let name = |part: &str| {
-        ObjectNamePart::Identifier(crate::dialect::qident(family, part))
-    };
-    let relation = table_factor(
-        ObjectName(vec![name(schema), name(table)]),
-        None,
-    );
+    let name = |part: &str| ObjectNamePart::Identifier(crate::dialect::qident(family, part));
+    let relation = table_factor(ObjectName(vec![name(schema), name(table)]), None);
     let from = vec![TableWithJoins {
         relation,
         joins: vec![],
@@ -439,6 +428,17 @@ fn page_query(
     limit: usize,
     nulls: NullOrder,
 ) -> Result<Query, Unsupported> {
+    if after.is_some_and(|a| a.len() > units.len()) {
+        return Err(Unsupported {
+            form: format!(
+                "a page cursor holds {} components for {} unit expressions",
+                after.map_or(0, |a| a.len()),
+                units.len()
+            ),
+            from: st.family,
+            to: st.family,
+        });
+    }
     let mut q = st.query.clone();
     let SetExpr::Select(s) = q.body.as_mut() else {
         return Err(Unsupported {
@@ -472,8 +472,7 @@ fn page_query(
             expr,
             options: OrderByOptions {
                 sort: None,
-                nulls_first: (st.family == Family::Postgres)
-                    .then_some(nulls == NullOrder::First),
+                nulls_first: (st.family == Family::Postgres).then_some(nulls == NullOrder::First),
             },
             with_fill: None,
         });
@@ -532,7 +531,12 @@ fn text_page(q: Query, units: usize) -> Result<Query, Unsupported> {
     }
     let id = |name: String| crate::dialect::qident(Family::Postgres, &name);
     let alias = id("_lv_page".into());
-    let columns = (1..=count).map(|i| id(format!("c{i}"))).collect();
+    let columns = (1..=count)
+        .map(|i| TableAliasColumnDef {
+            name: id(format!("c{i}")),
+            data_type: None,
+        })
+        .collect();
     let relation = TableFactor::Derived {
         lateral: false,
         subquery: Box::new(q),
@@ -546,10 +550,7 @@ fn text_page(q: Query, units: usize) -> Result<Query, Unsupported> {
     };
     let items = (0..units)
         .map(|i| {
-            let col = Expr::CompoundIdentifier(vec![
-                alias.clone(),
-                id(format!("c{}", i + 1)),
-            ]);
+            let col = Expr::CompoundIdentifier(vec![alias.clone(), id(format!("c{}", i + 1))]);
             SelectItem::UnnamedExpr(output_text(col))
         })
         .collect();
@@ -993,6 +994,87 @@ impl Lookup {
             (None, false) => sql.extend([" WHERE ", &exists]),
         }
         (sql, order)
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn units(family: Family) -> Vec<Expr> {
+        ["a", "b"]
+            .iter()
+            .map(|name| Expr::Identifier(crate::dialect::qident(family, name)))
+            .collect()
+    }
+
+    fn param(family: Family, n: usize) -> Expr {
+        let text = match family {
+            Family::Mysql => "?".to_string(),
+            Family::Postgres => format!("${n}"),
+        };
+        Expr::value(Value::Placeholder(text))
+    }
+
+    #[test]
+    fn resume_follows_the_declared_null_order() {
+        for family in [Family::Mysql, Family::Postgres] {
+            let units = units(family);
+            let after = vec![Some(param(family, 1)), None];
+            let first = resume(&units, &after, NullOrder::First).unwrap();
+            let first = print(family, &first).unwrap();
+            assert!(first.contains(">"), "{family:?}: {first}");
+            assert!(first.contains("IS NOT NULL"), "{family:?}: {first}");
+            let last = resume(&units, &after, NullOrder::Last).unwrap();
+            let last = print(family, &last).unwrap();
+            assert!(last.contains(">"), "{family:?}: {last}");
+            assert!(last.contains("IS NULL"), "{family:?}: {last}");
+        }
+    }
+
+    #[test]
+    fn page_sql_has_explicit_order_and_a_bounded_limit() {
+        for family in [Family::Mysql, Family::Postgres] {
+            let units = units(family);
+            let st = target_units(family, "s", "t", &units, &units, false);
+            let sql = page_sql(
+                &st,
+                &units,
+                None,
+                2,
+                if family == Family::Mysql {
+                    NullOrder::First
+                } else {
+                    NullOrder::Last
+                },
+                None,
+            )
+            .unwrap();
+            assert!(sql.contains("LIMIT 2"), "{family:?}: {sql}");
+            if family == Family::Mysql {
+                assert!(sql.contains("IS NOT NULL"), "{sql}");
+            } else {
+                assert!(sql.contains("NULLS LAST"), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn postgres_source_pages_use_the_output_text_wrapper() {
+        let units = units(Family::Postgres);
+        let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
+        let sql = page_sql(&st, &units, None, 2, NullOrder::Last, Some(2)).unwrap();
+        assert!(sql.contains("pg_catalog.format"), "{sql}");
+        assert!(sql.contains("_lv_page"), "{sql}");
+        assert!(sql.contains("c1"), "{sql}");
+    }
+
+    #[test]
+    fn a_cursor_longer_than_the_unit_is_refused() {
+        let units = units(Family::Postgres);
+        let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
+        let after = vec![Some(param(Family::Postgres, 1)); 3];
+        assert!(page_sql(&st, &units, Some(&after), 2, NullOrder::Last, None).is_err());
     }
 }
 

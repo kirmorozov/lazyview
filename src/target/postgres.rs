@@ -17,10 +17,10 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use mysql_async::{Conn, Value};
+use sqlparser::ast::{CastKind, DataType, Expr, Value as SqlValue};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::types::{private::BytesMut, Format, IsNull, ToSql, Type};
 use tokio_postgres::GenericClient;
-use sqlparser::ast::{CastKind, DataType, Expr, Value as SqlValue};
 
 use crate::accumulate::{UnitChunk, UnitKind, UnitSet};
 use crate::analyze::{follow, Presence};
@@ -666,20 +666,16 @@ impl<'a> TargetUnitsPg<'a> {
 /// The owned PostgreSQL target page cursor. Unlike [`TargetUnitsPg`], it retains no connection;
 /// B2 can pass a freshly acquired backend for each page. The raw columns are grouped and ordered,
 /// and the selected cells are text, exactly as the existing target cursor reads them.
-pub(crate) struct TargetUnitPagesPg {
+pub struct TargetUnitPagesPg {
     statement: crate::dialect::text::Statement,
     units: Vec<Expr>,
-    cursor: PageCursor<Option<String>>,
+    cursor: PageCursor<Datum>,
     cells: Vec<CellRead>,
+    types: Vec<MvCol>,
 }
 
 impl TargetUnitPagesPg {
-    pub(crate) fn new(
-        layout: &Layout,
-        schema: &str,
-        table: &str,
-        chunk: usize,
-    ) -> Self {
+    pub fn new(layout: &Layout, schema: &str, table: &str, chunk: usize) -> Self {
         let primary = matches!(
             unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
             Some((true, _))
@@ -700,12 +696,18 @@ impl TargetUnitPagesPg {
                 expr: Box::new(Expr::Nested(Box::new(unit.clone()))),
                 kind: CastKind::DoubleColon,
                 data_type: DataType::Text,
+                format: None,
             })
             .collect();
         let cells = layout
             .unit_pos
             .iter()
             .map(|&p| CellRead::of(&layout.cols[p], !primary))
+            .collect();
+        let types = layout
+            .unit_pos
+            .iter()
+            .map(|&p| layout.cols[p].clone())
             .collect();
         Self {
             statement: follow::target_units(
@@ -719,39 +721,24 @@ impl TargetUnitPagesPg {
             units,
             cursor: PageCursor::new(layout.unit_pos.len(), chunk),
             cells,
+            types,
         }
     }
 
-    pub(crate) fn units(&self) -> usize {
+    pub fn units(&self) -> usize {
         self.cursor.seen()
     }
 
-    pub(crate) fn is_exhausted(&self) -> bool {
+    pub fn is_exhausted(&self) -> bool {
         self.cursor.is_exhausted()
     }
 
-    fn page_params(&self) -> (Option<Vec<Option<Expr>>>, Vec<Param>) {
-        let Some(after) = self.cursor.after() else {
-            return (None, Vec::new());
-        };
-        let mut next = 1;
-        let mut exprs = Vec::with_capacity(after.len());
-        let mut params = Vec::with_capacity(after.len());
-        for value in after {
-            match value {
-                Some(text) => {
-                    exprs.push(Some(Expr::value(SqlValue::Placeholder(format!("${next}")))));
-                    params.push(Param(Some(text.clone())));
-                    next += 1;
-                }
-                None => exprs.push(None),
-            }
-        }
-        (Some(exprs), params)
+    fn page_params(&self) -> Result<PgPageParams> {
+        pg_page_params(self.cursor.after(), &self.types)
     }
 
     /// Execute one page on `conn`; the cursor retains only its owned last text key.
-    pub(crate) async fn next_keys(
+    pub async fn next_keys(
         &mut self,
         conn: &PgConn,
         metrics: &Metrics,
@@ -759,7 +746,7 @@ impl TargetUnitPagesPg {
         if self.cursor.is_exhausted() {
             return Ok(None);
         }
-        let (after, params) = self.page_params();
+        let (after, params) = self.page_params()?;
         let sql = follow::page_sql(
             &self.statement,
             &self.units,
@@ -781,24 +768,22 @@ impl TargetUnitPagesPg {
         let mut keys = Vec::with_capacity(rows.len());
         let mut last = Vec::with_capacity(self.units.len());
         for row in &rows {
-            let mut raw = Vec::with_capacity(self.units.len());
             let mut key = Vec::with_capacity(self.units.len());
             for (j, cell) in self.cells.iter().enumerate() {
                 let text = row.try_get::<_, Option<String>>(j).with_context(|| {
                     format!("decoding unit column {j} of a PostgreSQL unit page")
                 })?;
                 key.push(Datum::from_value(cell.value(text.as_deref())));
-                raw.push(text);
             }
+            last = key.clone();
             keys.push(key.into_boxed_slice());
-            last = raw;
         }
         let count = keys.len();
         self.cursor.complete(last, count);
         Ok(Some(keys))
     }
 
-    pub(crate) async fn next_chunk(
+    pub async fn next_chunk(
         &mut self,
         conn: &PgConn,
         metrics: &Metrics,
@@ -813,20 +798,24 @@ impl TargetUnitPagesPg {
 /// The owned PostgreSQL source page cursor. The inner units query is wrapped by the clean-AST
 /// output-text reader, and each cell is decoded by the same [`Datum::from_pg_text`] codec as the
 /// replication stream. No connection or server-side cursor is retained between pages.
-pub(crate) struct SourceUnitPagesPg {
+pub struct SourceUnitPagesPg {
     statement: crate::dialect::text::Statement,
     units: Vec<Expr>,
     decoders: Vec<Column>,
-    cursor: PageCursor<Option<String>>,
+    cursor: PageCursor<Datum>,
+    types: Vec<MvCol>,
 }
 
 impl SourceUnitPagesPg {
-    pub(crate) fn new(
+    pub fn new(
         plan: &crate::analyze::ViewPlan,
         layout: &Layout,
         chunk: usize,
     ) -> Result<Self> {
         crate::mv::streamable(plan, layout)?;
+        if plan.family != crate::dialect::Family::Postgres {
+            bail!("a PostgreSQL source page requires a PostgreSQL plan")
+        }
         let (units, _) = crate::mv::unit_cols(plan, layout);
         let decoders = layout
             .unit_pos
@@ -844,44 +833,34 @@ impl SourceUnitPagesPg {
                 )
             })
             .collect();
+        let types = layout
+            .unit_pos
+            .iter()
+            .map(|&p| layout.cols[p].clone())
+            .collect();
         Ok(Self {
             statement: follow::units(plan, &units, false),
             units,
             decoders,
             cursor: PageCursor::new(plan.unit_exprs.len(), chunk),
+            types,
         })
     }
 
-    pub(crate) fn units(&self) -> usize {
+    pub fn units(&self) -> usize {
         self.cursor.seen()
     }
 
-    pub(crate) fn is_exhausted(&self) -> bool {
+    pub fn is_exhausted(&self) -> bool {
         self.cursor.is_exhausted()
     }
 
-    fn page_params(&self) -> (Option<Vec<Option<Expr>>>, Vec<Param>) {
-        let Some(after) = self.cursor.after() else {
-            return (None, Vec::new());
-        };
-        let mut next = 1;
-        let mut exprs = Vec::with_capacity(after.len());
-        let mut params = Vec::with_capacity(after.len());
-        for value in after {
-            match value {
-                Some(text) => {
-                    exprs.push(Some(Expr::value(SqlValue::Placeholder(format!("${next}")))));
-                    params.push(Param(Some(text.clone())));
-                    next += 1;
-                }
-                None => exprs.push(None),
-            }
-        }
-        (Some(exprs), params)
+    fn page_params(&self) -> Result<PgPageParams> {
+        pg_page_params(self.cursor.after(), &self.types)
     }
 
     /// Execute one source page on `conn`, with the output-text wrapper rendered from the tree.
-    pub(crate) async fn next_keys(
+    pub async fn next_keys(
         &mut self,
         conn: &PgConn,
         metrics: &Metrics,
@@ -889,7 +868,7 @@ impl SourceUnitPagesPg {
         if self.cursor.is_exhausted() {
             return Ok(None);
         }
-        let (after, params) = self.page_params();
+        let (after, params) = self.page_params()?;
         let sql = follow::page_sql(
             &self.statement,
             &self.units,
@@ -911,24 +890,22 @@ impl SourceUnitPagesPg {
         let mut keys = Vec::with_capacity(rows.len());
         let mut last = Vec::with_capacity(self.units.len());
         for row in &rows {
-            let mut raw = Vec::with_capacity(self.units.len());
             let mut key = Vec::with_capacity(self.units.len());
             for (j, decoder) in self.decoders.iter().enumerate() {
                 let text = row.try_get::<_, Option<String>>(j).with_context(|| {
                     format!("decoding source unit column {j} of a PostgreSQL page")
                 })?;
                 key.push(Datum::from_pg_text(text.as_deref(), decoder));
-                raw.push(text);
             }
+            last = key.clone();
             keys.push(key.into_boxed_slice());
-            last = raw;
         }
         let count = keys.len();
         self.cursor.complete(last, count);
         Ok(Some(keys))
     }
 
-    pub(crate) async fn next_chunk(
+    pub async fn next_chunk(
         &mut self,
         conn: &PgConn,
         metrics: &Metrics,
@@ -983,6 +960,38 @@ impl ToSql for Param {
 /// The driver's parameter slice of a statement: one [`Param`] per `$n`, in statement order.
 fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
+}
+
+type PgPageParams = (Option<Vec<Option<Expr>>>, Vec<Param>);
+
+fn pg_page_params(
+    after: Option<&[Datum]>,
+    types: &[MvCol],
+) -> Result<PgPageParams> {
+    let Some(after) = after else {
+        return Ok((None, Vec::new()));
+    };
+    if after.len() != types.len() {
+        bail!(
+            "a PostgreSQL page cursor holds {} components for {} unit columns",
+            after.len(),
+            types.len()
+        );
+    }
+    let mut next = 1;
+    let mut exprs = Vec::with_capacity(after.len());
+    let mut params = Vec::with_capacity(after.len());
+    for (value, col) in after.iter().zip(types) {
+        match bind_key(value, Some(col)) {
+            Some(text) => {
+                exprs.push(Some(Expr::value(SqlValue::Placeholder(format!("${next}")))));
+                params.push(Param(Some(text)));
+                next += 1;
+            }
+            None => exprs.push(None),
+        }
+    }
+    Ok((Some(exprs), params))
 }
 
 /// The quoted predicate expressions of `pos` and the columns behind them: a filter binds its keys
@@ -4317,6 +4326,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn owned_page_params_use_the_existing_key_binding() {
+        let types = vec![
+            col("_lv_u0", "bigint", "bigint"),
+            col("_lv_u1", "varchar", "varchar(20)"),
+            col("_lv_u2", "datetime", "datetime(6)"),
+        ];
+        let after = vec![
+            Datum::Int(5),
+            Datum::Null,
+            Datum::Date(0, 0, 0, 0, 0, 0, 0),
+        ];
+        let (exprs, params) = pg_page_params(Some(&after), &types).unwrap();
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].0.as_deref(), Some("5"));
+        assert!(exprs[0].is_some());
+        assert!(exprs[1].is_none());
+        assert!(exprs[2].is_none());
+        let (first, empty) = pg_page_params(None, &types).unwrap();
+        assert!(first.is_none());
+        assert!(empty.is_empty());
+    }
+
     /// The units cursor's first statement: the table's distinct units, in the unit columns' own
     /// order, `LIMIT` a chunk, and NOTHING else — no open result set, no cursor on the server.
     /// The projection is `::text` and the grouping and the ordering are the RAW columns, which is
@@ -6838,6 +6870,164 @@ mod live {
                 gone.is_empty(),
                 "{f}: the fenced backend is gone from pg_stat_activity"
             );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "service"))]
+mod unit_pages_live {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use anyhow::Result;
+
+    use super::*;
+    use crate::livetest::{servers, Db};
+
+    fn decoders(layout: &Layout) -> Vec<Column> {
+        layout
+            .unit_pos
+            .iter()
+            .map(|&p| {
+                let c = &layout.cols[p];
+                Column::new(
+                    &c.name,
+                    &c.data_type,
+                    &c.column_type,
+                    c.charset.as_deref(),
+                    c.collation.as_deref(),
+                    None,
+                    crate::pgsrc::preflight::pg_caps(),
+                )
+            })
+            .collect()
+    }
+
+    async fn source_oracle(db: &Db, layout: &Layout) -> Result<Vec<Key>> {
+        let rows = db
+            .client
+            .query(
+                "SELECT CASE WHEN a IS NULL THEN NULL ELSE pg_catalog.format('%s', a) END, \
+                 CASE WHEN b IS NULL THEN NULL ELSE pg_catalog.format('%s', b) END, \
+                 CASE WHEN ts IS NULL THEN NULL ELSE pg_catalog.format('%s', ts) END \
+                 FROM items GROUP BY a, b, ts \
+                 ORDER BY a NULLS LAST, b NULLS LAST, ts NULLS LAST",
+                &[],
+            )
+            .await?;
+        let decoders = decoders(layout);
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut key = Vec::with_capacity(decoders.len());
+            for (j, decoder) in decoders.iter().enumerate() {
+                let text = row.try_get::<_, Option<String>>(j)?;
+                key.push(Datum::from_pg_text(text.as_deref(), decoder));
+            }
+            out.push(key.into_boxed_slice());
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn unit_pages_match_postgresql_cursors_and_source_oracle() {
+        let Some(servers) = servers("target::postgres::unit_pages_live::unit_pages_match_postgresql_cursors_and_source_oracle")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "unit_pages").await.unwrap();
+            let result: Result<(Vec<Key>, Vec<Key>, Vec<Key>, Vec<Key>)> = async {
+                db.client
+                    .batch_execute(&format!(
+                        "SET search_path TO {}; SET TimeZone='UTC'; SET DateStyle='ISO'",
+                        quote_ident(&db.schema)
+                    ))
+                    .await?;
+                db.exec(&[
+                    "CREATE TABLE items (id int PRIMARY KEY, a int NULL, b text NULL, ts timestamp NULL)",
+                    "INSERT INTO items VALUES \
+                     (1, NULL, NULL, NULL), \
+                     (2, 1, 'Alpha', '2024-01-01 00:00:00+00'), \
+                     (3, 1, 'alpha', '2024-01-02 00:00:00+00'), \
+                     (4, 2, NULL, '2024-01-03 00:00:00+00'), \
+                     (5, 3, 'Beta', NULL)",
+                ])
+                .await?;
+                let info = crate::pgsrc::load_table(&db.client, &db.schema, "items").await?;
+                let tables = HashMap::from([(
+                    (db.schema.clone(), "items".to_string()),
+                    Arc::new(info),
+                )]);
+                let def = crate::analyze::parse_definition_in(
+                    crate::dialect::Family::Postgres,
+                    "CREATE VIEW v AS SELECT a, b, ts, COUNT(*) AS n FROM items GROUP BY a, b, ts",
+                )?;
+                let plan = crate::analyze::plan(&def, &db.schema, &tables)?;
+                let layout = crate::mv::probe_pg(&db.client, &plan).await?;
+                let target = "page_target";
+                db.client
+                    .batch_execute(&layout.create_sql(Kind::Postgres, &db.schema, target))
+                    .await?;
+                db.client
+                    .batch_execute(&format!(
+                        "INSERT INTO {}.{} SELECT a, b, ts, COUNT(*) FROM items GROUP BY a, b, ts",
+                        quote_ident(&db.schema),
+                        quote_ident(target)
+                    ))
+                    .await?;
+                let target_conn = PgConn::connect_target(
+                    &server.dsn,
+                    0,
+                    None,
+                    Duration::from_secs(30),
+                )
+                .await?;
+                let source_conn = PgConn::connect(
+                    &server.dsn,
+                    0,
+                    None,
+                    Duration::from_secs(30),
+                )
+                .await?;
+                source_conn
+                    .client
+                    .batch_execute(&format!(
+                        "SET search_path TO {}",
+                        quote_ident(&db.schema)
+                    ))
+                    .await?;
+                let metrics = Metrics::default();
+                let mut old = TargetUnitsPg::new(
+                    &target_conn,
+                    &db.schema,
+                    target,
+                    &layout,
+                    2,
+                    &metrics,
+                );
+                let mut old_keys = Vec::new();
+                while let Some(keys) = old.next_keys().await? {
+                    old_keys.extend(keys);
+                }
+                let mut pages = TargetUnitPagesPg::new(&layout, &db.schema, target, 2);
+                let mut paged = Vec::new();
+                while let Some(keys) = pages.next_keys(&target_conn, &metrics).await? {
+                    paged.extend(keys);
+                }
+                let mut source_pages = SourceUnitPagesPg::new(&plan, &layout, 2)?;
+                let mut source_keys = Vec::new();
+                while let Some(keys) = source_pages.next_keys(&source_conn, &metrics).await? {
+                    source_keys.extend(keys);
+                }
+                let oracle = source_oracle(&db, &layout).await?;
+                Ok((old_keys, paged, source_keys, oracle))
+            }
+            .await;
+            db.cleanup().await;
+            let (old, paged, source, oracle) = result.unwrap();
+            assert_eq!(paged, old, "{}: target page/cursor parity", server.flavor);
+            assert_eq!(source, oracle, "{}: source page/oracle parity", server.flavor);
         }
     }
 }

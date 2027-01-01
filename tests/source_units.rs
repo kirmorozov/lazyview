@@ -134,6 +134,43 @@ fn source_units_streams_every_unit_once_in_chunks() {
     });
 }
 
+#[test]
+fn source_unit_pages_match_the_streaming_cursor_without_holding_a_connection() {
+    scenario("mv_source_unit_pages_parity", |ctx| async move {
+        let db = ctx.new_db("mv_su_pages").await?;
+        let mut c = db.conn().await?;
+        for s in DDL {
+            exec(&mut c, s).await?;
+        }
+        seed_units(&mut c, 37, 3).await?;
+        let plan = plan_of(&db, "mv_units_pages", JOIN).await?;
+        let layout = mv::probe(&mut c, &db.name, &plan).await?;
+        let m = lazyview::Metrics::default();
+        let mut pages = mv::UnitPages::source(&plan, &layout, 7)?;
+        let mut paged = Vec::new();
+        let mut first = true;
+        while let Some(keys) = pages.next_keys(&mut c, &m).await? {
+            assert!(keys.len() <= 7);
+            if first {
+                assert_eq!(scalar(&mut c, "SELECT 1").await?.as_deref(), Some("1"));
+                first = false;
+            }
+            paged.extend(keys);
+        }
+        assert!(pages.is_exhausted());
+        assert_eq!(pages.units(), paged.len());
+
+        let mut cursor_conn = db.conn().await?;
+        let mut cursor = mv::source_units(&mut cursor_conn, &plan, &layout, 7, &m).await?;
+        let mut streamed = Vec::new();
+        while let Some(keys) = cursor.next_keys().await? {
+            streamed.extend(keys);
+        }
+        assert_eq!(paged, streamed);
+        Ok(())
+    });
+}
+
 /// A view whose rows are not a set of units has no unit list to stream: the cursor says so before
 /// it spends a query, and the whole refresh that view gets stays the single read it has today.
 #[test]
