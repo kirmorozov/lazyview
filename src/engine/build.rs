@@ -3154,7 +3154,6 @@ impl FirstBuild {
     }
 }
 
-
 /// The start of the WARN a view whose table gets no primary key earns ([`build_task`]); the soak's
 /// WARN rule expects it (`tests/common/soakcheck.rs`, `EXPECTED_WARNS`).
 pub(crate) const NO_KEY_WARN: &str = "the view's table gets no primary key";
@@ -3876,7 +3875,6 @@ pub(super) mod tests {
             "the non-routine build must not read every state row"
         );
     }
-
 
     /// The integration regression `reg_source_ddl_with_same_reads_needs_no_rebuild`
     /// (`tests/regressions/availability.rs:713`) covers added indexes/columns and asserts zero
