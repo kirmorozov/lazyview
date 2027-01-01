@@ -4044,7 +4044,7 @@ jobs:
       # table (nightly.yml) stays the advisory report it is; this is the run-side proof that the
       # leg runs.
       - name: throughput (postgres target)
-        # five shapes, each one engine: the warm-up window plus the measured windows, written and
+        # six shapes, each one engine: the warm-up window plus the measured windows, written and
         # drained against the PostgreSQL target and compared with the oracle at convergence; a
         # bound above the indexes and XA legs, under the job's own.
         timeout-minutes: 25
