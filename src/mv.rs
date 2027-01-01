@@ -2932,6 +2932,38 @@ fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
 /// individual page, which is what lets B2 release a pool permit between pages.
 type PageParams = (Option<Vec<Option<Expr>>>, Vec<Value>);
 
+/// The cursor-value indices of the `?` placeholders in statement order. `resume` reuses one AST
+/// expression for the equality and inequality tests; PostgreSQL can share its numbered `$n`, but
+/// every MySQL `?` consumes a separate value. This mirrors the terms built by `follow::resume`.
+fn mysql_param_order(
+    after: &[Value],
+    units_len: usize,
+    nulls: follow::NullOrder,
+) -> Vec<usize> {
+    let mut order = Vec::new();
+    for (i, current) in after.iter().enumerate() {
+        if matches!(current, Value::NULL) && nulls == follow::NullOrder::Last {
+            continue;
+        }
+        for (j, previous) in after.iter().enumerate().take(i) {
+            if !matches!(previous, Value::NULL) {
+                order.push(j);
+            }
+        }
+        if !matches!(current, Value::NULL) {
+            order.push(i);
+        }
+    }
+    if after.len() < units_len {
+        for (j, value) in after.iter().enumerate() {
+            if !matches!(value, Value::NULL) {
+                order.push(j);
+            }
+        }
+    }
+    order
+}
+
 pub(crate) struct PageCursor<V> {
     after: Option<Vec<V>>,
     limit: usize,
@@ -3065,15 +3097,17 @@ impl UnitPages {
             );
         }
         let mut exprs = Vec::with_capacity(after.len());
-        let mut params = Vec::with_capacity(after.len());
         for value in after {
             if matches!(value, Value::NULL) {
                 exprs.push(None);
-                continue;
+            } else {
+                exprs.push(Some(Expr::value(SqlValue::Placeholder("?".into()))));
             }
-            exprs.push(Some(Expr::value(SqlValue::Placeholder("?".into()))));
-            params.push(Datum::from_value(value.clone()).to_value());
         }
+        let params = mysql_param_order(after, self.units.len(), follow::NullOrder::First)
+            .into_iter()
+            .map(|i| Datum::from_value(after[i].clone()).to_value())
+            .collect();
         Ok((Some(exprs), params))
     }
 
@@ -7401,6 +7435,28 @@ mod tests {
         assert!(
             units_sql(&p, &finished(&l, &p)).is_err(),
             "two units for one expression"
+        );
+    }
+
+    #[test]
+    fn mysql_page_parameters_follow_every_placeholder_occurrence() {
+        let values = vec![Value::Int(1), Value::Int(2), Value::Int(3)];
+        assert_eq!(
+            mysql_param_order(&values, 3, follow::NullOrder::First),
+            vec![0, 0, 1, 0, 1, 2]
+        );
+        assert_eq!(
+            mysql_param_order(&values[..2], 3, follow::NullOrder::First),
+            vec![0, 0, 1, 0, 1]
+        );
+        let with_null = vec![Value::Int(1), Value::NULL];
+        assert_eq!(
+            mysql_param_order(&with_null, 2, follow::NullOrder::First),
+            vec![0, 0]
+        );
+        assert_eq!(
+            mysql_param_order(&with_null, 2, follow::NullOrder::Last),
+            vec![0]
         );
     }
 

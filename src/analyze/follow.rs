@@ -67,8 +67,9 @@ fn unaliased(es: &[Expr]) -> Vec<SelectItem> {
     es.iter().cloned().map(SelectItem::UnnamedExpr).collect()
 }
 
-/// The NULL position of a keyset walk. MySQL's native ascending order is NULLS FIRST;
-/// PostgreSQL's unit walk spells NULLS LAST. The page renderer makes both explicit.
+/// The NULL position of a keyset walk. MySQL uses its native ascending NULLS FIRST order;
+/// PostgreSQL's unit walk spells NULLS LAST. MySQL NULLS LAST is refused rather than rendered
+/// with an ORDER BY marker that a DISTINCT units statement cannot legally add.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NullOrder {
     First,
@@ -439,6 +440,13 @@ fn page_query(
             to: st.family,
         });
     }
+    if st.family == Family::Mysql && nulls == NullOrder::Last {
+        return Err(Unsupported {
+            form: "MySQL NULLS LAST unit pages; use the native NULLS FIRST walk".into(),
+            from: st.family,
+            to: st.family,
+        });
+    }
     let mut q = st.query.clone();
     let SetExpr::Select(s) = q.body.as_mut() else {
         return Err(Unsupported {
@@ -457,17 +465,6 @@ fn page_query(
     let mut order = Vec::with_capacity(units.len() * 2);
     for unit in units {
         let expr = unit.clone();
-        if st.family == Family::Mysql {
-            let marker = match nulls {
-                NullOrder::First => Expr::IsNotNull(Box::new(expr.clone())),
-                NullOrder::Last => Expr::IsNull(Box::new(expr.clone())),
-            };
-            order.push(OrderByExpr {
-                expr: marker,
-                options: OrderByOptions::default(),
-                with_fill: None,
-            });
-        }
         order.push(OrderByExpr {
             expr,
             options: OrderByOptions {
@@ -1052,7 +1049,8 @@ mod page_tests {
             .unwrap();
             assert!(sql.contains("LIMIT 2"), "{family:?}: {sql}");
             if family == Family::Mysql {
-                assert!(sql.contains("IS NOT NULL"), "{sql}");
+                assert!(sql.contains("ORDER BY"), "{sql}");
+                assert!(!sql.contains("NULLS LAST"), "{sql}");
             } else {
                 assert!(sql.contains("NULLS LAST"), "{sql}");
             }
