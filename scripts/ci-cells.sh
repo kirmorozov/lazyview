@@ -6,6 +6,7 @@
 #
 #   scripts/ci-cells.sh --select [PATH...]      the units the paths select (args, or one path per line on stdin)
 #   scripts/ci-cells.sh --cells UNIT...         the `integration` matrix (compact JSON) of those units
+#   scripts/ci-cells.sh --blocking-dsns         the blocking MySQL-family DSNs used by the Makefile fallback
 #   scripts/ci-cells.sh --jobs UNIT...          the check names those units run on a ready pull request
 #   scripts/ci-cells.sh --names JOB...          the workflow `name:` of those job ids, from ci.yml or
 #                                               soak.yml (for a check no unit set names on a PR)
@@ -17,8 +18,8 @@
 #                                               so rule 6 refuses any of them there -- which is what keeps
 #                                               the guard from being swapped for a same-named stub
 #   scripts/ci-cells.sh --required BASE HEAD    the blocking check names a ready PR with that diff must pass
-#   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT and
-#                                               LABELS in the environment and the PR's files on stdin
+#   scripts/ci-cells.sh --scope                 (the scope job) GITHUB_OUTPUT lines, from EVENT, DRAFT,
+#                                               LABELS and PUSH_PATHS in the environment and files on stdin
 #   scripts/ci-cells.sh --binaries RUN          the suites a cell shard runs (RUN: a b c d excl chaos)
 #   scripts/ci-cells.sh --bin-groups            the test-binary archives build-tests packs: "<group>\t<suites>"
 #                                               (one per job group; each job downloads test-bins-<group>)
@@ -64,8 +65,10 @@
 # Events: a DRAFT pull request runs base (or none) UNLESS it is labelled `ci:full`, which runs the full
 # set on EVERY pull_request event, draft included (lv-super 2026-12-03: the author gets the full proof
 # from the PR's own run, with no separate workflow_dispatch for the same commit); a READY one runs what
-# its paths select; a push to main or v* and workflow_dispatch run full. No run of THIS script's file
-# (.github/workflows/ci.yml) runs the 30-minute soak any more: #327 moved `soak-smoke` and the two
+# its paths select; a tag push and workflow_dispatch run full. A main push whose scope job supplies a
+# readable, non-empty diff with PUSH_PATHS=true uses that same map only to recognise the prose-only
+# case: any other path, an empty diff, or PUSH_PATHS=false keeps the comprehensive main run. No run of
+# THIS script's file (.github/workflows/ci.yml) runs the 30-minute soak any more: #327 moved `soak-smoke` and the two
 # advisory cluster legs to .github/workflows/soak.yml, the graph nightly.yml calls on the schedule, so
 # `soak30` is false for every event of ci.yml and a branch proves the smoke with
 # `gh workflow run nightly.yml --ref <branch> -f long_soak=true` (the wrapper forwards that box to
@@ -889,9 +892,10 @@ src/lib.rs                               base lts
 # the difference between a regression that outlives its author's shard table and one that quietly
 # stops running.
 #
-# The five XA writer tests of #575 (soak_xa_: the retried XAER_DUPID collision, the same collision
-# under an id a live session still holds, the mid-XA crash, the writer-start sweep, and the privilege
-# contract that provisions it) are a `soak` leg, not the binary's `* cells` default: no cell runs the
+# The six XA writer tests of #575 (soak_xa_: the retried XAER_DUPID collision, the same collision
+# under an id a live session still holds, the mid-XA crash, the writer-start sweep, the privilege
+# contract that provisions it, and #1079's sweep-race gate
+# `soak_xa_sweep_cannot_roll_back_a_live_branch`) are a `soak` leg, not the binary's `* cells` default: no cell runs the
 # soak binary (the two bounded soaks are the soak-pr job's steps by name), and the third step of that
 # job — ci.yml "soak XA writer legs (#575)" — is where the XA privilege contract is pinned on the
 # live server. Measured on the grid's own images (`tmp/lv-worker-fix-575-gate-probe.sh`): MySQL from
@@ -928,7 +932,7 @@ pgsrc_meta_twin     pgsrc_meta_twin_matches_mysql_field_by_field      pg
 pgsrc_meta_twin     pgsrc_meta_twin_touch_refreshed_respects_the_epoch_fence pg
 pgsrc_meta_twin     pgsrc_meta_twin_engine_setup_run_builds_its_store_on_postgres pg
 binlog_stream       *                                               cells cluster
-failover_source     failover_purged_past_stops                    none
+failover_source     failover_purged_past_stops                    own
 failover_source     failover_async_                    cluster
 failover_source     failover_endpoint_                    cluster
 failover_source     failover_galera_                    cluster
@@ -992,14 +996,26 @@ LTS="mysql97:33097 percona97:33197 mariadb123:33123"
 SUPOFF="mariadb1011:33111"
 CHAOS2="mysql84:33084 mariadb1011:33111"
 SOAK_FLAVORS="mysql84 mariadb1011"   # soak-pr and soak-smoke matrices (checked against ci.yml)
-UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc multi e2e cluster full"
+UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc multi e2e cluster full own"
+
+# MYSQL and MARIA are the blocking source matrix; ADV is the advisory pre-release set.
+blocking_dsns() {
+  local server flavor port
+  local out=()
+  for server in $MYSQL $MARIA; do
+    flavor=${server%%:*}
+    port=${server##*:}
+    out+=("$flavor=mysql://lv:lv@127.0.0.1:$port/lvtest")
+  done
+  (IFS=,; printf '%s\n' "${out[*]}")
+}
 
 # ci.yml job ids per unit: the jobs that run a leg's tests (checked against ci.yml's invocations).
 # `lint` is one of base's jobs because it runs a filtered lib test of its own (the copy-set guard
 # under the embedder's serde_json features, #315); unit tests and the feature builds are the others.
 unit_job_ids() {
   case $1 in
-    base) echo "unit features nodefault lint golden-plans";; cells|chaos|chaos2|lts|groups|supoff) echo integration;;
+    base) echo "unit features nodefault lint golden-plans";; cells|chaos|chaos2|lts|groups|supoff|own) echo integration;;
     multi) echo integration-multi;; pg) echo integration-pg;; pgall) echo "integration-pg integration-pg-multi";;
     pgsrc) echo integration-pgsrc;; soak) echo soak-pr;; soak30) echo soak-smoke;;
     cluster) echo "failover-async galera114 pxc84 gr84 gr84-mp galera114-rsu";; *) echo "";;
@@ -1140,6 +1156,26 @@ select_units() { # paths as args, else stdin
   done
   [ ${#got[@]} -gt 0 ] || got=(none)
   normalize "${got[@]}"
+}
+
+# The main-push prose boundary is deliberately narrower than the map's general `none` unit:
+# docs/**, README.md and other Markdown outside the CI-controlled directories. LICENSE and every
+# other non-Markdown path keep the full main verification. Each path must also select `none` by
+# the same first-match map used for a pull request.
+prose_only() { # paths on stdin
+  local p r
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    case $p in
+      docs/*) ;;
+      .github/*|scripts/*) return 1;;
+      *.md) ;;
+      *) return 1;;
+    esac
+    r=$(rule_of "$p")
+    [ "${r#* }" = none ] || return 1
+  done
+  return 0
 }
 
 # Does this set of units run <unit>? `full` is the union of every unit, so it answers every question
@@ -1294,7 +1330,7 @@ cell_suites() { echo "$(binaries a) $(binaries b) $(binaries c) $(binaries excl)
 # ---- the test-binary archives: one per job group, test-bins-<group> (scripts/ci-pack-bins.sh) -------
 # The integration cells group by run (SHARDS); every other job's suites are its own ci-run-binaries.sh lines.
 CELL_RUNS="a b c d excl chaos"
-ARCHIVE_JOBS="unit golden-plans integration-multi integration-pg integration-pg-multi integration-pgsrc soak-pr"
+ARCHIVE_JOBS="unit golden-plans cluster integration-multi integration-pg integration-pg-multi integration-pgsrc soak-pr"
 cell_archive() { # run -> the suites the integration cells of that run exec
   case $1 in
     a|b|c|excl) binaries "$1";;
@@ -1306,6 +1342,7 @@ cell_archive() { # run -> the suites the integration cells of that run exec
 job_archive() { # job id [invocations()] -> the suites its steps exec from the artifact
   case $1 in
     golden-plans) echo lib;;   # reads the lib manifest line itself
+    cluster) awk -F'\t' '$1 ~ /^(failover-async|galera114|pxc84|gr84)$/ && $7 == "run" { print $2 }' <<<"${2:-$(invocations)}" | sort -u | tr '\n' ' ' | sed 's/ $//';;
     *) awk -F'\t' -v j="$1" '$1 == j && $7 == "run" { print $2 }' <<<"${2:-$(invocations)}" | sort -u | tr '\n' ' ' | sed 's/ $//';;
   esac
 }
@@ -1378,7 +1415,24 @@ scope() {
         u=full
       else u=$(select_units <<<"$files"); fi
       ;;
-    push) u=full;;                                   # main and v*: the full set; the smoke is soak.yml's nightly job
+    push)
+      # The workflow sets PUSH_PATHS only after checking that BEFORE is an ancestor of SHA and reading
+      # BEFORE..SHA. Thus a tag, a first/force-pushed commit, or a failed diff cannot select a small set.
+      # A readable main diff selects the prose set only when every changed path does; code keeps full.
+      if [ "${PUSH_PATHS:-false}" = true ]; then
+        files=$(cat)
+        if [ -z "$files" ]; then
+          echo "::warning title=run scope::the main push's changed-path list is empty or unavailable, so this run takes the full set" >&2
+          u=full
+        elif prose_only <<<"$files"; then
+          u=none
+        else
+          u=full
+        fi
+      else
+        u=full
+      fi
+      ;;
     workflow_dispatch)
       # `selected=true` proves the path-selected set of the PR named by the dispatch, exactly as a ready
       # pull request would -- NOT the comprehensive set, and never the 30-minute soak (rule 6): that is
@@ -1441,7 +1495,7 @@ explain() {
   echo "- pull_request labelled ci:full: the full set, WITHOUT the 30-minute soak (no pull request runs it: rule 6 of the self-test)."
   echo "- pull_request labelled ci:selected: the PATH-SELECTED required set (a ready pull request's set) on the DRAFT, WITHOUT the 30-minute soak — the lander's way to prove the head before readying so ready reuses it."
   echo "- workflow_dispatch: the full set of ci.yml, WITHOUT the 30-minute soak (#327): a branch proves the smoke and the two advisory cluster legs with \`gh workflow run nightly.yml --ref <branch> -f long_soak=true\` (the wrapper forwards that box to soak.yml, whose own \`long_soak\` box runs the legs once the file is on the default branch). With the \`selected\` input (ci-selected-label.yml): the PR's path-selected set on the branch head, no soak — the draft proof."
-  echo "- push to main or v*: the full set, without the soak."
+  echo "- push to a tag: the full set, without the soak. A main push with a readable diff runs the prose set only for an all-prose diff; every other main push keeps the full set."
   echo "- schedule (nightly.yml on main): NOT this file at all. nightly.yml calls .github/workflows/soak.yml — its \`soak-smoke\` (the 30-minute smoke on $SOAK_FLAVORS) plus the two advisory cluster legs (#327: the nightly used to call ci.yml, which forced its token ceiling to grant the publish scopes ci.yml's image/release jobs ask for)."
   echo
   echo "## Units: check names, test binaries, flavors"
@@ -1729,7 +1783,7 @@ self_test() {
       case $own in *" full "*) hit=true;; esac
       for x in $lu; do case $own in *" $x "*) hit=true;; esac; [ "$x" = pg ] && case $own in *" pgall "*) hit=true;; esac; done
       [ "$hit" = true ] || err "tests/$s.rs runs in [$lu] (its legs) but its own rule selects [$own]: a change to the suite would not run it there"
-    done < <( { legs | awk -v b="$s" '$1 == b && $2 != "*" && $3 != "none" && $3 != "child" { $1 = ""; $2 = ""; sub(/^  /, ""); print }'; star_units "$s"; } )
+    done < <( { legs | awk -v b="$s" '$1 == b && $2 != "*" && $3 != "none" && $3 != "child" && $3 != "own" { $1 = ""; $2 = ""; sub(/^  /, ""); print }'; star_units "$s"; } )
   done
   # 3. the two workflow files run exactly the binaries the legs say, in the jobs of their units
   local inv; inv=$(invocations | awk -F'\t' '{ print $1, $2 }' | sort -u)
@@ -1739,6 +1793,8 @@ self_test() {
     done < <(legs | awk -v b="$b" '$1 == b && $2 != "*" { $1 = ""; $2 = ""; print }'; star_units "$b")
     [ "$ok" = true ] || err "the workflow job '$j' runs binary '$b', but no leg of '$b' names a unit of that job: add it to LEGS (and the suite's path rule)"
   done <<<"$inv"
+  legs | awk '$1 == "failover_source" && $2 == "failover_purged_past_stops" && $3 == "own" { ok=1 } END { exit ok ? 0 : 1 }' \
+    || err "failover_purged_past_stops must be the integration own leg; none hides the shard-D purge run from the manifest audit"
   # 3a. a step whose commands live in a SCRIPT is still read as that step. A run: block that contains
   #     an interpolation is one GitHub expression with a length cap, so the big step bodies moved out
   #     to scripts/ and the workflow kept a short run: line -- scripts/ci-shard-d.sh is the integration
@@ -1892,6 +1948,13 @@ self_test() {
     local fl; fl=$(awk -v id="$j" '$0 ~ "^  " id ":" { f = 1; next } f && /^  [^ #]/ { exit } f && /- flavor:/ { printf "%s ", $3 }' "$(yml_of_job "$j")")
     [ "$fl" = "$SOAK_FLAVORS " ] || err "$(yml_of_job "$j")'s $j matrix flavors are '$fl', SOAK_FLAVORS is '$SOAK_FLAVORS'"
   done
+  # 4a. The Makefile fallback is rendered from this same matrix, not a second hand-kept list.
+  # `make -n` does not run cargo or any server; it only expands COMPOSE_DSNS for this comparison.
+  local fallback_dsns fallback_rc=0
+  fallback_dsns=$(make -n test-integration | sed -n "s/.*dsns='\([^']*\)'.*/\1/p") || fallback_rc=$?
+  [ "$fallback_rc" = 0 ] || err "make -n test-integration failed (rc $fallback_rc), so the fallback drift check could not run"
+  [ "$fallback_dsns" = "$(blocking_dsns)" ] \
+    || err "Makefile's COMPOSE_DSNS fallback differs from scripts/ci-cells.sh --blocking-dsns; derive it from MYSQL + MARIA instead of keeping a literal"
   [ -n "$(features_of)" ] || err "no features: [..] matrix in ci.yml's features job"
   # 5. with the build: every test of every binary belongs to a leg, and a job of that leg really runs
   #    it (the cells: unless a cell --skip matches it; any other job: its invocation's own filters);
@@ -2218,6 +2281,35 @@ PINS
     || die "--scope failed inside the self-test (a plain workflow_dispatch)"
   { grep -qx 'full=true' <<<"$sc" && grep -qx 'soak30=false' <<<"$sc"; } \
     || err "a plain workflow_dispatch lost the comprehensive set, or claimed the 30-minute soak: soak-smoke is soak.yml's job now (#327), so no run of ci.yml can have it (only the selected input changes the tier)"
+  # A main push uses the path map only for a readable, non-empty prose diff. The workflow sets
+  # PUSH_PATHS after checking BEFORE..SHA; tags and missing/zero/non-ancestor bases leave it false.
+  files=$'docs/guide.md\nREADME.md'
+  sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
+    || die "--scope failed inside the self-test (docs-only main push)"
+  { grep -qx 'units=none' <<<"$sc" && grep -qx 'code=false' <<<"$sc" &&
+    grep -qx 'heavy=false' <<<"$sc" && grep -qx 'full=false' <<<"$sc" &&
+    grep -qxF 'cells=[]' <<<"$sc" && grep -qx 'e2e=false' <<<"$sc" &&
+    grep -qx 'soak=false' <<<"$sc" && grep -qx 'cluster=false' <<<"$sc"; } \
+    || err "a docs-only main push did not select only the prose scope"
+  files=$'docs/nested/guide.md\nnotes.md'
+  sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
+    || die "--scope failed inside the self-test (nested prose main push)"
+  grep -qx 'units=none' <<<"$sc" || err "nested docs and a root Markdown file were not recognised as prose"
+  files=$'docs/guide.md\nsrc/engine.rs'
+  sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
+    || die "--scope failed inside the self-test (docs plus code main push)"
+  grep -qx 'full=true' <<<"$sc" || err "a docs-plus-code main push did not keep the full run"
+  for files in 'src/engine.rs' 'scripts'/example.md '.github/workflows/ci.yml' 'LICENSE' 'README'; do
+    sc=$(EVENT=push PUSH_PATHS=true scope <<<"$files" 2>/dev/null) \
+      || die "--scope failed inside the self-test (non-prose main push)"
+    grep -qx 'full=true' <<<"$sc" || err "a non-prose main push [$files] did not keep the full run"
+  done
+  sc=$(EVENT=push PUSH_PATHS=true scope <<<'' 2>/dev/null) \
+    || die "--scope failed inside the self-test (unavailable main push diff)"
+  grep -qx 'full=true' <<<"$sc" || err "an unavailable main push diff did not fail closed to full"
+  sc=$(EVENT=push PUSH_PATHS=false scope <<<'docs/guide.md' 2>/dev/null) \
+    || die "--scope failed inside the self-test (main push without a readable diff)"
+  grep -qx 'full=true' <<<"$sc" || err "a main push without PUSH_PATHS did not keep the full run"
   # 9. --names and --soak30-names: the check names a run of either file reports must come from the map,
   #    so the ids asked for must exist in ci.yml or soak.yml, the 30-minute names must be soak.yml's own
   #    soak-smoke names -- and they must never be a line of any --jobs set, which is what keeps a pull
@@ -2349,7 +2441,7 @@ src/totally_new_module.rs                 | full                                
   #     established): the ADVISORY nightly job that publishes the rates docs/performance.md cites from
   #     tests/bench_throughput.rs. It has one contract and four things that must stay true: it runs on
   #     the schedule and a manual run ONLY (never a pull request, never required), it is continue-on-error
-  #     and needs nothing, it runs scripts/throughput-check.sh (the script that refuses to publish a run
+  #     and depends only on build-release, it runs scripts/throughput-check.sh (the script that refuses to publish a run
   #     that cannot be trusted and holds no rate budget at all), and it measures the three legs of the
   #     flavor families in release, with the rounds the script is told to require. A job can drift out of
   #     every one of those without any test failing, which is what this rule is for: the report a doc
@@ -2373,19 +2465,18 @@ src/totally_new_module.rs                 | full                                
   [ -n "$tp" ] || err "$nl has no throughput job: the nightly publishes no throughput table, so docs/performance.md has no run id to cite"
   grep -qxF '    continue-on-error: true' <<<"$tp" \
     || err "the nightly throughput job is not continue-on-error: an advisory report that cannot be trusted is an ::error:: to read, never a red that blocks (the owner: a slower number is never red)"
-  grep -qxF '    needs: []' <<<"$tp" \
-    || err "the nightly throughput job needs another job: an advisory report is judged on nothing (the same shape as the scale job)"
+  grep -qxF '    needs: [build-release]' <<<"$tp" \
+    || err "the nightly throughput job does not need build-release: its release binaries would come from a different run"
   tp_if=$(awk '/^  throughput:[[:space:]]*$/ { f = 1; next } f && /^  [^ #]/ { exit } f && /^    if:/ { sub(/^    if:[[:space:]]*/, ""); print; exit }' "$nl" 2>/dev/null)
   case $tp_if in *pull_request*) err "the nightly throughput job's if names pull_request ($tp_if): no pull request runs it";; esac
-  # The three jobs are the whole nightly (the two reports here and the `soak` call of soak.yml, #327),
-  # and each manual `*_only` input gates the OTHER two: a branch that
-  # proves one report must not pay the runner minutes of the other two (a cold release build of the lib
-  # tests is ~40 min of it). A dropped gate is not wrong, it is just a nightly that costs three times what
+  # Each manual `*_only` input gates the other jobs: a branch that proves one report must not pay the
+  # runner minutes of the others. A dropped gate is not wrong, it is just a nightly that costs more than
   # it was asked for, so nothing but this pin would ever notice.
   job_block() { awk -v key="  $1:" 'index($0, key) == 1 { f = 1; next } f && /^  [^ #]/ { exit } f { print }' "$nl"; }
-  local jb j want_if block
+  local jb j want_if block br
   for jb in 'scale:inputs.throughput_only != true' \
-            'throughput:inputs.scale_only != true' \
+            'throughput:!cancelled() && inputs.scale_only != true' \
+            'build-release:inputs.scale_only != true' \
             'soak:inputs.scale_only != true && inputs.throughput_only != true'; do
     j=${jb%%:*}; want_if=${jb#*:}
     block=$(job_block "$j")
@@ -2393,10 +2484,19 @@ src/totally_new_module.rs                 | full                                
     grep -qF -- "if: \${{ $want_if }}" <<<"$block" \
       || err "$nl's $j job is not gated by 'if: \${{ $want_if }}': a manual run of the other report(s) would run it anyway, so proving one advisory report pays for all three"
   done
+  br=$(job_block build-release)
+  grep -qxF '    continue-on-error: true' <<<"$br" \
+    || err "the nightly release build is not advisory: a failed build must reach the throughput report"
+  for want in 'cargo build --locked --release --bins --test bench_throughput' \
+              'name: nightly-release-bins' 'release-bins/bench_throughput' 'release-bins/lazyview' \
+              'if-no-files-found: error'; do
+    grep -qF -- "$want" <<<"$br" \
+      || err "the nightly release build lost '$want': the shared artifact would not contain both release binaries"
+  done
   unset -f job_block 2>/dev/null || true
   for want in 'scripts/throughput-check.sh' '--summary "$GITHUB_STEP_SUMMARY"' '--leg' '--flavor' '--rounds 3' '--json' \
-              'cargo build --locked --release --bins --test bench_throughput' 'cargo test --locked --release --test bench_throughput' \
-              'LAZYVIEW_TEST_ENGINE_BIN: target/release/lazyview' 'LAZYVIEW_TEST_BENCH_REPS: "3"' \
+              'nightly-release-bins' 'release-bins/bench_throughput' \
+              'LAZYVIEW_TEST_ENGINE_BIN: release-bins/lazyview' 'LAZYVIEW_TEST_BENCH_REPS: "3"' \
               'flavor: mysql97' 'flavor: mariadb123' 'leg: source' 'leg: pg' 'pg_dsn: pg19=' \
               'name: throughput-${{ matrix.name }}'; do
     grep -qF -- "$want" <<<"$tp" \
@@ -2416,7 +2516,7 @@ src/totally_new_module.rs                 | full                                
               '--cells "$LV_TEST_LOGS/cells-${{ matrix.name }}.tsv"' \
               '--legs "${{ matrix.leg }}"' '--verdict "$LV_TEST_LOGS/guard-${{ matrix.name }}.verdict"' \
               '--issue-body' 'if: ${{ !cancelled() }}' \
-              '--remeasure-cmd' 'tee "$LV_GUARD_REMEASURE_LOG"' \
+              '--remeasure-cmd' 'release-bins/bench_throughput --exact' 'tee "$LV_GUARD_REMEASURE_LOG"' \
               'tmp/out/ci-test-logs/'; do
     grep -qF -- "$want" <<<"$tp" \
       || err "the nightly throughput job lost '$want': the guard, the committed band it gates on, the cells of the run it may judge, the leg it gates, the verdict the report job reads, or the second independent draw a red needs -- a guard that lost one of these still prints green"
@@ -2506,6 +2606,11 @@ src/totally_new_module.rs                 | full                                
     case $bgn in
       integration-*) grep -qxF 'integration	test-bins-integration-${{ matrix.run }}' <<<"$bdl" \
         || err "the integration cells do not download test-bins-integration-\${{ matrix.run }}: the archives of the cells are per run";;
+      cluster)
+        for bj in failover-async galera114 pxc84 gr84; do
+          grep -qE "^${bj}[[:space:]]+test-bins-cluster$" <<<"$bdl" \
+            || err "cluster lane $bj does not download test-bins-cluster: all four lanes use the shared archive"
+        done;;
       *) grep -qxF "$bgn	test-bins-$bgn" <<<"$bdl" || err "job $bgn does not download test-bins-$bgn, its own archive (or it is no job of $CI_YML any more: drop it from ARCHIVE_JOBS)";;
     esac
   done <<<"$bg"
@@ -2513,6 +2618,9 @@ src/totally_new_module.rs                 | full                                
     [ -n "$bj" ] && [ "$bj" != build-tests ] || continue
     case $bj in
       integration) [ "$bn" = 'test-bins-integration-${{ matrix.run }}' ] || err "the integration cells download '$bn': their archive is test-bins-integration-\${{ matrix.run }}";;
+      failover-async|galera114|pxc84|gr84)
+        [ "$bn" = test-bins-cluster ] && grep -qE '^cluster[[:space:]]' <<<"$bg" \
+          || err "cluster lane $bj downloads '$bn': expected the shared test-bins-cluster archive";;
       *) [ "$bn" = "test-bins-$bj" ] && grep -q "^$bj	" <<<"$bg" || err "job $bj downloads '$bn': a job downloads only its own archive, test-bins-<job id>, and its id is in ARCHIVE_JOBS";;
     esac
   done <<<"$bdl"
@@ -2531,6 +2639,7 @@ src/totally_new_module.rs                 | full                                
 case ${1:-} in
   --select) shift; select_units "$@";;
   --cells) shift; cells_json "$@";;
+  --blocking-dsns) blocking_dsns;;
   --jobs) shift; jobs_of "$@";;
   --names) shift; for j in "$@"; do job_name "$j"; done;;
   --nightly-jobs) echo $NIGHTLY_JOBS;;   # the job ids of soak.yml, the graph nightly.yml calls (#327)

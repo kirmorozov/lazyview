@@ -6,11 +6,11 @@ changes operator-visible behaviour carries its own line here. The GitHub Release
 **links the section for that release** instead of restating it, so nobody has to keep two copies
 of the same text.
 
-A version named below is the release the change arrives in. *v0.2.0* is the release that makes the
-definitions table read-only for the service
-([server setup](server-setup.md#advanced-setup-recommended-for-production)); it was published on
-2026-12-27 ([release](https://github.com/kirmorozov/lazyview/releases/tag/v0.2.0)). The section
-below describes upgrading from v0.1.0 to that release.
+**State of the project:** [version 0.2.0](https://github.com/kirmorozov/lazyview/releases/tag/v0.2.0)
+is published (2026-12-27). Test it beside your existing queries first: lazyview only ever reads your
+source tables. The release makes the definitions table read-only for the service
+([server setup](server-setup.md#advanced-setup-recommended-for-production)). A version named below is
+the release the change arrives in; the section below describes upgrading from v0.1.0 to that release.
 
 ## Upgrading from v0.1 to v0.2
 

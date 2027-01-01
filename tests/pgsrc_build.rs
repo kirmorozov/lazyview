@@ -166,16 +166,24 @@ async fn run_build_read(
         .with_context(|| format!("preparing the build read: {text}"))?;
     let names: Vec<String> = st.columns().iter().map(|c| c.name().to_string()).collect();
     let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut chunk: Vec<Vec<Value>> = Vec::new();
     loop {
-        // Two rows per `FETCH`: the chunking path itself, not one big fetch.
-        let chunk = read
-            .next_chunk(ChunkRows::new(2)?)
+        // One row per `FETCH`, handed back the way the fill hands back a written chunk
+        // (`BuildRead::recycle`): the chunking path itself, not one big fetch, and every row after
+        // the first is read into a recycled row vector — a NULL cell and each decoded form included.
+        let got = read
+            .next_chunk(ChunkRows::new(1)?, &mut chunk)
             .await
             .with_context(|| format!("the build read after {} row(s)", rows.len()))?;
-        if chunk.is_empty() {
+        if got == 0 {
             break;
         }
-        rows.extend(chunk);
+        rows.extend(chunk.iter().cloned());
+        read.recycle(&mut chunk);
+        anyhow::ensure!(
+            chunk.is_empty(),
+            "recycle takes back every row of the chunk"
+        );
     }
     read.finish().await.context("finishing the build read")?;
     Ok((names, rows))
@@ -843,9 +851,12 @@ async fn pgsrc_build_read_runs_the_session_forms_the_codec_decodes() {
             .unwrap();
         got.push((name.into(), v));
     }
-    read.next_chunk(ChunkRows::new(10).expect("10 rows is a chunk"))
-        .await
-        .unwrap();
+    read.next_chunk(
+        ChunkRows::new(10).expect("10 rows is a chunk"),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
     read.finish().await.unwrap();
     drop(reader);
     drop(session);

@@ -260,6 +260,7 @@ pub(crate) const CREATE_STATE: &str = "CREATE TABLE IF NOT EXISTS `_lazyview_sta
   `pending_indexes` MEDIUMTEXT NULL,
   `built_indexes` MEDIUMTEXT NULL,
   `carry_indexes` MEDIUMTEXT NULL,
+  `resume_at` MEDIUMTEXT NULL,
   `refreshed_at` TIMESTAMP(3) NULL,
   `updated_at` TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   PRIMARY KEY (`name`, `target`)
@@ -384,6 +385,15 @@ pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
         STATE,
         "carry_indexes",
         "MEDIUMTEXT NULL AFTER `built_indexes`",
+    ),
+    (
+        // #1089: where this view's table is known to hold every change logged before, when that
+        // is past the saved position ([`set_resume_at`]). Written only when a source DDL's
+        // same-reads swap could not move the saved position past the DDL; a start that resumes
+        // the table there does not replay the DDL into a plan read after it.
+        STATE,
+        "resume_at",
+        "MEDIUMTEXT NULL AFTER `carry_indexes`",
     ),
 ];
 
@@ -679,6 +689,8 @@ pub(crate) const REQUIRED: &[(&str, &[&str])] = &[
             // The carry of a rebuild that has not been created on the new table yet (kind 3), the
             // only place the shape of an operator's index is kept once the old table is dropped.
             "carry_indexes",
+            // #1089: the position the view's table is known to hold every change before.
+            "resume_at",
             "refreshed_at",
             "updated_at",
         ],
@@ -1322,6 +1334,9 @@ pub struct StateRow {
     pub definition_id: u64,
     pub hash: String,
     pub state: String,
+    /// The mode the row was last written under (`full` or `incremental`, `unknown` without a
+    /// plan): a start resumes no table its last run kept in `full` mode (`Engine::try_resume`).
+    pub mode: String,
     /// The table was created by lazyview (and may be replaced or dropped by it).
     pub managed: bool,
     /// The access plan EXPLAIN text written with the state (NULL before the column existed).
@@ -1381,27 +1396,11 @@ pub async fn load_state_for_definition<'a>(
 }
 
 const STATE_SELECT_MYSQL: &str =
-    "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `managed`, \
-     `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
+    "SELECT `name`, `target`, `definition_id`, `definition_hash`, `state`, `mode`, \
+     `managed`, `access`, `rebuild_served`, CAST(`pending_indexes` AS CHAR), \
      CAST(`failed_indexes` AS CHAR), CAST(`built_indexes` AS CHAR), \
      CAST(`carry_indexes` AS CHAR) \
      FROM `_lazyview_state`";
-
-#[allow(clippy::type_complexity)]
-type StateRowTuple = (
-    String,
-    String,
-    u64,
-    String,
-    String,
-    i64,
-    Option<String>,
-    i64,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
 
 fn state_select_mysql(for_definition: bool) -> String {
     let mut sql = STATE_SELECT_MYSQL.to_string();
@@ -1411,26 +1410,33 @@ fn state_select_mysql(for_definition: bool) -> String {
     sql
 }
 
-fn map_state_rows(rows: Vec<StateRowTuple>) -> HashMap<(String, String), StateRow> {
+/// Decode by column: thirteen values do not fit a mysql_async row tuple.
+fn map_state_rows(rows: Vec<mysql_async::Row>) -> Result<HashMap<(String, String), StateRow>> {
+    fn col<T: FromValue>(r: &mut mysql_async::Row, i: usize) -> Result<T> {
+        match r.take_opt::<T, usize>(i) {
+            Some(Ok(v)) => Ok(v),
+            Some(Err(e)) => anyhow::bail!("_lazyview_state column {i}: unexpected value {:?}", e.0),
+            None => anyhow::bail!("_lazyview_state column {i} is missing"),
+        }
+    }
     rows.into_iter()
-        .map(
-            |(n, t, id, hash, state, managed, access, served, pending, failed, built, carried)| {
-                state_row(
-                    n,
-                    t,
-                    id,
-                    hash,
-                    state,
-                    managed != 0,
-                    access,
-                    served,
-                    pending,
-                    failed,
-                    built,
-                    carried,
-                )
-            },
-        )
+        .map(|mut r| {
+            Ok(state_row(
+                col(&mut r, 0)?,
+                col(&mut r, 1)?,
+                col(&mut r, 2)?,
+                col(&mut r, 3)?,
+                col(&mut r, 4)?,
+                col(&mut r, 5)?,
+                col::<i64>(&mut r, 6)? != 0,
+                col(&mut r, 7)?,
+                col(&mut r, 8)?,
+                col(&mut r, 9)?,
+                col(&mut r, 10)?,
+                col(&mut r, 11)?,
+                col(&mut r, 12)?,
+            ))
+        })
         .collect()
 }
 
@@ -1444,11 +1450,11 @@ async fn load_state_mysql_where(
     name: Option<&str>,
 ) -> Result<HashMap<(String, String), StateRow>> {
     let sql = state_select_mysql(name.is_some());
-    let rows: Vec<StateRowTuple> = match name {
+    let rows: Vec<mysql_async::Row> = match name {
         Some(name) => conn.exec(sql.as_str(), (name,)).await?,
         None => conn.query(sql.as_str()).await?,
     };
-    Ok(map_state_rows(rows))
+    map_state_rows(rows)
 }
 
 /// One `_lazyview_state` row as the engine sees it — the one mapping both families'
@@ -1462,6 +1468,7 @@ pub(crate) fn state_row(
     id: u64,
     hash: String,
     state: String,
+    mode: String,
     managed: bool,
     access: Option<String>,
     served: i64,
@@ -1480,6 +1487,7 @@ pub(crate) fn state_row(
             definition_id: id,
             hash,
             state,
+            mode,
             managed,
             access,
             rebuild_served: served.max(0) as u64,
@@ -1900,6 +1908,60 @@ pub async fn set_carry_indexes<'a>(
         render_carry_indexes(list),
     )
     .await
+}
+
+/// #1089: records where one view and target's table holds every change logged before (`at`, the
+/// [`crate::source::Position`] text), or clears the record (`None`). The engine writes it when a
+/// source DDL's same-reads swap could not move the saved position past the DDL, because another
+/// view still held it, and the view itself had applied everything before the DDL. A start whose
+/// saved position is below it resumes the table there instead of replaying the DDL. Only this
+/// column is written; a row that does not exist yet is not created here.
+pub async fn set_resume_at<'a>(
+    conn: impl Into<MetaConn<'a>>,
+    name: &str,
+    target: &str,
+    at: Option<&str>,
+) -> Result<()> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::set_index_record(
+                client,
+                schema,
+                "resume_at",
+                name,
+                target,
+                at.map(str::to_string),
+            ))
+            .await;
+        }
+    };
+    conn.exec_drop(
+        "UPDATE `_lazyview_state` SET `resume_at` = ? WHERE `name` = ? AND `target` = ?",
+        (at, name, target),
+    )
+    .await?;
+    Ok(())
+}
+
+/// #1089: every `(name, target)` whose state row records a resume position ([`set_resume_at`]),
+/// with that position's text. Read once per start.
+pub async fn load_resume_at<'a>(
+    conn: impl Into<MetaConn<'a>>,
+) -> Result<HashMap<(String, String), String>> {
+    let conn = match conn.into() {
+        MetaConn::Mysql(c) => c,
+        MetaConn::Postgres { client, schema } => {
+            return Box::pin(postgres::load_resume_at(client, schema)).await;
+        }
+    };
+    let rows: Vec<(String, String, String)> = conn
+        .query(
+            "SELECT `name`, `target`, CAST(`resume_at` AS CHAR) FROM `_lazyview_state` \
+             WHERE `resume_at` IS NOT NULL",
+        )
+        .await?;
+    Ok(rows.into_iter().map(|(n, t, at)| ((n, t), at)).collect())
 }
 
 /// Removes leftover error rows of a definition under other names (e.g. `#7` before it parsed).

@@ -1,6 +1,6 @@
 //! startup: what `lazyview run` does before the loop - connect, adopt, check the server, load the definitions.
 use crate::accumulate::{RebuildReason, RebuildReasons, ViewDirty};
-use crate::analyze::{self, ViewPlan};
+use crate::analyze::{self, Mode, ViewPlan};
 use crate::binlog::{self, Position};
 use crate::catalog::Catalog;
 use crate::config::{Config, MissingBinlog, StartMode};
@@ -11,7 +11,7 @@ use crate::engine::connect::{
     source_opts, with_access_hint, HealBackoff, RoleConn, SourceConn, SourceConnection,
 };
 use crate::engine::fence::{leader_holds, publish_leader, run_lock_beat, ExecutedRenders};
-use crate::engine::plan::mode_name;
+use crate::engine::plan::{mode_name, FULL_MODE};
 use crate::engine::*;
 use crate::engine::{
     BuildKind, CatalogFailures, Engine, ImageRefusals, LeaderState, LeaderWriteGate,
@@ -97,8 +97,9 @@ pub(super) fn retention_warning(hours: Option<&str>) -> Option<String> {
     match hours.and_then(|h| h.trim().parse::<u64>().ok()) {
         Some(h) if h >= 12 => None,
         other => Some(format!(
-            "Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume and \
-             rebuilds all views. Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);",
+            "Amazon RDS/Aurora binlog retention is {}; after an outage longer than that lazyview cannot resume: \
+             the start stops with an error and the views need a rebuild (LAZYVIEW_START_MODE=rebuild). \
+             Run once: CALL mysql.rds_set_configuration('binlog retention hours', 24);",
             other
                 .map(|h| format!("{h} hours"))
                 .unwrap_or_else(|| "not set (binlogs are purged within minutes)".into())
@@ -799,6 +800,7 @@ impl Engine {
         // (R-01, budget PR M4): the counter and stop-keep at the put/child/parent call sites of
         // `crate::accumulate` read it as one relaxed load per keep, never resolve anything.
         crate::accumulate::set_cascade_budget(cfg.mem.cascade_hold_bytes as u64);
+        crate::lookback::set_hop_budget(cfg.mem.hop_hold_bytes as u64);
         // The XA pot's bound travels with them (review R-01 / R-7.2, PR #588): the shared `xa` kind
         // publishes the bound it enforces next to the bytes it holds, and the two are written from
         // this one call, so `/metrics` cannot show an operator a budget the engine does not apply.
@@ -939,6 +941,9 @@ impl Engine {
             table_ids: HashMap::new(),
             shapes: HashMap::new(),
             readahead: HashMap::new(),
+            resume_points: HashMap::new(),
+            resume_wait: None,
+            resume_recorded: HashSet::new(),
             idx_read: HashMap::new(),
             idx_epoch,
             idx_tx,
@@ -1253,6 +1258,11 @@ impl Engine {
             .run(async |c| meta::load_identity(c, &e.cfg.instance_id).await)
             .await?
             .filter(|s| !s.is_empty());
+        // #1089: the cursor was written by another server, whose binlog positions the views'
+        // `resume_at` records name too: none of them means anything here.
+        let other_server = saved_identity
+            .as_ref()
+            .is_some_and(|s| !identity.is_empty() && *s != identity);
         // `(why, gone)`: `gone` = the saved file verifiably no longer exists on the source.
         let unusable = if pg_stop.is_some() {
             pg_stop
@@ -1466,6 +1476,12 @@ impl Engine {
             source: (!identity.is_empty()).then_some(identity.as_str()),
         });
         e.boundary = start.clone();
+        // #1089: the views' own resume positions, in this server's coordinates only (a rebuild
+        // resumes no table; an adopted cursor, or one still in another server's coordinates, makes
+        // every record meaningless here; the PostgreSQL family adopts no DDL in place).
+        if !rebuild_all && !other_server && !e.foreign_start && !e.stream_is_postgres() {
+            e.load_resume_points().await?;
+        }
         // Read the definitions only now that `start` is fixed: a definition committed while the engine
         // starts is then in this snapshot, in the stream from `start`, or both (reloading an unchanged
         // definition is a no-op). Read before the position, a commit in between was in neither and its
@@ -1485,6 +1501,9 @@ impl Engine {
         // The wave's builds hold their own clones; the engine keeps none (the export session closes
         // with the last read that took the snapshot).
         e.pg_first_build = None;
+        // #1089: the records describe this start's resume only; a view resumed later in the run
+        // (a definition reloaded) resumes at the boundary it is resumed at.
+        e.resume_points.clear();
         e.rebuild_routes();
 
         if e.slots.is_empty() {
@@ -1929,6 +1948,20 @@ impl Engine {
             // rebuild on every start (guard R1 of #320).
             self.slots[idx].rebuild_served = served_sofar(&states, d.id, &plan.name, &d.targets);
             let mut build = d.targets.clone();
+            // A table kept in full mode is never resumed: by this plan, or by the last run whatever
+            // the plan is now (its rows' `mode`, e.g. a source DDL while the engine was stopped made
+            // the definition incremental). The changes such a table deferred to its refresh slot
+            // are not in the saved position: the engine's floor leaves a maintained full-mode
+            // version's own buffer out (`lag::engine_floor_skips`), so no replay from that
+            // position has them and a resumed table would miss them for good. A whole read has
+            // them ([`BuildKind::Start`]).
+            let kept_full = matches!(plan.mode, Mode::Full(_))
+                || d.targets.iter().any(|t| {
+                    states
+                        .get(&(plan.name.clone(), t.clone()))
+                        .is_some_and(|r| r.mode == FULL_MODE)
+                });
+            let mut start_read = false;
             let rebuild_requested = d.rebuild != self.slots[idx].rebuild_served;
             let mut build_reasons = if resume {
                 RebuildReasons::default()
@@ -1940,6 +1973,10 @@ impl Engine {
                 info!(view = %plan.name, "rebuild requested (_lazyview.rebuild = {})", d.rebuild);
                 self.slots[idx].rebuild_asked = Some(self.boundary.to_position());
                 self.slots[idx].rebuild_ack = Some(d.rebuild);
+            } else if resume && kept_full {
+                info!(view = %plan.name, "kept in full mode: built from a whole read at the start, \
+                      not resumed (the changes it deferred are not in the saved position)");
+                start_read = true;
             } else if resume {
                 match self.try_resume(idx, &plan).await {
                     Ok(rest) => build = rest,
@@ -1972,7 +2009,12 @@ impl Engine {
             let name = plan.name.clone();
             if self.slots[idx].live.is_none() {
                 // Nothing was resumed: the view's first build.
-                self.start_next(idx, plan, name, build, BuildKind::Replace, build_reasons)
+                let kind = if start_read {
+                    BuildKind::Start
+                } else {
+                    BuildKind::Replace
+                };
+                self.start_next(idx, plan, name, build, kind, build_reasons)
                     .await;
                 continue;
             }
@@ -2026,7 +2068,10 @@ impl Engine {
             .collect();
         for (name, t) in orphans {
             info!(view = %name, target = %t, "definition no longer exists; removing its table");
-            self.drop_owned(&name, &t).await;
+            let def_id = states
+                .get(&(name.clone(), t.clone()))
+                .map(|r| r.definition_id);
+            self.drop_owned(&name, &t, def_id).await;
         }
         // State rows without a table of definitions deleted or disabled while lazyview was
         // stopped (views in error, waiting or never built): nothing else removes them.
@@ -2075,11 +2120,21 @@ impl Engine {
                 let schema = self.schema.clone();
                 let dropped = self
                     .on_target(SOURCE_TARGET, async |c, _| {
-                        c.drop_table(&schema, &table, &Metrics::default()).await
+                        let marker = c
+                            .table_marker(&schema, &table)
+                            .await?
+                            .filter(|m| m.starts_with(crate::target::MARKER_PREFIX))
+                            .ok_or_else(|| crate::target::foreign_table_error(&schema, &table))?;
+                        c.drop_table(&schema, &table, &marker, &Metrics::default())
+                            .await
                     })
                     .await;
                 if let Err(e) = dropped {
-                    warn!("dropping {table}: {e:#}");
+                    if crate::target::is_foreign_table(&e) {
+                        error!("{e:#}");
+                    } else {
+                        warn!("dropping {table}: {e:#}");
+                    }
                 }
             }
         }
@@ -2184,6 +2239,8 @@ impl Engine {
             retry_at: None,
             down: BTreeMap::new(),
             asked: BTreeMap::new(),
+            // Nothing is down yet.
+            down_due: None,
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
@@ -2192,7 +2249,7 @@ impl Engine {
             test_panics: Default::default(),
             whole_refusals: 0,
             loud_global_read: false,
-            replan_after: false,
+            pending_replan: None,
             rebuild_asked: None,
             // The value that decides a rebuild request is set after the plan (load_slots,
             // `served_sofar`); a slot without a plan never asks, and `reload_definitions`
@@ -2225,15 +2282,65 @@ impl Engine {
             || s.retired.iter().any(|(n, _)| n == name)
     }
 
+    /// #1089: reads the views' `resume_at` records ([`meta::load_resume_at`]) into
+    /// [`Engine::resume_points`], keeping the ones past the run's resume position and not past the
+    /// binlog's end the start read (`replay_until`). Any other record says nothing this run can
+    /// use, and could only mislead a later one (a position that is behind the saved one now would
+    /// read as ahead of it once the binlog numbering started over), so it is cleared. One read per
+    /// start, plus one statement per record cleared.
+    pub(super) async fn load_resume_points(&mut self) -> Result<()> {
+        let rows = self
+            .meta
+            .run(async |c| meta::load_resume_at(c).await)
+            .await?;
+        let start = self.boundary.to_position();
+        for ((name, target), text) in rows {
+            let at = self.flavor.parse_cursor(&text).map(|c| c.to_position());
+            match at {
+                Some(at) if at > start && self.replay_until.as_ref().is_some_and(|u| at <= *u) => {
+                    self.resume_points.insert((name, target), at);
+                }
+                _ => {
+                    self.meta
+                        .run(async |c| meta::set_resume_at(c, &name, &target, None).await)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// #1089: the position a resumed version of view `name` on `targets` starts being fed from: the
+    /// lowest of the targets' [`Engine::resume_points`], `None` unless every target has one (a
+    /// target without a record holds only what the run's resume position promises).
+    pub(super) fn resume_at_of(&self, name: &str, targets: &[String]) -> Option<Position> {
+        let mut lowest: Option<&Position> = None;
+        for t in targets {
+            let at = self.resume_points.get(&(name.to_string(), t.clone()))?;
+            if lowest.is_none_or(|l| at < l) {
+                lowest = Some(at);
+            }
+        }
+        lowest.cloned()
+    }
+
     /// Existing tables are reused per target: a ready state with the same definition hash and a
     /// table whose columns match the plan's layout. Returns the targets that still need a build
     /// (unreachable ones included: they are built once they answer).
+    ///
+    /// Never for a table kept in full mode, by the plan or by the last run's rows: `load_slots`
+    /// builds those from a whole read ([`BuildKind::Start`] says why).
     pub(super) async fn try_resume(
         &mut self,
         idx: usize,
         plan: &Arc<ViewPlan>,
     ) -> Result<Vec<String>> {
+        debug_assert!(
+            !matches!(plan.mode, Mode::Full(_)),
+            "a full-mode view is built at a start, never resumed"
+        );
         let s = &self.slots[idx];
+        let def_id = s.def_id;
         let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
         // #471: the hashes this view's own statement may have been saved under (a one-statement
         // definition is saved whole, its `;` included; one with declarations, by the statement
@@ -2280,6 +2387,7 @@ impl Engine {
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
             let kind = self.targets[&t].kind;
+            let marker = target::marker(&name, def_id);
             // #278 (E7 (c) PG): the physical names this view's declarations take on this target.
             let naming = self.decl_naming(&t, &name);
             // The names lazyview built here from a declaration (kind 2), computed before the
@@ -2299,19 +2407,32 @@ impl Engine {
                             // a key refusal is propagated as an operator action, never collapsed to
                             // `false` and sent to the build path.
                             match conn.has_row_index(&ts, &name, &layout).await {
-                                Ok(true) => Ok(target::decls::shape_matches(
-                                    conn,
-                                    &srv,
-                                    &ts,
-                                    &name,
-                                    &name,
-                                    &layout,
-                                    &slot_decls,
-                                    &naming,
-                                    &built,
-                                )
-                                .await
-                                .unwrap_or(false)),
+                                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log
+                                // k + k log 2U)) per UNIQUE declaration, summed over the view's
+                                // declarations (D, n, S, k, U as defined there). Runs: start/resume
+                                // of a view (`try_resume`), once per target.
+                                Ok(true) => {
+                                    let fits = target::decls::shape_matches(
+                                        conn,
+                                        &srv,
+                                        &ts,
+                                        &name,
+                                        &name,
+                                        &layout,
+                                        &slot_decls,
+                                        &naming,
+                                        &built,
+                                    )
+                                    .await
+                                    .unwrap_or(false);
+                                    if !fits {
+                                        return Ok(false);
+                                    }
+                                    crate::engine::build::own_table_for_build(
+                                        conn, kind, &ts, &name, &marker, &layout, true,
+                                    )
+                                    .await
+                                }
                                 Ok(false) => Ok(false),
                                 Err(e) if target::is_key_refused(&e) => Err(e),
                                 // Other catalog failures retain the old resume behaviour: this
@@ -2420,6 +2541,9 @@ impl Engine {
                 }
             }
             // A target that goes silent here ends its own turn, never the resume (#530).
+            // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U)) per
+            // UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as defined
+            // there). Runs: start/resume of a view (`try_resume`), once per target.
             if let Err(e) = self.record_owed_at_start(idx, t, &name, &layout).await {
                 self.drop_decl_conn_on(t, &e);
                 warn!(view = %name, target = %t, "reading the index set at resume got no answer; the online pass retries it: {t}: {e:#}");
@@ -2429,6 +2553,24 @@ impl Engine {
         let catalog_head = self.plan_head(idx, plan);
         let mut dirty = ViewDirty::for_plan(plan);
         dirty.cache = cache;
+        // #1089: where every resumed target's table is known to hold all changes before, when the
+        // run before recorded one past this run's resume position (a same-reads swap whose save
+        // another view held, [`Engine::record_resume_at`]). The lowest of them; none unless every
+        // resumed target has one.
+        let resume_at = self.resume_at_of(&name, &resumed);
+        if let Some(at) = &resume_at {
+            self.resume_recorded.insert(self.slots[idx].def_id);
+            if self.resume_wait.as_ref().is_none_or(|w| at < w) {
+                self.resume_wait = Some(at.clone());
+            }
+            info!(
+                view = %name,
+                position = %at,
+                resume = %self.boundary,
+                "the view's table holds every change before a position past the run's resume \
+                 position: what the stream replays before it is history, and the view is fed from it"
+            );
+        }
         self.slots[idx].live = Some(Version {
             plan: plan.clone(),
             layout,
@@ -2445,8 +2587,13 @@ impl Engine {
             table_heads: HashMap::new(),
             // The run's resume position (`boundary` is the start until the stream opens, and only
             // the start resumes): the run before this one applied every change before it here.
-            table_from: self.boundary.to_position(),
+            table_from: resume_at
+                .clone()
+                .unwrap_or_else(|| self.boundary.to_position()),
+            resume_at,
         });
+        // A new live version, with no lag entry yet.
+        self.slots[idx].sync_down_due();
         self.slots[idx].sync_declared_keys();
         // The seed read above enforced the cascade cache's byte budget (R-01, budget PR M4):
         // account the resumed version's cache with the one walk and latch the gap on every route
@@ -2484,7 +2631,15 @@ pub(super) mod managed_service_tests {
     pub(crate) fn retention_below_twelve_hours_warns() {
         assert!(retention_warning(Some("12")).is_none());
         assert!(retention_warning(Some(" 24 ")).is_none());
-        assert!(retention_warning(Some("11")).unwrap().contains("11 hours"));
+        let warning = retention_warning(Some("11")).unwrap();
+        assert!(warning.contains("11 hours"));
+        assert!(warning.contains("cannot resume"));
+        assert!(warning.contains("start stops with an error"));
+        assert!(warning.contains("views need a rebuild"));
+        assert!(warning.contains("LAZYVIEW_START_MODE=rebuild"));
+        assert!(warning.contains("CALL mysql.rds_set_configuration('binlog retention hours', 24)"));
+        assert!(!warning.contains("rebuilds all views"));
+        assert!(!warning.contains('\n'));
         assert!(retention_warning(Some("0")).unwrap().contains("0 hours"));
         for unset in [None, Some(""), Some("NULL"), Some("x")] {
             assert!(

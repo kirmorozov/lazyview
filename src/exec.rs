@@ -137,38 +137,60 @@ impl HopStatement {
     /// The (link, id) pairs of the rows one statement answered, in the statement's own order: the
     /// chunk's links and the partner's column count, which is what the statement's shape was built
     /// from. A row that does not have that shape is not an answer to the statement: it is dropped.
+    /// Each row is its values in statement order, the neutral rows both source families answer.
     pub(crate) fn rows(
         c: &[Tuple],
         n: usize,
         rows: Vec<Vec<mysql_async::Value>>,
     ) -> Vec<(Tuple, Key)> {
-        // A labeled statement (any non-integer link in the chunk) puts the link's index in the chunk
-        // first: the pair carries the item's own link bytes (`complete` groups by those).
-        let labeled = c
-            .iter()
-            .any(|l| !l.iter().all(|d| matches!(d, Datum::Int(_))));
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let vals: Vec<Datum> = row.into_iter().map(Datum::from_value).collect();
-            let (link, rest): (Tuple, &[Datum]) = if labeled {
-                let i = match vals.first() {
-                    Some(Datum::Int(i)) if (0..c.len()).contains(&(*i as usize)) => *i as usize,
-                    _ => continue,
-                };
-                if vals.len() < 1 + n {
-                    continue;
-                }
-                (c[i].clone(), &vals[1 + n..])
-            } else {
-                if vals.len() < n {
-                    continue;
-                }
-                let (a, b) = vals.split_at(n);
-                (a.to_vec().into_boxed_slice(), b)
-            };
-            out.push((link, Key::from_parts(rest.to_vec().into_boxed_slice())));
+        let parser = Self::row_parser(c, n);
+        rows.into_iter().filter_map(|row| parser.row(row)).collect()
+    }
+
+    /// A reusable row parser for a streaming source read. The labeled/numeric shape is decided
+    /// once per chunk, not once per row.
+    pub(crate) fn row_parser(c: &[Tuple], n: usize) -> HopRows<'_> {
+        HopRows {
+            links: c,
+            n,
+            labeled: c
+                .iter()
+                .any(|l| !l.iter().all(|d| matches!(d, Datum::Int(_)))),
         }
-        out
+    }
+}
+
+/// The shape of one hop statement's rows, borrowed from its bounded link chunk.
+pub(crate) struct HopRows<'a> {
+    links: &'a [Tuple],
+    n: usize,
+    labeled: bool,
+}
+
+impl HopRows<'_> {
+    /// Converts one row (its values in statement order, either source family) to its `(link, id)`
+    /// answer, or drops a malformed row.
+    pub(crate) fn row(&self, row: Vec<mysql_async::Value>) -> Option<(Tuple, Key)> {
+        let vals: Vec<Datum> = row.into_iter().map(Datum::from_value).collect();
+        let (link, rest): (Tuple, &[Datum]) = if self.labeled {
+            let i = match vals.first() {
+                Some(Datum::Int(i)) if (0..self.links.len()).contains(&(*i as usize)) => {
+                    *i as usize
+                }
+                _ => return None,
+            };
+            if vals.len() < 1 + self.n {
+                return None;
+            }
+            (self.links[i].clone(), &vals[1 + self.n..])
+        } else {
+            if vals.len() < self.n {
+                return None;
+            }
+            let (a, b) = vals.split_at(self.n);
+            (a.to_vec().into_boxed_slice(), b)
+        };
+        Some((link, Key::from_parts(rest.to_vec().into_boxed_slice())))
     }
 }
 

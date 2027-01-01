@@ -444,6 +444,35 @@ pub(crate) async fn table_marker(
     Ok(comment.flatten().filter(|c| c.starts_with(MARKER_PREFIX)))
 }
 
+/// The same-session ownership check used by shadow creation and the swap. Metadata read errors
+/// are propagated: a failed check must never turn into permission to drop a table.
+async fn ensure_owned(conn: &mut Conn, schema: &str, name: &str, marker: &str) -> Result<()> {
+    if table_kind(conn, schema, name).await?.is_some()
+        && table_marker(conn, schema, name).await?.as_deref() != Some(marker)
+    {
+        return Err(crate::target::foreign_table_error(schema, name));
+    }
+    Ok(())
+}
+
+/// Marks a table whose lazyview metadata identity and layout have been verified during an
+/// upgrade. The marker is deliberately written only after those checks, never as a name fallback.
+pub(crate) async fn mark_table(
+    conn: &mut Conn,
+    schema: &str,
+    name: &str,
+    marker: &str,
+) -> Result<()> {
+    conn.query_drop(format!(
+        "ALTER TABLE {}.{} COMMENT='{}'",
+        q(schema),
+        q(name),
+        marker.replace('\'', "''")
+    ))
+    .await?;
+    Ok(())
+}
+
 /// The name the MySQL family gives the unique index behind [`Layout::row_key`] (`PRIMARY` on the
 /// unit, else `_lv_row`), as `CREATE TABLE` above makes it and a 1062 names it; None when the
 /// rows have no row key.
@@ -683,6 +712,14 @@ pub(crate) fn layout_matches<C: ColumnInfo>(layout: &Layout, existing: &[C]) -> 
 /// Cost per batch: no new statement, at most `per` driver rows and at most `per` units in the
 /// batch; the allocations are the current row, its key and the batch set. `per` is the existing
 /// `query_chunk` bound clamped to the filter parameter budget.
+///
+/// Cost per call (once per lookup-path read of a chunk of keys or of a pinned child's presence):
+/// one prepare through the statement cache as before (a round trip only on a miss; a statement of
+/// more than 64 parameters is never cached, see `crate::mv::PREPARED_PARAMS_KEPT`) and one
+/// execute whose open result set is the cursor; per row, its unit key (O(unit columns)) into the
+/// batch set; per batch, one `sink` call. When the filter binds more than 64 parameters, after the
+/// cursor: one COM_STMT_CLOSE the server does not answer (no round trip) and the driver's O(1)
+/// cache removal. The block that holds the cursor is awaited in place: no allocation of its own.
 #[allow(clippy::too_many_arguments)] // read_materialized: the batch, metrics and sink are its explicit inputs.
 pub(crate) async fn read_materialized(
     conn: &mut Conn,
@@ -708,31 +745,45 @@ pub(crate) async fn read_materialized(
         q(table)
     );
     let per = crate::mv::chunk_limit(layout.unit_pos.len(), batch).max(1);
-    let mut res = conn.exec_iter(sql, params).await?;
-    crate::metrics::Metrics::add(&metrics.mv_queries, 1);
-    // `Row::unwrap` as `crate::mv::read_old` does: a row of a `SELECT DISTINCT` of the layout's
-    // own columns has no value that fails to convert. Count rows separately from the set: a
-    // duplicate key must not make a batch read past its row bound.
-    let mut buf = UnitSet::default();
-    let mut buffered_rows = 0usize;
-    let mut total = 0usize;
-    let mut done = false;
-    while !done {
-        while buffered_rows < per {
-            let Some(r) = res.next().await? else {
-                done = true;
-                break;
-            };
-            crate::target::insert_materialized_row(&mut buf, r.unwrap());
-            buffered_rows += 1;
+    // The statement stays prepared only while it is small (`crate::mv::PREPARED_PARAMS_KEPT`); a
+    // larger one is closed once its cursor is done with, failed or not.
+    let keep = crate::mv::keeps_prepared(params.len());
+    let stmt = conn.prep(sql).await?;
+    let read = async {
+        let mut res = conn.exec_iter(&stmt, params).await?;
+        crate::metrics::Metrics::add(&metrics.mv_queries, 1);
+        // `Row::unwrap` as `crate::mv::read_old` does: a row of a `SELECT DISTINCT` of the
+        // layout's own columns has no value that fails to convert. Count rows separately from the
+        // set: a duplicate key must not make a batch read past its row bound.
+        let mut buf = UnitSet::default();
+        let mut buffered_rows = 0usize;
+        let mut total = 0usize;
+        let mut done = false;
+        while !done {
+            while buffered_rows < per {
+                let Some(r) = res.next().await? else {
+                    done = true;
+                    break;
+                };
+                crate::target::insert_materialized_row(&mut buf, r.unwrap());
+                buffered_rows += 1;
+            }
+            if buffered_rows != 0 {
+                total += buffered_rows;
+                sink(buf)?;
+                buf = UnitSet::default();
+                buffered_rows = 0;
+            }
         }
-        if buffered_rows != 0 {
-            total += buffered_rows;
-            sink(buf)?;
-            buf = UnitSet::default();
-            buffered_rows = 0;
-        }
+        Ok::<usize, anyhow::Error>(total)
     }
+    .await;
+    if keep {
+        return read;
+    }
+    let closed = conn.close(stmt).await;
+    let total = read?;
+    closed?;
     Ok(total)
 }
 
@@ -804,9 +855,11 @@ async fn create_shadow(
     metrics: &crate::metrics::Metrics,
 ) -> Result<String> {
     let shadow = shadow_name(name);
-    // The statements are identical on every try: render once, clone per try.
+    // The statements are identical on every try: render once, clone per try. The ownership read
+    // is repeated on every try, on the same session as the DROP that follows it.
     let drop_sql = format!("DROP TABLE IF EXISTS {}.{}", q(schema), q(&shadow));
     let create_sql = layout.create_sql_marked(Kind::Mysql, schema, &shadow, Some(marker));
+    let (schema_t, shadow_t, marker_t) = (schema.to_string(), shadow.clone(), marker.to_string());
     let known = crate::supervisor::retrying_mut(
         metrics,
         "creating the shadow table",
@@ -814,7 +867,10 @@ async fn create_shadow(
         conn,
         |conn| {
             let (drop_sql, create_sql) = (drop_sql.clone(), create_sql.clone());
+            let (schema_t, shadow_t, marker_t) =
+                (schema_t.clone(), shadow_t.clone(), marker_t.clone());
             Box::pin(async move {
+                ensure_owned(conn, &schema_t, &shadow_t, &marker_t).await?;
                 conn.query_drop(drop_sql).await?;
                 match conn.query_drop(create_sql).await {
                     Ok(()) => Ok(true),
@@ -847,10 +903,12 @@ async fn create_shadow(
 /// general `session_lock_wait_s` is restored before returning, as this connection is shared
 /// with the engine's other statements (they keep the general wait). A swap that still cannot
 /// get the lock returns the error: the call site reports it and leaves it to the next rebuild.
+#[allow(clippy::too_many_arguments)] // the swap's operation inputs, including its ownership marker
 pub(crate) async fn swap(
     conn: &mut Conn,
     schema: &str,
     name: &str,
+    marker: &str,
     swap_lock_wait_s: u64,
     session_lock_wait_s: u64,
     single_try: bool,
@@ -867,6 +925,7 @@ pub(crate) async fn swap(
     let swap_two = format!("RENAME TABLE {s}.{n} TO {s}.{old_q}, {s}.{shadow_q} TO {s}.{n}");
     let swap_one = format!("RENAME TABLE {s}.{shadow_q} TO {s}.{n}");
     let (schema_t, shadow_t, name_t) = (schema.to_string(), shadow.clone(), name.to_string());
+    let (old_t, marker_t) = (old.clone(), marker.to_string());
     // The swap's own bounded wait (N-01), a bounded number of tries. The binlog loop's tail
     // passes `single_try`: one try with the loop's short wait, so the shared reader never waits
     // for a lock it cannot get (N-02); the operator's wait is spent in the swap task off the loop.
@@ -879,7 +938,18 @@ pub(crate) async fn swap(
         crate::supervisor::Policy::SWAP
     };
     crate::supervisor::retrying_mut(metrics, "swapping the shadow table", policy, conn, |conn| {
-        let (set_swap, set_general, drop_old, swap_two, swap_one, schema_t, shadow_t, name_t) = (
+        let (
+            set_swap,
+            set_general,
+            drop_old,
+            swap_two,
+            swap_one,
+            schema_t,
+            shadow_t,
+            name_t,
+            old_t,
+            marker_t,
+        ) = (
             set_swap.clone(),
             set_general.clone(),
             drop_old.clone(),
@@ -888,6 +958,8 @@ pub(crate) async fn swap(
             schema_t.clone(),
             shadow_t.clone(),
             name_t.clone(),
+            old_t.clone(),
+            marker_t.clone(),
         );
         Box::pin(async move {
             // Readers with open transactions on the old table hold its metadata lock: the
@@ -898,13 +970,26 @@ pub(crate) async fn swap(
             let r = async {
                 if table_kind(conn, &schema_t, &shadow_t).await?.is_none() {
                     // Already swapped (an earlier attempt was interrupted after the rename).
+                    // A foreign live table is not accepted as a successful swap either.
+                    ensure_owned(conn, &schema_t, &name_t, &marker_t).await?;
                     return Ok(());
                 }
+                ensure_owned(conn, &schema_t, &shadow_t, &marker_t).await?;
                 if table_kind(conn, &schema_t, &name_t).await?.is_some() {
+                    ensure_owned(conn, &schema_t, &name_t, &marker_t).await?;
+                    ensure_owned(conn, &schema_t, &old_t, &marker_t).await?;
                     conn.query_drop(drop_old.clone()).await?;
+                    // Re-check both sides immediately before the atomic rename.
+                    ensure_owned(conn, &schema_t, &name_t, &marker_t).await?;
+                    ensure_owned(conn, &schema_t, &shadow_t, &marker_t).await?;
                     conn.query_drop(swap_two).await?;
+                    // The old name now holds the previous live table; check it again before its
+                    // DROP rather than trusting the earlier read.
+                    ensure_owned(conn, &schema_t, &old_t, &marker_t).await?;
                     conn.query_drop(drop_old).await?;
                 } else {
+                    ensure_owned(conn, &schema_t, &name_t, &marker_t).await?;
+                    ensure_owned(conn, &schema_t, &shadow_t, &marker_t).await?;
                     conn.query_drop(swap_one).await?;
                 }
                 Ok(())
@@ -921,10 +1006,13 @@ pub(crate) async fn drop_table(
     conn: &mut Conn,
     schema: &str,
     name: &str,
+    marker: &str,
     metrics: &crate::metrics::Metrics,
 ) -> Result<()> {
-    // DROP TABLE IF EXISTS is a repeat (R4.2).
+    // DROP TABLE IF EXISTS is a repeat (R4.2). The marker check is inside the retry as well:
+    // a retry must not turn an earlier ownership answer into permission for a replacement table.
     let sql = format!("DROP TABLE IF EXISTS {}.{}", q(schema), q(name));
+    let (schema_t, name_t, marker_t) = (schema.to_string(), name.to_string(), marker.to_string());
     crate::supervisor::retrying_mut(
         metrics,
         "dropping a table",
@@ -932,7 +1020,9 @@ pub(crate) async fn drop_table(
         conn,
         |conn| {
             let sql = sql.clone();
+            let (schema_t, name_t, marker_t) = (schema_t.clone(), name_t.clone(), marker_t.clone());
             Box::pin(async move {
+                ensure_owned(conn, &schema_t, &name_t, &marker_t).await?;
                 conn.query_drop(sql).await?;
                 Ok(())
             })

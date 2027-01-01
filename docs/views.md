@@ -9,6 +9,59 @@ service only reads it, so every change of a definition is a write of yours — w
 what the database's audit log then attributes
 ([definitions in a schema of their own](server-setup.md#definitions-in-a-schema-of-their-own)).
 
+### Example session
+
+With the source table prepared, any client with the appropriate grants can define a view. Each row is one
+view; an unqualified name means lazyview's own schema, so sources from another schema are qualified. This
+MySQL 8.4 session uses neutral names:
+
+```sql
+-- source setup, as an admin
+CREATE DATABASE IF NOT EXISTS app;
+CREATE TABLE app.items (id INT PRIMARY KEY, category VARCHAR(50), amount DECIMAL(10,2));
+INSERT INTO app.items VALUES (1, 'a', 10), (2, 'b', 5), (3, 'a', 7);
+
+-- definition, after lazyview setup has created _lazyview
+INSERT INTO lazyview._lazyview (definition) VALUES
+ ('CREATE VIEW group_totals AS
+   SELECT category, SUM(amount) AS total, COUNT(*) AS n FROM app.items GROUP BY category');
+
+SELECT * FROM lazyview._lazyview_overview;
+SELECT * FROM lazyview.group_totals;
+```
+
+```text
+mysql> SELECT * FROM app.items;
++----+----------+--------+
+| id | category | amount |
++----+----------+--------+
+|  1 | a        | 10.00  |
+|  2 | b        |  5.00  |
+|  3 | a        |  7.00  |
++----+----------+--------+
+mysql> SELECT * FROM lazyview.group_totals;        -- lazyview built this table
++----------+-------+---+
+| category | total | n |
++----------+-------+---+
+| a        | 17.00 | 2 |
+| b        |  5.00 | 1 |
++----------+-------+---+
+mysql> UPDATE app.items SET amount = 12 WHERE id = 1;  -- one row of the source changes
+mysql> SELECT * FROM lazyview.group_totals;          -- the view followed it, unprompted
++----------+-------+---+
+| category | total | n |
++----------+-------+---+
+| a        | 19.00 | 2 |
+| b        |  5.00 | 1 |
++----------+-------+---+
+```
+
+`_lazyview_overview` shows each view's `state` (`building`/`ready`/`waiting`/`error`, or `NULL` before
+the first pickup — `last_error` says why), `mode` (`incremental`/`full`/`unknown`) and `detail`; see
+[incremental or full](#incremental-or-full). When every view has a table the log says
+`ready: N view(s) live` ([logs](operations.md#logs)). Change a definition and the old table stays readable
+until the new one is ready; delete the row and the table is dropped ([changes while running](#changes-while-running)).
+
 ```sql
 -- a name and a plain SELECT
 INSERT INTO _lazyview (name, definition) VALUES
@@ -35,7 +88,7 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
   writes the column (the only statement it runs against the table is the read, [`load_definitions`](../src/meta.rs)), so a `name` you store stays as you wrote it. If another row resolves to the same name, the row with the lower `id` keeps it
   and the other goes into error (the owner of a name is its smallest `id` — [`index_definitions`](../src/engine/indexes.rs)):
   ``name `x` already used by row #7: rename this view, or remove the other definition with DELETE
-  FROM `shop_views`.`_lazyview` WHERE id = 7`` (`check_name`, [`src/engine/indexes.rs`](../src/engine/indexes.rs); the qualified table name is
+  FROM `lv_views`.`_lazyview` WHERE id = 7`` (`check_name`, [`src/engine/indexes.rs`](../src/engine/indexes.rs); the qualified table name is
   [`defs_table`](../src/meta.rs), so it names the definitions schema).
 * `name` ignores letter case. A view whose name differs from another row's only in case
   (`lz_case` next to `Lz_Case`) goes into error, keeping its own name:
@@ -60,11 +113,13 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE id = 7;
 * Reserved names: `_lazyview`, `_lazyview_state`, `_lazyview_status`, `_lazyview_overview`, names
   starting with `_lv_` and names ending in `__lv_new` or `__lv_old`. The metadata tables cannot be
   read by a view either.
-* Not allowed: a view that reads itself or forms a cycle with other views, and calls to stored
-  functions or loadable functions (UDFs). A view named like a table it reads (`orders` over
-  `orders`) is refused like any table lazyview does not manage: ``refusing to replace existing
-  base table … that lazyview does not manage (the view reads it: give the view another name)``. lazyview cannot see the tables those functions read, so
-  it could not keep the view correct.
+* A view that reads itself or forms a cycle with other views is refused, as are calls to stored
+  functions identified by the routine catalog. An unknown or loadable function (UDF) is not assumed
+  deterministic and becomes Full (`unknown function`) instead. A view named like a table it reads
+  (`table_a` over `table_a`) is refused like any table lazyview does not manage: ``refusing to replace
+  existing base table … that lazyview does not manage (the view reads it: give the view another
+  name)``. lazyview cannot see the tables those functions read, so it could not keep the view
+  correct.
 * An executable comment — `/*! … */`, `/*!NNNNN … */` or `/*M! … */` (case-insensitive `M`) — is
   refused anywhere in the definition text, including inside string literals, because MySQL and
   MariaDB execute its content: ``the definition contains an executable comment (`/*!` or `/*M!`):
@@ -137,30 +192,35 @@ UPDATE _lazyview SET rebuild = rebuild + 1 WHERE name = 'my_view';
   that, the flag form asks for nothing until the counter is bumped
   ([upgrading](upgrading.md#upgrading-from-v01-to-v02)).
 * With the definitions in a schema of their own, run the statement there
-  (`UPDATE shop_views._lazyview SET rebuild = rebuild + 1 WHERE id = …`, or connect with that
+  (`UPDATE lv_views._lazyview SET rebuild = rebuild + 1 WHERE id = …`, or connect with that
   schema): it is `LAZYVIEW_DEFINITIONS_DATABASE`
   ([definitions in a schema of their own](server-setup.md#definitions-in-a-schema-of-their-own)).
 
 ## The materialized table
 
-* A real InnoDB table with the view's name, in `LAZYVIEW_DATABASE` (and on each target). Column
-  types are taken from the SELECT itself: lazyview creates a temporary view `_lv_probe_<hash>` on
-  the source and reads its columns.
+* A real table (InnoDB on a MySQL-family target) with the view's name, in `LAZYVIEW_DATABASE` (and
+  on each target). For an ordinary plan, column types are taken from the SELECT itself: lazyview
+  creates a temporary view `_lv_probe_<hash>` on the source and reads its columns. A top-level
+  `UNION ALL` branch plan probes both the whole union (`_lv_probe_v_<hash>`) and its generated
+  branch SELECT (`_lv_probe_u_<hash>`).
 * The table gets a real `PRIMARY KEY` (derived or declared by lazyview) only in the two shapes listed
   under [which view tables get a PRIMARY KEY](#which-view-tables-get-a-primary-key). A select/join
   view (no `GROUP BY`, no `DISTINCT`) that **joins tables has no key of its own, also a one-to-one
   join**: its first table's key columns can repeat when the join multiplies rows. When lazyview
   derives or declares no key, the server can add its own generated invisible key on a MySQL-family
   target that requires one, as described below.
-* Only the `PRIMARY KEY` columns are declared `NOT NULL`; every other column is declared `NULL`,
-  whatever the source column says.
-* A unit (see below) that is not selected is stored in hidden `INVISIBLE` columns `_lv_u0`,
-  `_lv_u1`, … with an index. `SELECT *` does not return them.
-* Select/join views also keep the lineage of their rows: for each joined table whose rows map to
-  units only through a lookup, its primary key (or, for a table without one, the whole row) in
-  hidden, indexed `INVISIBLE` columns `_lv_a<i>_pk<j>`. A change to such a row is traced to the
-  materialized rows it was part of through them, also when its join partners changed at the same
-  time.
+* In an ordinary plan, only the `PRIMARY KEY` columns are declared `NOT NULL`; every other column
+  is declared `NULL`, whatever the source column says. A `UNION ALL` layout additionally declares
+  its hidden `_lv_branch` column `NOT NULL`.
+* In an ordinary plan, a unit (see below) that is not selected is stored in hidden `INVISIBLE`
+  columns `_lv_u0`, `_lv_u1`, … with an index. `SELECT *` does not return them. A top-level
+  `UNION ALL` layout uses branch-scoped `_lv_b<branch>_u<i>` columns instead.
+* Ordinary select/join views also keep the lineage of their rows: for each joined table whose rows
+  map to units only through a lookup, its row key (its primary key or a `UNIQUE NOT NULL` key, or
+  the whole row when it has no key and the values compare exactly) in hidden, indexed `INVISIBLE`
+  columns `_lv_a<i>_pk<j>`. A change to such a row is traced to the materialized rows it was part of
+  through them, also when its join partners changed at the same time. A `UNION ALL` layout uses
+  `_lv_branch` and branch-scoped `_lv_b<branch>_a<alias>_pk<j>` lineage columns instead.
 * lazyview never replaces or drops a table it did not create. If a table of that name already
   exists, the view goes into error: `refusing to replace existing base table … that lazyview does
   not manage`. Ownership is recorded in `_lazyview_state.managed`.
@@ -183,7 +243,7 @@ see below.
 | the view | its `PRIMARY KEY` (the unit) is |
 |---|---|
 | `GROUP BY` (or `DISTINCT`), without window functions | the `GROUP BY` columns — for `DISTINCT`, the selected columns — **reduced** to a source key among them that determines the rest (below) |
-| a select/join view over **one** table that has a key | that table's key — its primary key or a `UNIQUE` `NOT NULL` key, possibly reduced by another unique key |
+| a select/join view over **one** table that has a row key | that table's primary key, or, when it has no primary key, its shortest `UNIQUE NOT NULL` key (by column count) |
 
 The unit of a grouped view is the `GROUP BY` list with a column dropped whenever the rest of the
 list already determines it — through the query's own equalities and a whole `PRIMARY KEY` or
@@ -196,14 +256,17 @@ be narrower than the `GROUP BY` (or, for `DISTINCT`, the selected) list: over `c
 reduced key is not one of the selected columns — a `GROUP BY` column the SELECT list never names, as
 in `SELECT COUNT(*) AS n FROM items GROUP BY cat_id` — the table has no `PRIMARY KEY` of its own
 at all (every unit column has to be selected for one): the key is kept in the hidden
-`_lv_u*` columns and `_lv_row` is the unique index over them.
+`_lv_u*` columns and `_lv_row` is the unique index over them. This reduction applies to grouped,
+`DISTINCT` and partitioned-window units; a single-table select/join unit is not reduced by another
+unique key.
 
 Every other view — a **select/join view (no `GROUP BY`, no `DISTINCT`) that joins tables, also
 a one-to-one join**, a view with a window function, a select/join view whose table has no key —
-has no `PRIMARY KEY` of its own. What identifies and indexes its rows is then the unique index
-`_lv_row` over the columns no two rows agree on: the unit columns, plus for such a join view the
-hidden lineage columns `_lv_a<i>_pk<j>` (above) — so the first table's key columns of the join are **not** a
-key, they repeat when the join multiplies rows. A grouped view (`DISTINCT` included) whose unit
+has no `PRIMARY KEY` of its own. For an ordinary plan with row identity, what identifies and
+indexes its rows is then the unique index `_lv_row` over the columns no two rows agree on: the unit
+columns, plus for such a join view the hidden lineage columns `_lv_a<i>_pk<j>` (above) — so the
+first table's key columns of the join are **not** a key, they repeat when the join multiplies rows.
+A grouped view (`DISTINCT` included) whose unit
 columns are nullable gets no `PRIMARY KEY` of its own either — the common hit of the `NOT NULL`
 condition, for example a nullable `GROUP BY` column — but one row per unit still holds there, so
 `_lv_row` covers exactly its unit columns; a grouped view never needs the lineage columns to identify a
@@ -211,6 +274,13 @@ row. When `_lv_row` cannot be built (for example the key is too long, wider than
 holds a column indexable only by a prefix), the table gets the plain index `_lv_unit` over a
 leading part of the unit instead; a view whose rows have no identity at all (a window function,
 or a select/join view over a table without a key) gets only `_lv_unit`.
+
+A top-level `UNION ALL` branch-plan view is keyless by design: its common layout has no unit or
+`PRIMARY KEY` and uses `_lv_branch` with per-branch non-unique `_lv_unit_b<branch>` indexes. It
+therefore follows the
+no-key `WARN` and, on a key-requiring MySQL-family target, the GIPK/refusal rules below; branch
+keys do not turn the common union table into a primary-keyed table. For a tool reading that table,
+use those branch indexes rather than the ordinary `_lv_row` / `_lv_unit` fallback.
 
 ```sql
 -- grouped over a join: PRIMARY KEY (id). The join is no obstacle, id is NOT NULL, and the key is
@@ -279,8 +349,8 @@ renamed by lazyview; where GIPK is available and the target requires a key, the 
 it can add its key, and a server `ERROR 3750` or `4108` is reported as the view's refusal.
 
 When the startup resume check finds an existing table that predates this behavior and has no
-`PRIMARY KEY` on a target that now requires one, it refuses the view rather than implicitly rebuilding
-an incremental view, provided the server exposes the catalog metadata needed for that check. Where
+`PRIMARY KEY` on a target that now requires one, it refuses the keyless view rather than implicitly
+rebuilding it, provided the server exposes the catalog metadata needed for that check. Where
 GIPK is available, the error gives this explicit migration:
 
 ```sql
@@ -337,11 +407,16 @@ SELECT name, target, state, mode, detail FROM _lazyview_overview;
 
 | `mode` | `detail` | how it is maintained |
 |---|---|---|
-| `incremental` | `spj` | select / join (also with subqueries, CTEs, derived tables and `ORDER BY` without `LIMIT`). Unit: the primary key of the first table in FROM, a key reduced from it by unique keys, or the whole row of a table without a primary key. Only changed units are re-read; with a [row key](internals.md) only their rows that differ are written, otherwise the changed units are rewritten |
+| `incremental` | `spj` | select / join (also with subqueries, CTEs, derived tables and `ORDER BY` without `LIMIT`, where the analyzer can merge them). Unit: the first table's primary key or `UNIQUE NOT NULL` key, or, for a first table without a row key, its referenced columns whose binlog values compare exactly; no exact column means full. Only changed units are re-read; with a [row key](internals.md) only their rows that differ are written, otherwise the changed units are rewritten |
 | `incremental` | `grouped` | `GROUP BY`, `DISTINCT` (unit: the row, or a source key that determines it) and window functions with `PARTITION BY` (unit: the partition, reduced by keys like GROUP BY). Only changed groups are recomputed |
 | `incremental` | `global` | aggregates without `GROUP BY` (a single row), top-N (`ORDER BY … LIMIT n`) and windows without `PARTITION BY`. One unit, recomputed with one query per batch when a source changes |
 | `full` | the reason (see below) | rebuilt completely into a shadow table and swapped in, at most once per `LAZYVIEW_FULL_REFRESH_MS` |
 | `unknown` | NULL | the definition could not be planned (for example it reads a lazyview metadata table or names a schema-qualified view). `LAZYVIEW_SYNC=false` still reports such a definition as invalid |
+
+A plain top-level `UNION ALL` chain is incremental as branch plans, not as one ordinary select/join
+unit: its state detail is `union all: <branch modes>`, its access route is `viewplan (branch plans)`,
+and its occurrences are branch-qualified. A referenced `UNION ALL` inside a CTE or derived table,
+or another shape the top-level branch planner cannot split, remains full with the reason below.
 
 A view in state `error` keeps the `mode` and `detail` of its plan, also when the definition is
 fine and only the build failed (a missing table, a name clash, a server error), so `mode = 'full'`
@@ -352,19 +427,22 @@ also lists broken views. Filter with `state <> 'error'` (see [metadata tables](#
 lazyview keeps a view incremental whenever a change to a source row can be traced to the output
 rows it affects. That covers:
 
-* select / join views over any number of tables (`JOIN`, `LEFT JOIN`, `RIGHT JOIN`, `NATURAL`,
-  `STRAIGHT_JOIN`, `USING`, comma joins), also over tables without a primary key;
+* select / join views over any number of tables (`JOIN`, `LEFT JOIN`, a leading `RIGHT JOIN`,
+  `NATURAL` when its rewrite applies, `STRAIGHT_JOIN`, `USING`, comma joins), including tables
+  without a primary key when the first table has a row key or exact-comparable referenced columns;
+  the join forms and their full-mode exceptions are below;
 * `GROUP BY` and aggregates (`COUNT(DISTINCT …)`, `GROUP_CONCAT`, `HAVING` included);
 * `DISTINCT` (it groups by the selected columns, or by a source key that determines them);
 * subqueries: `IN`, `NOT IN`, `EXISTS`, `NOT EXISTS` and comparisons against them (semi-joins and
   anti-joins), also over joined subqueries;
-* CTEs (non-recursive) and derived tables, merged into the outer query;
+* CTEs (non-recursive) and derived tables, where they can be merged into the outer query;
 * `JSON` columns as `GROUP BY` keys (a JSON value computed by a function is full, see below);
 * window functions (the unit is the `PARTITION BY` group; without it the whole window is
   recomputed) and top-N (`ORDER BY … LIMIT n`: the `ORDER BY` columns count as read columns, so
   changing one that is not selected is noticed too);
 * generated columns: `STORED` ones are plain columns; a `VIRTUAL` one is replaced by its
-  expression, with the column keeping its name;
+  expression, with the column keeping its name, when that expression can be read and converted
+  exactly (otherwise the view is full with the column/type named);
 * primary and unique keys, `NOT NULL` and column types come from the server's schema, so a key
   that is unique and not null lets lazyview trace a join without a lookup.
 
@@ -375,7 +453,8 @@ yet. `detail` shows the text in the first column.
 
 | `detail` | example |
 |---|---|
-| `set operation (UNION/INTERSECT/EXCEPT)` | `SELECT … UNION SELECT …`, also `UNION ALL` today |
+| `set operation (UNION/INTERSECT/EXCEPT)` | `SELECT … UNION SELECT …`, `INTERSECT`, `EXCEPT`; a plain top-level `UNION ALL` chain is instead maintained as branch plans |
+| `UNION ALL … (needs branch plans)` | for example `WITH u AS (SELECT … UNION ALL …) SELECT … FROM u`; the top-level branch planner does not split this nested shape |
 | `LIMIT without ORDER BY` | `… LIMIT 10` (which rows are returned is up to the server) |
 | `recursive CTE `x`` | `WITH RECURSIVE x AS (…)` |
 | `LATERAL derived table `x`` | `JOIN LATERAL (SELECT …) x` |
@@ -383,13 +462,14 @@ yet. `detail` shows the text in the first column.
 | ``correlated aggregate subquery in the SELECT list`` (or `… in the WHERE clause`, `uncorrelated …`) | `(SELECT COUNT(*) FROM orders o WHERE o.customer_id = c.id)` |
 | `unsupported FROM item` | other FROM items, such as table functions |
 | `MATCH ... AGAINST` | full-text search |
-| `non-deterministic function <NAME>` | `NOW`, `SYSDATE`, `CURDATE`, `CURTIME`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP`, `LOCALTIME`, `LOCALTIMESTAMP`, `UTC_DATE`, `UTC_TIME`, `UTC_TIMESTAMP`, `UNIX_TIMESTAMP`, `RAND`, `UUID`, `UUID_SHORT`, `CONNECTION_ID`, `USER`, `CURRENT_USER`, `SESSION_USER`, `SYSTEM_USER`, `LAST_INSERT_ID`, `FOUND_ROWS`, `ROW_COUNT`, `SLEEP`, `BENCHMARK` (also inside the `ORDER BY` of a top-N view) |
+| `non-deterministic function <NAME>` | the family's clock, random, identity, sequence, advisory-lock, file and replication-wait functions (`NOW`, `SYSDATE`, `RAND`, `UUID`, `NEXTVAL`, `GET_LOCK`, `LOAD_FILE`, `MASTER_POS_WAIT`, …), per-connection values (`PS_CURRENT_THREAD_ID`, `PS_THREAD_ID`) and `ANY_VALUE`; also inside the `ORDER BY` of a top-N view |
+| `unknown function <NAME>` | a scalar function or UDF not identified as a stored routine and not in the family's deterministic allow-list; lazyview does not assume it is deterministic |
 | `GROUP BY modifiers (ROLLUP)` | `GROUP BY a WITH ROLLUP` |
 | `GROUP BY ALL` | `GROUP BY ALL` (MySQL and MariaDB reject it: the view is in `error`) |
 | `no FROM clause` | `SELECT 1` |
 | ``table `t` contributes to every row (no join condition)`` | `FROM orders o JOIN regions r` without a condition, `CROSS JOIN` |
 | ``first table `t` has no primary key`` | a first table without a primary key and without any column lazyview can compare exactly |
-| `SELECT * over a USING or NATURAL join …` | list the columns instead: the server coalesces the shared ones |
+| `SELECT * over a USING or NATURAL join …` | in a shape the base-table chain expansion does not cover (for example a derived table in the chain); list the columns instead — the server coalesces the shared ones |
 | ``unaliased column `…` reads a VIRTUAL generated column: give it an alias`` | a select item over a `VIRTUAL` column whose text is longer than 64 characters (or ends in a space or contains a newline) and has no `AS` alias |
 | ``<TYPE> column `t`.`c` decides which rows match, but its binlog value cannot be compared with its SQL value`` | a filter or join on a column type whose binlog form differs from its SQL form |
 | ``reads SQL view `v` `` | the definition reads a plain SQL view; lazyview watches the view's base tables |
@@ -406,7 +486,7 @@ idea. The view is correct, only rebuilt instead of maintained:
 
 | `detail` | example | waits for |
 |---|---|---|
-| reasons ending in `(needs branch plans)`, and `UNION ALL` | `SELECT … UNION ALL SELECT …` | branch plans for `UNION ALL` |
+| reasons ending in `(needs branch plans)` | `WITH u AS (SELECT … UNION ALL …) SELECT … FROM u` | a branch-plan shape the top-level planner does not accept; plain top-level `UNION ALL` is already supported |
 
 How full mode behaves:
 
@@ -462,9 +542,12 @@ cascade of any kind — a traced one, which the core cannot follow its parent's 
 any cascade at all while the core lacks #167's replay-window fixes — and a plan whose occurrence
 resolves its units through a hop, whose answers the core keeps in a cache a same-window partner
 change cannot invalidate. Each refused definition is reported once while it stays refused, at
-INFO, naming the view and the core's reason ([`rebuild_routes`](../src/engine/routes.rs)). `route` and
-`access` are also columns of [`_lazyview_overview`](#metadata-tables); the plan comparison of the
-setup run is in [configuration](configuration.md#behaviour).
+INFO, naming the view and the core's reason ([`rebuild_routes`](../src/engine/routes.rs)). A plain
+top-level `UNION ALL` branch-plan view is the exception to the single-route description:
+`AccessPlan::of` reports `viewplan (branch plans)`, with occurrences named `b<branch>:<alias>` and
+branch-scoped plans, rather than one dedup-core route. `route` and `access` are also columns of
+[`_lazyview_overview`](#metadata-tables); the plan comparison of the setup run is in
+[configuration](configuration.md#behaviour).
 
 The `hop` line (`hop <link columns> = <partner columns> -> id[<positions>] (<n> tables)`) says
 the occurrence's id is read through `n - 1` link hops: `<partner columns>` are the chain's
@@ -480,11 +563,20 @@ definition differently; that is reported, not an error). The line grammar is in
 
 ## Joins
 
-* Supported incrementally: `JOIN` / `INNER JOIN`, `LEFT [OUTER] JOIN`, `RIGHT [OUTER] JOIN`,
-  `NATURAL` joins, `STRAIGHT_JOIN`, comma joins and `CROSS JOIN` with the condition in `WHERE`,
-  and `USING (…)`. `SELECT *` over `USING` or `NATURAL` needs the columns listed.
-* For select/join views, the first table in FROM is the anchor: its primary key is the unit (or a
-  key reduced from it by unique keys), so put the table you want one row per first.
+* Supported incrementally: `JOIN` / `INNER JOIN`, `LEFT [OUTER] JOIN`, a leading `RIGHT [OUTER]
+  JOIN` (rewritten to `LEFT JOIN`), `STRAIGHT_JOIN`, comma joins and `CROSS JOIN` with the condition
+  in `WHERE`, and `USING (…)`. A `NATURAL` join over two base tables in the first join position is
+  rewritten using their common columns; a `RIGHT`/`FULL` join that remains, or a `NATURAL` form the
+  rewrite cannot cover, can be full (`RIGHT/FULL/other join` or `NATURAL join`).
+* Over a single chain of base tables, unqualified `SELECT *` over `USING` or `NATURAL` is expanded
+  in the server's order, including a leading `RIGHT JOIN`, so the columns do not have to be listed.
+  Where that expansion does not cover the shape (for example a derived table in the chain), list
+  the columns; the full reason is `SELECT * over a USING or NATURAL join …`.
+* For select/join views, the first table in FROM is the anchor: its primary key is the unit, or its
+  shortest `UNIQUE NOT NULL` key when it has no primary key. Without a row key, the referenced
+  exact-comparable columns form a value unit; if there are none, the view is full. A multi-table
+  select/join view does not get a `PRIMARY KEY` of its own (see [which view tables get a PRIMARY
+  KEY](#which-view-tables-get-a-primary-key)).
 * Equalities between columns (`i.order_id = o.id`) let lazyview map a changed row to its units
   straight from the binlog row, without a query. This needs columns of the same type family
   (integers with integers, decimals with decimals, strings with the same character set and
@@ -528,9 +620,21 @@ HAVING COUNT(i.order_id) = 0
 
 ## Foreign-key cascades
 
-Changes made by `ON DELETE` / `ON UPDATE` `CASCADE` or `SET NULL` are done by the storage engine
-and never reach the binlog. lazyview therefore also watches the parent tables of every table a view
-reads.
+For MySQL 8.x, Percona 8.x and MariaDB, changes made by `ON DELETE` / `ON UPDATE` `CASCADE` or `SET NULL` are
+done by the storage engine and never reach the binlog; lazyview therefore also watches the parent
+tables of every table a view reads. MySQL 9.x/26.x with `innodb_native_foreign_keys=OFF` is
+different: the server cascades at the SQL layer and logs the child rows, which lazyview can apply,
+while its parent-derived route remains the fallback. In the storage-engine case, **a cascade child
+delete is not a logged row delete**: lazyview derives it from the parent's logged row image and the
+plan's cascade route. The derivation needs a traceable
+route — directly through the view's unit or join, through a traced/derived route, or through the
+cascade cache when the child has a primary or `NOT NULL` unique key and the foreign key is compared
+by equality — and the parent image must be `FULL` with every column that route reads. An untraced
+route uses the cascade cache when it can keep the child; a cache-budget gap instead uses the
+bounded name read or the in-place refresh described below. An `EXISTS`
+child not correlated on the foreign key can make the view full. Thus
+the view rows are maintained without waiting for a child row event,
+only under those route and image conditions.
 
 * If the view's unit is the foreign-key column (grouped by `order_id`, or joined
   `i.order_id = o.id`), the affected units come from the parent's binlog row. The same holds for
@@ -655,6 +759,45 @@ upstream table is live, the dependent view has `state = 'waiting'` (``waiting fo
 in error, the dependent view is in `error` too, with ``upstream view `x` is in error: <its
 error>`` in `last_error` (also further down a chain of views). It goes back to `waiting` when the
 upstream is built again, and is built once the upstream is live.
+
+### Freshness positions and chained waits
+
+For a healthy, non-error **incremental first-level view** (one reading source tables, not a view
+reading another lazyview table; including a single-row/global recompute), a saved
+`_lazyview_status` position X is a freshness boundary: every change to a source table that the view
+reads before X has been applied to that view's table on every target that is neither shed nor in
+`error`. The save floor
+also waits for changes still owed to a table, dedup ids, lookup images, behind-target debt, builds
+in flight and unresolved XA transactions.
+
+This is not a guarantee for:
+
+* a view or an individual target in `error` (a whole view in `error` also does not hold the
+  position);
+* a target that has been shed (its kept debt no longer holds X; it is owed a catch-up build and is
+  not current until that build lands); or
+* a `full`-mode view, whose refresh/rebuild schedule is controlled by `LAZYVIEW_FULL_REFRESH_MS`
+  (default 60 s). Do not use X as its freshness proof; inspect `_lazyview_state.refreshed_at` and
+  the target state instead.
+
+For a chain, X covers only the first level. The upstream view's writes are new transactions on the
+source, logged after the changes that caused them, so a dependent view need not have their effect at
+X. The protocol is one P wait followed by one Q wait per chained level:
+
+1. After your commit, read its binlog position P from the source (`SHOW BINARY LOG STATUS` on
+   MySQL 8.4+/9.x, or `SHOW MASTER STATUS` on MariaDB/older MySQL), immediately on the same
+   connection.
+2. Wait until the `_lazyview_status` row for your `LAZYVIEW_INSTANCE_ID` has
+   `(binlog_file, binlog_pos) >= P`, comparing the file name first and then the position. The first
+   level now has your change, subject to the exceptions above.
+3. Read the source's current position Q. The upstream writes for everything through P were
+   committed before a save at X >= P could complete, so they are before Q.
+4. Wait until the status is >= Q. The first chained level now has your change. Repeat steps 3–4
+   once for each further level.
+
+The status row is saved on the position-persist cadence (`LAZYVIEW_POSITION_PERSIST_MS`, default
+5000 ms), so each wait can include that interval plus processing. A level in `error`, shed or full
+mode needs its own freshness check rather than another blind wait.
 
 A plain SQL view (`CREATE VIEW` run directly on the server) can also be a source. It has no binlog
 rows of its own, so lazyview watches its base tables and maintains the view in full mode.
@@ -807,6 +950,12 @@ maintained) until an atomic `RENAME TABLE` swap.
 | `DROP TABLE` of a source table | the view goes into error (`table … does not exist`); the old table stays readable. It is rebuilt once the table exists again |
 | an upstream lazyview table is swapped (chained view) | the dependent view is rebuilt online; the old version stays maintained |
 
+On the MySQL family, if another view holds the saved position below a same-reads DDL, lazyview
+records the DDL position in each affected target's `_lazyview_state.resume_at` when that view itself
+holds everything before it. A restart resumes there instead of replaying the DDL into a newer plan;
+the record is cleared when a replacement build starts. PostgreSQL does not use this same-reads
+resume path.
+
 If a re-plan fails (for example, the source table is gone), the view goes into error and is
 retried with exponential backoff (1 s, doubling, at most 64 s between two tries).
 
@@ -834,9 +983,10 @@ ALTER TABLE item_totals ADD CONSTRAINT u_owner UNIQUE (owner_id);  -- …or the 
 ALTER TABLE item_totals ADD INDEX i_total (total), ADD UNIQUE KEY u_owner (owner_id);
 ```
 
-lazyview converges the view's table to its declarations with the family's online DDL and keeps it
+lazyview converges the view's table to its accepted declarations with the family's online DDL and keeps it
 converged — the same statements the build runs on the shadow table, applied online to the live one
-— and never invents an index you did not write.
+— and never invents an index you did not write. A declaration that fails validation or the UNIQUE proof is
+recorded as described below.
 
 **The two spellings are one index.** What is applied is identical for both: same name, same kind
 (plain, `UNIQUE`, `FULLTEXT`), same columns in the order written. Switching a declaration from one
@@ -852,6 +1002,52 @@ created. And lazyview never replays your `ALTER TABLE`: each accepted declaratio
 `ALTER TABLE … ADD INDEX` exists (there the index lands under the physical name
 `<view>_<name>`).
 
+### A UNIQUE the query proves
+
+A declared B-tree `UNIQUE` needs a proof: the view's own `SELECT` can prove it in one of the three ways
+below, and the table's real `PRIMARY KEY` is a fourth proof. For a SELECT proof, the declaration must
+contain every column of one proven set; column order does not matter and it may contain additional columns.
+Plain and `FULLTEXT` declarations are not subject to this proof gate. The SELECT proofs are computed while
+the definition is planned or replanned, from the SELECT and the source catalog. Computing them sends no query
+and reads no rows; nothing is recomputed per event.
+
+| The SELECT | The set it makes unique |
+|---|---|
+| `GROUP BY`, without `ROLLUP`, a window or `LIMIT`/`FETCH` | the visible outputs of the `GROUP BY` expressions. The written cover and, when the planner can reduce it through source keys, the reduced cover are alternatives; a group expression that is not projected gives no proof for that alternative. |
+| top-level `SELECT DISTINCT` | the whole visible output row, when the planner can determine its width; otherwise there is no R2 proof. A part of that row is not an R2 proof, even when it is a source key; a join does not prevent this whole-row proof. |
+| a plain SELECT over one base table (after any supported flattening; no join, set operation, `GROUP BY`, `DISTINCT`, window or `LIMIT`/`FETCH`) | every whole key of that table — its primary key or a whole-column `UNIQUE` key over `NOT NULL` columns — when every key column is projected as itself. An alias or a view column list may rename the outputs; an expression such as `id + 0`, a `COLLATE`, or a `VIRTUAL` generated column does not qualify. |
+
+The view table's real `PRIMARY KEY` is a fourth proof: a `UNIQUE` containing all of its columns is accepted.
+An exactly matching declaration in the key's order is still reported as `covered_keys`, not created again.
+Otherwise, an unproven B-tree `UNIQUE` is refused before its statement is sent to a target. The refusal uses
+the existing failed-index rule below: one `ERROR` when the failure is recorded, a `_lazyview_state.failed_indexes`
+entry, the view stays `ready`, and the declaration is not retried until it changes. The existing restart rule
+can report that recorded failure again, but still sends no build for it. The error names the proven sets. For
+example, if the only proven set is (`grp`, `note`), then:
+
+    index `u_grp` of view `alpha_groups` is UNIQUE over (`grp`), which the view's SELECT does not prove unique: a UNIQUE must hold every column of one set the SELECT makes unique: (`grp`, `note`). lazyview builds a UNIQUE only where the query guarantees it; declare it over such a set, or as a plain INDEX
+
+```sql
+CREATE VIEW alpha_groups AS SELECT grp, note, COUNT(*) AS n FROM alpha GROUP BY grp, note;
+CREATE UNIQUE INDEX u_groups ON alpha_groups (note, grp);   -- accepted: the GROUP BY cover
+CREATE UNIQUE INDEX u_grp ON alpha_groups (grp);            -- refused unless another proof covers grp
+
+CREATE VIEW alpha_codes AS SELECT DISTINCT code, note FROM alpha;
+CREATE UNIQUE INDEX u_all ON alpha_codes (note, code);      -- accepted: the whole DISTINCT row
+CREATE UNIQUE INDEX u_code ON alpha_codes (code);           -- not proved by DISTINCT alone
+
+CREATE VIEW alpha_rows AS SELECT id, code, note FROM alpha; -- alpha: PK(id), UNIQUE(code), code NOT NULL
+CREATE UNIQUE INDEX u_code ON alpha_rows (code);            -- accepted: a whole source key (R3)
+CREATE UNIQUE INDEX u_note ON alpha_rows (note);            -- refused: no proven set
+```
+
+A source key does not narrow a DISTINCT proof. If the view's own real `PRIMARY KEY` is `code`, however, that
+separate proof can still accept or cover `u_code`, as described above.
+
+A source key carried through a join is not an R3 proof, even for a one-to-one `JOIN`; use R1 or R2 when the
+SELECT itself proves the group or whole output row. Set operations, including `UNION` and `UNION ALL`, have no
+proof yet, so their B-tree `UNIQUE` declarations are refused. Declare a plain `INDEX` there instead.
+
 ### The three kinds of index on the view's table
 
 A view's table ends up carrying three kinds of index, and only the first two are lazyview's
@@ -864,9 +1060,10 @@ business ([`src/target/decls.rs`](../src/target/decls.rs), module docs):
    [`is_engine_key`](../src/target/decls.rs), and on PostgreSQL it matches the exact computed
    `{table}_pkey`, never a suffix — an index you named `orders_pkey_hist` stays yours.
 2. **Declared indexes** — the follow-up lines of the definition, in either spelling above. They
-   are a *desired state*, never a command: lazyview creates them, changes them and drops them so
-   the table matches the definition. What it built from a declaration is its own record, per view
-   and target: `_lazyview_state.built_indexes`, a JSON list of names ([`render_built_indexes`](../src/meta.rs)), also
+   are a *desired state*, never a command: lazyview reconciles accepted declarations so the table converges
+   to them; a declaration refused by those checks is recorded rather than built. What it built from a
+   declaration is its own record, per view and target: `_lazyview_state.built_indexes`, a JSON list of names
+   ([`render_built_indexes`](../src/meta.rs)), also
    shown as `built_indexes` and `built_index_count` by `GET /stats` (`snapshot`, [`src/stats.rs`](../src/stats.rs)).
 3. **Hand-made indexes** — anything else on the table: put there by a person or a tool, not
    declared by the view. **Normal.** lazyview leaves them exactly as they are: it never drops one,
@@ -878,7 +1075,7 @@ business ([`src/target/decls.rs`](../src/target/decls.rs), module docs):
    replaces leaves out every index the definition declares and every index `built_indexes` says
    lazyview built ([`owned_names`](../src/target/decls.rs), read at [`build_task`](../src/engine/build.rs));
    and a `carry_indexes` entry an older version could leave behind under such a name is not created
-   a second time — the declaration's own index is built once and the carry record is cleared behind
+   a second time — an accepted declaration's own index is built once and the carry record is cleared behind
    it ([`with_carry`](../src/target/decls.rs), spent at [`fold_converged`](../src/engine/indexes.rs), #624).
 
 The line between what the reconcile drops and what it leaves is its **own record, never a
@@ -916,7 +1113,7 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    `… cannot be served online; planning the one rebuild that applies it`
    (`idx_finish`,
    [`src/engine/reconcile.rs`](../src/engine/reconcile.rs)).
-2. **A rebuild.** Declared indexes and the carried hand-made ones are built on the filled shadow
+2. **A rebuild.** Accepted declared indexes and the carried hand-made ones are built on the filled shadow
    table before it is swapped ([`apply_shadow`](../src/target/decls.rs)), which is the only
    place a MySQL-family `FULLTEXT` index may be created. On a PostgreSQL target index names are
    schema-wide while the live table is still there holding them, so a rebuild leaves both kinds to
@@ -972,7 +1169,7 @@ It runs by itself, on four triggers; none of them is a command ([`src/engine/rec
    (60 s) per statement ([`prepare_session`](../src/target/decls.rs)), and a start that waited
    would answer nothing for that long (#782, #806). The statements are the live pass's, whose
    first round runs as soon as the stream does, while the service already serves: an index the
-   definition declares and the table does not carry is built; one lazyview built and the
+   definition declares and the table does not carry is built when it is accepted; one lazyview built and the
    definition no longer declares is dropped; and the hand-made indexes a rebuild of the previous
    run read off the table it replaced and had not created yet are created from
    `_lazyview_state.carry_indexes`, with the one line above naming them. So after a restart a view
@@ -1017,7 +1214,7 @@ view: the median write landed after 61 to 66 ms on MySQL 8.4 and MariaDB 11.4, d
 to 66 s. Single writes took longer, up to 1.3 s on MySQL 8.4 and 5.3 s on MariaDB 11.4. That
 includes the MariaDB table that carries a `FULLTEXT`, where the statement cannot say `LOCK=NONE`.
 
-Declared indexes on a **live** PostgreSQL table are built with `CREATE INDEX CONCURRENTLY` and
+Accepted declared indexes on a **live** PostgreSQL table are built with `CREATE INDEX CONCURRENTLY` and
 dropped with `DROP INDEX CONCURRENTLY`, one statement per round trip
 ([`converge_declarations`](../src/target/postgres.rs)); only the shadow-table path uses a plain
 `CREATE INDEX` batch. A concurrent build waits inside its own statement for the sessions whose
@@ -1045,8 +1242,8 @@ lost such a clause says the new thing. What is read and ignored is not part of t
 — changing it re-creates nothing, records nothing in `_lazyview_state.failed_indexes`, writes
 nothing on the view's state row and never moves `/readyz`.
 
-An option lazyview does not implement is left out and the index is still built from its name, its
-kind and its columns. One `WARN` per option, in the shape
+An option lazyview does not implement is left out and an otherwise accepted index is still built from its
+name, its kind and its columns. One `WARN` per option, in the shape
 `not implemented yet: <option> on index <name> is ignored`:
 
 | You write | The `WARN` names |
@@ -1113,7 +1310,8 @@ view, one of the engine's reserved `_lv_*` names, a column the view does not def
 no name, a `FULLTEXT` over a column the product does not index — InnoDB builds one over `CHAR`,
 `VARCHAR` and the `TEXT` family only, so a `BLOB` or any binary type is refused by lazyview's own
 rule, the same named `ERROR` an `INT` column earns and naming the product that answers it, with no
-statement ever sent to the server (#627)), the target refusing it (an over-budget key, an index
+statement ever sent to the server (#627)), a `UNIQUE` the view's SELECT does not prove
+([a UNIQUE the query proves](#a-unique-the-query-proves)), the target refusing it (an over-budget key, an index
 kind the target has not got, a
 UNIQUE the rows do not satisfy, with the duplicate key the server names), or a later write breaking
 a UNIQUE that was built (that index is dropped) — lazyview logs ONE `ERROR` line naming the view,
@@ -1137,7 +1335,7 @@ points at is somebody else's ([`invalid_index_on`](../src/target/postgres.rs)).
 a column list that is missing, empty (`()`) or holds a stray comma (`(total,)`), a `(` the
 statement never closes, anything after the `)` that closes the list or after the statement itself,
 and a clause of `ALTER TABLE` that is none of the clauses above (say `DISCARD TABLESPACE`). It is
-that one statement's failure alone — the indexes the rest of the script declares are still built —
+that one statement's failure alone — the other accepted indexes in the script are still built —
 and nothing of the refused statement is ever sent to a target, so no half of it lands there. One
 statement lazyview *can* read but will not build (a `SPATIAL` index, an expression part, a partial
 index) is the other outcome: skipped with one `WARN`, and no record at all.
@@ -1328,9 +1526,10 @@ without them.
 
 A declared index — plain or `UNIQUE` — whose column list is **exactly** the table's
 `PRIMARY KEY`, in that order, *is* that key and is never created a second time: `/stats` reports
-it under `covered_keys` as satisfied. A `UNIQUE` over a *prefix* of the key is still built,
-because it forbids something the key does not, and so is a `FULLTEXT` over the same columns,
-because a key does not search.
+it under `covered_keys` as satisfied. A `UNIQUE` over a *prefix* of the key is not covered by it — it
+forbids something the key does not — so it is built only when its columns contain a set the SELECT proves
+([a UNIQUE the query proves](#a-unique-the-query-proves)); otherwise it is refused. A `FULLTEXT` over the
+same columns is still built, because a key does not search.
 
 Two things to expect:
 
@@ -1361,6 +1560,7 @@ lazyview, so the audit log attributes every definition change to whoever made it
 | `id` | auto-increment key |
 | `name` | view name, unique. Optional: a `CREATE VIEW` definition names its own view, a bare `SELECT` needs this column. lazyview never writes it, so your value is never overwritten |
 | `definition` | a `SELECT` (with `name`) or a complete `CREATE VIEW` statement |
+| `statements` | optional follow-up index / declared-`PRIMARY KEY` statements after the view's own statement; lazyview appends them to the definition when loading the row |
 | `targets` | comma-separated target names; NULL means `source` |
 | `enabled` | `1` (default) or `0` |
 | `rebuild` | the rebuild counter, `BIGINT UNSIGNED`: `SET rebuild = rebuild + 1` asks for one rebuild, which lazyview acknowledges in `_lazyview_state.rebuild_served` and never answers by writing this column ([rebuilding a view](#rebuilding-a-view)) |
@@ -1382,6 +1582,7 @@ lazyview, so the audit log attributes every definition change to whoever made it
 | `pending_indexes` | JSON list of the declared indexes the online pass still owes this view and target: `[{"index", "since_unix"}]`, `NULL` when the table carries them all. A record, not a state: the pass writes this column and no other, and the view stays `ready` while one waits ([declared indexes](#declared-indexes)) |
 | `built_indexes` | JSON list of the indexes lazyview itself built on this view and target from a declaration: `[{"index"}]`, `NULL` when it built nothing there. This record, not a shape, is what tells the reconcile its own indexes from the operator's: one named here that the definition no longer declares is dropped, and anything the table carries that is neither an engine key nor named here is the operator's own and is left alone. Names only on purpose — an unrelated edit of the definition cannot turn an index the engine built into one it would leave on the table forever. Not a column of `_lazyview_overview`: read the state row or `/stats` ([the three kinds of index](#the-three-kinds-of-index-on-the-views-table)) |
 | `carry_indexes` | JSON list of the hand-made indexes a rebuild read off the table it replaced and has not created on the new one yet: `[{target, index, columns, parts, unique, fulltext}]` (`target` restates the row's own; `parts` is the prefix length per column, `null` the whole column), `NULL` while nothing is owed. The key lives only here — the catalog read of the old table was its only record, and the swap drops that table — which is what lets a PostgreSQL rebuild, where the create after the swap is the normal path, survive a stop in between: the next start names what the last run owed in one line and the pass puts them on. Cleared behind them, so an index you drop by hand stays dropped ([the three kinds of index](#the-three-kinds-of-index-on-the-views-table)) |
+| `resume_at` | MySQL-family optional per-view/target position through which this table is known to hold every logged change; after a same-reads DDL swap it lets a restart resume there instead of replaying that DDL (PostgreSQL does not use this path) |
 | `refreshed_at` | last time the table was built or refreshed |
 | `updated_at` | last change of this row |
 
@@ -1390,8 +1591,16 @@ The state rows are lazyview's record of which tables it built: do not edit them.
 definition deleted while lazyview was stopped are removed at the next start (with the table, if
 lazyview built one).
 
-`_lazyview_status`: the saved binlog position per `LAZYVIEW_INSTANCE_ID` (`binlog_file`,
-`binlog_pos`) and the fencing `epoch`, which grows each time an instance takes over.
+`_lazyview_status`: one row per `LAZYVIEW_INSTANCE_ID`.
+
+| column | meaning |
+|---|---|
+| `instance_id` | the instance whose saved position and fencing epoch this row describes |
+| `binlog_file`, `binlog_pos` | the saved resume/freshness position; see [freshness positions and chained waits](#freshness-positions-and-chained-waits) |
+| `binlog_cursor` | the complete cursor, including the optional GTID/domain-server state belonging to that position |
+| `epoch` | the fencing epoch, which grows each time an instance takes over |
+| `server_identity` | the source identity written with the position after a source-server change |
+| `updated_at` | last change of this status row |
 
 `_lazyview_overview`: a view that joins definitions and state: `id`, `name`, `target`,
 `enabled`, `state`, `mode`, `detail`, `route`, `access`, `last_error`, `failed_indexes`,

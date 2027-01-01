@@ -210,7 +210,7 @@ CREATE VIEW v AS SELECT c.region_id, COUNT(*) AS n FROM orders o JOIN customers 
 -- > hop: SELECT DISTINCT `c`.`id`, c.region_id FROM `db`.`customers` AS `c` WHERE true AND (`c`.`id`) IN (0,1) []
 -- > hop: SELECT 0 AS `__lnk`, `t0`.* FROM (SELECT DISTINCT `c`.`id`, c.region_id FROM `db`.`customers` AS `c` WHERE true AND ((`c`.`id`) IN (?))) AS `t0` UNION ALL SELECT 1 AS `__lnk`, `t1`.* FROM (SELECT DISTINCT `c`.`id`, c.region_id FROM `db`.`customers` AS `c` WHERE true AND ((`c`.`id`) IN (?))) AS `t1` [Bytes("0"), Bytes("1")]
 CREATE VIEW v AS SELECT l.parent_id, i.id, MAX(v1.val) AS a FROM items i JOIN item_links l ON l.child_id = i.id LEFT JOIN item_values v1 ON v1.item_id = i.id AND v1.key_id = 1 GROUP BY l.parent_id, i.id
--- = Grouped build=64a5d75687133c5c refresh=5d7300f248af3c86 chunk-units=00887da69d24db0a partial=3be3705faccf84ae units=4f01bbcf604cd1c5
+-- = Grouped build=64a5d75687133c5c refresh=ec42197f744cc9bc chunk-units=ef995ef4d38a6b9e partial=3be3705faccf84ae units=4f01bbcf604cd1c5
 -- > build: SELECT l.parent_id, i.id, MAX(v1.val) AS a FROM items i JOIN item_links l ON l.child_id = i.id LEFT JOIN item_values v1 ON v1.item_id = i.id AND v1.key_id = 1 GROUP BY l.parent_id, i.id
 -- > refresh: SELECT l.parent_id, i.id, MAX(v1.val) AS a FROM items i JOIN item_links l ON l.child_id = i.id LEFT JOIN item_values v1 ON v1.item_id = i.id AND v1.key_id = 1 WHERE ((l.parent_id), (i.id)) IN ((?,?)) GROUP BY l.parent_id, i.id [Int(0), Int(1)]
 -- > chunk-units: SELECT l.parent_id, i.id, l.parent_id, i.id, MAX(v1.val) AS a FROM items i JOIN item_links l ON l.child_id = i.id LEFT JOIN item_values v1 ON v1.item_id = i.id AND v1.key_id = 1 WHERE ((l.parent_id), (i.id)) IN ((?,?)) GROUP BY l.parent_id, i.id ORDER BY l.parent_id, i.id [Int(0), Int(1)]
@@ -357,11 +357,11 @@ CREATE VIEW v AS SELECT product_id, COUNT(*) AS n_items, SUM(qty) AS qty, SUM(qt
 CREATE VIEW v AS SELECT order_id, COUNT(*) AS n_items, SUM(qty * price) AS total FROM order_items GROUP BY order_id
 -- = Grouped build=3de0f6287617d4ec refresh=4542705c67185582 chunk-units=fdbbbe91e7a48836 units=73350927dd0a18d4
 CREATE VIEW v AS SELECT DISTINCT customer_id, status FROM orders
--- = Grouped build=b8febb579769ca66 refresh=eb6f9cd12bf9c07a chunk-units=f8239afab720d7e5 units=9563d26488217f10
+-- = Grouped build=b8febb579769ca66 refresh=01527db319aa63fb chunk-units=1f3a58f77be97e5d units=9563d26488217f10
 CREATE VIEW v AS SELECT customer_id, status, COUNT(*) AS n FROM orders GROUP BY customer_id, status
--- = Grouped build=a69b42fe973147d8 refresh=800fe450456df3ae chunk-units=d9492bda2921a2f2 units=1bb085df8dd6f377
+-- = Grouped build=a69b42fe973147d8 refresh=61a1422c72d7911d chunk-units=6decca9123bb68f0 units=1bb085df8dd6f377
 CREATE VIEW v AS SELECT customer_id, status, SUM(amount) AS total FROM orders GROUP BY customer_id, status
--- = Grouped build=9716a56a2412176d refresh=751fde82746fc39b chunk-units=9f4a085b5fb36a09 units=f18bf192701db59c
+-- = Grouped build=9716a56a2412176d refresh=21f281bce8f482d9 chunk-units=55b0d6788cb42d7f units=f18bf192701db59c
 -- src/access/tests.rs
 CREATE VIEW v AS SELECT i.id FROM items i
 -- = Spj build=4e16d186f3497ff3 refresh=3b8b3d1d8a3b1bdc chunk-units=aeaa0533a032bab7 units=b9dae941455c32f8
@@ -424,7 +424,7 @@ CREATE VIEW v AS SELECT i.id, MAX(o.name) n, MAX(l.child_id) m FROM item_links l
 CREATE VIEW v AS SELECT i.id, MAX(o.name) n, MAX(l.child_id) m FROM owners o JOIN items i ON o.id = i.owner_id JOIN item_links l ON l.parent_id = i.kind_id GROUP BY i.id
 -- = Grouped build=6075b6cf84392058 refresh=ef9f21ab8491143f chunk-units=170504b619d20a6b units=dee00fb23079f0c6 lookup=8cf33a5bee00e41e combination=481654c4bc0450f8 hop=d7c1324fd291ecd6
 CREATE VIEW v AS SELECT v.item_id, v.key_id, v.val FROM item_values v WHERE v.key_id = 7
--- = Spj build=7609171cd471269f refresh=d7d89cfee1807d0a chunk-units=527d0254fee76017 units=d6d5c2817b4d9b7d seed=aa7a19b77b86d984
+-- = Spj build=7609171cd471269f refresh=87b64daeef71251e chunk-units=b1dad3c4bd666ef5 units=d6d5c2817b4d9b7d seed=aa7a19b77b86d984
 CREATE VIEW v AS SELECT i.id, k.name FROM items i LEFT JOIN kinds k ON k.id = i.kind_id
 -- = Spj build=3eba1dd84b3cd5bf refresh=f114a65c7bbe05c1 chunk-units=d6d352e487753d8c units=d4921dce605959f6 keys=0fd89a94ff48e66b hop=f3012a15587e12f3
 CREATE VIEW v AS SELECT i.id AS _key, v.val FROM items i JOIN item_values v ON v.item_id = i.id AND v.key_id = 99
@@ -447,24 +447,24 @@ CREATE VIEW v AS SELECT id, label FROM ent
 -- = Spj build=3b4701685fa6c4a8 refresh=63a011d4c2972991 chunk-units=d0dde4446589e52d units=2ade64c1714a8167
 CREATE TABLE tag (name VARCHAR(20), value VARCHAR(20))
 CREATE VIEW w AS SELECT name, value FROM tag
--- = Spj build=4b3d3d5827cb0608 refresh=6fa2034758792c36 chunk-units=75b58db7347ef990 units=1930c685191af353
+-- = Spj build=4b3d3d5827cb0608 refresh=0de674a29d6552ba chunk-units=601adc1bddc2fd77 units=1930c685191af353
 CREATE TABLE attrs (e INT NOT NULL, aid INT NOT NULL, scope INT NOT NULL, v VARCHAR(20), PRIMARY KEY (e, aid, scope), FOREIGN KEY (e) REFERENCES ent (id) ON DELETE CASCADE)
 CREATE TABLE link (gid INT NOT NULL, oid INT NOT NULL, eid INT NOT NULL, ver INT, pos INT, PRIMARY KEY (gid, oid))
 CREATE VIEW v AS SELECT c.gid, MAX(a.v) AS v FROM link c JOIN ent e ON e.id = c.eid JOIN attrs a ON a.e = e.id AND a.aid = 7 AND a.scope IN (0, -1) GROUP BY c.gid
 -- = Grouped build=44460e3d2aaf6329 refresh=8ea080a3669bc733 chunk-units=5506992d688a410c units=93aba83413908e28 lookup=9089932355b0d2f6 combination=c3f19d7b91fcefc2 hop=24476e5e17b4b167 seed=bb60051c9cff9411
 CREATE VIEW v AS SELECT c.gid, c.eid, a.v FROM link c JOIN attrs a ON a.e = c.eid AND a.aid = 7 WHERE a.scope = 0
--- = Spj build=f5b2323f4b320aec refresh=b59fcebdb4f5c856 chunk-units=0b9eb4c4c4a8b116 units=b5fd25207626c8be keys=af890300516ddada hop=2811df8efafc19bb seed=a879f88b8f1e7750
+-- = Spj build=f5b2323f4b320aec refresh=88f40f6e37e07177 chunk-units=7e1bae97c08128a3 units=b5fd25207626c8be keys=af890300516ddada hop=2811df8efafc19bb seed=a879f88b8f1e7750
 CREATE VIEW v AS SELECT e.id, MAX(a.v) AS v FROM ent e LEFT JOIN attrs a ON a.e = e.id AND a.aid = 7 AND a.scope = 0 GROUP BY e.id
 -- = Grouped build=a24949b725f10472 refresh=ec4447d4456cff01 chunk-units=daae8a95572ce274 units=d8389e5dab7a79b1
 CREATE VIEW v AS SELECT e.id, MAX(a.v) AS v FROM ent e JOIN attrs a ON a.e = e.id GROUP BY e.id
 -- = Grouped build=f911aacf37937a2b refresh=1b7765d9c94f90a3 chunk-units=84737f05c10c565b units=0d38f5a0299401ec
 CREATE VIEW v AS SELECT c.gid, e.id, MAX(a.v) AS v FROM link c JOIN ent e ON e.id = c.eid JOIN attrs a ON a.e = e.id AND a.aid = 7 GROUP BY c.gid, e.id
--- = Grouped build=64b31cc8aa92a1f3 refresh=83471fd5481eb22c chunk-units=4a7334a0ca1c1568 partial=4eae2e80b92ae16a units=adb31f402c68d21f
+-- = Grouped build=64b31cc8aa92a1f3 refresh=5bddff88bac504ae chunk-units=54d878888fb8761c partial=4eae2e80b92ae16a units=adb31f402c68d21f
 CREATE TABLE leaf (seq INT NOT NULL, mid_id INT NOT NULL, qty INT, tag VARCHAR(10), PRIMARY KEY (mid_id, seq))
 CREATE VIEW v AS SELECT mid_id, seq, qty FROM leaf WHERE qty >= 0
--- = Spj build=026f94a1e3a3997c refresh=01b3000759a80871 chunk-units=50c75b53899fd9db units=7ea4477378c2f0da
+-- = Spj build=026f94a1e3a3997c refresh=2bf830cef178c721 chunk-units=2e377745191ebc49 units=7ea4477378c2f0da
 CREATE VIEW v AS SELECT seq, mid_id, qty, tag FROM leaf WHERE qty >= 0
--- = Spj build=14b5f800b9959746 refresh=2ed8e95006ea7b02 chunk-units=50c75b53899fd9db units=7ea4477378c2f0da
+-- = Spj build=14b5f800b9959746 refresh=71f7b6395bf88b0a chunk-units=2e377745191ebc49 units=7ea4477378c2f0da
 CREATE VIEW v AS SELECT id FROM items
 -- = Spj build=3cf321d7b27470e4 refresh=e85213926003a776 chunk-units=3277b33a78f62469 units=b1355ed87f02b2de
 CREATE TABLE grp (gid INT PRIMARY KEY, name VARCHAR(20))
@@ -473,24 +473,24 @@ CREATE TABLE subs (eid INT NOT NULL, ver INT NOT NULL, val VARCHAR(20), PRIMARY 
 CREATE VIEW v AS SELECT g.gid, COUNT(*) AS n, MAX(w.val) AS x, MAX(v.val) AS y FROM grp g JOIN link c ON c.gid = g.gid JOIN notes w ON w.eid = c.eid JOIN subs v ON v.eid = c.eid AND v.ver = c.ver GROUP BY g.gid
 -- = Grouped build=21195f4990635b37 refresh=bd9cab4660d0caf3 chunk-units=fb6f170cf0c9d718 units=c7820cd499a568a8 lookup=be5a6712943b1eac combination=fac70c69495ffda9 hop=645d5f66199e3b3e
 CREATE VIEW v AS SELECT eid, seq, val FROM notes
--- = Spj build=d540bf1ea27012a9 refresh=04c5cb33b0d7b079 chunk-units=45d569a03a8f1ec9 units=d2e9e0015a24aac6
+-- = Spj build=d540bf1ea27012a9 refresh=2794babfb43b45a1 chunk-units=65ea74a5a4149d24 units=d2e9e0015a24aac6
 CREATE VIEW v AS SELECT seq, val FROM notes
--- = Spj build=50d138cce6cf0b95 refresh=9aa6edf5b6d3155e chunk-units=169b02712517109f units=1da7a938d3b24b1f
+-- = Spj build=50d138cce6cf0b95 refresh=0fa53434e2029e6a chunk-units=2f521420fa33a228 units=1da7a938d3b24b1f
 CREATE VIEW v AS SELECT seq, eid, val FROM notes
--- = Spj build=da80371f1b4f3c1a refresh=2d95ecaab132017b chunk-units=45d569a03a8f1ec9 units=d2e9e0015a24aac6
+-- = Spj build=da80371f1b4f3c1a refresh=d70e6615222b1c9b chunk-units=65ea74a5a4149d24 units=d2e9e0015a24aac6
 CREATE VIEW v AS SELECT eid AS fk, seq, val FROM notes
--- = Spj build=52231a348c989484 refresh=0fb93ba1dfcf59dd chunk-units=45d569a03a8f1ec9 units=d2e9e0015a24aac6
+-- = Spj build=52231a348c989484 refresh=01242f2b088b0222 chunk-units=65ea74a5a4149d24 units=d2e9e0015a24aac6
 CREATE VIEW v AS WITH t AS (SELECT eid, seq, val FROM notes) SELECT eid, seq, val FROM t
--- = Spj build=b560bdce2a8f1380 refresh=c50aa62736c52b93 chunk-units=433bc4850aa2568d units=b9b68068d464bec5
+-- = Spj build=b560bdce2a8f1380 refresh=7aa61fdcc10622e8 chunk-units=e23130fffd497ee6 units=b9b68068d464bec5
 CREATE VIEW v AS WITH t AS (SELECT eid, COUNT(*) AS n FROM notes GROUP BY eid) SELECT eid, n FROM t
 -- = Grouped build=5ff70c04d65a0080 refresh=94fb155668c28192 chunk-units=5c3daabcde96edd1 units=5164bcda827d4073
 CREATE TABLE sets_notes (set_id INT NOT NULL, note_id INT NOT NULL, PRIMARY KEY (set_id, note_id))
 CREATE VIEW wc_notes_by_set AS SELECT set_id, COUNT(*) AS n FROM sets_notes GROUP BY set_id
 -- = Grouped build=6bd73dce27afcfb6 refresh=366f6cee7a2b1cf1 chunk-units=a3d8c43fdc279c7c units=eeef36dfe897c6e9
 CREATE VIEW v AS SELECT l.gid, l.pos, COUNT(*) AS n FROM links l GROUP BY l.gid, l.pos
--- = Grouped build=5235da3ddde4e8d7 refresh=a1c592a5c3c6edc6 chunk-units=0d1bff157e96e9c6 units=48e985154beac44a seed=0450ade0a11f3d1e
+-- = Grouped build=5235da3ddde4e8d7 refresh=69f792832d3bc63f chunk-units=2ab2189c824a7079 units=48e985154beac44a seed=0450ade0a11f3d1e
 CREATE VIEW v AS SELECT k1, k2, COUNT(*) AS n FROM t GROUP BY k1, k2
--- = Grouped build=801aae4315a64f32 refresh=dc77b92e3ac216e7 chunk-units=c4cc2de9eaf36b7e units=3518a389a6de54b9
+-- = Grouped build=801aae4315a64f32 refresh=06fbf9b16c721cd4 chunk-units=299f1296206d0de8 units=3518a389a6de54b9
 CREATE VIEW v AS SELECT big, COUNT(*) AS n FROM t GROUP BY big
 -- = Grouped build=90e3769f6dd61b3e refresh=d7f306929b63a860 chunk-units=6d9a49901144c8ea units=f962448056bb0253
 CREATE VIEW v AS SELECT amount, COUNT(*) AS n FROM t GROUP BY amount
@@ -540,7 +540,7 @@ CREATE TABLE obj_attr (id INT NOT NULL, oid INT NOT NULL, aid INT NOT NULL, scop
 CREATE VIEW v AS SELECT o.id, a.big AS x, b.big AS y FROM obj o JOIN obj_attr a ON a.oid = o.id AND a.aid = 7 LEFT JOIN obj_attr b ON b.oid = o.id AND b.aid IN (8) AND b.scope = 2 WHERE a.scope = 2
 -- = Spj build=bad1273ef140db28 refresh=8432327c96aca90d chunk-units=df929d501fe05da7 units=cf3493087069bc40 keys=a43bde9fbb4891ed hop=105701ebac101e22 seed=c41615e7f6718fe5
 CREATE VIEW v AS SELECT o.id, a.big AS x, b.big AS y FROM obj_attr a JOIN obj o ON o.id = a.oid AND 7 = a.aid AND a.scope IN (2) LEFT JOIN obj_attr b ON b.oid = o.id AND b.aid = 8 AND 2 = b.scope
--- = Spj build=18ff0bf5f6391935 refresh=0f147daf9c732f44 chunk-units=fedb8b1e5dbfff0f units=90827efae2e62a69 keys=566aa2e04b10c43f hop=1a6114cc1912d48c seed=b54323898222ff35
+-- = Spj build=18ff0bf5f6391935 refresh=3f88c0dbfd6246f6 chunk-units=8992baf2a745a21a units=90827efae2e62a69 keys=566aa2e04b10c43f hop=1a6114cc1912d48c seed=b54323898222ff35
 CREATE VIEW v AS SELECT o.id, a.big AS x, b.big AS y FROM obj o, obj_attr a LEFT JOIN obj_attr b ON b.oid = a.oid AND b.scope = 2 AND b.aid = 8 WHERE a.oid = o.id AND a.scope = 2 AND a.aid = 7
 -- = Spj build=171bb99e0b9bc772 refresh=c5f3b94055a7adac chunk-units=f8f7378b5da43868 units=84db17493b653b53 keys=0060935dc2d01de2 hop=a352d24806ab1eea seed=1414911258afc215
 CREATE VIEW v AS SELECT o.id, a.big AS x, b.big AS y FROM obj o JOIN obj_attr a ON a.oid = o.id LEFT JOIN obj_attr b ON b.oid = o.id AND b.aid IN (8) AND b.scope = 2 WHERE a.scope = 2 AND a.aid IN (7)
@@ -555,82 +555,82 @@ CREATE VIEW v AS SELECT o.id, a.scope FROM obj o LEFT JOIN obj_attr a ON a.oid =
 -- = Spj build=979e6a2792426847 refresh=cd6694557e540c1d chunk-units=ea5cc7abbcb70b2c units=c0864b19ea22cf5d keys=9be76b0029b99020 hop=e9fb1c3a18929e10 seed=be6cde542db904fa
 CREATE TABLE grp_attr (gid INT NOT NULL, aid INT NOT NULL, val VARCHAR(20), PRIMARY KEY (gid, aid))
 CREATE VIEW v AS SELECT c.gid, o.oid, MAX(a.val) AS s, MAX(ga.val) AS t, MAX(x.val) AS x FROM link c JOIN obj o ON o.oid = c.oid JOIN obj_attr a ON a.oid = o.oid AND a.aid = 7 LEFT JOIN grp_attr ga ON ga.gid = c.gid AND ga.aid = 4 LEFT JOIN obj_attr x ON x.val = a.val GROUP BY c.gid, o.oid
--- = Grouped build=549bd8526d1a6840 refresh=4e1da1b8f7edff12 chunk-units=de5d05078c7de803 partial=68f0fd527318e8d7 units=51ac2a59f397708c lookup=7247a48eecccf474 hop=34867a9cc469c68a seed=f9a56bb5ba9cebe0
+-- = Grouped build=549bd8526d1a6840 refresh=c5bf9c393f600748 chunk-units=856595096f278bbd partial=68f0fd527318e8d7 units=51ac2a59f397708c lookup=7247a48eecccf474 hop=34867a9cc469c68a seed=f9a56bb5ba9cebe0
 CREATE VIEW v AS SELECT c.gid, o.oid, MAX(a.val) AS s FROM link c JOIN obj o ON o.oid = c.oid JOIN obj_attr a ON a.oid = o.oid AND a.aid = 7 GROUP BY c.gid, o.oid
--- = Grouped build=567b54badde8805c refresh=68cefc5be7fdd1c1 chunk-units=3d2580fa4ed08776 partial=725eeb6594db3937 units=ed75f4f3cfaaf563
+-- = Grouped build=567b54badde8805c refresh=57164c69d5daf3e0 chunk-units=e6bff30009b0db61 partial=725eeb6594db3937 units=ed75f4f3cfaaf563
 CREATE VIEW v AS SELECT c.gid, o.oid, MAX(a.val) AS s FROM obj_attr a JOIN obj o ON o.oid = a.oid JOIN link c ON c.oid = o.oid WHERE a.aid = 7 GROUP BY c.gid, o.oid
--- = Grouped build=b5dc6ab2cc250a7b refresh=cc1c72985b8ceec2 chunk-units=a4d631f6ca5c6d32 partial=d42ed0767c39be64 units=e605dd08be512ffa
+-- = Grouped build=b5dc6ab2cc250a7b refresh=ccb1322615f0a7be chunk-units=70064c257631eff9 partial=d42ed0767c39be64 units=e605dd08be512ffa
 CREATE VIEW v AS SELECT c.gid, o.oid, MAX(a.val) AS s FROM link c JOIN obj o JOIN obj_attr a ON a.aid = 7 WHERE o.oid = c.oid AND a.oid = o.oid GROUP BY c.gid, o.oid
--- = Grouped build=b81f5837fb665928 refresh=89a0535c3c550602 chunk-units=ed652ddf48b6151b partial=242b75882d4d56f1 units=0c1a3becf87acaa7
+-- = Grouped build=b81f5837fb665928 refresh=60e19db7a80766c4 chunk-units=d7a75870dcc313b7 partial=242b75882d4d56f1 units=0c1a3becf87acaa7
 CREATE VIEW v AS SELECT c.gid, o.oid, MAX(a.val) AS s FROM link c, obj o, obj_attr a WHERE o.oid = c.oid AND a.oid = c.oid AND a.aid = 7 GROUP BY c.gid, o.oid
--- = Grouped build=aac0fba6943c73c7 refresh=787dd8ac4b1bcf2e chunk-units=7216dac5139f2068 partial=017b9f2cec6bd0d1 units=093e7f64c6b77640
+-- = Grouped build=aac0fba6943c73c7 refresh=56099a122829cc19 chunk-units=6c65ac2a38d75493 partial=017b9f2cec6bd0d1 units=093e7f64c6b77640
 CREATE VIEW v AS WITH w AS (SELECT c.gid AS g, o.oid AS ob, a.val AS v FROM link c JOIN obj o ON o.oid = c.oid JOIN obj_attr a ON a.oid = o.oid AND a.aid = 7) SELECT g AS grp, ob AS object, MAX(v) AS s FROM w GROUP BY g, ob
--- = Grouped build=86346368a193ffa1 refresh=2745df0bb980d24f chunk-units=421c88fa64fcde42 partial=a63f6bd54bf37aa3 units=8636712bdf801637
+-- = Grouped build=86346368a193ffa1 refresh=f5ad34d5e23c92d4 chunk-units=919e2472eacccc3f partial=a63f6bd54bf37aa3 units=8636712bdf801637
 CREATE VIEW v AS SELECT d.g, d.ob, MAX(d.v) AS s FROM (SELECT c.gid AS g, o.oid AS ob, a.val AS v FROM link c JOIN obj o ON o.oid = c.oid JOIN obj_attr a ON a.oid = o.oid WHERE a.aid = 7) d GROUP BY d.g, d.ob
--- = Grouped build=d7b18c17b9317239 refresh=85becd8e08e3a459 chunk-units=d9ca09bcfb49e387 partial=38abc9804de60148 units=9a1bd16ecdd8823e
+-- = Grouped build=d7b18c17b9317239 refresh=64d2bba18b00b05c chunk-units=12c2a4f03c2e1c7e partial=38abc9804de60148 units=9a1bd16ecdd8823e
 CREATE VIEW v AS SELECT o.oid AS object, MAX(a.val) AS s FROM link c JOIN obj o ON o.oid = c.oid JOIN obj_attr a ON a.oid = o.oid AND a.aid = 7 GROUP BY c.gid, o.oid
--- = Grouped build=149778a2a2641fe6 refresh=6fee767e4faa3d29 chunk-units=2f19bd6a2fe4a370 partial=a06508af90ce8422 units=136b742c41c403fb
+-- = Grouped build=149778a2a2641fe6 refresh=c1658c7ed8e82bcf chunk-units=5f38265573979875 partial=a06508af90ce8422 units=136b742c41c403fb
 CREATE VIEW v AS SELECT c.gid + 0 AS g, o.oid, MAX(a.val) AS s, MAX(ga.val) AS t FROM link c JOIN obj o ON o.oid = c.oid JOIN obj_attr a ON a.oid = o.oid AND a.aid = 7 LEFT JOIN grp_attr ga ON ga.gid = c.gid GROUP BY c.gid + 0, o.oid
--- = Grouped build=e019b6bccc94aed7 refresh=bd9baff961be1740 chunk-units=a590e81ce816f9e7 partial=c2cdf125adf70363 units=7065f6f716190885 lookup=36f3a896539c0ba9 hop=e9e71a53d4e44e2b
+-- = Grouped build=e019b6bccc94aed7 refresh=81cd527b8c29aca0 chunk-units=f8d910e438dea687 partial=c2cdf125adf70363 units=7065f6f716190885 lookup=36f3a896539c0ba9 hop=e9e71a53d4e44e2b
 CREATE VIEW v AS SELECT a.oid, a.aid, COUNT(*) AS n FROM obj_attr a JOIN obj_attr b ON b.oid = a.oid AND b.aid = a.aid GROUP BY a.oid, a.aid
--- = Grouped build=1a91eafc6ce66a6d refresh=967eec9c5f3584fd chunk-units=57a90e5ac2218197 units=97beff16dcd84b08 seed=4c1043ec8f2f03d4
+-- = Grouped build=1a91eafc6ce66a6d refresh=575200af7a6e2e60 chunk-units=f051a67983868621 units=97beff16dcd84b08 seed=4c1043ec8f2f03d4
 CREATE VIEW v AS SELECT c.gid, c.oid, a.val FROM link c JOIN obj_attr a ON a.oid = c.oid AND a.aid = 7
--- = Spj build=516e7d3275d53d55 refresh=e67a2afe2d16e12a chunk-units=9c1ca995572fd0a7 units=44280d3d006fbf4d keys=55a63892be899e95 hop=3a5532335dab54f9 seed=c759b41eb1202221
+-- = Spj build=516e7d3275d53d55 refresh=53544c1f135adb8f chunk-units=97c77315029ea09e units=44280d3d006fbf4d keys=55a63892be899e95 hop=3a5532335dab54f9 seed=c759b41eb1202221
 CREATE VIEW v AS SELECT o.oid, MAX(a.val) AS v FROM obj o JOIN obj_attr a ON a.val = o.oid + 1 GROUP BY o.oid
 -- = Grouped build=fea3ca5987c1005d refresh=20274cd8b2922aa5 chunk-units=a06678c6260cd7b5 units=4ad1ff644492cec2 lookup=7af37e9fcff76f8c seed=f9a56bb5ba9cebe0
 CREATE VIEW v AS SELECT c.gid, o.oid, MAX(a.val) AS x, MAX(b.val) AS y FROM link c JOIN obj o ON o.oid = c.oid JOIN obj_attr a ON a.oid = o.oid AND a.aid = 7 LEFT JOIN obj_attr b ON b.oid = o.oid AND b.aid IN (8, 9) GROUP BY c.gid, o.oid
--- = Grouped build=db046506cd38a27f refresh=169704631f8ea077 chunk-units=e1c1ae1bf87f24cd partial=3f9c55104ac89246 units=4c84d9f06f5aae1f
+-- = Grouped build=db046506cd38a27f refresh=098e7f22e26cc797 chunk-units=2fccb2f70ff670a4 partial=3f9c55104ac89246 units=4c84d9f06f5aae1f
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(a.val) AS x FROM link c JOIN obj_attr a ON a.oid = c.oid AND a.aid = 7 GROUP BY c.gid, c.oid
--- = Grouped build=c9ffd1c6e56952f8 refresh=27984532eaac4a9b chunk-units=04b7e52d24ad9aec partial=b978c30e653b129d units=cd3843fa37df8503
+-- = Grouped build=c9ffd1c6e56952f8 refresh=17b893c361b7dbe2 chunk-units=17b83726097b33b3 partial=b978c30e653b129d units=cd3843fa37df8503
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(a.val) AS x FROM link c JOIN obj_attr a ON a.val = c.pos GROUP BY c.gid, c.oid
--- = Grouped build=bd60b8baa3dc85f8 refresh=a9a723f883ef455f chunk-units=d0883ed70ebedcb6 units=071029f95ef612db lookup=41a1af736147be2e seed=f9a56bb5ba9cebe0
+-- = Grouped build=bd60b8baa3dc85f8 refresh=9afd2219172011d4 chunk-units=576c201168aebc9d units=071029f95ef612db lookup=41a1af736147be2e seed=f9a56bb5ba9cebe0
 CREATE VIEW v AS SELECT c.gid, o.oid, MAX(b.val) AS y FROM link c JOIN obj o ON o.oid = c.oid LEFT JOIN obj_attr b ON b.oid = o.oid AND b.aid = 8 GROUP BY c.gid, o.oid HAVING MAX(b.val) IS NULL
--- = Grouped build=3f82225488195a75 refresh=b955b9befb74f201 chunk-units=8959cd48db131eb4 partial=a8d286c277e8006c units=61d9f4ca42b2a769
+-- = Grouped build=3f82225488195a75 refresh=6ca64702f49a93fd chunk-units=7e7d7024881cc2f8 partial=a8d286c277e8006c units=61d9f4ca42b2a769
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(a.val) AS x, MAX(b.val) AS y FROM link c JOIN obj_attr a ON a.oid = c.oid AND a.aid = 7 LEFT JOIN obj_attr b ON b.oid = c.oid GROUP BY c.gid, c.oid
--- = Grouped build=ca36b03e9d991fea refresh=4e4076db886e6736 chunk-units=0f8f57ae48c87a12 partial=f7839c0df00c83e2 units=31cbaabed21f4d5d
+-- = Grouped build=ca36b03e9d991fea refresh=1a77a4cf6f389c5a chunk-units=0a98d32610053893 partial=f7839c0df00c83e2 units=31cbaabed21f4d5d
 CREATE TABLE kind (kid INT NOT NULL, rid INT NOT NULL, PRIMARY KEY (kid, rid))
 CREATE VIEW v AS SELECT a.id, a.val, k.kid FROM obj_attr a JOIN kind k ON k.kid = a.val AND k.rid = 3
--- = Spj build=13213ac248788de8 refresh=97d3de5042020464 chunk-units=4a1fcbee7e9307b2 units=5abfabeae6da90d5 keys=9361f4e67a48ad62 seed=f9a56bb5ba9cebe0
+-- = Spj build=13213ac248788de8 refresh=3f2f613f8956bc35 chunk-units=245e2e14741a786f units=5abfabeae6da90d5 keys=9361f4e67a48ad62 seed=f9a56bb5ba9cebe0
 CREATE VIEW v AS SELECT a.id, a.val, k.kid FROM obj_attr a JOIN kind k ON k.kid = a.aid AND k.rid = 3
--- = Spj build=50e2d8783b96ba76 refresh=ab11ec5f5fd684f2 chunk-units=4ee58cadecbccc21 units=cabc941cb18a3e6f keys=70550cf2801a6acb hop=66942565489df597 seed=be6cde542db904fa
+-- = Spj build=50e2d8783b96ba76 refresh=743afa44ba1bd2fd chunk-units=4d1821c253bfa564 units=cabc941cb18a3e6f keys=70550cf2801a6acb hop=66942565489df597 seed=be6cde542db904fa
 CREATE VIEW v AS SELECT a.id, a.val FROM obj_attr a WHERE a.aid = 7
--- = Spj build=803cd315cc6ee0a9 refresh=498d4ca6d81b011b chunk-units=c039ee7b4c614d47 units=0833db7cc8f51be8 seed=c759b41eb1202221
+-- = Spj build=803cd315cc6ee0a9 refresh=31f99f02688d76c0 chunk-units=335e606c8344c1ce units=0833db7cc8f51be8 seed=c759b41eb1202221
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(b.val) AS y FROM link c LEFT JOIN obj_attr b ON b.oid = c.oid AND b.aid = 8 GROUP BY c.gid, c.oid HAVING MAX(b.val) IS NULL
--- = Grouped build=03ce66865f66c1ea refresh=6beec96194ee602f chunk-units=e085eaebee65441b partial=de3297fd0a7f672c units=72994da4379a12e6
+-- = Grouped build=03ce66865f66c1ea refresh=164d17d55c9cd2e2 chunk-units=25399f8220a6d4a3 partial=de3297fd0a7f672c units=72994da4379a12e6
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(b.val) AS y FROM link c LEFT JOIN obj_attr b ON 8 = b.aid AND c.oid = b.oid GROUP BY c.gid, c.oid HAVING MAX(b.val) IS NULL
--- = Grouped build=481b10b1592478a5 refresh=9604bfd52a59f4be chunk-units=3f0cfb6c6fa13115 partial=fb33f330ff8b0c9e units=038fb248eba93d4d
+-- = Grouped build=481b10b1592478a5 refresh=b41a6d8e4240e104 chunk-units=f097613489bdfa70 partial=fb33f330ff8b0c9e units=038fb248eba93d4d
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(b.val) AS y FROM link c LEFT JOIN obj_attr b ON b.oid = c.oid AND b.aid IN (8) GROUP BY c.gid, c.oid HAVING MAX(b.val) IS NULL
--- = Grouped build=da08408ed744a186 refresh=55b7fad32ec51d9b chunk-units=72bad67e1869dc05 partial=4c81414ede13fe67 units=a413c4301a2b147a
+-- = Grouped build=da08408ed744a186 refresh=144b63b9569ae693 chunk-units=b36ba646adfc17aa partial=4c81414ede13fe67 units=a413c4301a2b147a
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(b.val) AS y FROM link c LEFT JOIN obj_attr b ON c.oid IN (b.oid) AND b.aid = 8 GROUP BY c.gid, c.oid HAVING MAX(b.val) IS NULL
--- = Grouped build=febb3794c31eba37 refresh=2d4cef5820abefa0 chunk-units=52ac3734ac802a10 partial=9bdb9866a5ebf0c8 units=1efb164d3b673cab
+-- = Grouped build=febb3794c31eba37 refresh=663127b690e42143 chunk-units=1dab122b00eb9acd partial=9bdb9866a5ebf0c8 units=1efb164d3b673cab
 CREATE VIEW v AS SELECT MAX(b.val) AS y FROM link c LEFT JOIN obj_attr b ON b.oid = c.oid AND b.aid = 8 GROUP BY c.gid, c.oid HAVING MAX(b.val) IS NULL
--- = Grouped build=e098251b38a0b200 refresh=2cc290807d94e00f chunk-units=5de12908563f0cfe partial=5bf0df2960800191 units=b560b18f4f399697
+-- = Grouped build=e098251b38a0b200 refresh=2e232db358ef40e9 chunk-units=5c7eae418572711b partial=5bf0df2960800191 units=b560b18f4f399697
 CREATE VIEW v AS SELECT d.g, d.ob, MAX(d.v) AS y FROM (SELECT c.gid AS g, c.oid AS ob, b.val AS v FROM link c LEFT JOIN obj_attr b ON b.oid = c.oid AND b.aid = 8) d GROUP BY d.g, d.ob HAVING MAX(d.v) IS NULL
--- = Grouped build=1d47fc76984d9c21 refresh=6b3a0e11e7fc9c58 chunk-units=2baa73b0e0e6d6b7 partial=02a94ad303965910 units=ed61ec2d0bdd94ec
+-- = Grouped build=1d47fc76984d9c21 refresh=74bcf66560e7850e chunk-units=63caf9078ee0f1c8 partial=02a94ad303965910 units=ed61ec2d0bdd94ec
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(a.val) AS x FROM obj_attr a JOIN link c ON c.oid = a.oid WHERE a.aid = 7 GROUP BY c.gid, c.oid
--- = Grouped build=7141d1b3c63f9f0d refresh=a42a4da6800bf1f7 chunk-units=99e3a5e218b7799a partial=cfba4d96d389ff91 units=6db3ef985509efbe
+-- = Grouped build=7141d1b3c63f9f0d refresh=b0f922d2d02d1408 chunk-units=67f6c5651ca7b064 partial=cfba4d96d389ff91 units=6db3ef985509efbe
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(a.val) AS x FROM link c, obj_attr a WHERE a.oid = c.oid AND a.aid IN (7) GROUP BY c.gid, c.oid
--- = Grouped build=865f31ecc87507aa refresh=2f2f59694aa97cd8 chunk-units=5085757b523d87d0 partial=cb634ec3bb52309f units=9c41e9f4fb00a431
+-- = Grouped build=865f31ecc87507aa refresh=5e027920eb22ed2b chunk-units=d56d25fb487fd005 partial=cb634ec3bb52309f units=9c41e9f4fb00a431
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(a.val) AS x FROM link c JOIN obj_attr a ON 7 = a.aid AND c.oid = a.oid GROUP BY c.gid, c.oid
--- = Grouped build=2e1353f85c569bb2 refresh=aafccebcb61cc1a0 chunk-units=ac21b6eaf6ca5016 partial=3ed92ecf5709ae89 units=017009cd9d725ae2
+-- = Grouped build=2e1353f85c569bb2 refresh=665c29568e024e71 chunk-units=0a2ed8dcd3f665f2 partial=3ed92ecf5709ae89 units=017009cd9d725ae2
 CREATE VIEW v AS WITH w AS (SELECT c.gid AS g, c.oid AS ob, a.val AS v FROM link c JOIN obj_attr a ON a.oid = c.oid AND a.aid = 7) SELECT g AS grp, ob AS object, MAX(v) AS x FROM w GROUP BY g, ob
--- = Grouped build=50dd864a54030248 refresh=5c189a96c38892fc chunk-units=afebe64dec31378e partial=4b8d7acbc62c6da3 units=a820ae4d0554fbec
+-- = Grouped build=50dd864a54030248 refresh=ba498425c3208be4 chunk-units=e17f689190835e31 partial=4b8d7acbc62c6da3 units=a820ae4d0554fbec
 CREATE VIEW v AS SELECT d.g, d.ob, MAX(d.v) AS x FROM (SELECT c.gid AS g, c.oid AS ob, a.val AS v FROM link c JOIN obj_attr a ON a.oid = c.oid WHERE a.aid = 7) d GROUP BY d.g, d.ob
--- = Grouped build=64fbecee1fafff2e refresh=bc8442c1b3058b6f chunk-units=c30ba3c68e4bb1a8 partial=e0254837393c2164 units=81c48539e05e6647
+-- = Grouped build=64fbecee1fafff2e refresh=94c63d685284f754 chunk-units=7047762f3f29693c partial=e0254837393c2164 units=81c48539e05e6647
 CREATE VIEW v AS SELECT MAX(a.val) AS x FROM link c JOIN obj_attr a ON a.oid = c.oid AND a.aid = 7 GROUP BY c.gid, c.oid
--- = Grouped build=32bd5a85e2c20448 refresh=82f31582e46befeb chunk-units=50f0b64be2a024de partial=75de04e05ef248dc units=395715035d7e5209
+-- = Grouped build=32bd5a85e2c20448 refresh=a23c68e59ba85a61 chunk-units=56239aea4d93ae31 partial=75de04e05ef248dc units=395715035d7e5209
 CREATE TABLE ch (a INT NOT NULL, b INT NOT NULL, seq INT NOT NULL, val VARCHAR(20), PRIMARY KEY (a, b, seq), FOREIGN KEY (a, b) REFERENCES pair (a, b) ON DELETE CASCADE)
 CREATE TABLE pair (a INT NOT NULL, b INT NOT NULL, v INT, PRIMARY KEY (a, b))
 CREATE VIEW v AS SELECT a, b, seq, val FROM ch
--- = Spj build=e05072b8cae9b912 refresh=fd79a8b9c05c4d22 chunk-units=e7c9a62a1c5f891a units=8cf92c70f5d2d6d4 seed=1f32adc53de93ccd
+-- = Spj build=e05072b8cae9b912 refresh=8c78d9d764888c64 chunk-units=4a876859bbb9efb1 units=8cf92c70f5d2d6d4 seed=1f32adc53de93ccd
 CREATE VIEW v (ca, cb, cs, cv) AS SELECT a, b, seq, val FROM ch
--- = Spj build=e05072b8cae9b912 refresh=fd79a8b9c05c4d22 chunk-units=e7c9a62a1c5f891a units=8cf92c70f5d2d6d4 seed=1f32adc53de93ccd
+-- = Spj build=e05072b8cae9b912 refresh=8c78d9d764888c64 chunk-units=4a876859bbb9efb1 units=8cf92c70f5d2d6d4 seed=1f32adc53de93ccd
 CREATE VIEW v AS SELECT * FROM ch
--- = Spj build=a6cb411e0956ddff refresh=6dc41d263e986c22 chunk-units=f3dc3834b769b57c units=62e0420b7e77e63f seed=1f32adc53de93ccd
+-- = Spj build=a6cb411e0956ddff refresh=9ee922080a2e521c chunk-units=616a0672acca431a units=62e0420b7e77e63f seed=1f32adc53de93ccd
 CREATE VIEW v AS SELECT a, seq, val, b + 0 AS b2 FROM ch
--- = Spj build=3f28d4f959567d63 refresh=c4d2e46bc4c37a2d chunk-units=a5298d248063561e units=872b50c2fbc0a292 seed=1f32adc53de93ccd
+-- = Spj build=3f28d4f959567d63 refresh=ba8ee787317c0bcb chunk-units=89d1a614a3f13cc6 units=872b50c2fbc0a292 seed=1f32adc53de93ccd
 CREATE VIEW v AS SELECT c.a, c.b, c.seq, c.val FROM ch c JOIN pair p ON p.a = c.a AND p.b = c.b
--- = Spj build=ae7a9f18aeb7b7e2 refresh=62542e034d40a506 chunk-units=42c5dfe60690983b units=4289f1f36f71fcd5 keys=56a8bc22cfba5ba6 hop=179db8c1b3f00f51
+-- = Spj build=ae7a9f18aeb7b7e2 refresh=9fbf82d551372bf1 chunk-units=708f38e357c4c0db units=4289f1f36f71fcd5 keys=56a8bc22cfba5ba6 hop=179db8c1b3f00f51
 CREATE VIEW v AS SELECT g.gid, COUNT(*) AS n, MAX(a.val) AS x FROM grp g JOIN link c ON c.gid = g.gid JOIN obj_attr a ON a.oid = c.oid AND a.aid = 7 GROUP BY g.gid
 -- = Grouped build=e5a979ab1f829979 refresh=ea0fb9d2a0a6e869 chunk-units=489cf563d590da0f units=874ee8da39569648 lookup=ecdce29858740ff3 hop=edcb84c28c56ae25 seed=c759b41eb1202221
 CREATE VIEW v AS SELECT g.gid, COUNT(*) AS n, MAX(a.val) AS x FROM obj_attr a JOIN link c ON c.oid = a.oid JOIN grp g ON g.gid = c.gid WHERE a.aid = 7 GROUP BY g.gid
@@ -801,7 +801,7 @@ CREATE VIEW v AS SELECT o.id, s.note FROM orders o JOIN skus s ON s.code = o.sta
 CREATE VIEW v AS SELECT DISTINCT code, note, s FROM skus
 -- = Grouped build=9ddf5a7afa602ba3 refresh=678aab8059509657 chunk-units=14a50faf97beb8ae units=20d49bc096732fe9
 CREATE VIEW v AS SELECT DISTINCT a, b, note FROM skus
--- = Grouped build=a8067cbdfb077ded refresh=ddd63969339acdf1 chunk-units=a6c281cfc130898f units=bb668933ca561bf2
+-- = Grouped build=a8067cbdfb077ded refresh=439ef03430c1a42c chunk-units=0ecd57afc3459052 units=bb668933ca561bf2
 CREATE VIEW v AS SELECT g, s FROM skus WHERE g > 1
 -- = Spj build=84e3d40f97db89c8 refresh=d8e6014f113fc36a chunk-units=8560650c59980b5e units=5e0719e911445294
 CREATE VIEW v AS SELECT DISTINCT g FROM skus
@@ -835,7 +835,7 @@ CREATE VIEW v AS SELECT c.id AS _key, o.id FROM customers c JOIN orders o ON c.i
 CREATE VIEW v AS SELECT c.id AS _key, o.id FROM orders o, customers c WHERE c.id = o.customer_id
 -- = Spj build=79639de63fd03588 refresh=ac1f93c238bda4d7 chunk-units=5feec7fa5a085262 units=7cad1424d5178d7a keys=ce1a3d14a0ab577b hop=50b16e32ae35cfbb seed=e37086300ee48df5
 CREATE VIEW v AS SELECT o.customer_id, o.status, COUNT(*) n FROM orders o GROUP BY o.customer_id, o.status
--- = Grouped build=9135245ce6f7748a refresh=3146e932795d076d chunk-units=0c0934411f572b74 units=16d5213901227d1d
+-- = Grouped build=9135245ce6f7748a refresh=6ace2bde118173f9 chunk-units=49c1f378b48cf042 units=16d5213901227d1d
 CREATE VIEW v AS SELECT COUNT(*) n FROM orders
 -- = Global build=13276e9dd6b3d0d7
 CREATE VIEW v AS SELECT o.customer_id AS _key, o.id FROM orders o
@@ -875,7 +875,7 @@ CREATE VIEW v AS SELECT o.id FROM customers c RIGHT JOIN orders o ON o.customer_
 CREATE VIEW v (a, b, c) AS SELECT r.*, 1 FROM regions r
 -- = Spj build=73703b49c6dac755 refresh=bea409cc2810fca7 chunk-units=c7bcfe4ea86f9e34 units=fc34ac95fe4fd3bd
 CREATE VIEW v AS SELECT i.order_id, i.line, o.status FROM order_items i JOIN orders o ON o.id = i.order_id
--- = Spj build=7ba5450694fb9572 refresh=7a8bc11e970f6a42 chunk-units=48bf070201adb53d units=caf6d02553b45902 keys=705072c4f14a0faf hop=667c8c2741fbd38b
+-- = Spj build=7ba5450694fb9572 refresh=0dc252c8eb241e4f chunk-units=398f3014830e1552 units=caf6d02553b45902 keys=705072c4f14a0faf hop=667c8c2741fbd38b
 CREATE VIEW v AS SELECT o.id, o.status FROM orders o JOIN customers c ON c.id = o.customer_id
 -- = Spj build=81481ffe43cb7b15 refresh=c8a5e1d67a76398e chunk-units=6b1ad5f432d1178d units=ed8c595b829baa02 keys=2dee7bc28612b26d hop=50b16e32ae35cfbb seed=e37086300ee48df5
 CREATE VIEW v AS SELECT r.id, c.name FROM regions r JOIN customers c ON c.region_id = r.id
@@ -1063,7 +1063,7 @@ CREATE VIEW v AS SELECT e.id FROM entity e WHERE (EXISTS (SELECT 1 FROM item i W
 -- = Full("subquery") full=2d6ecfce35c95207
 CREATE TABLE pair_item (id INT PRIMARY KEY, pa INT NOT NULL, pb INT NOT NULL, v INT, FOREIGN KEY (pa, pb) REFERENCES pair (a, b) ON DELETE CASCADE)
 CREATE VIEW v AS SELECT p.a, p.b FROM pair p WHERE EXISTS (SELECT 1 FROM pair_item q WHERE q.pa = p.a AND q.pb = p.b)
--- = Spj build=09e85b61c4db8c5e refresh=fdde016ed5e90d79 chunk-units=8853dac1f15c9577 units=08a3ede04b645e70
+-- = Spj build=09e85b61c4db8c5e refresh=9e2347f070800a55 chunk-units=579180eb03c15811 units=08a3ede04b645e70
 CREATE VIEW v AS SELECT p.a, p.b FROM pair p WHERE (EXISTS (SELECT 1 FROM pair_item q WHERE `q`.pa = p.a AND `q`.pb = p.b))
 -- = Full("subquery") full=7a93cc326cdaf0f6
 CREATE VIEW v AS SELECT e.id, COUNT(*) AS n FROM entity e WHERE EXISTS (SELECT 1 FROM item i WHERE i.ent_id = e.id) GROUP BY e.id
@@ -1093,7 +1093,7 @@ CREATE VIEW v AS WITH t AS (SELECT e.id AS eid FROM entity e) SELECT t.eid FROM 
 CREATE VIEW v AS SELECT x.eid FROM (SELECT e.id AS eid FROM entity e) x WHERE EXISTS (SELECT 1 FROM item i WHERE i.ent_id = x.eid AND i.v > 5)
 -- = Spj build=ecf31475cbabfbcd refresh=e08c261ad11d98c6 chunk-units=88240e943a36438c units=72ff4d2c0ebeb103
 CREATE VIEW v AS SELECT p.a, p.b FROM pair p WHERE EXISTS (SELECT 1 FROM pair_item q WHERE p.b = q.pb AND p.a = q.pa)
--- = Spj build=86f42d0a9e210cad refresh=50647519777dbe78 chunk-units=f210d56d65abf2be units=30064da2f531f1cc
+-- = Spj build=86f42d0a9e210cad refresh=349e8eacb7334fe9 chunk-units=4c2c2cbcddf43ebd units=30064da2f531f1cc
 CREATE VIEW v AS SELECT e.id FROM entity e JOIN link l ON l.ent_id = e.id WHERE EXISTS (SELECT 1 FROM item i WHERE i.ent_id = e.id)
 -- = Full("internal analyzer error: cannot resolve column l.ent_id") full=e12472d160a99b0b
 CREATE VIEW v AS SELECT e.id FROM entity e, link l WHERE l.ent_id = e.id AND EXISTS (SELECT 1 FROM item i WHERE i.ent_id = e.id)
@@ -1171,9 +1171,9 @@ CREATE VIEW v AS WITH t AS (SELECT customer_id, COUNT(*) AS n, SUM(total) AS s F
 CREATE VIEW v AS SELECT customer_id, SUM(total) AS s FROM orders WHERE customer_id > 3 GROUP BY customer_id HAVING COUNT(*) > 1
 -- = Grouped build=72510c5b8004bc26 refresh=9488821f5cfdad47 chunk-units=50525e9bf96e0da3 units=98b65476d15dade1
 CREATE VIEW v AS WITH t AS (SELECT * FROM order_items ORDER BY qty) SELECT order_id, line FROM t
--- = Spj build=7c85f0136969b7f1 refresh=84998c46a0482608 chunk-units=7823e208055e9589 units=4ef1c187db47123e seed=193aa1aa88bf12ab
+-- = Spj build=7c85f0136969b7f1 refresh=355abef07f1d8107 chunk-units=c7271fe5fae006df units=4ef1c187db47123e seed=193aa1aa88bf12ab
 CREATE VIEW v AS SELECT order_id, line FROM order_items
--- = Spj build=0193fc89536662f3 refresh=876c2ffb27118ac9 chunk-units=9e90abb971766f96 units=4b9743fc350f12d3 seed=193aa1aa88bf12ab
+-- = Spj build=0193fc89536662f3 refresh=a5d0c3e020582da9 chunk-units=1faf978b30470d2f units=4b9743fc350f12d3 seed=193aa1aa88bf12ab
 CREATE VIEW v AS SELECT id FROM orders WHERE customer_id IN (WITH vip AS (SELECT id FROM customers WHERE region_id = 1) SELECT id FROM vip)
 -- = Spj build=3b9d4c4d60863683 refresh=c164c8d6fe1968c7 chunk-units=2aea9c4fe24571b6 units=aa353bae3b3a5968 keys=22e211209dc6e619 presence=79d5fdde5f2227eb hop=d483ac866d8d4d49
 CREATE VIEW v AS SELECT o.id FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.region_id = 1
@@ -1292,7 +1292,7 @@ CREATE VIEW v AS SELECT customer_id, ROW_NUMBER() OVER (PARTITION BY customer_id
 CREATE VIEW v AS SELECT status AS g, COUNT(*) AS n FROM orders GROUP BY g
 -- = Grouped build=43a82db7102c93ab refresh=3c654b5a83b5285a chunk-units=5e2f104453a577a6 units=2f5c2f5296b36300
 CREATE VIEW v AS SELECT status AS g, customer_id AS c, COUNT(*) AS n FROM orders GROUP BY g, c
--- = Grouped build=305b8d2304608425 refresh=61b91a13aa9863c4 chunk-units=ea479bd2eaffe381 units=99782c92673a9c2a
+-- = Grouped build=305b8d2304608425 refresh=329852291bc3883e chunk-units=e338d6b9b7096ff7 units=99782c92673a9c2a
 CREATE VIEW v AS SELECT status AS g, COUNT(*) AS n FROM orders GROUP BY g HAVING COUNT(*) > 1
 -- = Grouped build=1d17be3a41723264 refresh=3eb865f5702a09ee chunk-units=2887df9575a37062 units=8c60e515be3538c1
 CREATE VIEW v AS SELECT customer_id * 2 AS twice, COUNT(*) AS n FROM orders GROUP BY twice
@@ -1402,20 +1402,20 @@ CREATE VIEW v AS SELECT doc, COUNT(*) AS n FROM docs GROUP BY doc
 CREATE VIEW v AS SELECT DISTINCT doc FROM docs
 -- = Grouped build=893a66c2388281fa refresh=2ee8c5790b11b8a7 chunk-units=314789897f927e82 units=0653728c92e11461 lookup=43593fcbf7543106
 CREATE VIEW v AS SELECT grp, JSON_UNQUOTE(JSON_EXTRACT(doc, '$.a')) AS a, COUNT(*) AS n FROM docs GROUP BY grp, a
--- = Grouped build=257c2d38bd03f0cc refresh=9d656c9f73ffcaf5 chunk-units=a6c097677e9bfd9b partial=cf40d34059a52339 units=d45dbbf7f7b2a267
+-- = Grouped build=257c2d38bd03f0cc refresh=c75fdda56057925d chunk-units=c4e712b9fa871fb9 partial=cf40d34059a52339 units=d45dbbf7f7b2a267
 CREATE VIEW v AS SELECT grp, doc ->> '$.a' AS a, COUNT(*) AS n FROM docs GROUP BY grp, a
--- = Grouped build=7fce9bb4d6a1db1b refresh=13c93553d23b2ddc chunk-units=1189634736027111 partial=81de3e4b76dba202 units=6e696332e15b23ab
+-- = Grouped build=7fce9bb4d6a1db1b refresh=b1570deefac51023 chunk-units=1296b26662debebe partial=81de3e4b76dba202 units=6e696332e15b23ab
 CREATE VIEW v AS SELECT grp, LOWER(doc ->> '$.a') AS a, COUNT(*) AS n FROM docs GROUP BY grp, a
--- = Grouped build=126ee43eaf1191d8 refresh=e7e64c9ea430851d chunk-units=7fd2c417a6ef2cf3 partial=d1904ec83c2e5f27 units=89e40c30b5f27742
+-- = Grouped build=126ee43eaf1191d8 refresh=b7bd75402237ba01 chunk-units=cea0bc14d8113cc9 partial=d1904ec83c2e5f27 units=89e40c30b5f27742
 CREATE VIEW v AS SELECT grp, JSON_VALUE(doc, '$.a') AS a, COUNT(*) AS n FROM docs GROUP BY grp, a
--- = Grouped build=acf5a89b882d35cf refresh=e0fbfa167becc453 chunk-units=3c6c9c541a29f1ef partial=0a1c0557b690fba2 units=1403b1ca3a01126d
+-- = Grouped build=acf5a89b882d35cf refresh=8be667e7da2fe0c6 chunk-units=e8370dd435d2e1bb partial=0a1c0557b690fba2 units=1403b1ca3a01126d
 CREATE VIEW v AS SELECT grp, JSON_LENGTH(doc) AS l, COUNT(*) AS n FROM docs GROUP BY grp, l
--- = Grouped build=2aec3f1f55e6fceb refresh=7b77eaa687ce62ce chunk-units=53bb9720e3fe4074 partial=ce3d33089b0a7145 units=4600e51337351c29
+-- = Grouped build=2aec3f1f55e6fceb refresh=17fcfcb199ac39e1 chunk-units=b1f87505c77cf3c0 partial=ce3d33089b0a7145 units=4600e51337351c29
 CREATE VIEW v AS SELECT grp, CAST(doc AS CHAR) AS t, COUNT(*) AS n FROM docs GROUP BY grp, t
--- = Grouped build=89fe3cad7ddd2fa6 refresh=cb92958d47c87a8d chunk-units=6f4b5f81a15055b6 partial=c62593dfd046abc7 units=f2cf43006d3f50cc
+-- = Grouped build=89fe3cad7ddd2fa6 refresh=5053df6fb4e08f3b chunk-units=410153629f45981c partial=c62593dfd046abc7 units=f2cf43006d3f50cc
 CREATE TABLE docs_m (id INT PRIMARY KEY, grp INT, doc LONGTEXT)
 CREATE VIEW v AS SELECT grp, doc, COUNT(*) AS n FROM docs_m GROUP BY grp, doc
--- = Grouped build=89aa9d91d5c0a635 refresh=d70d9c57c629055b chunk-units=ae13e35d70f08eac units=0e9e0ca4586f1f6f
+-- = Grouped build=89aa9d91d5c0a635 refresh=a8f5783a5579d05c chunk-units=ceb82311637bde80 units=0e9e0ca4586f1f6f
 CREATE VIEW v AS SELECT id, doc, COUNT(*) AS n FROM docs GROUP BY id, doc
 -- = Grouped build=e76e3737474127f9 refresh=ae66592041eb6e25 chunk-units=bb376bc5301a6c33 units=a852a40783167414
 CREATE VIEW v AS SELECT id AS k, doc, COUNT(*) AS n FROM docs GROUP BY k, doc
@@ -1442,9 +1442,9 @@ CREATE VIEW v AS WITH x AS (SELECT grp AS g, doc AS j FROM docs) SELECT g, j, CO
 CREATE VIEW v AS SELECT g, j, COUNT(*) AS n FROM (SELECT grp AS g, doc AS j FROM docs) x GROUP BY g, j
 -- = Full("JSON value `docs.doc` in a composite group key: MySQL compares JSON by representation in multi-row IN lists") full=288b0d6a64262374
 CREATE VIEW v AS WITH x AS (SELECT grp AS g, doc AS j FROM docs_m) SELECT g, j, COUNT(*) AS n FROM x GROUP BY g, j
--- = Grouped build=a39ff9ac8190859c refresh=cfb92ded19666a74 chunk-units=41bf7983315a1b24 units=59ebf7e4e84150eb
+-- = Grouped build=a39ff9ac8190859c refresh=39445e1805f1c33e chunk-units=ada94993dfaa99ec units=59ebf7e4e84150eb
 CREATE VIEW v AS SELECT g, j, COUNT(*) AS n FROM (SELECT grp AS g, doc AS j FROM docs_m) x GROUP BY g, j
--- = Grouped build=a39ff9ac8190859c refresh=cfb92ded19666a74 chunk-units=41bf7983315a1b24 units=59ebf7e4e84150eb
+-- = Grouped build=a39ff9ac8190859c refresh=39445e1805f1c33e chunk-units=ada94993dfaa99ec units=59ebf7e4e84150eb
 CREATE VIEW v AS WITH x AS (SELECT id AS k, doc AS j FROM docs) SELECT k, j, COUNT(*) AS n FROM x GROUP BY k, j
 -- = Grouped build=766637c714a24578 refresh=7a9873ec9e6511c1 chunk-units=e04a950469a2e099 units=1a3b4504e91814a3
 CREATE VIEW v AS select `o`.`id` AS `id`,`c`.`name` AS `name` from (`db`.`orders` `o` join `db`.`customers` `c` on((`c`.`id` = `o`.`customer_id`)))
@@ -1501,7 +1501,7 @@ CREATE VIEW v AS SELECT e.g, e.k, e.n FROM (SELECT grp AS g, doc AS k, COUNT(*) 
 CREATE VIEW v AS WITH d AS (SELECT doc, COUNT(*) AS n FROM docs GROUP BY doc) SELECT d.doc, d.n FROM d
 -- = Grouped build=2e72053079cede2d refresh=0355bff43f756770 chunk-units=336889a7e7030ced units=ff294fa057b78230 lookup=348b2570f6ce9646
 CREATE VIEW v AS SELECT d.grp, d.a, d.n FROM (SELECT grp, doc ->> '$.a' AS a, COUNT(*) AS n FROM docs GROUP BY grp, a) d
--- = Grouped build=056f6dd00ecfb1bc refresh=2ca80405ba609c17 chunk-units=718fe8549543336c partial=ffe924caa97584ec units=2c53bb3b20a411c0
+-- = Grouped build=056f6dd00ecfb1bc refresh=5639e46c7e27b6db chunk-units=26d4937ce50d665c partial=ffe924caa97584ec units=2c53bb3b20a411c0
 -- src/analyzer/tests/naming.rs
 CREATE VIEW v AS (SELECT id, total FROM orders) UNION ALL (SELECT id, price FROM order_items) ORDER BY total DESC LIMIT 5
 -- = Full("ORDER BY … LIMIT over a UNION ALL") full=b3c37a0300a897c0
@@ -1769,11 +1769,11 @@ CREATE VIEW v AS SELECT i.id, i.kind_id FROM items i
 CREATE VIEW v AS SELECT i.id, v.val FROM items i JOIN item_values v ON v.item_id = i.id AND v.key_id = 99 AND v.scope_id = 0
 -- = Spj build=8243c43608b9cb20 refresh=3dca015104073da4 chunk-units=ed469af4ec3eb2b9 units=e25e364cd3997d18
 CREATE VIEW v AS SELECT l.parent_id, i.id, MAX(v.val) AS v FROM item_links l JOIN items i ON i.id = l.child_id JOIN item_values v ON v.item_id = i.id AND v.key_id = 7 GROUP BY l.parent_id, i.id
--- = Grouped build=41719cfc33dbeacb refresh=b763765db09d2787 chunk-units=a4f7feeca8398e34 partial=412a12238f72a524 units=26cefb251a4cecc2
+-- = Grouped build=41719cfc33dbeacb refresh=c7479b16b3c68cb0 chunk-units=bab75098066d0dcb partial=412a12238f72a524 units=26cefb251a4cecc2
 CREATE VIEW v AS SELECT v.item_id, v.key_id, MAX(v.val) AS m FROM item_values v GROUP BY v.item_id, v.key_id
--- = Grouped build=f18d3bdc6bd94b4b refresh=286c921c552ec9b6 chunk-units=4394b065747315c6 units=aeb6ec2423119541 seed=689393309d946ac6
+-- = Grouped build=f18d3bdc6bd94b4b refresh=ad51642e713512c3 chunk-units=c52ab7128362521d units=aeb6ec2423119541 seed=689393309d946ac6
 CREATE VIEW v AS SELECT l.child_id, l.parent_id FROM item_links l
--- = Spj build=9082e63eed0ea6af refresh=34f8a84b383a9977 chunk-units=cf34e59e528b2df3 units=18d2a2c82febcf7f
+-- = Spj build=9082e63eed0ea6af refresh=3acff9821df0305b chunk-units=0f99636883b3f4c1 units=18d2a2c82febcf7f
 CREATE TABLE slugs (id INT PRIMARY KEY, slug VARCHAR(20) NOT NULL UNIQUE, kind_id INT)
 CREATE VIEW v AS SELECT s.slug, s.kind_id FROM slugs s
 -- = Spj build=620506f57fdfbea1 refresh=ed056671752ec9b9 chunk-units=d6df008cac856fdb units=c999e7b671a634df
@@ -1785,7 +1785,7 @@ CREATE VIEW v AS SELECT i.id, v.val FROM items i JOIN item_values v ON v.item_id
 CREATE VIEW v AS SELECT MAX(v.val) AS m FROM items i JOIN item_values v ON v.item_id = i.id
 -- = Global build=03a714c5efbe5c8e
 CREATE VIEW v AS SELECT l.parent_id, i.id, MAX(v1.val) AS a, MAX(v2.val) AS b FROM item_links l JOIN items i ON i.id = l.child_id JOIN item_values v1 ON v1.item_id = i.id AND v1.key_id = 7 JOIN item_values v2 ON v2.key_id = l.parent_id GROUP BY l.parent_id, i.id
--- = Grouped build=f405bb56ecc54f9e refresh=a53087759c92fc68 chunk-units=b7487596afffa6f3 partial=2b5e13a19362109c units=90867de474d74191 seed=689393309d946ac6
+-- = Grouped build=f405bb56ecc54f9e refresh=73a029da0d3071f9 chunk-units=f611ec6300fbe011 partial=2b5e13a19362109c units=90867de474d74191 seed=689393309d946ac6
 CREATE VIEW v AS SELECT i.owner_id, COUNT(*) n FROM items i GROUP BY i.owner_id
 -- = Grouped build=e43b2f98a329ed9f refresh=e8a5f5bdd123fcf3 chunk-units=19c759b161cce070 units=5fe8aef8fc150df0
 -- src/dedup/mod.rs
@@ -1798,13 +1798,13 @@ CREATE VIEW v AS SELECT k.id FROM kinds k
 CREATE VIEW v AS SELECT o.id FROM owners o
 -- = Spj build=4b93380472b5cd60 refresh=6ef5e2bde88c8ca8 chunk-units=a5ab60a6bac0735d units=da30dde6612c44fb
 CREATE VIEW v AS SELECT v.item_id, v.key_id, v.scope_id FROM item_values v
--- = Spj build=34e62f4178c40982 refresh=91e07fe7b05731aa chunk-units=a31b060c16a3c165 units=7eec3ef4fd72db8e seed=689393309d946ac6
+-- = Spj build=34e62f4178c40982 refresh=504d1474ca109d18 chunk-units=0ff0dd9f663a8cee units=7eec3ef4fd72db8e seed=689393309d946ac6
 CREATE VIEW v AS SELECT i.id AS unit_0, l.child_id, o.id AS unit_1 FROM items i JOIN item_links l ON l.parent_id = i.kind_id JOIN owners o ON o.id = l.parent_id
 -- = Spj build=9f8c07d98cd112e3 refresh=437120e84be93c56 chunk-units=6cdd48320feab665 units=4a64fc9befd9b085 keys=734c1a212abb915f hop=6b7baf4eee95bad1
 CREATE VIEW v AS SELECT x.id AS unit_0, y.child_id, z.id AS unit_1, k.id AS unit_2 FROM items x JOIN item_links y ON y.parent_id = x.kind_id JOIN owners z ON z.id = y.parent_id JOIN kinds k ON k.id = x.kind_id
 -- = Spj build=2a9c9be93395ef31 refresh=f34acdde16475344 chunk-units=5cedc576d59bf42b units=227a4d0325d39047 keys=0c8d9ad71a11de5e hop=f3625515ea64233f
 CREATE VIEW v AS SELECT l.child_id FROM item_links l
--- = Spj build=407549f35bcf660c refresh=a2119adb585126c2 chunk-units=e9761742f60dd522 units=705e9fd28e3050a5
+-- = Spj build=407549f35bcf660c refresh=84eb58e975a3f6c5 chunk-units=30e47db7e888eee6 units=705e9fd28e3050a5
 CREATE VIEW v AS SELECT slug, kind_id FROM slugs
 -- = Spj build=7cd0eed0316f86cb refresh=07e839ec14a45673 chunk-units=a601d3289eee97b5 units=ff41e6d6f5d8627a
 -- src/engine/stream.rs
@@ -1812,11 +1812,11 @@ CREATE VIEW v_both AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = i.
 -- = Grouped build=35d0773826fa1001 refresh=cea0498251244e9a chunk-units=4398628215ccb535 units=1e273e0426bd099f lookup=2e979b9cafd040d7 hop=b61d8ac6523379c6
 -- src/exec.rs
 CREATE VIEW v AS SELECT l.parent_id, i.id, MAX(v1.val) AS a, MAX(v2.val) AS b FROM item_links l JOIN items i ON i.id = l.child_id JOIN item_values v2 ON v2.key_id = l.parent_id JOIN item_values v1 ON v1.item_id = i.id AND v1.key_id = 7 GROUP BY l.parent_id, i.id
--- = Grouped build=5dade48ea91a84d5 refresh=eabebd4217663393 chunk-units=9afe4127301141e9 partial=ce99c130159d9562 units=036ab3cbfc118f39 seed=689393309d946ac6
+-- = Grouped build=5dade48ea91a84d5 refresh=a627c1f0fe3cdf2a chunk-units=90f363f843f0afcd partial=ce99c130159d9562 units=036ab3cbfc118f39 seed=689393309d946ac6
 CREATE VIEW v AS SELECT l.parent_id, i.id, MAX(k1.val) AS a, MAX(k2.val) AS b FROM item_links l JOIN items i ON i.id = l.child_id JOIN item_values k1 ON k1.item_id = i.id AND k1.key_id = 7 JOIN item_values k2 ON k2.key_id = l.parent_id GROUP BY l.parent_id, i.id
--- = Grouped build=eb9e2a5d8a03e01a refresh=854895e2bbb5ca68 chunk-units=877b8b701d97ce92 partial=8d9dd55ef936197b units=043d8dca3711a6d6 seed=689393309d946ac6
+-- = Grouped build=eb9e2a5d8a03e01a refresh=7a5c1c04cd4f86e8 chunk-units=490c8fca1356e197 partial=8d9dd55ef936197b units=043d8dca3711a6d6 seed=689393309d946ac6
 CREATE VIEW v AS SELECT l.parent_id, i.id, MAX(v1.val) AS a, MAX(v2.val) AS b, MAX(v2.note) AS c FROM item_links l JOIN items i ON i.id = l.child_id JOIN item_values v2 ON v2.key_id = l.parent_id JOIN item_values v1 ON v1.item_id = i.id AND v1.key_id = 7 GROUP BY l.parent_id, i.id
--- = Grouped build=09850fe80fd5f6e4 refresh=bce22b01a4b8e917 chunk-units=09578c416ec1a73f partial=18f42faf0f27b3d4 units=7fd5c8c8b20d2092 seed=689393309d946ac6
+-- = Grouped build=09850fe80fd5f6e4 refresh=d1e8ee2ccede347f chunk-units=d1804eab948e0fe9 partial=18f42faf0f27b3d4 units=7fd5c8c8b20d2092 seed=689393309d946ac6
 CREATE VIEW v AS SELECT i.id, i.kind_id, i.owner_id FROM items i
 -- = Spj build=e22d30db1be70d83 refresh=5d69c3a73fe82572 chunk-units=aeaa0533a032bab7 units=b9dae941455c32f8
 CREATE VIEW v AS SELECT i.id AS whatever, i.kind_id FROM items i
@@ -1903,15 +1903,15 @@ CREATE VIEW v AS SELECT c.name, COUNT(*) AS n FROM orders o JOIN customers c ON 
 CREATE TABLE entities (id INT PRIMARY KEY, name VARCHAR(32) NOT NULL)
 CREATE TABLE items (ent INT NOT NULL, seq INT NOT NULL, tag VARCHAR(48) NOT NULL, qty INT NOT NULL, PRIMARY KEY (ent, seq), KEY (ent), CONSTRAINT fk_items_ent FOREIGN KEY (ent) REFERENCES entities (id) ON DELETE CASCADE ON UPDATE CASCADE)
 CREATE VIEW v AS SELECT i.seq, CONCAT(i.tag, '#', i.qty) AS what, e.name FROM items i LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'
--- = Spj build=8c7865489b48ee07 refresh=c73f115ecb6cc3c2 chunk-units=3070257957c5397f units=93c5d4c1fb687db4 keys=c095c0c54e79b211 hop=50ff1ed69bbbcc32 seed=4254757189cb8bb7
+-- = Spj build=8c7865489b48ee07 refresh=a36e4775c3c2d6dc chunk-units=83b34c17368b3dde units=93c5d4c1fb687db4 keys=c095c0c54e79b211 hop=50ff1ed69bbbcc32 seed=4254757189cb8bb7
 CREATE VIEW v AS SELECT i.seq * 2 AS doubled, UPPER(i.tag) AS tag_up, e.name FROM items i LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'
--- = Spj build=538053520f341999 refresh=f89196b01b133d90 chunk-units=3070257957c5397f units=93c5d4c1fb687db4 keys=c095c0c54e79b211 hop=50ff1ed69bbbcc32 seed=4254757189cb8bb7
+-- = Spj build=538053520f341999 refresh=c52c9533d30498f0 chunk-units=83b34c17368b3dde units=93c5d4c1fb687db4 keys=c095c0c54e79b211 hop=50ff1ed69bbbcc32 seed=4254757189cb8bb7
 CREATE VIEW v AS SELECT i.qty, i.seq, CONCAT(e.name, '/', i.tag) AS who FROM items i LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'
--- = Spj build=eec123922ec8dea2 refresh=274734be6f3e4c91 chunk-units=3070257957c5397f units=93c5d4c1fb687db4 keys=c095c0c54e79b211 hop=50ff1ed69bbbcc32 seed=4254757189cb8bb7
+-- = Spj build=eec123922ec8dea2 refresh=16da44189fd21c14 chunk-units=83b34c17368b3dde units=93c5d4c1fb687db4 keys=c095c0c54e79b211 hop=50ff1ed69bbbcc32 seed=4254757189cb8bb7
 CREATE VIEW v AS SELECT i.ent AS ent, i.seq, i.tag FROM items i LEFT JOIN entities e ON e.id = i.ent AND e.name <> 'zz'
--- = Spj build=fef68805e6a733b9 refresh=8549214fccb6ec03 chunk-units=3070257957c5397f units=93c5d4c1fb687db4 keys=c095c0c54e79b211 hop=50ff1ed69bbbcc32 seed=4254757189cb8bb7
+-- = Spj build=fef68805e6a733b9 refresh=0c31f57073057ff8 chunk-units=83b34c17368b3dde units=93c5d4c1fb687db4 keys=c095c0c54e79b211 hop=50ff1ed69bbbcc32 seed=4254757189cb8bb7
 CREATE VIEW v AS SELECT ent, seq, tag FROM items
--- = Spj build=56e81527a5511d70 refresh=78d95b476ff2bfbe chunk-units=694208332bbf291a units=e0e684efc6d24f7b seed=4254757189cb8bb7
+-- = Spj build=56e81527a5511d70 refresh=78bc17f5e400485b chunk-units=8b406bd0ffb073b1 units=e0e684efc6d24f7b seed=4254757189cb8bb7
 -- tests/common/benchwork.rs
 CREATE TABLE entities (id BIGINT PRIMARY KEY, name VARCHAR(24) NOT NULL, region VARCHAR(6) NOT NULL, score INT NOT NULL DEFAULT 0)
 CREATE TABLE items (id BIGINT PRIMARY KEY, entity_id BIGINT NOT NULL, cat VARCHAR(4) NOT NULL, price DECIMAL(10,2) NOT NULL, qty INT NOT NULL, note VARCHAR(24) NULL, CONSTRAINT fk_items_entity FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE)
@@ -1949,7 +1949,7 @@ CREATE VIEW v AS SELECT id, entity_id, grp, qty, price FROM items WHERE qty > 0
 -- = Spj build=1b11352133204789 refresh=47cdc7b4c7346825 chunk-units=9ec9a8916a4dbd4d units=39bdce2c9a6c0d1f
 CREATE TABLE tags ( item_id INT NOT NULL, tag VARCHAR(24) NOT NULL, n INT NOT NULL, PRIMARY KEY (item_id, tag) )
 CREATE VIEW v AS SELECT t.item_id, t.tag, t.n, i.qty, i.price␊             FROM tags t JOIN items i ON i.id = t.item_id
--- = Spj build=48f3ca106952c9f0 refresh=a712fe4e7b690c93 chunk-units=52bad7b21e0bf2a9 units=a6fd747beed305c3 keys=e6a7de3a06e1cc0f hop=974c5bab6d24ae51
+-- = Spj build=48f3ca106952c9f0 refresh=510e837331e42c88 chunk-units=58be2bdf0f2717b0 units=a6fd747beed305c3 keys=e6a7de3a06e1cc0f hop=974c5bab6d24ae51
 CREATE TABLE `groups` ( id INT NOT NULL PRIMARY KEY, region VARCHAR(8) NOT NULL, rate DECIMAL(5,3) NOT NULL )
 CREATE VIEW v AS SELECT i.id, i.qty, e.kind AS e_kind, g.rate␊             FROM items i JOIN entities e ON e.id = i.entity_id JOIN `groups` g ON g.id = e.grp␊             WHERE i.qty > 0
 -- = Spj build=57fefc6172aec5da refresh=6051e33fa24f73bf chunk-units=1e75abeb582f341a units=18867f6bb299a589 keys=c05b43ddfd8d6df8 hop=aa296a86cb8d9919
@@ -1968,7 +1968,7 @@ CREATE TABLE sets ( id INT NOT NULL PRIMARY KEY, name VARCHAR(30) NOT NULL ) ENG
 CREATE TABLE sets_items ( id BIGINT NOT NULL PRIMARY KEY, set_id INT NULL, label VARCHAR(30) NOT NULL, KEY k_set (set_id), CONSTRAINT fk_sets_items_set FOREIGN KEY (set_id) REFERENCES sets (id) ON DELETE CASCADE ON UPDATE CASCADE ) ENGINE=InnoDB
 CREATE TABLE sets_parts ( item_id BIGINT NOT NULL, seq INT NOT NULL, qty INT NOT NULL, PRIMARY KEY (item_id, seq), CONSTRAINT fk_sets_parts_item FOREIGN KEY (item_id) REFERENCES sets_items (id) ON DELETE CASCADE ) ENGINE=InnoDB
 CREATE VIEW v AS SELECT p.item_id, p.seq, p.qty, si.set_id, s.name AS set_name␊             FROM sets_parts p JOIN sets_items si ON si.id = p.item_id JOIN sets s ON s.id = si.set_id
--- = Spj build=93db1ce4b4ae821b refresh=8acded3153d6db34 chunk-units=fb8d032cd3ba0120 units=b51fe40590734c31 keys=243db80361c3625d hop=ff0398c793760816
+-- = Spj build=93db1ce4b4ae821b refresh=8cddecb74be27d72 chunk-units=6675d5aa09019326 units=b51fe40590734c31 keys=243db80361c3625d hop=ff0398c793760816
 CREATE VIEW v AS SELECT si.id, si.set_id, si.label, s.name AS set_name␊             FROM sets_items si JOIN sets s ON s.id = si.set_id
 -- = Spj build=75457655b5cc97f1 refresh=a77cd1acb4c787b9 chunk-units=cc98f2581a3586bd units=5c6055e08b0c264b keys=d0e4d7f35c28ce7d hop=0b02b944d60d5619
 CREATE VIEW v AS SELECT set_id, COUNT(*) AS n FROM sets_items GROUP BY set_id
@@ -1982,14 +1982,14 @@ CREATE TABLE entity_refs ( entity_id INT NOT NULL, seq INT NOT NULL, city VARCHA
 CREATE VIEW v AS SELECT city, COUNT(*) AS n FROM entity_refs GROUP BY city
 -- = Grouped build=dccbd0079a8f8781 refresh=8cf2e9008e521c7b chunk-units=fa5c53da367bdfe7 units=1ed00a64c66aacff seed=f7b5c3c28d20c98b
 CREATE VIEW v AS SELECT item_id, seq, qty FROM sets_parts WHERE qty >= 0
--- = Spj build=672a68f80ff785cf refresh=3bb48e42d3b1fcb0 chunk-units=14eaad364b363a22 units=5ec9c6b0817921a3 seed=d7b9d5cd7a1c6f9e
+-- = Spj build=672a68f80ff785cf refresh=624c70101e54f616 chunk-units=7372c049a3154d8d units=5ec9c6b0817921a3 seed=d7b9d5cd7a1c6f9e
 CREATE VIEW v AS SELECT i.entity_id, e.grp, COUNT(*) AS n, SUM(i.qty * i.price) AS revenue,␊                    MIN(g.rate) AS min_rate, MAX(g.rate) AS max_rate, AVG(i.qty) AS avg_qty␊             FROM items i␊             LEFT JOIN entities e ON e.id = i.entity_id␊             LEFT JOIN `groups` g ON g.id = e.grp␊             GROUP BY i.entity_id, e.grp␊             HAVING COUNT(*) > 1
 -- = Grouped build=4d63c76c07a49293 refresh=c05b4aac1dcc7dc9 chunk-units=8896a3b6cf16b14c units=2000a544443f11f8 lookup=5f54de39d2219bae
 CREATE TABLE events ( entity_id INT NULL, kind VARCHAR(20) NOT NULL, amount DECIMAL(10,2) NULL, happened_at DATETIME NOT NULL )
 CREATE VIEW v AS SELECT kind, entity_id, COUNT(*) AS n, SUM(amount) AS total␊             FROM events GROUP BY kind, entity_id
--- = Grouped build=3a6e8dc950110cd6 refresh=086bb903649ff737 chunk-units=ebdc58feb440c9b9 units=7c31c369898627a1
+-- = Grouped build=3a6e8dc950110cd6 refresh=f457cc916a8b5cc0 chunk-units=e76b7afe11556da3 units=7c31c369898627a1
 CREATE VIEW v AS SELECT DISTINCT src_id, kind FROM links
--- = Grouped build=c712c60648223f07 refresh=90bb2c4be0d7fe02 chunk-units=11cb8c693bfdbb3e units=12e1b69c31949633
+-- = Grouped build=c712c60648223f07 refresh=50f2b6d178a85dac chunk-units=19278360d4e0a5c4 units=12e1b69c31949633
 CREATE VIEW v AS SELECT id, qty, price FROM items WHERE qty > 0 ORDER BY price DESC, id LIMIT 5
 -- = Global build=15e2ed12696a607c
 CREATE VIEW v AS SELECT e.id, e.kind FROM entities e␊             WHERE e.id IN (SELECT i.entity_id FROM items i JOIN tags t ON t.item_id = i.id WHERE i.qty > 3)
@@ -2029,7 +2029,7 @@ CREATE VIEW v AS SELECT emoji, COUNT(*) AS n FROM t_types GROUP BY emoji
 CREATE VIEW v AS SELECT bin, COUNT(*) AS n FROM t_types GROUP BY bin
 -- = Grouped build=90022944d452cc23 refresh=695bd16f7c3e22ef chunk-units=c56cb1b9b0d0a4e5 units=aa8d2397066ae8be
 CREATE VIEW v AS SELECT i64, i8, COUNT(*) AS n FROM t_types GROUP BY i64, i8
--- = Grouped build=9e5fbd87158e7316 refresh=cf733eaad9aee81a chunk-units=6ae4f7a3592c0473 units=dbb15476fd2397de
+-- = Grouped build=9e5fbd87158e7316 refresh=4d15ee7d70c35206 chunk-units=4b8197c4dc17f92d units=dbb15476fd2397de
 CREATE VIEW v AS SELECT JSON_UNQUOTE(JSON_EXTRACT(j, '$.k')) AS jk, COUNT(*) AS n FROM t_types GROUP BY jk
 -- = Grouped build=93efeea9ea9427a5 refresh=158b2891e7d4d264 chunk-units=db7960cd1b981088 units=88ab1f8ab6016f12 lookup=9efc6fb950b65741
 CREATE TABLE t_ref ( id INT NOT NULL PRIMARY KEY, u64 BIGINT UNSIGNED NULL, d DECIMAL(20,6) NULL, ci VARCHAR(40) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL, dt DATETIME(6) NULL, e ENUM('a','b','c','ö') NULL, bin VARBINARY(16) NULL, label VARCHAR(40) NOT NULL, KEY k_u64 (u64), KEY k_ci (ci) )
@@ -2045,7 +2045,7 @@ CREATE VIEW v AS SELECT r.label, COUNT(*) AS n, SUM(t.d) AS sd, MAX(t.u64) AS mu
 -- = Grouped build=bd8a17001a3f5c89 refresh=230dba294124b471 chunk-units=660318f8d161455b units=1c4a196bb9f57bc2 lookup=04d9144620663087 hop=49f6004a9efc511a
 CREATE TABLE t_ckey ( k1 VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL, k2 DATETIME(6) NOT NULL, k3 BIGINT UNSIGNED NOT NULL, v INT NULL, PRIMARY KEY (k1, k2, k3) )
 CREATE VIEW v AS SELECT k1, k2, k3, v FROM t_ckey WHERE v IS NULL OR v >= 0
--- = Spj build=12be34be9b68a6fa refresh=86943ccc870b409b chunk-units=d043f094fe9ee062 units=8b20bd6e545e2dba
+-- = Spj build=12be34be9b68a6fa refresh=5a5e05004f7e57f2 chunk-units=10c5683a30cb29e8 units=8b20bd6e545e2dba
 CREATE VIEW v AS SELECT k2, COUNT(*) AS n, MAX(k3) AS mk3, SUM(v) AS sv FROM t_ckey GROUP BY k2
 -- = Grouped build=3d338c9dd8c35d2a refresh=29ed6516825760d4 chunk-units=94d71c9dbae7eabf units=e53b8638d0dec76c
 -- tests/common/workload.rs
@@ -2058,12 +2058,12 @@ CREATE VIEW v AS SELECT id, UPPER(name) AS uname, CONCAT(name, ' <', COALESCE(em
 CREATE TABLE order_items ( order_id BIGINT NOT NULL, line_no INT NOT NULL, product_id INT NOT NULL, qty INT NOT NULL, price DECIMAL(10,2) NOT NULL, discount DECIMAL(5,2) NULL, PRIMARY KEY (order_id, line_no), KEY k_product (product_id) )
 CREATE TABLE products ( id INT NOT NULL PRIMARY KEY, sku VARCHAR(32) NOT NULL, name VARCHAR(100) NOT NULL, category VARCHAR(32) NULL, price DECIMAL(10,2) NOT NULL, weight DOUBLE NULL, stock INT UNSIGNED NOT NULL DEFAULT 0, active TINYINT(1) NOT NULL DEFAULT 1, updated_at TIMESTAMP(3) NULL DEFAULT NULL )
 CREATE VIEW v AS SELECT i.order_id, i.line_no, i.qty, i.price, p.sku, p.name AS product␊             FROM order_items i JOIN products p ON p.id = i.product_id
--- = Spj build=1a89745cac735c95 refresh=568ec807fccadc64 chunk-units=2cc735a729fe8a03 units=647515f79440d08a keys=fe86e4817716a93f hop=dc25ed0479e3b03f
+-- = Spj build=1a89745cac735c95 refresh=c3ddb23ce0acc114 chunk-units=02fe2fc1f9cee461 units=647515f79440d08a keys=fe86e4817716a93f hop=dc25ed0479e3b03f
 CREATE TABLE regions ( id INT NOT NULL PRIMARY KEY, name VARCHAR(40) NULL, country CHAR(2) NOT NULL DEFAULT 'US', tax_rate DECIMAL(5,3) NOT NULL DEFAULT 0.000, notes TEXT NULL )
 CREATE VIEW v AS SELECT o.id, o.status, c.name AS customer, c.tier, r.name AS region␊             FROM orders o JOIN customers c ON c.id = o.customer_id JOIN regions r ON r.id = c.region_id
 -- = Spj build=645b5bd83065f320 refresh=8d3d9770dd393e08 chunk-units=674f3edb7cbd4ef4 units=6e3519300f52a870 keys=43fd99004219611d hop=3fb7745880fdcd77
 CREATE VIEW v AS SELECT i.order_id, i.line_no, c.name AS customer, p.sku, i.qty * i.price AS amount, o.status␊             FROM order_items i␊             JOIN orders o ON o.id = i.order_id␊             JOIN customers c ON c.id = o.customer_id␊             JOIN products p ON p.id = i.product_id␊             WHERE i.qty > 0
--- = Spj build=af9703984c65982a refresh=06c92bfe61998888 chunk-units=6372fab1613bfbe6 units=e746293251268fc6 keys=4b09e9ef794edd19 hop=25aebcf832085bac
+-- = Spj build=af9703984c65982a refresh=944b7e27a2fcfc2d chunk-units=c31a214c03794e73 units=e746293251268fc6 keys=4b09e9ef794edd19 hop=25aebcf832085bac
 CREATE TABLE payments ( id BIGINT NOT NULL PRIMARY KEY, order_id BIGINT NULL, method ENUM('card','paypal','wire','cash') NOT NULL, amount DECIMAL(12,2) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ok', paid_at TIMESTAMP(6) NULL DEFAULT NULL, KEY k_order (order_id) )
 CREATE VIEW v AS SELECT o.id, o.status, pay.id AS payment_id, pay.amount, c.name AS customer, r.name AS region␊             FROM orders o␊             LEFT JOIN payments pay ON pay.order_id = o.id␊             LEFT JOIN customers c ON c.id = o.customer_id␊             LEFT JOIN regions r ON r.id = c.region_id
 -- = Spj build=0857daa29c7e549b refresh=d4830c60479f0920 chunk-units=d3b6015301a15f40 units=889fcb249427412f keys=890d43029eac59e1 hop=50b16e32ae35cfbb
@@ -2083,18 +2083,18 @@ CREATE VIEW v AS SELECT COUNT(*) AS n, SUM(CASE WHEN status = 'paid' THEN 1 ELSE
 -- = Global build=a0fee9e3a4f8ff92
 CREATE TABLE inventory ( region_id INT NOT NULL, product_id INT NOT NULL, qty INT NOT NULL DEFAULT 0, reserved INT NOT NULL DEFAULT 0, PRIMARY KEY (region_id, product_id) )
 CREATE VIEW v AS SELECT inv.region_id, inv.product_id, inv.qty - inv.reserved AS available, p.sku, r.name AS region␊             FROM inventory inv JOIN products p ON p.id = inv.product_id LEFT JOIN regions r ON r.id = inv.region_id
--- = Spj build=9a8fca166f20b9f7 refresh=f32f64588ee16177 chunk-units=986e858d1c230a4c units=a971e593d28f812c keys=af03ebef855e0bce hop=cfb9a6b930ef1f17
+-- = Spj build=9a8fca166f20b9f7 refresh=355de72adc93ffa3 chunk-units=cc7a53cc80d7e241 units=a971e593d28f812c keys=af03ebef855e0bce hop=cfb9a6b930ef1f17
 CREATE VIEW v AS SELECT id, order_id, DATE(paid_at) AS pay_day, amount * 100 AS cents, UPPER(method) AS m␊             FROM payments WHERE paid_at IS NOT NULL
 -- = Spj build=fe127526fdd37f3d refresh=e85fa5a9276dfabf chunk-units=fc414c5f3be18791 units=cf97f960b98cb2bc
 CREATE VIEW v AS SELECT id, sku, price FROM products WHERE active = 1
 -- = Spj build=09e85aa0e1c4ddf2 refresh=1032c5ff39aee8f9 chunk-units=bd8119191ff03ea2 units=247e8983a8b0332f
 CREATE TABLE events_log ( customer_id INT NULL, kind VARCHAR(20) NOT NULL, amount DECIMAL(10,2) NULL, happened_at DATETIME NOT NULL )
 CREATE VIEW v AS SELECT kind, customer_id, COUNT(*) AS n, SUM(amount) AS total FROM events_log GROUP BY kind, customer_id
--- = Grouped build=5462c3e8c133c214 refresh=e6af1cd86dc80bea chunk-units=4d94f2cd1c886ba4 units=67c5b5205ef0c337
+-- = Grouped build=5462c3e8c133c214 refresh=fcd71331e973d4b2 chunk-units=169187a2c6997dfa units=67c5b5205ef0c337
 CREATE VIEW v AS SELECT customer_id, kind, amount FROM events_log WHERE amount > 50
--- = Spj build=7be23ca53db6a985 refresh=c7c2139b72c10de4 chunk-units=aff410ffda2e2edf units=da779e9676c8d4e3
+-- = Spj build=7be23ca53db6a985 refresh=60391e0fb92d07a0 chunk-units=957b471d9873fee6 units=da779e9676c8d4e3
 CREATE VIEW v AS SELECT DISTINCT method, status FROM payments
--- = Grouped build=f3b670d53dc65212 refresh=2b1d43e815651f02 chunk-units=20de1f0ba27acc20 units=9e4a2737f5a2c0a1
+-- = Grouped build=f3b670d53dc65212 refresh=3a8b266ab97c5c7d chunk-units=4b172447f3b8354c units=9e4a2737f5a2c0a1
 CREATE VIEW v AS SELECT 'c' AS kind, id, name FROM customers WHERE tier = 'gold'␊             UNION SELECT 'p', id, name FROM products WHERE active = 1
 -- = Full("set operation (UNION/INTERSECT/EXCEPT)") full=cee1918629d53bab
 CREATE VIEW v AS SELECT id, sku, price FROM products WHERE active = 1 ORDER BY price DESC, id LIMIT 5
@@ -2105,11 +2105,11 @@ CREATE TABLE fk_children ( parent_id INT NOT NULL, seq INT NOT NULL, qty INT NOT
 CREATE TABLE fk_groups ( id INT NOT NULL PRIMARY KEY, name VARCHAR(30) NOT NULL )
 CREATE TABLE fk_parents ( id INT NOT NULL PRIMARY KEY, group_id INT NULL, label VARCHAR(30) NOT NULL, KEY k_group (group_id), CONSTRAINT fk_parents_group FOREIGN KEY (group_id) REFERENCES fk_groups (id) ON DELETE CASCADE ON UPDATE CASCADE )
 CREATE VIEW v AS SELECT ch.parent_id, ch.seq, ch.qty, p.label, g.name AS grp␊             FROM fk_children ch JOIN fk_parents p ON p.id = ch.parent_id LEFT JOIN fk_groups g ON g.id = p.group_id
--- = Spj build=d3f5f5fbf024b1cf refresh=4e7c4aeff86d2d56 chunk-units=43248432d4fe61c3 units=4afbf29c036d7e08 keys=15fab7516a257e4c hop=417a5d658a34fc3f
+-- = Spj build=d3f5f5fbf024b1cf refresh=52135149dc99f137 chunk-units=addc187108a85477 units=4afbf29c036d7e08 keys=15fab7516a257e4c hop=417a5d658a34fc3f
 CREATE VIEW v AS SELECT parent_id, COUNT(*) AS n, SUM(qty) AS total FROM fk_children GROUP BY parent_id
 -- = Grouped build=fbbf0f0a1b0fc35b refresh=50fda454657149b9 chunk-units=d012a2ac5358eb2e units=0c18ecf0ef57033a seed=4f9a536f84bbb5aa
 CREATE VIEW v AS SELECT parent_id, seq, qty FROM fk_children WHERE qty >= 0
--- = Spj build=c010640535147b1e refresh=fd853b8fbbea2d4d chunk-units=d0deef44eb3caffb units=e90143b808ba905b seed=e35af8f12b6f9942
+-- = Spj build=c010640535147b1e refresh=16b1f4cda6ef15dd chunk-units=7940aa89bac8385e units=e90143b808ba905b seed=e35af8f12b6f9942
 CREATE TABLE fk_notes ( id INT NOT NULL PRIMARY KEY, parent_id INT NULL, body VARCHAR(40) NOT NULL, KEY k_parent (parent_id), CONSTRAINT fk_notes_parent FOREIGN KEY (parent_id) REFERENCES fk_parents (id) ON DELETE SET NULL ON UPDATE CASCADE )
 CREATE VIEW v AS SELECT id, parent_id, body FROM fk_notes
 -- = Spj build=a360e70fdfdb7fa0 refresh=f93dc54239df9ebd chunk-units=1f764283e633dc87 units=e48ce42bb6aa90d5 seed=8ce7f3afbb32b121
@@ -2119,7 +2119,7 @@ CREATE VIEW v AS SELECT group_id, COUNT(*) AS n FROM fk_parents GROUP BY group_i
 -- = Grouped build=215937ba6d71832f refresh=21ae20e0417a10e4 chunk-units=a68f3e449f09c63b units=81bcde04e80282ad
 CREATE TABLE customer_addresses ( customer_id INT NOT NULL, seq INT NOT NULL, city VARCHAR(30) NOT NULL, PRIMARY KEY (customer_id, seq), CONSTRAINT fk_addr_customer FOREIGN KEY (customer_id) REFERENCES customers (id) ON DELETE CASCADE ON UPDATE CASCADE )
 CREATE VIEW v AS SELECT a.customer_id, a.seq, a.city, c.name FROM customer_addresses a JOIN customers c ON c.id = a.customer_id
--- = Spj build=b468a0b0ec2a0ea4 refresh=24f91f65324d4b74 chunk-units=d5b50b86ff1ad232 units=388206c5dbbbb45c keys=6a45fa9d6b1251c6 hop=80ea668c902026d0
+-- = Spj build=b468a0b0ec2a0ea4 refresh=55390c737b04ef0a chunk-units=092257e1f4e516a9 units=388206c5dbbbb45c keys=6a45fa9d6b1251c6 hop=80ea668c902026d0
 CREATE VIEW v AS SELECT city, COUNT(*) AS n FROM customer_addresses GROUP BY city
 -- = Grouped build=0b8e7bf97f049005 refresh=cccc225bfd12492d chunk-units=fe796b61f42a421a units=6a80a0695be544e4 seed=7805a7e76e3381ce
 -- tests/cte/definitions.rs
@@ -2160,11 +2160,11 @@ CREATE VIEW v AS WITH c AS (SELECT id, name, tier FROM customers WHERE tier IS N
 CREATE VIEW v AS WITH c AS (SELECT id, referrer_id, region_id, name FROM customers)␊             SELECT a.id, a.name, b.name AS referrer, b2.name AS referrer2, x.id AS neighbour␊             FROM c a JOIN c b ON b.id = a.referrer_id␊             LEFT JOIN c b2 ON b2.id = b.referrer_id␊             LEFT JOIN c x ON x.region_id = a.region_id AND x.id = a.id + 1
 -- = Spj build=f518881e66d9cb89 refresh=29c288fa4aecad6a chunk-units=bb00b16e141e5d21 units=f5dc457e1954f18f keys=5a95661b335ea4ab hop=66f8b90b697479c3
 CREATE VIEW v AS WITH t (oid, line, amount) AS (SELECT order_id, line_no, qty * price FROM order_items)␊             SELECT oid, line, amount, amount * 2, ROUND(amount / 3, 2) FROM t WHERE amount > 50
--- = Spj build=0fd8389d3b515628 refresh=9a84c3f1c86c4d33 chunk-units=cc64aea3c333322e units=b6b662b8f7c5f34c
+-- = Spj build=0fd8389d3b515628 refresh=52526e68a5c67ab7 chunk-units=d0fe20d567385f2a units=b6b662b8f7c5f34c
 CREATE VIEW v AS WITH o AS (SELECT id, customer_id FROM orders WHERE status <> 'cancelled'),␊                  oc AS (SELECT o.id, c.name, c.region_id FROM o JOIN customers c ON c.id = o.customer_id)␊             SELECT oc.id, oc.name, r.name AS region FROM oc LEFT JOIN regions r ON r.id = oc.region_id
 -- = Spj build=3c7590939543f67e refresh=9713ff552690af94 chunk-units=b486c17772715d0a units=dbbdf00a2d0ba8ec keys=c84871f48826fced hop=9276ba8e2aa3e049
 CREATE VIEW v AS WITH x AS (SELECT d.oid, d.amount FROM␊                          (WITH li AS (SELECT order_id AS oid, line_no, qty * price AS amount FROM order_items)␊                           SELECT oid, line_no, amount FROM li WHERE amount > 10) d)␊             SELECT oid, amount FROM x
--- = Spj build=4fe5ae8b6cdfac31 refresh=8ed83309dbfbe549 chunk-units=98ca6aca9da1ba7d units=5b18f3963232267b
+-- = Spj build=4fe5ae8b6cdfac31 refresh=7f995a815d004062 chunk-units=ef8f45bca78cf03f units=5b18f3963232267b
 CREATE VIEW v AS WITH orders AS (SELECT id, customer_id, status FROM orders WHERE status = 'new')␊             SELECT id, customer_id FROM orders
 -- = Spj build=0f45fb1f63c3358d refresh=5a705ec5228a40c1 chunk-units=611b3733d68218a8 units=4211c67a9a07c59b
 CREATE TABLE payments ( id BIGINT NOT NULL PRIMARY KEY, order_id BIGINT NULL, method ENUM('card','paypal','wire','cash') NOT NULL, amount DECIMAL(12,2) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'ok', paid_at TIMESTAMP(6) NULL DEFAULT NULL, KEY k_order (order_id) )
@@ -2207,7 +2207,7 @@ CREATE VIEW v AS SELECT x.id, x.name, r.name AS region␊             FROM (SELE
 CREATE VIEW v AS SELECT o.id, o.status, c.name AS customer FROM customers c RIGHT JOIN orders o ON o.customer_id = c.id
 -- = Spj build=660ddecfd31e8bac refresh=26588cf3ccf98467 chunk-units=cf59c1adea03f697 units=bb76a769c839a747 keys=04adb6601c98cbeb hop=50b16e32ae35cfbb
 CREATE VIEW v AS SELECT i.order_id, i.line_no, p.sku FROM order_items i STRAIGHT_JOIN products p ON p.id = i.product_id
--- = Spj build=c0fe9f8198a087d0 refresh=cfe6a16bc4d4c791 chunk-units=2cc735a729fe8a03 units=647515f79440d08a keys=fe86e4817716a93f hop=dc25ed0479e3b03f
+-- = Spj build=c0fe9f8198a087d0 refresh=bd2c0673c64fcdf9 chunk-units=02fe2fc1f9cee461 units=647515f79440d08a keys=fe86e4817716a93f hop=dc25ed0479e3b03f
 CREATE VIEW v AS SELECT o.id, i.line_no, c.name FROM (orders o JOIN order_items i ON i.order_id = o.id)␊             JOIN customers c ON c.id = o.customer_id
 -- = Spj build=95e35f952ea81399 refresh=0776282edcd70daa chunk-units=544cba95e98fec91 units=f2c8c53bea877066 keys=d2277293001bf851 hop=50b16e32ae35cfbb
 CREATE VIEW v AS WITH t AS (SELECT o.customer_id, COUNT(*) AS n, SUM(i.qty) AS q␊                        FROM orders o JOIN order_items i ON i.order_id = o.id GROUP BY o.customer_id)␊             SELECT customer_id, n, q FROM t WHERE n > 1 AND (customer_id IS NULL OR customer_id > 3)
@@ -2219,9 +2219,9 @@ CREATE VIEW v AS WITH t AS (SELECT order_id, SUM(qty * price) AS amount, COUNT(*
 CREATE VIEW v AS WITH t AS (SELECT order_id, SUM(qty) AS units FROM order_items GROUP BY order_id)␊             SELECT t.order_id, c.name, c.tier, t.units FROM t␊             JOIN orders o ON o.id = t.order_id JOIN customers c ON c.id = o.customer_id
 -- = Grouped build=807e81aa1442a44e refresh=8386be6366e00342 chunk-units=05da884fe8c2a1f3 units=3dcd82e558b28d67 lookup=ee3194a8a5986481 hop=ecca37e5028707e1
 CREATE VIEW v AS WITH e AS (SELECT customer_id, kind, amount FROM events_log WHERE amount IS NOT NULL)␊             SELECT customer_id, kind, COUNT(*) AS n, SUM(amount) AS s FROM e GROUP BY customer_id, kind
--- = Grouped build=5cce6dee1879ef53 refresh=4bf722b507d62046 chunk-units=efc6cb33e372136b units=e5afb83615d1d134
+-- = Grouped build=5cce6dee1879ef53 refresh=961c9afa4d8a0c43 chunk-units=21b4985fad831e0e units=e5afb83615d1d134
 CREATE VIEW v AS WITH t AS (SELECT DISTINCT p.category, i.qty > 5 AS big FROM order_items i JOIN products p ON p.id = i.product_id)␊             SELECT category, big FROM t
--- = Grouped build=ada92653c0713217 refresh=b54d202d130b0023 chunk-units=417eb5cea9a10d2a partial=2e58de916dd0946f units=a0e85574c0752fa3 lookup=c7bb73241fa23f79
+-- = Grouped build=ada92653c0713217 refresh=0c554e32b4cc62f9 chunk-units=d4268f1342e8def9 partial=2e58de916dd0946f units=a0e85574c0752fa3 lookup=c7bb73241fa23f79
 CREATE VIEW v AS SELECT DISTINCT o.status, c.tier FROM orders o LEFT JOIN customers c ON c.id = o.customer_id
 -- = Full("group key on the NULL side of a LEFT JOIN") full=a5c9c8b54aaefcd4
 CREATE VIEW v AS SELECT o.id, o.status FROM orders o␊             WHERE o.customer_id IN (SELECT id FROM customers WHERE tier IN ('gold','platinum'))
@@ -2243,7 +2243,7 @@ CREATE VIEW v AS SELECT o.customer_id, COUNT(*) AS n FROM orders o␊           
 CREATE VIEW v AS SELECT o.id, o.status, (SELECT name FROM customers c WHERE c.id = o.customer_id) AS customer,␊                    (SELECT COALESCE(tier, 'none') FROM customers c2 WHERE c2.id = o.customer_id) AS tier␊             FROM orders o
 -- = Spj build=e686a8374d0149c8 refresh=ecf05c3223fc4e58 chunk-units=164752dde52d4bbc units=3138be0c678054bc keys=6c0cb24126eae58a hop=5a11fdd1dcd2fc8c
 CREATE VIEW v AS SELECT i.order_id, i.line_no, (SELECT sku FROM products p WHERE p.id = i.product_id) FROM order_items i
--- = Spj build=bb191ab636fb5638 refresh=2a277cac046c3211 chunk-units=a8ed51e734cf37a8 units=5f4762fd7b2fde57 keys=9eb45717907ffd3d hop=dc25ed0479e3b03f
+-- = Spj build=bb191ab636fb5638 refresh=322f8cb2b96f4206 chunk-units=c591ecd1d4f3acb2 units=5f4762fd7b2fde57 keys=9eb45717907ffd3d hop=dc25ed0479e3b03f
 CREATE VIEW v AS SELECT o.id, o.created_at FROM orders o WHERE (SELECT region_id FROM customers c WHERE c.id = o.customer_id) = 2
 -- = Spj build=f79ab5f53092b791 refresh=ce58db1ad96728b1 chunk-units=08b0b593264dc577 units=6f294805c5387291 keys=04e8d55b8eeb5d92 hop=50b16e32ae35cfbb
 CREATE VIEW v AS SELECT id, customer_id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY created_at, id) AS rn,␊                    COUNT(*) OVER (PARTITION BY customer_id) AS n␊             FROM orders
@@ -2276,10 +2276,10 @@ CREATE VIEW v AS WITH c AS (SELECT id, parent_id, qty FROM e_child)␊          
 CREATE VIEW v AS WITH t AS (SELECT grp, COUNT(*) AS n, SUM(amount) AS s FROM e_parent GROUP BY grp)␊             SELECT grp, n, s FROM t WHERE n >= 1
 -- = Grouped build=c6425d12dca63ee3 refresh=e4a705113abd0b11 chunk-units=28e6c8e622a5caef units=3e08f234c4b1dfe3
 CREATE VIEW v AS SELECT DISTINCT grp, kind FROM e_parent
--- = Grouped build=45c38bbee49747b1 refresh=d0f2e0ded2cac8f2 chunk-units=d9a3fe8b9d6a6dfa units=2dbcf2df31c72fdb
+-- = Grouped build=45c38bbee49747b1 refresh=20451192467ea92d chunk-units=14c70c85332a9700 units=2dbcf2df31c72fdb
 CREATE TABLE e_bag (a INT NULL, b VARCHAR(8) NULL)
 CREATE VIEW v AS SELECT DISTINCT a, b FROM e_bag
--- = Grouped build=68c731623880cff8 refresh=6c024ebd92ceacd2 chunk-units=003d65c36a3901da units=cc6a298e5790444c
+-- = Grouped build=68c731623880cff8 refresh=81126e53ac7aad87 chunk-units=ec59cf402bcec761 units=cc6a298e5790444c
 CREATE VIEW v AS WITH x AS (SELECT a, b FROM e_bag WHERE a IS NOT NULL) SELECT a, COUNT(*) AS n, COUNT(b) AS nb FROM x GROUP BY a
 -- = Grouped build=0ee656c7b3271b85 refresh=cef28fa99801b324 chunk-units=cd825aff8113bbb7 units=761c4a7e0a688cd2
 CREATE VIEW v AS WITH c AS (SELECT id, code, qty FROM e_child)␊             SELECT p.id, p.code AS pcode, c.id AS cid, c.code AS ccode, c.qty FROM e_parent p JOIN c ON c.code = p.code
@@ -2287,7 +2287,7 @@ CREATE VIEW v AS WITH c AS (SELECT id, code, qty FROM e_child)␊             SE
 CREATE VIEW v AS SELECT COUNT(*) AS n, MIN(HEX(code)) AS lo, MAX(HEX(code)) AS hi FROM e_parent GROUP BY code
 -- = Grouped build=43d1a708fbeae5f9 refresh=dcabdc2bb6256f51 chunk-units=b3a02a32aa9a89af units=dc74311a2d575be0
 CREATE VIEW v AS SELECT DISTINCT amount, at, kind, big FROM e_parent
--- = Grouped build=d06d6c219504e899 refresh=603a1f066d9ff63c chunk-units=a49af257d35037eb units=c0748458e011829f
+-- = Grouped build=d06d6c219504e899 refresh=be92ecd4e47c27d4 chunk-units=c82baa058e741d9f units=c0748458e011829f
 CREATE VIEW v AS SELECT flags, COUNT(*) AS n FROM e_parent GROUP BY flags
 -- = Grouped build=50a97d66ab2b4ec3 refresh=a5c89dc06891cda4 chunk-units=6a31e4368d28c0aa units=9cd55c6123b88977
 CREATE VIEW v AS WITH c AS (SELECT id, parent_id, qty FROM e_child WHERE qty IS NOT NULL)␊             SELECT parent_id, SUM(qty) AS total, COUNT(*) AS n FROM c GROUP BY parent_id
@@ -2377,7 +2377,7 @@ CREATE VIEW v AS SELECT o.id, o.qty, i.note, i.g FROM sk_orders o LEFT JOIN sk_i
 CREATE VIEW v AS SELECT DISTINCT code, note, s FROM sk_items
 -- = Grouped build=9c4cf720ea1b1fd9 refresh=e8768cd675237ab7 chunk-units=5167db68b88f4d65 units=693759911b45700c
 CREATE VIEW v AS SELECT DISTINCT a, b, note, g FROM sk_items
--- = Grouped build=21bdcab3629e23cb refresh=ef634b59f0637603 chunk-units=95491ae5c37ac50c units=ca09e91c400fe0df
+-- = Grouped build=21bdcab3629e23cb refresh=0fec32cb1199dc53 chunk-units=6894e07f1128e696 units=ca09e91c400fe0df
 CREATE VIEW v AS SELECT o.id, o.qty FROM sk_orders o WHERE o.code IN (SELECT code FROM sk_items WHERE a > 1)
 -- = Spj build=4c504a3d8acf618d refresh=c57b7eb779a0d55a chunk-units=adc9796b28e297a7 units=1beef256c5a9405a keys=18188bf9e628370c hop=980d76f5722dd98c
 CREATE VIEW v AS SELECT i.code, i.a FROM sk_items i WHERE i.a NOT IN (SELECT o.qty FROM sk_orders o)
@@ -2515,7 +2515,7 @@ CREATE TABLE vg (id INT NOT NULL PRIMARY KEY, a BIGINT NULL, h0 BIGINT AS (a) VI
 CREATE VIEW v AS SELECT id, h2 FROM vg
 -- = Spj build=fa593e2476fe3852 refresh=839e642541e8be74 chunk-units=a6642ac09d8038e6 units=2b7f268763739049
 CREATE VIEW v AS SELECT id, h6 FROM vg
--- = Full("VIRTUAL generated column `vg`.`h6` expands to 262144 base-column references (budget 256): its nested VIRTUAL columns are copied per reference") full=bcda347d1d6967b4
+-- = Full("VIRTUAL generated column `vg`.`h6` expands to more than 256 references (budget 256): its nested VIRTUAL columns are copied per reference") full=bcda347d1d6967b4
 -- tests/ddl.rs
 CREATE TABLE item (id INT PRIMARY KEY, eid INT NULL, hid VARCHAR(10) NULL INVISIBLE, attr VARCHAR(10) NULL)
 CREATE VIEW v AS SELECT * FROM item
@@ -2622,7 +2622,7 @@ CREATE VIEW v AS SELECT id, amount FROM items
 -- = Spj build=9d2774c09f06fbe3 refresh=f96e8c0c045f2b05 chunk-units=3277b33a78f62469 units=b1355ed87f02b2de
 CREATE TABLE items (id INT PRIMARY KEY, owner_id INT NOT NULL, amount DECIMAL(10,2) NOT NULL)
 CREATE VIEW v AS SELECT owner_id, amount, COUNT(*) AS total FROM items GROUP BY owner_id, amount
--- = Grouped build=0704374a19fef315 refresh=75fb8a32375f3e3d chunk-units=8de9ce8e4f704d30 units=e44b3ea432418907
+-- = Grouped build=0704374a19fef315 refresh=a4c133efe01a03c7 chunk-units=a26b13832144b931 units=e44b3ea432418907
 CREATE TABLE items (id INT PRIMARY KEY, owner_id INT NOT NULL, n INT NOT NULL, body VARCHAR(64) NOT NULL DEFAULT '')
 CREATE VIEW v AS SELECT id, owner_id, n, body FROM items
 -- = Spj build=1db8c57c1acf0d7a refresh=7307fb0859010fb7 chunk-units=3277b33a78f62469 units=b1355ed87f02b2de
@@ -2662,9 +2662,9 @@ CREATE VIEW v AS SELECT o.id, o.status, c.name AS customer, c.tier FROM orders o
 CREATE VIEW v AS SELECT status, COUNT(*) AS n, MAX(created_at) AS latest FROM orders GROUP BY status
 -- = Grouped build=6dd79f6cb2cc7a8c refresh=b1b2f0af48e2e8f9 chunk-units=d3a30df2c79d9d33 units=56294382283be787
 CREATE VIEW v AS SELECT DISTINCT status, customer_id FROM orders
--- = Grouped build=16f85e1c19c82406 refresh=206f6a8c46e135ae chunk-units=dc2853c3530ec468 units=1ae122c7f9080230
+-- = Grouped build=16f85e1c19c82406 refresh=f332616a30eb84f8 chunk-units=9df2042e182576c9 units=1ae122c7f9080230
 CREATE VIEW v AS SELECT DISTINCT status, customer_id FROM orders WHERE status <> 'refunded'
--- = Grouped build=ae41ce7f84ee3609 refresh=5ce7d59f0a0b0723 chunk-units=df9f1bf474f34b27 units=c5f708e398557237
+-- = Grouped build=ae41ce7f84ee3609 refresh=feb06c9c6b0743ee chunk-units=03b985f4b8c0f135 units=c5f708e398557237
 CREATE VIEW v AS SELECT id, status, customer_id FROM orders WHERE status <> 'zzz'
 -- = Spj build=0a90cd9127c958c7 refresh=2a744194138283a9 chunk-units=6f13638a61b22234 units=04eddef9ac5b8818
 CREATE VIEW v AS SELECT id, status, customer_id FROM orders WHERE id > 0 /*lv-slow-build*/
@@ -2690,7 +2690,7 @@ CREATE VIEW v AS SELECT COUNT(*) FROM entities
 CREATE TABLE kids (par_id INT NOT NULL, seq INT NOT NULL, qty INT NOT NULL, PRIMARY KEY (par_id, seq), FOREIGN KEY (par_id) REFERENCES pars (id) ON DELETE CASCADE ON UPDATE CASCADE)
 CREATE TABLE pars (id INT PRIMARY KEY, label VARCHAR(20) NOT NULL)
 CREATE VIEW v AS SELECT k.par_id, k.seq, k.qty, p.label FROM kids k LEFT JOIN pars p ON p.id = k.par_id AND p.label <> 'zz'
--- = Spj build=4551dfe385dfc3f4 refresh=0267492369555b7a chunk-units=bbd59a7aedc2c0eb units=a8373b4cfbdc8195 keys=5b6a9003a8d97ae0 hop=318ac3c96a82c30d seed=2c6fa819f2b90bb9
+-- = Spj build=4551dfe385dfc3f4 refresh=9e16941240746d14 chunk-units=9569da3e9a7106a2 units=a8373b4cfbdc8195 keys=5b6a9003a8d97ae0 hop=318ac3c96a82c30d seed=2c6fa819f2b90bb9
 -- tests/regressions/availability.rs
 CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL, status VARCHAR(10) NOT NULL)
 CREATE VIEW v AS SELECT id, grp, status FROM entities
@@ -2765,7 +2765,7 @@ CREATE VIEW v AS SELECT r.name, COUNT(*) AS n FROM orders o JOIN custs c ON c.id
 -- = Grouped build=48d4dc3e36497dfc refresh=69b863d0d1dbb488 chunk-units=4f3b547ba6666470 units=a0de56f1d333e515 lookup=720cc7fa2da448f3 combination=9d08929fdc5cc59c hop=9050c8eeb075dab5
 CREATE TABLE ev (id INT AUTO_INCREMENT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL)
 CREATE VIEW v AS SELECT a, b, COUNT(*) AS n FROM ev GROUP BY a, b
--- = Grouped build=11e26250d1f36a53 refresh=19cb9333faaa2692 chunk-units=10eefcf273c0e56d units=5effc0eb868b919e
+-- = Grouped build=11e26250d1f36a53 refresh=6b92a03f095bbfb5 chunk-units=366a5671f90019fa units=5effc0eb868b919e
 CREATE VIEW v AS SELECT DISTINCT status FROM orders WHERE NOW() > '2000-01-01'
 -- = Full("non-deterministic function NOW") full=ad887f0d574d987f
 CREATE TABLE pays (id INT PRIMARY KEY, order_id INT NULL, amount DECIMAL(10,2) NOT NULL)
@@ -2778,7 +2778,7 @@ CREATE VIEW v AS SELECT id, customer_id, status FROM orders WHERE status = 'paid
 CREATE TABLE grps (id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)
 CREATE TABLE pars (id INT PRIMARY KEY, grp_id INT NULL, label VARCHAR(20) NOT NULL, KEY (grp_id), FOREIGN KEY (grp_id) REFERENCES grps (id) ON DELETE CASCADE ON UPDATE CASCADE)
 CREATE VIEW v AS SELECT k.par_id, k.seq, k.qty, p.label, g.name AS grp FROM kids k JOIN pars p ON p.id = k.par_id LEFT JOIN grps g ON g.id = p.grp_id
--- = Spj build=9ded3e0ae0b17af8 refresh=c2210a22c765ade5 chunk-units=4fe90497998b89e8 units=da1d9ae987d2798b keys=046a5474a432b896 hop=495e6d822eb77f75
+-- = Spj build=9ded3e0ae0b17af8 refresh=212c55e5d24dee34 chunk-units=65fc0a8cd3b9c01c units=da1d9ae987d2798b keys=046a5474a432b896 hop=495e6d822eb77f75
 CREATE TABLE tags (status VARCHAR(10) NOT NULL, label VARCHAR(10) NOT NULL, e ENUM('a','b','c') NULL)
 CREATE VIEW v AS SELECT o.id, t.label, t.e FROM orders o JOIN tags t ON t.status = o.status
 -- = Spj build=fd245ad795b6e79d refresh=03d50c4b280c6b39 chunk-units=d1f906fd5526758a units=0f91a3e531c0e99d keys=6d79ac2cf147e720
@@ -2800,7 +2800,7 @@ CREATE TABLE grp (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)
 CREATE VIEW v AS SELECT l.gid, COUNT(*) AS n, SUM(v.val) AS s FROM ent_link l JOIN ent_val v ON v.eid = l.eid AND v.aid = 11 GROUP BY l.gid
 -- = Grouped build=28f6ce73756c3da7 refresh=3640bb01c1795a79 chunk-units=d7f5076267d71a8b units=5316bbe51e9a71f1 lookup=aa7faf7c44b22de9 hop=d1ed6bf122c258aa seed=3ecab21f301cc38a
 CREATE VIEW v AS SELECT l.gid, l.pos, COUNT(*) AS n, SUM(v.val) AS s FROM ent_link l JOIN ent_val v ON v.eid = l.eid AND v.aid = 11 GROUP BY l.gid, l.pos
--- = Grouped build=46faba7450c38eea refresh=3938ead07389f64e chunk-units=804b58f70aec18fb units=d15e9fd6b83e5376 lookup=682fda29a6ed6562 hop=91ece722dbc4d540 seed=cfbfb8f33c223252
+-- = Grouped build=46faba7450c38eea refresh=9900a8772058f336 chunk-units=ba822e6c927af40b units=d15e9fd6b83e5376 lookup=682fda29a6ed6562 hop=91ece722dbc4d540 seed=cfbfb8f33c223252
 CREATE VIEW v AS SELECT id, customer_id, status FROM orders /*c_stale*/
 -- = Spj build=3516278350f0f399 refresh=18d0a1e65dcdce09 chunk-units=903bb4fe2aa98ddc units=7ad9676d729b58a0
 CREATE VIEW v AS SELECT id, customer_id, status FROM orders /*c_target*/
@@ -2829,7 +2829,7 @@ CREATE VIEW v AS SELECT id, customer_id, status FROM orders
 -- tests/regressions/full_mode.rs
 CREATE TABLE pay (id INT PRIMARY KEY, method VARCHAR(10) NOT NULL, status VARCHAR(10) NOT NULL)
 CREATE VIEW v AS SELECT DISTINCT method, status FROM pay
--- = Grouped build=f5e59d79db4b1e59 refresh=0825957598c160c4 chunk-units=a32823a5fd67057d units=ff0adbb00cddeca9
+-- = Grouped build=f5e59d79db4b1e59 refresh=7a561a2c5a5e4e2c chunk-units=5eac9e680c9ed1ce units=ff0adbb00cddeca9
 CREATE VIEW v AS SELECT id, method, status FROM pay
 -- = Spj build=362c1a93cb2cbfd7 refresh=d71a8287487e473f chunk-units=0dde1be50c63720b units=c553689f8e1de4bc
 CREATE VIEW v AS SELECT customer_id, COUNT(*) AS n FROM orders GROUP BY customer_id
@@ -2849,7 +2849,7 @@ CREATE VIEW v AS SELECT id, grp, SUM(grp) OVER (PARTITION BY id, doc) AS s FROM 
 -- = Grouped build=ff683cf4a7dfc737 refresh=41522a8b7ae07142 chunk-units=07528d72f64d87dd units=11559974cc118781
 CREATE TABLE items (order_id INT NOT NULL, line_no INT NOT NULL, qty INT NOT NULL, PRIMARY KEY (order_id, line_no))
 CREATE VIEW v AS SELECT i.order_id, i.line_no, i.qty, c.name FROM items i JOIN orders o ON o.id = i.order_id JOIN customers c ON c.id = o.customer_id
--- = Spj build=2faebf5d48dff524 refresh=f1365620577c5aaa chunk-units=8de7f3073da0dcb6 units=810e94c0782bcff2 keys=c0496dded78050db hop=20cbb584aff5848c
+-- = Spj build=2faebf5d48dff524 refresh=18d1701dd90b3e25 chunk-units=a6514df537ccb21f units=810e94c0782bcff2 keys=c0496dded78050db hop=20cbb584aff5848c
 CREATE VIEW v AS SELECT id, sku, price FROM products WHERE active = 1 ORDER BY price DESC, id LIMIT 3
 -- = Global build=e12ba23ceddff23e
 CREATE VIEW v AS SELECT id, sku, price FROM products
@@ -2867,7 +2867,7 @@ CREATE VIEW v AS SELECT t.id, t.k, r.id AS rid, r.k AS rk FROM tk t JOIN rk r ON
 -- = Spj build=d497bf66cfef5822 refresh=63f976edb6ea9081 chunk-units=9adb1d1f4b3a9748 units=185dd8d8cdea158b keys=4ba1b0bf53b0fbc7 hop=07fb92658bee0677
 CREATE TABLE addresses (customer_id INT NOT NULL, seq INT NOT NULL, city VARCHAR(10) NOT NULL, PRIMARY KEY (customer_id, seq), FOREIGN KEY (customer_id) REFERENCES customers (id) ON DELETE CASCADE ON UPDATE CASCADE)
 CREATE VIEW v AS SELECT customer_id, seq, city FROM addresses
--- = Spj build=b19124a69ae0a1cb refresh=5f8b4d8567f8248e chunk-units=a0f4a54df3c9ad7d units=2cc29ee83914c6e3 seed=d19c008fc0c28acb
+-- = Spj build=b19124a69ae0a1cb refresh=c437e92332486e4a chunk-units=345c8dde95e9f52c units=2cc29ee83914c6e3 seed=d19c008fc0c28acb
 CREATE VIEW v AS SELECT city, COUNT(*) AS n FROM addresses GROUP BY city
 -- = Grouped build=cce8534d57fcbf76 refresh=ed261ed07a65337f chunk-units=98d729ac09b20805 units=f24b4a3ec114e2d5 seed=b0cc592bb00c9a79
 -- tests/regressions/json.rs
@@ -2910,7 +2910,7 @@ CREATE VIEW v AS SELECT t.id, t.label, o.status FROM tags t JOIN orders o ON o.i
 -- = Spj build=9a0a5e6fe76ef6bd refresh=ddc228969857bfd4 chunk-units=db0ea6d4919676c6 units=fde3ac0dcf6a57e7 keys=6b826db986a6ffe3 hop=91da9e88a63c29da
 CREATE TABLE parts (order_id BIGINT NOT NULL, seq INT NOT NULL, v INT NOT NULL, PRIMARY KEY (order_id, seq))
 CREATE VIEW v AS SELECT pt.order_id, pt.seq, pt.v, o.status FROM parts pt JOIN orders o ON o.id = pt.order_id
--- = Spj build=364f4c7bd41562fb refresh=80cf5eb63c7c8052 chunk-units=c7c5795b72f9c7f9 units=da729e140129a109 keys=b8a52b00a48e37f5 hop=20a1789e037882a0
+-- = Spj build=364f4c7bd41562fb refresh=4a9a22982411d0ed chunk-units=09bdb6e0934f2d67 units=da729e140129a109 keys=b8a52b00a48e37f5 hop=20a1789e037882a0
 CREATE VIEW v AS SELECT o.id, o.status, t.label FROM orders o LEFT JOIN tags t ON t.order_id = o.id
 -- = Spj build=c389b88f41f3a283 refresh=9df9e38e945f8e9a chunk-units=79aa4b78ca2b1888 units=30b3b7e65a84e457
 CREATE VIEW v AS SELECT o.id, o.status, pt.v FROM orders o LEFT JOIN parts pt ON pt.order_id = o.id
@@ -2929,20 +2929,20 @@ CREATE TABLE obj (oid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)
 CREATE TABLE obj_attr (vid BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, oid INT UNSIGNED NOT NULL, aid MEDIUMINT UNSIGNED NOT NULL, scope TINYINT NOT NULL, val INT NULL, UNIQUE KEY obj_aid_scope (oid, aid, scope))
 CREATE TABLE obj_link (gid MEDIUMINT UNSIGNED NOT NULL, oid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (gid, oid))
 CREATE VIEW v AS SELECT c.gid AS grp_key, o.oid AS obj_key, MAX(c.pos) AS pos, COUNT(*) AS n, COALESCE(MAX(s1.val), MAX(s0.val)) AS a1, MAX(v0.val) AS a2, MAX(w0.val) AS a4, COALESCE(MAX(ka1.val), MAX(ka0.val)) AS g1, MAX(kn0.val) AS g2, MAX(k.name) AS gname FROM obj_attr v0, grp_attr ka0 JOIN grp k ON k.gid = ka0.gid JOIN obj_link c ON c.gid = k.gid JOIN obj o ON o.oid = c.oid JOIN obj_attr s0 ON s0.oid = o.oid LEFT JOIN grp_attr kn0 ON kn0.gid = c.gid AND kn0.aid = 22 AND kn0.scope = 3 LEFT JOIN obj_attr w0 ON w0.oid = o.oid AND 15 = w0.aid AND w0.scope = 3 LEFT JOIN grp_attr ka1 ON ka1.gid = k.gid AND ka1.scope = 5 AND ka1.aid = 21 LEFT JOIN obj_attr s1 ON s1.oid = o.oid AND s1.aid IN (11) AND s1.scope = 5 WHERE v0.oid = c.oid AND ka0.aid = 21 AND ka0.scope = 3 AND s0.aid = 11 AND s0.scope = 3 AND v0.aid = 12 AND v0.scope = 3 GROUP BY c.gid, o.oid
--- = Grouped build=79faaa9fd8e68698 refresh=8f70061d45f8918e chunk-units=060549a8c1d61e7b partial=619c487e58b94172 units=de43b805aac7e1eb
+-- = Grouped build=79faaa9fd8e68698 refresh=54bdede6625d307f chunk-units=8aad1ab4939f59a7 partial=619c487e58b94172 units=de43b805aac7e1eb
 CREATE TABLE kind (kid SMALLINT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)
 CREATE TABLE obj_attr (vid BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, oid INT UNSIGNED NOT NULL, aid SMALLINT UNSIGNED NOT NULL, scope TINYINT NOT NULL, val INT NULL, UNIQUE KEY obj_aid_scope (oid, aid, scope), FOREIGN KEY (oid) REFERENCES obj (oid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (aid) REFERENCES kind (kid) ON DELETE CASCADE ON UPDATE CASCADE)
 CREATE VIEW v AS SELECT c.gid, o.oid, MAX(c.pos) AS pos, MAX(s.val) AS a1, MAX(t.val) AS a2 FROM obj_link c JOIN obj o ON o.oid = c.oid JOIN obj_attr s ON s.oid = o.oid AND s.aid = 11 AND s.scope = 3 LEFT JOIN obj_attr t ON t.oid = o.oid AND t.aid = 12 AND t.scope = 3 GROUP BY c.gid, o.oid
--- = Grouped build=5174a68cbbe06292 refresh=b6a11b3c46b14e82 chunk-units=a238e947d71f7c96 partial=29e0ed00a8969bf1 units=20010b200e5d88af presence=c1d3a7687ef1f6bb
+-- = Grouped build=5174a68cbbe06292 refresh=dd4deb26f90bd961 chunk-units=bb4569895894f074 partial=29e0ed00a8969bf1 units=20010b200e5d88af presence=c1d3a7687ef1f6bb
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(c.pos) AS pos, MAX(s.val) AS a1 FROM obj_link c LEFT JOIN obj_attr s ON s.oid = c.oid AND s.aid = 11 GROUP BY c.gid, c.oid
--- = Grouped build=cd8681b3171e236f refresh=00f6096a3063d170 chunk-units=7fbaa1f20c52cfed partial=fa4fb440245f95c5 units=b65eaf1245ff694e presence=60f003fa5b0279f8
+-- = Grouped build=cd8681b3171e236f refresh=0fc36d88ded4ed11 chunk-units=bc0643252e453b79 partial=fa4fb440245f95c5 units=b65eaf1245ff694e presence=60f003fa5b0279f8
 CREATE TABLE obj_tag (tid INT PRIMARY KEY, oid INT UNSIGNED NULL, tag VARCHAR(10) NOT NULL, FOREIGN KEY (oid) REFERENCES obj (oid) ON DELETE SET NULL ON UPDATE CASCADE)
 CREATE VIEW v AS SELECT c.gid, c.oid, COUNT(g.tid) AS tags FROM obj_link c LEFT JOIN obj_tag g ON g.oid = c.oid GROUP BY c.gid, c.oid
--- = Grouped build=ae8ca301f3fa9e3c refresh=24207c0778e2c0fa chunk-units=0df1b67f7913dab2 partial=672274061c823b27 units=f52785a71728d591
+-- = Grouped build=ae8ca301f3fa9e3c refresh=a8cfe73f310eb058 chunk-units=8d600a7107da5dbf partial=672274061c823b27 units=f52785a71728d591
 CREATE VIEW v AS SELECT a.vid, a.val, o.label FROM obj_attr a JOIN obj o ON o.oid = a.oid WHERE a.aid IN (11, 12)
 -- = Spj build=c2fa42f0c7a8dda4 refresh=2518791fe7aa130e chunk-units=4a686045622d81b7 units=9b8ef6d7d8ed0a8e keys=5be6b3a29cfbe9c3 presence=4b6dc16b8bceef14 hop=242c6c07b7831e33
 CREATE VIEW v AS SELECT c.gid, c.oid, MAX(t.val) AS a3 FROM obj_link c LEFT JOIN obj_attr t ON t.oid = c.oid AND t.aid = 50 AND t.scope = 3 GROUP BY c.gid, c.oid HAVING MAX(t.val) IS NULL OR MAX(t.val) > 55
--- = Grouped build=9c7e0ba43144f00d refresh=4cd5d7e02fedacef chunk-units=f8842f4a48bce7c8 partial=2a1ec48cad08589d units=cb3e9e5ff014f93e seed=eac3f8b025b46685
+-- = Grouped build=9c7e0ba43144f00d refresh=0b00e1bdf4331a58 chunk-units=c972ebda76279b9e partial=2a1ec48cad08589d units=cb3e9e5ff014f93e seed=eac3f8b025b46685
 CREATE TABLE grp (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)
 CREATE TABLE obj_attr (vid BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, oid INT UNSIGNED NOT NULL, aid SMALLINT UNSIGNED NOT NULL, val INT NULL, UNIQUE KEY obj_aid (oid, aid), FOREIGN KEY (oid) REFERENCES obj (oid) ON DELETE CASCADE ON UPDATE CASCADE)
 CREATE TABLE obj_link (gid INT UNSIGNED NOT NULL, oid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (gid, oid), FOREIGN KEY (oid) REFERENCES obj (oid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES grp (gid) ON DELETE CASCADE ON UPDATE CASCADE)
@@ -2974,18 +2974,18 @@ CREATE VIEW v AS SELECT l.gid, COUNT(*) AS n, SUM(l.pos) AS s FROM links l GROUP
 -- = Grouped build=62d48979e9f7de5d refresh=5a6dd50ba78ca23f chunk-units=0c3ee4e400331ac7 units=53348e01d711d2ea seed=faec50cf5f75ed9a
 CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (eid, gid), FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES items (gid))
 CREATE VIEW v AS SELECT l.gid, l.eid, l.pos FROM links l
--- = Spj build=e7ee85e54bb0e87c refresh=784c47b3c45dab9d chunk-units=19bc4a5f0bb99958 units=af89999da5bbf7c5 seed=f46b97b3f76197d7
+-- = Spj build=e7ee85e54bb0e87c refresh=f8d30d5d7fc6c3b8 chunk-units=01c239d39210bfd9 units=af89999da5bbf7c5 seed=f46b97b3f76197d7
 CREATE VIEW v AS SELECT l.gid, l.pos FROM links l
--- = Spj build=111885b0f5a74b66 refresh=f249c016c5d386b5 chunk-units=a5bade6748b80c50 units=a84a144c576ef8a7 seed=f46b97b3f76197d7
+-- = Spj build=111885b0f5a74b66 refresh=abc49d04339c5e86 chunk-units=b44441521c8eb675 units=a84a144c576ef8a7 seed=f46b97b3f76197d7
 CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (gid, eid), FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES items (gid))
 CREATE VIEW v AS SELECT l.gid, l.eid, l.pos FROM links l
--- = Spj build=e7ee85e54bb0e87c refresh=0602cc339d7d7d9f chunk-units=04d46c43edc97b03 units=9f7aea3c667e9d5e seed=faec50cf5f75ed9a
+-- = Spj build=e7ee85e54bb0e87c refresh=3b6d989bf9eb7ba1 chunk-units=6adb73bda9d1f176 units=9f7aea3c667e9d5e seed=faec50cf5f75ed9a
 CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (eid, gid), FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES items (gid))
 CREATE VIEW v AS SELECT l.gid, l.eid AS fk, l.pos FROM links l
--- = Spj build=a0da349b59f6dd9d refresh=3f39ec395a791fa0 chunk-units=19bc4a5f0bb99958 units=af89999da5bbf7c5 seed=f46b97b3f76197d7
+-- = Spj build=a0da349b59f6dd9d refresh=8f1c98fef27db0ec chunk-units=01c239d39210bfd9 units=af89999da5bbf7c5 seed=f46b97b3f76197d7
 CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos INT NOT NULL, tag VARCHAR(120) NOT NULL DEFAULT '', PRIMARY KEY (gid, eid), FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES items (gid))
 CREATE VIEW v AS SELECT l.gid, l.tag, COUNT(*) AS n, SUM(l.pos) AS s, MAX(l.eid) AS k FROM links l GROUP BY l.gid, l.tag
--- = Grouped build=6a05ef1ab81bd0e0 refresh=c2e614fb678ff2ad chunk-units=507f6cbc106a7f18 units=5b55bd5299c44bd7 seed=640fe940b5f09b43
+-- = Grouped build=6a05ef1ab81bd0e0 refresh=de9efaf98262d133 chunk-units=4b3bfd9f47201b7a units=5b55bd5299c44bd7 seed=640fe940b5f09b43
 CREATE TABLE item (iid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)
 CREATE TABLE item_link (child_id INT UNSIGNED NOT NULL, parent_id INT UNSIGNED NOT NULL, PRIMARY KEY (parent_id, child_id), FOREIGN KEY (parent_id) REFERENCES item (iid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (child_id) REFERENCES item (iid) ON DELETE CASCADE ON UPDATE CASCADE)
 CREATE TABLE item_value (vid BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, item_id INT UNSIGNED NOT NULL, key_id SMALLINT UNSIGNED NOT NULL, scope_id TINYINT NOT NULL, val INT NULL, UNIQUE KEY item_key_scope (item_id, key_id, scope_id), FOREIGN KEY (item_id) REFERENCES item (iid) ON DELETE CASCADE ON UPDATE CASCADE)
@@ -3032,7 +3032,7 @@ CREATE VIEW v AS SELECT a.slot, COUNT(*) AS n, SUM(a.num) AS total FROM attr_val
 -- = Grouped build=cb76ab319408e85d refresh=91fc7b72dd810821 chunk-units=df638759da831f61 units=65a3b5a350d1f504 lookup=580fa6365c3a3476 hop=6b1079763b80aac1 seed=c0ccdf647784ccd8
 CREATE TABLE link ( a_id INT NOT NULL, b_id INT NOT NULL, note VARCHAR(16) NULL, PRIMARY KEY (a_id, b_id), KEY k_link_b (b_id), CONSTRAINT fk_link_a FOREIGN KEY (a_id) REFERENCES entity (id) ON DELETE CASCADE ON UPDATE CASCADE )
 CREATE VIEW v AS SELECT l.a_id, l.b_id, l.note, e.label FROM link l JOIN entity e ON e.id = l.b_id
--- = Spj build=b9d6cf34ec326349 refresh=7332a0868f54397c chunk-units=3c9ac52b855c4805 units=60ec72e2a6da9702 keys=2fe2791a84eaf105 hop=910e78c8bd6d1dd9 seed=fd5db9475e9052e3
+-- = Spj build=b9d6cf34ec326349 refresh=5e7a129c01b7e01e chunk-units=937af65328bb59ae units=60ec72e2a6da9702 keys=2fe2791a84eaf105 hop=910e78c8bd6d1dd9 seed=fd5db9475e9052e3
 CREATE VIEW v AS SELECT e.id, e.label FROM entity e␊             WHERE EXISTS (SELECT 1 FROM link l WHERE l.a_id = e.id AND l.note = 'x')
 -- = Spj build=45cbf2582b19623e refresh=c3653a3c3d60dfc6 chunk-units=ad77973bfdd0897c units=eef732f4dc46ddac
 CREATE VIEW v AS WITH big AS (SELECT id, grp_id FROM entity WHERE score > 50)␊             SELECT g.id, g.label, COUNT(*) AS n FROM grp g JOIN big b ON b.grp_id = g.id␊             GROUP BY g.id, g.label
@@ -3069,7 +3069,7 @@ CREATE VIEW v AS SELECT grp, COUNT(*) AS n FROM refs_comp GROUP BY grp
 -- = Grouped build=f7bc81990bb95fb8 refresh=b039640b9f1544a1 chunk-units=ced08640297266d8 units=69fe3c26478b8af8
 CREATE TABLE entity_refs ( entity_id INT NOT NULL, seq INT NOT NULL, city VARCHAR(30) NOT NULL, PRIMARY KEY (entity_id, seq), CONSTRAINT fk_entity_refs_entity FOREIGN KEY (entity_id) REFERENCES entities (id) ON DELETE CASCADE )
 CREATE VIEW v AS SELECT r.entity_id, c.grp FROM entity_refs r JOIN refs_comp c ON c.entity_id = r.entity_id
--- = Spj build=56d13293b34f0d10 refresh=c19565bd83200dd3 chunk-units=a0fcc35d083c5d1e units=8714a1f5ae418b4f keys=0c47f7d70249e009 hop=7db2a1aff3c77688 seed=36e196e73f58a7e2
+-- = Spj build=56d13293b34f0d10 refresh=7f6826b9fd738909 chunk-units=90cd7e5e6627d5f6 units=8714a1f5ae418b4f keys=0c47f7d70249e009 hop=7db2a1aff3c77688 seed=36e196e73f58a7e2
 -- tests/source_units.rs
 CREATE TABLE entities (id INT PRIMARY KEY, grp INT NOT NULL)
 CREATE TABLE links (id INT PRIMARY KEY, entity_id INT NOT NULL, v INT NOT NULL, CONSTRAINT fk_links_entity FOREIGN KEY (entity_id) REFERENCES entities(id))
@@ -3200,7 +3200,7 @@ CREATE TABLE docs (id INT PRIMARY KEY, title VARCHAR(1000) CHARACTER SET utf8mb4
 CREATE VIEW v AS SELECT title, COUNT(*) AS c, SUM(n) AS s FROM docs GROUP BY title
 -- = Grouped build=20f99748259c3fdb refresh=886a7b9e2d0ee88b chunk-units=7257eb407bb32810 units=016f275aceee9ca2
 CREATE VIEW v AS SELECT t1, t2, t3, t4, COUNT(*) AS c FROM docs GROUP BY t1, t2, t3, t4
--- = Grouped build=4976f60f8fefaf96 refresh=b49cf3233bebc696 chunk-units=2889a5e365365d1f units=8ee80968918fc165
+-- = Grouped build=4976f60f8fefaf96 refresh=06547da33d6a17d3 chunk-units=277d6addb8f10be0 units=8ee80968918fc165
 CREATE TABLE lk (k VARCHAR(768) CHARACTER SET utf8mb4 NOT NULL PRIMARY KEY, v INT NULL)
 CREATE VIEW v AS SELECT k, v FROM lk
 -- = Spj build=401377caec564521 refresh=7cbb1de97c077df3 chunk-units=16fab42e0583d454 units=75f6f0c7972dfe35
@@ -3389,7 +3389,7 @@ CREATE VIEW v AS SELECT id, v8, v16, v24, v64, u64, vd, vbd, vdec, vdecu, vdbl, 
 CREATE VIEW v AS SELECT vn + 1 AS k, COUNT(*) AS n FROM gen_t WHERE vs <> 'a\\b' GROUP BY vn + 1
 -- = Grouped build=b202330636bbddc7 refresh=0adc1e01b8c2a4d2 chunk-units=4e6dfe5be1a386c2 units=872d79491aa4c570 lookup=260efd68acbb267d
 CREATE VIEW v AS SELECT st, sts, COUNT(*) AS n FROM gen_t GROUP BY st, sts
--- = Grouped build=02493aa675369ac8 refresh=5acf4f8e2a41ea40 chunk-units=1dff6626d3d0e314 units=30272a8f9c53dc5f derive=58a35cc2316e6530
+-- = Grouped build=02493aa675369ac8 refresh=833be0802318514f chunk-units=d0c0f0f494f7a1b0 units=30272a8f9c53dc5f derive=58a35cc2316e6530
 CREATE VIEW v AS SELECT o.status, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.sts = o.status AND g.c10 = o.note GROUP BY o.status
 -- = Grouped build=a1a5b2f3ed49f282 refresh=8d7dbc71eec7c7b8 chunk-units=27351d079a3ebd30 units=b6e1c7d40c6391cc derive=424005eed8c3373a
 CREATE VIEW v AS SELECT o.status COLLATE utf8mb4_bin AS k, COUNT(*) AS n FROM orders o JOIN gen_t g ON g.st = o.customer_id AND g.c10 = o.note GROUP BY o.status COLLATE utf8mb4_bin
@@ -3398,13 +3398,13 @@ CREATE VIEW v AS SELECT o.status COLLATE utf8mb4_bin AS k, COUNT(*) AS n FROM or
 CREATE TABLE item_values (item_id INT NOT NULL, key_id INT NOT NULL, val VARCHAR(20), PRIMARY KEY (item_id, key_id), FOREIGN KEY (item_id) REFERENCES items (id) ON DELETE CASCADE)
 CREATE TABLE items (id INT PRIMARY KEY, kind_id INT, owner_id INT)
 CREATE VIEW v AS SELECT l.parent_id, i.id, MAX(v1.val) AS a, MAX(v2.val) AS b FROM items i JOIN item_links l ON l.child_id = i.id LEFT JOIN item_values v1 ON v1.item_id = i.id AND v1.key_id = 1 LEFT JOIN item_values v2 ON v2.item_id = i.id AND v2.key_id = 2 GROUP BY l.parent_id, i.id
--- = Grouped build=999d612192bab721 refresh=7e064e5b4e3c7d24 chunk-units=647df66ab1f8b159 partial=64d98b9936c357f0 units=f8495166b855607a
+-- = Grouped build=999d612192bab721 refresh=98a50ab144c65e46 chunk-units=534554878bf735d4 partial=64d98b9936c357f0 units=f8495166b855607a
 CREATE VIEW v AS SELECT i.id, l.child_id, k.name FROM items i JOIN item_links l ON l.parent_id = i.id JOIN kinds k ON k.id = i.kind_id
 -- = Spj build=cbff1f25d9960cf3 refresh=acb41509cb9eb53a chunk-units=07ef9da1d90b2062 units=300d0cfb1f27fcab keys=92889131da1f7dd9 hop=f3012a15587e12f3
 CREATE VIEW v AS SELECT l.child_id, MAX(v.val) AS m, COUNT(*) AS n FROM item_links l JOIN items i ON i.id = l.parent_id JOIN item_values v ON v.item_id = i.id AND v.key_id IN (3, 4) GROUP BY l.child_id
 -- = Grouped build=3248ccbca1491571 refresh=55cb14dab53aee04 chunk-units=5e427dc3f203e03c units=99d8a250dc546751 lookup=388371de0e4ca2f6 combination=c9627c4caad0874d hop=d71a884d2fba0b57 seed=232f4aece6a1339d
 CREATE VIEW v AS SELECT item_id, key_id, val FROM item_values WHERE key_id = 7
--- = Spj build=877ba641450b30d5 refresh=257755ed89af2de6 chunk-units=f1384def37142110 units=f2334d1986a74f93 seed=fce23c195d4660bd
+-- = Spj build=877ba641450b30d5 refresh=57f1c2348ad959e5 chunk-units=8f48d54440edfcdf units=f2334d1986a74f93 seed=fce23c195d4660bd
 -- by hand: an operator weaker than `=` as the column of an IN subquery
 CREATE TABLE flags (id INT PRIMARY KEY, a INT, b INT)
 CREATE VIEW v AS SELECT o.id FROM orders o WHERE o.customer_id IN (SELECT f.a AND f.b FROM flags f)

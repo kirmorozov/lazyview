@@ -1,6 +1,8 @@
 //! Buffered, de-duplicated change sets per view (hot path: hash/bitmap inserts only).
 
+use std::borrow::Borrow;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex, Weak};
@@ -31,12 +33,100 @@ pub type NamePendingSet = HashSet<(usize, Key), foldhash::fast::RandomState>;
 pub(crate) const INT_KEY_BYTES: usize = 16;
 pub(crate) const KEY_BYTES: usize = 96;
 
+/// A unit key owns its tuple, or shares the tuple kept by a hop-answer cache.
+///
+/// The ordinary owned arm is the hot path's existing representation. The shared arm lets a
+/// cached answer be handed to a `UnitSet` by cloning only an `Arc`, never the tuple payload.
+#[derive(Debug, Clone)]
+pub enum UnitKey {
+    Owned(Key),
+    Shared(Arc<[Datum]>),
+}
+
+impl UnitKey {
+    fn as_slice(&self) -> &[Datum] {
+        match self {
+            Self::Owned(key) => key,
+            Self::Shared(key) => key,
+        }
+    }
+
+    fn into_owned(self) -> Key {
+        match self {
+            Self::Owned(key) => key,
+            Self::Shared(key) => key.as_ref().to_vec().into_boxed_slice(),
+        }
+    }
+
+    /// The key as an `Arc`: a shared one as it is, an owned one moved in (no payload copy).
+    fn into_shared(self) -> Arc<[Datum]> {
+        match self {
+            Self::Owned(key) => Arc::from(key),
+            Self::Shared(key) => key,
+        }
+    }
+}
+
+/// The next chunk of at most `n` (≥ 1) non-integer keys of `keys` (`left` of them remain), or
+/// `None` when none is left. A chunk takes the next `n` keys whatever they hold, so the number of
+/// chunks — and of statements — a set makes is decided by its size alone, never by the order
+/// its owned and shared keys come out of the hash set (which differs from one set to the next:
+/// a chunk that ended at each change of representation made that count random). A chunk of
+/// owned keys stays [`UnitChunk::Keys`]; one that holds a key shared with the hop answers is
+/// [`UnitChunk::SharedKeys`], and each owned key of that chunk moves into an `Arc` of its own.
+/// Cost: O(n) for the chunk, one Vec of at most `n` keys (two for a chunk that holds both).
+fn key_chunk(keys: &mut impl Iterator<Item = UnitKey>, n: usize, left: usize) -> Option<UnitChunk> {
+    let cap = n.min(left);
+    let mut owned: Vec<Key> = Vec::with_capacity(cap);
+    let mut shared: Option<Vec<Arc<[Datum]>>> = None;
+    for key in keys.take(n) {
+        if let Some(s) = shared.as_mut() {
+            s.push(key.into_shared());
+            continue;
+        }
+        match key {
+            UnitKey::Owned(k) => owned.push(k),
+            UnitKey::Shared(k) => {
+                let mut s = Vec::with_capacity(cap);
+                s.extend(owned.drain(..).map(Arc::<[Datum]>::from));
+                s.push(k);
+                shared = Some(s);
+            }
+        }
+    }
+    match shared {
+        Some(s) => Some(UnitChunk::SharedKeys(s)),
+        None if owned.is_empty() => None,
+        None => Some(UnitChunk::Keys(owned)),
+    }
+}
+
+impl PartialEq for UnitKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for UnitKey {}
+
+impl Hash for UnitKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl Borrow<[Datum]> for UnitKey {
+    fn borrow(&self) -> &[Datum] {
+        self.as_slice()
+    }
+}
+
 /// Unit keys. Single-column integer keys live in an `IntSet` (src/intset.rs), everything else
-/// in a `KeySet`.
+/// in a set of owned or shared tuple keys.
 #[derive(Default, Debug, Clone)]
 pub struct UnitSet {
     pub ints: IntSet,
-    pub keys: KeySet,
+    pub keys: HashSet<UnitKey, foldhash::fast::RandomState>,
 }
 
 impl UnitSet {
@@ -44,6 +134,29 @@ impl UnitSet {
     /// is used by `ViewDirty`, whose running key/byte/pending totals are updated at this one site.
     pub(crate) fn insert_counted(&mut self, key: Key) -> (bool, usize) {
         if let [Datum::Int(i)] = &*key {
+            (self.ints.insert(intset::from_i64(*i)), INT_KEY_BYTES)
+        } else {
+            (self.keys.insert(UnitKey::Owned(key)), KEY_BYTES)
+        }
+    }
+
+    /// Adds a dedup id, moving a tuple into this set when it is not shared already.
+    pub(crate) fn insert_id(&mut self, id: crate::dedup::Key) -> bool {
+        match id {
+            crate::dedup::Key::Int(v) => self.ints.insert(v),
+            crate::dedup::Key::Tuple(key) => self.insert(key),
+        }
+    }
+
+    /// Adds a tuple shared with a hop-answer cache without cloning its payload.
+    pub(crate) fn insert_shared(&mut self, key: Arc<[Datum]>) -> bool {
+        self.insert_key_counted(UnitKey::Shared(key)).0
+    }
+
+    /// [`Self::insert_counted`] for a key that is owned or shared already: it keeps its
+    /// representation (a shared tuple is not copied), and a one-column integer goes to `ints`.
+    pub(crate) fn insert_key_counted(&mut self, key: UnitKey) -> (bool, usize) {
+        if let [Datum::Int(i)] = key.as_slice() {
             (self.ints.insert(intset::from_i64(*i)), INT_KEY_BYTES)
         } else {
             (self.keys.insert(key), KEY_BYTES)
@@ -67,7 +180,7 @@ impl UnitSet {
     pub(crate) fn insert_datum_counted(&mut self, d: Datum) -> (bool, usize) {
         match d {
             Datum::Int(i) => self.insert_int_counted(i),
-            d => (self.keys.insert(Key::from([d])), KEY_BYTES),
+            d => (self.keys.insert(UnitKey::Owned(Key::from([d]))), KEY_BYTES),
         }
     }
 
@@ -76,8 +189,8 @@ impl UnitSet {
         self.insert_datum_counted(d).0
     }
 
-    pub(crate) fn remove_counted(&mut self, key: &Key) -> (bool, usize) {
-        if let [Datum::Int(i)] = &**key {
+    pub(crate) fn remove_counted(&mut self, key: &[Datum]) -> (bool, usize) {
+        if let [Datum::Int(i)] = key {
             (self.ints.remove(intset::from_i64(*i)), INT_KEY_BYTES)
         } else {
             (self.keys.remove(key), KEY_BYTES)
@@ -118,7 +231,7 @@ impl UnitSet {
     pub fn extend_from(&mut self, other: &UnitSet) {
         self.ints.union_from(&other.ints);
         for k in &other.keys {
-            if !self.keys.contains(k) {
+            if !self.keys.contains(k.as_slice()) {
                 self.keys.insert(k.clone());
             }
         }
@@ -131,8 +244,14 @@ impl UnitSet {
         }
     }
 
-    /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys.
+    /// Splits into chunks of at most `n` keys: sorted integer chunks first, then other keys
+    /// (`⌈ints / n⌉ + ⌈keys / n⌉` chunks, see [`key_chunk`]), all of them at once, keeping the set.
+    /// Cost (guard R3): O(K) work for K keys and every chunk alive at once — one more copy of the
+    /// keys (a shared tuple key only an `Arc` clone). It is for a caller that still needs the set
+    /// afterwards (the refresh write loop of src/engine/refresh.rs returns its units); a reader
+    /// that is done with the set streams it with [`Self::into_chunks`], one chunk at a time.
     pub fn chunks(&self, n: usize) -> Vec<UnitChunk> {
+        let n = n.max(1);
         let mut out = Vec::new();
         let ints = self.ints.to_sorted_vec();
         let mut cur = Vec::with_capacity(n.min(ints.len()));
@@ -145,11 +264,97 @@ impl UnitSet {
         if !cur.is_empty() {
             out.push(UnitChunk::Ints(cur));
         }
-        let keys: Vec<Key> = self.keys.iter().cloned().collect();
-        for c in keys.chunks(n) {
-            out.push(UnitChunk::Keys(c.to_vec()));
+        // (An owned key is cloned, a shared one gives an `Arc` clone.)
+        let mut left = self.keys.len();
+        let mut keys = self.keys.iter().cloned();
+        while let Some(c) = key_chunk(&mut keys, n, left) {
+            left -= c.len();
+            out.push(c);
         }
+        #[cfg(test)]
+        chunk_work::built(out.len() as u64);
         out
+    }
+
+    /// The keys of [`Self::chunks`] in as many chunks of at most `n` keys — integer chunks first,
+    /// then the other keys by count — built one at a time, each when the next is asked for, from
+    /// the set's own consuming iterators. A lookup needs its keys in no order, so the integer keys
+    /// come in the integer set's own order (hash order by default, ascending under the `roaring`
+    /// feature) and each integer chunk is sorted within itself ([`UnitChunk::Ints`] is ascending:
+    /// its filter folds runs of consecutive keys into `BETWEEN` ranges).
+    /// Cost (guard R3): ONE chunk alive at a time, whatever the set's size: no Vec of chunks, no
+    /// whole-set sort or sorted cache, and no key copied outside the chunk being built (each key
+    /// moves into its chunk). O(n log n) per integer chunk (the sort, bounded by the chunk) and
+    /// O(n) per other chunk ([`key_chunk`]); starting the stream walks no key (see
+    /// [`intset::IntoIter`] for the integer set's memory). A reader that needs ascending integer
+    /// keys across chunks uses [`ChunkCursor`] instead.
+    /// The chunked lookups read their keys this way: `lineage_lookup` and `name_lookups` (through
+    /// `name_lookup_chunks`), src/engine/read.rs.
+    pub fn into_chunks(self, n: usize) -> UnitChunks {
+        UnitChunks {
+            ints_left: self.ints.len() as usize,
+            ints: self.ints.into_iter(),
+            keys_left: self.keys.len(),
+            keys: self.keys.into_iter(),
+            n: n.max(1),
+        }
+    }
+}
+
+/// The chunks of a set, each built when it is asked for ([`UnitSet::into_chunks`]).
+pub struct UnitChunks {
+    ints: intset::IntoIter,
+    ints_left: usize,
+    keys: std::collections::hash_set::IntoIter<UnitKey>,
+    keys_left: usize,
+    n: usize,
+}
+
+impl Iterator for UnitChunks {
+    type Item = UnitChunk;
+
+    /// The next chunk of at most `n` keys; integer and other keys are never mixed.
+    fn next(&mut self) -> Option<UnitChunk> {
+        if self.ints_left > 0 {
+            let mut v: Vec<i64> = Vec::with_capacity(self.n.min(self.ints_left));
+            v.extend(self.ints.by_ref().take(self.n).map(intset::to_i64));
+            v.sort_unstable();
+            self.ints_left -= v.len();
+            #[cfg(test)]
+            chunk_work::built(1);
+            return Some(UnitChunk::Ints(v));
+        }
+        let c = key_chunk(&mut self.keys, self.n, self.keys_left)?;
+        self.keys_left -= c.len();
+        #[cfg(test)]
+        chunk_work::built(1);
+        Some(c)
+    }
+}
+
+/// Test-only count of the unit chunks built on this thread, by [`UnitSet::chunks`], [`UnitChunks`]
+/// and [`ChunkCursor::next_chunk`]: a reader that has read `r` chunks when `built()` is `b` holds
+/// `b - r` of them alive, so the counted tests check that bound at every read, without timing.
+#[cfg(test)]
+pub(crate) mod chunk_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BUILT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn built(n: u64) {
+        BUILT.with(|v| v.set(v.get() + n));
+    }
+
+    /// The chunks built since the last call.
+    pub(crate) fn take() -> u64 {
+        BUILT.with(|v| v.replace(0))
+    }
+
+    /// The chunks built since the last [`take`].
+    pub(crate) fn get() -> u64 {
+        BUILT.with(Cell::get)
     }
 }
 
@@ -158,7 +363,7 @@ impl From<crate::dedup::IdSet> for UnitSet {
     fn from(s: crate::dedup::IdSet) -> UnitSet {
         UnitSet {
             ints: s.ints,
-            keys: s.keys,
+            keys: s.keys.into_iter().map(UnitKey::Owned).collect(),
         }
     }
 }
@@ -167,7 +372,7 @@ impl From<UnitSet> for crate::dedup::IdSet {
     fn from(u: UnitSet) -> crate::dedup::IdSet {
         crate::dedup::IdSet {
             ints: u.ints,
-            keys: u.keys,
+            keys: u.keys.into_iter().map(UnitKey::into_owned).collect(),
         }
     }
 }
@@ -177,7 +382,7 @@ impl From<UnitSet> for crate::dedup::IdSet {
 /// sorted integer keys first, then the other keys.
 pub struct ChunkCursor {
     ints: IntSet,
-    keys: std::iter::Peekable<std::collections::hash_set::IntoIter<Key>>,
+    keys: std::collections::hash_set::IntoIter<UnitKey>,
     left: usize,
 }
 
@@ -186,7 +391,7 @@ impl ChunkCursor {
         let left = units.len();
         ChunkCursor {
             ints: units.ints,
-            keys: units.keys.into_iter().peekable(),
+            keys: units.keys.into_iter(),
             left,
         }
     }
@@ -207,14 +412,15 @@ impl ChunkCursor {
                 .map(intset::to_i64)
                 .collect();
             self.left -= v.len();
+            #[cfg(test)]
+            chunk_work::built(1);
             return Some(UnitChunk::Ints(v));
         }
-        if self.keys.peek().is_some() {
-            let v: Vec<Key> = self.keys.by_ref().take(n).collect();
-            self.left -= v.len();
-            return Some(UnitChunk::Keys(v));
-        }
-        None
+        let c = key_chunk(&mut self.keys, n, self.left)?;
+        self.left -= c.len();
+        #[cfg(test)]
+        chunk_work::built(1);
+        Some(c)
     }
 
     /// Everything not handed out yet, back as a set (carry-over of an interrupted run).
@@ -231,6 +437,7 @@ pub enum UnitChunk {
     /// Sorted ascending.
     Ints(Vec<i64>),
     Keys(Vec<Key>),
+    SharedKeys(Vec<Arc<[Datum]>>),
     /// Keys of some unit positions only (ascending): the chunk is every unit matching one.
     /// The positions are shared by all chunks of one partial set; the inner keys are non-partial,
     /// so a chunk moves on the stack instead of cloning the positions or boxing the inner chunk.
@@ -248,6 +455,7 @@ pub enum UnitChunkKeys {
     /// Sorted ascending.
     Ints(Vec<i64>),
     Keys(Vec<Key>),
+    SharedKeys(Vec<Arc<[Datum]>>),
 }
 
 /// A borrowed view of either non-partial representation, for the shared filter and carry-over
@@ -256,6 +464,7 @@ pub enum UnitChunkKeys {
 pub(crate) enum UnitChunkKeysRef<'a> {
     Ints(&'a [i64]),
     Keys(&'a [Key]),
+    SharedKeys(&'a [Arc<[Datum]>]),
 }
 
 impl From<UnitChunkKeys> for UnitChunk {
@@ -263,6 +472,7 @@ impl From<UnitChunkKeys> for UnitChunk {
         match c {
             UnitChunkKeys::Ints(v) => UnitChunk::Ints(v),
             UnitChunkKeys::Keys(v) => UnitChunk::Keys(v),
+            UnitChunkKeys::SharedKeys(v) => UnitChunk::SharedKeys(v),
         }
     }
 }
@@ -272,6 +482,7 @@ impl From<UnitChunk> for UnitChunkKeys {
         match c {
             UnitChunk::Ints(v) => UnitChunkKeys::Ints(v),
             UnitChunk::Keys(v) => UnitChunkKeys::Keys(v),
+            UnitChunk::SharedKeys(v) => UnitChunkKeys::SharedKeys(v),
             UnitChunk::Partial(..) => {
                 unreachable!("a partial chunk cannot be nested inside another partial chunk")
             }
@@ -320,6 +531,7 @@ impl UnitChunk {
         match self {
             UnitChunk::Ints(v) => UnitChunkKeysRef::Ints(v),
             UnitChunk::Keys(v) => UnitChunkKeysRef::Keys(v),
+            UnitChunk::SharedKeys(v) => UnitChunkKeysRef::SharedKeys(v),
             UnitChunk::Partial(..) => unreachable!("partial keys are rendered above"),
             UnitChunk::Branch(..) => unreachable!("branch keys are rendered above"),
         }
@@ -356,6 +568,12 @@ impl UnitChunk {
         match self {
             UnitChunk::Ints(v) => Some(v.iter().map(|&i| Key::from([Datum::Int(i)])).collect()),
             UnitChunk::Keys(k) => Some(k.to_vec()),
+            // The caller owns its result; this is one bounded chunk, not a whole-set conversion.
+            UnitChunk::SharedKeys(k) => Some(
+                k.iter()
+                    .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                    .collect(),
+            ),
             UnitChunk::Partial(..) | UnitChunk::Branch(_, None) => None,
             UnitChunk::Branch(_, Some(inner)) => inner.whole_keys(),
         }
@@ -453,6 +671,7 @@ impl UnitChunkKeys {
         match self {
             UnitChunkKeys::Ints(v) => UnitChunkKeysRef::Ints(v),
             UnitChunkKeys::Keys(v) => UnitChunkKeysRef::Keys(v),
+            UnitChunkKeys::SharedKeys(v) => UnitChunkKeysRef::SharedKeys(v),
         }
     }
 
@@ -483,6 +702,11 @@ impl UnitChunkKeysRef<'_> {
                     set.insert(k.clone());
                 }
             }
+            UnitChunkKeysRef::SharedKeys(v) => {
+                for k in v {
+                    set.insert_shared(Arc::clone(k));
+                }
+            }
         }
     }
 
@@ -490,6 +714,7 @@ impl UnitChunkKeysRef<'_> {
         match self {
             UnitChunkKeysRef::Ints(v) => v.len(),
             UnitChunkKeysRef::Keys(v) => v.len(),
+            UnitChunkKeysRef::SharedKeys(v) => v.len(),
         }
     }
 
@@ -518,7 +743,9 @@ impl UnitChunkKeysRef<'_> {
     /// * [`UnitKind::Json`]: the keys are JSON texts, bound as `CAST(? AS JSON)`. MySQL groups
     ///   JSON-equal values (`{"a": 1}` with `{"a": 1.0}`) and compares a JSON column with a plain
     ///   string parameter as text, so a plain `doc IN (?)` never finds the group's rows. On
-    ///   MariaDB JSON is LONGTEXT and never of this kind.
+    ///   MariaDB JSON is LONGTEXT and never of this kind. A composite key with a JSON part is
+    ///   matched key by key (`(g) <=> ? AND (doc) <=> CAST(? AS JSON)`), never in the row IN:
+    ///   MySQL compares JSON by representation in a row IN list of two or more tuples.
     ///
     /// Written in `family`'s SQL, parameters numbered from `first` (see [`UnitChunk::filter_in`]).
     ///
@@ -533,20 +760,7 @@ impl UnitChunkKeysRef<'_> {
         kinds: &[UnitKind],
         first: usize,
     ) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
-        use crate::dialect::param::{key_len, local_time_window, null_safe_eq, write_key};
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
-        let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
-        let json = |i: usize| kind(i) == UnitKind::Json;
-        let local = |i: usize, d: &Datum| {
-            kind(i) == UnitKind::Timestamp
-                && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
-        };
-        // The parameter of a key part of unit `i`, and the number of the next one.
-        let mut next = first;
-        let param = |out: &mut String, i: usize, next: &mut usize| {
-            write_key(family, json(i), *next, out);
-            *next += 1;
-        };
         match self {
             UnitChunkKeysRef::Ints(v) => {
                 let e = &exprs[0];
@@ -570,88 +784,125 @@ impl UnitChunkKeysRef<'_> {
                 }
                 Ok((or_join(parts), Vec::new()))
             }
-            UnitChunkKeysRef::Keys(keys) => {
-                let mut params = Vec::new();
-                let mut parts = Vec::new();
-                // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
-                // of two or more TIME(fsp > 0) parameters matches nothing.
-                let (null_safe, plain): (Vec<&Key>, Vec<&Key>) = keys.iter().partition(|k| {
-                    k.iter()
-                        .enumerate()
-                        .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
-                });
-                if !plain.is_empty() {
-                    let lhs = if exprs.len() == 1 {
-                        exprs[0].clone()
-                    } else {
-                        format!("({})", exprs.join(", "))
-                    };
-                    // `?` / `(?,?)` per key, comma-separated, in one buffer sized once: exactly
-                    // on the MySQL family, by the widest parameter number where they are numbered.
-                    let tupled = exprs.len() != 1;
-                    let widest = first + plain.len() * exprs.len();
-                    let tuple = (0..exprs.len())
-                        .map(|i| key_len(family, json(i), widest))
-                        .sum::<usize>()
-                        + exprs.len().saturating_sub(1)
-                        + 2 * usize::from(tupled);
-                    let mut items = String::with_capacity(plain.len() * (tuple + 1) - 1);
-                    for j in 0..plain.len() {
-                        if j > 0 {
-                            items.push(',');
-                        }
-                        if tupled {
-                            items.push('(');
-                        }
-                        for i in 0..exprs.len() {
-                            if i > 0 {
-                                items.push(',');
-                            }
-                            param(&mut items, i, &mut next);
-                        }
-                        if tupled {
-                            items.push(')');
-                        }
-                    }
-                    parts.push(format!("{lhs} IN ({items})"));
-                    for k in &plain {
-                        params.extend(k.iter().map(Datum::to_value));
-                    }
-                }
-                for k in null_safe {
-                    let mut conj = Vec::with_capacity(exprs.len());
-                    for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
-                        if matches!(d, Datum::Null) {
-                            // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
-                            // that prepared comparison on a NULLable UNIQUE index as a one-row
-                            // lookup and miss the other NULL rows.
-                            conj.push(format!("{e} IS NULL"));
-                        } else if local(i, d) {
-                            // The MySQL family's form: the window is refused on any other.
-                            local_time_window(family)?;
-                            conj.push(format!(
-                                "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
-                                 AND CAST({e} AS DATETIME(6)) = ?"
-                            ));
-                            next += 3;
-                            params.extend([d.to_value(), d.to_value(), d.to_value()]);
-                        } else {
-                            let eq = null_safe_eq(family);
-                            let len = e.len() + eq.len() + key_len(family, json(i), next);
-                            let mut c = String::with_capacity(len);
-                            c.push_str(e);
-                            c.push_str(eq);
-                            param(&mut c, i, &mut next);
-                            conj.push(c);
-                            params.push(d.to_value());
-                        }
-                    }
-                    parts.push(format!("({})", conj.join(" AND ")));
-                }
-                Ok((or_join(parts), params))
-            }
+            UnitChunkKeysRef::Keys(keys) => filter_key_slices_in(
+                keys.iter().map(|k| k.as_ref()),
+                family,
+                &exprs,
+                kinds,
+                first,
+            ),
+            UnitChunkKeysRef::SharedKeys(keys) => filter_key_slices_in(
+                keys.iter().map(|k| k.as_ref()),
+                family,
+                &exprs,
+                kinds,
+                first,
+            ),
         }
     }
+}
+
+/// Render either representation of a multi-column key with the same family-aware filter.
+fn filter_key_slices_in<'a>(
+    keys: impl Iterator<Item = &'a [Datum]>,
+    family: crate::dialect::Family,
+    exprs: &[String],
+    kinds: &[UnitKind],
+    first: usize,
+) -> Result<(String, Vec<mysql_async::Value>), crate::dialect::Unsupported> {
+    use crate::dialect::param::{key_len, local_time_window, null_safe_eq, write_key};
+    let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
+    let json = |i: usize| kind(i) == UnitKind::Json;
+    let local = |i: usize, d: &Datum| {
+        kind(i) == UnitKind::Timestamp && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+    };
+    // The parameter of a key part of unit `i`, and the number of the next one.
+    let mut next = first;
+    let param = |out: &mut String, i: usize, next: &mut usize| {
+        write_key(family, json(i), *next, out);
+        *next += 1;
+    };
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    let tupled = exprs.len() != 1;
+    // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
+    // of two or more TIME(fsp > 0) parameters matches nothing. So does a composite key with a
+    // JSON part: MySQL compares JSON by value in `(doc) <=> CAST(? AS JSON)` and in a one-column
+    // `IN`, but by representation in a row-constructor `IN` of two or more tuples, which misses
+    // the rows of a JSON-equal group spelled otherwise (`{"a": 1.0}` for the key `{"a": 1}`).
+    let (null_safe, plain): (Vec<&[Datum]>, Vec<&[Datum]>) = keys.partition(|k| {
+        k.iter().enumerate().any(|(i, d)| {
+            matches!(d, Datum::Null | Datum::Time(..)) || local(i, d) || (tupled && json(i))
+        })
+    });
+    if !plain.is_empty() {
+        let lhs = if exprs.len() == 1 {
+            exprs[0].clone()
+        } else {
+            format!("({})", exprs.join(", "))
+        };
+        // `?` / `(?,?)` per key, comma-separated, in one buffer sized once: exactly
+        // on the MySQL family, by the widest parameter number where they are numbered.
+        let widest = first + plain.len() * exprs.len();
+        let tuple = (0..exprs.len())
+            .map(|i| key_len(family, json(i), widest))
+            .sum::<usize>()
+            + exprs.len().saturating_sub(1)
+            + 2 * usize::from(tupled);
+        let mut items = String::with_capacity(plain.len() * (tuple + 1) - 1);
+        for j in 0..plain.len() {
+            if j > 0 {
+                items.push(',');
+            }
+            if tupled {
+                items.push('(');
+            }
+            for i in 0..exprs.len() {
+                if i > 0 {
+                    items.push(',');
+                }
+                param(&mut items, i, &mut next);
+            }
+            if tupled {
+                items.push(')');
+            }
+        }
+        parts.push(format!("{lhs} IN ({items})"));
+        for k in &plain {
+            params.extend(k.iter().map(Datum::to_value));
+        }
+    }
+    for k in null_safe {
+        let mut conj = Vec::with_capacity(exprs.len());
+        for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
+            if matches!(d, Datum::Null) {
+                // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
+                // that prepared comparison on a NULLable UNIQUE index as a one-row
+                // lookup and miss the other NULL rows.
+                conj.push(format!("{e} IS NULL"));
+            } else if local(i, d) {
+                // The MySQL family's form: the window is refused on any other.
+                local_time_window(family)?;
+                conj.push(format!(
+                    "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
+                     AND CAST({e} AS DATETIME(6)) = ?"
+                ));
+                next += 3;
+                params.extend([d.to_value(), d.to_value(), d.to_value()]);
+            } else {
+                let eq = null_safe_eq(family);
+                let len = e.len() + eq.len() + key_len(family, json(i), next);
+                let mut c = String::with_capacity(len);
+                c.push_str(e);
+                c.push_str(eq);
+                param(&mut c, i, &mut next);
+                conj.push(c);
+                params.push(d.to_value());
+            }
+        }
+        parts.push(format!("({})", conj.join(" AND ")));
+    }
+    Ok((or_join(parts), params))
 }
 
 /// Main 55890ac5's key filter, verbatim: the reference of the test
@@ -687,16 +938,6 @@ impl UnitChunkKeysRef<'_> {
         kinds: &[UnitKind],
     ) -> (String, Vec<mysql_async::Value>) {
         let exprs: Vec<String> = exprs.iter().map(|e| format!("({e})")).collect();
-        let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
-        let local = |i: usize, d: &Datum| {
-            kind(i) == UnitKind::Timestamp
-                && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
-        };
-        // Parameter placeholder for a key of unit `i`.
-        let param = |i: usize| match kind(i) {
-            UnitKind::Json => "CAST(? AS JSON)",
-            _ => "?",
-        };
         match self {
             UnitChunkKeysRef::Ints(v) => {
                 let e = &exprs[0];
@@ -721,58 +962,79 @@ impl UnitChunkKeysRef<'_> {
                 (or_join(parts), Vec::new())
             }
             UnitChunkKeysRef::Keys(keys) => {
-                let mut params = Vec::new();
-                let mut parts = Vec::new();
-                // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
-                // of two or more TIME(fsp > 0) parameters matches nothing.
-                let (null_safe, plain): (Vec<&Key>, Vec<&Key>) = keys.iter().partition(|k| {
-                    k.iter()
-                        .enumerate()
-                        .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
-                });
-                if !plain.is_empty() {
-                    let holders: Vec<&str> = (0..exprs.len()).map(param).collect();
-                    let tuple = if exprs.len() == 1 {
-                        holders[0].to_string()
-                    } else {
-                        format!("({})", holders.join(","))
-                    };
-                    let lhs = if exprs.len() == 1 {
-                        exprs[0].clone()
-                    } else {
-                        format!("({})", exprs.join(", "))
-                    };
-                    let items: Vec<String> = plain.iter().map(|_| tuple.clone()).collect();
-                    parts.push(format!("{lhs} IN ({})", items.join(",")));
-                    for k in &plain {
-                        params.extend(k.iter().map(Datum::to_value));
-                    }
-                }
-                for k in null_safe {
-                    let mut conj = Vec::with_capacity(exprs.len());
-                    for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
-                        if matches!(d, Datum::Null) {
-                            // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
-                            // that prepared comparison on a NULLable UNIQUE index as a one-row
-                            // lookup and miss the other NULL rows.
-                            conj.push(format!("{e} IS NULL"));
-                        } else if local(i, d) {
-                            conj.push(format!(
-                                "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
-                                 AND CAST({e} AS DATETIME(6)) = ?"
-                            ));
-                            params.extend([d.to_value(), d.to_value(), d.to_value()]);
-                        } else {
-                            conj.push(format!("{e} <=> {}", param(i)));
-                            params.push(d.to_value());
-                        }
-                    }
-                    parts.push(format!("({})", conj.join(" AND ")));
-                }
-                (or_join(parts), params)
+                filter_key_slices_main(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
+            }
+            UnitChunkKeysRef::SharedKeys(keys) => {
+                filter_key_slices_main(keys.iter().map(|k| k.as_ref()), &exprs, kinds)
             }
         }
     }
+}
+
+#[cfg(test)]
+fn filter_key_slices_main<'a>(
+    keys: impl Iterator<Item = &'a [Datum]>,
+    exprs: &[String],
+    kinds: &[UnitKind],
+) -> (String, Vec<mysql_async::Value>) {
+    let kind = |i: usize| kinds.get(i).copied().unwrap_or_default();
+    let local = |i: usize, d: &Datum| {
+        kind(i) == UnitKind::Timestamp && matches!(d, Datum::Date(y, m, ..) if *y != 0 || *m != 0)
+    };
+    // Parameter placeholder for a key of unit `i`.
+    let param = |i: usize| match kind(i) {
+        UnitKind::Json => "CAST(? AS JSON)",
+        _ => "?",
+    };
+    let mut params = Vec::new();
+    let mut parts = Vec::new();
+    // Keys with a NULL need a null-safe match. So do TIME keys: on MySQL an `IN` list
+    // of two or more TIME(fsp > 0) parameters matches nothing.
+    let (null_safe, plain): (Vec<&[Datum]>, Vec<&[Datum]>) = keys.partition(|k| {
+        k.iter()
+            .enumerate()
+            .any(|(i, d)| matches!(d, Datum::Null | Datum::Time(..)) || local(i, d))
+    });
+    if !plain.is_empty() {
+        let holders: Vec<&str> = (0..exprs.len()).map(param).collect();
+        let tuple = if exprs.len() == 1 {
+            holders[0].to_string()
+        } else {
+            format!("({})", holders.join(","))
+        };
+        let lhs = if exprs.len() == 1 {
+            exprs[0].clone()
+        } else {
+            format!("({})", exprs.join(", "))
+        };
+        let items: Vec<String> = plain.iter().map(|_| tuple.clone()).collect();
+        parts.push(format!("{lhs} IN ({})", items.join(",")));
+        for k in &plain {
+            params.extend(k.iter().map(Datum::to_value));
+        }
+    }
+    for k in null_safe {
+        let mut conj = Vec::with_capacity(exprs.len());
+        for (i, (e, d)) in exprs.iter().zip(k.iter()).enumerate() {
+            if matches!(d, Datum::Null) {
+                // A literal, never `<=> ?` bound to NULL: MySQL-family servers run
+                // that prepared comparison on a NULLable UNIQUE index as a one-row
+                // lookup and miss the other NULL rows.
+                conj.push(format!("{e} IS NULL"));
+            } else if local(i, d) {
+                conj.push(format!(
+                    "{e} BETWEEN ? - INTERVAL 1 HOUR AND ? + INTERVAL 1 HOUR \
+                     AND CAST({e} AS DATETIME(6)) = ?"
+                ));
+                params.extend([d.to_value(), d.to_value(), d.to_value()]);
+            } else {
+                conj.push(format!("{e} <=> {}", param(i)));
+                params.push(d.to_value());
+            }
+        }
+        parts.push(format!("({})", conj.join(" AND ")));
+    }
+    (or_join(parts), params)
 }
 
 fn or_join(parts: Vec<String>) -> String {
@@ -1219,14 +1481,14 @@ impl ViewDirty {
             out.insert_unit_int(crate::intset::to_i64(v));
         });
         for_each_bounded(units.keys.iter(), &mut left, |key| {
-            out.insert_unit((*key).clone());
+            out.insert_unit_key(key.clone());
         });
         for (set, partial) in partial.iter().enumerate() {
             for_each_bounded(partial.ints.iter(), &mut left, |v| {
                 out.insert_partial_int(set, crate::intset::to_i64(v));
             });
             for_each_bounded(partial.keys.iter(), &mut left, |key| {
-                out.insert_partial(set, (*key).clone());
+                out.insert_partial_key(set, key.clone());
             });
         }
         out.rebalance();
@@ -1244,14 +1506,14 @@ impl ViewDirty {
             out.insert_unit_int(crate::intset::to_i64(v));
         });
         for_each_bounded(self.units.keys.iter(), left, |key| {
-            out.insert_unit((*key).clone());
+            out.insert_unit_key(key.clone());
         });
         for (set, partial) in self.partial.iter().enumerate() {
             for_each_bounded(partial.ints.iter(), left, |v| {
                 out.insert_partial_int(set, crate::intset::to_i64(v));
             });
             for_each_bounded(partial.keys.iter(), left, |key| {
-                out.insert_partial(set, (*key).clone());
+                out.insert_partial_key(set, key.clone());
             });
         }
         for (alias, keys) in self.images.iter().enumerate() {
@@ -1304,14 +1566,14 @@ impl ViewDirty {
             self.remove_unit_int(crate::intset::to_i64(v));
         }
         for key in &claimed.units.keys {
-            self.remove_unit(key);
+            self.remove_unit(key.as_slice());
         }
         for (set, partial) in claimed.partial.iter().enumerate() {
             for v in partial.ints.iter() {
                 self.remove_partial_int(set, crate::intset::to_i64(v));
             }
             for key in &partial.keys {
-                self.remove_partial(set, key);
+                self.remove_partial(set, key.as_slice());
             }
         }
         for (alias, keys) in claimed.images.iter().enumerate() {
@@ -1385,6 +1647,16 @@ impl ViewDirty {
                     }
                 }
             }
+            UnitChunkKeysRef::SharedKeys(keys) => {
+                for key in keys {
+                    let key = UnitKey::Shared(Arc::clone(key));
+                    if let Some(set) = partial {
+                        self.insert_partial_key(set, key);
+                    } else {
+                        self.insert_unit_key(key);
+                    }
+                }
+            }
         }
     }
 
@@ -1395,6 +1667,9 @@ impl ViewDirty {
             }
             UnitChunk::Keys(keys) => {
                 self.insert_keys_batch(UnitChunkKeysRef::Keys(keys), partial);
+            }
+            UnitChunk::SharedKeys(keys) => {
+                self.insert_keys_batch(UnitChunkKeysRef::SharedKeys(keys), partial);
             }
             UnitChunk::Partial(at, inner) => {
                 let set = plan
@@ -1482,6 +1757,26 @@ impl ViewDirty {
         #[cfg(debug_assertions)]
         debug_assert_eq!(count, self.recounted().2);
         count
+    }
+
+    /// Whether this buffer subtree has an unresolved key shape: an image, derivation row, cascade
+    /// mark/hold, or pending cascade name, rather than a whole/partial unit key.
+    ///
+    /// The running totals satisfy `keys = units + partial + unresolved` and
+    /// `pending = units + partial`, including UNION branch buffers. Comparing them therefore needs
+    /// two atomic loads in release, not walks of `images`, `derive`, `partial`, or any key set.
+    /// UNION branches are included deliberately: an unresolved branch must not be classified as
+    /// traceable unit debt. Debug builds retain the full recount as an invariant assertion.
+    pub fn has_unresolved(&self) -> bool {
+        let keys = self.totals.keys.load(Ordering::Relaxed);
+        let pending = self.totals.pending.load(Ordering::Relaxed);
+        #[cfg(debug_assertions)]
+        {
+            let recounted = self.recounted();
+            debug_assert_eq!(keys, recounted.0, "key total");
+            debug_assert_eq!(pending, recounted.2, "pending total");
+        }
+        keys != pending
     }
 
     /// Pending counts for a synthetic plan. The analyzer branch list is fixed at plan time; each
@@ -1612,6 +1907,16 @@ impl ViewDirty {
         new
     }
 
+    /// [`Self::insert_unit`] for a key that keeps its representation (a shared tuple is not
+    /// copied): the bounded clones of a buffer and a failed batch of shared keys.
+    pub(crate) fn insert_unit_key(&mut self, key: UnitKey) -> bool {
+        let (new, bytes) = self.units.insert_key_counted(key);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
     pub fn insert_unit_int(&mut self, i: i64) -> bool {
         let (new, bytes) = self.units.insert_int_counted(i);
         if new {
@@ -1633,6 +1938,18 @@ impl ViewDirty {
             self.partial.resize_with(set + 1, UnitSet::default);
         }
         let (new, bytes) = self.partial[set].insert_counted(key);
+        if new {
+            self.account_insert(bytes, true);
+        }
+        new
+    }
+
+    /// [`Self::insert_partial`] for a key that keeps its representation ([`Self::insert_unit_key`]).
+    pub(crate) fn insert_partial_key(&mut self, set: usize, key: UnitKey) -> bool {
+        if self.partial.len() <= set {
+            self.partial.resize_with(set + 1, UnitSet::default);
+        }
+        let (new, bytes) = self.partial[set].insert_key_counted(key);
         if new {
             self.account_insert(bytes, true);
         }
@@ -1673,7 +1990,7 @@ impl ViewDirty {
         dirty_work::visit(visited);
     }
 
-    pub fn remove_unit(&mut self, key: &Key) -> bool {
+    pub fn remove_unit(&mut self, key: &[Datum]) -> bool {
         let (removed, bytes) = self.units.remove_counted(key);
         if removed {
             self.account_remove(bytes, true);
@@ -1689,7 +2006,7 @@ impl ViewDirty {
         removed
     }
 
-    pub fn remove_partial(&mut self, set: usize, key: &Key) -> bool {
+    pub fn remove_partial(&mut self, set: usize, key: &[Datum]) -> bool {
         let Some(partial) = self.partial.get_mut(set) else {
             return false;
         };
@@ -4147,7 +4464,7 @@ fn partial_parent_image(view: &str, parent: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     // The fixtures below build `BinlogRow`s cell by cell; the top-level import went when the feed
     // helpers stopped naming a binlog type (PR S2j), and this is the only place that still does.
@@ -4520,10 +4837,7 @@ mod tests {
         feed_with_image(&p, 0, &mut dirty, None, Some(&row("a", 1)), None);
         assert_eq!((dirty.tally.ids_marked, dirty.tally.ids_absorbed), (1, 0));
         assert!(dirty.units.ints.is_empty());
-        assert!(dirty
-            .units
-            .keys
-            .contains(&Key::from([Datum::Bytes(b"a".to_vec())])));
+        assert!(dirty.units.contains(&[Datum::Bytes(b"a".to_vec())]));
     }
 
     /// Rows failing an alias's constant filters are not its rows: a change with both sides
@@ -6561,20 +6875,116 @@ mod tests {
         assert!(s.contains(&[Datum::Int(-5)]));
     }
 
+    /// Shared tuple keys remain Arc-backed in bounded chunks and in cursor carry-over.
+    #[test]
+    fn shared_chunks_stay_arc_backed_and_bounded() {
+        let keys = [
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![1]), Datum::Int(1)]),
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![2]), Datum::Int(2)]),
+            Arc::<[Datum]>::from(vec![Datum::Bytes(vec![3]), Datum::Int(3)]),
+        ];
+        let mut set = UnitSet::default();
+        for key in &keys {
+            set.keys.insert(UnitKey::Shared(Arc::clone(key)));
+        }
+        let chunks = set.chunks(2);
+        assert!(chunks.iter().all(|c| c.len() <= 2));
+        let mut seen = 0;
+        for chunk in &chunks {
+            let UnitChunk::SharedKeys(shared) = chunk else {
+                panic!("shared keys were converted to owned keys");
+            };
+            for key in shared {
+                assert!(keys.iter().any(|original| Arc::ptr_eq(original, key)));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, keys.len());
+
+        let mut cursor = ChunkCursor::new(set);
+        let mut cursor_chunks = 0;
+        while let Some(chunk) = cursor.next_chunk(1) {
+            assert!(matches!(chunk, UnitChunk::SharedKeys(_)));
+            cursor_chunks += 1;
+        }
+        assert_eq!(cursor_chunks, keys.len());
+    }
+
+    /// A set of owned and shared keys makes ⌈keys / n⌉ chunks whatever order the hash set gives
+    /// them in, through `chunks` and the cursor alike: the statement count of a refresh is the
+    /// same for the same units (a split at each change of representation made it random).
+    #[test]
+    fn mixed_key_chunks_count_by_size_alone() {
+        let key = |i: u8| vec![Datum::Bytes(vec![i]), Datum::Int(i64::from(i))];
+        let shared: Vec<Arc<[Datum]>> = (0..3).map(|i| Arc::from(key(i))).collect();
+        let mut set = UnitSet::default();
+        for k in &shared {
+            set.keys.insert(UnitKey::Shared(Arc::clone(k)));
+        }
+        for i in 3..6 {
+            set.insert(key(i).into_boxed_slice());
+        }
+        for n in 1..=7 {
+            let chunks = set.chunks(n);
+            assert_eq!(chunks.len(), 6usize.div_ceil(n), "chunks({n})");
+            let mut cursor = ChunkCursor::new(set.clone());
+            let mut from_cursor = Vec::new();
+            while let Some(c) = cursor.next_chunk(n) {
+                from_cursor.push(c);
+            }
+            assert_eq!(from_cursor.len(), 6usize.div_ceil(n), "cursor({n})");
+            for c in chunks.iter().chain(&from_cursor) {
+                assert!(c.len() <= n);
+                // A chunk holding a shared key keeps that key's `Arc`.
+                if let UnitChunk::SharedKeys(v) = c {
+                    for k in v.iter().filter(|k| shared.iter().any(|s| s[..] == k[..])) {
+                        assert!(shared.iter().any(|s| Arc::ptr_eq(s, k)));
+                    }
+                }
+            }
+            let mut all: Vec<Key> = chunks.iter().flat_map(chunk_keys).collect();
+            all.sort();
+            assert_eq!(
+                all,
+                (0..6)
+                    .map(|i| key(i).into_boxed_slice())
+                    .collect::<Vec<_>>()
+            );
+        }
+        // Owned keys alone keep the owned chunk.
+        let mut owned = UnitSet::default();
+        for i in 0..4 {
+            owned.insert(key(i).into_boxed_slice());
+        }
+        assert!(owned
+            .chunks(3)
+            .iter()
+            .all(|c| matches!(c, UnitChunk::Keys(_))));
+    }
+
     fn chunk_keys(c: &UnitChunk) -> Vec<Key> {
         match c {
             UnitChunk::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
             UnitChunk::Keys(v) => v.clone(),
+            UnitChunk::SharedKeys(v) => v
+                .iter()
+                .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                .collect(),
             UnitChunk::Partial(_, c) => match c {
                 UnitChunkKeys::Ints(v) => v.iter().map(|&i| Key::from([Datum::Int(i)])).collect(),
                 UnitChunkKeys::Keys(v) => v.clone(),
+                UnitChunkKeys::SharedKeys(v) => v
+                    .iter()
+                    .map(|key| key.as_ref().to_vec().into_boxed_slice())
+                    .collect(),
             },
             UnitChunk::Branch(_, inner) => inner.as_deref().map(chunk_keys).unwrap_or_default(),
         }
     }
 
     /// Random unit sets chunk disjointly and completely for every chunk size sequence, and an
-    /// interrupted cursor returns exactly the keys not handed out.
+    /// interrupted cursor returns exactly the keys not handed out. Streamed (`into_chunks`), they
+    /// make the same number of chunks, integer chunks first, each sorted within itself.
     #[test]
     fn cursor_chunks_disjoint_and_complete() {
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -6649,6 +7059,26 @@ mod tests {
             }
             back.extend(rest);
             assert_eq!(back.len(), total);
+
+            let k = 1 + (rnd() % 40) as usize;
+            let int_chunks = (s.ints.len() as usize).div_ceil(k);
+            let chunks: Vec<UnitChunk> = s.clone().into_chunks(k).collect();
+            assert_eq!(chunks.len(), int_chunks + s.keys.len().div_ceil(k));
+            let mut streamed: HashSet<Key> = HashSet::new();
+            for (i, c) in chunks.iter().enumerate() {
+                assert!(!c.is_empty() && c.len() <= k);
+                assert_eq!(matches!(c, UnitChunk::Ints(_)), i < int_chunks);
+                if let UnitChunk::Ints(v) = c {
+                    assert!(v.windows(2).all(|w| w[0] < w[1]), "sorted within the chunk");
+                }
+                for key in chunk_keys(c) {
+                    assert!(
+                        streamed.insert(key),
+                        "a unit is in exactly one streamed chunk"
+                    );
+                }
+            }
+            assert_eq!(streamed, all);
         }
     }
 
@@ -6942,23 +7372,45 @@ mod tests {
         );
         assert_eq!(p.len(), 2);
         assert_eq!(p[0], j(r#"{"a":1.0}"#).to_value());
-        // Composite units bind per position.
-        let k = UnitChunk::Keys(vec![
-            Box::new([Datum::Int(1), j("[1, 2]")]),
-            Box::new([Datum::Int(2), j("[3]")]),
-            Box::new([Datum::Int(3), Datum::Null]),
-            Box::new([Datum::Null, j("4")]),
-        ]);
+        // Composite units bind per position, key by key: MySQL compares JSON by representation
+        // in a row IN of two or more tuples, so a JSON part never stands in one.
+        let composite = vec![
+            vec![Datum::Int(1), j("[1, 2]")],
+            vec![Datum::Int(2), j("[3]")],
+            vec![Datum::Int(3), Datum::Null],
+            vec![Datum::Null, j("4")],
+        ];
+        let k = UnitChunk::Keys(composite.iter().map(|d| d.clone().into()).collect());
         let (f, p) = k.filter_typed(
             &["g".into(), "doc".into()],
             &[UnitKind::Plain, UnitKind::Json],
         );
         assert_eq!(
             f,
-            "(((g), (doc)) IN ((?,CAST(? AS JSON)),(?,CAST(? AS JSON))) \
+            "(((g) <=> ? AND (doc) <=> CAST(? AS JSON)) \
+             OR ((g) <=> ? AND (doc) <=> CAST(? AS JSON)) \
              OR ((g) <=> ? AND (doc) IS NULL) OR ((g) IS NULL AND (doc) <=> CAST(? AS JSON)))"
         );
-        assert_eq!(p.len(), 6);
+        assert_eq!(
+            p,
+            vec![
+                Datum::Int(1).to_value(),
+                j("[1, 2]").to_value(),
+                Datum::Int(2).to_value(),
+                j("[3]").to_value(),
+                Datum::Int(3).to_value(),
+                j("4").to_value()
+            ]
+        );
+        // The keys shared with the hop answers render the same filter.
+        let shared = UnitChunk::SharedKeys(composite.into_iter().map(Arc::from).collect());
+        assert_eq!(
+            shared.filter_typed(
+                &["g".into(), "doc".into()],
+                &[UnitKind::Plain, UnitKind::Json]
+            ),
+            (f, p)
+        );
         // Plain kinds (MariaDB, where JSON is LONGTEXT) are unchanged.
         assert_eq!(
             k.filter_typed(
@@ -7777,7 +8229,7 @@ mod tests {
     /// table (see [`CascadeRoute::name_cols`]). `ent` is a parent the view does not read; `notes`
     /// hangs under it on `eid` (a CASCADE delete), `eid` being the leading column of the primary
     /// key `(eid, seq)` and a projected column.
-    fn name_plan() -> ViewPlan {
+    pub(crate) fn name_plan() -> ViewPlan {
         use crate::catalog::Column;
         let int = |n: &str| Column::new(n, "int", "int unsigned", None, None, None, false);
         gate_plan(
@@ -7790,7 +8242,7 @@ mod tests {
 
     /// The nameable route: `Spj`, a map, and the projected FK `eid` gives its materialized column
     /// name — the fact the fix turns a gap-window `mark_all` into one bounded nameable read.
-    fn name_route(p: &ViewPlan) -> usize {
+    pub(crate) fn name_route(p: &ViewPlan) -> usize {
         let ci = p
             .cascades
             .iter()

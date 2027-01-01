@@ -4,9 +4,11 @@ use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
 use crate::engine::fence::is_leader_hold;
+use crate::engine::flush::units_carried;
 use crate::engine::lag::{
     first_failure, hand_kept_keys, hand_rebuild_to_build, holds_at_read,
-    kept_after_no_target_round, lower_since, owe_excluded_target, since_after_round, stale_from,
+    kept_after_no_target_round, lower_since, owe_excluded_target, seed_down_target,
+    shared_units_debt, since_after_round, stale_from,
 };
 use crate::engine::stream::MAX_FILTER_PARAMS;
 use crate::engine::sweep::{self, SweepRound};
@@ -24,7 +26,7 @@ use crate::supervisor::{self, Supervisor};
 use crate::target;
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::FutureExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -98,6 +100,19 @@ pub(super) async fn view_op<T>(
     })
 }
 
+/// A caught panic removes both the queued re-plan and any request deferred into it. Keeping the
+/// two updates together makes the halt invariant testable without a database.
+///
+/// Cost (guard R3): once per caught panic episode. `ReplanQueue::remove` is expected-O(1) for the
+/// hash map plus O(log R) for the deadline tree (R queued re-plan entries), with at most one
+/// leftmost-edge read to restore the cached minimum. Dropping `pending_replan` moves the fixed
+/// request and deallocates at most one Position file String; it allocates no collection and issues
+/// no SQL.
+fn halt_replan_state(slot: &mut Slot, queue: &mut ReplanQueue) {
+    queue.remove(&slot.def_id);
+    slot.pending_replan = None;
+}
+
 impl Engine {
     /// The `LAZYVIEW_TEST_PANIC_VIEW` hook, asked for one call of one op of slot `i`: `Some` with the
     /// message the first `fire` matching calls panic with, `None` for every call after them — and
@@ -164,23 +179,24 @@ impl Engine {
     /// `dirty.rebuild` or `dirty.all`: an explicit operator rebuild reads the source and is the only
     /// recovery, so no automatic rebuild debt is created by the panic itself.
     ///
-    /// Cost (guard R3): once per caught panic, never per event. Taking/cancelling the version is
-    /// O(1). `asked.clear()` (the BTreeMap at `src/engine/mod.rs:638`, cleared at line 171) is
-    /// O(Q) for Q outstanding answers: it drops every key and any error payload, freeing those
-    /// allocations, and issues no query. The target loop is bounded by T unswapped targets; each
-    /// `drop_shadow` (`src/engine/build.rs:84-93`) does a BTreeMap lookup in `Engine.targets`
-    /// (`src/engine/mod.rs:1523`, O(log global-targets)), clones schema/name, and issues at most
-    /// one best-effort target DROP TABLE with the existing connect/timeout bound, never a source
-    /// or binlog query. `rebuild_routes` is called once at line 175 and is not merely O(routes):
-    /// its slot pass is O(S), its plan/access/column walks are O(P), its route/map work is O(R+U),
-    /// and its core/cache/refused-id helper walks are O(E + (F+K+W+N)*S) because `idx_of` and the
-    /// slot finds are linear (`src/engine/startup.rs:1570-1572`, `src/engine/routes.rs:369-425`). It allocates
-    /// vectors, cloned table names, route/need masks and core specs, but issues no SQL itself.
-    /// The complete walk and allocation sites are at `src/engine/routes.rs:141-355` and
-    /// `src/exec.rs:578-725`. No target state write happens in this helper; `slot_error` owns those.
+    /// Cost (guard R3): once per caught panic, never per event. `halt_replan_state` removes the due
+    /// entry in expected-O(1) hash-map plus O(log R) deadline-tree work (R queued re-plan entries)
+    /// and drops at most one pending Position file String; `failures.remove` is expected-O(1).
+    /// Taking/cancelling the version is O(1), and destruction of the taken Next/sweep is bounded by
+    /// the owned-entry bounds V_old, F_sweep and Q_sweep documented at `start_next`.
+    /// `asked.clear()` is O(Q+Q_bytes) for Q outstanding answers and Q_bytes key/error payload
+    /// bytes: it drops every key and any error payload, freeing those allocations, and issues no
+    /// query. The target loop walks T old-next target entries, skips swapped ones with average-O(1)
+    /// hash lookups, and calls `drop_shadow` for at most T unswapped targets. Each `drop_shadow`
+    /// does an O(log G) BTreeMap lookup in `Engine.targets` (G global target-map entries), clones
+    /// schema/name/error text in O(their bytes), and issues at most one best-effort target DROP
+    /// TABLE with the existing connect/timeout bound, never a source or binlog query.
+    /// `rebuild_routes` runs once; its slot, plan/access, target and cache walks, early exits,
+    /// allocations and lack of SQL are bounded at its own cost comment in routes.rs. No target
+    /// state write happens in this helper; `slot_error` owns those.
     async fn halt_panicked_view(&mut self, i: usize, n: Option<Next>) {
         let def_id = self.slots[i].def_id;
-        self.replan.remove(&def_id);
+        halt_replan_state(&mut self.slots[i], &mut self.replan);
         self.failures.remove(&def_id);
         let n = match n {
             Some(n) => Some(n),
@@ -192,7 +208,7 @@ impl Engine {
         self.slots[i].sweep = None;
         self.slots[i].retry_at = None;
         self.slots[i].asked.clear();
-        self.slots[i].replan_after = false;
+        self.slots[i].sync_down_due();
         // Suppress routes before any target cleanup can await. The next version was taken above;
         // the halted-live filter in rebuild_routes also covers a late route rebuild.
         self.rebuild_routes();
@@ -202,7 +218,7 @@ impl Engine {
         n.task.abort();
         for t in &n.targets {
             if !n.swapped.contains(t) {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, self.slots[i].def_id).await;
             }
         }
         // Do not merge n.dirty here and do not set rebuild/all on the live version. The view is
@@ -295,6 +311,12 @@ impl Engine {
 
     /// The view could not be built or kept on target `t`: state `error` there, retried with
     /// backoff by a partial build while the other targets stay maintained.
+    ///
+    /// Cost (guard R3), once per target-down report (a failed build, swap or buffered catch-up of
+    /// `t`, or the lag retry that reports it down), never per binlog event and never per refresh:
+    /// one scan of the live version's `targets` (O(targets of the view), fixed by its definition),
+    /// lookups in the `down` and `lag` maps (keyed by those targets), [`seed_down_target`]'s
+    /// plan-sized checks with no key read or copied, and the state row's write.
     pub(super) async fn target_down(
         &mut self,
         i: usize,
@@ -303,15 +325,46 @@ impl Engine {
         plan: Option<&ViewPlan>,
         e: &anyhow::Error,
     ) {
+        let boundary = self.boundary.to_position();
+        let now = Instant::now();
         let s = &mut self.slots[i];
+        let maintained = s.down.get(t).is_some_and(|d| d.maintained)
+            || s.live
+                .as_ref()
+                .is_some_and(|l| l.targets.iter().any(|x| x == t) || l.lag.contains_key(t));
         let d = s.down.entry(t.to_string()).or_insert(Down {
             failures: 0,
-            retry_at: Instant::now(),
+            retry_at: now,
+            maintained,
         });
+        d.maintained |= maintained;
         d.failures += 1;
         let delay = connect_retry_delay(d.failures);
-        d.retry_at = Instant::now() + delay;
-        let msg = format!("{e:#}");
+        d.retry_at = now + delay;
+        let (failures, retry_at) = (d.failures, d.retry_at);
+
+        // A previously maintained incremental target must not fall through to Rejoin when its
+        // build failed before a Lag entry existed: it gets one, with no copy of the live buffer
+        // (`seed_down_target`, which says how the buffer still reaches it and what it costs).
+        if maintained && plan.is_some_and(|p| p.is_incremental()) {
+            if let Some(l) = s.live.as_mut() {
+                seed_down_target(l, t, failures, retry_at, now, &boundary);
+            }
+        }
+        // The entry's new `retry_at`, and the lag entry the seed may have added.
+        s.sync_down_due();
+        let unknown_lag = s
+            .live
+            .as_ref()
+            .and_then(|l| l.lag.get(t))
+            .is_some_and(|g| g.unknown);
+        let msg = if unknown_lag {
+            format!(
+                "{e:#}; the owed change is not enumerable, so this target waits for a definition/schema change or UPDATE _lazyview SET rebuild = rebuild + 1"
+            )
+        } else {
+            format!("{e:#}")
+        };
         warn!(view = %name, target = %t, "{msg}; retrying in {delay:?}");
         let (id, hash) = (s.def_id, s.hash.clone());
         // A swap that only spent its own bounded wait on the table's metadata lock is transient
@@ -320,7 +373,9 @@ impl Engine {
         // it swaps or gives up for good. `error` tells an operator to act (and the stall alerts
         // key on it), so it stays for the failures that are real. The retry below is what gets
         // this view swapped: the next build, or the re-arm in `finish_next`.
-        let state = if target::is_lock_wait_timeout(e) {
+        let state = if unknown_lag {
+            "error"
+        } else if target::is_lock_wait_timeout(e) {
             "building"
         } else {
             "error"
@@ -342,6 +397,7 @@ impl Engine {
         e: &anyhow::Error,
     ) {
         self.slots[i].down.remove(t);
+        self.slots[i].sync_down_due();
         let (id, hash) = (self.slots[i].def_id, self.slots[i].hash.clone());
         let msg = format!("{e:#}");
         self.set_state(name, t, id, &hash, plan, "error", Some(&msg))
@@ -361,18 +417,13 @@ impl Engine {
             if s.next.is_some() || s.waiting.is_some() || self.replan.contains_key(&s.def_id) {
                 continue;
             }
-            let Some(l) = s.live.as_ref().filter(|l| !l.frozen) else {
+            if s.live.as_ref().is_none_or(|l| l.frozen) {
                 continue;
-            };
+            }
             let due: Vec<String> = s
                 .down
                 .iter()
-                .filter(|(t, d)| {
-                    d.retry_at <= now
-                        && s.targets.contains(t)
-                        && !l.lag.contains_key(t.as_str())
-                        && !s.asked.contains_key(t.as_str())
-                })
+                .filter(|(t, d)| d.retry_at <= now && s.down_retryable(t))
                 .map(|(t, _)| t.clone())
                 .collect();
             for t in due {
@@ -411,7 +462,7 @@ impl Engine {
         }
         for t in &n.targets {
             if !n.swapped.contains(t) {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, self.slots[i].def_id).await;
             }
         }
         let def_id = self.slots[i].def_id;
@@ -488,7 +539,27 @@ impl Engine {
         if !self.slots[i].next.as_ref().is_some_and(|n| n.parked()) {
             self.retry_lag(i).await;
         }
+        // A due seed keeps its behind flag until this round hands its keys over. Remember exactly
+        // those targets so the sequential path can retry just them immediately after the hand-off.
+        // Cost (guard R3), `src/engine/refresh.rs:535`: one pass over `B = behind.len()` flags and
+        // one `lag` lookup plus name clone per seeded target, so O(B + S) with S <= B, bounded by
+        // the view's behind/target list and run once per refresh. The filtered due claim borrows
+        // these names into one foldhash set once per pass; it does not rescan this list per lag entry.
+        let seeded: Vec<String> = self.slots[i]
+            .live
+            .as_ref()
+            .map(|l| {
+                l.behind
+                    .keys()
+                    .filter(|t| l.lag.contains_key(*t))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         let Some(mut st) = self.live_begin(i).await else {
+            if !seeded.is_empty() {
+                self.retry_lag_filtered(i, &seeded).await;
+            }
             return;
         };
         // The same hook, same op, same place as in the supervised flush's [`Self::prepare_round`]:
@@ -517,6 +588,9 @@ impl Engine {
             }
         }
         self.live_end(i, st, r).await;
+        if !seeded.is_empty() {
+            self.retry_lag_filtered(i, &seeded).await;
+        }
     }
 
     /// What [`Self::refresh_live`] does before the refresh: full-mode views (rebuilt instead) and
@@ -552,7 +626,7 @@ impl Engine {
         // owes a rebuild is not a whole-read round: the rebuild is served by the streamed build, whose
         // bytes the BUILD budget bounds, and `dirty.all` on such a round is paid by the rebuild.
         let owes_all = l.dirty.all && l.plan.branches.is_none() && !l.dirty.rebuild;
-        let dirty = l.dirty.take();
+        let mut dirty = l.dirty.take();
         // C-01 (#7), R1: this round IS the re-read a refused row image was answered with, so
         // the latch of every table it reads opens again: rows refused from here on are changes
         // this read did not see and earn their own decision (see [`ImageRefusals::release`]).
@@ -573,21 +647,32 @@ impl Engine {
         // it was never rebuilt again and its healthy targets froze 129 rows behind the oracle.
         let hard: Vec<String> = l.lag.keys().cloned().collect();
         let behind: Vec<String> = l.behind.keys().cloned().collect();
-        let mut excluded: Vec<String> = hard.clone();
-        excluded.extend(behind.iter().cloned());
-        let mut lagging = excluded.clone();
+        // A due seed keeps its behind flag until the hand-off, so it can occur in both maps. Feed
+        // it once, not once for each map, while preserving the hard-targets-first order. The
+        // borrowed foldhash set is built once, so neither this merge nor the target filters pay a
+        // nested `Vec::contains` scan (`src/engine/refresh.rs:642`).
+        let mut lagging = hard.clone();
+        let mut lagging_names: HashSet<&str, foldhash::fast::RandomState> =
+            hard.iter().map(String::as_str).collect();
+        for t in &behind {
+            if lagging_names.insert(t.as_str()) {
+                lagging.push(t.clone());
+            }
+        }
         let mut targets: Vec<String> = l
             .targets
             .iter()
-            .filter(|t| !lagging.contains(t))
+            .filter(|t| !lagging_names.contains(t.as_str()))
             .cloned()
             .collect();
         if targets.is_empty() && !behind.is_empty() {
-            lagging = hard;
+            // Keep `hard` alive for the first set's borrows; the fallback needs only its own names.
+            lagging = hard.clone();
+            lagging_names = lagging.iter().map(String::as_str).collect();
             targets = l
                 .targets
                 .iter()
-                .filter(|t| !lagging.contains(t))
+                .filter(|t| !lagging_names.contains(t.as_str()))
                 .cloned()
                 .collect();
         }
@@ -604,10 +689,10 @@ impl Engine {
         // position, and the buffer is cleared as a flush clears it. Cost (guard R3): one set feed
         // per excluded target per round that carries something — never per binlog event.
         if targets.is_empty() {
-            let carries = dirty.rebuild
-                || !dirty.units.is_empty()
-                || !dirty.partial.iter().all(UnitSet::is_empty)
-                || dirty.all;
+            // `pending_count` is the maintained whole/partial unit total for this buffer subtree;
+            // it replaces a walk of `partial` and includes UNION branches. Release cost is O(1),
+            // with the debug-only invariant recount bounded by pending keys.
+            let carries = dirty.rebuild || dirty.pending_count() > 0 || dirty.all;
             if carries {
                 let floor = l
                     .since
@@ -626,12 +711,14 @@ impl Engine {
                 } else {
                     // `dirty.all` here is a whole-view debt the engine cannot list per key either
                     // (a cascade gap window, an XA COMMIT the reader never saw, a change no trace
-                    // could follow): owed as `all`, caught up the same streamed way.
-                    RoundDebt::Units {
-                        units: &dirty.units,
-                        partial: &dirty.partial,
-                        all: dirty.all,
-                    }
+                    // could follow): owed as `all`, caught up the same streamed way. The unit sets
+                    // move into one shared Fed for all of the excluded targets.
+                    let all = dirty.all;
+                    shared_units_debt(
+                        std::mem::take(&mut dirty.units),
+                        std::mem::take(&mut dirty.partial),
+                        all,
+                    )
                 };
                 for t in &lagging {
                     l.behind.remove(t.as_str());
@@ -683,6 +770,8 @@ impl Engine {
             // `chaos_tgt_bandwidth_starvation` (witness: `owed=[] behind=[] buffered(all zero)
             // since=binlog.000003:3820537`, the reader 130 KB ahead).
             l.since = since_after_round(&l.dirty, l.since.take());
+            // The entries `owe_excluded_target` added above.
+            s.sync_down_due();
             return None;
         }
         if let Mode::Full(_) = plan.mode {
@@ -692,6 +781,9 @@ impl Engine {
             //
             // The floor needs no pin here (#507): every arm returns before `live_end`, so the
             // version keeps its `since` while its table misses the changes the rebuild answers.
+            // That `since` is the view's own floor (`/stats`); the engine's floor, the saved and
+            // reported position, leaves a maintained full-mode version's out: a start builds this
+            // table from a whole read instead of replaying it (`lag::engine_floor_skips`).
             // Only the swap of a whole build replaces that version, and the build's read shows
             // those changes; what came after the read travels in `n.dirty` with `n.since` and
             // becomes the new version's buffer and position. A partial build's swap keeps this
@@ -713,7 +805,7 @@ impl Engine {
                 let all: Vec<String> = l
                     .targets
                     .iter()
-                    .filter(|t| !lagging.contains(t))
+                    .filter(|t| !lagging_names.contains(t.as_str()))
                     .cloned()
                     .collect();
                 if all.is_empty() {
@@ -744,6 +836,7 @@ impl Engine {
                     l.behind.remove(t.as_str());
                     owe_excluded_target(l, t, &debt, &since, now);
                 }
+                self.slots[i].sync_down_due();
                 let mut reasons = RebuildReasons::one(RebuildReason::FullModeCadence);
                 reasons |= dirty.reasons_for_build();
                 self.start_next(i, plan, name, all, BuildKind::Replace, reasons)
@@ -885,6 +978,10 @@ impl Engine {
             .failed
             .iter()
             .filter_map(|(t, e)| {
+                // Cost (guard R3, see `unique_proven`): O(D*n + S*D + sum_k (k log k + k log 2U))
+                // per UNIQUE declaration, summed over the view's declarations (D, n, S, k, U as
+                // defined there). Runs: PER FLUSH, bounded: one call per collision failure among
+                // the flush's writes (at most one per target write of the flush); never per event.
                 self.declared_collision(i, t, e)
                     .map(|(p, _)| (t.clone(), p))
             })
@@ -943,6 +1040,8 @@ impl Engine {
                         posted: UnitSet::default(),
                         posted_partial: Vec::new(),
                         posted_all: false,
+                        posted_all_bounded: false,
+                        unknown: false,
                         fed: Default::default(),
                         branch_dirty: BTreeMap::new(),
                         branch_posted: BTreeMap::new(),
@@ -963,6 +1062,8 @@ impl Engine {
                 s.retry_at = Some(Instant::now() + connect_retry_delay(1));
             }
             s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
+            // The lag entries this arm added for the targets left out.
+            s.sync_down_due();
             return;
         }
         // Outside the replay window a target that did not answer is owed the keys it was asked for
@@ -1010,6 +1111,8 @@ impl Engine {
                 posted: UnitSet::default(),
                 posted_partial: Vec::new(),
                 posted_all: false,
+                posted_all_bounded: false,
+                unknown: false,
                 fed: Default::default(),
                 branch_dirty: BTreeMap::new(),
                 branch_posted: BTreeMap::new(),
@@ -1038,18 +1141,27 @@ impl Engine {
         // buffer beside it. Turning every such refresh into a lag entry sent a HEALTHY target out
         // of the flush path and into a claim-read-write-fold round trip per view per target per
         // flush, which is how the direct target of `chaos_tgt_blackhole_during_flush` spent the
-        // 90 s its oracle allows on mysql80. Cost (guard R3): one entry feed per excluded target
-        // per refresh that carried units — never per binlog event.
+        // 90 s its oracle allows on mysql80. Cost (guard R3), `src/engine/refresh.rs:1140`: one
+        // `units_carried` check visits at most `P = r.partial.len()` plan partial sets and stops at
+        // the first non-empty one, never the pending keys; the following pass is over the refresh's
+        // `lagging` target list (L), with one entry feed per excluded target that carries units.
+        // Thus the collection work is O(P + L), bounded by the plan's partial sets and the view's
+        // targets, never per binlog event.
         //
         // A target written from a read of its own is owed the keys the refresh looked up as well,
         // also when they named no unit on the targets that were asked (#811).
-        let carried = !r.units.is_empty() || !r.partial.iter().all(UnitSet::is_empty) || r.all;
+        let carried = units_carried(&r.units, &r.partial) || r.all;
         for t in lagging.clone() {
             let owes = carried || !r.looked_up.is_empty() && l.own_reads.contains_key(t.as_str());
-            if !owes || l.lag.contains_key(t.as_str()) {
-                continue; // nothing to owe, or the owed group the feed below extends is there
+            if !owes {
+                continue; // nothing to owe; the flag stays for the due pass
             }
+            // A due flag may already have a no-copy seed waiting for this hand-off. Clear the
+            // marker even when the entry exists, so the next due pass can claim the shared keys.
             l.behind.remove(t.as_str());
+            if l.lag.contains_key(t.as_str()) {
+                continue; // the feed below extends the owed group that is already there
+            }
             l.lag.insert(
                 t.clone(),
                 Lag {
@@ -1073,6 +1185,8 @@ impl Engine {
                     posted: UnitSet::default(),
                     posted_partial: Vec::new(),
                     posted_all: false,
+                    posted_all_bounded: false,
+                    unknown: false,
                     fed: Default::default(),
                     branch_dirty: BTreeMap::new(),
                     branch_posted: BTreeMap::new(),
@@ -1106,6 +1220,8 @@ impl Engine {
         s.stats.refreshed(&r.units, &r.partial, r.all, &r.work);
         let over = hand_kept_keys(l, &mut r, lagging, self.cfg.mem.lag_target_bytes);
         self.lag_shed_kept(i, name, over);
+        // The lag entries this refresh added for the targets it left out (above).
+        self.slots[i].sync_down_due();
     }
 
     /// What [`Self::refresh_live`] does with the result `r` of the refresh `st`.
@@ -1226,11 +1342,20 @@ impl Engine {
                     l.dirty.merge_branch_buffers(&mut dirty);
                 }
                 self.note_refresh(i, &name, r, &lagging, floor, &targets);
+                // Asked only by a round that carries a rebuild: O(targets of the view), see
+                // `Slot::has_unknown_lag`.
+                let unknown_lag = dirty.rebuild && self.slots[i].has_unknown_lag();
                 let s = &mut self.slots[i];
                 let Some(l) = s.live.as_mut() else {
                     return;
                 };
-                if dirty.rebuild {
+                if dirty.rebuild && unknown_lag {
+                    // An unknown incremental lag debt is not a licence for a routine replacement.
+                    // Keep the live buffer and its floor, and wait for the explicit operator or
+                    // definition/schema path instead of handing the rebuild to this build.
+                    l.dirty.inherit_rebuild(&dirty);
+                    s.retry_at = Some(Instant::now() + connect_retry_delay(1));
+                } else if dirty.rebuild {
                     let rebuild_reasons = dirty.reasons_for_build();
                     let live_since = l.since.clone();
                     if s.next.is_some() {
@@ -1245,10 +1370,14 @@ impl Engine {
                         // targets stayed two rows stale past the oracle's 90 s
                         // (`wc_child_only` on mysql80). What the targets left out are owed for it
                         // is recorded below, before the build starts (#391).
+                        // One borrowed foldhash set makes this target filter O(targets + lagging)
+                        // expected work instead of a nested `Vec::contains` scan.
+                        let lagging_names: HashSet<&str, foldhash::fast::RandomState> =
+                            lagging.iter().map(String::as_str).collect();
                         let all: Vec<String> = l
                             .targets
                             .iter()
-                            .filter(|t| !lagging.contains(t))
+                            .filter(|t| !lagging_names.contains(t.as_str()))
                             .cloned()
                             .collect();
                         if all.is_empty() {
@@ -1290,6 +1419,7 @@ impl Engine {
                                     now,
                                 );
                             }
+                            self.slots[i].sync_down_due();
                             // The routine build holds nothing ([`building_floor`]) and `since`
                             // is cleared below, so the slot is pinned here until that build swaps
                             // in (it starts at the boundary, past the change, so its swap releases
@@ -1539,6 +1669,7 @@ impl Engine {
                 units: UnitSet::default(),
                 partial: Vec::new(),
                 all: true,
+                all_bounded: true,
                 failed,
                 work,
                 ..Default::default()
@@ -1825,6 +1956,7 @@ impl Engine {
             // it: the units the buffer kept (the changes that arrived while the cursors ran) are
             // refreshed here, in the same round, so nothing of the view waits for a later wake-up.
             all: swept,
+            all_bounded: swept,
             failed,
             failed_batches,
             work,
@@ -2367,6 +2499,7 @@ pub(super) fn finish_refresh(
             return Err(out.failed.remove(at).1);
         }
     }
+    let swept = out.swept;
     failed.extend(out.failed);
     let mut failed_batches = out.failed_batches;
     if let Some(batch) = out.first_batch {
@@ -2386,6 +2519,7 @@ pub(super) fn finish_refresh(
             units: UnitSet::default(),
             partial: Vec::new(),
             all: true,
+            all_bounded: true,
             failed,
             work,
             ..Default::default()
@@ -2401,6 +2535,7 @@ pub(super) fn finish_refresh(
             units: UnitSet::default(),
             partial: Vec::new(),
             all: true,
+            all_bounded: swept,
             failed,
             work,
             ..Default::default()
@@ -2417,6 +2552,7 @@ pub(super) fn finish_refresh(
         units: p.units.unwrap_or_default(),
         partial: p.partial,
         all: false,
+        all_bounded: false,
         failed,
         failed_batches,
         work,
@@ -2451,4 +2587,36 @@ fn take_looked_up(
     };
     looked_up.rebalance();
     looked_up
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A halt removes the deferred request as well as the queue entry that could run it later.
+    #[test]
+    fn panic_halt_clears_pending_replan_and_due_entry() {
+        let mut slot = crate::engine::slots::tests::slot(None, None);
+        slot.pending_replan = Some(PendingReplan {
+            freeze: false,
+            reasons: RebuildReasons::one(RebuildReason::InFlightReplan),
+            due: Instant::now(),
+            since: None,
+        });
+        let mut queue = ReplanQueue::default();
+        queue.schedule(
+            slot.def_id,
+            Instant::now(),
+            false,
+            RebuildReason::InFlightReplan,
+        );
+        assert!(slot.pending_replan.is_some());
+        assert!(queue.contains_key(&slot.def_id));
+
+        halt_replan_state(&mut slot, &mut queue);
+
+        assert!(slot.pending_replan.is_none());
+        assert!(!queue.contains_key(&slot.def_id));
+        assert!(queue.due(Instant::now()).is_empty());
+    }
 }

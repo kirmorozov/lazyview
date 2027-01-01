@@ -158,6 +158,8 @@ PGSRC_LEGS_PINNED=(
   engine-stream
   export-snapshot
   failover-engine-branch-stop
+  failover-engine-follow
+  failover-engine-restart
   failover-promote
   failover-resume-gate
   failover-standby-admit

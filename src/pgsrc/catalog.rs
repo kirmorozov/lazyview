@@ -5,7 +5,7 @@
 //! and is not edited here. The text-to-type mapping is the inverse of the target's map: every
 //! pair [`catalog_types`] produces is a pair [`crate::target::postgres::pg_type`] renders back
 //! to the PostgreSQL type it came from, and the `data_type` choices are the ones
-//! [`crate::target::postgres::cell_value`] knows how to parse (`time` for TIME, `varbinary`
+//! [`crate::target::postgres::CellRead`] knows how to parse (`time` for TIME, `varbinary`
 //! for bytea). There is no second type map (source plan §0.2); the tests assert both.
 //!
 //! `TableInfo` is never partial: a key or foreign key naming a column the table does not have
@@ -317,9 +317,9 @@ fn pg_caps() -> SourceCaps {
 /// `format_type` answers, the (data_type, column_type) pair that map renders back to it. This
 /// is the whole mapping — the target's map read backwards, never a new one (source plan §0.2).
 /// The folds are the map's own: `boolean` answers `smallint` (its `tinyint(1)` alias row),
-/// TIME answers `text` (D1) while the `time` data_type stays `cell_value`'s signal to parse a
+/// TIME answers `text` (D1) while the `time` data_type stays `CellRead`'s signal to parse a
 /// time, and the types the map only ever makes as `text` — char, varchar, uuid, interval,
-/// PostgreSQL's own `bit`, arrays, anything unknown — land there too, where `cell_value` keeps
+/// PostgreSQL's own `bit`, arrays, anything unknown — land there too, where `CellRead` keeps
 /// their text visible instead of guessing a shape.
 pub(crate) fn catalog_types(pg: &str) -> (String, String) {
     let t = pg.trim().to_ascii_lowercase();

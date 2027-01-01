@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use futures_util::TryStreamExt;
 use mysql_async::Value;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Statement};
@@ -144,20 +145,32 @@ pub(crate) fn decode_row(
     cols: &[Column],
     what: &str,
 ) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(cols.len());
+    decode_into(row, cols, what, &mut out)?;
+    Ok(out)
+}
+
+/// [`decode_row`] appending to `out`, a vector the caller may recycle (the build read's chunks):
+/// no allocation of ours beyond the values themselves.
+pub(crate) fn decode_into(
+    row: &tokio_postgres::Row,
+    cols: &[Column],
+    what: &str,
+    out: &mut Vec<Value>,
+) -> Result<()> {
     anyhow::ensure!(
         row.len() == cols.len(),
         "{what} answered {} columns where its statement describes {}",
         row.len(),
         cols.len()
     );
-    let mut out = Vec::with_capacity(cols.len());
     for (i, col) in cols.iter().enumerate() {
         let cell: Option<&str> = row
             .try_get(i)
             .with_context(|| format!("{what}: column {} (`{}`) as text", i + 1, col.name))?;
         out.push(Datum::from_pg_text(cell, col).into_value());
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The `format_type` names of `(oid, typmod)` pairs, in order: one statement for all of them.
@@ -293,16 +306,38 @@ pub(crate) async fn query(
     sql: &str,
     params: &[Value],
 ) -> Result<Vec<Vec<Value>>> {
+    let mut rows = Vec::new();
+    query_each(client, cache, sql, params, |row| rows.push(row)).await?;
+    Ok(rows)
+}
+
+/// [`query`] with each decoded row handed to `on_row` as it arrives instead of collected: the
+/// streamed hop read ([`crate::mv::exec_source_rows`] is the MySQL family's), which keeps only its
+/// bounded link chunk and what the hop-answer cache admits. Per row: the driver's `Row` and its
+/// decoded values, both handed on or dropped before the next row is read.
+pub(crate) async fn query_each(
+    client: &Client,
+    cache: &mut Statements,
+    sql: &str,
+    params: &[Value],
+    mut on_row: impl FnMut(Vec<Value>),
+) -> Result<()> {
     let p = cache.prepared(client, sql).await?;
     let r = async {
         let bound = bind(&p, params, sql)?;
-        let rows = client
-            .query(&p.read, &refs(&bound))
+        let stream = client
+            .query_raw(&p.read, refs(&bound))
             .await
             .with_context(|| format!("a source read: {sql}"))?;
-        rows.iter()
-            .map(|r| decode_row(r, &p.cols, "a source read"))
-            .collect::<Result<Vec<_>>>()
+        let mut stream = std::pin::pin!(stream);
+        while let Some(row) = stream
+            .try_next()
+            .await
+            .with_context(|| format!("a source read: {sql}"))?
+        {
+            on_row(decode_row(&row, &p.cols, "a source read")?);
+        }
+        Ok(())
     }
     .await;
     if r.is_err() {
@@ -314,7 +349,11 @@ pub(crate) async fn query(
 /// [`crate::mv::read_source`] on a PostgreSQL source session: the plan's own template and key filter
 /// ([`crate::mv::read_source_pg`]) through this session's prepared reads. Its cells are already the
 /// values a built row holds, so no normalization follows. The engine's source role and the
-/// supervisor's pooled chunk reads both read here.
+/// supervisor's pooled chunk reads both read here. Cost: [`query`]'s, O(rows of `chunk`); with no
+/// chunk it is the MySQL family's whole-read floor and behind the same gates (a `Mode::Global` plan,
+/// or a `SweepRound::Whole` read admitted by `sweep::admit_whole_read`; a unit-based view's whole
+/// refresh is swept in chunks by [`UnitCursor`] instead), O(view rows) until the shared follow-up
+/// for both families (the mem-window plan of the remaining whole-read shapes) lands.
 pub(crate) async fn source_rows(
     c: &mut PgConn,
     plan: &crate::analyze::ViewPlan,

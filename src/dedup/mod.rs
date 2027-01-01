@@ -982,7 +982,10 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
                 if let Some(f) = copy.facts {
                     tg.buffer.retry_facts(f);
                 }
-                tg.buffer.done(copy.ids, copy.items);
+                // Cost (guard R3): stale whole-chunk return moves each item once with no clone;
+                // the empty-pending path has zero comparisons, otherwise checked insertion is
+                // expected O(1) hash work per item with only probe or duplicate comparisons.
+                tg.buffer.done_retry_all(copy.ids, copy.items);
                 if !tg.buffer.in_flight() && tg.buffer.pending_len() > 0 {
                     // retried work: a new generation at once, so the lane is due again.
                     tg.buffer.begin();
@@ -1027,7 +1030,10 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
             }
             let n_ids = running_ids.iter().map(|(_, s)| s.len() as u64).sum::<u64>();
             let n_items = running_items.len() as u64;
-            tg.buffer.done(running_ids, running_items);
+            // Cost (guard R3): the hop pass visits each item once and the buffer moves it once with
+            // no clone or nested scan; empty pending items give zero comparisons, otherwise checked
+            // insertion is expected O(1) hash work per item with only probe or duplicate comparisons.
+            tg.buffer.done_retry_all(running_ids, running_items);
             if !tg.buffer.in_flight() && tg.buffer.pending_len() > 0 {
                 // Retried work starts a new generation at once, as on the partial-retry path.
                 tg.buffer.begin();
@@ -1121,6 +1127,15 @@ impl<P: Ord + Clone + Debug, U: Hash + Eq + Clone + Debug, J> Core<P, U, J> {
         n
     }
 
+    /// Whether any core target still holds work. Cost (guard R3): called at most once per flush
+    /// `has_reads` evaluation and skipped when the due re-plan snapshot is nonempty. With T target
+    /// vector entries, Q the total pending/flight key-space sets visited, and W the per-IntSet
+    /// `len`/`is_empty` bound (at least one; default backend O(1), while roaring walks its high-key
+    /// partition map), this is O((T + Q)*W), reducing to O(T + Q) on the default backend, not a
+    /// walk of every id or item: `pending_len`/`flight_len` scan those space vectors, while
+    /// HashSet/Vec lengths and running ids/items are checked only for emptiness. `any` stops at the
+    /// first nonempty target. It allocates nothing and issues no SQL.
+    /// pre-existing on main, unchanged by #1070.
     pub fn pending_any(&self) -> bool {
         self.targets.iter().flatten().any(|tg| {
             tg.buffer.pending_len() + tg.buffer.flight_len() > 0
@@ -1202,21 +1217,22 @@ mod tests {
         static ITEM_COMPARISONS: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// An item that makes an accidental clone or `Vec::contains` walk visible to a test.
+    /// An item that makes an accidental clone or `Vec::contains` walk visible to a test. The second
+    /// field selects a constant hash for the deterministic collision case.
     #[derive(Debug)]
-    struct CountedItem(usize);
+    struct CountedItem(usize, bool);
 
     impl Clone for CountedItem {
         fn clone(&self) -> Self {
             ITEM_CLONES.with(|n| n.set(n.get() + 1));
-            Self(self.0)
+            Self(self.0, self.1)
         }
     }
 
     impl PartialEq for CountedItem {
         fn eq(&self, other: &Self) -> bool {
             ITEM_COMPARISONS.with(|n| n.set(n.get() + 1));
-            self.0 == other.0
+            self.0 == other.0 && self.1 == other.1
         }
     }
 
@@ -1224,7 +1240,11 @@ mod tests {
 
     impl std::hash::Hash for CountedItem {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            std::hash::Hash::hash(&self.0, state);
+            if self.1 {
+                state.write_u8(0);
+            } else {
+                std::hash::Hash::hash(&self.0, state);
+            }
         }
     }
 
@@ -1886,10 +1906,10 @@ mod tests {
     }
 
     /// A whole-chunk retry moves the running item vector. Counted on the completion call itself at
-    /// 1k and 10k items: zero clones (the old `copy.items.clone()` made n), and equality checks
-    /// bounded by n. The only comparisons left are the pending item set's hash probes on a tag
-    /// collision as each moved item goes back in (expected O(1) per item, seed-dependent, so a bound
-    /// and not an exact count); a `Vec::contains` walk over the chunk would make about n²/2.
+    /// 1k and 10k items: zero clones (the old `copy.items.clone()` made n), and zero equality checks
+    /// when no new pending items arrived: the buffer keeps the known-unique vector instead of
+    /// reinserting it into a hash set. If new pending items exist, checked insertion is still required;
+    /// a `Vec::contains` walk over the chunk would make about n²/2.
     #[test]
     fn retry_all_moves_items_without_clone_or_nested_scan() {
         for n in [1_000usize, 10_000] {
@@ -1899,7 +1919,7 @@ mod tests {
             let t = core.add_target(s).unwrap();
             for i in 0..n {
                 core.stage_key(t, SpaceId::FULL, Key::Int(i as u64), Op::Update);
-                core.stage_item(t, CountedItem(i));
+                core.stage_item(t, CountedItem(i, false));
             }
             let now = Instant::now();
             core.commit(1, true, now);
@@ -1933,6 +1953,49 @@ mod tests {
                 "the retry counters describe the moved chunk"
             );
         }
+    }
+
+    /// A fixed colliding hash and an explicitly reversed running vector make the old retry path do
+    /// every pairwise comparison, without depending on foldhash's random seed.
+    #[test]
+    fn retry_all_moves_colliding_items_without_probe_comparisons() {
+        let n = 64usize;
+        let mut core = Core::<u64, CountedItem, NoJob>::new(0, CoreConfig::direct(8 << 20));
+        let mut s = spec(vec![testkit::plan(VIEW_SIMPLE)]);
+        s.schedule = Schedule::immediate(n, n);
+        let t = core.add_target(s).unwrap();
+        for i in 0..n {
+            core.stage_key(t, SpaceId::FULL, Key::Int(i as u64), Op::Update);
+            core.stage_item(t, CountedItem(i, true));
+        }
+        let now = Instant::now();
+        core.commit(1, true, now);
+        let jobs = core.due(now);
+        assert_eq!(jobs.len(), 1);
+        let job = jobs.into_iter().next().unwrap();
+        assert!(matches!(&job.kind, JobKind::Flush(c) if c.items.len() == n));
+        // Feed the completion in the reverse order explicitly; the constant hash makes every
+        // pair collide, so this does not depend on foldhash's random seed.
+        core.targets[t.slot as usize]
+            .as_mut()
+            .unwrap()
+            .running
+            .as_mut()
+            .unwrap()
+            .items
+            .reverse();
+        reset_counted_item_work();
+        assert_eq!(
+            core.complete(job.id, JobResult::failed(None)),
+            Completed::Done
+        );
+        let (clones, comparisons) = counted_item_work();
+        assert_eq!(clones, 0);
+        assert_eq!(
+            comparisons, 0,
+            "retry_all compared items {comparisons} times at {n} colliding items"
+        );
+        assert_eq!(core.pending(t), 2 * n, "ids and items are owed again");
     }
 
     /// The whole-chunk retry's hop pass, at 1k and 10k hop items: one visit per moved item forgets

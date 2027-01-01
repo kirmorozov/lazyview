@@ -243,7 +243,7 @@ writes until the server no longer lists it. See [design: refresh supervisor](des
 | `LAZYVIEW_MAX_TARGET_CONCURRENCY` | `2` writes | writes at once per target, the source included (write pool size per target) |
 | `LAZYVIEW_TARGET_<NAME>_MAX_CONCURRENCY` | `1` write (registry default); effective fallback is `LAZYVIEW_MAX_TARGET_CONCURRENCY` (`2` writes by default) | the same for one target (`SOURCE` for the source) |
 | `LAZYVIEW_MAX_INFLIGHT_ROWS` | `200000` rows | rows read but not yet written to every target; no further chunk is read while more are in flight |
-| `LAZYVIEW_CPU_WORKERS` | dynamic: cpu-workers = `min(4, max(1, cores/4))` workers | large diffs (4096 rows or 64k values) running off the async threads at once |
+| `LAZYVIEW_CPU_WORKERS` | dynamic: cpu-workers = `min(4, max(1, visible_cores × max(1, configured_named_target_count)))` workers (src/config.rs:626-640; zero named targets counts as one) | large diffs (4096 rows or 64k values) running off the async threads at once |
 | `LAZYVIEW_MEMORY_BUDGET_BYTES` | dynamic: cgroup-or-fallback — the container's cgroup limit, else 1152 MiB or 3/8 of the host's RAM, whichever is less | the **total memory budget** every engine byte budget is derived from once at startup. A byte count (`96Mi`, `1G` too). Unset, the cgroup v2 limit (`memory.max`), else the v1 limit, else the historical constants **capped by the host's own memory** (`MemTotal × 3/8`, so a 1 GiB host budgets 384 MiB and a host of 3 GiB and above gets the full 1152 MiB). The value is **never capped when you set it**: a setting larger than the host's `MemTotal` is kept as set and costs one `WARN` at startup naming both numbers, because the operator knows the box. The startup log names the total, where it came from and the budgets it gave. What each budget is, what it bounds and how the total is split: [performance](performance.md#memory-what-is-bounded-and-by-what) |
 | `LAZYVIEW_LAG_HOLD_MAX_MS` | `3600000` ms | how long the keys kept for ONE target that is behind are held before the bound sheds them and reports that target (`lazyview_lag_keys_dropped`; what that target is owed from then on is the whole view, which the streamed catch-up build fills — an operator's `UPDATE _lazyview SET rebuild = rebuild + 1` belongs to the next step, the target even that build never brought back is released and says so in its state row, see [metrics](operations.md#metrics)). The time counts from the moment the target fell behind, or from the last write or build that reached it. Once it has passed, one more attempt is made, and only if that fails too is the target given up. The saved position waits for a behind target's kept keys, so keep this below the source's binlog retention |
 | `LAZYVIEW_LAG_OVER_BUDGET` | `pause` | what the lag bound does when a behind target passes its share of the lag budget: `pause` keeps the keys to that share and the `LAZYVIEW_LAG_HOLD_MAX_MS` deadline, then sheds and reports as above. `drop_refresh` sheds the keys at once and answers the target with a bounded whole-view catch-up refresh; both values are accepted. Neither arm holds the shared binlog reader for one lagging target |
@@ -288,11 +288,14 @@ The endpoints are described in [operations](operations.md#health-endpoints).
   and its body does not repeat the token. Set it when `/metrics` is reachable from outside the host:
   the metrics name your views, tables and error counts.
 
+**Upgrading from 0.1.0 to 0.2.0:** the endpoint moves from `0.0.0.0:8080` to loopback, so a
+container scraped from outside must set `LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` to keep serving the
+endpoints (`deploy/k8s/base/config.env` and the Helm chart's `config` already do; the image itself
+sets nothing, so a bare `docker run` needs the line); per-release changes:
+[upgrading](upgrading.md), endpoints: [operations](operations.md#health-endpoints).
+
 Before 0.2.0 the default was `0.0.0.0:8080` — v0.1.0 itself bound that address. An endpoint that
 describes the workload should not be published by default, so from 0.2.0 it binds loopback.
-Anything that scraped it from outside the container or the pod must set
-`LAZYVIEW_HEALTH_ADDR=0.0.0.0:8080` (the Helm chart already does, through
-`config.LAZYVIEW_HEALTH_ADDR`, and so does `deploy/k8s/base/config.env`).
 
 ## OpenTelemetry
 

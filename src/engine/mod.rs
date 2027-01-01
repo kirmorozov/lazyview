@@ -213,7 +213,10 @@ struct Version {
     /// Source schema changed under it: kept readable but no longer maintained.
     frozen: bool,
     /// Replay position of the oldest change not yet in this table (buffered in `dirty`, or a
-    /// rebuild pending or in flight). The saved and the reported position never pass it.
+    /// rebuild pending or in flight). The saved and the reported position never pass it, unless
+    /// the version is a maintained full-mode one: a start builds that table from a whole read
+    /// instead of replaying the changes it deferred, and only its view's own floor (`/stats`'
+    /// `since`) waits for them ([`lag::engine_floor_skips`]).
     since: Option<Position>,
     /// Targets whose writes failed: units still to apply there, retried with backoff while the
     /// other targets are maintained as usual.
@@ -241,6 +244,13 @@ struct Version {
     /// head and the build's start ([`table_from_build`]); a version this run resumed holds every
     /// change before the run's resume position, so it is that position.
     table_from: Position,
+    /// #1089: a version this run resumed whose table already holds every change logged before
+    /// this position, which is past the run's resume position (`_lazyview_state.resume_at`, see
+    /// [`crate::meta::set_resume_at`]). Until the stream has read up to it, what the stream
+    /// replays is history the table holds: the version gets no route and no DDL re-plan, so a
+    /// source DDL it adopted in place before the crash is not replayed into its plan, which was
+    /// read from the catalog after that DDL. `None` for every other version.
+    resume_at: Option<Position>,
 }
 
 /// [`Version::table_from`] of a version this run built: its build started at `started` and read
@@ -344,6 +354,13 @@ struct Lag {
     posted: UnitSet,
     posted_partial: Vec<UnitSet>,
     posted_all: bool,
+    /// Every whole-view ask posted since the last claim was bounded (a cursor sweep or the
+    /// one-row global read). An unbounded incremental ask is left for the explicit operator path.
+    posted_all_bounded: bool,
+    /// An incremental whole-view ask that cannot be enumerated or bounded. The entry and its
+    /// floor stay here until a real definition/read-changing schema change or an operator rebuild
+    /// consumes it.
+    unknown: bool,
     /// The refreshes this entry was handed by reference since its sets were last read
     /// ([`lag::hand_kept_keys`], #910): they count for `posted*` and, each where its flag says so, for
     /// `units`/`partial`, and [`Lag::settle`] copies them in before any of those is read.
@@ -360,20 +377,17 @@ struct Lag {
 /// [`owe_excluded_target`]. The two shapes are the two reasons a round skips a target: it is
 /// re-deriving the view (so nothing is knowable per key), or it applied the units it carried while
 /// this target stood aside.
-enum RoundDebt<'a> {
+enum RoundDebt {
     /// A whole-view round: a rebuild, or a change no key list can name. `posted` marks the debt as
     /// #214-posted as well, the way `note_refresh` does when the round's changes postdate a
     /// claimed retry's read; the rebuild that excludes a maintained target is not that case, and
     /// says so with `false`.
     WholeView { posted: bool },
-    /// The units the round carried for the targets it wrote, owed to the one it did not; `all` is a
-    /// whole-view debt the engine cannot list per key either (a cascade gap window, an XA COMMIT the
-    /// reader never saw, a change no trace could follow).
-    Units {
-        units: &'a UnitSet,
-        partial: &'a [UnitSet],
-        all: bool,
-    },
+    /// The units the round carried for the targets it wrote, owed to the one it did not. The sets
+    /// live in one shared [`lag::Fed`], so every excluded target takes a reference rather than a
+    /// copy of the round's buffer; `all` is a whole-view debt the engine cannot list per key either
+    /// (a cascade gap window, an XA COMMIT the reader never saw, a change no trace could follow).
+    Units { fed: Arc<lag::Fed>, all: bool },
 }
 
 /// Where a behind target's held bytes are, as reported by [`lag_holders_of`].
@@ -422,7 +436,9 @@ enum FloorPin<'a> {
     /// yet). Held until a build started after it is swapped in.
     Stale { def_id: u64 },
     /// What the live version still owes its table: the replay position of its oldest buffered
-    /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]).
+    /// change. A frozen version counts as a maintained one (see [`pending_floor_of`]). A maintained
+    /// full-mode version's is in its view's own floor and not in the engine's: a start builds that
+    /// table from a whole read instead of resuming it ([`lag::engine_floor_skips`]).
     LiveSince { def_id: u64 },
     /// The dedup core's oldest buffered id of the definition.
     Dedup { def_id: u64 },
@@ -447,6 +463,9 @@ enum FloorPin<'a> {
 struct Down {
     failures: u32,
     retry_at: Instant,
+    /// The target had a live table or a Lag entry when it went down. An incremental target like
+    /// this must recover through its kept changes, never through a whole-view Rejoin.
+    maintained: bool,
 }
 
 struct Next {
@@ -464,6 +483,13 @@ struct Next {
     /// attempt is dropped rather than pausing the binlog reader that every other view reads
     /// through ([`Engine::build_budget_action`], lv-super ruling 2026-11-27).
     catch_up: bool,
+    /// The typed reasons that started this build. Definition/operator reasons, and a source-schema
+    /// reason whose old and new plans fail `same_reads`, distinguish an explicit replacement from
+    /// a routine unknown-rows replacement.
+    build_reasons: RebuildReasons,
+    /// Stable internal label for the build-kind witness in engine logs (`replace`, `rejoin`, or
+    /// `lag-catch-up`). It is deliberately not a public `/stats` field.
+    build_kind: &'static str,
     hash: String,
     /// The declarations the build was started with ([`Slot::decl_hash`]): a build that was under
     /// way while the user appended a declaration created its shadow table without it, so the swap
@@ -612,6 +638,22 @@ struct Catch {
     since: Option<Position>,
 }
 
+/// A re-plan requested while another version is being built. This is a request to
+/// reconsider and, when the reads are unchanged, adopt a plan after that build; it is
+/// deliberately not a `ViewDirty::rebuild` debt.
+#[derive(Debug, Clone)]
+struct PendingReplan {
+    /// The queued action: `freeze` stops maintaining the live version while it is re-planned.
+    freeze: bool,
+    /// All reasons accumulated for this request, including `InFlightReplan`.
+    reasons: RebuildReasons,
+    /// The queued request's deadline. A deferred request is already due, so its follow-up is
+    /// immediate once the build in flight finishes.
+    due: Instant,
+    /// The oldest position held back by the request, if one was already known.
+    since: Option<Position>,
+}
+
 struct Slot {
     def_id: u64,
     name: String,
@@ -658,6 +700,16 @@ struct Slot {
     /// [`Engine::take_answers`] acts on it. An asked target is not asked again and schedules
     /// nothing: the answer itself wakes the loop.
     asked: BTreeMap<String, Option<Result<()>>>,
+    /// The earliest `retry_at` of the [`Self::down`] entries [`Engine::retry_down`] may act on
+    /// ([`Slot::down_retryable`]), or `None` when there are none: the down arm of
+    /// [`Engine::flush_deadline`], which runs at every item boundary of the binlog stream, reads
+    /// this field instead of walking `down`. A MAINTAINED value: every change of what it is made
+    /// of — a `down` entry inserted, removed or given a new `retry_at`, a target asked or answered
+    /// ([`Self::asked`]), a lag entry of the live version inserted or removed, the live version or
+    /// the definition's `targets` replaced — is followed by [`Slot::sync_down_due`] before the
+    /// engine gives the read loop back, and `flush_deadline` checks it against the walk in debug
+    /// builds.
+    down_due: Option<Instant>,
     /// Latest plan of the current definition (its mode stays visible in state `error`).
     last_plan: Option<Arc<ViewPlan>>,
     /// As [`Version::catalog_head`], for `last_plan`.
@@ -686,8 +738,9 @@ struct Slot {
     /// (a test, a canary, a restart in place) and each of them owes the line to its own operator
     /// again; per view, because the frequency is the counters' job and this line is the fact.
     loud_global_read: bool,
-    /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
-    replan_after: bool,
+    /// A non-freezing re-plan deferred while `next` is running. The request keeps its action,
+    /// reasons, due time and floor until the build finishes and the plan can be reconsidered.
+    pending_replan: Option<PendingReplan>,
     /// A rebuild was asked for when the binlog was here: cleared once a build started at or
     /// after this position is live.
     rebuild_asked: Option<Position>,
@@ -835,6 +888,9 @@ struct RouteT {
     slot: usize,
     next: bool,
     kind: RouteKind,
+    /// The table is one a kept hop answer of this version depends on
+    /// ([`crate::lookback::hop_chain_tables`]): its row events make those answers stale.
+    hops: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1381,6 +1437,10 @@ struct Buffered {
     err: Option<anyhow::Error>,
 }
 
+/// The `/stats` reason (`last_build`) of [`BuildKind::Start`].
+const START_WHOLE_READ: &str =
+    "start: kept in full mode, built from a whole read (its deferred changes are not in the saved position)";
+
 /// Why a build runs: what it does to the unchanged live version, and how it is counted. The reason
 /// strings it produces are the engine's vocabulary of a whole-view rebuild —
 /// `tests/common/soakcheck.rs` (`UNOWNED_REASONS`) and `tests/soak_widen.rs` read them, so the two
@@ -1389,6 +1449,14 @@ enum BuildKind {
     /// Replaces the live version: a new definition, target list or source schema, a rebuild
     /// request, a Full-mode cadence refresh, or an unknown-units heal of an incremental view.
     Replace,
+    /// A start's whole read of a view whose table is not resumed because of its FULL mode: the
+    /// plan is in full mode, or the last run kept the table in full mode (`_lazyview_state.mode`)
+    /// whatever its plan is now. A first build otherwise (counted as `Replace`'s first build is),
+    /// with its own reason ([`START_WHOLE_READ`]). Why no resume can serve such a table: the changes
+    /// it deferred to its refresh slot are not in the saved position — the engine's floor leaves a
+    /// maintained full-mode version's own buffer out ([`lag::engine_floor_skips`]) — so no replay
+    /// from that position brings them in, and a resumed table would miss them for good.
+    Start,
     /// Builds `targets` onto the unchanged live version: targets the view was never built on
     /// (startup resume, a target that was down and answered again — `Engine::retry_down`). Counted
     /// as a whole rebuild, which is what the soak suite's budget expects for "a target that came
@@ -1561,14 +1629,21 @@ impl ReplanQueue {
         );
     }
 
-    /// Removes one queued re-plan and its ordered-index key. Cost: one hash-map remove and one
-    /// O(log R) ordered-index remove, once per due re-plan handled by a flush. If the removed
-    /// deadline was the cached minimum, one leftmost-edge read restores it; that is removal work,
-    /// never the per-item check.
+    /// Removes one queued re-plan and its ordered-index key. Cost (guard R3): one expected-O(1)
+    /// hash-map remove and one O(log R) ordered-index remove by its exact `(deadline, id)` key,
+    /// once per due re-plan handled by a flush (R scheduled entries). If the removed deadline was
+    /// the cached minimum, one leftmost-edge read (`keys().next()`, an O(log R) descent that yields
+    /// one key) restores it; no other entry is visited. Nothing is allocated (both removes only
+    /// free) and no SQL is issued. The test-only counter records the removed entry and the
+    /// leftmost read, pinned by `replan_due_and_remove_work_follows_due_entries_at_two_sizes`.
     fn remove(&mut self, id: &u64) -> Option<(Instant, bool, RebuildReasons)> {
         let entry = self.entries.remove(id)?;
+        #[cfg(test)]
+        crate::metrics::work::replan_queue_visit();
         self.deadlines.remove(&(entry.0, *id));
         if self.earliest_deadline == Some(entry.0) {
+            #[cfg(test)]
+            crate::metrics::work::replan_queue_visit();
             self.earliest_deadline = self.deadlines.keys().next().map(|(deadline, _)| *deadline);
         }
         Some(entry)
@@ -1583,14 +1658,21 @@ impl ReplanQueue {
         self.earliest_deadline
     }
 
-    /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush,
-    /// the ordered range visits D due entries and does one hash-map lookup per due entry; future
-    /// entries are not visited. The returned Vec holds D entries and may grow amortized; the flush
-    /// sorts that snapshot by definition id, as before. No SQL query is issued here.
+    /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush.
+    /// `range(..=(now, u64::MAX))` seeks the ordered index once (O(log R), R scheduled entries) and
+    /// yields exactly the keys whose deadline is at most `now`: a key `(deadline, id)` is at most
+    /// `(now, u64::MAX)` only when `deadline <= now`, so a future entry is never yielded. Each of
+    /// the D yielded keys costs one expected-O(1) hash-map lookup and a copy of fixed-size fields.
+    /// The Vec is empty without allocating when D = 0 and otherwise grows amortized to D entries;
+    /// the flush sorts that snapshot by definition id, as before. No SQL query is issued here. The
+    /// test-only counter records each yielded key, pinned by
+    /// `replan_due_and_remove_work_follows_due_entries_at_two_sizes`.
     fn due(&self, now: Instant) -> Vec<(u64, bool, RebuildReasons)> {
         self.deadlines
             .range(..=(now, u64::MAX))
             .filter_map(|((_, id), _)| {
+                #[cfg(test)]
+                crate::metrics::work::replan_queue_visit();
                 self.entries
                     .get(id)
                     .map(|(_, freeze, reasons)| (*id, *freeze, *reasons))
@@ -1688,6 +1770,19 @@ struct Engine {
     /// rows between that DDL and the next one were decoded with a layout that may be a later
     /// one's. Empty (and free per event) outside such a window; see [`Engine::swap_in_place`].
     readahead: HashMap<TableRef, bool>,
+    /// #1089: the `_lazyview_state.resume_at` records of this server read at the start, by
+    /// `(view, target)`: where each one's table holds every change before
+    /// ([`Engine::try_resume`] takes the ones past the resume position).
+    resume_points: HashMap<(String, String), Position>,
+    /// #1089: the lowest [`Version::resume_at`] still waiting, `None` once every resumed version is
+    /// routed (outside a restart's replay of such records, always): the one compare
+    /// [`Engine::after_boundary`] makes per boundary. Always the lowest one still set
+    /// ([`routes::waiting_min`]): [`Engine::unmute_due`] moves it after each walk, and
+    /// [`Engine::reset_resume_wait`] when a waiting version leaves the slots.
+    resume_wait: Option<Position>,
+    /// #1089: definitions whose state rows hold a `resume_at` record (read at the start or
+    /// written by this run): the next build of one clears it ([`Engine::clear_resume_at`]).
+    resume_recorded: HashSet<u64>,
     /// C-01 (#7), R1: the refused-row-image decisions made so far, one entry per table whose
     /// images sit outside every layout this server logs — the engine's mirror of the reader's
     /// `TableMaps` memo, so a stream of such images costs one decision instead of one per rows
@@ -2264,6 +2359,10 @@ struct Refreshed {
     partial: Vec<UnitSet>,
     /// Global view recomputed.
     all: bool,
+    /// Whether `all` was answered by a bounded cursor sweep (or the one-row global read), rather
+    /// than an unbounded whole-view read. Lag handback uses this to distinguish a refresh it can
+    /// pay from an unknown debt that needs the explicit operator path.
+    all_bounded: bool,
     /// Targets whose writes failed.
     failed: Vec<(String, anyhow::Error)>,
     /// Queries and rows written, for the view's statistics.
@@ -2383,6 +2482,64 @@ struct PendingRefresh {
 }
 
 impl Slot {
+    /// Whether an incremental target is waiting for an explicit definition, schema or operator
+    /// path because its whole-view lag debt is unknown. The lag entry keeps the replay floor.
+    ///
+    /// Cost (guard R3): one flag read per lag entry. The lag map is keyed by targets of the view
+    /// (every entry is made for a target a round, build or retry of the view wrote or left out,
+    /// and `build::still_owed` keeps only those the definition still lists), so this is
+    /// O(targets of the view), fixed by its definition, never by rows or pending keys. Its one
+    /// caller, `live_end` (src/engine/refresh.rs), asks it only after a successful round that
+    /// carries a rebuild: never per binlog event, and not on the rounds that carry none.
+    fn has_unknown_lag(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|l| l.lag.values().any(|g| g.unknown))
+    }
+
+    /// Whether the down target `t` is one [`Engine::retry_down`] may ask once its backoff has
+    /// passed: the definition still lists it, it is not asked already (#789: the answer wakes the
+    /// loop), and the live version keeps no lag entry for it (that entry's own `retry_at` schedules
+    /// its next attempt, and `retry_down` leaves it alone: #419). The one rule of both
+    /// `retry_down` and the deadline that wakes the loop for it ([`Slot::down_due`]).
+    ///
+    /// Cost: one scan of `targets` (the definition's list) and two map lookups keyed by target.
+    fn down_retryable(&self, t: &str) -> bool {
+        self.targets.iter().any(|x| x == t)
+            && !self.asked.contains_key(t)
+            && !self.live.as_ref().is_some_and(|l| l.lag.contains_key(t))
+    }
+
+    /// [`Slot::down_due`] as the `down` map says it now: the walk the maintained field stands for.
+    ///
+    /// Cost (guard R3): one pass over `down` with [`Slot::down_retryable`] per entry — O(down x
+    /// targets of the view), both fixed by the definition — and no allocation. It runs in
+    /// [`Slot::sync_down_due`], where those maps change (a build's report, a retry's fold, a
+    /// refresh, a target-down report, a connect asked or answered, a definition reload): never per
+    /// binlog item. [`Engine::flush_deadline`] calls it only inside its `debug_assert`.
+    fn down_due_now(&self) -> Option<Instant> {
+        self.down
+            .iter()
+            .filter(|(t, _)| self.down_retryable(t))
+            .map(|(_, d)| d.retry_at)
+            .min()
+    }
+
+    /// Brings [`Slot::down_due`] up to date after a change of what it is made of (see the field).
+    /// Cost: [`Slot::down_due_now`]'s.
+    fn sync_down_due(&mut self) {
+        self.down_due = self.down_due_now();
+    }
+
+    /// The down arm's deadline for [`Engine::flush_deadline`]: one field read, O(1) whatever
+    /// `down` and `targets` hold, with no allocation. The test-only counter is what
+    /// `down_deadline_work_is_constant_at_two_sizes` counts the reads with.
+    fn down_deadline(&self) -> Option<Instant> {
+        #[cfg(test)]
+        crate::metrics::work::down_deadline_read();
+        self.down_due
+    }
+
     /// The definition read check a build of this slot carries ([`ReadCheck`]): a build that
     /// replaces the view's version (`new_version`) carries it until one of them has run it, so a
     /// first build that failed before the check (its connection lost at the probe) leaves it to
@@ -2606,6 +2763,10 @@ struct BuildSpec {
     check_side: bool,
     /// Refuse if a table `<name>` exists (one lazyview did not create).
     check_table: bool,
+    /// The managed, ready metadata row also permits the one-time pre-marker adoption check.
+    legacy: bool,
+    /// The definition's metadata row also identifies an interrupted build's pre-marker side table.
+    legacy_side: bool,
     /// The view's declared secondary indexes (#278, D1): created on the shadow table before it
     /// is filled — the one place a FULLTEXT index may be built (never a live `ALTER`), and where
     /// an over-budget or unsupported declaration fails the build before any target DDL.

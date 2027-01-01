@@ -12,7 +12,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// [`Engine::full_due`] over one slot and the configured `interval`, without the rest of the
 /// engine: the one formula of the refresh slot, which the flush waits for and the position
@@ -61,7 +61,11 @@ impl Engine {
             }
             let s = self.slots.remove(i);
             info!(view = %s.name, "definition removed");
-            self.retire_slot(s).await;
+            // #1089: a version still waiting for its resume position leaves with its slot.
+            if s.live.as_ref().is_some_and(|l| l.resume_at.is_some()) {
+                self.reset_resume_wait();
+            }
+            Box::pin(self.retire_slot(s)).await;
             self.table_ids.clear();
         }
 
@@ -235,6 +239,7 @@ impl Engine {
             s.last_plan = None;
             s.last_plan_head = None;
             s.down.clear();
+            s.sync_down_due();
             if let Ok(p) = analyze::parse_definition_in(family, &d.effective_definition()) {
                 s.wanted = analyze::referenced_tables(&p.query, &self.schema);
                 if s.live.is_none() {
@@ -292,10 +297,11 @@ impl Engine {
     }
 
     pub(super) async fn retire_slot(&mut self, s: Slot) {
+        let def_id = s.def_id;
         if let Some(n) = s.next {
             n.task.abort();
             for t in &n.targets {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, def_id).await;
             }
         }
         let mut tables: Vec<(String, String)> = s
@@ -313,11 +319,11 @@ impl Engine {
             if self.slots.iter().any(|o| Self::slot_uses(o, &name)) {
                 continue;
             }
-            self.drop_owned(&name, &t).await;
+            self.drop_owned(&name, &t, Some(def_id)).await;
         }
     }
 
-    pub(super) async fn drop_owned(&mut self, name: &str, target: &str) {
+    pub(super) async fn drop_owned(&mut self, name: &str, target: &str, def_id: Option<u64>) {
         // Target DDL plus a meta write (the state row): behind the one leadership gate (lv-super
         // ruling 1, A-06) — a replaced or not-yet-provable instance drops nothing, on a target or
         // in the metadata; the ownership entry stays so the next Active pass still owns it.
@@ -332,15 +338,20 @@ impl Engine {
             return;
         }
         if self.cfg.drop_removed {
-            if let Some(t) = self.targets.get(target) {
+            if let (Some(t), Some(def_id)) = (self.targets.get(target), def_id) {
                 let ts = t.schema.clone();
+                let marker = crate::target::marker(name, def_id);
                 let dropped = self
                     .on_target(target, async |c, _| {
-                        c.drop_table(&ts, name, &Metrics::default()).await
+                        c.drop_table(&ts, name, &marker, &Metrics::default()).await
                     })
                     .await;
                 if let Err(e) = dropped {
-                    warn!("dropping {name}@{target}: {e:#}");
+                    if crate::target::is_foreign_table(&e) {
+                        error!("{e:#}");
+                    } else {
+                        warn!("dropping {name}@{target}: {e:#}");
+                    }
                 }
             }
         }
@@ -417,6 +428,7 @@ pub(super) mod tests {
             table_heads: HashMap::new(),
             // No position: every statement is after it (the order of a file-less position).
             table_from: pos("", 0),
+            resume_at: None,
         }
     }
 
@@ -435,6 +447,8 @@ pub(super) mod tests {
             done: None,
             partial: false,
             catch_up: false,
+            build_reasons: RebuildReasons::default(),
+            build_kind: "replace",
             hash: "h".to_string(),
             // #278: the declarations this build started with. It equals the slot's own
             // `decl_hash` here, so these floor tests describe a view whose index set is
@@ -486,6 +500,7 @@ pub(super) mod tests {
             retry_at: None,
             down: BTreeMap::new(),
             asked: BTreeMap::new(),
+            down_due: None,
             last_plan: None,
             last_plan_head: None,
             refresh_failures: 0,
@@ -494,7 +509,7 @@ pub(super) mod tests {
             test_panics: [(0, 0); 5],
             whole_refusals: 0,
             loud_global_read: false,
-            replan_after: false,
+            pending_replan: None,
             rebuild_asked: None,
             rebuild_served: 0,
             rebuild_ack: None,

@@ -9,6 +9,7 @@ use crate::metrics::Metrics;
 use crate::source::{self, mysql, FenceState, Reader};
 use anyhow::{anyhow, Result};
 use mysql_async::binlog::row::BinlogRow;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,6 +20,14 @@ use tracing::{debug, error, info, warn, Level};
 /// An XA transaction left prepared longer than this stops holding back the saved position
 /// (with a warning): its rows stay in memory, but a restart cannot re-read them anymore.
 pub(super) const XA_PIN_MAX: Duration = Duration::from_secs(3600);
+
+/// #1091: the most marks of the consumed set [`ExecutedRenders`] keeps waiting at once: one a held
+/// save took, the rest one per source DDL a view reads, taken while the save is below them. Each is
+/// one render of the set the cursor carries (`[g=…]`: tens of bytes for one MariaDB domain or MySQL
+/// source, tens of kilobytes on a fragmented one, never past `meta::MAX_CURSOR_BYTES`), so the
+/// queue holds at most eight such texts. A DDL wave longer than that drops the oldest marks: an
+/// under-claim, never a skip (see [`ExecutedRenders::mark_past`]).
+pub(super) const MAX_MARKS: usize = 8;
 
 impl LeaderState {
     /// `Active`, proven by an answer of the lock session at `answered` (or the lock just taken).
@@ -1113,7 +1122,7 @@ impl Engine {
     }
 
     /// Saves the position replay must restart from: never past a change still pending (see
-    /// [`Self::pending_floor`]) or an open prepared XA transaction (its rows must be re-read
+    /// [`crate::engine::lag::pending_floor_of`]) or an open prepared XA transaction (its rows must be re-read
     /// after a restart to be applied at XA COMMIT), unless that one stayed unresolved for
     /// longer than [`XA_PIN_MAX`]. The boundary is a real resume point (`Cursor::is_some`), so
     /// it needs no guard here; [`meta::load_position`] is the one place that can hand back no
@@ -1131,6 +1140,31 @@ impl Engine {
     pub(super) fn executed_gtid_text(&mut self) -> Option<String> {
         self.executed_renders
             .set_text(self.flavor, &self.executed, self.gtid_seed_unproven)
+    }
+
+    /// #1091: a mark of the consumed set at the boundary right after a source DDL some view's plan
+    /// reads ([`ExecutedRenders::mark_past`]), so the save that first passes the DDL carries a set
+    /// that includes it and a GTID-anchored restart does not re-read the DDL. The conditions are the
+    /// save's own for a mark (`persist_position`): no set while it claims more than the stream
+    /// delivered (the seed's high-water mark) or less (an XA gap), none while the boundary is
+    /// another server's coordinates, none for a PostgreSQL source (its cursor is an LSN and carries
+    /// no set: the slot resumes at the saved LSN itself, so there is nothing to lag behind it), and
+    /// none for an empty set (a source without GTIDs resumes at the saved file and position).
+    ///
+    /// Cost: one render of the set (cached while the set is unchanged), once per source DDL that a
+    /// view reads — the statement path, never per row or per event.
+    pub(super) fn mark_past_ddl(&mut self) {
+        if self.flavor == binlog::Flavor::Postgres
+            || self.gtid_seed_hiw.is_some()
+            || self.xa_gap_no_gtid_dump
+            || self.foreign_start
+            || self.executed.is_empty()
+        {
+            return;
+        }
+        let at = self.boundary.to_position();
+        let set = self.executed_gtid_text();
+        self.executed_renders.mark_past(&at, set);
     }
 
     /// The consumed set in the shape the read endpoint's wait parses ([`source::render_wait`]).
@@ -1181,9 +1215,11 @@ pub(super) struct ExecutedRenders {
     /// A latched over-bound wait render. Once the current set exceeds the render bound, later
     /// read items return the error without walking or allocating again; `reset` starts a new set.
     wait_error: Option<&'static str>,
-    /// The set as it was when the stream stood at an earlier boundary, waiting for the saved
-    /// position to get there ([`ExecutedRenders::marked`]).
-    mark: Option<(Position, String)>,
+    /// The set as it was when the stream stood at earlier boundaries, oldest first, each waiting
+    /// for the saved position to get there ([`ExecutedRenders::marked`]). At most one taken by a
+    /// held save ([`ExecutedRenders::mark`]); the others are taken right after a source DDL a view
+    /// reads ([`ExecutedRenders::mark_past`], #1091), at most [`MAX_MARKS`] in all.
+    marks: VecDeque<(Position, String)>,
     /// Texts this run rendered.
     renders: u64,
 }
@@ -1198,7 +1234,7 @@ impl ExecutedRenders {
             wait: None,
             wait_dirty: true,
             wait_error: None,
-            mark: None,
+            marks: VecDeque::new(),
             renders: 0,
         }
     }
@@ -1234,7 +1270,7 @@ impl ExecutedRenders {
         self.set = None;
         self.wait = None;
         self.wait_error = None;
-        self.mark = None;
+        self.marks.clear();
         self.changed();
     }
 
@@ -1242,31 +1278,53 @@ impl ExecutedRenders {
     /// waits. One is enough: it under-claims until the position has passed it, and by then the next
     /// one can be taken.
     pub(super) fn mark(&mut self, at: &Position, set: Option<String>) {
-        if self.mark.is_none() {
-            self.mark = set.map(|set| (at.clone(), set));
+        if self.marks.is_empty() {
+            if let Some(set) = set {
+                self.marks.push_back((at.clone(), set));
+            }
         }
+    }
+
+    /// #1091: remembers `set`, the set consumed through `at`, the boundary right after a source DDL
+    /// some view's plan reads, beside the marks still waiting. The save that first passes the DDL
+    /// then carries a set that includes it, so a restart's dump, anchored on that set, starts after
+    /// the DDL instead of re-reading it into plans read from the catalog after it (without this,
+    /// the one waiting mark could be older than the DDL while the position was past it). A boundary
+    /// not past the newest mark adds nothing. Past [`MAX_MARKS`] the oldest goes: a save between it
+    /// and the next one then carries the row's own set, a longer replay, never a skipped
+    /// transaction (a mark only ever under-claims what is consumed).
+    pub(super) fn mark_past(&mut self, at: &Position, set: Option<String>) {
+        let Some(set) = set else {
+            return;
+        };
+        if self.marks.back().is_some_and(|(m, _)| m >= at) {
+            return;
+        }
+        if self.marks.len() >= MAX_MARKS {
+            self.marks.pop_front();
+        }
+        self.marks.push_back((at.clone(), set));
     }
 
     /// Whether a mark waits.
     pub(super) fn has_mark(&self) -> bool {
-        self.mark.is_some()
+        !self.marks.is_empty()
     }
 
-    /// The marked set, once a save at `pos` covers it: everything consumed up to the mark's boundary
+    /// The newest marked set a save at `pos` covers: everything consumed up to the mark's boundary
     /// is then applied or re-read from `pos` on, so a dump anchored on the set skips nothing that is
-    /// still owed. Above `pos` the mark claims too much and stays.
+    /// still owed. A mark above `pos` claims too much and stays.
     pub(super) fn marked(&self, pos: &Position) -> Option<&str> {
-        self.mark
-            .as_ref()
-            .filter(|(at, _)| at <= pos)
+        self.marks
+            .iter()
+            .rev()
+            .find(|(at, _)| at <= pos)
             .map(|(_, set)| set.as_str())
     }
 
-    /// The row holds a set at least as new as a mark a save at `pos` covers.
+    /// The row holds a set at least as new as every mark a save at `pos` covers: those go.
     pub(super) fn saved(&mut self, pos: &Position) {
-        if self.marked(pos).is_some() {
-            self.mark = None;
-        }
+        self.marks.retain(|(at, _)| at > pos);
     }
 
     /// See [`Engine::executed_gtid_text`]. On the adopted-cursor refusal path this is at most once
@@ -1426,6 +1484,60 @@ mod render_cache_tests {
         r.mark(&at("b.000003", 70), Some("s:1-9".into()));
         r.reset();
         assert!(!r.has_mark(), "a replaced set takes its mark with it");
+    }
+
+    /// #1091: a DDL's mark waits beside the one a held save took. A save that passes the DDL takes
+    /// the newest mark it covers, so a restart's dump starts after the DDL; a save below it still
+    /// takes the older one; marks never go backwards; and past [`MAX_MARKS`] the oldest goes, which
+    /// leaves a save below the kept ones on the row's own set (an under-claim), never past one.
+    #[test]
+    fn a_ddl_mark_waits_beside_the_older_one_and_the_newest_covered_goes_with_a_save() {
+        let at = |pos: u64| Position {
+            file: "b.000002".into(),
+            pos,
+        };
+        let mut r = ExecutedRenders::new();
+        r.mark(&at(500), Some("s:1-5".into()));
+        r.mark_past(&at(900), Some("s:1-9".into()));
+        r.mark_past(&at(800), Some("s:1-8".into()));
+        r.mark_past(&at(950), None);
+        assert_eq!(
+            r.marked(&at(899)),
+            Some("s:1-5"),
+            "below the DDL: the older mark"
+        );
+        assert_eq!(r.marked(&at(900)), Some("s:1-9"), "past the DDL: its own");
+        r.saved(&at(600));
+        assert_eq!(
+            r.marked(&at(600)),
+            None,
+            "the covered mark went with the save"
+        );
+        assert_eq!(r.marked(&at(900)), Some("s:1-9"), "the DDL's still waits");
+        r.mark(&at(1000), Some("s:1-10".into()));
+        assert_eq!(
+            r.marked(&at(1000)),
+            Some("s:1-9"),
+            "a held save adds none while one waits"
+        );
+        r.saved(&at(900));
+        assert!(!r.has_mark());
+        for i in 0..MAX_MARKS as u64 + 2 {
+            r.mark_past(&at(2000 + i), Some(format!("s:1-{}", 20 + i)));
+        }
+        assert_eq!(
+            r.marked(&at(2001)),
+            None,
+            "the two oldest went: no claim below the rest"
+        );
+        assert_eq!(
+            r.marked(&at(2002)).map(str::to_string),
+            Some("s:1-22".to_string())
+        );
+        assert_eq!(
+            r.marked(&at(9999)).map(str::to_string),
+            Some(format!("s:1-{}", 20 + MAX_MARKS as u64 + 1))
+        );
     }
 
     /// The owner's zero-allocation rule for the default deployment, asserted rather than read off

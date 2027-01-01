@@ -119,6 +119,7 @@ pub(crate) fn create_state(schema: &str) -> String {
   \"pending_indexes\" TEXT,
   \"built_indexes\" TEXT,
   \"carry_indexes\" TEXT,
+  \"resume_at\" TEXT,
   \"refreshed_at\" TIMESTAMPTZ,
   \"updated_at\" TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
   PRIMARY KEY (\"name\", \"target\")
@@ -198,6 +199,7 @@ pub(crate) const MIGRATIONS: &[(&str, &str, &str)] = &[
     (STATE, "pending_indexes", "TEXT"),
     (STATE, "built_indexes", "TEXT"),
     (STATE, "carry_indexes", "TEXT"),
+    (STATE, "resume_at", "TEXT"),
 ];
 
 /// One migration's `ALTER`, rendered the way [`ensure`] applies it: `IF NOT EXISTS`
@@ -762,7 +764,7 @@ fn state_select_sql(schema: &str, for_definition: bool) -> String {
     let mut sql = format!(
         "SELECT \"name\", \"target\", \"definition_id\", \"definition_hash\", \"state\", \"managed\", \
          \"access\", \"rebuild_served\", \"pending_indexes\", \"failed_indexes\", \
-         \"built_indexes\", \"carry_indexes\" FROM {}",
+         \"built_indexes\", \"carry_indexes\", \"mode\" FROM {}",
         qname(schema, STATE)
     );
     if for_definition {
@@ -792,6 +794,7 @@ async fn load_state_where(
                 field::<i64>(r, 2, "_lazyview_state.definition_id")?.max(0) as u64,
                 field::<String>(r, 3, "_lazyview_state.definition_hash")?,
                 field::<String>(r, 4, "_lazyview_state.state")?,
+                field::<String>(r, 12, "_lazyview_state.mode")?,
                 field::<bool>(r, 5, "_lazyview_state.managed")?,
                 field::<Option<String>>(r, 6, "_lazyview_state.access")?,
                 field::<i64>(r, 7, "_lazyview_state.rebuild_served")?,
@@ -802,6 +805,30 @@ async fn load_state_where(
             ))
         })
         .collect()
+}
+
+/// The PostgreSQL arm of [`crate::meta::load_resume_at`]: every `(name, target)` whose state row
+/// records a resume position, with its text.
+pub async fn load_resume_at(
+    client: &Client,
+    schema: &str,
+) -> Result<HashMap<(String, String), String>> {
+    let sql = format!(
+        "SELECT \"name\", \"target\", \"resume_at\" FROM {} WHERE \"resume_at\" IS NOT NULL",
+        qname(schema, STATE)
+    );
+    let rows = client.query(&sql, &[]).await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in &rows {
+        out.insert(
+            (
+                field::<String>(r, 0, "_lazyview_state.name")?,
+                field::<String>(r, 1, "_lazyview_state.target")?,
+            ),
+            field::<String>(r, 2, "_lazyview_state.resume_at")?,
+        );
+    }
+    Ok(out)
 }
 
 /// `(name, target)` of every state row, on the PostgreSQL meta connection.

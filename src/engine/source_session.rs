@@ -323,9 +323,11 @@ impl SourceConnection {
     }
 
     /// One statement of a lookup, a derivation or a hop, its rows as values in statement order:
-    /// the neutral rows every family answers (E3b). MySQL family: [`mv::exec_source`], each row
-    /// unwrapped. PostgreSQL: [`crate::pgsrc::read::query`] (`fresh` is MariaDB's and means
-    /// nothing there).
+    /// the neutral rows every family answers (E3b). MySQL family: [`mv::exec_source_map`], each row
+    /// unwrapped as the driver reads it. PostgreSQL: [`crate::pgsrc::read::query`] (`fresh` is
+    /// MariaDB's and means nothing there). Cost, both families: one walk of the result set into
+    /// the one returned `Vec` (O(rows), bounded by the statement's result: a lookup, derivation or
+    /// hop chunk), no second `Vec` of driver rows.
     pub(super) async fn exec_source(
         &mut self,
         sql: String,
@@ -333,14 +335,36 @@ impl SourceConnection {
         fresh: bool,
     ) -> Result<Vec<Vec<Value>>> {
         match self {
-            SourceConnection::Mysql(c) => Ok(mv::exec_source::<Row>(c, sql, params, fresh)
-                .await?
-                .into_iter()
-                .map(Row::unwrap)
-                .collect()),
+            SourceConnection::Mysql(c) => {
+                mv::exec_source_map(c, sql, params, fresh, Row::unwrap).await
+            }
             SourceConnection::Postgres(c) => {
                 let (client, reads) = c.reader();
                 crate::pgsrc::read::query(client, reads, &sql, &params).await
+            }
+        }
+    }
+
+    /// One statement of a hop, each row handed to `on_row` as it arrives rather than collected:
+    /// the neutral rows of [`Self::exec_source`]. MySQL family: [`mv::exec_source_rows`], each row
+    /// unwrapped. PostgreSQL: [`crate::pgsrc::read::query_each`] (`fresh` means nothing there).
+    pub(super) async fn exec_source_rows<F>(
+        &mut self,
+        sql: String,
+        params: Vec<Value>,
+        fresh: bool,
+        mut on_row: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<Value>),
+    {
+        match self {
+            SourceConnection::Mysql(c) => {
+                mv::exec_source_rows(c, sql, params, fresh, |row: Row| on_row(row.unwrap())).await
+            }
+            SourceConnection::Postgres(c) => {
+                let (client, reads) = c.reader();
+                crate::pgsrc::read::query_each(client, reads, &sql, &params, on_row).await
             }
         }
     }
