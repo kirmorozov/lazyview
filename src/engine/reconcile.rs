@@ -715,6 +715,12 @@ impl Engine {
             let conn = tg.ddl_conn.take();
             let (kind, opts, schema, srv) =
                 (tg.kind, tg.opts.clone(), tg.schema.clone(), tg.srv.clone());
+            // Cost (guard R3): once per target turn, off the binlog event path. With J jobs, V
+            // slots and A_j entries in a cached set, dispatch is O(JV + J^2 + Σ A_j + J log J):
+            // round-slot filtering walks slots, `want.contains` is linear, each cache hit clones
+            // its `Vec<Actual>`, and the table list is sorted. The key vector is O(J); the TTL
+            // check itself is O(1). This runs from a flush's `idx_service` and from `idx_tick` at
+            // most every 250 ms while turns or jobs are outstanding, never once per event.
             let mut cached: HashMap<String, Vec<Actual>> = HashMap::new();
             let mut want: Vec<String> = Vec::new();
             for j in &jobs {
