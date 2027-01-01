@@ -2400,11 +2400,11 @@ jobs:
           jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test == true)
                  | [(if .target.kind == ["lib"] then "lib" else .target.name end), .executable] | @tsv' \
             build.json | sort -u -k1,1 > ci-bins/ci-manifest.tsv
-          while IFS=$'\t' read -r name exe; do
+          while IFS=$'\t' read -r name exe prefix groups; do
             [ -n "$name" ] || continue
             dest="ci-bins/deps/$(basename "$exe")"
             strip --strip-debug -o "$dest" "$exe"
-            printf '%s\t%s\n' "$name" "$dest"
+            printf '%s\t%s\t%s\t%s\n' "$name" "$dest" "${prefix:--}" "${groups:--}"
           done < ci-bins/ci-manifest.tsv > ci-bins/ci-manifest.new
           mv ci-bins/ci-manifest.new ci-bins/ci-manifest.tsv
           # An empty manifest here would turn into 18 confusing "suite not in manifest" errors in

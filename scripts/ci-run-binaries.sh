@@ -91,6 +91,8 @@ rewrite_args() {
   local exact=0 filter=0 value=0 skip=0 arg q
   case $prefix in ""|*::) ;; *) echo "ci-run-binaries: module prefix '$prefix' does not end in ::" >&2; return 2;; esac
   rewritten=()
+  # The current map is 1:1. Keep its command lines verbatim, including libtest's option handling.
+  [ -n "$prefix" ] || { rewritten=("$@"); return 0; }
   for arg in "$@"; do
     if [ "$value" = 1 ]; then
       case $arg in -*) echo "ci-run-binaries: an option is missing its value" >&2; return 2;; esac
