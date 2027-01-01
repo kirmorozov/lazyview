@@ -35,6 +35,14 @@ pub fn plan_engine(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
+    on_definition_stack(|| plan_engine_inner(def, default_schema, tables))
+}
+
+fn plan_engine_inner(
+    def: &ParsedDef,
+    default_schema: &str,
+    tables: &HashMap<TableRef, Arc<TableInfo>>,
+) -> Result<ViewPlan> {
     if !matches!(def.query.body.as_ref(), SetExpr::SetOperation { .. }) {
         return plan_legacy(def, default_schema, tables);
     }
@@ -78,7 +86,7 @@ pub fn plan_block(
     default_schema: &str,
     tables: &HashMap<TableRef, Arc<TableInfo>>,
 ) -> Result<ViewPlan> {
-    plan_block_or_full(def, default_schema, tables, None)
+    on_definition_stack(|| plan_block_or_full(def, default_schema, tables, None))
 }
 
 /// Plan a block produced by normalization. Its functions were already judged on the parsed

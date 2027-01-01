@@ -4,8 +4,10 @@ use super::*;
 fn key_of(sql: &str) -> String {
     use sqlparser::ast::{SelectItem, SetExpr, Statement};
     use sqlparser::dialect::MySqlDialect;
-    use sqlparser::parser::Parser;
-    let res = Parser::parse_sql(&MySqlDialect {}, sql).unwrap();
+    let res = crate::dialect::parser_with_limit(&MySqlDialect {})
+        .try_with_sql(sql)
+        .and_then(|mut parser| parser.parse_statements())
+        .unwrap();
     match &res[0] {
         Statement::Query(q) => match q.body.as_ref() {
             SetExpr::Select(s) => match &s.projection[0] {

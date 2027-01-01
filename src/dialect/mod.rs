@@ -24,7 +24,8 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{Ident, VisitMut, VisitorMut};
-use sqlparser::parser::Parser;
+use sqlparser::dialect::Dialect;
+use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::TokenWithSpan;
 
 pub mod mysql;
@@ -86,6 +87,28 @@ pub(crate) fn fold_names<N: VisitMut>(family: Family, node: &mut N) {
         }
     }
     let _ = node.visit(&mut Fold);
+}
+
+/// Maximum parser recursion depth accepted for a view definition.
+///
+/// The limit bounds the recursive parser and the recursive AST walks that follow it. A definition
+/// beyond this depth is refused with one error naming the limit instead of risking a stack overflow.
+pub const VIEW_DEFINITION_RECURSION_LIMIT: usize = 160;
+
+/// Construct a parser with [`VIEW_DEFINITION_RECURSION_LIMIT`] applied.
+pub fn parser_with_limit(dialect: &dyn Dialect) -> Parser<'_> {
+    Parser::new(dialect).with_recursion_limit(VIEW_DEFINITION_RECURSION_LIMIT)
+}
+
+/// Convert a parser error to the operator-facing definition error.
+pub(crate) fn view_definition_error(error: ParserError) -> anyhow::Error {
+    if matches!(error, ParserError::RecursionLimitExceeded) {
+        anyhow::anyhow!(
+            "view definition exceeds the nesting limit of {VIEW_DEFINITION_RECURSION_LIMIT} levels"
+        )
+    } else {
+        anyhow::anyhow!(error)
+    }
 }
 
 /// A query parser over tokens with locations on `family`'s parse profile ([`mysql::new_parser`],

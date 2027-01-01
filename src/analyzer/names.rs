@@ -194,10 +194,9 @@ mod tests {
     use super::*;
     use sqlparser::ast::SelectItem;
     use sqlparser::dialect::MySqlDialect;
-    use sqlparser::parser::Parser;
 
     fn name_of(item_sql: &str) -> Name {
-        let item = Parser::new(&MySqlDialect {})
+        let item = crate::dialect::parser_with_limit(&MySqlDialect {})
             .with_tokens_with_locations(tokenize(item_sql).unwrap())
             .parse_select_item()
             .unwrap();

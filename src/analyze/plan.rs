@@ -483,9 +483,11 @@ impl ViewPlan {
     /// columns), optionally restricted by `filter` (a predicate over `unit_exprs`), in the plan's
     /// family. Printed anew: a refresh fills [`crate::mv::Layout`]'s.
     pub fn select_sql(&self, hidden_units: &[usize], filter: Option<&str>) -> String {
-        self.rows_template(hidden_units, &[], filter.is_some())
-            .expect("the plan's rows were printed in its family when it was planned")
-            .with_keys(filter.unwrap_or_default())
+        crate::analyze::on_definition_stack(|| {
+            self.rows_template(hidden_units, &[], filter.is_some())
+                .expect("the plan's rows were printed in its family when it was planned")
+                .with_keys(filter.unwrap_or_default())
+        })
     }
 
     /// [`Self::select_sql`] with the epoch of each TIMESTAMP column of `epochs` in front, for a

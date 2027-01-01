@@ -3557,3 +3557,98 @@ fn g8_common_deterministic_functions_stay_incremental() {
         "{reason:?}"
     );
 }
+
+// The parser spends four recursion units on each wrapper and four on the query around it.
+// The parenthesis shape spends one unit per parenthesis and three around the query.
+const TEST_WORKER_STACK: usize = 2 << 20;
+const TEST_PLANNER_STACK: usize = 8 << 20;
+
+fn nested_wrapper_definition(levels: usize) -> String {
+    let mut expr = "a".to_string();
+    for _ in 0..levels {
+        expr = format!("CAST(ROUND(LEAST(a, GREATEST(0, {expr} * b - c)), 2) AS DECIMAL(20,2))");
+    }
+    format!("CREATE VIEW v AS SELECT id, {expr} AS value FROM items")
+}
+
+fn nested_parentheses_definition(levels: usize) -> String {
+    let expr = format!("{}a{}", "(".repeat(levels), ")".repeat(levels));
+    format!("CREATE VIEW v AS SELECT id, {expr} AS value FROM items")
+}
+
+fn nesting_catalog() -> HashMap<TableRef, Arc<TableInfo>> {
+    HashMap::from([table(
+        "items",
+        &[
+            ("id", "int"),
+            ("a", "decimal"),
+            ("b", "decimal"),
+            ("c", "decimal"),
+        ],
+        &[0],
+    )])
+}
+
+fn run_nesting_pipeline(sql: String, stack_size: usize) -> std::result::Result<String, String> {
+    std::thread::Builder::new()
+        .name("nesting-pipeline".into())
+        .stack_size(stack_size)
+        .spawn(move || {
+            let parsed = parse_definition(&sql).map_err(|error| format!("{error:#}"))?;
+            let _tables = parsed.tables("db");
+            let _calls = function_calls(&parsed.query);
+            let planned = crate::analyzer::plan(&parsed, "db", &nesting_catalog())
+                .map_err(|error| format!("{error:#}"))?;
+            let rendered = planned.select_sql(&[], None);
+            let query = planned.query.to_string();
+            Ok(format!(
+                "{}:{}:{}",
+                rendered.len(),
+                query.len(),
+                _tables.len()
+            ))
+        })
+        .expect("spawn nesting pipeline")
+        .join()
+        .map_err(|_| "nesting pipeline thread panicked".to_string())?
+}
+
+#[test]
+fn view_at_recursion_limit_loads_on_engine_stacks() {
+    let limit = crate::dialect::VIEW_DEFINITION_RECURSION_LIMIT;
+    let wrapped = (limit - 4) / 4;
+    assert_eq!(wrapped * 4 + 4, limit);
+    let parenthesized = limit - 3;
+    for (sql, stack) in [
+        (nested_wrapper_definition(wrapped), TEST_WORKER_STACK),
+        (
+            nested_parentheses_definition(parenthesized),
+            TEST_WORKER_STACK,
+        ),
+        (nested_wrapper_definition(wrapped), TEST_PLANNER_STACK),
+        (
+            nested_parentheses_definition(parenthesized),
+            TEST_PLANNER_STACK,
+        ),
+    ] {
+        assert!(!run_nesting_pipeline(sql, stack).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn view_beyond_recursion_limit_is_one_named_error() {
+    let limit = crate::dialect::VIEW_DEFINITION_RECURSION_LIMIT;
+    let wrapped = (limit - 4) / 4 + 1;
+    let parenthesized = limit - 2;
+    let expected =
+        format!("parse SELECT: view definition exceeds the nesting limit of {limit} levels");
+    for sql in [
+        nested_wrapper_definition(wrapped),
+        nested_parentheses_definition(parenthesized),
+    ] {
+        let error = run_nesting_pipeline(sql, TEST_WORKER_STACK).unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(error.lines().count(), 1);
+    }
+    assert!(run_nesting_pipeline(nested_wrapper_definition(3), TEST_WORKER_STACK).is_ok());
+}

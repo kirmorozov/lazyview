@@ -21,6 +21,7 @@ use crate::analyze::{parse_definition, Mode, ViewPlan};
 use crate::analyzer::plan as analyzer_plan;
 use crate::catalog::test_catalog::{wide_catalog, VIEW_CORPUS};
 use crate::catalog::{Column, FkAction, ForeignKey, Generated, TableInfo, TableRef};
+pub(crate) use crate::dialect::parser_with_limit;
 
 type Catalog = HashMap<TableRef, Arc<TableInfo>>;
 
@@ -1111,7 +1112,10 @@ fn postgres_names_keep_the_case_the_server_keeps() {
             .map(|sql| {
                 let r = names.rename_sql_in(pg, sql).unwrap();
                 assert!(
-                    sqlparser::parser::Parser::parse_sql(pg.dialect(), &r.sql).is_ok(),
+                    parser_with_limit(pg.dialect())
+                        .try_with_sql(&r.sql)
+                        .and_then(|mut parser| parser.parse_statements())
+                        .is_ok(),
                     "seed {seed}: {}",
                     r.sql
                 );

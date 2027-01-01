@@ -34,6 +34,7 @@ pub mod recovery;
 // The analyzer's test-only renamer (one implementation for unit and integration tests).
 #[path = "../../src/analyzer/rename.rs"]
 pub mod rename;
+pub use lazyview::dialect::parser_with_limit;
 pub mod soakchaos;
 pub mod soakcheck;
 pub mod soakengine;

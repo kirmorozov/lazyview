@@ -16,7 +16,7 @@ use sqlparser::dialect::MySqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
 
-use super::ArgumentKind;
+use super::{parser_with_limit, ArgumentKind};
 
 /// Date/time unit keywords accepted in the MySQL timestamp function argument positions below.
 pub(crate) const TIME_UNITS: &[&str] = &[
@@ -834,10 +834,10 @@ pub(crate) fn tokenize(sql: &str) -> Option<Vec<TokenWithSpan>> {
         .ok()
 }
 
-/// A query parser over tokens with locations on the MySQL-family profile: the
-/// `Parser::new(&MySqlDialect {})` of the definition parser, so the profile has one home.
+/// A query parser over tokens with locations on the MySQL-family profile, with the shared
+/// view-definition recursion limit applied.
 pub(crate) fn new_parser(tokens: Vec<TokenWithSpan>) -> Parser<'static> {
-    Parser::new(&PROFILE).with_tokens_with_locations(tokens)
+    parser_with_limit(&PROFILE).with_tokens_with_locations(tokens)
 }
 
 // The source-read renderings: reading TIMESTAMP columns as epoch seconds is the MySQL family's

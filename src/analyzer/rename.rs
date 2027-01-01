@@ -51,7 +51,6 @@ use sqlparser::ast::{
     TableFactor, TableObject, Value, ValueWithSpan, Visit, Visitor,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect};
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
 
 /// The SQL family a text is written in: the two families of lazyview's dialect seam
@@ -699,7 +698,7 @@ impl Names {
 
     /// Renames every name in `sql`, one or more statements of `family`.
     pub fn rename_sql_in(&mut self, family: Family, sql: &str) -> Result<Renamed, String> {
-        let stmts = match Parser::new(family.dialect())
+        let stmts = match super::parser_with_limit(family.dialect())
             .try_with_sql(sql)
             .and_then(|mut p| p.parse_statements())
         {
@@ -1727,7 +1726,7 @@ pub fn name_idents(sql: &str) -> Vec<Ident> {
 
 /// [`name_idents`] of a text of `family`.
 pub fn name_idents_in(family: Family, sql: &str) -> Vec<Ident> {
-    let stmts = match Parser::new(family.dialect())
+    let stmts = match super::parser_with_limit(family.dialect())
         .try_with_sql(sql)
         .and_then(|mut p| p.parse_statements())
     {

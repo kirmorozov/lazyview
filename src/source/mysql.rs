@@ -1242,32 +1242,33 @@ pub(crate) fn unescape_generation_expression(text: &str) -> String {
 /// Ordinals of the columns a generated column's expression reads (parsed with the MySQL
 /// dialect; `None` if the text does not parse).
 pub(crate) fn generated_deps(expr: &str, names: &[String]) -> Option<Vec<usize>> {
-    use sqlparser::ast::{visit_expressions, Expr};
-    use sqlparser::dialect::MySqlDialect;
-    use sqlparser::parser::Parser;
-    use std::ops::ControlFlow;
-    let e = Parser::new(&MySqlDialect {})
-        .try_with_sql(expr)
-        .ok()?
-        .parse_expr()
-        .ok()?;
-    let mut deps = Vec::new();
-    let _ = visit_expressions(&e, |x: &Expr| {
-        let id = match x {
-            Expr::Identifier(i) => Some(i),
-            Expr::CompoundIdentifier(parts) => parts.last(),
-            _ => None,
-        };
-        if let Some(i) = id {
-            if let Some(c) = names.iter().position(|n| n.eq_ignore_ascii_case(&i.value)) {
-                if !deps.contains(&c) {
-                    deps.push(c);
+    crate::analyze::on_definition_stack(|| {
+        use sqlparser::ast::{visit_expressions, Expr};
+        use sqlparser::dialect::MySqlDialect;
+        use std::ops::ControlFlow;
+        let e = crate::dialect::parser_with_limit(&MySqlDialect {})
+            .try_with_sql(expr)
+            .ok()?
+            .parse_expr()
+            .ok()?;
+        let mut deps = Vec::new();
+        let _ = visit_expressions(&e, |x: &Expr| {
+            let id = match x {
+                Expr::Identifier(i) => Some(i),
+                Expr::CompoundIdentifier(parts) => parts.last(),
+                _ => None,
+            };
+            if let Some(i) = id {
+                if let Some(c) = names.iter().position(|n| n.eq_ignore_ascii_case(&i.value)) {
+                    if !deps.contains(&c) {
+                        deps.push(c);
+                    }
                 }
             }
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    Some(deps)
+            ControlFlow::<()>::Continue(())
+        });
+        Some(deps)
+    })
 }
 
 /// The collation `CAST(... AS CHAR CHARACTER SET charset)` yields on this server (its default for

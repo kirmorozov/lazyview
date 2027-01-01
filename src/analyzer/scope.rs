@@ -108,7 +108,9 @@ impl<'q> Scope<'q> {
 /// superset, like the server's own validation of the statement). Names are matched by the
 /// default rule ([`NameCase::default`]); a definition's own rule is [`tables_of`]'s.
 pub fn referenced_tables(query: &Query, default_schema: &str) -> Vec<TableRef> {
-    tables_of(query, default_schema, NameCase::default(), Ctes::All)
+    crate::analyze::on_definition_stack(|| {
+        tables_of(query, default_schema, NameCase::default(), Ctes::All)
+    })
 }
 
 /// Which CTE bodies [`tables_of`] reads.

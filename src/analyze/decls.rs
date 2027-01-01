@@ -418,14 +418,16 @@ pub fn parsed_decls(def: &str) -> Vec<IndexDecl> {
 
 /// [`parsed_decls`] of a definition of `family`.
 pub fn parsed_decls_in(family: Family, def: &str) -> Vec<IndexDecl> {
-    split_statements_in(family, def)
-        .unwrap_or_default()
-        .into_iter()
-        .skip(1)
-        .filter(|s| !is_empty_statement(s))
-        .filter_map(|s| parse_decl(family, &s).ok())
-        .flat_map(|p| p.decls)
-        .collect()
+    on_definition_stack(|| {
+        split_statements_in(family, def)
+            .unwrap_or_default()
+            .into_iter()
+            .skip(1)
+            .filter(|s| !is_empty_statement(s))
+            .filter_map(|s| parse_decl(family, &s).ok())
+            .flat_map(|p| p.decls)
+            .collect()
+    })
 }
 
 /// One follow-up statement (without its trailing `;`) as the indexes it declares plus what it
