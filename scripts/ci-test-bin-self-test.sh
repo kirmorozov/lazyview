@@ -52,6 +52,7 @@ if [ "${1:-}" = "--list" ]; then
       alpha_prefix=alpha:: beta_prefix=beta::
       printf '%s\n' "${alpha_prefix}alpha_case: test" "${alpha_prefix}alpha_case_extra: test" "${beta_prefix}beta_case: test" ;;
     gamma) printf '%s\n' 'gamma_case: test' ;;
+    nested) printf '%s\n' 'nested::alpha_case: test' 'other::alpha_case: test' ;;
   esac
   exit 0
 fi
@@ -59,7 +60,8 @@ printf '%s|%s\n' "${0##*/}" "$*" >>"${FIX_RECORD:?}"
 printf 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n'
 STUB
 cp "$fix/ci-bins/deps/shared" "$fix/ci-bins/deps/gamma"
-chmod +x "$fix/ci-bins/deps/shared" "$fix/ci-bins/deps/gamma"
+cp "$fix/ci-bins/deps/shared" "$fix/ci-bins/deps/nested"
+chmod +x "$fix/ci-bins/deps/shared" "$fix/ci-bins/deps/gamma" "$fix/ci-bins/deps/nested"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$fix/ci-bins/lazyview"
 chmod +x "$fix/ci-bins/lazyview"
 cat >"$fix/ci-bins/ci-manifest.tsv" <<'EOF'
@@ -111,6 +113,11 @@ printf 'alpha alpha_case\nbeta beta_case\n' >"$fix/slow.txt"
 run_case 'slow and child lists use exact physical names' 0 '' run_fixture CI_SLOW_LIST="$fix/slow.txt" CI_CHILD_LIST="$fix/children.txt" bash "$repo/scripts/ci-run-binaries.sh" --check-slow-list ci-bins/ci-manifest.tsv
 printf 'alpha alpha\n' >"$fix/bad-slow.txt"
 run_case 'slow list rejects substring-only matches' 1 'matches 0 tests' run_fixture CI_SLOW_LIST="$fix/bad-slow.txt" CI_CHILD_LIST="$fix/children.txt" bash "$repo/scripts/ci-run-binaries.sh" --check-slow-list ci-bins/ci-manifest.tsv
+printf 'nested\tci-bins/deps/nested\n' >"$fix/nested.tsv"
+printf 'nested nested::alpha_case\n' >"$fix/nested-slow.txt"
+run_case 'fully qualified nested slow-list name' 0 '' run_fixture CI_SLOW_LIST="$fix/nested-slow.txt" CI_CHILD_LIST="$fix/children.txt" bash "$repo/scripts/ci-run-binaries.sh" --check-slow-list "$fix/nested.tsv"
+printf 'nested alpha_case\n' >"$fix/ambiguous-slow.txt"
+run_case 'bare nested name rejects ambiguous matches' 1 'matches 2 tests' run_fixture CI_SLOW_LIST="$fix/ambiguous-slow.txt" CI_CHILD_LIST="$fix/children.txt" bash "$repo/scripts/ci-run-binaries.sh" --check-slow-list "$fix/nested.tsv"
 
 run_case 'archive packing deduplicates a shared executable' 0 'physical binaries: 1' run_fixture PATH="$fix/bin:$PATH" CI_BIN_GROUPS="$fix/groups.tsv" bash "$repo/scripts/ci-pack-bins.sh" ci-bins packed
 entries=$(tar -tf "$fix/packed/integration-a/test-bins.tar.zst")

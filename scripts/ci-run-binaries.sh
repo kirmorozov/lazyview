@@ -156,7 +156,19 @@ if [ "$1" = "--check-slow-list" ]; then
       prefix=${prefix:-}; [ "$prefix" = "-" ] && prefix=
       [ -n "$exe" ] && [ -x "$exe" ] || { echo "::error title=slow tier::${list}: suite ${suite} is not executable" >&2; rc=1; continue; }
       physical=$(qualify_name "$prefix" "$name") || { rc=1; continue; }
-      hits=$("$exe" --list 2>/dev/null | sed -n 's/: test$//p' | grep -c -F -x -- "$physical" || true)
+      hits=$("$exe" --list 2>/dev/null | awk -v p="$prefix" -v n="$name" -v physical="$physical" '
+        { t = $0; sub(/: test$/, "", t); if (t == "") next
+          logical = t
+          if (index(t, "common::") == 1) {
+            if (p != "") logical = t
+          } else if (p != "") {
+            if (index(t, p) != 1) next
+            logical = substr(t, length(p) + 1)
+          }
+          last = logical; sub(/^.*::/, "", last)
+          if (t == physical || logical == n || (n !~ /::/ && last == n)) hits++
+        }
+        END { print hits + 0 }')
       if [ "$hits" -ne 1 ]; then
         echo "::error title=slow tier::${list}: ${suite} ${name} matches ${hits} tests (must be exactly 1): fix the name or delete the line" >&2
         rc=1
