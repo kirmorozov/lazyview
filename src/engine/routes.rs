@@ -786,6 +786,7 @@ impl Engine {
         }
         let hit = |x: &TableRef| hit_parts(&x.0, &x.1);
         let mut todo: Vec<(u64, bool)> = Vec::new();
+        let mut adoptions = HashMap::new();
         for s in self.slots.iter() {
             // #1089: a resumed version still waiting for its own resume position holds this
             // statement already: nothing of it is re-planned (its tables, `wanted` included, are
@@ -826,6 +827,16 @@ impl Engine {
                         })
                 });
                 todo.push((s.def_id, !upstream));
+                if upstream {
+                    adoptions.insert(
+                        s.def_id,
+                        Adoption {
+                            at: since.clone(),
+                            tables: tables.to_vec(),
+                            clean: clean.clone(),
+                        },
+                    );
+                }
             }
         }
         // #853: a DDL over a table some view reads is a change a view reads — the one place the
@@ -852,17 +863,16 @@ impl Engine {
                 continue;
             }
             let from = self.stale_from(id, since, tables);
-            self.schedule_replan_at(
-                id,
-                freeze,
-                false,
-                &from,
-                if freeze {
-                    RebuildReason::SourceSchemaChange
-                } else {
-                    RebuildReason::UpstreamReplaced
-                },
-            );
+            let reason = if freeze {
+                RebuildReason::SourceSchemaChange
+            } else {
+                RebuildReason::UpstreamReplaced
+            };
+            if let Some(adoption) = adoptions.remove(&id) {
+                self.schedule_replan_at_with_adoption(id, freeze, false, &from, reason, adoption);
+            } else {
+                self.schedule_replan_at(id, freeze, false, &from, reason);
+            }
         }
         if !swapped.is_empty() {
             // A same-reads swap changes the layout used for replay. Save past this DDL only after

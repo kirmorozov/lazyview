@@ -116,6 +116,13 @@ fn explicit_replacement(
         && old.is_some_and(|old| plan_swap::same_reads(old, new).is_err())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapDecision {
+    Swapped,
+    Declined,
+    ReadsChanged,
+}
+
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
     /// the same leadership gate as every other write (lv-super ruling 1, A-06): a replaced or
@@ -619,8 +626,21 @@ impl Engine {
         tables: &[TableRef],
         clean: &[TableRef],
     ) -> Result<bool> {
+        Ok(matches!(
+            self.swap_in_place_inner(id, at, tables, clean).await?,
+            SwapDecision::Swapped
+        ))
+    }
+
+    async fn swap_in_place_inner(
+        &mut self,
+        id: u64,
+        at: &Position,
+        tables: &[TableRef],
+        clean: &[TableRef],
+    ) -> Result<SwapDecision> {
         let Some(i) = self.idx_of(id) else {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         };
         let s = &self.slots[i];
         let Some(l) = s
@@ -628,14 +648,14 @@ impl Engine {
             .as_ref()
             .filter(|l| !l.frozen && !matches!(l.plan.mode, Mode::Full(_)))
         else {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         };
         if s.next.is_some()
             || s.error.is_some()
             || s.waiting.is_some()
             || self.replan.contains_key(&id)
         {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         }
         let hit = |x: &TableRef| {
             tables
@@ -664,7 +684,7 @@ impl Engine {
                 || (l.table_heads.contains_key(t) && clean.contains(t))
         };
         if touched.is_empty() || !touched.iter().all(predates) {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         }
         held.retain(|t, _| !touched.contains(t));
         let (def, targets) = (s.definition.clone(), s.targets.clone());
@@ -678,7 +698,7 @@ impl Engine {
         // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
         // carries the named cause up to the reader's own error path (issue #57, PR S3a).
         if !self.fence().await? {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         }
         // A core-owned version's queued rows predate this DDL: drain them here, between
         // transactions, while (a) is still the authority and `l.plan` is not swapped yet (a job
@@ -694,20 +714,20 @@ impl Engine {
             Ok(p) => p,
             Err(e) => {
                 debug!(view = %self.slots[i].name, "re-plan after a source DDL failed: {e:#}");
-                return Ok(false);
+                return Ok(SwapDecision::Declined);
             }
         };
         let Some(head) = self.catalog_head().await? else {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         };
         let Some(l) = self.slots[i].live.as_mut() else {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         };
         let plan = match adopt_same_reads(l, plan) {
             Ok(plan) => plan,
             Err(why) => {
                 info!(view = %l.name, "source schema changed ({why}); rebuilding online");
-                return Ok(false);
+                return Ok(SwapDecision::ReadsChanged);
             }
         };
         let ahead = head > *at;
@@ -727,7 +747,37 @@ impl Engine {
             }
         }
         self.rebuild_routes();
-        Ok(true)
+        Ok(SwapDecision::Swapped)
+    }
+
+    async fn adopt_after_build(&mut self, i: usize, adoption: Adoption) -> Result<bool> {
+        let id = self.slots[i].def_id;
+        match self
+            .swap_in_place_inner(id, &adoption.at, &adoption.tables, &adoption.clean)
+            .await?
+        {
+            SwapDecision::Swapped => {
+                let durable_at = self.boundary.to_position();
+                self.persist_needed = true;
+                self.persist_position(true).await?;
+                let held = self.persisted_at < durable_at;
+                let name = self.slots[i].name.clone();
+                if !held || self.record_resume_at(id, &durable_at).await {
+                    info!(view = %name, "view reads the same columns after the build");
+                } else {
+                    debug!(
+                        view = %name,
+                        "the plan was adopted after the build, but the resume position is still held"
+                    );
+                }
+                Ok(true)
+            }
+            SwapDecision::Declined => Ok(false),
+            SwapDecision::ReadsChanged => {
+                self.schedule_replan(id, true, false, RebuildReason::SourceSchemaChange);
+                Ok(true)
+            }
+        }
     }
 
     /// Where a view a source DDL at `at` of `tables` rebuilds is stale from: `at`, or the DDL
@@ -2198,8 +2248,25 @@ impl Engine {
         // The build seeded a cascade cache for this version: a target on the core runs with it.
         self.reseed_core_cache(def_id);
         if let Some(pending) = pending_replan {
-            // The source data changed during this build: reconsider the plan after it becomes live.
-            self.schedule_pending_replan(def_id, pending);
+            let adoption = pending.adoption.clone();
+            let adopted = match adoption {
+                Some(adoption) if !n.partial && !self.replan.contains_key(&def_id) => {
+                    match self.adopt_after_build(i, adoption).await {
+                        Ok(adopted) => adopted,
+                        Err(e) => {
+                            warn!(
+                                view = %self.slots[i].name,
+                                "adopting the deferred plan after the build failed: {e:#}"
+                            );
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if !adopted {
+                self.schedule_pending_replan(def_id, pending);
+            }
         }
         self.rebuild_routes();
         let on_source = self.slots[i]

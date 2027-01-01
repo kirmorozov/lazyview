@@ -2602,6 +2602,7 @@ mod tests {
             reasons: RebuildReasons::one(RebuildReason::InFlightReplan),
             due: Instant::now(),
             since: None,
+            adoption: None,
         });
         let mut queue = ReplanQueue::default();
         queue.schedule(

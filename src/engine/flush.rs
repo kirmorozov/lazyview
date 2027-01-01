@@ -947,6 +947,7 @@ impl Engine {
             self.first_dirty = Some(Instant::now());
         } else {
             for (id, freeze, reasons) in ready {
+                let adoption = self.replan.adoptions.remove(&id);
                 let Some((due, _, _)) = self.replan.remove(&id) else {
                     continue;
                 };
@@ -962,7 +963,7 @@ impl Engine {
                     // due re-plan list (at most one entry per definition), never per binlog event.
                     match view_op(
                         "re-plan",
-                        on_heap(|| self.replan_slot(i, due, freeze, reasons)),
+                        on_heap(|| self.replan_slot(i, due, freeze, reasons, adoption)),
                     )
                     .await
                     {

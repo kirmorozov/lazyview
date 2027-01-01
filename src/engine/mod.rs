@@ -638,6 +638,27 @@ struct Catch {
     since: Option<Position>,
 }
 
+#[derive(Debug, Clone)]
+struct Adoption {
+    at: Position,
+    tables: Vec<TableRef>,
+    clean: Vec<TableRef>,
+}
+
+impl Adoption {
+    fn merge(&mut self, other: Adoption) {
+        if other.at < self.at {
+            self.at = other.at;
+        }
+        for table in other.tables {
+            if !self.tables.contains(&table) {
+                self.tables.push(table);
+            }
+        }
+        self.clean.clear();
+    }
+}
+
 /// A re-plan requested while another version is being built. This is a request to
 /// reconsider and, when the reads are unchanged, adopt a plan after that build; it is
 /// deliberately not a `ViewDirty::rebuild` debt.
@@ -652,6 +673,7 @@ struct PendingReplan {
     due: Instant,
     /// The oldest position held back by the request, if one was already known.
     since: Option<Position>,
+    adoption: Option<Adoption>,
 }
 
 struct Slot {
@@ -1587,6 +1609,7 @@ struct ReplanQueue {
     entries: HashMap<u64, (Instant, bool, RebuildReasons)>,
     deadlines: BTreeMap<(Instant, u64), ()>,
     earliest_deadline: Option<Instant>,
+    adoptions: HashMap<u64, Adoption>,
 }
 
 impl ReplanQueue {
@@ -1629,6 +1652,13 @@ impl ReplanQueue {
         );
     }
 
+    fn schedule_adoption(&mut self, id: u64, adoption: Adoption) {
+        self.adoptions
+            .entry(id)
+            .and_modify(|old| old.merge(adoption.clone()))
+            .or_insert(adoption);
+    }
+
     /// Removes one queued re-plan and its ordered-index key. Cost (guard R3): one expected-O(1)
     /// hash-map remove and one O(log R) ordered-index remove by its exact `(deadline, id)` key,
     /// once per due re-plan handled by a flush (R scheduled entries). If the removed deadline was
@@ -1637,6 +1667,7 @@ impl ReplanQueue {
     /// free) and no SQL is issued. The test-only counter records the removed entry and the
     /// leftmost read, pinned by `replan_due_and_remove_work_follows_due_entries_at_two_sizes`.
     fn remove(&mut self, id: &u64) -> Option<(Instant, bool, RebuildReasons)> {
+        self.adoptions.remove(id);
         let entry = self.entries.remove(id)?;
         #[cfg(test)]
         crate::metrics::work::replan_queue_visit();

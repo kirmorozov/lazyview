@@ -116,7 +116,12 @@ fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err:
 /// function returns true when `next` exists, stopping `replan_slot` before route rebuilding,
 /// planning and `start_next`; false lets that path continue. The `due` argument is the #1070
 /// change.
-fn defer_replan_at(slot: &mut Slot, reasons: RebuildReasons, due: Instant) -> bool {
+fn defer_replan_at(
+    slot: &mut Slot,
+    reasons: RebuildReasons,
+    due: Instant,
+    adoption: Option<Adoption>,
+) -> bool {
     let Some(n) = slot.next.as_mut() else {
         return false;
     };
@@ -133,7 +138,18 @@ fn defer_replan_at(slot: &mut Slot, reasons: RebuildReasons, due: Instant) -> bo
         reasons: RebuildReasons::default(),
         due,
         since: None,
+        adoption: None,
     });
+    if let Some(adoption) = adoption {
+        pending.adoption = Some(match pending.adoption {
+            Some(old) => {
+                let mut old = old;
+                old.merge(adoption);
+                old
+            }
+            None => adoption,
+        });
+    }
     pending.reasons |= reasons;
     pending.due = pending.due.min(due);
     pending.since = match (pending.since, since) {
@@ -146,7 +162,7 @@ fn defer_replan_at(slot: &mut Slot, reasons: RebuildReasons, due: Instant) -> bo
 
 #[cfg(test)]
 fn defer_replan(slot: &mut Slot, reasons: RebuildReasons) -> bool {
-    defer_replan_at(slot, reasons, Instant::now())
+    defer_replan_at(slot, reasons, Instant::now(), None)
 }
 
 impl Engine {
@@ -716,6 +732,26 @@ impl Engine {
         self.first_dirty.get_or_insert_with(Instant::now);
     }
 
+    pub(super) fn schedule_replan_at_with_adoption(
+        &mut self,
+        def_id: u64,
+        freeze: bool,
+        retry: bool,
+        since: &Position,
+        reason: RebuildReason,
+        adoption: Adoption,
+    ) {
+        if self
+            .slots
+            .iter()
+            .any(|s| s.def_id == def_id && s.panic_halt)
+        {
+            return;
+        }
+        self.schedule_replan_at(def_id, freeze, retry, since, reason);
+        self.replan.schedule_adoption(def_id, adoption);
+    }
+
     /// Requeues a request deferred by `defer_replan_at` after its build finishes. The old floor
     /// remains in the build buffer; as with `schedule_replan`, the new queue entry starts at the
     /// current boundary rather than resurrecting a floor that build already consumed.
@@ -743,6 +779,7 @@ impl Engine {
             reasons,
             due,
             since: _,
+            adoption: _,
         } = pending;
         let mut reasons = reasons;
         reasons.insert(RebuildReason::InFlightReplan);
@@ -1055,6 +1092,7 @@ impl Engine {
         due: Instant,
         freeze: bool,
         reasons: RebuildReasons,
+        adoption: Option<Adoption>,
     ) -> Result<()> {
         // A panic halt has no automatic re-plan left. Only an explicit operator rebuild (or a
         // changed definition) clears the episode before scheduling this call; an automatic
@@ -1097,7 +1135,7 @@ impl Engine {
         if !freeze {
             // Upstream data replaced / retry of a failed build: if a build is already running,
             // let it finish and keep a pending request instead of restarting it or marking debt.
-            if defer_replan_at(&mut self.slots[i], reasons, due) {
+            if defer_replan_at(&mut self.slots[i], reasons, due, adoption) {
                 return Ok(());
             }
         } else if let Some(l) = self.slots[i].live.as_mut() {
@@ -1313,12 +1351,14 @@ pub(super) mod tests {
             &mut s,
             RebuildReasons::one(RebuildReason::UpstreamReplaced),
             first_due,
+            None,
         ));
         s.stale_since = Some(earlier.clone());
         assert!(defer_replan_at(
             &mut s,
             RebuildReasons::one(RebuildReason::PlanRetry),
             second_due,
+            None,
         ));
 
         let pending = s.pending_replan.as_ref().expect("a pending request");
