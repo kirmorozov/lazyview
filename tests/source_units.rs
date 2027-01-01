@@ -2,8 +2,8 @@
 //! from one server cursor, so refreshing a whole view walks the per-unit chunk path and never
 //! holds the view in memory. These check what the cursor owes the chunk path it feeds: chunk
 //! sizes, every unit of the view exactly once, in the order, and keys the chunk filter finds rows
-//! with. MySQL family only (lv-super's ruling 7): a PostgreSQL source streams through its own
-//! client, and there is no keyset-paging fallback here.
+//! with. The streaming cursor is MySQL-family only; the owned B1 page cursor is not wired into the
+//! sweep yet.
 
 mod common;
 

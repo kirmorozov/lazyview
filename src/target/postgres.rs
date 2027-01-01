@@ -687,7 +687,14 @@ pub struct TargetUnitPagesPg {
 }
 
 impl TargetUnitPagesPg {
-    pub fn new(layout: &Layout, schema: &str, table: &str, chunk: usize) -> Self {
+    pub fn new(layout: &Layout, schema: &str, table: &str, chunk: usize) -> Result<Self> {
+        if layout
+            .unit_pos
+            .iter()
+            .any(|&p| layout.cols[p].data_type == "json")
+        {
+            bail!("PostgreSQL JSON units have no keyset ordering; use the bounded fallback")
+        }
         let primary = matches!(
             unit_index(layout, &KeyPlan::for_layout(layout, Kind::Postgres)),
             Some((true, _))
@@ -721,7 +728,7 @@ impl TargetUnitPagesPg {
             .iter()
             .map(|&p| layout.cols[p].clone())
             .collect();
-        Self {
+        Ok(Self {
             statement: follow::target_units(
                 crate::dialect::Family::Postgres,
                 schema,
@@ -734,7 +741,7 @@ impl TargetUnitPagesPg {
             cursor: PageCursor::new(layout.unit_pos.len(), chunk),
             cells,
             types,
-        }
+        })
     }
 
     pub fn units(&self) -> usize {
@@ -7197,7 +7204,7 @@ mod unit_pages_live {
                 while let Some(keys) = old.next_keys().await? {
                     old_keys.extend(keys);
                 }
-                let mut pages = TargetUnitPagesPg::new(&layout, &db.schema, target, 2);
+                let mut pages = TargetUnitPagesPg::new(&layout, &db.schema, target, 2)?;
                 let mut paged = Vec::new();
                 while let Some(keys) = pages.next_keys(&target_conn, &metrics).await? {
                     paged.extend(keys);
@@ -7231,6 +7238,12 @@ mod unit_pages_live {
         for server in &servers {
             let db = Db::new(server, "unit_pages_json").await.unwrap();
             let result: Result<()> = async {
+                db.client
+                    .batch_execute(&format!(
+                        "SET search_path TO {}",
+                        quote_ident(&db.schema)
+                    ))
+                    .await?;
                 db.exec(&[
                     "CREATE TABLE json_items (doc jsonb)",
                     "INSERT INTO json_items VALUES ('{\"a\": 1}'), ('{\"a\": 1.0}')",
@@ -7248,6 +7261,7 @@ mod unit_pages_live {
                 let plan = crate::analyze::plan(&def, &db.schema, &tables)?;
                 let layout = crate::mv::probe_pg(&db.client, &plan).await?;
                 assert!(SourceUnitPagesPg::new(&plan, &layout, 2).is_err());
+                assert!(TargetUnitPagesPg::new(&layout, &db.schema, "json_target", 2).is_err());
                 Ok(())
             }
             .await;
