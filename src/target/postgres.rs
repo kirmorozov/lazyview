@@ -2185,6 +2185,30 @@ impl PgConn {
         Ok(comment.filter(|c| c.starts_with(MARKER_PREFIX)))
     }
 
+    /// The same-session ownership check used by shadow creation and the transactional swap.
+    async fn ensure_owned(&self, schema: &str, name: &str, marker: &str) -> Result<()> {
+        if self.table_kind(schema, name).await?.is_some()
+            && self.table_marker(schema, name).await?.as_deref() != Some(marker)
+        {
+            return Err(crate::target::foreign_table_error(schema, name));
+        }
+        Ok(())
+    }
+
+    /// Marks a pre-marker table after the engine's metadata and layout checks identify it as its
+    /// own. PostgreSQL stores the same marker text as a table description.
+    pub(crate) async fn mark_table(&self, schema: &str, name: &str, marker: &str) -> Result<()> {
+        self.client
+            .batch_execute(&format!(
+                "COMMENT ON TABLE {}.{} IS '{}'",
+                quote_ident(schema),
+                quote_ident(name),
+                marker.replace('\'', "''")
+            ))
+            .await?;
+        Ok(())
+    }
+
     /// The tables of `schema` whose comment starts with `prefix`: the ones lazyview marked as its
     /// own ([`table_marker`](Self::table_marker) reads one of them).
     pub(crate) async fn marked_tables(&self, schema: &str, prefix: &str) -> Result<Vec<String>> {
@@ -2217,6 +2241,7 @@ impl PgConn {
         marker: &str,
     ) -> Result<String> {
         let shadow = shadow_name(name);
+        self.ensure_owned(schema, &shadow, marker).await?;
         let t = format!("{}.{}", quote_ident(schema), quote_ident(&shadow));
         self.client
             .batch_execute(&format!(
@@ -2426,12 +2451,22 @@ impl PgConn {
     /// that is already gone is `Ok(())` (an interrupted build, nothing to do), and a live table
     /// that does not exist yet is a plain rename. `lock_wait_s` is the swap's own bounded lock
     /// wait (`Config::swap_lock_wait_s`, N-01), applied with `SET LOCAL` inside the block.
-    pub(crate) async fn swap(&self, schema: &str, name: &str, lock_wait_s: u64) -> Result<()> {
+    pub(crate) async fn swap(
+        &self,
+        schema: &str,
+        name: &str,
+        marker: &str,
+        lock_wait_s: u64,
+    ) -> Result<()> {
         let shadow = shadow_name(name);
         if self.table_kind(schema, &shadow).await?.is_none() {
+            self.ensure_owned(schema, name, marker).await?;
             return Ok(());
         }
+        self.ensure_owned(schema, &shadow, marker).await?;
         let live = self.table_kind(schema, name).await?.is_some();
+        self.ensure_owned(schema, name, marker).await?;
+        self.ensure_owned(schema, &old_name(name), marker).await?;
         // The shadow's own indexes, read from the catalog (`pg_catalog` only, H3): what the build
         // actually created, not what a second copy of the layout's decision would name.
         let found: Vec<String> = self
@@ -2452,6 +2487,12 @@ impl PgConn {
             })
             .collect::<Result<Vec<_>>>()?;
         let renames = index_renames(schema, name, &found);
+        // The transaction drops the old name as well as renaming both sides. Repeat all three
+        // checks on this session immediately before it; a failed catalog read is never a drop
+        // permission.
+        self.ensure_owned(schema, &shadow, marker).await?;
+        self.ensure_owned(schema, name, marker).await?;
+        self.ensure_owned(schema, &old_name(name), marker).await?;
         self.tx_block(&swap_block(schema, name, live, &renames, lock_wait_s))
             .await
     }
@@ -2459,7 +2500,8 @@ impl PgConn {
     /// `DROP TABLE IF EXISTS` (the analogue of `crate::target::mysql::drop_table`). Reached
     /// through `target::Conn::drop_table` (a shadow left by an interrupted build, the table of a
     /// retargeted view, M-02).
-    pub(crate) async fn drop_table(&self, schema: &str, name: &str) -> Result<()> {
+    pub(crate) async fn drop_table(&self, schema: &str, name: &str, marker: &str) -> Result<()> {
+        self.ensure_owned(schema, name, marker).await?;
         self.client
             .execute(
                 &format!(
@@ -5473,13 +5515,13 @@ mod live {
                 .map(|a| a.name)
                 .collect();
             // A swap with no shadow at all is `Ok(())` (the interrupted-build arm).
-            c.swap(&s, "aud_absent", 1).await.unwrap();
-            c.swap(&s, "aud_m", 5).await.unwrap();
+            c.swap(&s, "aud_absent", &marker, 1).await.unwrap();
+            c.swap(&s, "aud_m", &marker, 5).await.unwrap();
             // And a second build over the live table (the `live` arm: rename-replace + renames).
             c.create_shadow(&s, "aud_m", &layout, &marker)
                 .await
                 .unwrap();
-            c.swap(&s, "aud_m", 5).await.unwrap();
+            c.swap(&s, "aud_m", &marker, 5).await.unwrap();
             let kinds = c.table_kind(&s, "aud_m").await.unwrap();
             let marker_live = c.table_marker(&s, "aud_m").await.unwrap();
             let after: Vec<String> = c
@@ -5523,9 +5565,9 @@ mod live {
             let plain_after = c.table_columns(&s, "aud_plain").await.unwrap();
             let no_row_index = c.has_row_index(&s, "aud_plain", &layout).await.unwrap();
             // Teardown, then assert.
-            c.drop_table(&s, "aud_m").await.unwrap();
+            c.drop_table(&s, "aud_m", &marker).await.unwrap();
             let dropped = c.table_kind(&s, "aud_m").await.unwrap();
-            c.drop_table(&s, "aud_m").await.unwrap(); // idempotent (`IF EXISTS`)
+            c.drop_table(&s, "aud_m", &marker).await.unwrap(); // idempotent (`IF EXISTS`)
             drop(c);
             db.cleanup().await;
             let f = &server.flavor;

@@ -6,6 +6,7 @@
 #
 #   scripts/ci-cells.sh --select [PATH...]      the units the paths select (args, or one path per line on stdin)
 #   scripts/ci-cells.sh --cells UNIT...         the `integration` matrix (compact JSON) of those units
+#   scripts/ci-cells.sh --blocking-dsns         the blocking MySQL-family DSNs used by the Makefile fallback
 #   scripts/ci-cells.sh --jobs UNIT...          the check names those units run on a ready pull request
 #   scripts/ci-cells.sh --names JOB...          the workflow `name:` of those job ids, from ci.yml or
 #                                               soak.yml (for a check no unit set names on a PR)
@@ -997,6 +998,18 @@ CHAOS2="mysql84:33084 mariadb1011:33111"
 SOAK_FLAVORS="mysql84 mariadb1011"   # soak-pr and soak-smoke matrices (checked against ci.yml)
 UNITS="none base lts slow groups supoff chaos2 chaos soak soak30 pg pgall pgsrc multi e2e cluster full own"
 
+# MYSQL and MARIA are the blocking source matrix; ADV is the advisory pre-release set.
+blocking_dsns() {
+  local server flavor port
+  local out=()
+  for server in $MYSQL $MARIA; do
+    flavor=${server%%:*}
+    port=${server##*:}
+    out+=("$flavor=mysql://lv:lv@127.0.0.1:$port/lvtest")
+  done
+  (IFS=,; printf '%s\n' "${out[*]}")
+}
+
 # ci.yml job ids per unit: the jobs that run a leg's tests (checked against ci.yml's invocations).
 # `lint` is one of base's jobs because it runs a filtered lib test of its own (the copy-set guard
 # under the embedder's serde_json features, #315); unit tests and the feature builds are the others.
@@ -1934,6 +1947,13 @@ self_test() {
     local fl; fl=$(awk -v id="$j" '$0 ~ "^  " id ":" { f = 1; next } f && /^  [^ #]/ { exit } f && /- flavor:/ { printf "%s ", $3 }' "$(yml_of_job "$j")")
     [ "$fl" = "$SOAK_FLAVORS " ] || err "$(yml_of_job "$j")'s $j matrix flavors are '$fl', SOAK_FLAVORS is '$SOAK_FLAVORS'"
   done
+  # 4a. The Makefile fallback is rendered from this same matrix, not a second hand-kept list.
+  # `make -n` does not run cargo or any server; it only expands COMPOSE_DSNS for this comparison.
+  local fallback_dsns fallback_rc=0
+  fallback_dsns=$(make -n test-integration | sed -n "s/.*dsns='\([^']*\)'.*/\1/p") || fallback_rc=$?
+  [ "$fallback_rc" = 0 ] || err "make -n test-integration failed (rc $fallback_rc), so the fallback drift check could not run"
+  [ "$fallback_dsns" = "$(blocking_dsns)" ] \
+    || err "Makefile's COMPOSE_DSNS fallback differs from scripts/ci-cells.sh --blocking-dsns; derive it from MYSQL + MARIA instead of keeping a literal"
   [ -n "$(features_of)" ] || err "no features: [..] matrix in ci.yml's features job"
   # 5. with the build: every test of every binary belongs to a leg, and a job of that leg really runs
   #    it (the cells: unless a cell --skip matches it; any other job: its invocation's own filters);
@@ -2602,6 +2622,7 @@ src/totally_new_module.rs                 | full                                
 case ${1:-} in
   --select) shift; select_units "$@";;
   --cells) shift; cells_json "$@";;
+  --blocking-dsns) blocking_dsns;;
   --jobs) shift; jobs_of "$@";;
   --names) shift; for j in "$@"; do job_name "$j"; done;;
   --nightly-jobs) echo $NIGHTLY_JOBS;;   # the job ids of soak.yml, the graph nightly.yml calls (#327)

@@ -487,6 +487,9 @@ pub struct HeldGauge {
 /// * [`unfolded_update`]: one refresh fed to or removed from a target's unfolded byte aggregates
 ///   (`crate::engine::lag::Lag::feed` and `Lag::fold`; pinned by
 ///   `unfolded_byte_sums_keep_constant_counted_work`);
+/// * [`due_pass`]: one name visited while building a filtered due set or one lag entry examined by
+///   the due claim (`crate::engine::lag::due_target_names`; pinned by
+///   `filtered_due_claim_work_is_linear_in_only_at_two_sizes`);
 /// * [`position_compare`]: one Position ordering comparison in the floor-lowering path, counted by
 ///   `boundary_lowering_work_at_two_pin_counts`;
 /// * [`lag_overflow_ask`]: one executor decision about a behind target's kept keys, recorded by the
@@ -505,6 +508,7 @@ pub(crate) mod work {
         static KEPT_ASKS: Cell<u64> = const { Cell::new(0) };
         static UNIT_COPIES: Cell<u64> = const { Cell::new(0) };
         static UNFOLDED_UPDATES: Cell<u64> = const { Cell::new(0) };
+        static DUE_PASS: Cell<u64> = const { Cell::new(0) };
         static POSITION_COMPARES: Cell<u64> = const { Cell::new(0) };
         static LAG_OVERFLOW_ASKS: Cell<u64> = const { Cell::new(0) };
     }
@@ -601,6 +605,16 @@ pub(crate) mod work {
     /// The unfolded aggregate updates on this thread since the last call.
     pub(crate) fn take_unfolded_updates() -> u64 {
         UNFOLDED_UPDATES.with(|v| v.replace(0))
+    }
+
+    /// `n` names or lag entries visited by one filtered due pass.
+    pub(crate) fn due_pass(n: usize) {
+        DUE_PASS.with(|v| v.set(v.get() + n as u64));
+    }
+
+    /// The due-pass visits made on this thread since the last call.
+    pub(crate) fn take_due_pass() -> u64 {
+        DUE_PASS.with(|v| v.replace(0))
     }
 
     /// One Position ordering comparison in the floor-lowering path.

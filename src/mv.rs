@@ -2457,7 +2457,10 @@ pub(crate) async fn refresh_branch(
         }
         // A failed copy leaves the live branch owing a fresh attempt; the next attempt drops and
         // recreates this shadow. Best-effort cleanup must not hide the original write error.
-        let _ = active[j].conn.drop_table(&schema, &temp, metrics).await;
+        let _ = active[j]
+            .conn
+            .drop_table(&schema, &temp, &marker, metrics)
+            .await;
     }
     Ok(out)
 }
