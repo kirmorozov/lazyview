@@ -1816,22 +1816,9 @@ impl Engine {
             (units.len() + partial.iter().map(UnitSet::len).sum::<usize>()) as u64,
         );
         // Unit filters bind one placeholder per unit column.
-        let per = |n: usize| {
-            self.cfg
-                .query_chunk
-                .min(MAX_FILTER_PARAMS / n.max(1))
-                .max(1)
-        };
-        let mut chunks = units.chunks(per(plan.unit_exprs.len()));
-        // Partial units: each chunk recomputes every unit matching its keys.
-        for (at, keys) in plan.partial.sets.iter().zip(&partial) {
-            chunks.extend(
-                keys.chunks(per(at.len()))
-                    .into_iter()
-                    .map(|c| UnitChunk::partial(at.clone(), c)),
-            );
-        }
-        for chunk in chunks {
+        // Cost (guard R3): full units first, then each partial set. Clone each retained set once
+        // for its consuming stream; only the current chunk is built, never the whole chunk Vec.
+        for chunk in refresh_chunks(&units, &partial, plan, self.cfg.query_chunk) {
             // Share the batch itself, not a copy of its keys, with every target that can fail it.
             let chunk = Arc::new(Some(chunk));
             let chunk_ref = chunk.as_ref().as_ref();
@@ -2539,7 +2526,8 @@ fn take_looked_up(
     looked_up
 }
 
-#[cfg(test)]
+/// The refresh's full-unit chunks followed by its partial-unit chunks. The retained sets stay
+/// in `Refreshed` for lag debt; `into_chunks` consumes a clone and builds one chunk at a time.
 fn refresh_chunks<'a>(
     units: &'a UnitSet,
     partial: &'a [UnitSet],
@@ -2547,15 +2535,18 @@ fn refresh_chunks<'a>(
     query_chunk: usize,
 ) -> impl Iterator<Item = UnitChunk> + 'a {
     let per = move |n: usize| query_chunk.min(MAX_FILTER_PARAMS / n.max(1)).max(1);
-    let mut chunks = units.chunks(per(plan.unit_exprs.len()));
-    for (at, keys) in plan.partial.sets.iter().zip(partial) {
-        chunks.extend(
-            keys.chunks(per(at.len()))
-                .into_iter()
-                .map(|c| UnitChunk::partial(at.clone(), c)),
-        );
-    }
-    chunks.into_iter()
+    let full = units.clone().into_chunks(per(plan.unit_exprs.len()));
+    let partial = plan
+        .partial
+        .sets
+        .iter()
+        .zip(partial)
+        .flat_map(move |(at, keys)| {
+            keys.clone()
+                .into_chunks(per(at.len()))
+                .map(move |c| UnitChunk::partial(at.clone(), c))
+        });
+    full.chain(partial)
 }
 
 #[cfg(test)]
