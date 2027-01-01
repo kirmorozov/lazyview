@@ -8,9 +8,10 @@
 #   - on the standby before any promote, a saved cursor whose slot copy is synced and persistent, and
 #     a first stream that may create a slot, both answer the reader's in-recovery wait (a named,
 #     retried error, not a gate's stop), and neither creates or changes a slot row on either node;
-#   - after the promote, a failover slot that was never consumed (so the standby never persisted its
-#     copy) stops with the slot gate's line for the row the promoted node holds (no row, or a
-#     temporary one), never with the server's own refusal, and the row is left as it was.
+#   - after the promote, a failover slot that was never consumed is judged from its actual row:
+#     an absent or temporary copy stops with the slot gate's line, while a persistent synced copy
+#     is admitted at the saved position; the row is left as it was. Slot sync is asynchronous, so
+#     "never consumed" does not imply "not yet persisted".
 #
 # A ROW OF ITS OWN: the test promotes, and a promoted node cannot be promoted again, so it needs its
 # own reset (see 23d-failover-resume-gate.sh).

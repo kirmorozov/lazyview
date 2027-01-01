@@ -11,9 +11,10 @@
 //! promotion contract, which is what the later reader legs resume on.
 //!
 //! Four things the server made this leg do, each measured on the pair rather than assumed:
-//! * a freshly created idle failover slot is refused by the standby until it is advanced past new xids,
-//!   so the leg writes-and-consumes bursts until the standby's own row calls the copy usable
-//!   (`common::pg_ha::HaPair::advance_until_synchronized`);
+//! * a freshly created idle failover slot can be refused by the standby until it is advanced past
+//!   new xids, so the leg writes-and-consumes bursts until the standby's own row calls the copy usable
+//!   (`common::pg_ha::HaPair::advance_until_synchronized`); slot synchronization remains asynchronous,
+//!   so a later slot can already be persistent without being consumed;
 //! * the gate for that is the STANDBY's row and it must exclude `temporary`; the primary's `synced`
 //!   renders false even beside a perfect copy, so neither side's `synced` alone works;
 //! * the gap's WAL has to be FLUSHED on the node before it is promoted, so `flushed_lsn` is waited on
@@ -881,10 +882,12 @@ async fn slot_row(
 /// Neither is a gate's stop (`resume_stop` is `None`): the same start succeeds once the address
 /// reaches a primary. Neither changes a slot row on either node.
 ///
-/// Phase 2, after the promote: a failover slot made on the old primary and never consumed, so the
-/// standby never made its copy persistent. The promoted node then has no row of that name, or a
-/// temporary one. `Saved` must stop with the slot gate's line for the row the promoted node holds
-/// (`Gone`, or the temporary row's line), never with a server error, and must leave the row as it was.
+/// Phase 2, after the promote: a failover slot made on the old primary and never consumed. Slot
+/// synchronization is asynchronous, so its copy may be absent, temporary, or already persistent.
+/// If it is not persistent, `Saved` must stop with the slot gate's line for the row the promoted
+/// node holds (`Gone`, or the temporary row's line), never with a server error. If it is a
+/// persistent synced copy, the same saved cursor is usable and must be admitted. Either way the
+/// admission leaves the row as it was.
 #[tokio::test]
 async fn pgsrc_failover_a_standby_is_waited_for_and_an_unpersisted_copy_stops() {
     const TEST: &str = "pgsrc_failover_a_standby_is_waited_for_and_an_unpersisted_copy_stops";
@@ -1036,8 +1039,10 @@ async fn pgsrc_failover_a_standby_is_waited_for_and_an_unpersisted_copy_stops() 
         "an admission on a standby changed a slot row"
     );
 
-    // 3. PHASE 2: a failover slot never consumed, so the standby never persists its copy; its
-    //    creation flushed on the standby, so the claim at its position is before the fork.
+    // 3. PHASE 2: a failover slot never consumed.  Slot synchronization is asynchronous:
+    //    "never consumed" does not mean "not yet persisted".  The slotsync worker can persist
+    //    a copy once a consistent snapshot is available, even though no consumer advanced the
+    //    primary slot.  Judge the row after the promote instead of assuming a timing.
     primary
         .query(
             "SELECT pg_create_logical_replication_slot($1, 'pgoutput', false, false, true)",
@@ -1062,43 +1067,55 @@ async fn pgsrc_failover_a_standby_is_waited_for_and_an_unpersisted_copy_stops() 
         .expect("the standby never flushed the second slot's creation");
     let copy_before = slot_row(&standby, &fresh).await;
     eprintln!("[pgsrc_failover] the standby's copy of {fresh} before the promote: {copy_before:?}");
-    assert!(
-        copy_before.as_ref().is_none_or(|r| r.3),
-        "the premise: a slot never consumed has no persistent copy on the standby: {copy_before:?}"
-    );
     pair.promote().await.expect("promote the standby");
     let promoted = pair.standby().await.expect("connect the new primary");
     let row = slot_row(&promoted, &fresh).await;
     eprintln!("[pgsrc_failover] the promoted node's row of {fresh}: {row:?}");
-    let e = PgReader::admit(&cfg(
+    let persistent = matches!(&row, Some(r) if r.2 && !r.3);
+    let unpersisted = row.is_none() || matches!(&row, Some(r) if r.3);
+    assert!(
+        persistent || unpersisted,
+        "the promoted node must hold no row, a temporary copy, or a persistent synced copy: {row:?}"
+    );
+    let admission = PgReader::admit(&cfg(
         &fresh_instance,
         ResumeFrom::Saved(primary_facts.identity().saved_at(fresh_x)),
     ))
-    .await
-    .err()
-    .unwrap_or_else(|| {
-        panic!("a slot the standby never persisted admitted a resume on the promoted node: {row:?}")
-    });
-    let line = format!("{e:#}");
-    let stop = stream::resume_stop(&e).unwrap_or_else(|| {
-        panic!("the answer is the slot gate's stop, not a server error: {line}")
-    });
-    assert!(
-        stop.slot,
-        "the slot gate answers, not the identity gate: {line}"
-    );
-    let want = match &row {
-        None => "does not exist on the server",
-        Some(r) if r.3 => "is temporary on this server",
-        Some(r) => panic!("the premise: the promoted node holds a persistent copy: {r:?}"),
-    };
-    for want in [want, fresh.as_str(), "LAZYVIEW_START_MODE=rebuild"] {
-        assert!(line.contains(want), "the stop must carry {want}: {line}");
+    .await;
+    if persistent {
+        let admitted = admission.unwrap_or_else(|e| {
+            panic!("a persistent synced copy must be admitted on the promoted node: {e:#}")
+        });
+        assert_eq!(
+            admitted.start_at(),
+            fresh_x,
+            "a persistent synced copy must resume at the saved position"
+        );
+    } else {
+        let e = admission.err().unwrap_or_else(|| {
+            panic!("an unpersisted copy admitted a resume on the promoted node: {row:?}")
+        });
+        let line = format!("{e:#}");
+        let stop = stream::resume_stop(&e).unwrap_or_else(|| {
+            panic!("the answer is the slot gate's stop, not a server error: {line}")
+        });
+        assert!(
+            stop.slot,
+            "the slot gate answers, not the identity gate: {line}"
+        );
+        let want = if row.is_none() {
+            "does not exist on the server"
+        } else {
+            "is temporary on this server"
+        };
+        for want in [want, fresh.as_str(), "LAZYVIEW_START_MODE=rebuild"] {
+            assert!(line.contains(want), "the stop must carry {want}: {line}");
+        }
     }
     assert_eq!(
         slot_row(&promoted, &fresh).await,
         row,
-        "the stop changed the promoted node's slot row"
+        "the admission changed the promoted node's slot row"
     );
 
     // Best-effort cleanup: the leg resets the pair regardless.
