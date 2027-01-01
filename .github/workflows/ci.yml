@@ -1514,8 +1514,12 @@ jobs:
         # unnoticed), every suite's own path selects every job that runs it (#358: PostgreSQL legs
         # that ran in no job), the binaries each ci.yml job runs are the ones its LEGS table names,
         # and the check names --required prints are ci.yml's. No cargo, no servers; the test-level
-        # half (every listed test has a job) runs in build-tests, which has the binaries.
-        run: scripts/ci-cells.sh --self-test
+        # half (every listed test has a job) runs in build-tests, which has the binaries. The second
+        # command exercises logical/physical aliases, exact filters, and archive deduplication with
+        # synthetic executables, without moving a real test file.
+        run: |
+          scripts/ci-cells.sh --self-test
+          scripts/ci-test-bin-self-test.sh
       - name: named-flakes check (#374)
         # CI trusts names it never proves: the entries of tests/*-known-red.txt, the
         # `grep -q "^test <name> ... ok$"` gates and the LAZYVIEW_TEST_STRICT values of this
@@ -2406,6 +2410,11 @@ jobs:
           # An empty manifest here would turn into 18 confusing "suite not in manifest" errors in
           # the run jobs; fail at the source instead.
           [ -s ci-bins/ci-manifest.tsv ] || { echo "::error::ci-manifest.tsv is empty: the jq above matched no compiler-artifact in build.json (first lines):"; head -5 build.json; exit 1; }
+          # Add the logical-to-physical map only after the background archive inventory is complete.
+          # The current map is 1:1: every logical suite keeps its own executable and an empty prefix.
+          wait "$groups_pid" || { echo "::error::scripts/ci-cells.sh --bin-groups failed" >&2; exit 1; }
+          CI_BIN_GROUPS=ci-bin-groups.tsv scripts/ci-cells.sh --suite-map ci-bins/ci-manifest.tsv > ci-bins/ci-suite-map.tsv
+          mv ci-bins/ci-suite-map.tsv ci-bins/ci-manifest.tsv
           # The engine the harness spawns (tests/common/engineproc.rs engine_binary(): no cargo in the
           # run jobs, so they name it with LAZYVIEW_TEST_ENGINE_BIN, which points here).
           strip --strip-debug -o ci-bins/lazyview target/debug/lazyview
@@ -2431,7 +2440,6 @@ jobs:
           # of a binary the cells do not run fails here (the #358 "runs nowhere" class). Listing runs
           # no test and needs no server.
           scripts/ci-cells.sh --self-test-manifest ci-bins/ci-manifest.tsv
-          wait "$groups_pid" || { echo "::error::scripts/ci-cells.sh --bin-groups failed" >&2; exit 1; }
       - name: pack the test binaries (one tar.zst per job group)
         # One archive per job group (scripts/ci-pack-bins.sh), zstd -3 -T0: the fast level, this step is on every run's critical path (#484).
         run: |

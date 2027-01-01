@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo=$PWD
+fix=$(mktemp -d "${TMPDIR:-/tmp}/ci-test-bin-selftest.XXXXXX")
+trap 'rm -rf "$fix"' EXIT
+mkdir -p "$fix/ci-bins/deps"
+passes=0
+fail() { echo "FAIL: $*" >&2; exit 1; }
+run_case() {
+  local label=$1 want_rc=$2 want_text=$3; shift 3
+  local out rc
+  if out=$("$@" 2>&1); then rc=0; else rc=$?; fi
+  [ "$rc" -eq "$want_rc" ] || { printf '%s\n' "$out" >&2; fail "$label: rc $rc, wanted $want_rc"; }
+  if [ -n "$want_text" ] && ! grep -qF -- "$want_text" <<<"$out"; then
+    printf '%s\n' "$out" >&2; fail "$label: missing '$want_text'"
+  fi
+  passes=$((passes + 1))
+}
+assert_eq() {
+  [ "$1" = "$2" ] || fail "$3: got '$1', wanted '$2'"
+  passes=$((passes + 1))
+}
+assert_contains() {
+  grep -qF -- "$2" <<<"$1" || fail "$3: missing '$2'"
+  passes=$((passes + 1))
+}
+run_fixture() { (cd "$fix" && env FIX_RECORD="$fix/record" "$@"); }
+run_repo() { (cd "$repo" && env "$@"); }
+mkdir -p "$fix/bin"
+cat >"$fix/bin/zstd" <<'STUB'
+#!/usr/bin/env bash
+set -u
+out=
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out=$2; shift 2; else shift; fi
+done
+[ -n "$out" ] || exit 2
+cat >"$out"
+STUB
+chmod +x "$fix/bin/zstd"
+
+cat >"$fix/ci-bins/deps/shared" <<'STUB'
+#!/usr/bin/env bash
+set -u
+if [ "${1:-}" = "--list" ]; then
+  case ${0##*/} in
+    shared) printf '%s\n' 'alpha::alpha_case: test' 'alpha::alpha_case_extra: test' 'beta::beta_case: test' ;;
+    gamma) printf '%s\n' 'gamma_case: test' ;;
+  esac
+  exit 0
+fi
+printf '%s|%s\n' "${0##*/}" "$*" >>"${FIX_RECORD:?}"
+printf 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n'
+STUB
+cp "$fix/ci-bins/deps/shared" "$fix/ci-bins/deps/gamma"
+chmod +x "$fix/ci-bins/deps/shared" "$fix/ci-bins/deps/gamma"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$fix/ci-bins/lazyview"
+chmod +x "$fix/ci-bins/lazyview"
+cat >"$fix/ci-bins/ci-manifest.tsv" <<'EOF'
+alpha	ci-bins/deps/shared	alpha::	integration-a
+beta	ci-bins/deps/shared	beta::	integration-a
+gamma	ci-bins/deps/gamma	-	integration-b
+EOF
+printf 'integration-a\talpha beta\nintegration-b\tgamma\n' >"$fix/groups.tsv"
+
+: >"$fix/record"
+run_case 'exact filter rewrite' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --exact alpha_case
+assert_eq "$(cat "$fix/record")" 'shared|--exact alpha::alpha_case' 'exact filter was not qualified'
+: >"$fix/record"
+run_case 'substring filter rewrite' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --color never alpha_sub
+assert_eq "$(cat "$fix/record")" 'shared|--color never alpha::alpha_sub' 'substring filter was not qualified'
+: >"$fix/record"
+run_case 'whole-suite filter and skip rewrite' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --test-threads=1 --skip old_skip
+assert_eq "$(cat "$fix/record")" 'shared|--test-threads=1 --skip alpha::old_skip alpha::' 'whole-suite filter or skip was not qualified'
+: >"$fix/record"
+run_case 'equals-form skip rewrite' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --skip=old_skip
+assert_eq "$(cat "$fix/record")" 'shared|--skip=alpha::old_skip alpha::' 'equals-form skip was not qualified'
+printf 'gamma\tci-bins/deps/gamma\n' >"$fix/legacy.tsv"
+: >"$fix/record"
+run_case 'legacy manifest remains 1:1' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" legacy.tsv gamma -- --exact gamma_case
+assert_eq "$(cat "$fix/record")" 'gamma|--exact gamma_case' 'legacy exact filter changed'
+: >"$fix/record"
+run_case 'already qualified exact name is not prefixed twice' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --exact alpha::alpha_case
+assert_eq "$(cat "$fix/record")" 'shared|--exact alpha::alpha_case' 'qualified exact name changed'
+: >"$fix/record"
+run_case 'short libtest option is not a filter' 0 '' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- -h
+assert_eq "$(cat "$fix/record")" 'shared|-h alpha::' 'short option was qualified as a test name'
+: >"$fix/record"
+run_case 'missing skip value is red' 1 '--skip needs a test name' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --skip
+: >"$fix/record"
+run_case 'missing option value is red' 1 'an option is missing its value' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha -- --color --exact alpha_case
+: >"$fix/record"
+run_case 'missing suite does not stop later suites' 1 'suite "missing"' run_fixture bash "$repo/scripts/ci-run-binaries.sh" ci-bins/ci-manifest.tsv alpha missing gamma -- --exact alpha_case
+assert_contains "$(cat "$fix/record")" 'shared|--exact alpha::alpha_case' 'first suite did not run'
+assert_contains "$(cat "$fix/record")" 'gamma|--exact alpha_case' 'later suite did not run after a missing suite'
+
+printf 'alpha alpha_case\nbeta beta_case\n' >"$fix/slow.txt"
+: >"$fix/children.txt"
+run_case 'slow and child lists use exact physical names' 0 '' run_fixture CI_SLOW_LIST="$fix/slow.txt" CI_CHILD_LIST="$fix/children.txt" bash "$repo/scripts/ci-run-binaries.sh" --check-slow-list ci-bins/ci-manifest.tsv
+printf 'alpha alpha\n' >"$fix/bad-slow.txt"
+run_case 'slow list rejects substring-only matches' 1 'matches 0 tests' run_fixture CI_SLOW_LIST="$fix/bad-slow.txt" CI_CHILD_LIST="$fix/children.txt" bash "$repo/scripts/ci-run-binaries.sh" --check-slow-list ci-bins/ci-manifest.tsv
+
+run_case 'archive packing deduplicates a shared executable' 0 'physical binaries: 1' run_fixture PATH="$fix/bin:$PATH" CI_BIN_GROUPS="$fix/groups.tsv" bash "$repo/scripts/ci-pack-bins.sh" ci-bins packed
+entries=$(tar -tf "$fix/packed/integration-a/test-bins.tar.zst")
+assert_eq "$(printf '%s\n' "$entries" | grep -c -x 'ci-bins/deps/shared' || true)" 1 'shared executable occurs more than once in archive'
+packed_manifest=$(tar -xOf "$fix/packed/integration-a/test-bins.tar.zst" ci-bins/ci-manifest.tsv)
+assert_contains "$packed_manifest" $'alpha\tci-bins/deps/shared\talpha::\tintegration-a' 'alpha map row missing from archive'
+assert_contains "$packed_manifest" $'beta\tci-bins/deps/shared\tbeta::\tintegration-a' 'beta map row missing from archive'
+printf 'alpha\tci-bins/deps/shared\t-\tintegration-a\nbeta\tci-bins/deps/shared\t-\tintegration-a\n' >"$fix/ambiguous.tsv"
+mkdir -p "$fix/ambiguous-ci-bins"
+cp "$fix/ci-bins/lazyview" "$fix/ambiguous-ci-bins/lazyview"
+cp "$fix/ambiguous.tsv" "$fix/ambiguous-ci-bins/ci-manifest.tsv"
+run_case 'packing rejects an ambiguous shared executable' 1 'without a module prefix' run_fixture PATH="$fix/bin:$PATH" CI_BIN_GROUPS="$fix/groups.tsv" bash "$repo/scripts/ci-pack-bins.sh" "$fix/ambiguous-ci-bins" packed-bad
+
+printf 'alpha\tci-bins/deps/alpha\nbeta\tci-bins/deps/beta\ngamma\tci-bins/deps/gamma\nread_endpoint\tci-bins/deps/read_endpoint\n' >"$fix/map-input.tsv"
+expected=$(printf 'alpha\tci-bins/deps/alpha\t-\tintegration-a\nbeta\tci-bins/deps/beta\t-\tintegration-a\ngamma\tci-bins/deps/gamma\t-\tintegration-b\nread_endpoint\tci-bins/deps/read_endpoint\t-\t-')
+mapped=$(run_repo CI_BIN_GROUPS="$fix/groups.tsv" bash scripts/ci-cells.sh --suite-map "$fix/map-input.tsv")
+assert_eq "$mapped" "$expected" 'suite map did not add prefixes and archive groups'
+mapped=$(run_repo CI_BIN_GROUPS="$fix/groups.tsv" bash scripts/ci-cells.sh --suite-map "$fix/ci-bins/ci-manifest.tsv")
+assert_eq "$mapped" "$(cat "$fix/ci-bins/ci-manifest.tsv")" 'suite map changed an existing physical mapping'
+
+echo "ci-test-bin self-test: PASS ($passes cases)"

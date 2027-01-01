@@ -22,6 +22,8 @@
 #   scripts/ci-cells.sh --binaries RUN          the suites a cell shard runs (RUN: a b c d excl chaos)
 #   scripts/ci-cells.sh --bin-groups            the test-binary archives build-tests packs: "<group>\t<suites>"
 #                                               (one per job group; each job downloads test-bins-<group>)
+#   scripts/ci-cells.sh --suite-map MANIFEST    the logical-to-physical map: "<suite>\t<exe>\t<prefix>\t<groups>"
+#                                               (two-column legacy manifests are accepted; prefix/groups use "-")
 #   scripts/ci-cells.sh --skips                 the cells' --skip args: the tests another job runs
 #   scripts/ci-cells.sh --explain [BASE HEAD]   units -> check names -> test binaries -> flavors, per event;
 #                                               with a diff, how each of its paths routes
@@ -1340,6 +1342,34 @@ bin_groups() { # "<group>\t<suite> <suite>...", one line per archive build-tests
   done
   for j in $ARCHIVE_JOBS; do printf '%s\t%s\n' "$j" "$(job_archive "$j" "$inv")"; done
 }
+
+# The build artifact carries the logical name, the physical executable, the module prefix that
+# turns an old logical test name into its libtest name, and every archive containing the suite.
+# A two-column manifest is the current 1:1 map; a four-column one can already describe a moved
+# suite. CI_BIN_GROUPS is the already-computed bin-groups file, so the build does not parse the
+# workflow twice while its background inventory is still being written.
+suite_map() {
+  local manifest=$1 groups
+  if [ -n "${CI_BIN_GROUPS:-}" ]; then groups=$(cat "$CI_BIN_GROUPS"); else groups=$(bin_groups); fi
+  awk -F'\t' -v groups="$groups" '
+    BEGIN {
+      n = split(groups, rows, /\n/)
+      for (i = 1; i <= n; i++) {
+        if (rows[i] !~ /\t/) continue
+        split(rows[i], f, "\t")
+        m = split(f[2], ss, /[ ]+/)
+        for (j = 1; j <= m; j++) if (ss[j] != "") {
+          archive[ss[j]] = archive[ss[j]] (archive[ss[j]] == "" ? "" : " ") f[1]
+        }
+      }
+    }
+    NF >= 2 && $1 != "" {
+      prefix = (NF >= 3 && $3 != "" && $3 != "-") ? $3 : "-"
+      g = archive[$1]
+      print $1 "\t" $2 "\t" prefix "\t" (g == "" ? "-" : g)
+    }
+  ' "$manifest"
+}
 skips() { # the filters of the cells' suites that another job or family cannot run
   local cs; cs=" $(cell_suites) "
   legs | while read -r b t u; do
@@ -1697,12 +1727,36 @@ soak_guard_verdict() {
 
 # ---- the self-test ------------------------------------------------------------------------------------
 self_test_manifest() {
-  local rc=0 manifest=${1:-} tests units_jobs out bg binv
+  local rc=0 manifest=${1:-} tests units_jobs out bg binv b exe prefix groups
+  local -A logical_seen=() physical_seen=() physical_unprefixed=()
   err() { echo "::error title=ci-cells self-test::$*" >&2; rc=1; }
   [ -n "$manifest" ] && [ -f "$manifest" ] || { err "no manifest at $manifest"; return 1; }
-  tests=$(while IFS=$'\t' read -r b exe; do
+  while IFS=$'\t' read -r b exe prefix groups; do
+    [ -n "$b" ] || continue
+    if [ -z "$exe" ] || [ ! -x "$exe" ]; then err "suite $b has no executable at $exe ($manifest)"; fi
+    case ${prefix:-} in
+      ""|"-") prefix= ;;
+      *::) ;;
+      *) err "suite $b has invalid module prefix '$prefix' (expected a trailing ::)"; prefix= ;;
+    esac
+    if [ -n "${logical_seen[$b]+yes}" ]; then err "suite $b occurs more than once in $manifest"; fi
+    logical_seen[$b]=1
+    if [ -n "$exe" ]; then
+      if [ -n "${physical_seen[$exe]+yes}" ] && { [ -z "$prefix" ] || [ -n "${physical_unprefixed[$exe]+yes}" ]; }; then
+        err "physical executable $exe is shared by logical suites without a module prefix on every row"
+      fi
+      [ -n "$prefix" ] || physical_unprefixed[$exe]=1
+      physical_seen[$exe]=1
+    fi
+  done < "$manifest"
+  tests=$(while IFS=$'\t' read -r b exe prefix _; do
       [ -n "$b" ] || continue
-      "$exe" --list 2>/dev/null | sed -n "s/: test\$//p" | sed "s/^/$b\t/"
+      [ -x "$exe" ] || continue
+      prefix=${prefix:-}; [ "$prefix" = "-" ] && prefix=
+      "$exe" --list 2>/dev/null | awk -v p="$prefix" -v b="$b" '
+        /: test$/ { t = $0; sub(/: test$/, "", t)
+          if (p != "") { if (index(t, p) != 1) next; t = substr(t, length(p) + 1) }
+          if (t != "") print b "\t" t }'
     done < "$manifest")
   units_jobs=$(for x in $UNITS cells; do printf '%s\t%s\n' "$x" "$(unit_job_ids "$x")"; done)
   out=$(awk -F'\t' -v cs=" $(cell_suites) " -v sk="$(skips)" -v manifest_bins=" $(cut -f1 "$manifest" | tr '\n' ' ') " '
@@ -2610,6 +2664,9 @@ case ${1:-} in
   --scope) scope;;
   --binaries) [ $# -eq 2 ] || die "usage: --binaries RUN"; binaries "$2";;
   --bin-groups) bin_groups;;
+  --suite-map)
+    [ $# -eq 2 ] || die "usage: --suite-map MANIFEST"
+    suite_map "$2";;
   --skips) skips;;
   --explain) shift; explain "$@";;
   --self-test) shift; self_test "$@";;
