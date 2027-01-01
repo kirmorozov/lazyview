@@ -512,8 +512,8 @@ fn keyset_after_text(
     (or_join(terms), params)
 }
 
-/// The statement of one chunk of [`TargetUnitsPg`]: the distinct units `schema`.`table` holds,
-/// `limit` of them, ordered by the unit columns and resumed strictly after `after`. The twin of
+/// The statement of one chunk of [`TargetUnitsPg`]: the units `schema`.`table` holds, `limit` of
+/// them, ordered by the unit columns and resumed strictly after `after`. The twin of
 /// [`crate::mv::target_units_sql`] for the family whose client buffers a whole result set.
 ///
 /// The units are grouped and ordered by the **raw** columns and projected as text: a raw grouping
@@ -2563,8 +2563,8 @@ impl PgConn {
     }
 
     /// The lookup paths' read of the materialized table (the PostgreSQL arm of
-    /// [`crate::target::Conn::read_materialized`], T6): the DISTINCT unit columns of the rows a
-    /// chunk of keys, or a pinned cascade child's presence column, selects. Every column comes
+    /// [`crate::target::Conn::read_materialized`], T6): the unit columns of the rows a chunk of
+    /// keys, or a pinned cascade child's presence column, selects. Every column comes
     /// back as `col::text` and [`CellRead`] decodes it, as in [`PgConn::read_old`], so the read
     /// needs no `with-*` type feature and the values are the ones `crate::mv` compares.
     ///
@@ -6868,6 +6868,7 @@ mod live {
                 same_units(&actual, &want),
                 "whole-view cursor: {actual:?} vs {want:?}"
             );
+            drop(cursor);
 
             for n in [3, 30] {
                 let table = format!("cost_{n}");

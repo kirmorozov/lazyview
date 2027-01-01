@@ -1846,7 +1846,7 @@ fn reg_cascade_window_named_branch_two_col() {
         // `type` NULL here would be an answer the probes could not see, and that is the failure this
         // pin has already once been fooled by.
         let ctrl_sql =
-            format!("EXPLAIN {format}SELECT DISTINCT a, b, seq FROM `{id}` WHERE val IN (10, 13)");
+            format!("EXPLAIN {format}SELECT a, b, seq FROM `{id}` WHERE val IN (10, 13)");
         let ctrl: Vec<mysql_async::Row> = sc.query(ctrl_sql.as_str()).await?;
         let ctrl_row = ctrl
             .first()

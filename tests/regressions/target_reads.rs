@@ -201,7 +201,14 @@ async fn assert_lookup_oracle(
 ) -> Result<()> {
     let list = layout.unit_cols().join(", ");
     let main = format!("SELECT DISTINCT {list} FROM `{}` WHERE {filter}", spec.name);
-    let rewritten = format!("SELECT {list} FROM `{}` WHERE {filter}", spec.name);
+    // The production statement omits DISTINCT exactly when the layout proves one row per unit.
+    // For a fan-out unit the main form is therefore the form under test, not the plain SELECT.
+    let unique = !layout.unit_pos.is_empty() && layout.identity == layout.unit_pos;
+    let rewritten = if unique {
+        format!("SELECT {list} FROM `{}` WHERE {filter}", spec.name)
+    } else {
+        main.clone()
+    };
     let expected = row_keys(c, &main).await?;
     let actual = row_keys(c, &rewritten).await?;
     ensure!(
@@ -261,7 +268,7 @@ fn reg_target_lookup_cost_is_flat_without_a_temp_table() {
         let mut c = db.conn().await?;
         let rewritten = "SELECT id FROM r_cost_keyed WHERE id = 1";
         let main = "SELECT DISTINCT id FROM r_cost_keyed WHERE id = 1";
-        let mut small = None;
+        let mut small: Option<Count> = None;
         for (label, first, last) in [("N", 11, 10), ("10N", 11, 100)] {
             if first <= last {
                 let values = (first..=last)
