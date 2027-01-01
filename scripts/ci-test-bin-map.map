@@ -27,6 +27,7 @@ pgsrc_build	pgsrc_build	-	tests/pgsrc_build.rs
 pgsrc_cursor	pgsrc_cursor	-	tests/pgsrc_cursor.rs
 pgsrc_ddl_check	pgsrc_ddl_check	-	tests/pgsrc_ddl_check.rs
 pgsrc_engine_build	pgsrc_engine_build	-	tests/pgsrc_engine_build.rs
+pgsrc_engine_reads	pgsrc_engine_reads	-	tests/pgsrc_engine_reads.rs
 pgsrc_engine_stream	pgsrc_engine_stream	-	tests/pgsrc_engine_stream.rs
 pgsrc_failover	pgsrc_failover	-	tests/pgsrc_failover.rs
 pgsrc_failover_engine	pgsrc_failover_engine	-	tests/pgsrc_failover_engine.rs
