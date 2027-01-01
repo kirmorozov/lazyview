@@ -7324,6 +7324,11 @@ mod tests {
             streamable(&inline_without, &lay(&inline_without)).is_ok(),
             "an inline window without HAVING keeps the same grouped-window route"
         );
+        assert_eq!(
+            crate::engine::sweep::whole_read_reason(&inline_without, &lay(&inline_without)),
+            None,
+            "a shared-partition inline window without HAVING stays sweepable"
+        );
         let inline_with = ev_plan(
             "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev HAVING rn > 2",
         );
@@ -7337,6 +7342,20 @@ mod tests {
         assert!(
             refused_inline.unwrap_err().to_string().contains("HAVING"),
             "the inline window must be refused by the HAVING guard"
+        );
+        assert_eq!(
+            crate::engine::sweep::whole_read_reason(&inline_with, &lay(&inline_with)),
+            Some(crate::engine::sweep::WholeReason::Window),
+            "the engine's whole-read reason must see the inline HAVING window"
+        );
+        let disjoint = ev_plan(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn_id FROM ev",
+        );
+        assert!(disjoint.global_window);
+        assert_eq!(
+            crate::engine::sweep::whole_read_reason(&disjoint, &lay(&disjoint)),
+            Some(crate::engine::sweep::WholeReason::NotIncremental),
+            "disjoint inline partitions make a global window, not a sweepable unit"
         );
     }
 

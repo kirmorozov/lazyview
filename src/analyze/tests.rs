@@ -2698,6 +2698,11 @@ fn global_window_metadata_distinguishes_window_shapes() {
             true,
         ),
         (
+            "CREATE VIEW v AS SELECT customer_id, status, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn, ROW_NUMBER() OVER (PARTITION BY customer_id, status ORDER BY id) AS rn_status FROM orders",
+            true,
+            false,
+        ),
+        (
             "CREATE VIEW v AS SELECT customer_id, SUM(total), RANK() OVER (ORDER BY SUM(total)) FROM orders GROUP BY customer_id",
             true,
             true,
@@ -2725,9 +2730,25 @@ fn global_window_metadata_distinguishes_window_shapes() {
             assert_eq!(v.global_window, global, "{sql}: {:?}", v.mode);
             if global {
                 assert_eq!(v.mode, Mode::Global, "{sql}");
+            } else if windowed && !v.top_n() {
+                assert_eq!(v.mode, Mode::Grouped, "{sql}");
+                assert!(!v.unit_exprs.is_empty(), "{sql}");
             }
         }
     }
+}
+
+#[test]
+fn unused_named_window_keeps_the_existing_plan_mode() {
+    let plain = p("CREATE VIEW v AS SELECT id, status FROM orders");
+    let with = p(
+        "CREATE VIEW v AS SELECT id, status FROM orders WINDOW w AS (PARTITION BY customer_id)",
+    );
+    assert_eq!(with.mode, plain.mode);
+    assert_eq!(with.unit_exprs, plain.unit_exprs);
+    assert!(with.windowed);
+    assert!(with.named_windows());
+    assert!(!with.global_window);
 }
 
 /// A first table without primary key: equal rows are one unit (its referenced columns).

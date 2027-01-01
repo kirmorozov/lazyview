@@ -481,7 +481,8 @@ impl ViewPlan {
         !matches!(self.mode, Mode::Full(_)) && self.query.order_by.is_some()
     }
 
-    /// Whether the view has a window function or a named `WINDOW` clause.
+    /// Whether the view has a window function or a named `WINDOW` clause, including inline `OVER`.
+    /// The legacy name is kept for the existing read-site callers.
     pub fn named_windows(&self) -> bool {
         !matches!(self.mode, Mode::Full(_)) && self.windowed
     }

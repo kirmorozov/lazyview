@@ -848,7 +848,8 @@ fn plan_block_impl(
     }
     // A window's values depend on its whole partition: the unit is the PARTITION BY expressions
     // every window shares (filtering on them keeps whole partitions); without any, one unit.
-    let windowed = !windows.is_empty();
+    let window_functions = !windows.is_empty();
+    let windowed = window_functions || !select.named_window.is_empty();
     let partition: Vec<Expr> = match windows.split_first() {
         Some((first, rest)) => first
             .iter()
@@ -985,7 +986,7 @@ fn plan_block_impl(
     // materialized unit column. LIMIT/FETCH and windowed plans are outside this first proof rule.
     if shape.had_explicit_group_by
         && !resolved_groups.is_empty()
-        && !windowed
+        && !window_functions
         && top_n.is_none()
         && !has_limit
     {
@@ -995,10 +996,10 @@ fn plan_block_impl(
     }
 
     let mode = if top_n.is_some()
-        || windowed && (partition.is_empty() || has_agg || !resolved_groups.is_empty())
+        || window_functions && (partition.is_empty() || has_agg || !resolved_groups.is_empty())
     {
         Mode::Global
-    } else if windowed || !resolved_groups.is_empty() {
+    } else if window_functions || !resolved_groups.is_empty() {
         Mode::Grouped
     } else if has_agg {
         Mode::Global
@@ -1015,7 +1016,7 @@ fn plan_block_impl(
         bail!("a single-row aggregate has no id outputs");
     } else {
         let keys = match mode {
-            Mode::Grouped if windowed => Some(partition.as_slice()),
+            Mode::Grouped if window_functions => Some(partition.as_slice()),
             Mode::Grouped => Some(resolved_groups.as_slice()),
             _ => None,
         };
@@ -1058,7 +1059,7 @@ fn plan_block_impl(
                 })
                 .collect()
         }
-        Mode::Grouped if windowed => partition.clone(),
+        Mode::Grouped if window_functions => partition.clone(),
         Mode::Grouped => resolved_groups.clone(),
         _ => Vec::new(),
     };
@@ -1118,7 +1119,7 @@ fn plan_block_impl(
     let unit_in_projection = projection_positions(&unit_refs, &proj_exprs, &scope);
     if shape.had_explicit_group_by
         && mode == Mode::Grouped
-        && !windowed
+        && !window_functions
         && top_n.is_none()
         && !has_limit
         && chosen.is_none()
@@ -1362,7 +1363,7 @@ fn plan_block_impl(
     let unit_unique = chosen.is_none()
         && match mode {
             Mode::Spj => n_alias == 1 && aliases[0].1.row_key().is_some(),
-            Mode::Grouped => !windowed,
+            Mode::Grouped => !window_functions,
             _ => false,
         };
     // Tables read by subqueries in the ORDER BY of a top-N view: a change of a column they name
@@ -1514,7 +1515,7 @@ fn plan_block_impl(
                     aliases: &alias_plans,
                     partial: &partial,
                     filters: &alias_filters,
-                    grouped: mode == Mode::Grouped && !resolved_groups.is_empty() && !windowed,
+                    grouped: mode == Mode::Grouped && !resolved_groups.is_empty() && !window_functions,
                     having: select.having.is_some(),
                     null_side: &null_side,
                     family: def.family,

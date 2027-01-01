@@ -5007,96 +5007,85 @@ async fn global_window_route(
     eng.stop().await
 }
 
-/// An inline window is window metadata too. A HAVING over its result can remove rows inside a
-/// partition, so the partition is not the unit the unit cursors can safely enumerate. This case
-/// keeps the small chunk size and the replayed cascade gap of the grouped-window proof, but expects
-/// the in-place whole read and an exact oracle rather than a sweep.
+/// The inline-OVER route with and without HAVING. With HAVING, both windows share `gid`, so the
+/// analyzer makes that the unit; main incorrectly sweeps it and its units statement keeps
+/// `HAVING l.pos` while projecting only `gid`, which never converges. Without HAVING, the windows
+/// have disjoint partitions, so the whole read is the intended route on every revision.
+async fn inline_window_route(ctx: &Arc<Ctx>, db_tag: &str, view: &str, having: bool) -> Result<()> {
+    let db = ctx.new_db(db_tag).await?;
+    let groups: i64 = 12;
+    let mut ddl = vec![
+        "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+        "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+        "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES items (gid))".into(),
+    ];
+    let items: Vec<String> = (1..=groups).map(|g| format!("({g}, 'i{g}')")).collect();
+    ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+    ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".into());
+    let mut links = Vec::new();
+    for g in 1..=groups {
+        let eid = if g % 4 == 0 { 6 } else { 5 };
+        links.push(format!("({g}, {eid}, {})", g * 10));
+        links.push(format!("({g}, {eid}, {})", g * 10 + 1));
+    }
+    ddl.push(format!("INSERT INTO links (gid, eid, pos) VALUES {}", links.join(", ")));
+    let mut c = db.conn().await?;
+    exec_all(&mut c, &ddl).await?;
+    drop(c);
+    let sql = if having {
+        "SELECT l.gid, l.eid, l.pos, \
+         ROW_NUMBER() OVER (PARTITION BY l.gid ORDER BY l.pos) AS rn, \
+         ROW_NUMBER() OVER (PARTITION BY l.gid, l.eid ORDER BY l.pos) AS rn_by_entity \
+         FROM links l HAVING l.pos > 10"
+    } else {
+        "SELECT l.gid, l.eid, l.pos, \
+         ROW_NUMBER() OVER (PARTITION BY l.gid ORDER BY l.pos) AS rn, \
+         ROW_NUMBER() OVER (PARTITION BY l.eid ORDER BY l.pos) AS rn_by_entity \
+         FROM links l"
+    };
+    let specs = vec![ViewSpec::new(view, Kind::Incremental, sql)];
+    let (mut eng, _) = start_with_views(ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", "fixed")]).await?;
+    verify(ctx, &mut eng, &db, &specs, "initial").await?;
+    let mut sc = db.conn().await?;
+    eng.stop().await?;
+    exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
+    let mut eng = ctx.start_engine(
+        &db,
+        &[
+            ("LAZYVIEW_SUPERVISOR", "fixed"),
+            ("LAZYVIEW_QUERY_CHUNK", "2"),
+            ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+        ],
+    )?;
+    wait_ready(&mut sc, &mut eng, &common::workload::names(&specs), t_ready()).await?;
+    eng.wait_caught_up(&mut sc, t_catchup()).await?;
+    verify(ctx, &mut eng, &db, &specs, "after the inline-window whole read").await?;
+    let s = eng.stats_of(&db, view)?;
+    ensure!(
+        s.whole_view_sweeps == 0
+            && s.sweep_chunks == 0
+            && s.sweep_max_chunk_rows == 0
+            && s.whole_view_reads >= 1
+            && s.whole_view_refreshes == 0,
+        "the inline-window shape must use the whole read with an exact oracle: {s:?}"
+    );
+    eng.check_alive()?;
+    eng.stop().await
+}
+
 #[test]
 fn sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle() {
     scenario(
         "sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle",
-        |ctx| async move {
-            let db = ctx.new_db("sup_inline_win").await?;
-            let groups: i64 = 12;
-            let mut ddl = vec![
-                "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
-                    .to_string(),
-                "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)"
-                    .to_string(),
-                "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES items (gid))"
-                    .to_string(),
-            ];
-            let items: Vec<String> = (1..=groups)
-                .map(|g| format!("({g}, 'i{g}')"))
-                .collect();
-            ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
-            ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".to_string());
-            let mut links = Vec::new();
-            for g in 1..=groups {
-                let eid = if g % 4 == 0 { 6 } else { 5 };
-                links.push(format!("({g}, {eid}, {})", g * 10));
-                links.push(format!("({g}, {eid}, {})", g * 10 + 1));
-            }
-            ddl.push(format!(
-                "INSERT INTO links (gid, eid, pos) VALUES {}",
-                links.join(", ")
-            ));
-            let mut c = db.conn().await?;
-            exec_all(&mut c, &ddl).await?;
-            drop(c);
-            let specs = vec![ViewSpec::new(
-                "s_inline_win",
-                Kind::Incremental,
-                "SELECT l.gid, l.eid, l.pos, ROW_NUMBER() OVER (PARTITION BY l.gid ORDER BY l.pos) AS rn \
-                 FROM links l HAVING l.pos > 10",
-            )];
-            let (mut eng, _) = start_with_views(
-                &ctx,
-                &db,
-                &specs,
-                &[("LAZYVIEW_SUPERVISOR", "fixed")],
-            )
-            .await?;
-            verify(&ctx, &mut eng, &db, &specs, "initial").await?;
-            let mut sc = db.conn().await?;
-            eng.stop().await?;
-            exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
-            let mut eng = ctx.start_engine(
-                &db,
-                &[
-                    ("LAZYVIEW_SUPERVISOR", "fixed"),
-                    ("LAZYVIEW_QUERY_CHUNK", "2"),
-                    ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
-                ],
-            )?;
-            wait_ready(
-                &mut sc,
-                &mut eng,
-                &common::workload::names(&specs),
-                t_ready(),
-            )
-            .await?;
-            eng.wait_caught_up(&mut sc, t_catchup()).await?;
-            verify(
-                &ctx,
-                &mut eng,
-                &db,
-                &specs,
-                "after the inline-window whole read",
-            )
-            .await?;
-            let s = eng.stats_of(&db, "s_inline_win")?;
-            ensure!(
-                s.whole_view_sweeps == 0
-                    && s.sweep_chunks == 0
-                    && s.sweep_max_chunk_rows == 0
-                    && s.whole_view_reads >= 1
-                    && s.whole_view_refreshes == 0,
-                "an inline window with HAVING must not be swept as if its partition were the unit: {s:?}"
-            );
-            eng.check_alive()?;
-            eng.stop().await
-        },
+        |ctx| async move { inline_window_route(&ctx, "sup_inline_win_having", "s_inline_win_having", true).await },
+    );
+}
+
+#[test]
+fn sup_inline_window_without_having_with_disjoint_partitions_preserves_the_oracle() {
+    scenario(
+        "sup_inline_window_without_having_with_disjoint_partitions_preserves_the_oracle",
+        |ctx| async move { inline_window_route(&ctx, "sup_inline_win_disjoint", "s_inline_win_disjoint", false).await },
     );
 }
 
