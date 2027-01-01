@@ -7411,7 +7411,6 @@ mod tests {
         );
     }
 
-
     /// A chunk is a chunk filter: at least one key, at most what its parameters allow.
     #[test]
     fn chunk_limit_clamps_to_the_parameter_budget() {

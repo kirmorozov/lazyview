@@ -4379,15 +4379,18 @@ mod tests {
             params.iter().map(|p| p.0.as_deref()).collect::<Vec<_>>(),
             vec![Some("5"), Some("5"), Some("x")]
         );
-        assert!(sql.contains("$1") && sql.contains("$2") && sql.contains("$3"), "{sql}");
+        assert!(
+            sql.contains("$1") && sql.contains("$2") && sql.contains("$3"),
+            "{sql}"
+        );
 
-        let zero_date = vec![
-            Datum::Int(5),
-            Datum::Null,
-            Datum::Date(0, 0, 0, 0, 0, 0, 0),
-        ];
+        let zero_date = vec![Datum::Int(5), Datum::Null, Datum::Date(0, 0, 0, 0, 0, 0, 0)];
         let (_, params) = pg_page(&statement, &units, Some(&zero_date), &types, 64, None).unwrap();
-        assert_eq!(params.len(), 1, "NULL and zero-date components bind as NULL");
+        assert_eq!(
+            params.len(),
+            1,
+            "NULL and zero-date components bind as NULL"
+        );
         assert!(pg_page(&statement, &units, Some(&after[..2]), &types, 64, None).is_err());
         let (first, empty) = pg_page(&statement, &units, None, &types, 64, None).unwrap();
         assert!(first.contains("LIMIT 64"), "{first}");

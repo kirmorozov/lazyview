@@ -112,7 +112,7 @@ where
         .map(|(i, part)| {
             let expr = Expr::Nested(Box::new(units[i].clone()));
             match part {
-                Some(&at) => binary(expr, BinaryOperator::Eq, param(at)),
+                Some(at) => binary(expr, BinaryOperator::Eq, param(*at)),
                 None => Expr::IsNull(Box::new(expr)),
             }
         })
@@ -140,18 +140,18 @@ where
     for (unit, after) in units.iter().zip(after) {
         let expr = Expr::Nested(Box::new(unit.clone()));
         match after {
-            Some(&at) => {
+            Some(at) => {
                 let mut term = resume_prefix(&prefix, units, &mut param);
                 let later = match nulls {
                     NullOrder::Last => or_all(vec![
-                        binary(expr.clone(), BinaryOperator::Gt, param(at)),
+                        binary(expr.clone(), BinaryOperator::Gt, param(*at)),
                         Expr::IsNull(Box::new(expr.clone())),
                     ]),
-                    NullOrder::First => binary(expr.clone(), BinaryOperator::Gt, param(at)),
+                    NullOrder::First => binary(expr.clone(), BinaryOperator::Gt, param(*at)),
                 };
                 term.push(later);
                 terms.push(and_all(term));
-                prefix.push(Some(at));
+                prefix.push(Some(*at));
             }
             None => {
                 if nulls == NullOrder::First {
@@ -1165,7 +1165,16 @@ mod page_tests {
     fn postgres_source_pages_use_the_output_text_wrapper() {
         let units = units(Family::Postgres);
         let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
-        let (sql, _) = page_for_test(Family::Postgres, &st, &units, None, 2, NullOrder::Last, Some(2)).unwrap();
+        let (sql, _) = page_for_test(
+            Family::Postgres,
+            &st,
+            &units,
+            None,
+            2,
+            NullOrder::Last,
+            Some(2),
+        )
+        .unwrap();
         assert!(sql.contains("pg_catalog.format"), "{sql}");
         assert!(sql.contains("_lv_page"), "{sql}");
         assert!(sql.contains("c1"), "{sql}");
@@ -1176,9 +1185,15 @@ mod page_tests {
         let units = units(Family::Postgres);
         let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
         let after = vec![Some(0); 3];
-        assert!(
-            page_for_test(Family::Postgres, &st, &units, Some(&after), 2, NullOrder::Last, None)
-                .is_err()
-        );
+        assert!(page_for_test(
+            Family::Postgres,
+            &st,
+            &units,
+            Some(&after),
+            2,
+            NullOrder::Last,
+            None
+        )
+        .is_err());
     }
 }
