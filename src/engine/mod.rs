@@ -377,20 +377,17 @@ struct Lag {
 /// [`owe_excluded_target`]. The two shapes are the two reasons a round skips a target: it is
 /// re-deriving the view (so nothing is knowable per key), or it applied the units it carried while
 /// this target stood aside.
-enum RoundDebt<'a> {
+enum RoundDebt {
     /// A whole-view round: a rebuild, or a change no key list can name. `posted` marks the debt as
     /// #214-posted as well, the way `note_refresh` does when the round's changes postdate a
     /// claimed retry's read; the rebuild that excludes a maintained target is not that case, and
     /// says so with `false`.
     WholeView { posted: bool },
-    /// The units the round carried for the targets it wrote, owed to the one it did not; `all` is a
-    /// whole-view debt the engine cannot list per key either (a cascade gap window, an XA COMMIT the
-    /// reader never saw, a change no trace could follow).
-    Units {
-        units: &'a UnitSet,
-        partial: &'a [UnitSet],
-        all: bool,
-    },
+    /// The units the round carried for the targets it wrote, owed to the one it did not. The sets
+    /// live in one shared [`lag::Fed`], so every excluded target takes a reference rather than a
+    /// copy of the round's buffer; `all` is a whole-view debt the engine cannot list per key either
+    /// (a cascade gap window, an XA COMMIT the reader never saw, a change no trace could follow).
+    Units { fed: Arc<lag::Fed>, all: bool },
 }
 
 /// Where a behind target's held bytes are, as reported by [`lag_holders_of`].
@@ -641,6 +638,22 @@ struct Catch {
     since: Option<Position>,
 }
 
+/// A re-plan requested while another version is being built. This is a request to
+/// reconsider and, when the reads are unchanged, adopt a plan after that build; it is
+/// deliberately not a `ViewDirty::rebuild` debt.
+#[derive(Debug, Clone)]
+struct PendingReplan {
+    /// The queued action: `freeze` stops maintaining the live version while it is re-planned.
+    freeze: bool,
+    /// All reasons accumulated for this request, including `InFlightReplan`.
+    reasons: RebuildReasons,
+    /// The queued request's deadline. A deferred request is already due, so its follow-up is
+    /// immediate once the build in flight finishes.
+    due: Instant,
+    /// The oldest position held back by the request, if one was already known.
+    since: Option<Position>,
+}
+
 struct Slot {
     def_id: u64,
     name: String,
@@ -725,8 +738,9 @@ struct Slot {
     /// (a test, a canary, a restart in place) and each of them owes the line to its own operator
     /// again; per view, because the frequency is the counters' job and this line is the fact.
     loud_global_read: bool,
-    /// Re-plan once the build in flight is done (its source data was replaced meanwhile).
-    replan_after: bool,
+    /// A non-freezing re-plan deferred while `next` is running. The request keeps its action,
+    /// reasons, due time and floor until the build finishes and the plan can be reconsidered.
+    pending_replan: Option<PendingReplan>,
     /// A rebuild was asked for when the binlog was here: cleared once a build started at or
     /// after this position is live.
     rebuild_asked: Option<Position>,
@@ -1615,14 +1629,21 @@ impl ReplanQueue {
         );
     }
 
-    /// Removes one queued re-plan and its ordered-index key. Cost: one hash-map remove and one
-    /// O(log R) ordered-index remove, once per due re-plan handled by a flush. If the removed
-    /// deadline was the cached minimum, one leftmost-edge read restores it; that is removal work,
-    /// never the per-item check.
+    /// Removes one queued re-plan and its ordered-index key. Cost (guard R3): one expected-O(1)
+    /// hash-map remove and one O(log R) ordered-index remove by its exact `(deadline, id)` key,
+    /// once per due re-plan handled by a flush (R scheduled entries). If the removed deadline was
+    /// the cached minimum, one leftmost-edge read (`keys().next()`, an O(log R) descent that yields
+    /// one key) restores it; no other entry is visited. Nothing is allocated (both removes only
+    /// free) and no SQL is issued. The test-only counter records the removed entry and the
+    /// leftmost read, pinned by `replan_due_and_remove_work_follows_due_entries_at_two_sizes`.
     fn remove(&mut self, id: &u64) -> Option<(Instant, bool, RebuildReasons)> {
         let entry = self.entries.remove(id)?;
+        #[cfg(test)]
+        crate::metrics::work::replan_queue_visit();
         self.deadlines.remove(&(entry.0, *id));
         if self.earliest_deadline == Some(entry.0) {
+            #[cfg(test)]
+            crate::metrics::work::replan_queue_visit();
             self.earliest_deadline = self.deadlines.keys().next().map(|(deadline, _)| *deadline);
         }
         Some(entry)
@@ -1637,14 +1658,21 @@ impl ReplanQueue {
         self.earliest_deadline
     }
 
-    /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush,
-    /// the ordered range visits D due entries and does one hash-map lookup per due entry; future
-    /// entries are not visited. The returned Vec holds D entries and may grow amortized; the flush
-    /// sorts that snapshot by definition id, as before. No SQL query is issued here.
+    /// Snapshots only the entries due at `now`, in deadline order. Cost (guard R3): once per flush.
+    /// `range(..=(now, u64::MAX))` seeks the ordered index once (O(log R), R scheduled entries) and
+    /// yields exactly the keys whose deadline is at most `now`: a key `(deadline, id)` is at most
+    /// `(now, u64::MAX)` only when `deadline <= now`, so a future entry is never yielded. Each of
+    /// the D yielded keys costs one expected-O(1) hash-map lookup and a copy of fixed-size fields.
+    /// The Vec is empty without allocating when D = 0 and otherwise grows amortized to D entries;
+    /// the flush sorts that snapshot by definition id, as before. No SQL query is issued here. The
+    /// test-only counter records each yielded key, pinned by
+    /// `replan_due_and_remove_work_follows_due_entries_at_two_sizes`.
     fn due(&self, now: Instant) -> Vec<(u64, bool, RebuildReasons)> {
         self.deadlines
             .range(..=(now, u64::MAX))
             .filter_map(|((_, id), _)| {
+                #[cfg(test)]
+                crate::metrics::work::replan_queue_visit();
                 self.entries
                     .get(id)
                     .map(|(_, freeze, reasons)| (*id, *freeze, *reasons))
@@ -1987,6 +2015,11 @@ struct Engine {
     pg_ack_recheck: Option<Instant>,
     /// The PostgreSQL flush asked for the stream to be re-opened at the saved cursor.
     pg_reopen: bool,
+    /// The visibility answer of the PostgreSQL flush running now (E3b, lv-super's ruling: the
+    /// minimal flush fence): what `flush_draining` asked the stream's [`crate::pgsrc::fence`] once
+    /// before the flush, mapped by `pgsrc::fence::flush_step`, and what [`Engine::fence`] answers for
+    /// the whole of that flush. `None` outside it (and always on the MySQL family).
+    pg_fence: Option<crate::pgsrc::fence::FlushStep>,
     /// A PostgreSQL source's first build wave (E3a): the ONE exported snapshot every build the
     /// start begins reads at, `Some` only while the start begins those builds
     /// (`Engine::load_slots`). Each build holds its own clone until its read has taken the snapshot;
@@ -2730,6 +2763,10 @@ struct BuildSpec {
     check_side: bool,
     /// Refuse if a table `<name>` exists (one lazyview did not create).
     check_table: bool,
+    /// The managed, ready metadata row also permits the one-time pre-marker adoption check.
+    legacy: bool,
+    /// The definition's metadata row also identifies an interrupted build's pre-marker side table.
+    legacy_side: bool,
     /// The view's declared secondary indexes (#278, D1): created on the shadow table before it
     /// is filled — the one place a FULLTEXT index may be built (never a live `ALTER`), and where
     /// an over-budget or unsupported declaration fails the build before any target DDL.

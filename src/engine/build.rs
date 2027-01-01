@@ -120,16 +120,25 @@ impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
     /// the same leadership gate as every other write (lv-super ruling 1, A-06): a replaced or
     /// not-yet-provable instance drops nothing on a target.
-    pub(super) async fn drop_shadow(&mut self, t: &str, name: &str) {
+    pub(super) async fn drop_shadow(&mut self, t: &str, name: &str, def_id: u64) {
         if leader_holds(&self.leader_state) {
             return;
         }
         let (ts, shadow) = (self.targets[t].schema.clone(), target::shadow_name(name));
-        let _ = self
+        let marker = target::marker(name, def_id);
+        let dropped = self
             .on_target(t, async |c, _| {
-                c.drop_table(&ts, &shadow, &Metrics::default()).await
+                c.drop_table(&ts, &shadow, &marker, &Metrics::default())
+                    .await
             })
             .await;
+        if let Err(e) = dropped {
+            if target::is_foreign_table(&e) {
+                error!(view = %name, target = %t, "{e:#}");
+            } else {
+                debug!(view = %name, target = %t, "dropping shadow failed: {e:#}");
+            }
+        }
     }
 
     /// Starts building a new version in the background on `targets` (`partial`: adds them to
@@ -157,6 +166,101 @@ impl Engine {
         }
     }
 
+    ///
+    /// Cost (guard R3): called once for a successful non-deferred re-plan and for other explicit
+    /// build requests, never per row/event. It can return before spawning on `panic_halted`, a
+    /// PostgreSQL state-read error, or a read-barrier error, skipping the final route rebuild. Let
+    /// S be slots, T the largest old/new/live/slot target-list length, L slot definition bytes, G
+    /// global `Engine.targets` BTreeMap entries, A asked entries and A_bytes their removed
+    /// key/error payload bytes, D/F/B the slot's declaration/failed/built record counts, X total
+    /// slot-target entries and N total slot declarations, O owners entries for one target, M
+    /// current-view declarations, H state rows returned by the metadata query, R state-row text
+    /// bytes in new or replaced shown rows (including hash/mode/detail/error and key strings), Owed
+    /// owed-row BTreeSet entries, J live table-head entries, Y rendered plan/access text and cloned
+    /// plan-metadata bytes, W GTID entry/token/text work inspected on a dirty wait render, U
+    /// rendered wait-text bytes (capped by `meta::MAX_CURSOR_BYTES`), E
+    /// endpoint/DSN/config/schema/view/target/last-GTID/database-error text bytes, and P
+    /// top-level plan/access entries (including aliases and cascades), N_union UNION branch
+    /// plans/buffers visited recursively, A_union their alias/image entries, P_union their
+    /// plan/access/cascade entries and name/text bytes, D_mode UNION mode-detail text bytes, and I
+    /// the per-IntSet len/bytes bound (at least one; default backend O(1), roaring partitions).
+    /// V_old counts owned entries and nested
+    /// bytes in the taken Next (dirty/cache/recent/done/refused/carry/swapped/lock_wait/targets and
+    /// any uniquely held plan), F_sweep the sweep's failed-target entries and error-text bytes, and
+    /// Q_sweep keys, target entries and error-text bytes in its at-most-two queued sweep events.
+    /// Replacing reads live/next dirty reason bits in O(1). The routine check does one Arc pointer
+    /// comparison and at most T live-target/name comparisons in O(T+name bytes), stopping at the
+    /// first mismatch. Clearing a sweep aborts one driver in O(1), then drops F_sweep failed
+    /// entries and at most two queued events in O(F_sweep+Q_sweep) plus their payload destructors,
+    /// with no SQL in the drop itself. Taking the old next aborts one task in O(1), and its later
+    /// field destruction deallocates V_old entries/nested bytes with no SQL or new collection
+    /// allocation. Comparing its name/targets is O(T+name bytes), stopping at the first mismatch;
+    /// if they differ, the drop loop makes at most T `drop_shadow` calls, each with an O(log G)
+    /// target-map lookup plus target-name bytes, schema/shadow-name/error allocations, and at most
+    /// one best-effort target DROP TABLE (a leadership hold issues none). `asked.retain` walks A
+    /// entries and each `targets.contains` scans at most T targets, stopping at the first match:
+    /// O(A*T) target comparisons plus string bytes, in place with no SQL or new collection
+    /// allocation; removed key/error payloads are destroyed in O(A_bytes). Hash/decl-hash clones
+    /// cost their string bytes. On this re-plan path `plan_head` does one Arc pointer check and at
+    /// most one Position clone; its generic live fallback walks J table-head entries and clones the
+    /// initial catalog head plus up to J candidates (J+1 Positions, file-name bytes each).
+    /// `read_check_for` is O(1) plus an Arc clone; if it replaces a read_check, V_rc counts
+    /// uniquely owned parsed-AST/catalog-info entries and nested bytes destroyed in O(V_rc), with
+    /// no SQL or new collection allocation. Read-barrier preparation runs once per `start_next`:
+    /// with no read role it returns before any GTID-set walk. Otherwise a clean cache does no set
+    /// walk, while a dirty cache does O(W) entry/token/text work and allocates intermediate/result
+    /// text in O(W+U) once per set change; `executed_wait_text_owned` then clones the cached result
+    /// once in O(U), so a dirty render and owned clone have separate allocations. `last_gtid` is
+    /// cloned at most once when `rb_target` is None. ReadBarrier/task construction allocates one
+    /// struct/task and any task-local channel state, plus O(E)
+    /// endpoint/DSN/config/schema/view/target string clones and Arc refcounts. Optional test
+    /// configuration performs at most three definition-marker scans in O(L) per `start_next` (build
+    /// delay, read-check misread, and panic hook); hooks-off is O(1), and a fired panic allocates
+    /// one message String. Error returns use `slot_error`: one slot name/hash/targets/plan clone
+    /// (O(T) target entries plus string bytes and an Arc clone), then the per-target state-write
+    /// and 17-depth update_blocked bounds above; E bounds error text and Position/String
+    /// destruction is proportional to its bytes. A non-routine build issues one
+    /// `load_state_for_definition` query returning H rows (O(H) rows plus field bytes), then one
+    /// `set_state` per T target. Each `set_state` computes `AccessPlan::of` and formats its access
+    /// text (O(P+P_union+Y) work and allocation/destruction, including branch-prefix Strings in Y),
+    /// clones its row/key strings (O(R) text
+    /// bytes),
+    /// scans S slots in `write_row`, allocates any fixed parameter Vec, and may grow the shown map
+    /// and owed-row set (O(log(Owed+1)) set operations per target). For a UNION plan, `mode_name`
+    /// also visits N_union branch modes and allocates a detail Vec/joined string in O(N_union+D_mode)
+    /// per `set_state`. It issues at most two metadata statements; a leadership hold issues none and
+    /// records an owed row. This part is
+    /// O(T*(P+P_union+N_union+D_mode+Y+R+S+E+log(Owed+1))) plus O(H) row work and at most 2T
+    /// metadata writes, not per
+    /// event. The specs Vec is allocated in O(T), and construction walks T targets. For each it
+    /// does a live-target contains scan of at most T targets, stopping at the first match, an O(log G) `Engine.targets` BTreeMap lookup plus target-name bytes, `decls_for` O(D*(F+1)) plus
+    /// declaration/fingerprint bytes, clones and fingerprint String allocations, `pk_for_build`
+    /// O(T*F), `built_names` O(B) plus matching-name clones, and target setting/string clones. On
+    /// PostgreSQL, `decl_naming` also scans S slots, X slot-target entries and N declarations to
+    /// build owners/mine, then can do O(M*O + M^2 + O^2) owner comparisons per target (O<=N, M<=D)
+    /// plus string-byte comparisons; summed over the T targets, a conservative bound is O(T*(log G+S+X+N+D*N+D^2+N^2)), with owners/mine/taken/shared Vec allocation/destruction and
+    /// owner/name String allocations. Target/failed-record `any` scans stop at the first match.
+    /// State/owned hash lookups are average O(1) plus key hashing; the target map lookups are the
+    /// O(log G) BTreeMap lookups above. These are slot/declaration/target walks, never row/event
+    /// walks. Logging/target joining and `AccessPlan::of` add O(T+E+P+P_union+Y) work and
+    /// target-name/access/text allocations, with branch-prefix Strings included in Y. Reason labels
+    /// and `built_with_reasons` walk only the fixed reason bits (at most 64), with bounded
+    /// label/counter allocations and expected-O(1) map work per set reason. Next initialization uses
+    /// `ViewDirty::for_plan`: top-level aliases are bounded by P; for a UNION plan it visits N_union
+    /// branch buffers and A_union alias/image entries in O((N_union+A_union)*I), allocating one dirty
+    /// buffer/images Vec per branch and linking totals, with no key walk. It initializes a seeding
+    /// log option (its Vec is empty until rows are logged); the cascade-seed check is skipped for
+    /// UNION by `plan.branches.is_none()`, otherwise it scans top-level plan cascades until a mapped
+    /// one (bounded by P). It clones one boundary Position file String. The final `rebuild_routes` has its separate bound above; a subsequent panic halt or
+    /// caller-owned route rebuild may call it once more outside this function (those are separate
+    /// per-call-site costs). The optional `update_blocked` tail starts at depth 0; its `depth > 16`
+    /// guard permits 17 depth values. With one upstream per slot, that is at most 17S visits, each
+    /// scanning S slots and allocating a waiting Vec (O(17S^2) slot/Vec work), and at most 17X
+    /// target `set_state` calls with the bound above (at most 34X metadata writes). Error/target
+    /// strings and waiting Vec allocations are included in those bounds. The spawned `build_task`
+    /// is separate asynchronous work with its own chunk/target bounds and source/target SQL, not a
+    /// hidden per-event walk or part of the metadata-write count here.
+    /// pre-existing on main, unchanged by #1070.
     pub(super) async fn start_next(
         &mut self,
         idx: usize,
@@ -205,7 +309,7 @@ impl Engine {
             n.task.abort();
             if n.name != name || n.targets != targets {
                 for t in &n.targets {
-                    self.drop_shadow(t, &n.name).await;
+                    self.drop_shadow(t, &n.name, self.slots[idx].def_id).await;
                 }
             }
         }
@@ -256,6 +360,16 @@ impl Engine {
                     .as_ref()
                     .map(|l| l.name == name && l.targets.contains(t))
                     .unwrap_or(false);
+                let legacy = self.owned.contains_key(&key)
+                    && (routine
+                        || state
+                            .get(&key)
+                            .is_some_and(|r| r.managed && r.state == "ready"));
+                let legacy_side = self.owned.contains_key(&key)
+                    && (routine
+                        || state
+                            .get(&key)
+                            .is_some_and(|r| r.managed && r.definition_id == def_id));
                 BuildSpec {
                     target: t.clone(),
                     // #278: what this target still wants; a declaration recorded failed on it is
@@ -277,6 +391,8 @@ impl Engine {
                             .map(|r| r.definition_id == def_id)
                             .unwrap_or(false),
                     check_table: !(self.owned.contains_key(&key) || live_has),
+                    legacy,
+                    legacy_side,
                     naming: self.decl_naming(t.as_str(), &name),
                     // What the engine built here from a declaration: the read that decides what the
                     // operator made by hand must not count its own indexes as the operator's.
@@ -1021,7 +1137,7 @@ impl Engine {
             let held = buffer_bytes(&n.dirty);
             n.task.abort();
             for t in &n.targets {
-                self.drop_shadow(t, &n.name).await;
+                self.drop_shadow(t, &n.name, self.slots[*i].def_id).await;
             }
             let l = self.slots[*i]
                 .live
@@ -1590,8 +1706,20 @@ impl Engine {
                     self.metrics.clone(),
                 );
                 let name = n.name.clone();
+                let marker = target::marker(&name, self.slots[i].def_id);
                 self.on_target(&t, async |c, _| {
-                    target::swap(c, kind, &ts, &name, swap_wait, session_wait, true, &m).await
+                    target::swap(
+                        c,
+                        kind,
+                        &ts,
+                        &name,
+                        &marker,
+                        swap_wait,
+                        session_wait,
+                        true,
+                        &m,
+                    )
+                    .await
                 })
                 .await
             };
@@ -1657,7 +1785,7 @@ impl Engine {
                         }
                         for t in &n.targets {
                             if !n.swapped.contains(t) {
-                                self.drop_shadow(t, &n.name).await;
+                                self.drop_shadow(t, &n.name, self.slots[i].def_id).await;
                             }
                         }
                         return; // `n` is dropped: the live version stays as it was.
@@ -1949,6 +2077,7 @@ impl Engine {
             }
             let s = &mut self.slots[i];
             let retired = std::mem::take(&mut s.retired);
+            let def_id = s.def_id;
             for (name, t) in retired {
                 if (name == n.name && n.targets.contains(&t))
                     || self
@@ -1959,7 +2088,7 @@ impl Engine {
                 {
                     continue;
                 }
-                self.drop_owned(&name, &t).await;
+                self.drop_owned(&name, &t, Some(def_id)).await;
             }
         }
         if was_live_same_plan && !n.partial {
@@ -2000,7 +2129,7 @@ impl Engine {
             live_dirty.merge(back);
             lower_since(&mut since, Some(n.started.clone()));
         }
-        let replan_after = std::mem::take(&mut self.slots[i].replan_after);
+        let pending_replan = std::mem::take(&mut self.slots[i].pending_replan);
         let recent = std::mem::take(&mut n.recent);
         // Ids the live version's buffer receives from the build (and of those already pending).
         let mut carried = (pending_ids(&live_dirty, &n.plan), 0);
@@ -2068,9 +2197,9 @@ impl Engine {
         self.slots[i].sync_declared_keys();
         // The build seeded a cascade cache for this version: a target on the core runs with it.
         self.reseed_core_cache(def_id);
-        if replan_after {
-            // The upstream data changed during this build: build once more from a new plan.
-            self.schedule_replan(def_id, false, false, RebuildReason::InFlightReplan);
+        if let Some(pending) = pending_replan {
+            // The source data changed during this build: reconsider the plan after it becomes live.
+            self.schedule_pending_replan(def_id, pending);
         }
         self.rebuild_routes();
         let on_source = self.slots[i]
@@ -2643,6 +2772,9 @@ pub(super) async fn swap_task(
                 // second loop here). A lock-wait failure is remembered so the binlog loop never
                 // retries this target (N-02): it is left to the next rebuild.
                 let r = target::while_answering(&opts, kind, target_timeout, &metrics, async {
+                    let marker = check
+                        .clone()
+                        .unwrap_or_else(|| target::marker(&name, def_id));
                     if let Some(marker) = &check {
                         if foreign_table(&mut c, &schema, &name, marker).await {
                             bail!("a table `{name}` appeared during the build");
@@ -2654,6 +2786,7 @@ pub(super) async fn swap_task(
                         kind,
                         &schema,
                         &name,
+                        &marker,
                         swap_lock_wait_s,
                         lock_wait_s,
                         false,
@@ -2725,6 +2858,38 @@ pub(super) async fn foreign_table(
         && c.table_marker(schema, name).await.ok().flatten().as_deref() != Some(marker)
 }
 
+/// The legacy upgrade check. A pre-marker table is adopted only when lazyview's own managed,
+/// ready metadata row identifies it and its current layout and row key still match. Once adopted,
+/// the marker is checked exactly like every newer table; an unmarked orphan is never guessed at.
+pub(super) async fn own_table_for_build(
+    c: &mut target::Conn,
+    kind: target::Kind,
+    schema: &str,
+    name: &str,
+    marker: &str,
+    layout: &Layout,
+    legacy: bool,
+) -> Result<bool> {
+    let Some(table_kind) = c.table_kind(schema, name).await? else {
+        return Ok(true);
+    };
+    let current = c.table_marker(schema, name).await?;
+    if current.as_deref() == Some(marker) {
+        return Ok(true);
+    }
+    if current.is_some() || !legacy || table_kind != "BASE TABLE" {
+        return Ok(false);
+    }
+    let columns = c.table_columns(schema, name).await?;
+    if !target::layout_matches(kind, layout, &columns)
+        || !c.has_row_index(schema, name, layout).await?
+    {
+        return Ok(false);
+    }
+    c.mark_table(schema, name, marker).await?;
+    Ok(true)
+}
+
 /// Connects to a build target, runs its ownership checks and creates the shadow table. The connect
 /// has its own bound. The statements after it run for as long as the target answers a connect of
 /// its own, asked every `bound` (`LAZYVIEW_TARGET_TIMEOUT_MS`, [`target::while_answering`]). Their
@@ -2774,6 +2939,23 @@ pub(super) async fn prepare_target(
                     bail!("refusing to build `{name}`: table `{ts}`.`{side}` on target {t} exists and was not created by lazyview for this view");
                 }
             }
+        } else {
+            for side in [target::shadow_name(name), target::old_name(name)] {
+                if c.table_kind(ts, &side).await?.is_some()
+                    && !own_table_for_build(
+                        &mut c,
+                        spec.kind,
+                        ts,
+                        &side,
+                        &spec.marker,
+                        layout,
+                        spec.legacy_side,
+                    )
+                    .await?
+                {
+                    return Err(crate::target::foreign_table_error(ts, &side));
+                }
+            }
         }
         if spec.check_table {
             if let Some(k) = c.table_kind(ts, name).await? {
@@ -2784,6 +2966,19 @@ pub(super) async fn prepare_target(
                     );
                 }
             }
+        } else if c.table_kind(ts, name).await?.is_some()
+            && !own_table_for_build(
+                &mut c,
+                spec.kind,
+                ts,
+                name,
+                &spec.marker,
+                layout,
+                spec.legacy,
+            )
+            .await?
+        {
+            return Err(crate::target::foreign_table_error(ts, name));
         }
         target::create_shadow_marked(&mut c, spec.kind, ts, name, layout, &spec.marker, metrics)
             .await
@@ -3547,8 +3742,18 @@ pub(super) async fn build_task(
                     return Ok(false);
                 }
                 let m = &metrics;
-                target::swap(c, spec.kind, ts, &name, swap_lock_wait_s, lock_wait_s, false, m)
-                    .await
+                target::swap(
+                    c,
+                    spec.kind,
+                    ts,
+                    &name,
+                    &spec.marker,
+                    swap_lock_wait_s,
+                    lock_wait_s,
+                    false,
+                    m,
+                )
+                .await
                     .map(|()| true)
             })
             .await;

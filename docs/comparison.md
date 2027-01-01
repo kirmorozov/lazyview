@@ -7,6 +7,10 @@ fresh** (recomputed on a schedule, maintained in the writer's transaction, maint
 MySQL-family binlog (MySQL, Percona Server or MariaDB) as a replica and maintains plain tables, on the
 source server or on others. This page places it next to the alternatives so you can pick the right tool.
 
+For MySQL-family systems of record that want aggregates, roll-ups and pre-joined reads served from
+plain tables without a second database to feed, lazyview is not a caching proxy: you query the view
+tables explicitly.
+
 Facts about other projects are as of 2026-11; check their documentation for the current state.
 
 ## Comparison
@@ -32,7 +36,7 @@ options for a MySQL / MariaDB source.
 
 * **Results are plain tables in your database, maintained from the binlog, with non-locking source reads.**
   lazyview connects as a replica, re-reads only the affected rows or groups with non-locking `SELECT`s and writes
-  only what differs (`README.md` "How it works"; `docs/internals.md` "Non-blocking reads, diff writes"). There
+  only what differs (`docs/internals.md` "How it works" and "Non-blocking reads, diff writes"). There
   is no trigger, no proxy, no extension, no queue, and no second query engine: readers run `SELECT … FROM
   customer_totals`.
 * **Incremental by default, for a wide SQL subset.** Select/join views (with DISTINCT, subqueries,
@@ -71,12 +75,12 @@ options for a MySQL / MariaDB source.
 
 ## When not to use lazyview
 
-* **You need the view to be transaction-consistent with the source.** lazyview is asynchronous: a view lags the
-  binlog by the batch window plus the refresh (`docs/internals.md` "De-duplication"). Use a plain `VIEW`, triggers,
+* **You need the view to be transaction-consistent with the source.** lazyview is not
+  transaction-consistent: a view lags the binlog by the batch window plus the refresh (`docs/internals.md` "De-duplication"). Use a plain `VIEW`, triggers,
   or (on Postgres) `pg_ivm`.
 * **Your source is not MySQL, MariaDB or Percona Server.** PostgreSQL as a source is in development;
   the published build refuses a `postgres://` source DSN, and other sources are not supported
-  (`README.md` "Supported servers").
+  (`docs/server-setup.md` "Supported servers").
 * **The definition is `full`-mode and expensive.** `UNION`, non-deterministic functions such as `NOW()`,
   recursive CTEs, `LIMIT` without `ORDER BY` and the other constructs listed in `docs/views.md` "What makes a view
   full" are rebuilt whole, at most once per `LAZYVIEW_FULL_REFRESH_MS`. If most of your views are of that kind, a

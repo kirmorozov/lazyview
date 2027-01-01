@@ -234,16 +234,183 @@ fn virtual_integers_clip_and_nesting_is_bounded() {
         ),
         m => panic!("{m:?}"),
     }
-    // 8-way fan-out per level: h2 is 64 references, h3 512.
+    // 8-way fan-out per level, counting nested references too: h1 is 16 references (8 nested h0,
+    // each one reference plus its base column), h2 is 136, and h3 is past the budget.
     assert_eq!(plan("SELECT id, h2 FROM vg").mode, Mode::Spj);
     for k in [3, 6, 7] {
-        let n = 8usize.pow(k);
         match plan(&format!("SELECT id, h{k} FROM vg")).mode {
             Mode::Full(r) => assert_eq!(
                 r,
-                format!("VIRTUAL generated column `vg`.`h{k}` expands to {n} base-column references (budget 256): its nested VIRTUAL columns are copied per reference")
+                format!("VIRTUAL generated column `vg`.`h{k}` expands to more than 256 references (budget 256): its nested VIRTUAL columns are copied per reference")
             ),
             m => panic!("h{k}: {m:?}"),
         }
     }
+}
+
+/// Guard R3 (#1070): a nested VIRTUAL reference is counted even when its own form reads no base
+/// column. Eight constant references per level measured 0 at every depth, so a 3-level chain was
+/// inlined 8^3 times; now h3's count is past the budget and it is refused.
+#[test]
+fn virtual_constant_fan_out_is_refused_by_the_budget() {
+    use crate::catalog::Generated;
+    let col = |n: &str, dt: &str, ct: &str| Column::new(n, dt, ct, None, None, None, false);
+    let gen = |mut c: Column, expr: &str, deps: Vec<usize>| {
+        c.generated = Some(Generated {
+            expr: expr.into(),
+            stored: false,
+            deps: Some(deps),
+        });
+        c
+    };
+    let mut vz = vec![
+        col("id", "int", "int"),
+        gen(col("z0", "bigint", "bigint"), "1", vec![]),
+    ];
+    for k in 1..4 {
+        let prev = format!("`z{}`", k - 1);
+        vz.push(gen(
+            col(&format!("z{k}"), "bigint", "bigint"),
+            &format!("greatest({})", vec![prev; 8].join(",")),
+            vec![k],
+        ));
+    }
+    let mut cat = wide_catalog();
+    let (k, t) = typed("vz", vz, &[0]);
+    cat.insert(k, t);
+    let plan = |sql: &str| {
+        let d = parse_definition(&format!("CREATE VIEW v AS {sql}")).unwrap();
+        analyzer_plan(&d, "db", &cat).unwrap_or_else(|e| panic!("{sql}: {e:#}"))
+    };
+    // z2: 8 nested z1, each 1 + (8 nested z0, each 1 + 0) = 8 * (1 + 8) = 72 references.
+    assert_eq!(plan("SELECT id, z2 FROM vz").mode, Mode::Spj);
+    assert_eq!(
+        plan("SELECT id, z3 FROM vz").mode,
+        Mode::Full("VIRTUAL generated column `vz`.`z3` expands to more than 256 references (budget 256): its nested VIRTUAL columns are copied per reference".into())
+    );
+}
+
+/// Guard R3 (#1070): the sizing walk stops at the budget. A flat expression of 10 000 base-column
+/// references is refused after about `VIRTUAL_BUDGET` visits of its nodes, not after all of them
+/// (the counts are the walk's own: `SIZE_VISITS` for the callback, `ARGUMENT_NODE_CHECKS` for every
+/// node the argument-kind visitor checks, keyword arguments included).
+#[test]
+fn virtual_sizing_stops_at_the_budget() {
+    use crate::analyze::{virtual_expansion, SIZE_VISITS};
+    use crate::analyzer::ARGUMENT_NODE_CHECKS;
+    use crate::catalog::Generated;
+    let refs = 10_000;
+    let expr = format!("greatest({})", vec!["`a`"; refs].join(","));
+    let col = |n: &str, dt: &str, ct: &str| Column::new(n, dt, ct, None, None, None, false);
+    let mut h = col("h", "bigint", "bigint");
+    h.generated = Some(Generated {
+        expr,
+        stored: false,
+        deps: Some(vec![1]),
+    });
+    let (_, t) = typed(
+        "vh",
+        vec![col("id", "int", "int"), col("a", "bigint", "bigint"), h],
+        &[0],
+    );
+    SIZE_VISITS.with(|v| v.set(0));
+    ARGUMENT_NODE_CHECKS.with(|v| v.set(0));
+    let r = virtual_expansion("v", &t, 2, Family::Mysql);
+    let visits = SIZE_VISITS.with(|v| v.get());
+    let checks = ARGUMENT_NODE_CHECKS.with(|v| v.get());
+    assert_eq!(
+        r.unwrap_err(),
+        "VIRTUAL generated column `vh`.`h` expands to more than 256 references (budget 256): its nested VIRTUAL columns are copied per reference"
+    );
+    assert!(visits <= 2 * 256, "{visits} visits for {refs} references");
+    assert!(
+        checks <= 2 * 256,
+        "{checks} node checks for {refs} references"
+    );
+}
+
+/// Guard R3 (#1070), round 9: the whole VIRTUAL expansion of one reference is counted at four sizes:
+/// one term over 64 columns (the fixed part), then 256 terms over 64 columns (the 1x base), 2560
+/// terms over 64 columns (10x the terms) and 256 terms over 640 columns (10x the columns). Each term
+/// is a keyword call with one identifier that names no column, so every lookup of it scans all C
+/// columns: the worst case. Counted, whichever walk makes them: the sizing walk's visits
+/// (`SIZE_VISITS`), the visitor's checks (`ARGUMENT_NODE_CHECKS`) and every column entry that
+/// `TableInfo::col_index` compares (`COLUMN_PROBES`, the catalog walk).
+#[test]
+fn virtual_expansion_work_is_linear_in_terms_and_columns() {
+    use crate::analyze::{virtual_expansion, SIZE_VISITS};
+    use crate::analyzer::ARGUMENT_NODE_CHECKS;
+    use crate::catalog::{Generated, COLUMN_PROBES};
+    #[derive(Clone, Copy, Debug)]
+    struct Work {
+        terms: usize,
+        cols: usize,
+        visits: usize,
+        checks: usize,
+        probes: usize,
+    }
+    let work = |terms: usize, cols: usize| {
+        let calls = vec!["timestampdiff(DAY, `m`, 2)"; terms].join(",");
+        let col = |n: &str, dt: &str, ct: &str| Column::new(n, dt, ct, None, None, None, false);
+        let mut h = col("h", "bigint", "bigint");
+        h.generated = Some(Generated {
+            expr: format!("greatest({calls})"),
+            stored: false,
+            deps: Some(vec![1]),
+        });
+        // The key, filler columns (none is named `m`), then the VIRTUAL column `h`.
+        let mut columns = vec![col("id", "int", "int")];
+        columns.extend((1..cols - 1).map(|i| col(&format!("k{i}"), "int", "int")));
+        columns.push(h);
+        let (_, t) = typed("vh", columns, &[0]);
+        let c = t.columns.len() - 1;
+        SIZE_VISITS.with(|v| v.set(0));
+        ARGUMENT_NODE_CHECKS.with(|v| v.set(0));
+        COLUMN_PROBES.with(|v| v.set(0));
+        // Whatever the expansion makes of the expression is counted too; its result is not asserted.
+        let _ = virtual_expansion("v", &t, c, Family::Mysql);
+        Work {
+            terms,
+            cols,
+            visits: SIZE_VISITS.with(|v| v.get()),
+            checks: ARGUMENT_NODE_CHECKS.with(|v| v.get()),
+            probes: COLUMN_PROBES.with(|v| v.get()),
+        }
+    };
+    let one = work(1, 64);
+    let base = work(256, 64);
+    let tenfold_terms = work(2560, 64);
+    let tenfold_cols = work(256, 640);
+    // Non-vacuous: each term's lookup of `m` was compared with every column at least once.
+    assert!(base.probes >= base.terms * base.cols, "{base:?}");
+    // Catalog probes per term and per (term x column) are the same at every size, exactly: a lookup
+    // of an unknown name costs one probe per column, and nothing else in the walk probes the catalog.
+    for w in [one, tenfold_terms, tenfold_cols] {
+        assert_eq!(
+            w.probes * base.terms * base.cols,
+            base.probes * w.terms * w.cols,
+            "catalog probes per term and column: {base:?} vs {w:?}"
+        );
+    }
+    // Visits and checks are linear in the terms: the extra terms add the same work per term over
+    // both steps (1 -> 256 and 256 -> 2560). The `greatest` call is the fixed part, left out here.
+    let (lo_terms, hi_terms) = (base.terms - one.terms, tenfold_terms.terms - base.terms);
+    let (lo_visits, hi_visits) = (base.visits - one.visits, tenfold_terms.visits - base.visits);
+    assert_eq!(
+        lo_visits * hi_terms,
+        hi_visits * lo_terms,
+        "sizing visits per term: {one:?} {base:?} {tenfold_terms:?}"
+    );
+    let (lo_checks, hi_checks) = (base.checks - one.checks, tenfold_terms.checks - base.checks);
+    assert_eq!(
+        lo_checks * hi_terms,
+        hi_checks * lo_terms,
+        "node checks per term: {one:?} {base:?} {tenfold_terms:?}"
+    );
+    // The table's columns enter neither the visits nor the checks: 10x the columns, the same counts.
+    assert_eq!(
+        (tenfold_cols.visits, tenfold_cols.checks),
+        (base.visits, base.checks),
+        "visits and checks with 10x the columns: {base:?} vs {tenfold_cols:?}"
+    );
 }

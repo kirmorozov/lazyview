@@ -526,6 +526,44 @@ pub(super) async fn beat_until_stop<D: LockBeat, F: WriteFence>(
     }
 }
 
+/// What [`Engine::fence`] answers on a PostgreSQL source ([`pg_fence_answer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PgFenceAnswer {
+    /// Every delivered transaction is visible: read.
+    Read,
+    /// Not yet: read nothing now, keep everything buffered.
+    Hold,
+    /// Read nothing now and re-open the stream at the saved cursor after this flush.
+    Reopen,
+    /// No answer this function may give: the MySQL-family refusal stands.
+    Refuse,
+}
+
+/// The PostgreSQL arm of [`Engine::fence`], pure (#57). `step` is the answer of the stream flush
+/// running now (E3b, lv-super's ruling of 2026-12-29 — the minimal flush fence: `flush_draining`
+/// asked `PgReader::flush_step` once before the flush, #1071's `pgsrc::fence::flush_step` mapped
+/// it), and the flush does exactly what it says: `Read` reads; `Hold` (`NotYet`, or an `Unknown` the
+/// same session can be asked again) keeps everything buffered for the next flush, within the
+/// buffers' existing bounds, with no visibility delay standing in; `Reopen` (an xid-0 batch, a
+/// closed fence session) reads nothing and re-opens the stream at the saved cursor.
+///
+/// `None` is a fence asked outside a stream flush (the DDL drain and the shutdown flush, which E3c
+/// threads the reader into): E3a's one exact answer there. While the stream has `delivered` no
+/// change of a table the views read since this run began (nor is one open now), there is no
+/// delivered transaction a read could miss — every read sees at least the state the run started
+/// from (the first wave's exported snapshot, or the saved position a resumed run's views were
+/// applied to). From the first delivered change on, the refusal stands. One match, no I/O.
+fn pg_fence_answer(step: Option<crate::pgsrc::fence::FlushStep>, delivered: bool) -> PgFenceAnswer {
+    use crate::pgsrc::fence::FlushStep;
+    match step {
+        Some(FlushStep::Read) => PgFenceAnswer::Read,
+        Some(FlushStep::Hold) => PgFenceAnswer::Hold,
+        Some(FlushStep::Reopen) => PgFenceAnswer::Reopen,
+        None if !delivered => PgFenceAnswer::Read,
+        None => PgFenceAnswer::Refuse,
+    }
+}
+
 /// Refuses a PostgreSQL source at the MySQL family's fence: the guard that makes [`Engine::fence`]
 /// a real refusal, compiled into every profile, not a `debug_assert` a release build drops.
 ///
@@ -792,18 +830,20 @@ impl Engine {
         // degradation the owner rule forbids. A PostgreSQL source's fence is its own server's
         // snapshot (`crate::pgsrc::fence`, run by the flush at the slot's boundary), never a wait.
         //
-        // E3a's one exact answer before E3c wires that fence into the flush: while the stream has
-        // delivered no change of a table the views read since this run began (`pg_delivered`, and
-        // the transaction open now), there is no delivered transaction a read could miss — every
-        // read sees at least the state the run started from (the first wave's exported snapshot,
-        // or the saved position a resumed run's views were applied to), and whatever commits later
-        // is delivered later and answered then. That is what lets a first build swap in. From the
-        // first delivered change on, the refusal below stands, unchanged.
-        if self.cfg.source_family == crate::dialect::Family::Postgres
-            && !self.pg_delivered
-            && !self.txn_view_seen
-        {
-            return Ok(true);
+        // E3b (lv-super's ruling of 2026-12-29, the minimal flush fence): inside a stream flush the
+        // answer is that flush's own server snapshot, asked once by `flush_draining`; outside one,
+        // E3a's answer, then the refusal ([`pg_fence_answer`] says which). Cost on the MySQL family:
+        // the family compare below, as before.
+        if self.cfg.source_family == crate::dialect::Family::Postgres {
+            match pg_fence_answer(self.pg_fence, self.pg_delivered || self.txn_view_seen) {
+                PgFenceAnswer::Read => return Ok(true),
+                PgFenceAnswer::Hold => return Ok(false),
+                PgFenceAnswer::Reopen => {
+                    self.pg_reopen = true;
+                    return Ok(false);
+                }
+                PgFenceAnswer::Refuse => {}
+            }
         }
         refuse_postgres_at_fence(self.cfg.source_family)?;
         // Read endpoint (PR G §3.1): the one wait of the flush is the executed **set** at the
@@ -2806,6 +2846,29 @@ mod fence_guard_tests {
             msg.contains("visibility delay is not one"),
             "the refusal must reject a configured visibility delay as a fence: {msg}"
         );
+    }
+
+    /// The PostgreSQL arm answers what the stream flush's one fence question said (E3b), and outside
+    /// a stream flush only E3a's answer: read while nothing was delivered, refuse after.
+    #[test]
+    fn a_postgres_fence_answers_the_flush_s_own_step() {
+        use crate::pgsrc::fence::FlushStep;
+        for delivered in [false, true] {
+            assert_eq!(
+                pg_fence_answer(Some(FlushStep::Read), delivered),
+                PgFenceAnswer::Read
+            );
+            assert_eq!(
+                pg_fence_answer(Some(FlushStep::Hold), delivered),
+                PgFenceAnswer::Hold
+            );
+            assert_eq!(
+                pg_fence_answer(Some(FlushStep::Reopen), delivered),
+                PgFenceAnswer::Reopen
+            );
+        }
+        assert_eq!(pg_fence_answer(None, false), PgFenceAnswer::Read);
+        assert_eq!(pg_fence_answer(None, true), PgFenceAnswer::Refuse);
     }
 
     /// The MySQL family is the fence's own family: the guard answers `Ok` and `fence` proceeds to

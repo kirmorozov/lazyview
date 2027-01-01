@@ -22,10 +22,11 @@
 //! renamed that column, and FLUSHED is the honest bar anyway: only flushed WAL survives a promote).
 //!
 //! Two facts about PG17 measured on this pair shaped this file, and each has a method for it: a
-//! freshly created idle failover slot is NOT synchronizable until it has decoded a newer snapshot record
-//! on the primary ([`advance_until_synchronized`](Self::advance_until_synchronized)), and a promoted
-//! node keeps naming the vanished standby in `synchronized_standby_slots`, which makes logical
-//! decoding wait for a confirmation that can never arrive until the entry is cleared
+//! freshly created idle failover slot can be refused until it has decoded a newer snapshot record
+//! on the primary ([`advance_until_synchronized`](Self::advance_until_synchronized)); synchronization
+//! remains asynchronous, so a slot need not be consumed before its copy becomes persistent. A
+//! promoted node also keeps naming the vanished standby in `synchronized_standby_slots`, which makes
+//! logical decoding wait for a confirmation that can never arrive until the entry is cleared
 //! ([`clear_synchronized_standby_slots`](Self::clear_synchronized_standby_slots)).
 
 use std::cell::Cell;
@@ -169,7 +170,7 @@ impl HaPair {
     /// for this purpose (it takes the rows that push the slot forward).
     ///
     /// This is the step the intuitive recipe gets wrong. Waiting for the copy right after creating the
-    /// slot hangs forever, because a fresh idle failover slot is REFUSED on every worker cycle —
+    /// slot can hang, because a fresh idle failover slot can be REFUSED on every worker cycle —
     /// measured on this pair, repeated every ~30 s:
     /// `LOG: could not synchronize replication slot "..."` / `DETAIL: Synchronization could lead to
     /// data loss, because the remote slot needs WAL at LSN 0/3000060 and catalog xmin 740, but the

@@ -71,9 +71,22 @@ pub struct PgConn {
     /// autocommit since #331), so the flag is set by the ONE statement family that does
     /// ([`PgConn::tx_block`]) and by whatever COPY a future path adds.
     pub(crate) session_open: AtomicBool,
+    /// The reads this session has prepared when it serves a PostgreSQL SOURCE (#57, E3b): the
+    /// statements of [`crate::pgsrc::read`], kept with the backend they were prepared on (a pooled
+    /// one keeps them across checkouts) and gone with it. `None`, allocating nothing, until the
+    /// session's first source read — so on every session that only writes.
+    pub(crate) reads: Option<Box<crate::pgsrc::read::Statements>>,
 }
 
 impl PgConn {
+    /// The session and its prepared reads, borrowed together: a source read runs on the one and
+    /// keeps its statement in the other ([`crate::pgsrc::read::query`]).
+    pub(crate) fn reader(
+        &mut self,
+    ) -> (&tokio_postgres::Client, &mut crate::pgsrc::read::Statements) {
+        (&self.client, self.reads.get_or_insert_with(Box::default))
+    }
+
     /// [`WriteOpts`] for a PostgreSQL target (T1.5): no packet limit, so batching is bounded by
     /// rows and bytes only (the MySQL `max_packet/2` cap is skipped — PostgreSQL has no such cap to
     /// honour) and upserts are `ON CONFLICT (row key) DO UPDATE` (rendered by T4).
@@ -666,7 +679,7 @@ impl<'a> TargetUnitsPg<'a> {
 /// runs that type's own input function on the bytes, which is how a value crosses both engines as
 /// text (T2, and why no `with-*` type feature is needed). `None` is a SQL NULL.
 #[derive(Debug)]
-struct Param(Option<String>);
+pub(crate) struct Param(pub(crate) Option<String>);
 
 impl ToSql for Param {
     fn to_sql(
@@ -702,7 +715,7 @@ impl ToSql for Param {
 }
 
 /// The driver's parameter slice of a statement: one [`Param`] per `$n`, in statement order.
-fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
+pub(crate) fn refs(params: &[Param]) -> Vec<&(dyn ToSql + Sync)> {
     params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
 }
 
@@ -1211,6 +1224,11 @@ impl Drop for Pooled {
 ///   for what is watched anyway).
 pub(crate) struct PgPool {
     dsn: String,
+    /// A pool of SOURCE sessions (#57, E3b: the supervisor's pooled chunk reads of a PostgreSQL
+    /// source): each backend connects as the engine's source session does
+    /// ([`crate::pgsrc::read::connect_source`] — in the DSN's schema, no target floor) instead of as
+    /// a target. Everything else about the pool is the same.
+    source: bool,
     lock_wait_s: u64,
     /// The #416 row-lock bound this pool's backends carry (see
     /// [`session_setup`](super::session_setup)); the write pool of a target always has one.
@@ -1251,6 +1269,7 @@ impl PgPool {
         let max = max.max(1);
         Arc::new(PgPool {
             dsn,
+            source: false,
             lock_wait_s,
             row_lock_wait,
             slots: Arc::new(Semaphore::new(max)),
@@ -1262,6 +1281,24 @@ impl PgPool {
             metrics,
             gauges,
         })
+    }
+
+    /// [`PgPool::new`] for a PostgreSQL SOURCE (#57, E3b): the supervisor's pool of chunk reads,
+    /// whose backends connect as source sessions (the `source` field's doc). No row-lock
+    /// bound: a read session takes no row locks of its own.
+    pub(crate) fn new_source(
+        dsn: String,
+        lock_wait_s: u64,
+        max: usize,
+        idle_ttl: std::time::Duration,
+        metrics: Arc<Metrics>,
+        gauges: Arc<PoolGauges>,
+    ) -> Arc<PgPool> {
+        let mut pool = Self::new(dsn, lock_wait_s, None, max, idle_ttl, metrics, gauges);
+        Arc::get_mut(&mut pool)
+            .expect("a pool no one else holds yet")
+            .source = true;
+        pool
     }
 
     /// One backend for a write op: a parked one when the pool has a healthy one, a fresh connect
@@ -1317,13 +1354,17 @@ impl PgPool {
             .acquire_owned()
             .await
             .expect("the pool's slots are never closed");
-        let conn = PgConn::connect_target(
-            &self.dsn,
-            self.lock_wait_s,
-            self.row_lock_wait,
-            crate::supervisor::CONNECT_TIMEOUT,
-        )
-        .await?;
+        let conn = if self.source {
+            crate::pgsrc::read::connect_source(&self.dsn, self.lock_wait_s).await?
+        } else {
+            PgConn::connect_target(
+                &self.dsn,
+                self.lock_wait_s,
+                self.row_lock_wait,
+                crate::supervisor::CONNECT_TIMEOUT,
+            )
+            .await?
+        };
         self.publish();
         Ok(Pooled {
             conn: Some(conn),
@@ -2185,6 +2226,30 @@ impl PgConn {
         Ok(comment.filter(|c| c.starts_with(MARKER_PREFIX)))
     }
 
+    /// The same-session ownership check used by shadow creation and the transactional swap.
+    async fn ensure_owned(&self, schema: &str, name: &str, marker: &str) -> Result<()> {
+        if self.table_kind(schema, name).await?.is_some()
+            && self.table_marker(schema, name).await?.as_deref() != Some(marker)
+        {
+            return Err(crate::target::foreign_table_error(schema, name));
+        }
+        Ok(())
+    }
+
+    /// Marks a pre-marker table after the engine's metadata and layout checks identify it as its
+    /// own. PostgreSQL stores the same marker text as a table description.
+    pub(crate) async fn mark_table(&self, schema: &str, name: &str, marker: &str) -> Result<()> {
+        self.client
+            .batch_execute(&format!(
+                "COMMENT ON TABLE {}.{} IS '{}'",
+                quote_ident(schema),
+                quote_ident(name),
+                marker.replace('\'', "''")
+            ))
+            .await?;
+        Ok(())
+    }
+
     /// The tables of `schema` whose comment starts with `prefix`: the ones lazyview marked as its
     /// own ([`table_marker`](Self::table_marker) reads one of them).
     pub(crate) async fn marked_tables(&self, schema: &str, prefix: &str) -> Result<Vec<String>> {
@@ -2217,6 +2282,7 @@ impl PgConn {
         marker: &str,
     ) -> Result<String> {
         let shadow = shadow_name(name);
+        self.ensure_owned(schema, &shadow, marker).await?;
         let t = format!("{}.{}", quote_ident(schema), quote_ident(&shadow));
         self.client
             .batch_execute(&format!(
@@ -2426,12 +2492,22 @@ impl PgConn {
     /// that is already gone is `Ok(())` (an interrupted build, nothing to do), and a live table
     /// that does not exist yet is a plain rename. `lock_wait_s` is the swap's own bounded lock
     /// wait (`Config::swap_lock_wait_s`, N-01), applied with `SET LOCAL` inside the block.
-    pub(crate) async fn swap(&self, schema: &str, name: &str, lock_wait_s: u64) -> Result<()> {
+    pub(crate) async fn swap(
+        &self,
+        schema: &str,
+        name: &str,
+        marker: &str,
+        lock_wait_s: u64,
+    ) -> Result<()> {
         let shadow = shadow_name(name);
         if self.table_kind(schema, &shadow).await?.is_none() {
+            self.ensure_owned(schema, name, marker).await?;
             return Ok(());
         }
+        self.ensure_owned(schema, &shadow, marker).await?;
         let live = self.table_kind(schema, name).await?.is_some();
+        self.ensure_owned(schema, name, marker).await?;
+        self.ensure_owned(schema, &old_name(name), marker).await?;
         // The shadow's own indexes, read from the catalog (`pg_catalog` only, H3): what the build
         // actually created, not what a second copy of the layout's decision would name.
         let found: Vec<String> = self
@@ -2452,6 +2528,12 @@ impl PgConn {
             })
             .collect::<Result<Vec<_>>>()?;
         let renames = index_renames(schema, name, &found);
+        // The transaction drops the old name as well as renaming both sides. Repeat all three
+        // checks on this session immediately before it; a failed catalog read is never a drop
+        // permission.
+        self.ensure_owned(schema, &shadow, marker).await?;
+        self.ensure_owned(schema, name, marker).await?;
+        self.ensure_owned(schema, &old_name(name), marker).await?;
         self.tx_block(&swap_block(schema, name, live, &renames, lock_wait_s))
             .await
     }
@@ -2459,7 +2541,8 @@ impl PgConn {
     /// `DROP TABLE IF EXISTS` (the analogue of `crate::target::mysql::drop_table`). Reached
     /// through `target::Conn::drop_table` (a shadow left by an interrupted build, the table of a
     /// retargeted view, M-02).
-    pub(crate) async fn drop_table(&self, schema: &str, name: &str) -> Result<()> {
+    pub(crate) async fn drop_table(&self, schema: &str, name: &str, marker: &str) -> Result<()> {
+        self.ensure_owned(schema, name, marker).await?;
         self.client
             .execute(
                 &format!(
@@ -3167,13 +3250,14 @@ async fn delete_keys_on<C: GenericClient>(
 
 /// Deletes the surplus old copies of a keyless chunk (see [`PgConn::write_tx`], #399), one
 /// statement per [`crate::mv::row_deletes`] step: the unit filter (which takes the row locks in
-/// the unit order) ANDed with the whole-row match of the step's values. A step whose values the
-/// new state keeps none of needs no cap - every copy of such a value is surplus - so a unit's
-/// whole surplus is one DELETE; a value it keeps copies of stands alone, capped at its copies by
-/// picking them with `ctid` in a subselect of the same statement (a PostgreSQL `DELETE` has no
-/// `LIMIT`, and the subselect runs in the statement's own snapshot). The chunk's new copies are
-/// already in the table, and an uncapped value is one no new row carries, so the delete can only
-/// reach the old ones. A text column compares under its own collation: unlike the MySQL family
+/// the unit order) ANDed with the whole-row match of the step's values, capped at the copies the
+/// step deletes by picking them with `ctid` in a subselect of the same statement (a PostgreSQL
+/// `DELETE` has no `LIMIT`, and the subselect runs in the statement's own snapshot). A step whose
+/// values the new state keeps none of takes a unit's whole surplus in one DELETE; a value it keeps
+/// copies of stands alone. The chunk's new copies are already in the table, and a value of a step
+/// that keeps none is one no new row carries as the server compares (the diff compares as it does,
+/// `crate::mv`'s `compared`), so the delete reaches only the old ones; the cap bounds it to the
+/// surplus all the same. A text column compares under its own collation: unlike the MySQL family
 /// (see `crate::mv::exact_conj`) PostgreSQL's default collation is case sensitive, and a value
 /// another collation deems equal is the same value to a later diff too (its rows converge).
 async fn delete_rows_exact<C: GenericClient>(
@@ -3244,19 +3328,26 @@ async fn delete_rows_exact<C: GenericClient>(
 /// for `text`/`numeric`/`jsonb` and as `\x`+hex for `bytea` (the session's `bytea_output`), and
 /// the zero date is written NULL (D5, see [`CellRead`]).
 pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> {
+    let ty = pg_type(col);
+    value_text(v, ty == "bytea", ty == "date")
+}
+
+/// [`param_text`] with the two facts of the parameter's type it depends on given directly: `bytea`
+/// (bytes go as `\x`+hex) and `date` (a date carries no time). The column-typed writer above asks
+/// them of the target column; a PostgreSQL source's read ([`crate::pgsrc::read`], E3b) asks them of
+/// the type the server inferred for the statement's parameter. One codec, two ways to know the type.
+pub(crate) fn value_text(v: &Value, bytea: bool, date: bool) -> Option<Cow<'_, str>> {
     match v {
         Value::NULL => None,
         Value::Int(i) => Some(Cow::Owned(i.to_string())),
         Value::UInt(u) => Some(Cow::Owned(u.to_string())),
         Value::Float(f) => Some(Cow::Owned(f.to_string())),
         Value::Double(f) => Some(Cow::Owned(f.to_string())),
-        Value::Bytes(b) => match pg_type(col).as_str() {
-            "bytea" => Some(Cow::Owned(format!("\\x{}", hex::encode(b)))),
-            // A text column's bytes are UTF-8 already (its source column is a character type);
-            // a stray non-UTF-8 byte, which MySQL tolerates in TEXT, goes through lossily and
-            // PostgreSQL rejects it - the failure strict mode gives on the source.
-            _ => Some(String::from_utf8_lossy(b)),
-        },
+        Value::Bytes(b) if bytea => Some(Cow::Owned(format!("\\x{}", hex::encode(b)))),
+        // A text column's bytes are UTF-8 already (its source column is a character type); a stray
+        // non-UTF-8 byte, which MySQL tolerates in TEXT, goes through lossily and PostgreSQL
+        // rejects it - the failure strict mode gives on the source.
+        Value::Bytes(b) => Some(String::from_utf8_lossy(b)),
         Value::Date(y, m, d, h, i, s, us) => {
             // D5: a target has no zero date, so it is written NULL and read back as one only in
             // a column the layout marks NOT NULL (see [`CellRead`]).
@@ -3264,7 +3355,7 @@ pub(crate) fn param_text<'a>(v: &'a Value, col: &MvCol) -> Option<Cow<'a, str>> 
                 return None;
             }
             // A MySQL DATE column carries no time, so the target's `date` reads the same text.
-            if pg_type(col) == "date" {
+            if date {
                 return Some(Cow::Owned(format!("{y:04}-{m:02}-{d:02}")));
             }
             // A zero fraction is omitted, as both servers print it for a column without one.
@@ -5472,13 +5563,13 @@ mod live {
                 .map(|a| a.name)
                 .collect();
             // A swap with no shadow at all is `Ok(())` (the interrupted-build arm).
-            c.swap(&s, "aud_absent", 1).await.unwrap();
-            c.swap(&s, "aud_m", 5).await.unwrap();
+            c.swap(&s, "aud_absent", &marker, 1).await.unwrap();
+            c.swap(&s, "aud_m", &marker, 5).await.unwrap();
             // And a second build over the live table (the `live` arm: rename-replace + renames).
             c.create_shadow(&s, "aud_m", &layout, &marker)
                 .await
                 .unwrap();
-            c.swap(&s, "aud_m", 5).await.unwrap();
+            c.swap(&s, "aud_m", &marker, 5).await.unwrap();
             let kinds = c.table_kind(&s, "aud_m").await.unwrap();
             let marker_live = c.table_marker(&s, "aud_m").await.unwrap();
             let after: Vec<String> = c
@@ -5522,9 +5613,9 @@ mod live {
             let plain_after = c.table_columns(&s, "aud_plain").await.unwrap();
             let no_row_index = c.has_row_index(&s, "aud_plain", &layout).await.unwrap();
             // Teardown, then assert.
-            c.drop_table(&s, "aud_m").await.unwrap();
+            c.drop_table(&s, "aud_m", &marker).await.unwrap();
             let dropped = c.table_kind(&s, "aud_m").await.unwrap();
-            c.drop_table(&s, "aud_m").await.unwrap(); // idempotent (`IF EXISTS`)
+            c.drop_table(&s, "aud_m", &marker).await.unwrap(); // idempotent (`IF EXISTS`)
             drop(c);
             db.cleanup().await;
             let f = &server.flavor;

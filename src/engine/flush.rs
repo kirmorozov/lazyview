@@ -8,6 +8,7 @@ use crate::engine::refresh::view_op;
 use crate::engine::refresh::REFRESH_ERROR_SHOWN_AFTER;
 use crate::engine::slots::waits_for_refresh_slot;
 use crate::engine::state::OTEL_CORE;
+#[cfg(test)]
 use crate::engine::stream::{INT_KEY_BYTES, KEY_BYTES};
 use crate::engine::*;
 use crate::engine::{BuildReport, Drained};
@@ -29,10 +30,21 @@ pub(super) const SLOW_FLUSH: Duration = Duration::from_secs(1);
 
 /// Estimated memory of buffered unit keys: the ids and the keys, of a change buffer or of the
 /// sets a target that is behind keeps.
+///
+/// Cost: the whole-unit set is two O(1) length reads. The `partial` slice is visited once, at
+/// most `P = partial.len()` plan partial sets, and each set contributes two more O(1) length
+/// reads. No pending key is walked; `P` is fixed by the view plan, not by the number of keys.
 pub(super) fn units_bytes(units: &UnitSet, partial: &[UnitSet]) -> usize {
-    let ints = units.ints.len() + partial.iter().map(|p| p.ints.len()).sum::<u64>();
-    let keys = units.keys.len() + partial.iter().map(|p| p.keys.len()).sum::<usize>();
-    ints as usize * INT_KEY_BYTES + keys * KEY_BYTES
+    units.bytes() + partial.iter().map(UnitSet::bytes).sum::<usize>()
+}
+
+/// Whether a refresh carries any whole or partial unit key.
+///
+/// Cost: one O(1) check of `units`, then at most `P = partial.len()` plan partial sets, stopping
+/// at the first non-empty set. It never walks the keys in those sets.
+#[inline]
+pub(super) fn units_carried(units: &UnitSet, partial: &[UnitSet]) -> bool {
+    !units.is_empty() || partial.iter().any(|p| !p.is_empty())
 }
 
 /// Fill a reusable target buffer, excluding targets in the lagging set. The caller owns both
@@ -200,6 +212,24 @@ impl Engine {
             None
         };
         self.otel_batch = otel_flush.as_ref().and_then(otel::Span::trace_parent);
+        // The minimal PostgreSQL flush fence (#57, E3b; lv-super's ruling of 2026-12-29): before
+        // this flush reads anything, the stream asks its server once whether every transaction it
+        // delivered is visible now, and the existing verdict mapping (`pgsrc::fence::flush_step`,
+        // #1071) says what the flush does — `Engine::fence` answers that one step for the whole
+        // flush. A MySQL stream pays the one match below and nothing else. Cost: one snapshot
+        // statement per flush when the stream delivered a transaction no snapshot has proven yet,
+        // none otherwise; never per event (`PgReader::flush_step`).
+        #[cfg(feature = "service")]
+        if let Reader::Postgres(r) = reader {
+            let (step, outcome) = r.flush_step().await;
+            if let Some(why) = outcome.reason() {
+                debug!(
+                    ?step,
+                    "the PostgreSQL visibility fence could not answer: {why}"
+                );
+            }
+            self.pg_fence = Some(step);
+        }
         let r = {
             let mut flush = on_heap(|| self.flush());
             loop {
@@ -249,6 +279,8 @@ impl Engine {
                 }
             }
         };
+        // The answer was this flush's; the next one asks again.
+        self.pg_fence = None;
         // A flush that outran its writes: while it ran the stream moved past what it applied by
         // more than the budget of the changes kept for targets that are behind — the targets
         // answered every write, yet demonstrably fall behind (a starved link; #215). Reported
@@ -876,6 +908,27 @@ impl Engine {
         // Changes buffered for building versions stay until their build is applied (never a
         // rebuild); past their byte budget the reader waits instead (see `hold_for_builds`).
         // Builds, refreshes and lookups below must see every transaction read so far.
+        // Cost (guard R3): this predicate runs once per flush invocation that reaches it, never per
+        // row or event. `ready.is_empty()` is O(1) and skips the rest when D > 0. Otherwise
+        // `pending_any` runs at most once, and the slot `any` runs only when it is false. Let S be
+        // slots, T the dedup target-vector length, Q the total pending/flight key-space sets visited,
+        // V the total dirty UNION branch buffers and their alias/image entries visited recursively
+        // by `has_whole_debt` and debug recounting, A the total
+        // asked entries visited, and W the per-IntSet `len`/`is_empty`/bytes bound (at least one;
+        // the default HashSet backend is O(1), while roaring walks its high-key partition map).
+        // `pending_any` is O((T + Q)*W) worst-case, reducing to O(T + Q) on the default backend: it
+        // stops at the first nonempty target; each visited target scans its pending and flight
+        // key-space vectors, while HashSet/Vec lengths and running ids/items emptiness are O(1). It
+        // does not walk individual pending ids, running ids or items. The slot pass is O(S+V+A) in
+        // release: O(1) option/map checks plus `ViewDirty::is_empty`, which recursively checks
+        // whole-debt flags in O(V), stopping at the first whole debt, then reads the running
+        // `key_count` in O(1). It does not scan `images`/`derive`/`partial` or individual keys in
+        // release. Debug assertions may recursively recount those vectors and branch buffers, adding
+        // O((S+V)*W+A), bounded by entries and IntSet partitions rather than individual keys.
+        // `asked.values().any` is O(A_s) only when `next` is None. Every `any`/`||` stops at the
+        // first true answer. These predicates allocate nothing and issue no SQL; the later `fence`
+        // is a separate step.
+        // pre-existing on main, unchanged by #1070.
         let has_reads = !ready.is_empty()
             || self.dedup.core.pending_any()
             || self.slots.iter().any(|s| {
@@ -894,7 +947,9 @@ impl Engine {
             self.first_dirty = Some(Instant::now());
         } else {
             for (id, freeze, reasons) in ready {
-                self.replan.remove(&id);
+                let Some((due, _, _)) = self.replan.remove(&id) else {
+                    continue;
+                };
                 if let Some(i) = self.idx_of(id) {
                     // The re-plan is one view's op behind the panic boundary (see
                     // [`Engine::view_panic`]): a panic while the view is planned, or while its new
@@ -905,7 +960,11 @@ impl Engine {
                     // caught panic.
                     // Cost: one catch_unwind and one on_heap Box per due re-plan, bounded by the
                     // due re-plan list (at most one entry per definition), never per binlog event.
-                    match view_op("re-plan", on_heap(|| self.replan_slot(i, freeze, reasons))).await
+                    match view_op(
+                        "re-plan",
+                        on_heap(|| self.replan_slot(i, due, freeze, reasons)),
+                    )
+                    .await
                     {
                         Ok(result) => result?,
                         Err(e) => {
@@ -1721,6 +1780,108 @@ pub(super) mod tests {
         assert!(queue.remove(&2).is_some());
         assert!(queue.is_empty());
         assert_eq!(queue.earliest(), None);
+    }
+
+    /// The flush's two queue calls, `ReplanQueue::due` and then `remove` for each due entry, touch
+    /// only due entries: the ordered deadline range yields the keys at most `now`, and a removal
+    /// visits the removed entry plus at most one leftmost key. Counted at 1 and 1000 scheduled
+    /// re-plans with 0 and 1 due, the visits and the allocations are the same at both sizes. The
+    /// oracle walk (the map-scanning shape the ordered index replaces) visits every scheduled entry.
+    #[test]
+    fn replan_due_and_remove_work_follows_due_entries_at_two_sizes() {
+        use crate::metrics::work::{replan_queue_visit, take_replan_queue_visits};
+        use std::time::{Duration, Instant};
+
+        fn walked(queue: &ReplanQueue, now: Instant) -> usize {
+            queue
+                .entries
+                .values()
+                .filter(|entry| {
+                    replan_queue_visit();
+                    entry.0 <= now
+                })
+                .count()
+        }
+
+        // (scheduled, due, due visits, due allocations, remove visits, remove allocations)
+        let mut seen = Vec::new();
+        for size in [1usize, 1000] {
+            for due_now in [0usize, 1] {
+                let base = Instant::now();
+                let mut queue = ReplanQueue::default();
+                // Every deadline is after `base`; entry 0 is the earliest and is scheduled last.
+                for i in (0..size).rev() {
+                    let at = base + Duration::from_secs(10 * (i as u64 + 1));
+                    queue.schedule(i as u64, at, false, RebuildReason::DefinitionChange);
+                }
+                // None due before the earliest deadline; exactly entry 0 at it (the range is
+                // inclusive of `now`).
+                let now = base + Duration::from_secs(if due_now == 0 { 5 } else { 10 });
+
+                take_replan_queue_visits();
+                assert_eq!(walked(&queue, now), due_now);
+                assert_eq!(
+                    take_replan_queue_visits(),
+                    size as u64,
+                    "the oracle must really walk the {size} scheduled entries"
+                );
+
+                let (ready, due_allocations) = crate::alloc_measure::count(|| queue.due(now));
+                let due_visits = take_replan_queue_visits();
+                assert_eq!(ready.len(), due_now);
+                assert!(ready.iter().all(|(id, freeze, reasons)| *id == 0
+                    && !freeze
+                    && reasons.contains(RebuildReason::DefinitionChange)));
+
+                // As the flush does: one `remove` per entry of the due snapshot.
+                let ((), remove_allocations) = crate::alloc_measure::count(|| {
+                    for (id, _, _) in &ready {
+                        assert!(queue.remove(id).is_some());
+                    }
+                });
+                let remove_visits = take_replan_queue_visits();
+                assert_eq!(queue.entries.len(), size - due_now);
+                assert_eq!(queue.deadlines.len(), size - due_now);
+                let next =
+                    (size > due_now).then(|| base + Duration::from_secs(10 * (due_now as u64 + 1)));
+                assert_eq!(queue.earliest(), next);
+
+                println!(
+                    "scheduled replans={size} due={due_now}: due visits={due_visits} allocations={due_allocations}, remove visits={remove_visits} allocations={remove_allocations}, oracle walk visits={size}"
+                );
+                seen.push((
+                    size,
+                    due_now,
+                    due_visits,
+                    due_allocations,
+                    remove_visits,
+                    remove_allocations,
+                ));
+            }
+        }
+        for due_now in [0usize, 1] {
+            let work: Vec<_> = seen
+                .iter()
+                .filter(|s| s.1 == due_now)
+                .map(|s| (s.2, s.3, s.4, s.5))
+                .collect();
+            assert_eq!(
+                work[0], work[1],
+                "due/remove work with {due_now} due must not grow from 1 to 1000 scheduled: {seen:?}"
+            );
+        }
+        // Exact per-call work: one visited key per due entry in `due`; the removed entry and one
+        // leftmost read (it was the cached minimum) in `remove`; the snapshot allocates only when
+        // something is due, and removal allocates nothing.
+        assert!(
+            seen.iter()
+                .all(|s| s.2 == s.1 as u64 && s.4 == 2 * s.1 as u64 && s.5 == 0),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter().all(|s| (s.3 == 0) == (s.1 == 0)),
+            "the due snapshot allocates only when an entry is due: {seen:?}"
+        );
     }
 
     /// The dedup target filter reuses its output Vec and uses set membership, rather than building
