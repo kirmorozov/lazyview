@@ -3053,6 +3053,9 @@ pub struct UnitPages {
 impl UnitPages {
     /// The source units of `plan`, in the same read expressions and order as [`source_units`].
     pub fn source(plan: &ViewPlan, layout: &Layout, chunk: usize) -> Result<Self> {
+        if plan.family != crate::dialect::Family::Mysql {
+            bail!("a MySQL unit page requires a MySQL-family plan")
+        }
         streamable(plan, layout)?;
         ensure_page_unit_types(plan, layout)?;
         let (units, read) = unit_cols(plan, layout);
@@ -3075,6 +3078,9 @@ impl UnitPages {
         table: &str,
         chunk: usize,
     ) -> Result<Self> {
+        if plan.family != crate::dialect::Family::Mysql {
+            bail!("a MySQL unit page requires a MySQL-family plan")
+        }
         streamable(plan, layout)?;
         ensure_page_unit_types(plan, layout)?;
         let (units, read) = target_unit_exprs(plan, layout);

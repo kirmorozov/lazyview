@@ -518,13 +518,20 @@ where
 /// One output cell of the PostgreSQL source wrapper: `format('%s')` is the type's output text,
 /// while the CASE keeps SQL NULL distinct from an empty string.
 fn output_text(col: Expr) -> Expr {
-    let formatted = call(
-        "pg_catalog.format",
+    let mut formatted = call(
+        "format",
         [
             Expr::value(Value::SingleQuotedString("%s".into())),
             col.clone(),
         ],
     );
+    let Expr::Function(function) = &mut formatted else {
+        unreachable!("call constructs a function")
+    };
+    function.name = ObjectName(vec![
+        ObjectNamePart::Identifier(Ident::new("pg_catalog")),
+        ObjectNamePart::Identifier(Ident::new("format")),
+    ]);
     Expr::Case {
         case_token: AttachedToken::empty(),
         end_token: AttachedToken::empty(),
@@ -1193,6 +1200,10 @@ mod page_tests {
         assert!(sql.contains("pg_catalog.format"), "{sql}");
         assert!(sql.contains("_lv_page"), "{sql}");
         assert!(sql.contains("c1"), "{sql}");
+        assert!(
+            sql.rfind("ORDER BY").unwrap() > sql.find("LIMIT").unwrap(),
+            "the outer page must order the limited rows: {sql}"
+        );
     }
 
     #[test]
