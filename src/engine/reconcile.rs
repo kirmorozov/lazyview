@@ -208,6 +208,8 @@ pub(super) struct IdxTurn {
     /// The tables the turn read, as the catalog answered, and when.
     read: Vec<(String, Vec<Actual>)>,
     read_at: Instant,
+    /// The counter value allocated to this read when it answered.
+    read_count: u64,
     /// [`Engine::idx_gen`] when the turn was sent: a table forgotten after it is not cached from it.
     gen: u64,
     views: Vec<(IdxJob, IdxResult)>,
@@ -278,6 +280,8 @@ pub(super) fn unanswered_tables(views: &[(IdxJob, IdxResult)]) -> Vec<String> {
 /// One view's pass in flight ([`Slot::decl_round`]): what its targets have answered so far.
 pub(super) struct IdxRound {
     id: u64,
+    /// The grid period this round answers, or `None` for an immediate/off-grid round.
+    period: Option<u64>,
     /// The view's targets the round asks.
     targets: Vec<String>,
     /// Those that have not answered yet.
@@ -344,6 +348,7 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
         connected: None,
         read: Vec::new(),
         read_at: Instant::now(),
+        read_count: 0,
         gen,
         views: Vec::with_capacity(jobs.len()),
     };
@@ -375,7 +380,10 @@ async fn idx_turn(inp: TurnIn, tx: &mpsc::UnboundedSender<IdxMsg>) -> IdxTurn {
         let read = target::decls::index_sets(&mut conn, &schema, &want);
         match target::while_answering(&opts, kind, every, &metrics, read).await {
             Ok(mut got) => {
-                Metrics::add(&metrics.index_catalog_reads, 1);
+                turn.read_count = metrics
+                    .index_catalog_reads
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
                 turn.read_at = Instant::now();
                 for tb in want {
                     // A table the catalog did not answer for is an EMPTY set: "it carries no
@@ -552,6 +560,11 @@ impl Engine {
         })
     }
 
+    fn idx_round_period(&self, def_id: u64, round: u64) -> Option<u64> {
+        let idx = self.idx_round_slot(def_id, round)?;
+        self.slots[idx].decl_round.as_ref().and_then(|rd| rd.period)
+    }
+
     /// Starts the round of every live view whose pass is due and that nothing else owns right now
     /// (a build, a replan, an upstream it waits for). EVERY such view comes through, whatever it
     /// declares (owner, 2026-12-04: an empty declared set is not a case of its own): its turn reads
@@ -571,12 +584,18 @@ impl Engine {
                 continue;
             };
             if s.decl_due.is_some_and(|d| d <= now) {
+                let period = if self.cfg.test_index_recheck_events.is_some() {
+                    s.decl_due.and_then(|d| self.idx_grid_period(d))
+                } else {
+                    None
+                };
                 due.push((
                     idx,
                     s.hash.clone(),
                     l.targets.clone(),
                     l.layout.clone(),
                     l.plan.clone(),
+                    period,
                 ));
             }
         }
@@ -588,7 +607,7 @@ impl Engine {
         let live: HashSet<&str> = self.slots.iter().map(|s| s.name.as_str()).collect();
         self.idx_read
             .retain(|(_, table), _| live.contains(table.as_str()));
-        for (idx, hash, targets, layout, plan) in due {
+        for (idx, hash, targets, layout, plan, period) in due {
             // Whether this start recorded a verdict the record did not already hold: a view with
             // nothing to converge re-arms at once on one, and rides the grid otherwise.
             let mut recorded = false;
@@ -630,12 +649,14 @@ impl Engine {
                 .collect();
             self.idx_seq += 1;
             let id = self.idx_seq;
+            self.record_idx_recheck_round_started(&name, &asked, period, id);
             for t in &asked {
                 let job = self.idx_job(idx, t, &name, &layout, converge, id);
                 self.idx_queue.entry(t.clone()).or_default().push(job);
             }
             let rd = Box::new(IdxRound {
                 id,
+                period,
                 waiting: asked.iter().cloned().collect(),
                 targets: asked,
                 recorded,
@@ -714,6 +735,7 @@ impl Engine {
                         connected: None,
                         read: Vec::new(),
                         read_at: Instant::now(),
+                        read_count: 0,
                         gen: self.idx_gen,
                         views,
                     };
@@ -838,9 +860,22 @@ impl Engine {
             connected,
             read,
             read_at,
+            read_count,
             gen,
             views,
         } = turn;
+        let mut read_periods = BTreeSet::new();
+        for (job, _) in &views {
+            if read.iter().any(|(name, _)| name == &job.name) {
+                read_periods.insert(self.idx_round_period(job.def_id, job.round));
+            }
+        }
+        if read_periods.is_empty() && !read.is_empty() {
+            read_periods.insert(None);
+        }
+        if !read.is_empty() {
+            self.record_idx_recheck_read(&t, read_at, read_count, &read_periods);
+        }
         self.idx_tasks.remove(&t);
         if let Some(tg) = self.targets.get_mut(&t) {
             match connected {
@@ -1055,11 +1090,87 @@ impl Engine {
         }
     }
 
+    fn record_idx_recheck_read(
+        &self,
+        target: &str,
+        at: Instant,
+        reads: u64,
+        periods: &BTreeSet<Option<u64>>,
+    ) {
+        let Some(events) = self.cfg.test_index_recheck_events.as_ref() else {
+            return;
+        };
+        let at_ms = at.saturating_duration_since(self.idx_epoch).as_millis() as u64;
+        let mut events = events.lock().unwrap();
+        for period in periods {
+            events.push(crate::config::IndexRecheckEvent::Read {
+                target: target.to_string(),
+                period: *period,
+                at_ms,
+                reads,
+            });
+        }
+    }
+
+    fn record_idx_recheck_round_started(
+        &self,
+        view: &str,
+        targets: &[String],
+        period: Option<u64>,
+        round: u64,
+    ) {
+        let Some(period) = period else {
+            return;
+        };
+        let Some(events) = self.cfg.test_index_recheck_events.as_ref() else {
+            return;
+        };
+        let mut events = events.lock().unwrap();
+        for target in targets {
+            events.push(crate::config::IndexRecheckEvent::RoundStarted {
+                view: view.to_string(),
+                target: target.clone(),
+                period,
+                round,
+            });
+        }
+    }
+
+    fn record_idx_recheck_round_finished(
+        &self,
+        view: &str,
+        targets: &[String],
+        period: Option<u64>,
+        round: u64,
+    ) {
+        let Some(period) = period else {
+            return;
+        };
+        let Some(events) = self.cfg.test_index_recheck_events.as_ref() else {
+            return;
+        };
+        let mut events = events.lock().unwrap();
+        for target in targets {
+            events.push(crate::config::IndexRecheckEvent::RoundFinished {
+                view: view.to_string(),
+                target: target.clone(),
+                period,
+                round,
+            });
+        }
+    }
+
     /// Ends one view's round with the verdicts of the pass: refusals recorded once and forgotten, a
     /// target with no answer retried on a backoff, a metadata lock parked briefly, the row back to
     /// `ready` once the declared set is served, and the one rebuild planned for what only a rebuild
     /// can serve.
     async fn idx_finish(&mut self, idx: usize, rd: Box<IdxRound>) {
+        self.record_idx_recheck_round_finished(
+            &self.slots[idx].name,
+            &rd.targets,
+            rd.period,
+            rd.id,
+        );
         let IdxRound {
             targets,
             recorded: started_new,

@@ -304,6 +304,15 @@ impl Engine {
         self.idx_epoch + Duration::from_secs_f64(ticks.round() * every)
     }
 
+    /// The grid period of a due time, or `None` when it was armed off the periodic grid.
+    pub(super) fn idx_grid_period(&self, due: Instant) -> Option<u64> {
+        if self.idx_next_due(due) != due {
+            return None;
+        }
+        let every = self.cfg.index_recheck.as_secs_f64();
+        Some((due.duration_since(self.idx_epoch).as_secs_f64() / every).round() as u64)
+    }
+
     /// Drops the engine's copy of one table's index set, so the next pass reads the table again
     /// instead of judging it against what was there before: the pass that just changed the set, and
     /// the build whose swap put a NEW table where the operator's indexes stood, are the two moments
