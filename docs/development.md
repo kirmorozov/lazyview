@@ -876,10 +876,15 @@ What a run is judged on. A check pauses the writers, waits (bounded) for the eng
 source's position, and only then compares every view with its oracle, both reads in one consistent
 snapshot. Routine whole-view rebuilds of a view the engine keeps in `full` mode
 (`_lazyview_state.mode`) happen at most once per `LAZYVIEW_FULL_REFRESH_MS` while its tables change.
-Until that rebuild goes live, its oldest pending change holds the engine's reported and saved positions
-there, so the check's catch-up waits for the rebuild and the oracle comparison includes the full-mode
-view too. The harness allows one failed connect cycle and one timed-out statement, using the engine's
-timeout bounds, plus one full-refresh interval; the post-event settle check uses the same bound.
+Between refresh slots, a maintained full-mode view's oldest pending change is shown by its own
+`/stats` `since` and no longer holds the engine's reported and saved positions; a build in flight or
+a frozen version still holds the floor. In-process `Engine::applied()` and the
+`wait_applied*` / `wait_caught_up*` waits use `Metrics::views_applied`, so their "caught up" check
+includes full-mode views; `metrics.applied()` is the engine floor followed by the resume point. The
+soak judges deferred full-mode views from the `/stats` `since` hand-over (`catch_up`, `wait_settled`,
+`lag_sample`), not from that floor alone. The harness allows one failed connect cycle and one timed-out
+statement, using the engine's timeout bounds, plus one full-refresh interval; the post-event settle
+check uses the same bound.
 
 A view that still disagrees on its re-check ends the run there and then, because a schema that
 disagrees with its oracle is not worth 40 more hours, and an `ERROR` or `panicked at` line in the

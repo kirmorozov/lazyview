@@ -407,7 +407,7 @@ SELECT name, target, state, mode, detail FROM _lazyview_overview;
 
 | `mode` | `detail` | how it is maintained |
 |---|---|---|
-| `incremental` | `spj` | select / join (also with subqueries, CTEs, derived tables and `ORDER BY` without `LIMIT`, where the analyzer can merge them). Unit: the first table's primary key or `UNIQUE NOT NULL` key, or, for a first table without a row key, its referenced columns whose binlog values compare exactly; no exact column means full. Only changed units are re-read; with a [row key](internals.md) only their rows that differ are written, otherwise the changed units are rewritten |
+| `incremental` | `spj` | select / join (also with subqueries, CTEs, derived tables and `ORDER BY` without `LIMIT`, where the analyzer can merge them). Unit: the first table's primary key or `UNIQUE NOT NULL` key, or, for a first table without a row key, its referenced columns whose binlog values compare exactly; no exact column means full. Only changed units are re-read; with a [row key](internals.md) only their rows that differ are written, otherwise the changed units are rewritten as multisets: new copies first, then surplus old copies deleted by value, with each delete capped at the surplus copies it removes (see [internals](internals.md)) |
 | `incremental` | `grouped` | `GROUP BY`, `DISTINCT` (unit: the row, or a source key that determines it) and window functions with `PARTITION BY` (unit: the partition, reduced by keys like GROUP BY). Only changed groups are recomputed |
 | `incremental` | `global` | aggregates without `GROUP BY` (a single row), top-N (`ORDER BY … LIMIT n`) and windows without `PARTITION BY`. One unit, recomputed with one query per batch when a source changes |
 | `full` | the reason (see below) | rebuilt completely into a shadow table and swapped in, at most once per `LAZYVIEW_FULL_REFRESH_MS` |
@@ -501,6 +501,15 @@ How full mode behaves:
 * Rebuilds start at most once per `LAZYVIEW_FULL_REFRESH_MS` (default 60 s), measured from the
   start of the previous one. Under constant writes a full view is therefore up to about one
   interval plus one build behind. `0` rebuilds as soon as possible.
+* At every start a view kept in `full` mode is built from a whole source read instead of resumed.
+  The same applies when the last run kept its table in `full` mode but the current definition plans
+  incrementally (for example, source DDL while lazyview was stopped). A normal resume start logs
+  `kept in full mode: built from a whole read at the start, not resumed` once per view, and `/stats`
+  `last_build.reason` records the start whole read.
+* Between refresh slots, the saved resume position and `lazyview_applied_binlog_pos` do not wait for
+  changes a maintained full-mode view defers to its refresh slot. The view's own `/stats` `since`
+  shows that deferral, and `lazyview_views_applied_binlog_pos` shows the position every live view
+  reflects. A build in flight or a frozen full-mode version still holds the saved position.
 * Views are only refreshed when a source table changes, never because time passes. A view that
   filters on `NOW()` is not updated while its tables are idle.
 * A rebuild runs the whole query, so keep full-mode views cheap, or remove the construct that

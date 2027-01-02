@@ -175,7 +175,7 @@ reaches its bounds, §3 applies backpressure to the source loop.
 | `LAZYVIEW_QUERY_CHUNK` | `1000` | requested maximum keys in one refresh chunk, before the placeholder-budget cap |
 | `LAZYVIEW_TARGET_TIMEOUT_MS` | `60000` ms (floor 1000 ms) | bound on supervised source-read or post-connect target-write work; permit and connection acquisition are separate |
 | `LAZYVIEW_TARGET_LOCK_WAIT_MS` | `5000` ms (floor 1000 ms) | row-lock wait bound on target write sessions; the server can answer 1205 or 55P03 |
-| `LAZYVIEW_STALE_AFTER_MS` | — | **does not exist**. Saved and reported positions use `FloorPin`/`floor_pins_of`: a stale table, the live buffer, a dedup id, lookup images, a lagging target or a build; a view in `error` is skipped by the scan |
+| `LAZYVIEW_STALE_AFTER_MS` | — | **does not exist**. Saved and reported positions use `FloorPin`/`floor_pins_of`: a stale table, the live buffer, a dedup id, lookup images, a lagging target or a build; a view in `error` is skipped by the scan. Between refresh slots, a maintained full-mode view's own buffer is left out of the engine floor (its `/stats` `since` still shows it); a build in flight or a frozen version still holds it |
 
 Code constants in `src/supervisor.rs`: `MIN_CHUNK` = 100 (nominal minimum; the cap can lower it), `OFFLOAD_ROWS` = 4096,
 `OFFLOAD_DATUMS` = 65,536, `INACTIVE_TTL` = 30 s, `CONNECT_TIMEOUT` = 10 s and `FENCE_WAIT` = 5 s.
@@ -196,8 +196,10 @@ Metrics (`src/metrics.rs`, rendered by `health::prometheus` on `/metrics`; per-v
   those backends (including the development PostgreSQL-source read pool); MySQL-family pools omit
   them rather than publishing an unknown as zero. There are no RTT, baseline or gradient gauges on
   main.
-* **Engine gauges**: `lazyview_inflight_rows`; `lazyview_build_writes_in_flight` separately counts
-  build/swap write phases, which do not hold supervisor write permits.
+* **Engine gauges**: `lazyview_inflight_rows`; `lazyview_applied_binlog_pos` (the engine floor) and
+  `lazyview_views_applied_binlog_pos` (the every-view floor, full-mode included);
+  `lazyview_build_writes_in_flight` separately counts build/swap write phases, which do not hold
+  supervisor write permits.
 
 Registry: `Metrics.pools: Mutex<Vec<Arc<PoolGauges>>>`, with floats stored as `f64` bits in
 `AtomicU64`. There is no adaptive limit-change log on main. Retry logging is rate-limited per
@@ -222,10 +224,13 @@ cleared lock conflict uses the corresponding INFO path; per-try detail remains a
 * (e) A chained view that reads another MV mid-update converges because every MV write re-dirties it
   through the binlog.
 
-**I2. The saved and reported positions do not pass an unapplied change.**
+**I2. The engine's saved and reported positions do not pass an unapplied change, except for a maintained full-mode view's refresh-slot buffer.**
 * `persist_position` uses `save_floor_of`: the pending floor over the slots, lowered for unresolved XA
   work. `floor_pins_of` includes a stale table, the live version's buffer, a dedup id, remembered lookup
-  images, a lagging target and a build in flight. Views in `error` are skipped by that scan.
+  images, a lagging target and a build in flight. Views in `error` are skipped by that scan. Between
+  refresh slots, a maintained full-mode version's own buffer is left out of the engine floor; its
+  `/stats` `since` and `lazyview_views_applied_binlog_pos` still show it, and every start rebuilds it
+  from a whole read. A build in flight or a frozen version remains a pin.
 * `after_boundary` publishes `pending_floor(false)` only when it is ahead of the previously reported
   position. It does not use the old per-flush `F_v`/`P_cut` formula. A crash replays from the saved
   position; refresh and build work is idempotent or is rebuilt from the source.
