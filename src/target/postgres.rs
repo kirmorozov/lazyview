@@ -7253,7 +7253,7 @@ mod unit_pages_live {
             ));
             n
         ];
-        let mut pages = SourceUnitPagesPg {
+        let pages = SourceUnitPagesPg {
             statement: follow::target_units(
                 crate::dialect::Family::Postgres,
                 "s",

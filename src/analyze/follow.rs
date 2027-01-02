@@ -1232,7 +1232,6 @@ mod page_tests {
         );
     }
 
-
     #[test]
     fn page_query_combines_the_existing_selection() {
         let units = units(Family::Postgres);
