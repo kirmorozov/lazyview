@@ -855,6 +855,18 @@ impl SourceUnitPagesPg {
     }
 
     fn page_params(&self) -> Result<(String, String, Vec<Value>)> {
+        let max_resume_params = self
+            .units
+            .len()
+            .saturating_mul(self.units.len().saturating_add(1))
+            / 2;
+        if max_resume_params > crate::mv::MAX_PARAMS {
+            bail!(
+                "a PostgreSQL source page with {} unit columns exceeds the {} parameter bound",
+                self.units.len(),
+                crate::mv::MAX_PARAMS
+            );
+        }
         let values = self.cursor.after();
         if let Some(values) = values {
             if values.len() != self.units.len() {
@@ -7227,6 +7239,33 @@ mod unit_pages_live {
                 server.flavor
             );
         }
+    }
+
+    #[test]
+    fn source_pages_enforce_the_resume_parameter_bound() {
+        let n = (1usize..)
+            .find(|n| n.saturating_mul(n + 1) / 2 > crate::mv::MAX_PARAMS)
+            .unwrap();
+        let units = vec![
+            Expr::Identifier(crate::dialect::qident(
+                crate::dialect::Family::Postgres,
+                "a",
+            ));
+            n
+        ];
+        let mut pages = SourceUnitPagesPg {
+            statement: follow::target_units(
+                crate::dialect::Family::Postgres,
+                "s",
+                "t",
+                &units,
+                &units,
+                false,
+            ),
+            units: units.clone(),
+            cursor: crate::mv::PageCursor::new(n, 1),
+        };
+        assert!(pages.page_params().is_err());
     }
 
     #[tokio::test]

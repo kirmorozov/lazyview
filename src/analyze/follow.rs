@@ -480,18 +480,7 @@ where
             to: st.family,
         });
     }
-    let max_resume_params = units.len().saturating_mul(units.len().saturating_add(1)) / 2;
-    if max_resume_params > crate::mv::MAX_PARAMS {
-        return Err(Unsupported {
-            form: format!(
-                "a page with {} unit expressions exceeds the {} parameter bound",
-                units.len(),
-                crate::mv::MAX_PARAMS
-            ),
-            from: st.family,
-            to: st.family,
-        });
-    }
+
     let mut q = st.query.clone();
     let SetExpr::Select(s) = q.body.as_mut() else {
         return Err(Unsupported {
@@ -1243,25 +1232,6 @@ mod page_tests {
         );
     }
 
-    #[test]
-    fn page_rendering_enforces_the_resume_parameter_bound() {
-        let base = units(Family::Postgres);
-        let n = (1usize..)
-            .find(|n| n.saturating_mul(n + 1) / 2 > crate::mv::MAX_PARAMS)
-            .unwrap();
-        let units = vec![base[0].clone(); n];
-        let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
-        assert!(page_for_test(
-            Family::Postgres,
-            &st,
-            &units,
-            None,
-            2,
-            NullOrder::Last,
-            None,
-        )
-        .is_err());
-    }
 
     #[test]
     fn page_query_combines_the_existing_selection() {
