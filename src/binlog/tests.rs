@@ -1284,6 +1284,12 @@ fn capture_refusal_logs_with_hook(f: impl FnOnce(), before_install: impl FnOnce(
             move || cap.clone()
         })
         .finish();
+    let _anchor = tracing::Dispatch::new(
+        tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(std::io::sink)
+            .finish(),
+    );
     let dispatch = tracing::Dispatch::new(subscriber);
     before_install();
     tracing::dispatcher::with_default(&dispatch, || {
@@ -1458,6 +1464,28 @@ fn refusal_log_capture_rechecks_a_disabled_debug_callsite() {
             .any(|line| { line.contains("DEBUG") && line.contains("refusal capture test event") }),
         "{log}"
     );
+}
+
+#[test]
+fn refusal_log_capture_survives_another_threads_rebuild() {
+    let log = capture_refusal_logs(|| {
+        let mut first = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+        first
+            .map_event(ev(ty::PRE_GA_WRITE_ROWS, 240, &[0; 8]))
+            .unwrap_err();
+        std::thread::spawn(tracing::callsite::rebuild_interest_cache)
+            .join()
+            .unwrap();
+        let mut second = Tracker::new(Flavor::MySql, &pos("binlog.000001", 4));
+        second
+            .map_event(ev(ty::PRE_GA_WRITE_ROWS, 240, &[0; 8]))
+            .unwrap_err();
+    });
+    let debug_lines = log
+        .lines()
+        .filter(|line| line.contains("DEBUG") && line.contains("binlog event mapping failed"))
+        .count();
+    assert_eq!(debug_lines, 2, "{log}");
 }
 
 /// The family the review names: a rows event whose `TABLE_MAP` was never seen. The error has to
