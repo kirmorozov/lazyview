@@ -947,6 +947,7 @@ impl Engine {
             self.first_dirty = Some(Instant::now());
         } else {
             for (id, freeze, reasons) in ready {
+                let adoption = self.replan.adoptions.remove(&id);
                 let Some((due, _, _)) = self.replan.remove(&id) else {
                     continue;
                 };
@@ -962,7 +963,7 @@ impl Engine {
                     // due re-plan list (at most one entry per definition), never per binlog event.
                     match view_op(
                         "re-plan",
-                        on_heap(|| self.replan_slot(i, due, freeze, reasons)),
+                        on_heap(|| self.replan_slot(i, due, freeze, reasons, adoption)),
                     )
                     .await
                     {
@@ -1063,6 +1064,10 @@ impl Engine {
             }
             slow.push((t1.elapsed(), "refresh (dedup core)", 0));
             self.report_outages();
+            if let Err(e) = self.finish_adoptions().await {
+                self.meta_failed(e, "saving the binlog position after an adopted plan")
+                    .await?;
+            }
         }
         // #278 (P7): the declared-index rounds start here, on the engine's own clock, after the
         // refreshes have been applied. Started, never waited for: each target's turn runs off the

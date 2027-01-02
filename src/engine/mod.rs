@@ -638,6 +638,54 @@ struct Catch {
     since: Option<Position>,
 }
 
+#[derive(Debug, Clone)]
+struct Adoption {
+    at: Position,
+    tables: Vec<TableRef>,
+    table_set: HashSet<TableRef>,
+    clean: Vec<TableRef>,
+}
+
+impl Adoption {
+    /// Cost (guard R3): construction walks only the incoming T DDL table refs once, with
+    /// expected-O(1) HashSet inserts and amortized Vec pushes, and allocates the set/vector and
+    /// one TableRef clone per input entry. `clean` is moved, not walked.
+    fn new(at: Position, tables: Vec<TableRef>, clean: Vec<TableRef>) -> Self {
+        let mut table_set = HashSet::new();
+        let mut unique = Vec::with_capacity(tables.len());
+        for table in tables {
+            if table_set.insert(table.clone()) {
+                unique.push(table);
+            }
+        }
+        Self {
+            at,
+            tables: unique,
+            table_set,
+            clean,
+        }
+    }
+
+    /// Cost (guard R3): one Position comparison, then exactly one walk of the incoming
+    /// `other.tables` (T_other entries). Each entry does one expected-O(1) HashSet insert in the
+    /// accumulated unique set U and, only when new, one amortized-O(1) Vec push; `self.tables` and
+    /// `table_set` are never scanned. Cloning the incoming TableRef may allocate; `clean.clear`
+    /// drops the old C clean entries. Across coalesced events the work is the sum of incoming T,
+    /// independent of the accumulated vector length, with O(U) unique-table storage and no SQL or
+    /// source-row walk.
+    fn merge(&mut self, other: Adoption) {
+        if other.at < self.at {
+            self.at = other.at;
+        }
+        for table in other.tables {
+            if self.table_set.insert(table.clone()) {
+                self.tables.push(table);
+            }
+        }
+        self.clean.clear();
+    }
+}
+
 /// A re-plan requested while another version is being built. This is a request to
 /// reconsider and, when the reads are unchanged, adopt a plan after that build; it is
 /// deliberately not a `ViewDirty::rebuild` debt.
@@ -652,6 +700,38 @@ struct PendingReplan {
     due: Instant,
     /// The oldest position held back by the request, if one was already known.
     since: Option<Position>,
+    adoption: Option<Adoption>,
+}
+
+impl PendingReplan {
+    fn has_explicit_reason(&self) -> bool {
+        self.reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                RebuildReason::DefinitionChange
+                    | RebuildReason::SourceSchemaChange
+                    | RebuildReason::OperatorRequest
+            )
+        })
+    }
+
+    fn can_adopt(&self) -> bool {
+        self.reasons.iter().all(|reason| {
+            matches!(
+                reason,
+                RebuildReason::InFlightReplan
+                    | RebuildReason::UpstreamReplaced
+                    | RebuildReason::PlanRetry
+            )
+        })
+    }
+
+    fn explicit(mut self) -> Self {
+        self.freeze = true;
+        self.reasons.insert(RebuildReason::SourceSchemaChange);
+        self.adoption = None;
+        self
+    }
 }
 
 struct Slot {
@@ -1587,6 +1667,7 @@ struct ReplanQueue {
     entries: HashMap<u64, (Instant, bool, RebuildReasons)>,
     deadlines: BTreeMap<(Instant, u64), ()>,
     earliest_deadline: Option<Instant>,
+    adoptions: HashMap<u64, Adoption>,
 }
 
 impl ReplanQueue {
@@ -1629,6 +1710,21 @@ impl ReplanQueue {
         );
     }
 
+    /// Cost (guard R3): one expected-O(1) hash-map entry by definition id. A vacant entry moves
+    /// the adoption; an occupied entry calls `Adoption::merge`, whose only collection walk is the
+    /// incoming table list described above. The old implementation cloned the accumulated
+    /// adoption on every merge; this path does not, and issues no SQL or row walk.
+    fn schedule_adoption(&mut self, id: u64, adoption: Adoption) {
+        match self.adoptions.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().merge(adoption);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(adoption);
+            }
+        }
+    }
+
     /// Removes one queued re-plan and its ordered-index key. Cost (guard R3): one expected-O(1)
     /// hash-map remove and one O(log R) ordered-index remove by its exact `(deadline, id)` key,
     /// once per due re-plan handled by a flush (R scheduled entries). If the removed deadline was
@@ -1637,6 +1733,7 @@ impl ReplanQueue {
     /// free) and no SQL is issued. The test-only counter records the removed entry and the
     /// leftmost read, pinned by `replan_due_and_remove_work_follows_due_entries_at_two_sizes`.
     fn remove(&mut self, id: &u64) -> Option<(Instant, bool, RebuildReasons)> {
+        self.adoptions.remove(id);
         let entry = self.entries.remove(id)?;
         #[cfg(test)]
         crate::metrics::work::replan_queue_visit();
@@ -1846,6 +1943,7 @@ struct Engine {
     idx_poll_at: Instant,
     /// Definitions to re-plan and rebuild, with their earliest deadline indexed incrementally.
     replan: ReplanQueue,
+    adoption_saves: HashMap<u64, Position>,
     /// Consecutive failures per definition (exponential retry backoff).
     failures: HashMap<u64, u32>,
     /// Re-read `_lazyview` once more after this (no exact visibility fence available).

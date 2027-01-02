@@ -196,6 +196,7 @@ impl Engine {
     /// state write happens in this helper; `slot_error` owns those.
     async fn halt_panicked_view(&mut self, i: usize, n: Option<Next>) {
         let def_id = self.slots[i].def_id;
+        self.adoption_saves.remove(&def_id);
         halt_replan_state(&mut self.slots[i], &mut self.replan);
         self.failures.remove(&def_id);
         let n = match n {
@@ -2602,6 +2603,7 @@ mod tests {
             reasons: RebuildReasons::one(RebuildReason::InFlightReplan),
             due: Instant::now(),
             since: None,
+            adoption: None,
         });
         let mut queue = ReplanQueue::default();
         queue.schedule(

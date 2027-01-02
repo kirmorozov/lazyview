@@ -116,6 +116,13 @@ fn explicit_replacement(
         && old.is_some_and(|old| plan_swap::same_reads(old, new).is_err())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapDecision {
+    Swapped,
+    Declined,
+    ReadsChanged,
+}
+
 impl Engine {
     /// Drops the shadow table of `name` on target `t` (best effort). A target DDL, so it goes behind
     /// the same leadership gate as every other write (lv-super ruling 1, A-06): a replaced or
@@ -611,7 +618,8 @@ impl Engine {
     /// already included is adopted like any other (the new read is compared by `same_reads`).
     /// Once a row of the table was read in that window it may have been decoded, or skipped as
     /// "predating the plan" by `check_shapes`, with the wrong layout: the head check then
-    /// rebuilds from the earlier swap. DDL path only.
+    /// rebuilds from the earlier swap. The live DDL and deferred post-build adoption paths share
+    /// this check.
     pub(super) async fn swap_in_place(
         &mut self,
         id: u64,
@@ -619,8 +627,45 @@ impl Engine {
         tables: &[TableRef],
         clean: &[TableRef],
     ) -> Result<bool> {
+        Ok(matches!(
+            self.swap_in_place_inner(id, at, tables, clean).await?,
+            SwapDecision::Swapped
+        ))
+    }
+
+    /// Cost (guard R3): once per immediate DDL swap or deferred post-build adoption, never per
+    /// source row. With S slots, P plan alias/cascade entries, H distinct held tables, T DDL refs,
+    /// Q touched tables and C clean refs: `idx_of` scans at most S slots with an early match
+    /// (pre-existing on main, unchanged); the alias/cascade chain and held HashMap walk O(P)
+    /// metadata entries and allocate at most H owned TableInfo clones. `held.keys().filter(hit)`
+    /// makes O(H*T) predicate steps, each `tables.iter().any` stopping at a match.
+    /// `touched.iter().all(predates)` stops at the first false and does expected-O(1) head lookups
+    /// plus at most O(C) `clean.contains` work per touched entry; `held.retain` walks H entries and
+    /// does O(Q) `touched.contains` work each. Definition/target clones allocate by text length.
+    /// `fence` is pre-existing on main, unchanged: its read/GTID/snapshot/commit-order waits have
+    /// the early exits and bounded retry loop in fence.rs:822-1040. `flush_dedup` is pre-existing
+    /// on main, unchanged: it drains the core due-job queue until empty, calling `run_dedup_job`
+    /// once per returned job J. `parse_and_plan`/`plan_and_read` is pre-existing on main, unchanged:
+    /// its table, dependency, AST and plan walks and catalog SQL use the B/S/T/A/Z bounds in
+    /// plan.rs:203-288, not source rows. `catalog_head` makes one position request (at most two
+    /// MySQL status statements after a parse error, one PostgreSQL query). `same_reads` is
+    /// pre-existing on main, unchanged: it walks plan metadata with early mismatch exits; with A
+    /// aliases, V table-column entries, C cascades, W maximum columns per table, K key/FK/used
+    /// column refs and P top-level compared entries, a conservative bound is
+    /// O(P + (V+C)*A + (A+C)*W^2 + K*W*log W), including Ords/flag/list/used allocations. The
+    /// final touched loops do expected-O(1) map inserts and Position/TableRef clones;
+    /// `rebuild_routes` is pre-existing on main, unchanged, with its S/plan/route/need walks and
+    /// allocations bounded by routes.rs:160-210. No whole-view source scan or row collection is
+    /// added.
+    async fn swap_in_place_inner(
+        &mut self,
+        id: u64,
+        at: &Position,
+        tables: &[TableRef],
+        clean: &[TableRef],
+    ) -> Result<SwapDecision> {
         let Some(i) = self.idx_of(id) else {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         };
         let s = &self.slots[i];
         let Some(l) = s
@@ -628,14 +673,14 @@ impl Engine {
             .as_ref()
             .filter(|l| !l.frozen && !matches!(l.plan.mode, Mode::Full(_)))
         else {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         };
         if s.next.is_some()
             || s.error.is_some()
             || s.waiting.is_some()
             || self.replan.contains_key(&id)
         {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         }
         let hit = |x: &TableRef| {
             tables
@@ -664,7 +709,7 @@ impl Engine {
                 || (l.table_heads.contains_key(t) && clean.contains(t))
         };
         if touched.is_empty() || !touched.iter().all(predates) {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         }
         held.retain(|t, _| !touched.contains(t));
         let (def, targets) = (s.definition.clone(), s.targets.clone());
@@ -678,7 +723,7 @@ impl Engine {
         // fence is a hard refusal (`fence`'s guard), never a silent fall to `false` here: the `?`
         // carries the named cause up to the reader's own error path (issue #57, PR S3a).
         if !self.fence().await? {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         }
         // A core-owned version's queued rows predate this DDL: drain them here, between
         // transactions, while (a) is still the authority and `l.plan` is not swapped yet (a job
@@ -694,20 +739,20 @@ impl Engine {
             Ok(p) => p,
             Err(e) => {
                 debug!(view = %self.slots[i].name, "re-plan after a source DDL failed: {e:#}");
-                return Ok(false);
+                return Ok(SwapDecision::Declined);
             }
         };
         let Some(head) = self.catalog_head().await? else {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         };
         let Some(l) = self.slots[i].live.as_mut() else {
-            return Ok(false);
+            return Ok(SwapDecision::Declined);
         };
         let plan = match adopt_same_reads(l, plan) {
             Ok(plan) => plan,
             Err(why) => {
                 info!(view = %l.name, "source schema changed ({why}); rebuilding online");
-                return Ok(false);
+                return Ok(SwapDecision::ReadsChanged);
             }
         };
         let ahead = head > *at;
@@ -727,7 +772,65 @@ impl Engine {
             }
         }
         self.rebuild_routes();
-        Ok(true)
+        Ok(SwapDecision::Swapped)
+    }
+
+    /// Cost (guard R3): one adoption attempt per completed build with a deferred request. It makes
+    /// exactly one `swap_in_place_inner` call with the metadata/callee bounds above, then, only on
+    /// `Swapped`, one expected-O(1) `adoption_saves` insert and one boundary Position clone
+    /// (O(file-name bytes)). It adds no collection walk or SQL of its own; errors propagate to the
+    /// caller for the non-explicit retry path.
+    async fn adopt_after_build(&mut self, i: usize, adoption: Adoption) -> Result<SwapDecision> {
+        let id = self.slots[i].def_id;
+        let decision = self
+            .swap_in_place_inner(id, &adoption.at, &adoption.tables, &adoption.clean)
+            .await?;
+        if decision == SwapDecision::Swapped {
+            self.persist_needed = true;
+            self.adoption_saves.insert(id, self.boundary.to_position());
+        }
+        Ok(decision)
+    }
+
+    /// Cost (guard R3): once per flush with A adopted views in `adoption_saves`; the empty check
+    /// is O(1). `mem::take` moves the map. One forced `persist_position` runs for the whole batch,
+    /// not once per view: its pre-existing owed-row (O), XA-pending (X, when two_phase), and S-slot
+    /// `save_floor_of` walks and their bounded metadata SQL are unchanged on main. The saves map is
+    /// then walked once (A entries); each entry does an O(S) slot `find` with early exit and at most
+    /// one name String clone. `record_resume_at` is called at most once per entry, only while the
+    /// save is held: it does an O(S) id lookup, one slot/floor walk bounded by that slot's F
+    /// pins/buffers, and at most one metadata UPDATE per target, stopping on the first error. No
+    /// source-row collection or additional whole-view scan is added.
+    pub(super) async fn finish_adoptions(&mut self) -> Result<()> {
+        if self.adoption_saves.is_empty() {
+            return Ok(());
+        }
+        let saves = std::mem::take(&mut self.adoption_saves);
+        self.persist_needed = true;
+        if let Err(e) = self.persist_position(true).await {
+            self.adoption_saves = saves;
+            return Err(e);
+        }
+        for (id, durable_at) in saves {
+            let Some(name) = self
+                .slots
+                .iter()
+                .find(|s| s.def_id == id)
+                .map(|s| s.name.clone())
+            else {
+                continue;
+            };
+            let held = self.persisted_at < durable_at;
+            if !held || self.record_resume_at(id, &durable_at).await {
+                info!(view = %name, "view reads the same columns after the build");
+            } else {
+                debug!(
+                    view = %name,
+                    "the plan was adopted after the build, but the resume position is still held"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Where a view a source DDL at `at` of `tables` rebuilds is stale from: `at`, or the DDL
@@ -2198,8 +2301,38 @@ impl Engine {
         // The build seeded a cascade cache for this version: a target on the core runs with it.
         self.reseed_core_cache(def_id);
         if let Some(pending) = pending_replan {
-            // The source data changed during this build: reconsider the plan after it becomes live.
-            self.schedule_pending_replan(def_id, pending);
+            if pending.has_explicit_reason() {
+                self.schedule_explicit_pending_replan(def_id, pending);
+            } else {
+                let can_adopt = pending.can_adopt();
+                let adoption = pending.adoption.clone();
+                let adopted = match adoption {
+                    Some(adoption)
+                        if can_adopt && !n.partial && !self.replan.contains_key(&def_id) =>
+                    {
+                        match self.adopt_after_build(i, adoption).await {
+                            Ok(SwapDecision::Swapped) => true,
+                            Ok(SwapDecision::Declined) => false,
+                            Ok(SwapDecision::ReadsChanged) => {
+                                self.schedule_explicit_pending_replan(def_id, pending.clone());
+                                true
+                            }
+                            Err(e) => {
+                                warn!(
+                                    view = %self.slots[i].name,
+                                    "adopting the deferred plan after the build failed; keeping the deferred request for retry: {e:#}"
+                                );
+                                self.schedule_pending_replan(def_id, pending.clone());
+                                true
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                if !adopted {
+                    self.schedule_pending_replan(def_id, pending);
+                }
+            }
         }
         self.rebuild_routes();
         let on_source = self.slots[i]
@@ -2537,6 +2670,9 @@ impl Engine {
             if !advanced {
                 break;
             }
+        }
+        if !self.adoption_saves.is_empty() {
+            self.flush().await?;
         }
         if self.slots.iter().any(|s| {
             // A failure whose retry is enough leaves no `error`, but this mode runs no retry.

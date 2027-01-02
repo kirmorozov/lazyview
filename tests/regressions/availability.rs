@@ -367,6 +367,153 @@ fn reg_same_reads_ddl_resumes_after_crash() {
     });
 }
 
+#[test]
+fn reg_in_flight_same_reads_adopts_after_build() {
+    scenario("reg_in_flight_adopt", |ctx| async move {
+        let specs = vec![
+            ViewSpec::new(
+                "r_base",
+                Kind::Incremental,
+                "SELECT id, grp, status FROM entities",
+            ),
+            ViewSpec::new(
+                "r_down",
+                Kind::Chained,
+                "SELECT b.id, b.grp, x.val FROM r_base b JOIN extra x ON x.id = b.id /*held_build*/",
+            ),
+        ];
+        let mut ddl = ENTITIES.to_vec();
+        ddl.extend([
+            "CREATE TABLE extra (id INT PRIMARY KEY, val INT NOT NULL)",
+            "INSERT INTO extra VALUES (10, 1), (11, 2), (12, 3), (13, 4)",
+        ]);
+        let (db, eng) = setup(&ctx, "reg_in_flight_adopt", &ddl, &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        eng.stop().await?;
+        let ov = [
+            ("LAZYVIEW_TEST_BUILD_DELAY", "/*held_build*/:20000"),
+            ("LAZYVIEW_POSITION_PERSIST_MS", "100"),
+        ];
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        exec(&mut c, "INSERT INTO entities VALUES (20, 4, 'before')").await?;
+        verify(&ctx, &mut eng, &db, &specs, "before the in-flight DDL").await?;
+        let before = eng.snapshot();
+        let saved_before = recovery::saved_position(&db).await?;
+        exec(&mut c, "ALTER TABLE extra MODIFY val BIGINT NOT NULL").await?;
+        wait_state(&mut c, &mut eng, "r_down", "building", t_ready()).await?;
+        exec(
+            &mut c,
+            "ALTER TABLE entities MODIFY status VARCHAR(20) NOT NULL",
+        )
+        .await?;
+        exec(&mut c, "INSERT INTO entities VALUES (21, 5, 'during')").await?;
+        eng.wait_log_line("live view=r_base", t_ready()).await?;
+        let states = view_state(&mut c, "r_down").await?;
+        ensure!(
+            states.iter().any(|r| r.state == "building"),
+            "the upstream rebuild did not overlap the delayed downstream build: {states:?}"
+        );
+        let log_path = eng.log_path.clone();
+        wait_until("the in-flight re-plan to be decided", t_ready(), || {
+            let log_path = log_path.clone();
+            async move {
+                let log = std::fs::read_to_string(log_path).unwrap_or_default();
+                let builds = log
+                    .lines()
+                    .filter(|l| l.contains("building view=r_down "))
+                    .count();
+                Ok(log.contains("view reads the same columns after the build") || builds > 1)
+            }
+        })
+        .await?;
+        ensure!(
+            view_builds(&eng, "r_down") == 1 && view_builds(&eng, "r_base") == 1,
+            "the deferred same-reads request started another build: log {}",
+            eng.log_path.display()
+        );
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        exec(&mut c, "INSERT INTO entities VALUES (22, 6, 'after')").await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the in-flight DDL").await?;
+        ensure!(
+            eng.snapshot().since(&before).full_rebuilds == 2,
+            "only the two real schema changes may build: {}",
+            fmt_snapshot(&eng.snapshot().since(&before))
+        );
+        recovery::wait_position_saved(&db, &saved_before, t_ready()).await?;
+        eng.crash().await?;
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        verify(&ctx, &mut eng, &db, &specs, "after the crash restart").await?;
+        ensure!(
+            eng.snapshot().full_rebuilds == 0,
+            "the restart rebuilt the adopted view: {}",
+            fmt_snapshot(&eng.snapshot())
+        );
+        eng.stop().await
+    });
+}
+
+#[test]
+fn reg_in_flight_definition_change_stays_explicit() {
+    scenario("reg_in_flight_definition", |ctx| async move {
+        let mut specs = vec![ViewSpec::new(
+            "r_control",
+            Kind::Incremental,
+            "SELECT id, grp, status FROM entities /*held_build*/",
+        )];
+        let (db, eng) = setup(&ctx, "reg_in_flight_definition", ENTITIES, &specs, &[]).await?;
+        let mut c = db.conn().await?;
+        eng.stop().await?;
+        let ov = [("LAZYVIEW_TEST_BUILD_DELAY", "/*held_build*/:20000")];
+        let mut eng = ctx.start_engine(&db, &ov)?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        exec(&mut c, "ALTER TABLE entities MODIFY grp BIGINT NOT NULL").await?;
+        wait_state(&mut c, &mut eng, "r_control", "building", t_ready()).await?;
+        eng.wait_log_line("reason=source-schema-change", t_ready())
+            .await?;
+        let id = definition_id(&mut c, "r_control").await?;
+        let changed = ViewSpec::new(
+            "r_control",
+            Kind::Incremental,
+            "SELECT id, status FROM entities",
+        );
+        exec(
+            &mut c,
+            &format!(
+                "UPDATE _lazyview SET definition = {} WHERE id = {id}",
+                q(&changed.definition)
+            ),
+        )
+        .await?;
+        eng.wait_log_line(
+            "definition changed; building the new version online",
+            t_ready(),
+        )
+        .await?;
+        wait_ready(&mut c, &mut eng, &names(&specs), t_ready()).await?;
+        specs[0] = changed;
+        verify(
+            &ctx,
+            &mut eng,
+            &db,
+            &specs,
+            "after the explicit definition change",
+        )
+        .await?;
+        let log = std::fs::read_to_string(&eng.log_path).unwrap_or_default();
+        let explicit = log
+            .lines()
+            .filter(|l| l.contains("building view=r_control ") && l.contains("definition-change"))
+            .count();
+        ensure!(
+            explicit == 1,
+            "the definition change did not start exactly one explicit build: {explicit}; log {log}"
+        );
+        eng.stop().await
+    });
+}
+
 /// #1089: the same column move, with the save held below the DDL by another view. A full-mode view
 /// over another table has a change deferred to its refresh slot (600 s away) when the DDL arrives,
 /// so the engine's forced save at the same-reads swap cannot pass the DDL on its account. A crash

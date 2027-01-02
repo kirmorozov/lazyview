@@ -963,6 +963,7 @@ impl Engine {
             shown: HashMap::new(),
             owed_rows: BTreeSet::new(),
             replan: ReplanQueue::default(),
+            adoption_saves: HashMap::new(),
             failures: HashMap::new(),
             defs_recheck: None,
             // Freshness (review O-01): before the first connect the engine is believed at the
