@@ -551,6 +551,19 @@ pub(crate) fn lookup_joined(v: &ViewPlan, set: &[usize], distinct: bool) -> Stat
     units_from(v, from, both(w, exists), distinct)
 }
 
+/// The lookup of the changes of one table as main sent it before the join graph was re-rooted:
+/// `SELECT DISTINCT` over the whole join, `rows` changed rows. The oracle of the exactness tests
+/// ([`crate::engine::samples::lookup_pair`]): the parameters are the re-rooted statement's, a
+/// single table's rows bind in the same order in both.
+pub(crate) fn reference_sql(
+    v: &ViewPlan,
+    alias: usize,
+    rows: usize,
+) -> Result<String, Unsupported> {
+    let t = lookup_joined(v, &[alias], true).template(&params(v))?;
+    Ok(t.fill("", |_| rows))
+}
+
 /// `SELECT DISTINCT <partner>, <units> FROM <tables> WHERE <edges and filters> AND <keys>`: the
 /// units an occurrence reaches through the link tables `aliases`, by the `partner` columns its own
 /// link columns equal. `positions` are the units they reach.

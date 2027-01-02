@@ -93,7 +93,7 @@ fn aliases_of(v: &ViewPlan, e: &Expr) -> Option<BTreeSet<usize>> {
                 });
                 at.next().filter(|_| at.next().is_none()).map(|(i, _)| i)
             }
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => None,
+            Expr::CompoundIdentifier(_) => None,
             _ => return ControlFlow::<()>::Continue(()),
         };
         match resolved {
