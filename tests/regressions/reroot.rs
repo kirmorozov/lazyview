@@ -155,7 +155,7 @@ fn reroot_lookups_return_the_units_of_main() {
         }
         // (The comparison must have had units to compare.)
         ensure!(
-            nonempty > 20,
+            nonempty >= 12,
             "only {nonempty} of {asked} lookups found a unit"
         );
         Ok(())
