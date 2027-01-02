@@ -119,7 +119,7 @@ fn plan_renderings_formulations() {
             select: r#"SELECT o.id, c.name, `c`.`id` AS `_lv_a1_pk0` FROM orders o JOIN customers c ON c.id = o.customer_id"#,
             lookups: &[(
                 "c",
-                r#"SELECT DISTINCT `o`.`id` FROM orders o JOIN (R) AS `c` ON c.id = o.customer_id"#,
+                r#"SELECT `o`.`id` FROM `db`.`orders` AS `o` WHERE EXISTS (SELECT 1 FROM (R) AS `c` WHERE (c.id = o.customer_id))"#,
             )],
         },
         // The NOT IN over never-NULL columns (R4): the NOT EXISTS form, the joined table resolved

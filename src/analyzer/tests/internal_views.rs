@@ -114,7 +114,7 @@ fn semi_join_lookups() {
     assert_eq!(a.aliases[s].direct_unit, None);
     assert_eq!(
         a.lookup_sql(s, "(R)"),
-        "SELECT DISTINCT `o`.`id` FROM orders o WHERE ((o.status <> 'x') AND true) AND (EXISTS (SELECT 1 FROM (R) AS `orders` \
+        "SELECT `o`.`id` FROM orders o WHERE ((o.status <> 'x') AND true) AND (EXISTS (SELECT 1 FROM (R) AS `orders` \
          WHERE (`orders`.customer_id = o.customer_id) AND (`orders`.total > 100)))"
     );
     // Together with a table of the FROM clause: both substituted, parameters in statement order.
@@ -125,8 +125,8 @@ fn semi_join_lookups() {
     let (sql, order) = j.lookup_sql_multi(&[(2, "(R)".into()), (1, "(C)".into())]);
     assert_eq!(
         sql,
-        "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id WHERE (true) AND \
-         (EXISTS (SELECT 1 FROM (R) AS `r` WHERE (`r`.id = c.region_id)))"
+        "SELECT `o`.`id` FROM `db`.`orders` AS `o` WHERE EXISTS (SELECT 1 FROM (C) AS `c` WHERE \
+         (c.id = o.customer_id) AND (true) AND (EXISTS (SELECT 1 FROM (R) AS `r` WHERE (`r`.id = c.region_id))))"
     );
     assert_eq!(order, vec![1, 1, 0, 0]);
     // NOT IN: a NULL key or a NULL operand relates every row.
@@ -168,7 +168,7 @@ fn semi_joins_over_joined_subqueries() {
     );
     assert_eq!(
         a.lookup_sql(2, "(I)"),
-        "SELECT DISTINCT `c`.`id` FROM customers c WHERE (true) AND (EXISTS (SELECT 1 FROM `db`.`orders` AS `o`, \
+        "SELECT `c`.`id` FROM customers c WHERE (true) AND (EXISTS (SELECT 1 FROM `db`.`orders` AS `o`, \
          (I) AS `i` WHERE (`o`.customer_id = c.id) AND (`i`.order_id = `o`.id) AND (`i`.qty > 4)))"
     );
     assert_eq!(a.aliases[2].image_cols, vec![0, 2]);

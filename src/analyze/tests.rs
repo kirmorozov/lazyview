@@ -2181,8 +2181,8 @@ fn multi_alias_lookup_sql() {
     let (sql, order) = v.lookup_sql_multi(&[(r, "(R)".into()), (c, "(C)".into())]);
     assert_eq!(
         sql,
-        "SELECT DISTINCT `o`.`id` FROM orders o JOIN (C) AS `c` ON c.id = o.customer_id \
-         JOIN (R) AS `r` ON r.id = c.region_id"
+        "SELECT `o`.`id` FROM `db`.`orders` AS `o` WHERE EXISTS (SELECT 1 FROM (C) AS `c` \
+         WHERE (c.id = o.customer_id) AND EXISTS (SELECT 1 FROM (R) AS `r` WHERE (r.id = c.region_id)))"
     );
     assert_eq!(order, vec![1, 1, 0, 0]);
     // One alias: the same statement as the single-table lookup.
@@ -2223,11 +2223,11 @@ fn join_direct_units_via_equalities() {
     assert_eq!(by("c").direct_unit, None, "customers need a lookup");
     assert_eq!(by("r").direct_unit, None);
     let look = v.lookup_sql(1, "(SELECT ? AS `id`)");
-    assert!(
-        look.starts_with(
-            "SELECT DISTINCT `o`.`id` FROM orders o JOIN (SELECT ? AS `id`) AS `c` ON"
-        ),
-        "{look}"
+    // The LEFT JOINed `r` is read by nothing and did not change: left out of the lookup.
+    assert_eq!(
+        look,
+        "SELECT `o`.`id` FROM `db`.`orders` AS `o` WHERE EXISTS (SELECT 1 FROM (SELECT ? AS `id`) AS `c` \
+         WHERE (c.id = o.customer_id))"
     );
 }
 
@@ -3041,8 +3041,9 @@ fn schema_qualified_columns_use_the_alias() {
     let look = v.lookup_sql(1, "(SELECT ? AS `id`, ? AS `name`)");
     assert_eq!(
         look,
-        "SELECT DISTINCT `orders`.`id` FROM db.orders JOIN (SELECT ? AS `id`, ? AS `name`) AS `customers` \
-         ON `customers`.id = `orders`.customer_id WHERE `customers`.name <> 'x' AND `orders`.total > 0"
+        "SELECT `orders`.`id` FROM `db`.`orders` AS `orders` WHERE (`orders`.total > 0) AND EXISTS \
+         (SELECT 1 FROM (SELECT ? AS `id`, ? AS `name`) AS `customers` WHERE \
+         (`customers`.id = `orders`.customer_id) AND (`customers`.name <> 'x'))"
     );
     let look = v.lookup_sql(0, "(SELECT ? AS `id`)");
     assert!(!look.contains("db.orders."), "{look}");
