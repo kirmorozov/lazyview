@@ -214,10 +214,11 @@ impl Rooted {
             });
         }
         // The tables one conjunct reads together stand in one EXISTS: union them.
+        let below_aliases: Vec<usize> = below.iter().map(|b| b.alias).collect();
         let at_below = |reads: &BTreeSet<usize>| -> Vec<usize> {
             reads
                 .iter()
-                .filter_map(|a| below.iter().position(|b| b.alias == *a))
+                .filter_map(|a| below_aliases.iter().position(|b| b == a))
                 .collect()
         };
         fn find(parent: &mut [usize], mut x: usize) -> usize {
