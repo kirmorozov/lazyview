@@ -1511,15 +1511,18 @@ impl Engine {
         } else {
             "changes no trace could follow (a whole-view route or a short row image)"
         };
-        if dirty.all
-            && base == "changes no trace could follow (a whole-view route or a short row image)"
-        {
+        if dirty.all {
             if let Some((reason, table)) = dirty.all_cause {
-                return format!(
-                    "changes no trace could follow: {} on {}",
+                let trigger = format!(
+                    "{} on {}",
                     reason.as_str(),
                     Self::rebuild_table_name(plan, table)
                 );
+                if base == "changes no trace could follow (a whole-view route or a short row image)"
+                {
+                    return format!("changes no trace could follow: {trigger}");
+                }
+                return format!("{base}; first trigger: {trigger}");
             }
         }
         base.to_string()
@@ -2639,7 +2642,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn whole_refresh_reason_names_the_first_trigger_only_for_generic_reason() {
+    fn whole_refresh_reason_names_the_first_trigger() {
         let p = crate::engine::slots::tests::plan(
             "CREATE VIEW v_refresh_log AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = i.kind_id",
         );
@@ -2655,10 +2658,13 @@ mod tests {
         assert!(reason.contains("kinds"), "{reason}");
         assert!(reason.contains("alias k"), "{reason}");
         assert!(!reason.contains("blind-cascade-route"), "{reason}");
-        assert_eq!(
-            Engine::whole_refresh_reason(&p, &dirty, true),
-            "a global aggregate view recomputes its one row"
+        let global = Engine::whole_refresh_reason(&p, &dirty, true);
+        assert!(
+            global.contains("first trigger: short-row-image"),
+            "{global}"
         );
+        assert!(global.contains("kinds"), "{global}");
+        assert!(global.contains("alias k"), "{global}");
 
         dirty.clear_all();
         dirty.mark_all_with_reason(
