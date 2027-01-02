@@ -14287,11 +14287,13 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 /// It returns nothing but a verdict, and measures what it saw into the run's log — the reads per
 /// period, the closest spacing, the polls — so a red says what the pass did rather than only that the
 /// leg disagreed with it.
+type RecheckRoundCounts = BTreeMap<(String, u64), (u64, u64)>;
+
 fn closed_recheck_periods(
     events: &[lazyview::config::IndexRecheckEvent],
     views: u64,
 ) -> BTreeSet<(String, u64)> {
-    let mut rounds: BTreeMap<(String, u64), BTreeMap<(String, u64), (u64, u64)>> = BTreeMap::new();
+    let mut rounds: BTreeMap<(String, u64), RecheckRoundCounts> = BTreeMap::new();
     let mut active: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut started_periods: BTreeMap<(String, String), BTreeSet<u64>> = BTreeMap::new();
     for event in events {
