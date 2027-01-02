@@ -44,7 +44,7 @@ const VIEWS: &[(&str, bool)] = &[
     // Constant filters on the tables around the looked-up one.
     (
         "SELECT e.id, i.id AS item FROM entities e JOIN items i ON i.entity_id = e.id \
-         JOIN dims d ON d.id = i.dim_id WHERE d.kind = 1",
+         JOIN dims d ON d.id = i.dim_id WHERE i.qty > 0 AND e.grp < 3",
         true,
     ),
     // A group key several units' rows share; the child is looked up.
