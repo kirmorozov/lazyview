@@ -1284,15 +1284,14 @@ fn capture_refusal_logs_with_hook(f: impl FnOnce(), before_install: impl FnOnce(
             move || cap.clone()
         })
         .finish();
-    let _anchor = tracing::Dispatch::new(
-        tracing_subscriber::fmt::Subscriber::builder()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(std::io::sink)
-            .finish(),
-    );
     let dispatch = tracing::Dispatch::new(subscriber);
     before_install();
     tracing::dispatcher::with_default(&dispatch, || {
+        // Dispatch::new registers the subscriber before this scoped dispatch is installed.
+        // Rebuild now, while this thread's default is the capturing dispatch: the registry's
+        // single-dispatcher path then sees DEBUG interest instead of the empty dispatcher that
+        // may have cached the callsite as disabled. The dispatch stays alive for f; concurrent
+        // dispatch registration takes the registry write lock and includes this live dispatch.
         tracing::callsite::rebuild_interest_cache();
         f();
     });
