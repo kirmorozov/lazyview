@@ -111,9 +111,10 @@ fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err:
 /// Cost (guard R3): once per non-freezing due re-plan entry, never per row or event. There is no
 /// collection walk or SQL. The fixed-u64 reason merge and deadline minimum are O(1). `stale_since`
 /// is cloned at most once (O(file-name bytes and one String allocation), even when `next` is None),
-/// and at most one further Position clone is made into `next.since`; `pending_replan.take` and the
-/// assignment move the fixed-size request and its Option<Position>, allocating no collection. The
-/// function returns true when `next` exists, stopping `replan_slot` before route rebuilding,
+/// and at most one further Position clone is made into `next.since`; an adoption, when present,
+/// is moved or merged with its fixed DDL table lists. `pending_replan.take` and the assignment
+/// move the request without walking buffered changes. The function returns true when `next` exists,
+/// stopping `replan_slot` before route rebuilding,
 /// planning and `start_next`; false lets that path continue. The `due` argument is the #1070
 /// change.
 fn defer_replan_at(
@@ -762,8 +763,8 @@ impl Engine {
     /// the fixed-u64 reason bits is bounded by 64, with one expected-O(1) hash-map schedule and one
     /// O(log R) deadline-index update per reason (R queued re-plan entries; O(log R) with that
     /// fixed bound). The boundary Position clone is O(file-name bytes), followed by one O(S) slot
-    /// find and an O(1) first_dirty update. Queue nodes and the Position String allocate; there is
-    /// no row walk or SQL.
+    /// find and an O(1) first_dirty update. Queue nodes, adoption table lists and the Position
+    /// String allocate; there is no row walk or SQL.
     pub(super) fn schedule_pending_replan(&mut self, def_id: u64, pending: PendingReplan) {
         // A halted view keeps no deferred request and its panic funnel has already removed the
         // due entry. Do not arm another automatic re-plan after the build reports back.
@@ -779,12 +780,15 @@ impl Engine {
             reasons,
             due,
             since: _,
-            adoption: _,
+            adoption,
         } = pending;
         let mut reasons = reasons;
         reasons.insert(RebuildReason::InFlightReplan);
         for reason in reasons.iter() {
             self.replan.schedule(def_id, due, freeze, reason);
+        }
+        if let Some(adoption) = adoption {
+            self.replan.schedule_adoption(def_id, adoption);
         }
         let since = self.boundary.to_position();
         if let Some(s) = self.slots.iter_mut().find(|s| s.def_id == def_id) {
@@ -793,6 +797,11 @@ impl Engine {
             }
         }
         self.first_dirty.get_or_insert_with(Instant::now);
+    }
+
+    pub(super) fn schedule_explicit_pending_replan(&mut self, def_id: u64, pending: PendingReplan) {
+        self.replan.adoptions.remove(&def_id);
+        self.schedule_pending_replan(def_id, pending.explicit());
     }
 
     /// The source's binlog position now (right after a catalog read: every DDL that read saw is
@@ -1371,5 +1380,90 @@ pub(super) mod tests {
         let n = s.next.as_ref().expect("the build stays in flight");
         assert!(!n.dirty.rebuild);
         assert_eq!(n.since, Some(earlier));
+    }
+
+    #[test]
+    fn explicit_pending_replan_forces_schema_rebuild_without_losing_the_floor() {
+        let since = crate::engine::slots::tests::pos("binlog.000005", 450);
+        let pending = PendingReplan {
+            freeze: false,
+            reasons: RebuildReasons::one(RebuildReason::UpstreamReplaced),
+            due: Instant::now(),
+            since: Some(since.clone()),
+            adoption: Some(Adoption {
+                at: crate::engine::slots::tests::pos("binlog.000005", 500),
+                tables: vec![("db".to_string(), "extra".to_string())],
+                clean: Vec::new(),
+            }),
+        };
+
+        assert!(!pending.has_explicit_reason());
+        assert!(pending.can_adopt());
+        let mut definition_change = pending.clone();
+        definition_change
+            .reasons
+            .insert(RebuildReason::DefinitionChange);
+        assert!(definition_change.has_explicit_reason());
+        assert!(!definition_change.can_adopt());
+
+        let explicit = pending.explicit();
+        assert!(explicit.freeze);
+        assert!(explicit.reasons.contains(RebuildReason::SourceSchemaChange));
+        assert!(explicit.reasons.contains(RebuildReason::UpstreamReplaced));
+        assert!(explicit.adoption.is_none());
+        assert_eq!(explicit.since, Some(since));
+    }
+
+    #[test]
+    fn deferred_adoptions_coalesce_with_the_oldest_position_and_floor() {
+        let p = Arc::new(crate::engine::slots::tests::plan(
+            "CREATE VIEW v AS SELECT i.id FROM items i",
+        ));
+        let n = crate::engine::slots::tests::next(
+            &p,
+            crate::engine::slots::tests::pos("binlog.000002", 200),
+            None,
+        );
+        let mut s = crate::engine::slots::tests::slot(
+            Some(crate::engine::slots::tests::live(&p, false, None)),
+            Some(n),
+        );
+        let floor = crate::engine::slots::tests::pos("binlog.000005", 450);
+        s.stale_since = Some(floor.clone());
+        let table = |name: &str| ("db".to_string(), name.to_string());
+        let first = Adoption {
+            at: crate::engine::slots::tests::pos("binlog.000005", 500),
+            tables: vec![table("extra")],
+            clean: vec![table("extra")],
+        };
+        let second = Adoption {
+            at: crate::engine::slots::tests::pos("binlog.000005", 400),
+            tables: vec![table("entities")],
+            clean: Vec::new(),
+        };
+
+        assert!(defer_replan_at(
+            &mut s,
+            RebuildReasons::one(RebuildReason::UpstreamReplaced),
+            Instant::now(),
+            Some(first),
+        ));
+        assert!(defer_replan_at(
+            &mut s,
+            RebuildReasons::one(RebuildReason::UpstreamReplaced),
+            Instant::now(),
+            Some(second),
+        ));
+
+        let pending = s.pending_replan.as_ref().expect("a pending request");
+        let adoption = pending.adoption.as_ref().expect("an adoption");
+        assert_eq!(
+            adoption.at,
+            crate::engine::slots::tests::pos("binlog.000005", 400)
+        );
+        assert!(adoption.tables.contains(&table("extra")));
+        assert!(adoption.tables.contains(&table("entities")));
+        assert!(adoption.clean.is_empty());
+        assert_eq!(pending.since, Some(floor));
     }
 }

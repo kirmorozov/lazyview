@@ -1064,6 +1064,10 @@ impl Engine {
             }
             slow.push((t1.elapsed(), "refresh (dedup core)", 0));
             self.report_outages();
+            if let Err(e) = self.finish_adoptions().await {
+                self.meta_failed(e, "saving the binlog position after an adopted plan")
+                    .await?;
+            }
         }
         // #278 (P7): the declared-index rounds start here, on the engine's own clock, after the
         // refreshes have been applied. Started, never waited for: each target's turn runs off the

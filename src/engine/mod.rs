@@ -676,6 +676,37 @@ struct PendingReplan {
     adoption: Option<Adoption>,
 }
 
+impl PendingReplan {
+    fn has_explicit_reason(&self) -> bool {
+        self.reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                RebuildReason::DefinitionChange
+                    | RebuildReason::SourceSchemaChange
+                    | RebuildReason::OperatorRequest
+            )
+        })
+    }
+
+    fn can_adopt(&self) -> bool {
+        self.reasons.iter().all(|reason| {
+            matches!(
+                reason,
+                RebuildReason::InFlightReplan
+                    | RebuildReason::UpstreamReplaced
+                    | RebuildReason::PlanRetry
+            )
+        })
+    }
+
+    fn explicit(mut self) -> Self {
+        self.freeze = true;
+        self.reasons.insert(RebuildReason::SourceSchemaChange);
+        self.adoption = None;
+        self
+    }
+}
+
 struct Slot {
     def_id: u64,
     name: String,
@@ -1877,6 +1908,7 @@ struct Engine {
     idx_poll_at: Instant,
     /// Definitions to re-plan and rebuild, with their earliest deadline indexed incrementally.
     replan: ReplanQueue,
+    adoption_saves: HashMap<u64, Position>,
     /// Consecutive failures per definition (exponential retry backoff).
     failures: HashMap<u64, u32>,
     /// Re-read `_lazyview` once more after this (no exact visibility fence available).

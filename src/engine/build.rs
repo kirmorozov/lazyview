@@ -618,7 +618,8 @@ impl Engine {
     /// already included is adopted like any other (the new read is compared by `same_reads`).
     /// Once a row of the table was read in that window it may have been decoded, or skipped as
     /// "predating the plan" by `check_shapes`, with the wrong layout: the head check then
-    /// rebuilds from the earlier swap. DDL path only.
+    /// rebuilds from the earlier swap. The live DDL and deferred post-build adoption paths share
+    /// this check.
     pub(super) async fn swap_in_place(
         &mut self,
         id: u64,
@@ -750,34 +751,48 @@ impl Engine {
         Ok(SwapDecision::Swapped)
     }
 
-    async fn adopt_after_build(&mut self, i: usize, adoption: Adoption) -> Result<bool> {
+    async fn adopt_after_build(&mut self, i: usize, adoption: Adoption) -> Result<SwapDecision> {
         let id = self.slots[i].def_id;
-        match self
+        let decision = self
             .swap_in_place_inner(id, &adoption.at, &adoption.tables, &adoption.clean)
-            .await?
-        {
-            SwapDecision::Swapped => {
-                let durable_at = self.boundary.to_position();
-                self.persist_needed = true;
-                self.persist_position(true).await?;
-                let held = self.persisted_at < durable_at;
-                let name = self.slots[i].name.clone();
-                if !held || self.record_resume_at(id, &durable_at).await {
-                    info!(view = %name, "view reads the same columns after the build");
-                } else {
-                    debug!(
-                        view = %name,
-                        "the plan was adopted after the build, but the resume position is still held"
-                    );
-                }
-                Ok(true)
-            }
-            SwapDecision::Declined => Ok(false),
-            SwapDecision::ReadsChanged => {
-                self.schedule_replan(id, true, false, RebuildReason::SourceSchemaChange);
-                Ok(true)
+            .await?;
+        if decision == SwapDecision::Swapped {
+            self.persist_needed = true;
+            self.adoption_saves.insert(id, self.boundary.to_position());
+        }
+        Ok(decision)
+    }
+
+    pub(super) async fn finish_adoptions(&mut self) -> Result<()> {
+        if self.adoption_saves.is_empty() {
+            return Ok(());
+        }
+        let saves = std::mem::take(&mut self.adoption_saves);
+        self.persist_needed = true;
+        if let Err(e) = self.persist_position(true).await {
+            self.adoption_saves = saves;
+            return Err(e);
+        }
+        for (id, durable_at) in saves {
+            let Some(name) = self
+                .slots
+                .iter()
+                .find(|s| s.def_id == id)
+                .map(|s| s.name.clone())
+            else {
+                continue;
+            };
+            let held = self.persisted_at < durable_at;
+            if !held || self.record_resume_at(id, &durable_at).await {
+                info!(view = %name, "view reads the same columns after the build");
+            } else {
+                debug!(
+                    view = %name,
+                    "the plan was adopted after the build, but the resume position is still held"
+                );
             }
         }
+        Ok(())
     }
 
     /// Where a view a source DDL at `at` of `tables` rebuilds is stale from: `at`, or the DDL
@@ -2248,24 +2263,37 @@ impl Engine {
         // The build seeded a cascade cache for this version: a target on the core runs with it.
         self.reseed_core_cache(def_id);
         if let Some(pending) = pending_replan {
-            let adoption = pending.adoption.clone();
-            let adopted = match adoption {
-                Some(adoption) if !n.partial && !self.replan.contains_key(&def_id) => {
-                    match self.adopt_after_build(i, adoption).await {
-                        Ok(adopted) => adopted,
-                        Err(e) => {
-                            warn!(
-                                view = %self.slots[i].name,
-                                "adopting the deferred plan after the build failed: {e:#}"
-                            );
-                            false
+            if pending.has_explicit_reason() {
+                self.schedule_explicit_pending_replan(def_id, pending);
+            } else {
+                let can_adopt = pending.can_adopt();
+                let adoption = pending.adoption.clone();
+                let adopted = match adoption {
+                    Some(adoption)
+                        if can_adopt && !n.partial && !self.replan.contains_key(&def_id) =>
+                    {
+                        match self.adopt_after_build(i, adoption).await {
+                            Ok(SwapDecision::Swapped) => true,
+                            Ok(SwapDecision::Declined) => false,
+                            Ok(SwapDecision::ReadsChanged) => {
+                                self.schedule_explicit_pending_replan(def_id, pending.clone());
+                                true
+                            }
+                            Err(e) => {
+                                warn!(
+                                    view = %self.slots[i].name,
+                                    "adopting the deferred plan after the build failed; rebuilding online explicitly: {e:#}"
+                                );
+                                self.schedule_explicit_pending_replan(def_id, pending.clone());
+                                true
+                            }
                         }
                     }
+                    _ => false,
+                };
+                if !adopted {
+                    self.schedule_pending_replan(def_id, pending);
                 }
-                _ => false,
-            };
-            if !adopted {
-                self.schedule_pending_replan(def_id, pending);
             }
         }
         self.rebuild_routes();
@@ -2604,6 +2632,9 @@ impl Engine {
             if !advanced {
                 break;
             }
+        }
+        if !self.adoption_saves.is_empty() {
+            self.flush().await?;
         }
         if self.slots.iter().any(|s| {
             // A failure whose retry is enough leaves no `error`, but this mode runs no retry.
