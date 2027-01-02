@@ -864,16 +864,16 @@ impl Engine {
             gen,
             views,
         } = turn;
-        let mut read_periods = BTreeSet::new();
-        for (job, _) in &views {
-            if read.iter().any(|(name, _)| name == &job.name) {
-                read_periods.insert(self.idx_round_period(job.def_id, job.round));
+        if self.cfg.test_index_recheck_events.is_some() && !read.is_empty() {
+            let mut read_periods = BTreeSet::new();
+            for (job, _) in &views {
+                if read.iter().any(|(name, _)| name == &job.name) {
+                    read_periods.insert(self.idx_round_period(job.def_id, job.round));
+                }
             }
-        }
-        if read_periods.is_empty() && !read.is_empty() {
-            read_periods.insert(None);
-        }
-        if !read.is_empty() {
+            if read_periods.is_empty() {
+                read_periods.insert(None);
+            }
             self.record_idx_recheck_read(&t, read_at, read_count, &read_periods);
         }
         self.idx_tasks.remove(&t);

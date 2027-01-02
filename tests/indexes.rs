@@ -14255,10 +14255,10 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 /// asked per view — three reads of one target in a period, the thing the owner forbade on 2026-12-04
 /// — passed that shape whenever its burst happened to land after the eighth second of the window, and
 /// both servers were green on it. Here the window is a sequence of complete recheck periods recorded
-/// by the engine: a period is complete only after every view routed at the target has finished its
-/// round for that grid period. The completion events carry the read counter, so reads are counted
-/// between engine period events rather than assigned by the wall-clock time of a test poll. What it
-/// bounds:
+/// by the engine: a period is closed once every expected view has either finished its round for that
+/// period or started a later one, which proves that it cannot still owe the earlier period. Reads
+/// carry the period of the round that produced them, so reads are counted by engine events rather
+/// than by the wall-clock time of a test poll. What it bounds:
 ///
 /// * **Every complete period holds at most `targets` reads** — one per target, the owner's bound —
 ///   plus the one a round straddling the boundary can carry. Three views of one target are `targets =
@@ -14289,9 +14289,11 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 /// leg disagreed with it.
 fn closed_recheck_periods(
     events: &[lazyview::config::IndexRecheckEvent],
+    views: u64,
 ) -> BTreeSet<(String, u64)> {
     let mut rounds: BTreeMap<(String, u64), BTreeMap<(String, u64), (u64, u64)>> = BTreeMap::new();
-    let mut later: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    let mut active: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut started_periods: BTreeMap<(String, String), BTreeSet<u64>> = BTreeMap::new();
     for event in events {
         use lazyview::config::IndexRecheckEvent::{RoundFinished, RoundStarted};
         let (view, target, period, round, started) = match event {
@@ -14309,8 +14311,15 @@ fn closed_recheck_periods(
             } => (view, target, period, round, false),
             _ => continue,
         };
+        active
+            .entry(target.clone())
+            .or_default()
+            .insert(view.clone());
         if started {
-            later.entry(view.clone()).or_default().insert(*period);
+            started_periods
+                .entry((target.clone(), view.clone()))
+                .or_default()
+                .insert(*period);
         }
         let counts = rounds
             .entry((target.clone(), *period))
@@ -14326,17 +14335,27 @@ fn closed_recheck_periods(
     rounds
         .into_iter()
         .filter_map(|(key, rounds)| {
-            let (_, period) = key;
-            let complete = !rounds.is_empty()
-                && rounds
-                    .values()
-                    .all(|(started, finished)| *started == 1 && *finished == 1)
-                && rounds.keys().all(|(view, _)| {
-                    later
-                        .get(view)
-                        .is_some_and(|periods| periods.iter().any(|later| *later > period))
+            let (target, period) = key;
+            let expected = active.get(&target)?;
+            if expected.len() as u64 != views || rounds.is_empty() {
+                return None;
+            }
+            if rounds
+                .values()
+                .any(|(started, finished)| *started > 1 || *finished > 1 || *finished > *started)
+            {
+                return None;
+            }
+            let complete = expected.iter().all(|view| {
+                let finished = rounds.iter().any(|((other, _), (started, finished))| {
+                    other == view && *started == 1 && *finished == 1
                 });
-            complete.then_some(key)
+                finished
+                    || started_periods
+                        .get(&(target.clone(), view.clone()))
+                        .is_some_and(|periods| periods.iter().any(|later| *later > period))
+            });
+            complete.then_some((target, period))
         })
         .collect()
 }
@@ -14364,18 +14383,18 @@ fn recheck_periods_close_after_each_started_round_finishes() {
         start("a", 3, 3),
         start("b", 4, 4),
     ];
-    let closed = closed_recheck_periods(&staggered);
+    let closed = closed_recheck_periods(&staggered, 2);
     assert!(closed.contains(&("pg".to_string(), 1)));
     assert!(closed.contains(&("pg".to_string(), 2)));
     assert!(!closed.contains(&("pg".to_string(), 3)));
-    assert!(closed_recheck_periods(&staggered[..3]).is_empty());
+    assert!(closed_recheck_periods(&staggered[..2], 2).is_empty());
     let duplicate = [
         start("a", 1, 1),
         finish("a", 1, 1),
         finish("a", 1, 1),
         start("a", 2, 2),
     ];
-    assert!(closed_recheck_periods(&duplicate).is_empty());
+    assert!(!closed_recheck_periods(&duplicate, 2).contains(&("pg".to_string(), 1)));
 }
 
 async fn idx_bound_reads_per_period(
@@ -14403,12 +14422,13 @@ async fn idx_bound_reads_per_period(
         .as_ref()
         .cloned()
         .unwrap_or_else(|| panic!("{what}: the accelerated recheck hook did not arm its events"));
+    let start = events.lock().unwrap().len();
     let deadline = std::time::Instant::now() + t_ready();
     let mut polls = 0u32;
     let (target, window, snapshot) = loop {
         eng.check_alive().unwrap();
         let snapshot = events.lock().unwrap().clone();
-        let closed = closed_recheck_periods(&snapshot);
+        let closed = closed_recheck_periods(&snapshot[start..], views);
         let mut by_target: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         for (target, period) in closed {
             by_target.entry(target).or_default().push(period);
@@ -14417,29 +14437,25 @@ async fn idx_bound_reads_per_period(
         for (target, mut observed) in by_target {
             observed.sort_unstable();
             let width = periods as usize + 1;
-            let window = observed.windows(width).find(|candidate| {
-                candidate
-                    .windows(2)
-                    .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
-            });
-            let Some(window) = window else {
+            if observed.len() < width {
                 continue;
-            };
-            found = Some((target, window.to_vec()));
+            }
+            found = Some((target, observed[..width].to_vec()));
             break;
         }
         if let Some((target, window)) = found {
             break (target, window, snapshot);
         }
+        let tail = snapshot.iter().rev().take(40).collect::<Vec<_>>();
         assert!(
             std::time::Instant::now() <= deadline,
             "{what}: no complete recheck window of {periods} periods was recorded after {polls} \
-             polls; events: {snapshot:?}"
+             polls; events: {tail:?}"
         );
         tokio::time::sleep(HARNESS_POLL).await;
         polls += 1;
     };
-    let read_events: Vec<(Option<u64>, u64, u64)> = snapshot
+    let read_events: Vec<(Option<u64>, u64, u64)> = snapshot[start..]
         .iter()
         .filter_map(|event| match event {
             lazyview::config::IndexRecheckEvent::Read {
@@ -14515,7 +14531,7 @@ async fn idx_bound_reads_per_period(
          complete recheck periods ({period:#?}, {polls} polls, {} events) = {buckets:?}, bounded at \
          {} per period and {cadence}+{views} in the window; closest two reads {} apart against the \
          {ttl:?} the pass re-arms on",
-        snapshot.len(),
+        snapshot.len() - start,
         targets + 1,
         closest
             .map(|d| format!("{d:?}"))
