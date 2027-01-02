@@ -678,6 +678,30 @@ fn default_cpu_workers_for(cores: usize, targets: usize) -> usize {
     cores.max(1).saturating_mul(targets.max(1)).clamp(1, 4)
 }
 
+/// Engine-side witnesses for the accelerated-recheck integration leg. A read names the recheck
+/// period it answered, or `None` for a round outside the periodic grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexRecheckEvent {
+    Read {
+        target: String,
+        period: Option<u64>,
+        at_ms: u64,
+        reads: u64,
+    },
+    RoundStarted {
+        view: String,
+        target: String,
+        period: u64,
+        round: u64,
+    },
+    RoundFinished {
+        view: String,
+        target: String,
+        period: u64,
+        round: u64,
+    },
+}
+
 /// The engine's settings, all from the environment. The `test_*` fields are the test hooks
 /// (`LAZYVIEW_TEST_*`): only a build with hooks reads them, so a shipped binary runs on the
 /// defaults (`TEST_HOOKS_ON`, `test_hook_get`).
@@ -838,6 +862,9 @@ pub struct Config {
     /// read-cache TTL is half of this value. Keeping the effective value here makes the grid,
     /// both re-arm sites and the cache use one cadence rather than a second constant.
     pub index_recheck: Duration,
+    /// Engine-side recheck witnesses, shared with the in-process test handle. Present only when
+    /// `LAZYVIEW_TEST_INDEX_RECHECK_MS` armed the accelerated cadence.
+    pub test_index_recheck_events: Option<Arc<std::sync::Mutex<Vec<IndexRecheckEvent>>>>,
     /// The engine's byte budgets — the read-ahead queue, the build hold, the XA hold, the lag
     /// hold, the dedup core and the cascade cache — derived once at startup from
     /// `LAZYVIEW_MEMORY_BUDGET_BYTES`, the container's cgroup limit, or the historical constants
@@ -1424,6 +1451,8 @@ impl Config {
         let index_recheck = Duration::from_millis(
             index_recheck_ms.unwrap_or_else(|| crate::engine::RECHECK.as_millis() as u64),
         );
+        let test_index_recheck_events =
+            index_recheck_ms.map(|_| Arc::new(std::sync::Mutex::new(Vec::new())));
 
         Ok(Config {
             dsn,
@@ -1480,6 +1509,7 @@ impl Config {
                 .filter(|&v| v > 0),
             test_clock_offset_ms,
             index_recheck,
+            test_index_recheck_events,
             mem,
             lag_over_budget,
             lag_hold_max,
@@ -2248,6 +2278,7 @@ mod tests {
     fn slow_leg_clock_and_recheck_hooks() {
         let plain = cfg(&[("LAZYVIEW_DSN", "x")]).unwrap();
         assert!(plain.test_clock_offset_ms.is_none());
+        assert!(plain.test_index_recheck_events.is_none());
         assert_eq!(plain.index_recheck, crate::engine::RECHECK);
         assert_eq!(plain.test_clock_now(1_000), 1_000);
 
@@ -2258,6 +2289,11 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.index_recheck, Duration::from_millis(400));
+        assert!(c.test_index_recheck_events.is_some());
+        assert!(std::sync::Arc::ptr_eq(
+            c.test_index_recheck_events.as_ref().unwrap(),
+            c.clone().test_index_recheck_events.as_ref().unwrap()
+        ));
         let offset = c.test_clock_offset_ms.as_ref().unwrap();
         assert!(std::sync::Arc::ptr_eq(
             offset,
@@ -2605,6 +2641,7 @@ mod tests {
         assert_eq!(c.test_plan_delay, None);
         assert_eq!(c.test_read_check_misread, None);
         assert!(c.test_clock_offset_ms.is_none());
+        assert!(c.test_index_recheck_events.is_none());
         assert_eq!(c.index_recheck, crate::engine::RECHECK);
         for (env, get) in hold_budgets() {
             assert_eq!(

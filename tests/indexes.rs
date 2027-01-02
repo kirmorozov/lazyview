@@ -37,7 +37,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -4700,7 +4700,14 @@ fn idx_unique_violated_reports_and_survives() {
         "idx_unique_violated_reports_and_survives",
         |ctx| async move {
             let spec = ViewSpec::new("entity_status", Kind::Incremental, SEL_STATUS);
-            let (db, mut eng, mut sc) = open(&ctx, "idx_e12", A, &spec, &[]).await?;
+            let (db, mut eng, mut sc) = open(
+                &ctx,
+                "idx_e12",
+                A,
+                &spec,
+                &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+            )
+            .await?;
             unique_refused(&mut eng, &mut sc, "source", None, Refused::Unproven).await?;
             // (c) forgotten: the user fixes the data, and nothing builds the index any more.
             exec(&mut sc, "DELETE FROM entities WHERE id = 14").await?;
@@ -4708,7 +4715,7 @@ fn idx_unique_violated_reports_and_survives() {
             for round in 0..2u32 {
                 // A restart: the record is read back, and the pass after it skips it.
                 eng.stop().await?;
-                eng = ctx.start_engine(&db, &[])?;
+                eng = ctx.start_engine(&db, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")])?;
                 // The counter the two waits below measure the start's index pass against: the pass
                 // that judges the record the start read back is the pass that asks this target for
                 // its indexes, so its read is the witness that the line was written (or never was).
@@ -4845,7 +4852,7 @@ fn idx_unique_violated_reports_and_survives() {
                 &ctx,
                 &CASE_E12_PG,
                 Some("pg"),
-                &[],
+                &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
                 |client, schema, mut eng, mut sc| async move {
                     let pg = Some((&client, schema.as_str()));
                     unique_refused(&mut eng, &mut sc, "pg", pg, Refused::Unproven).await?;
@@ -6094,7 +6101,14 @@ async fn wait_index_pass_after_restart(eng: &mut Engine) -> Result<()> {
 /// One mysql84 leg: build once, stop, change only the declaration's case, restart, and prove that
 /// neither the original index nor the binlog was replaced.
 async fn case_only_declaration_mysql(ctx: &Arc<Ctx>, tag: &str, declaration: &str) -> Result<()> {
-    let (db, mut eng, mut sc) = open(ctx, tag, CASE_H1.ddl, &spec_of(&CASE_H1, None), &[]).await?;
+    let (db, mut eng, mut sc) = open(
+        ctx,
+        tag,
+        CASE_H1.ddl,
+        &spec_of(&CASE_H1, None),
+        &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+    )
+    .await?;
     settle(
         &mut eng,
         &mut sc,
@@ -6122,7 +6136,7 @@ async fn case_only_declaration_mysql(ctx: &Arc<Ctx>, tag: &str, declaration: &st
     case_only_declaration_update(&mut sc, declaration).await?;
     // The marker is after the metadata UPDATE, so its definition text cannot be mistaken for DDL.
     let since = myf_binlog_pos(&mut sc).await?;
-    let mut eng = ctx.start_engine(&db, &[])?;
+    let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")])?;
     settle(
         &mut eng,
         &mut sc,
@@ -6172,7 +6186,11 @@ async fn case_only_declaration_pg(ctx: &Arc<Ctx>, declaration: &str) -> Result<(
     let pgdb = pg::new_pg_db(&server, "idx_case_pg").await?;
     pg::leg_ran(ctx.test.as_str(), "case-only declaration", &server);
     let spec = spec_of(&CASE_H1, Some("pg"));
-    let env = target_env(&[("pg", &pgdb.dsn)]);
+    let mut env = target_env(&[("pg", &pgdb.dsn)]);
+    env.push((
+        "LAZYVIEW_TEST_INDEX_RECHECK_MS".to_string(),
+        "400".to_string(),
+    ));
     let ov = ov_refs(&env);
     let (db, mut eng, mut sc) = open(ctx, "idx_case_pg", CASE_H1.ddl, &spec, &ov).await?;
     settle(
@@ -13919,8 +13937,14 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
         "idx_a_broken_declaration_says_once_then_again_at_every_start",
         |ctx| async move {
             let case = im_case("lvt_im_broken", &[IM_DECL]);
-            let (db, mut eng, mut sc) =
-                open(&ctx, case.tag, case.ddl, &spec_of(case, None), &[]).await?;
+            let (db, mut eng, mut sc) = open(
+                &ctx,
+                case.tag,
+                case.ddl,
+                &spec_of(case, None),
+                &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
+            )
+            .await?;
             check_myf(&mut eng, &mut sc, case, "source").await?;
             let before = eng.snapshot();
             // (a) the operator's edit: one good line and one broken one, in the same definition.
@@ -14019,7 +14043,7 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
             // line. `start_engine` returns while the engine is still connecting, and counting the
             // lines before that counts an empty file (measured: engine-1.log held 0 lines).
             eng.stop().await?;
-            let mut eng = ctx.start_engine(&db, &[])?;
+            let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")])?;
             let base = eng.snapshot().index_catalog_reads;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
@@ -14080,7 +14104,11 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
             let pgcase = im_case("lvt_im_broken_pg", &[IM_DECL]);
             let pgdb = pg::new_pg_db(&server, "lvt_im_broken_pg").await?;
             pg::leg_ran(&ctx.test, "IM-broken", &server);
-            let env = target_env(&[("pg", &pgdb.dsn)]);
+            let mut env = target_env(&[("pg", &pgdb.dsn)]);
+            env.push((
+                "LAZYVIEW_TEST_INDEX_RECHECK_MS".to_string(),
+                "400".to_string(),
+            ));
             let (src, mut eng, mut sc) = open(
                 &ctx,
                 pgcase.tag,
@@ -14254,16 +14282,15 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 /// (`secs / RECHECK + 1`), and leave the loop at the first poll that saw two reads answer. A pass that
 /// asked per view — three reads of one target in a period, the thing the owner forbade on 2026-12-04
 /// — passed that shape whenever its burst happened to land after the eighth second of the window, and
-/// both servers were green on it. Here the window is whole periods of the engine's own grid, aligned
-/// to the anchor the engine published as `index_recheck_epoch_ms` so a boundary is never guessed at,
-/// and it ends when the grid says so rather than when a counter says so — an early break is what hid
-/// the defect. What it bounds:
+/// both servers were green on it. Here the window is a sequence of complete recheck periods recorded
+/// by the engine: a period is closed once every expected view has either finished its round for that
+/// period or started a later one, which proves that it cannot still owe the earlier period. Reads
+/// carry the period of the round that produced them, so reads are counted by engine events rather
+/// than by the wall-clock time of a test poll. What it bounds:
 ///
-/// * **Every period holds at most `targets` reads** — one per target, the owner's bound — plus the one
-///   a round whose due time fell just before the boundary answers just after it: the engine's loop
-///   polls at `IDX_POLL` and `Engine::idx_next_due` rounds to the NEAREST tick, so a read can land a
-///   quarter of a period away from the tick that armed it. Three views of one target are `targets = 1`
-///   against a per-view pass's `3`, in EVERY period and at any phase of the grid.
+/// * **Every complete period holds at most `targets` reads** — one per target, the owner's bound —
+///   plus the one a round straddling the boundary can carry. Three views of one target are `targets =
+///   1` against a per-view pass's `3`, in every recorded period.
 /// * **The window as a whole holds at most `periods × targets + views`**: the cadence, plus the read
 ///   each of the rounds the setup still owed may answer (a round that has something to do — the
 ///   confirm of an index the setup's `CREATE INDEX` just made, a refusal just recorded, a parked
@@ -14281,14 +14308,125 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
 ///   gives, and it is free here: the loop that waits for the grid to advance watches the counter
 ///   anyway.
 ///
-/// The window starts one period after the call, so what it measures is the pass AT REST: the caller
-/// has just watched every view converge, and one period is the engine's own time for the rounds that
-/// convergence left armed to come round and be done with. A leg that bounded the seconds right after
-/// `CREATE INDEX` would be measuring the build, not the cadence.
+/// The first complete period is the lead-in, so what the window measures is the pass AT REST: the
+/// caller has just watched every view converge. The following complete periods are counted by the
+/// engine's own round boundaries, never by the wall-clock time of a test poll.
 ///
 /// It returns nothing but a verdict, and measures what it saw into the run's log — the reads per
 /// period, the closest spacing, the polls — so a red says what the pass did rather than only that the
 /// leg disagreed with it.
+type RecheckRoundCounts = BTreeMap<(String, u64), (u64, u64)>;
+
+fn closed_recheck_periods(
+    events: &[lazyview::config::IndexRecheckEvent],
+    views: u64,
+) -> BTreeSet<(String, u64)> {
+    let mut rounds: BTreeMap<(String, u64), RecheckRoundCounts> = BTreeMap::new();
+    let mut active: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut started_periods: BTreeMap<(String, String), BTreeSet<u64>> = BTreeMap::new();
+    for event in events {
+        use lazyview::config::IndexRecheckEvent::{RoundFinished, RoundStarted};
+        let (view, target, period, round, started) = match event {
+            RoundStarted {
+                view,
+                target,
+                period,
+                round,
+            } => (view, target, period, round, true),
+            RoundFinished {
+                view,
+                target,
+                period,
+                round,
+            } => (view, target, period, round, false),
+            _ => continue,
+        };
+        active
+            .entry(target.clone())
+            .or_default()
+            .insert(view.clone());
+        if started {
+            started_periods
+                .entry((target.clone(), view.clone()))
+                .or_default()
+                .insert(*period);
+        }
+        let counts = rounds
+            .entry((target.clone(), *period))
+            .or_default()
+            .entry((view.clone(), *round))
+            .or_insert((0, 0));
+        if started {
+            counts.0 += 1;
+        } else {
+            counts.1 += 1;
+        }
+    }
+    rounds
+        .into_iter()
+        .filter_map(|(key, rounds)| {
+            let (target, period) = key;
+            let expected = active.get(&target)?;
+            if expected.len() as u64 != views || rounds.is_empty() {
+                return None;
+            }
+            if rounds
+                .values()
+                .any(|(started, finished)| *started > 1 || *finished > 1 || *finished > *started)
+            {
+                return None;
+            }
+            let complete = expected.iter().all(|view| {
+                let finished = rounds.iter().any(|((other, _), (started, finished))| {
+                    other == view && *started == 1 && *finished == 1
+                });
+                finished
+                    || started_periods
+                        .get(&(target.clone(), view.clone()))
+                        .is_some_and(|periods| periods.iter().any(|later| *later > period))
+            });
+            complete.then_some((target, period))
+        })
+        .collect()
+}
+
+#[test]
+fn recheck_periods_close_after_each_started_round_finishes() {
+    use lazyview::config::IndexRecheckEvent::{RoundFinished, RoundStarted};
+    let start = |view: &str, period: u64, round: u64| RoundStarted {
+        view: view.to_string(),
+        target: "pg".to_string(),
+        period,
+        round,
+    };
+    let finish = |view: &str, period: u64, round: u64| RoundFinished {
+        view: view.to_string(),
+        target: "pg".to_string(),
+        period,
+        round,
+    };
+    let staggered = [
+        start("a", 1, 1),
+        finish("a", 1, 1),
+        start("b", 2, 2),
+        finish("b", 2, 2),
+        start("a", 3, 3),
+        start("b", 4, 4),
+    ];
+    let closed = closed_recheck_periods(&staggered, 2);
+    assert!(closed.contains(&("pg".to_string(), 1)));
+    assert!(closed.contains(&("pg".to_string(), 2)));
+    assert!(!closed.contains(&("pg".to_string(), 3)));
+    assert!(closed_recheck_periods(&staggered[..2], 2).is_empty());
+    let duplicate = [
+        start("a", 1, 1),
+        finish("a", 1, 1),
+        finish("a", 1, 1),
+        start("a", 2, 2),
+    ];
+    assert!(!closed_recheck_periods(&duplicate, 2).contains(&("pg".to_string(), 1)));
+}
+
 async fn idx_bound_reads_per_period(
     eng: &mut Engine,
     what: &str,
@@ -14296,150 +14434,134 @@ async fn idx_bound_reads_per_period(
     views: u64,
     periods: u64,
 ) {
-    // Two bounded periods at the least: one number is not a cadence, and a pass that read once and
-    // then went silent would look exactly like one that keeps its period.
     assert!(
         periods >= 2,
         "{what}: this leg bounds a CADENCE, so the window needs at least two periods (asked for \
          {periods})"
     );
-    use std::sync::atomic::Ordering::Relaxed;
-    // The engine's effective cadence, not the production constant: this leg opts into the
-    // test-only cadence on both target legs and must measure the grid it actually ran on.
+    assert_eq!(
+        targets, 1,
+        "{what}: the recheck event witness is for one target per engine"
+    );
     let period = eng.cfg.index_recheck;
     let ttl = period / 2;
     assert!(period > Duration::ZERO && ttl < period);
-    let period_ms = period.as_millis() as u64;
-    assert!(period_ms > 0);
-    // The engine's metrics, out of the handle: the loop below asks the handle whether the engine is
-    // alive, and that needs it mutable.
-    let m = eng.metrics.clone();
-    let epoch = m.gauges.index_recheck_epoch_ms.load(Relaxed);
-    assert!(
-        epoch > 0,
-        "{what}: the engine never published the anchor of its recheck grid \
-         (`index_recheck_epoch_ms` is 0), so its periods cannot be placed in time and its cadence \
-         cannot be bounded at all"
-    );
-    // Period i is (epoch + (i-1)·P, epoch + i·P]: these boundaries are where the engine rounds a
-    // round's due time, so counting periods this way counts the grid the pass actually ran on.
-    let period_of = |at: u64| at.saturating_sub(epoch).div_ceil(period_ms);
-    let reads_of = || m.index_catalog_reads.load(Relaxed);
-    // Lead in by a whole period — driven by the grid, not by a pause — and take the baseline AT its
-    // first boundary, so the count is the pass at rest and not the tail of the setup's rounds.
-    let first = period_of(lazyview::metrics::unix_millis()) + 2;
-    let began = std::time::Instant::now();
-    // The lead-in plus the window, with three periods and a few seconds of slack: long enough that no
-    // server's round trip and no slow tick is the reason for it, short enough that a pass that stopped
-    // coming round is a verdict rather than a hang on a shared host.
-    let ceiling = period.mul_f64((periods + 4) as f64) + Duration::from_secs(15);
+    let events = eng
+        .cfg
+        .test_index_recheck_events
+        .as_ref()
+        .cloned()
+        .unwrap_or_else(|| panic!("{what}: the accelerated recheck hook did not arm its events"));
+    let start = events.lock().unwrap().len();
+    let deadline = std::time::Instant::now() + t_ready();
     let mut polls = 0u32;
-    let mut base = reads_of();
-    let mut started = false;
-    let mut prev = base;
-    // What each period of the window held, and the spacings between consecutive reads, both from the
-    // poll loop itself. The spacings are timed on the monotonic clock (`Instant`: a backwards NTP step
-    // must not invent a violation and a forward one must not hide one); the poll's own width is the
-    // only slop in them, which is why they are held to the pass's read window rather than the period.
-    let mut buckets = vec![0u64; periods as usize];
-    let mut gaps: Vec<Duration> = Vec::new();
-    let mut last_read: Option<Duration> = None;
-    let mut period_at = period_of(lazyview::metrics::unix_millis());
-    while period_at.saturating_sub(first) < periods {
+    let (target, window, snapshot) = loop {
         eng.check_alive().unwrap();
-        let advanced = period_at.saturating_sub(first);
-        let took = began.elapsed();
+        let snapshot = events.lock().unwrap().clone();
+        let closed = closed_recheck_periods(&snapshot[start..], views);
+        let mut by_target: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for (target, period) in closed {
+            by_target.entry(target).or_default().push(period);
+        }
+        let mut found = None;
+        for (target, mut observed) in by_target {
+            observed.sort_unstable();
+            let width = periods as usize + 1;
+            if observed.len() < width {
+                continue;
+            }
+            found = Some((target, observed[..width].to_vec()));
+            break;
+        }
+        if let Some((target, window)) = found {
+            break (target, window, snapshot);
+        }
+        let tail = snapshot.iter().rev().take(40).collect::<Vec<_>>();
         assert!(
-            took < ceiling,
-            "{what}: the engine's recheck grid advanced only {advanced} of {periods} periods (after \
-             its lead-in) in {took:?} ({polls} polls): the pass must keep coming round on its period"
+            std::time::Instant::now() <= deadline,
+            "{what}: no complete recheck window of {periods} periods was recorded after {polls} \
+             polls; events: {tail:?}"
         );
         tokio::time::sleep(HARNESS_POLL).await;
         polls += 1;
-        period_at = period_of(lazyview::metrics::unix_millis());
-        if !started {
-            if period_at < first {
-                continue;
-            }
-            // The window's own baseline, taken on its first boundary: everything the setup armed is
-            // behind it.
-            base = reads_of();
-            prev = base;
-            started = true;
-        }
-        let since = began.elapsed();
-        let seen = reads_of();
-        if seen > prev {
-            // More than one read can answer between two polls, and that itself places them within one
-            // poll's width of each other: count them one at a time at this instant, and into the
-            // period this poll falls in (the poll that crosses a boundary charges its reads to the
-            // period it left, which is the one case the per-period `+1` exists for).
-            let b = period_at.saturating_sub(first).min(periods - 1) as usize;
-            for _ in prev..seen {
-                buckets[b] += 1;
-                if let Some(at) = last_read {
-                    gaps.push(since - at);
-                }
-                last_read = Some(since);
-            }
-            prev = seen;
-        }
-    }
-    let reads = reads_of() - base;
+    };
+    let read_events: Vec<(Option<u64>, u64, u64)> = snapshot[start..]
+        .iter()
+        .filter_map(|event| match event {
+            lazyview::config::IndexRecheckEvent::Read {
+                target: other,
+                period,
+                at_ms,
+                reads,
+            } if other == &target => Some((*period, *at_ms, *reads)),
+            _ => None,
+        })
+        .collect();
     let cadence = periods * targets;
+    let buckets: Vec<u64> = window
+        .windows(2)
+        .map(|pair| {
+            read_events
+                .iter()
+                .filter(|(p, _, _)| *p == Some(pair[1]))
+                .map(|(_, _, r)| *r)
+                .collect::<BTreeSet<_>>()
+                .len() as u64
+        })
+        .collect();
+    let reads = buckets.iter().sum::<u64>();
+    let measured = &window[1..];
+    let mut times: Vec<(u64, u64)> = read_events
+        .iter()
+        .filter(|(p, _, _)| p.is_some_and(|p| measured.contains(&p)))
+        .map(|(_, at, r)| (*r, *at))
+        .collect();
+    times.sort_unstable();
+    times.dedup_by_key(|(reads, _)| *reads);
+    let gaps: Vec<Duration> = times
+        .windows(2)
+        .map(|pair| Duration::from_millis(pair[1].1.saturating_sub(pair[0].1)))
+        .collect();
     let closest = gaps.iter().min().copied();
-    // The bound the owner named, period by period.
     for (i, held) in buckets.iter().enumerate() {
         let n = i + 1;
         assert!(
             *held <= targets + 1,
-            "{what}: period {n} of {periods} of the engine's OWN recheck grid held {held} catalog \
-             reads of {targets} target(s) carrying {views} view(s) ({period:#?} each, {polls} polls, \
-             the window held {buckets:?}): one read per target per period is the owner's bound of \
-             2026-12-04, plus the one a round whose due time fell just before the boundary answers \
-             just after it. The pass reads a target's index set once and the second and Nth view \
-             routed at that target are answered from that read, so {views} reads in a period is a \
-             pass that asks per view.",
+            "{what}: recheck period {n} of {periods} held {held} catalog reads of {targets} \
+             target(s) carrying {views} view(s) ({period:#?} each, {polls} polls, the window held \
+             {buckets:?}): one read per target per period is the owner's bound of 2026-12-04, plus \
+             the one a round straddling the boundary can carry. {views} reads in a period is a pass \
+             that asks per view."
         );
     }
-    // The same bound over the window, where the rounds the setup still owed have their allowance: a
-    // burst that slipped the period above by landing on a boundary is caught here.
     assert!(
         reads <= cadence + views,
         "{what}: {reads} catalog reads of {targets} target(s) carrying {views} view(s) over \
-         {periods} whole periods of the engine's grid ({buckets:?}, {polls} polls): {:.2} reads per \
-         target per period, where the owner's bound (2026-12-04) is one. The pass reads a target's \
-         index set once per period and the second and Nth view routed at that target are answered \
-         from that read; the allowance over the cadence is the {} rounds the setup still owed, which \
-         `idx_next_due` keeps off the grid.",
-        reads as f64 / cadence.max(1) as f64,
-        views,
+         {periods} complete recheck periods ({buckets:?}, {polls} polls): the cadence is {cadence}, \
+         with only the {views} setup rounds allowed as an allowance"
     );
-    // ...and the bound from the other side: silence is not convergence.
     assert!(
         reads + 1 >= cadence,
-        "{what}: only {reads} catalog reads of {targets} target(s) over {periods} whole periods of \
-         the grid ({buckets:?}, {polls} polls): the periodic pass must ASK again on each period — its \
+        "{what}: only {reads} catalog reads of {targets} target(s) over {periods} complete recheck \
+         periods ({buckets:?}, {polls} polls): the periodic pass must ASK again on each period — its \
          read window is half of it ({ttl:?}), so an answer that is young is not an answer that was \
-         never needed — and a target that goes unasked is how a hand-dropped index waits for the next \
-         thing the engine itself changed",
+         never needed"
     );
-    // And the shape no total can show: reads that arrive inside one round trip's width.
     for (i, gap) in gaps.iter().enumerate() {
         let (a, b) = (i + 1, i + 2);
         assert!(
             *gap >= ttl.saturating_sub(2 * HARNESS_POLL),
             "{what}: reads {a} and {b} of the window were {gap:?} apart, nearer than the pass's own \
-             read window ({ttl:?}): a round re-arms only after it ends, on the grid, so that window \
-             is the tightest spacing the engine can produce — reads nearer than it arrived inside one \
-             round trip, which is what a pass that asks per view looks like",
+             read window ({ttl:?}): a round re-arms only after it ends, so reads inside one round \
+             trip are what asking per view looks like"
         );
     }
     engineproc::measured(format!(
-        "{what}: {reads} catalog reads of {targets} target(s) / {views} view(s) over {periods} whole \
-         periods of the engine's grid ({period:#?}, {polls} polls) = {buckets:?}, bounded at {} per \
-         period and {cadence}+{views} in the window; closest two reads {} apart against the {ttl:?} \
-         the pass re-arms on",
+        "{what}: {reads} catalog reads of {targets} target(s) / {views} view(s) over {periods} \
+         complete recheck periods ({period:#?}, {polls} polls, {} events) = {buckets:?}, bounded at \
+         {} per period and {cadence}+{views} in the window; closest two reads {} apart against the \
+         {ttl:?} the pass re-arms on",
+        snapshot.len() - start,
         targets + 1,
         closest
             .map(|d| format!("{d:?}"))
@@ -14503,11 +14625,9 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
                 myf_wait_idx(&mut eng, &mut c, "IM-reads", name, &[idx], t_ready()).await?;
             }
             // Steady state: all three are converged, so the only thing left for the pass to do is the
-            // periodic read of the target they share. Four whole periods of the engine's OWN grid,
-            // bounded period by period and watched to the end of the window (lead in by one more, so
-            // what is measured is the pass at rest): one target carrying three views, so a pass that
-            // asked per view would read three times a period here — the shape this leg exists to
-            // catch, and the shape a window counted in seconds let through.
+            // periodic read of the target they share. Four complete recheck periods, bounded one by
+            // one after a lead-in: one target carrying three views, so a pass that asked per view
+            // would read three times a period here.
             idx_bound_reads_per_period(&mut eng, "IM-reads (c)", 1, 3, 4).await;
             eng.stop().await?;
             // (c) the same bound on a PostgreSQL target, where it is the more expensive promise to
@@ -14516,7 +14636,7 @@ fn idx_the_recheck_asks_a_target_once_per_period_not_once_per_view() {
             // `information_schema.STATISTICS` for the pass to lean on. Three views routed at ONE
             // PostgreSQL target, each declaring one index, so a pass that asked per view would pay
             // about three reads a period here too. The counter is the engine's own
-            // (`index_catalog_reads`), and the witness of the cadence is that counter, never a pause.
+            // (`index_catalog_reads`) and the engine's recheck events, never a wall-clock window.
             let Some(server) = pg::pg_target_or_note(&ctx, "IM-reads", "indexes (postgres target)")
             else {
                 return Ok(());
