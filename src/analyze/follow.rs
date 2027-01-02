@@ -56,8 +56,12 @@ impl Statements {
 
 /// `(w) AND (f)`, or the one there is.
 fn both(w: Option<&Expr>, f: Option<Expr>) -> Option<Expr> {
+    both_owned(w.cloned(), f)
+}
+
+fn both_owned(w: Option<Expr>, f: Option<Expr>) -> Option<Expr> {
     let paren = |e: Expr| Expr::Nested(Box::new(e));
-    match (w.cloned(), f) {
+    match (w, f) {
         (Some(w), Some(f)) => Some(binary(paren(w), BinaryOperator::And, paren(f))),
         (w, f) => w.or(f),
     }
@@ -476,6 +480,18 @@ where
             to: st.family,
         });
     }
+    let max_resume_params = units.len().saturating_mul(units.len().saturating_add(1)) / 2;
+    if max_resume_params > crate::mv::MAX_PARAMS {
+        return Err(Unsupported {
+            form: format!(
+                "a page with {} unit expressions exceeds the {} parameter bound",
+                units.len(),
+                crate::mv::MAX_PARAMS
+            ),
+            from: st.family,
+            to: st.family,
+        });
+    }
     let mut q = st.query.clone();
     let SetExpr::Select(s) = q.body.as_mut() else {
         return Err(Unsupported {
@@ -490,7 +506,7 @@ where
         }
     }
     let predicate = resume(units, after.unwrap_or(&[]), nulls, param);
-    s.selection = both(s.selection.as_ref(), predicate);
+    s.selection = both_owned(s.selection.take(), predicate);
     let mut order = Vec::with_capacity(units.len() * 2);
     for unit in units {
         let expr = unit.clone();
@@ -1225,6 +1241,49 @@ mod page_tests {
             sql.rfind("ORDER BY").unwrap() > sql.find("LIMIT").unwrap(),
             "the outer page must order the limited rows: {sql}"
         );
+    }
+
+    #[test]
+    fn page_rendering_enforces_the_resume_parameter_bound() {
+        let base = units(Family::Postgres);
+        let n = (1usize..)
+            .find(|n| n.saturating_mul(n + 1) / 2 > crate::mv::MAX_PARAMS)
+            .unwrap();
+        let units = vec![base[0].clone(); n];
+        let st = target_units(Family::Postgres, "s", "t", &units, &units, false);
+        assert!(page_for_test(
+            Family::Postgres,
+            &st,
+            &units,
+            None,
+            2,
+            NullOrder::Last,
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn page_query_combines_the_existing_selection() {
+        let units = units(Family::Postgres);
+        let mut st = target_units(Family::Postgres, "s", "t", &units, &units, false);
+        let SetExpr::Select(s) = st.query.body.as_mut() else {
+            unreachable!()
+        };
+        s.selection = Some(Expr::Identifier(Ident::new("a")));
+        let after = [Some(0), Some(1)];
+        let (sql, _) = page_for_test(
+            Family::Postgres,
+            &st,
+            &units,
+            Some(&after),
+            2,
+            NullOrder::Last,
+            None,
+        )
+        .unwrap();
+        assert!(sql.contains("WHERE"), "{sql}");
+        assert!(sql.contains(" AND "), "{sql}");
     }
 
     #[test]

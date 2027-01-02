@@ -28,8 +28,8 @@
 //! **Prepared once per text.** A text the session has not seen is described (one `Parse`), its new
 //! column types named (one `format_type` read, only for a type this session has not named yet),
 //! and its wrapper prepared (one `Parse`); after that an execution is one round trip, as the
-//! MySQL-family driver's statement cache makes it there. The cache is bounded ([`CACHED`]
-//! statements, [`TYPES`] type names) and is the session's: a new session starts empty.
+//! MySQL-family driver's statement cache makes it there. Ordinary and page entries share the
+//! [`CACHED`] statement bound, [`TYPES`] bounds type names, and each session starts empty.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -216,6 +216,7 @@ pub(crate) struct Prepared {
 #[derive(Default)]
 pub(crate) struct Statements {
     by_text: HashMap<String, Arc<Prepared>>,
+    by_page: HashMap<String, (String, Arc<Prepared>)>,
     types: HashMap<(u32, i32), String>,
 }
 
@@ -243,8 +244,15 @@ impl Statements {
         sql: &str,
         outer: Option<&str>,
     ) -> Result<Arc<Prepared>> {
-        let key = cache_key(sql, outer);
-        if let Some(p) = self.by_text.get(&key) {
+        let cached = match outer {
+            Some(outer) => self
+                .by_page
+                .get(outer)
+                .filter(|(inner, _)| inner == sql)
+                .map(|(_, p)| p),
+            None => self.by_text.get(sql),
+        };
+        if let Some(p) = cached {
             return Ok(p.clone());
         }
         let described = client
@@ -296,10 +304,19 @@ impl Statements {
             }
         };
         let p = Arc::new(Prepared { read, params, cols });
-        if self.by_text.len() >= CACHED {
+        if self.by_text.len().saturating_add(self.by_page.len()) >= CACHED {
             self.by_text.clear();
+            self.by_page.clear();
         }
-        self.by_text.insert(key, p.clone());
+        match outer {
+            Some(outer) => {
+                self.by_page
+                    .insert(outer.to_string(), (sql.to_string(), p.clone()));
+            }
+            None => {
+                self.by_text.insert(sql.to_string(), p.clone());
+            }
+        }
         Ok(p)
     }
 
@@ -307,13 +324,6 @@ impl Statements {
     /// changed relation's statement answers `cached plan must not change result type` until then).
     pub(crate) fn forget(&mut self, sql: &str) {
         self.by_text.remove(sql);
-    }
-}
-
-fn cache_key(sql: &str, outer: Option<&str>) -> String {
-    match outer {
-        Some(outer) => format!("\0page\0{sql}\0{outer}"),
-        None => sql.to_string(),
     }
 }
 
@@ -376,7 +386,7 @@ pub(crate) async fn query_page(
     }
     .await;
     if r.is_err() {
-        cache.by_text.remove(&cache_key(inner, Some(outer)));
+        cache.by_page.remove(outer);
     }
     r
 }
