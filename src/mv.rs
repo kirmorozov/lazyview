@@ -2817,11 +2817,10 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
         }
         // The unit IS the partition the windows share, so a chunk filter selects whole partitions
         // and each chunk read computes the window over exactly the rows the whole view computes it
-        // over. A `HAVING` is the one thing that breaks that: it can drop rows INSIDE a partition
-        // (the incremental unit path has the same dependence today, the cursors must not add a
-        // worse one — and a units statement projects the unit expressions only, so a HAVING
-        // written against a window alias would name a column the server never heard of).
-        if plan.clauses().having_sql.is_some() {
+        // over. Inline HAVING uses `follow::window_units`: a derived full-view read streams only
+        // distinct unit keys. A named-window HAVING keeps the legacy whole-read fallback, which
+        // is pre-existing on main and unchanged here.
+        if plan.select().having.is_some() && !plan.select().named_window.is_empty() {
             bail!(
                 "view `{}`: its HAVING filters rows of a window partition",
                 plan.name
@@ -7308,12 +7307,10 @@ mod tests {
         // than whole partitions (and, in a units statement that projects only the unit expressions,
         // names a column the server never heard of).
         //
-        // The window is the NAMED form (`WINDOW w AS (…)`) because that is the shape the sweep's window
-        // class is: the plan's `window_sql` (its `Clauses`, printed from `select.named_window` alone)
-        // is what the sweep's window rules read (`engine::sweep.rs`, through `named_windows`). An
-        // inline `OVER (…)` plan is `Mode::Grouped` as well but carries `window_sql = None`, so twins
-        // written that way would exercise a plan the sweep never classifies as windowed — the first
-        // draft of this test did exactly that. And `HAVING` is spelled BEFORE the `WINDOW` clause,
+        // The window is written in the NAMED form (`WINDOW w AS (…)`) so the plan's `window_sql`
+        // also carries the clause. `named_windows` and the sweep's window rules use the planner's
+        // unified window metadata, which covers both this form and inline `OVER (…)`.
+        // `HAVING` is spelled BEFORE the `WINDOW` clause,
         // which is SQL's clause order and sqlparser's: spelling it
         // `… WINDOW w AS (…) HAVING …` dies in the parser ("unexpected `HAVING` after the end of the
         // SELECT statement"), which would have tested the tokenizer instead of the bail.
@@ -7384,6 +7381,69 @@ mod tests {
         assert!(
             why.contains("HAVING"),
             "it must be the HAVING that refused the plan, not some other conjunct of the guard: {why}"
+        );
+
+        let inline_without = ev_plan(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev",
+        );
+        assert!(inline_without.named_windows());
+        assert!(
+            streamable(&inline_without, &lay(&inline_without)).is_ok(),
+            "an inline window without HAVING keeps the same grouped-window route"
+        );
+        assert_eq!(
+            crate::engine::sweep::whole_read_reason(&inline_without, &lay(&inline_without)),
+            None,
+            "a shared-partition inline window without HAVING stays sweepable"
+        );
+        let inline_with = ev_plan(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev HAVING rn > 2",
+        );
+        assert!(inline_with.named_windows());
+        let accepted_inline = streamable(&inline_with, &lay(&inline_with));
+        assert!(
+            accepted_inline.is_ok(),
+            "an inline OVER with HAVING must use the derived bounded units cursor: {accepted_inline:?}"
+        );
+        assert_eq!(
+            crate::engine::sweep::whole_read_reason(&inline_with, &lay(&inline_with)),
+            None,
+            "the inline HAVING window must stay on the bounded unit sweep"
+        );
+        let mut finished = lay(&inline_with);
+        finished.finish(&inline_with).unwrap();
+        let (sql, _) = units_sql(&inline_with, &finished).unwrap();
+        assert!(sql.contains("HAVING") && sql.contains("_lv_u0"), "{sql}");
+        let pg_without = ev_plan_pg(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev",
+        );
+        assert!(pg_without.named_windows());
+        assert!(
+            streamable(&pg_without, &lay(&pg_without)).is_ok(),
+            "a PostgreSQL inline window without HAVING keeps the grouped-window route"
+        );
+        let pg_with = ev_plan_pg(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev HAVING rn > 2",
+        );
+        assert!(pg_with.named_windows());
+        let accepted_pg = streamable(&pg_with, &lay(&pg_with));
+        assert!(
+            accepted_pg.is_ok(),
+            "a PostgreSQL inline OVER with HAVING must use the derived bounded units cursor: {accepted_pg:?}"
+        );
+        assert_eq!(
+            crate::engine::sweep::whole_read_reason(&pg_with, &lay(&pg_with)),
+            None,
+            "the PostgreSQL inline HAVING window must stay on the bounded unit sweep"
+        );
+        let disjoint = ev_plan(
+            "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn_id FROM ev",
+        );
+        assert!(disjoint.global_window());
+        assert_eq!(
+            crate::engine::sweep::whole_read_reason(&disjoint, &lay(&disjoint)),
+            Some(crate::engine::sweep::WholeReason::NotIncremental),
+            "disjoint inline partitions make a global window, not a sweepable unit"
         );
     }
 

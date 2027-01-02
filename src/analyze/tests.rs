@@ -2674,6 +2674,96 @@ fn window_partitions_are_units() {
     );
 }
 
+#[test]
+fn global_window_metadata_distinguishes_window_shapes() {
+    for (sql, windowed, global) in [
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn FROM orders",
+            true,
+            false,
+        ),
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (PARTITION BY customer_id ORDER BY id)",
+            true,
+            false,
+        ),
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn, SUM(total) OVER (PARTITION BY status ORDER BY id) AS s FROM orders",
+            true,
+            true,
+        ),
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w1 AS rn, SUM(total) OVER w2 AS s FROM orders WINDOW w1 AS (PARTITION BY customer_id ORDER BY id), w2 AS (PARTITION BY status ORDER BY id)",
+            true,
+            true,
+        ),
+        (
+            "CREATE VIEW v AS SELECT customer_id, status, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY id) AS rn, ROW_NUMBER() OVER (PARTITION BY customer_id, status ORDER BY id) AS rn_status FROM orders",
+            true,
+            false,
+        ),
+        (
+            "CREATE VIEW v AS SELECT customer_id, SUM(total), RANK() OVER (ORDER BY SUM(total)) FROM orders GROUP BY customer_id",
+            true,
+            true,
+        ),
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items",
+            true,
+            true,
+        ),
+        ("CREATE VIEW v AS SELECT COUNT(*) FROM orders", false, false),
+        ("CREATE VIEW v AS SELECT id FROM orders ORDER BY id LIMIT 2", false, false),
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM orders ORDER BY id LIMIT 2",
+            true,
+            false,
+        ),
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER w AS rn FROM orders WINDOW w AS (ORDER BY id) ORDER BY id LIMIT 2",
+            true,
+            false,
+        ),
+    ] {
+        let mut cat = catalog();
+        cat.extend(crate::catalog::test_catalog::linked_catalog());
+        let d = parse_definition(sql).unwrap();
+        let block = plan_block(&d, "db", &cat).unwrap();
+        let analyzed = crate::analyzer::plan(&d, "db", &cat).unwrap();
+        for v in [block, analyzed] {
+            assert_eq!(v.windowed, windowed, "{sql}: {:?}", v.mode);
+            assert_eq!(v.named_windows(), windowed, "{sql}");
+            assert_eq!(v.global_window(), global, "{sql}: {:?}", v.mode);
+            if global {
+                assert_eq!(v.mode, Mode::Global, "{sql}");
+            } else if windowed && !v.top_n() {
+                assert_eq!(v.mode, Mode::Grouped, "{sql}");
+                assert!(!v.unit_exprs.is_empty(), "{sql}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unused_named_window_keeps_the_existing_plan_mode() {
+    let plain = p("CREATE VIEW v AS SELECT id, status FROM orders");
+    let with =
+        p("CREATE VIEW v AS SELECT id, status FROM orders WINDOW w AS (PARTITION BY customer_id)");
+    assert_eq!(with.mode, plain.mode);
+    assert_eq!(with.unit_exprs, plain.unit_exprs);
+    assert!(!with.windowed);
+    assert!(with.named_windows());
+    assert!(!with.global_window());
+
+    let aggregate = p(
+        "CREATE VIEW v AS SELECT COUNT(*) AS n FROM orders WINDOW w AS (PARTITION BY customer_id)",
+    );
+    assert!(!aggregate.windowed);
+    assert!(aggregate.named_windows());
+    assert!(!aggregate.global_window());
+    assert_eq!(aggregate.mode, Mode::Global);
+}
+
 /// A first table without primary key: equal rows are one unit (its referenced columns).
 #[test]
 fn keyless_anchor_units() {

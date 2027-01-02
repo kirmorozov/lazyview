@@ -265,11 +265,76 @@ pub(crate) fn keys(v: &ViewPlan) -> Statement {
     units_of(v, s.from.clone(), w)
 }
 
+fn window_units(v: &ViewPlan, units: &[Expr], keyed: bool) -> Statement {
+    let own = v.select();
+    let mut inner = own.clone();
+    inner.projection = items(v).collect();
+    inner.projection.extend(
+        units
+            .iter()
+            .enumerate()
+            .map(|(i, e)| SelectItem::ExprWithAlias {
+                expr: e.clone(),
+                alias: qident(&format!("_lv_u{i}")),
+            }),
+    );
+    inner.selection = both(own.selection.as_ref(), keyed.then(keys_place));
+    let mut query = Query::clone(&v.query);
+    query.body = Box::new(SetExpr::Select(Box::new(inner)));
+    let name = |i| Expr::Identifier(qident(&format!("_lv_u{i}")));
+    let from = TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(query),
+            alias: Some(TableAlias {
+                explicit: true,
+                name: qident("_lv_unit_rows"),
+                columns: vec![],
+                at: None,
+            }),
+            sample: None,
+        },
+        joins: vec![],
+    };
+    let mut outer = select(
+        (0..units.len())
+            .map(|i| SelectItem::UnnamedExpr(name(i)))
+            .collect(),
+        vec![from],
+        None,
+    );
+    outer.distinct = Some(Distinct::Distinct);
+    let mut st = Statement::new(v.family, outer);
+    st.query.order_by = Some(OrderBy {
+        kind: OrderByKind::Expressions(
+            (0..units.len())
+                .map(|i| OrderByExpr {
+                    expr: name(i),
+                    options: OrderByOptions::default(),
+                    with_fill: None,
+                })
+                .collect(),
+        ),
+        interpolate: None,
+    });
+    st
+}
+
 /// The units of the view, or (`keyed`) those of a chunk that still have rows, as `units` reads
 /// them and in that order. A grouped view keeps its own select items behind them: its GROUP BY
 /// and HAVING may name them, and its GROUP BY makes the units distinct.
+/// Cost (guard R3): `window_units` runs once per `Layout::finish` for a windowed HAVING plan,
+/// not per event or chunk. It walks projection P once (`items(v).collect()`), unit list U three
+/// times (inner aliases, outer projection, ORDER BY), clones query AST Q once, and clones the
+/// optional WHERE expression; each of the two `template` renders then walks the statement.
+/// Bounds are P, U and Q; allocations are those vectors/AST clones and rendered SQL Strings.
+/// These functions issue no SQL; execution happens later in cursor/chunk callers. The pre-existing
+/// non-derived units path is pre-existing on main, unchanged.
 pub(crate) fn units(v: &ViewPlan, units: &[Expr], keyed: bool) -> Statement {
     let own = v.select();
+    if v.windowed && own.having.is_some() && group_by(own).is_empty() {
+        return window_units(v, units, keyed);
+    }
     let mut s = select(
         unaliased(units),
         own.from.clone(),

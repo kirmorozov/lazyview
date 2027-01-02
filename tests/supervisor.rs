@@ -5007,6 +5007,127 @@ async fn global_window_route(
     eng.stop().await
 }
 
+/// The inline-OVER route with and without HAVING. With HAVING, both windows share `gid`, so the
+/// analyzer makes that the unit; the derived units cursor keeps the HAVING read bounded. Without
+/// HAVING, the windows have disjoint partitions, so the whole read is the intended route on every
+/// revision (a pre-existing Global-plan route).
+async fn inline_window_route(ctx: &Arc<Ctx>, db_tag: &str, view: &str, having: bool) -> Result<()> {
+    let db = ctx.new_db(db_tag).await?;
+    let groups: i64 = 12;
+    let mut ddl = vec![
+        "CREATE TABLE items (gid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+        "CREATE TABLE entities (eid INT UNSIGNED PRIMARY KEY, label VARCHAR(20) NOT NULL)".into(),
+        "CREATE TABLE links (gid INT UNSIGNED NOT NULL, eid INT UNSIGNED NOT NULL, pos INT NOT NULL, PRIMARY KEY (gid, eid, pos), FOREIGN KEY (eid) REFERENCES entities (eid) ON DELETE CASCADE ON UPDATE CASCADE, FOREIGN KEY (gid) REFERENCES items (gid))".into(),
+    ];
+    let items: Vec<String> = (1..=groups).map(|g| format!("({g}, 'i{g}')")).collect();
+    ddl.push(format!("INSERT INTO items VALUES {}", items.join(", ")));
+    ddl.push("INSERT INTO entities VALUES (5, 'e5'), (6, 'e6')".into());
+    let mut links = Vec::new();
+    for g in 1..=groups {
+        let eid = if g % 4 == 0 { 6 } else { 5 };
+        links.push(format!("({g}, {eid}, {})", g * 10));
+        links.push(format!("({g}, {eid}, {})", g * 10 + 1));
+    }
+    ddl.push(format!(
+        "INSERT INTO links (gid, eid, pos) VALUES {}",
+        links.join(", ")
+    ));
+    let mut c = db.conn().await?;
+    exec_all(&mut c, &ddl).await?;
+    drop(c);
+    let sql = if having {
+        "SELECT l.gid, l.eid, l.pos, \
+         ROW_NUMBER() OVER (PARTITION BY l.gid ORDER BY l.pos) AS rn, \
+         ROW_NUMBER() OVER (PARTITION BY l.gid, l.eid ORDER BY l.pos) AS rn_by_entity \
+         FROM links l HAVING l.pos > 10"
+    } else {
+        "SELECT l.gid, l.eid, l.pos, \
+         ROW_NUMBER() OVER (PARTITION BY l.gid ORDER BY l.pos) AS rn, \
+         ROW_NUMBER() OVER (PARTITION BY l.eid ORDER BY l.pos) AS rn_by_entity \
+         FROM links l"
+    };
+    let specs = vec![ViewSpec::new(view, Kind::Incremental, sql)];
+    let (mut eng, _) =
+        start_with_views(ctx, &db, &specs, &[("LAZYVIEW_SUPERVISOR", "fixed")]).await?;
+    verify(ctx, &mut eng, &db, &specs, "initial").await?;
+    let mut sc = db.conn().await?;
+    eng.stop().await?;
+    exec(&mut sc, "DELETE FROM entities WHERE eid = 6").await?;
+    let mut eng = ctx.start_engine(
+        &db,
+        &[
+            ("LAZYVIEW_SUPERVISOR", "fixed"),
+            ("LAZYVIEW_QUERY_CHUNK", "2"),
+            ("LAZYVIEW_MAX_TARGET_CONCURRENCY", "2"),
+        ],
+    )?;
+    wait_ready(
+        &mut sc,
+        &mut eng,
+        &common::workload::names(&specs),
+        t_ready(),
+    )
+    .await?;
+    eng.wait_caught_up(&mut sc, t_catchup()).await?;
+    verify(
+        ctx,
+        &mut eng,
+        &db,
+        &specs,
+        "after the inline-window refresh",
+    )
+    .await?;
+    let s = eng.stats_of(&db, view)?;
+    if having {
+        ensure!(
+            s.whole_view_sweeps >= 1
+                && s.sweep_chunks >= 1
+                && s.sweep_max_chunk_rows >= 1
+                && s.sweep_max_chunk_rows <= 4
+                && s.whole_view_reads == 1
+                && s.whole_view_refreshes == 0,
+            "the inline HAVING window must use bounded chunks with an exact oracle: {s:?}"
+        );
+    } else {
+        ensure!(
+            s.whole_view_sweeps == 0
+                && s.sweep_chunks == 0
+                && s.sweep_max_chunk_rows == 0
+                && s.whole_view_reads >= 1
+                && s.whole_view_refreshes == 0,
+            "the disjoint inline-window shape must use the pre-existing whole read with an exact oracle: {s:?}"
+        );
+    }
+    eng.check_alive()?;
+    eng.stop().await
+}
+
+#[test]
+fn sup_inline_window_with_having_uses_bounded_chunks_and_preserves_the_oracle() {
+    scenario(
+        "sup_inline_window_with_having_uses_bounded_chunks_and_preserves_the_oracle",
+        |ctx| async move {
+            inline_window_route(&ctx, "sup_inline_win_having", "s_inline_win_having", true).await
+        },
+    );
+}
+
+#[test]
+fn sup_inline_window_without_having_with_disjoint_partitions_preserves_the_oracle() {
+    scenario(
+        "sup_inline_window_without_having_with_disjoint_partitions_preserves_the_oracle",
+        |ctx| async move {
+            inline_window_route(
+                &ctx,
+                "sup_inline_win_disjoint",
+                "s_inline_win_disjoint",
+                false,
+            )
+            .await
+        },
+    );
+}
+
 /// The whole read the sweep does not take, on the **supervised** route: see
 /// [`global_window_route`] for the shape and for why one route is one case.
 #[test]
