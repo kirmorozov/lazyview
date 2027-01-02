@@ -9,6 +9,7 @@ use sqlparser::ast::{
     TableWithJoins, Value,
 };
 
+use super::reroot::Rooted;
 use super::*;
 use crate::analyzer::{binary, call, cast, exists, is_in, null_without_row, number, table_factor};
 use crate::dialect::rewrite::Unsupported;
@@ -335,8 +336,18 @@ pub(crate) fn build_read(
 
 /// `SELECT DISTINCT <units> FROM from WHERE selection`.
 fn units_of(v: &ViewPlan, from: Vec<TableWithJoins>, selection: Option<Expr>) -> Statement {
+    units_from(v, from, selection, true)
+}
+
+/// `SELECT [DISTINCT] <units> FROM from WHERE selection`.
+fn units_from(
+    v: &ViewPlan,
+    from: Vec<TableWithJoins>,
+    selection: Option<Expr>,
+    distinct: bool,
+) -> Statement {
     let mut s = select(unaliased(&v.units), from, selection);
-    s.distinct = Some(Distinct::Distinct);
+    s.distinct = distinct.then_some(Distinct::Distinct);
     Statement::new(v.family, s)
 }
 
@@ -439,10 +450,78 @@ fn semi(on: Option<&Expr>, tables: Vec<TableFactor>) -> Expr {
     exists(select(one, from.collect(), on.cloned()))
 }
 
-/// The units a change touches: the tables of the aliases `set` replaced by their changed rows, in
-/// the FROM clause and in the semi-joins. What a flush sends is [`Lookup`], cut from this.
+/// The units a change touches, as the tree of the statement a flush sends ([`Lookup`] is this tree
+/// cut into a template): the join graph re-rooted at the units ([`Rooted`]) where it can be, else
+/// [`lookup_joined`].
 #[cfg(test)]
 pub(crate) fn lookup(v: &ViewPlan, set: &[usize]) -> Statement {
+    match &v.sql.lookup.rooted {
+        Some(r) if !r.flat => lookup_rooted(v, r, set),
+        Some(_) => lookup_joined(v, set, false),
+        None => lookup_joined(v, set, true),
+    }
+}
+
+/// The units a change of the aliases `set` touches, the join graph re-rooted at the units: the
+/// tables the units read (the roots) in the FROM clause, every other table a nested `EXISTS` with
+/// the conjuncts that read it, the tables of `set` as their changed rows (a LEFT JOIN of them read
+/// as an inner one, the refresh of the units recomputes any NULL extension). A LEFT JOINed table
+/// nothing else reads and that did not change is left out. No join multiplies rows, so no
+/// `DISTINCT`.
+#[cfg(test)]
+fn lookup_rooted(v: &ViewPlan, r: &Rooted, set: &[usize]) -> Statement {
+    let table = |a: usize| match set.contains(&a) {
+        true => changed(v, a),
+        false => own_table(v, a),
+    };
+    let weak = set.iter().any(|&a| v.aliases[a].lookup_where);
+    let conds = |level: Option<usize>| -> Vec<Expr> {
+        let own = if weak { &r.weak } else { &r.own };
+        let given = |k: usize| set.contains(&r.below[k].alias);
+        let mut out: Vec<Expr> = r
+            .ons
+            .iter()
+            .chain(own)
+            .filter(|c| c.level == level && c.owner.is_none_or(given))
+            .map(|c| Expr::Nested(Box::new(c.expr.clone())))
+            .collect();
+        for (i, s) in v.semis.iter().enumerate() {
+            if r.semi_levels[i] == level && s.aliases.clone().any(|a| set.contains(&a)) {
+                out.push(semi(s.on.as_ref(), s.aliases.clone().map(table).collect()));
+            }
+        }
+        out
+    };
+    let and = |es: Vec<Expr>| {
+        es.into_iter()
+            .reduce(|a, b| binary(a, BinaryOperator::And, b))
+    };
+    let single = |a: usize| TableWithJoins {
+        relation: table(a),
+        joins: vec![],
+    };
+    let mut inner: Option<Expr> = None;
+    for (k, b) in r.below.iter().enumerate().rev() {
+        if b.left && !set.contains(&b.alias) {
+            continue;
+        }
+        let mut cs = conds(Some(k));
+        cs.extend(inner.take());
+        let one = vec![SelectItem::UnnamedExpr(number(1))];
+        inner = Some(exists(select(one, vec![single(b.alias)], and(cs))));
+    }
+    let mut outer = conds(None);
+    outer.extend(inner);
+    let from = r.roots.iter().map(|&a| single(a)).collect();
+    units_from(v, from, and(outer), false)
+}
+
+/// The units a change touches through the whole join: the tables of the aliases `set` replaced by
+/// their changed rows, in the FROM clause and in the semi-joins, `SELECT DISTINCT` over the join
+/// (`distinct` off where one table is the whole FROM clause: a row of it is one row of the join).
+/// The statement of the views [`Rooted::of`] cannot cut, and the reference the re-rooted one is
+/// compared with.
+pub(crate) fn lookup_joined(v: &ViewPlan, set: &[usize], distinct: bool) -> Statement {
     let own = v.select();
     let mut from = own.from.clone();
     for &a in set.iter().filter(|&&a| v.aliases[a].semi.is_none()) {
@@ -469,7 +548,7 @@ pub(crate) fn lookup(v: &ViewPlan, set: &[usize]) -> Statement {
     } else {
         own.selection.as_ref()
     };
-    units_of(v, from, both(w, exists))
+    units_from(v, from, both(w, exists), distinct)
 }
 
 /// `SELECT DISTINCT <partner>, <units> FROM <tables> WHERE <edges and filters> AND <keys>`: the
@@ -678,6 +757,30 @@ pub(crate) struct Lookup {
     weak_where: Option<String>,
     /// Per semi-join its tables, and the subquery they go into.
     semis: Vec<(Vec<Part>, Template)>,
+    /// The join graph cut at the units ([`Rooted`]); `None`: the statement is the whole join, and
+    /// keeps its DISTINCT.
+    pub(crate) rooted: Option<Rooted>,
+    /// The texts of the re-rooted statement, when it has nested tables (`!rooted.flat`).
+    nested: Option<Nested>,
+}
+
+/// A conjunct of a re-rooted statement, printed.
+#[derive(Debug, Clone, PartialEq)]
+struct Cond {
+    level: Option<usize>,
+    owner: Option<usize>,
+    text: String,
+}
+
+/// The printed parts of a re-rooted lookup ([`Rooted`]).
+#[derive(Debug, Clone, PartialEq)]
+struct Nested {
+    roots: Vec<Part>,
+    /// One per [`Rooted::below`].
+    below: Vec<Part>,
+    ons: Vec<Cond>,
+    own: Vec<Cond>,
+    weak: Vec<Cond>,
 }
 
 impl Lookup {
@@ -691,6 +794,11 @@ impl Lookup {
             rows: rows.after(before),
         };
         let own = v.select();
+        // DISTINCT is needed only where the statement is the whole join and rows of it can repeat
+        // a unit: a view the join graph cannot be cut at its units for (`rooted` is `None`, the
+        // shapes named in `reroot`). Everything else picks the units from their own tables and asks
+        // the others for a match, and the repeats it may still hold collapse in the client's set.
+        let rooted = Rooted::of(v);
         let mut from = Vec::new();
         let at = |pos| {
             v.aliases
@@ -728,12 +836,50 @@ impl Lookup {
             let around = template(family, &semi(s.on.as_ref(), vec![tables]), &[])?;
             semis.push((parts, around));
         }
+        let nested = match rooted.as_ref().filter(|r| !r.flat) {
+            Some(r) => {
+                let cond = |c: &super::reroot::Conjunct| -> Result<Cond, Unsupported> {
+                    Ok(Cond {
+                        level: c.level,
+                        owner: c.owner,
+                        text: format!("({})", text(&c.expr)?),
+                    })
+                };
+                let conds = |cs: &[super::reroot::Conjunct]| -> Result<Vec<Cond>, Unsupported> {
+                    cs.iter().map(cond).collect()
+                };
+                let mut roots = Vec::new();
+                for (i, &a) in r.roots.iter().enumerate() {
+                    let before = if i == 0 { "" } else { ", " };
+                    let rows = template(family, &changed(v, a), &params)?;
+                    roots.push(part(a, before, print(family, &own_table(v, a))?, rows));
+                }
+                let mut below = Vec::new();
+                for b in &r.below {
+                    let rows = template(family, &changed(v, b.alias), &params)?;
+                    let table = print(family, &own_table(v, b.alias))?;
+                    below.push(part(b.alias, "", table, rows));
+                }
+                Some(Nested {
+                    roots,
+                    below,
+                    ons: conds(&r.ons)?,
+                    own: conds(&r.own)?,
+                    weak: conds(&r.weak)?,
+                })
+            }
+            None => None,
+        };
+        let distinct = rooted.is_none();
+        let head = units_from(v, vec![], None, distinct).query;
         Ok(Lookup {
-            head: format!("{} FROM ", print(family, &units_of(v, vec![], None).query)?),
+            head: format!("{} FROM ", print(family, &head)?),
             from,
             own_where: own.selection.as_ref().map(text).transpose()?,
             weak_where: v.lookup_where.as_deref().map(text).transpose()?,
             semis,
+            rooted,
+            nested,
         })
     }
 
@@ -748,6 +894,9 @@ impl Lookup {
     /// string and parameter-order vector (O(P + Q) entries plus emitted row text), and issues no
     /// query itself; its caller executes one source query per returned statement.
     pub(crate) fn fill(&self, set: &[(usize, usize)]) -> (String, Vec<usize>) {
+        if let Some(n) = &self.nested {
+            return self.fill_nested(n, set);
+        }
         let (mut sql, mut order) = (self.head.clone(), Vec::with_capacity(set.len()));
         let given = |p: &Part| set.iter().position(|(a, _)| *a == p.alias);
         let mut weak = false;
@@ -791,6 +940,104 @@ impl Lookup {
             (None, false) => sql.extend([" WHERE ", &exists]),
         }
         (sql, order)
+    }
+}
+
+/// The parameters of a lookup in the order its text has them: what `put` writes of a part of the
+/// statement (the table, or its changed rows) and which set entry it took.
+struct Put<'a> {
+    set: &'a [(usize, usize)],
+    order: Vec<usize>,
+    /// The numbered parameters (PostgreSQL's `$n`) go on counting in the order of the text.
+    next: usize,
+}
+
+impl Put<'_> {
+    fn given(&self, p: &Part) -> Option<usize> {
+        self.set.iter().position(|(a, _)| *a == p.alias)
+    }
+
+    fn put(&mut self, sql: &mut String, p: &Part) {
+        match self.given(p) {
+            Some(k) => {
+                let rows = self.set[k].1;
+                p.rows.write_from(sql, &mut self.next, "", |_| rows);
+                self.order.push(k);
+                if rows == 1 {
+                    // rows() emits two identical rows for one changed row (see `Lookup::fill`).
+                    self.order.push(k);
+                }
+            }
+            None => sql.push_str(&p.table),
+        }
+    }
+}
+
+impl Lookup {
+    /// [`Self::fill`] of a re-rooted statement ([`Rooted`]): the roots, then the conjuncts that
+    /// read roots only, then one nested `EXISTS` per table below them that the lookup reads, each
+    /// with the conjuncts that stand at its level. The parameters go in the order the text has
+    /// them.
+    ///
+    /// Cost (guard R3): as [`Self::fill`]: O(P*(C + Q) + S) per statement, P the plan's tables, Q
+    /// the changed set, C the plan's conjuncts (scanned once per level), S the fixed text; it
+    /// allocates the SQL string and the order vector, issues no query.
+    fn fill_nested(&self, n: &Nested, set: &[(usize, usize)]) -> (String, Vec<usize>) {
+        let mut put = Put {
+            set,
+            order: Vec::with_capacity(set.len()),
+            next: 1,
+        };
+        let rooted = self.rooted.as_ref().expect("a nested lookup is rooted");
+        let semi_parts = self.semis.iter().flat_map(|(parts, _)| parts);
+        let weak = (n.roots.iter().chain(&n.below).chain(semi_parts))
+            .any(|p| p.weak && put.given(p).is_some());
+        let mut sql = self.head.clone();
+        n.roots.iter().for_each(|p| put.put(&mut sql, p));
+        let mut sep = " WHERE ";
+        self.conds(n, weak, None, &mut put, (&mut sql, &mut sep));
+        let mut open = 0;
+        for (k, b) in rooted.below.iter().enumerate() {
+            if b.left && put.given(&n.below[k]).is_none() {
+                continue;
+            }
+            sql.extend([sep, "EXISTS (SELECT 1 FROM "]);
+            put.put(&mut sql, &n.below[k]);
+            (sep, open) = (" WHERE ", open + 1);
+            self.conds(n, weak, Some(k), &mut put, (&mut sql, &mut sep));
+        }
+        sql.extend(std::iter::repeat_n(")", open));
+        (sql, put.order)
+    }
+
+    /// The conjuncts and semi-joins that stand at `level` of a re-rooted lookup, each behind `sep`
+    /// (`" WHERE "` until one is written, then `" AND "`).
+    fn conds(
+        &self,
+        n: &Nested,
+        weak: bool,
+        level: Option<usize>,
+        put: &mut Put<'_>,
+        (sql, sep): (&mut String, &mut &'static str),
+    ) {
+        let rooted = self.rooted.as_ref().expect("a nested lookup is rooted");
+        let own = if weak { &n.weak } else { &n.own };
+        for c in n.ons.iter().chain(own).filter(|c| c.level == level) {
+            if c.owner.is_some_and(|k| put.given(&n.below[k]).is_none()) {
+                continue;
+            }
+            sql.extend([*sep, &c.text]);
+            *sep = " AND ";
+        }
+        for (i, (parts, around)) in self.semis.iter().enumerate() {
+            if rooted.semi_levels[i] == level && parts.iter().any(|p| put.given(p).is_some()) {
+                let mut tables = String::new();
+                parts.iter().for_each(|p| put.put(&mut tables, p));
+                sql.push_str(sep);
+                around.write(sql, &tables, |_| 1);
+                *sep = " AND ";
+            }
+        }
     }
 }
 
