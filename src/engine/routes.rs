@@ -830,11 +830,7 @@ impl Engine {
                 if upstream {
                     adoptions.insert(
                         s.def_id,
-                        Adoption {
-                            at: since.clone(),
-                            tables: tables.to_vec(),
-                            clean: clean.clone(),
-                        },
+                        Adoption::new(since.clone(), tables.to_vec(), clean.clone()),
                     );
                 }
             }

@@ -633,6 +633,30 @@ impl Engine {
         ))
     }
 
+    /// Cost (guard R3): once per immediate DDL swap or deferred post-build adoption, never per
+    /// source row. With S slots, P plan alias/cascade entries, H distinct held tables, T DDL refs,
+    /// Q touched tables and C clean refs: `idx_of` scans at most S slots with an early match
+    /// (pre-existing on main, unchanged); the alias/cascade chain and held HashMap walk O(P)
+    /// metadata entries and allocate at most H owned TableInfo clones. `held.keys().filter(hit)`
+    /// makes O(H*T) predicate steps, each `tables.iter().any` stopping at a match.
+    /// `touched.iter().all(predates)` stops at the first false and does expected-O(1) head lookups
+    /// plus at most O(C) `clean.contains` work per touched entry; `held.retain` walks H entries and
+    /// does O(Q) `touched.contains` work each. Definition/target clones allocate by text length.
+    /// `fence` is pre-existing on main, unchanged: its read/GTID/snapshot/commit-order waits have
+    /// the early exits and bounded retry loop in fence.rs:822-1040. `flush_dedup` is pre-existing
+    /// on main, unchanged: it drains the core due-job queue until empty, calling `run_dedup_job`
+    /// once per returned job J. `parse_and_plan`/`plan_and_read` is pre-existing on main, unchanged:
+    /// its table, dependency, AST and plan walks and catalog SQL use the B/S/T/A/Z bounds in
+    /// plan.rs:203-288, not source rows. `catalog_head` makes one position request (at most two
+    /// MySQL status statements after a parse error, one PostgreSQL query). `same_reads` is
+    /// pre-existing on main, unchanged: it walks plan metadata with early mismatch exits; with A
+    /// aliases, V table-column entries, C cascades, W maximum columns per table, K key/FK/used
+    /// column refs and P top-level compared entries, a conservative bound is
+    /// O(P + (V+C)*A + (A+C)*W^2 + K*W*log W), including Ords/flag/list/used allocations. The
+    /// final touched loops do expected-O(1) map inserts and Position/TableRef clones;
+    /// `rebuild_routes` is pre-existing on main, unchanged, with its S/plan/route/need walks and
+    /// allocations bounded by routes.rs:160-210. No whole-view source scan or row collection is
+    /// added.
     async fn swap_in_place_inner(
         &mut self,
         id: u64,
@@ -751,6 +775,11 @@ impl Engine {
         Ok(SwapDecision::Swapped)
     }
 
+    /// Cost (guard R3): one adoption attempt per completed build with a deferred request. It makes
+    /// exactly one `swap_in_place_inner` call with the metadata/callee bounds above, then, only on
+    /// `Swapped`, one expected-O(1) `adoption_saves` insert and one boundary Position clone
+    /// (O(file-name bytes)). It adds no collection walk or SQL of its own; errors propagate to the
+    /// caller for the non-explicit retry path.
     async fn adopt_after_build(&mut self, i: usize, adoption: Adoption) -> Result<SwapDecision> {
         let id = self.slots[i].def_id;
         let decision = self
@@ -763,6 +792,15 @@ impl Engine {
         Ok(decision)
     }
 
+    /// Cost (guard R3): once per flush with A adopted views in `adoption_saves`; the empty check
+    /// is O(1). `mem::take` moves the map. One forced `persist_position` runs for the whole batch,
+    /// not once per view: its pre-existing owed-row (O), XA-pending (X, when two_phase), and S-slot
+    /// `save_floor_of` walks and their bounded metadata SQL are unchanged on main. The saves map is
+    /// then walked once (A entries); each entry does an O(S) slot `find` with early exit and at most
+    /// one name String clone. `record_resume_at` is called at most once per entry, only while the
+    /// save is held: it does an O(S) id lookup, one slot/floor walk bounded by that slot's F
+    /// pins/buffers, and at most one metadata UPDATE per target, stopping on the first error. No
+    /// source-row collection or additional whole-view scan is added.
     pub(super) async fn finish_adoptions(&mut self) -> Result<()> {
         if self.adoption_saves.is_empty() {
             return Ok(());
@@ -2282,9 +2320,9 @@ impl Engine {
                             Err(e) => {
                                 warn!(
                                     view = %self.slots[i].name,
-                                    "adopting the deferred plan after the build failed; rebuilding online explicitly: {e:#}"
+                                    "adopting the deferred plan after the build failed; keeping the deferred request for retry: {e:#}"
                                 );
-                                self.schedule_explicit_pending_replan(def_id, pending.clone());
+                                self.schedule_pending_replan(def_id, pending.clone());
                                 true
                             }
                         }

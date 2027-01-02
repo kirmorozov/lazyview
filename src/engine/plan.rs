@@ -108,15 +108,14 @@ fn catalog_denied_once(flag: &std::sync::atomic::AtomicBool, catalog: &str, err:
 /// Deferral records a pending request, not rebuild debt: the running build keeps its buffered
 /// changes and the request retains the reasons and floor for the later plan comparison.
 ///
-/// Cost (guard R3): once per non-freezing due re-plan entry, never per row or event. There is no
-/// collection walk or SQL. The fixed-u64 reason merge and deadline minimum are O(1). `stale_since`
-/// is cloned at most once (O(file-name bytes and one String allocation), even when `next` is None),
-/// and at most one further Position clone is made into `next.since`; an adoption, when present,
-/// is moved or merged with its fixed DDL table lists. `pending_replan.take` and the assignment
-/// move the request without walking buffered changes. The function returns true when `next` exists,
-/// stopping `replan_slot` before route rebuilding,
-/// planning and `start_next`; false lets that path continue. The `due` argument is the #1070
-/// change.
+/// Cost (guard R3): once per non-freezing due re-plan entry, never per row or event. The `next`
+/// check is O(1) and returns false without cloning when no build is running. A deferral clones at
+/// most two Positions (O(file-name bytes)), merges fixed-u64 reason bits in O(1), and moves the
+/// pending request without walking buffered changes. If an adoption is merged, only its incoming
+/// T DDL table refs are walked: expected-O(1) HashSet inserts and amortized Vec pushes, plus O(C)
+/// drops of the old clean list; accumulated tables are never scanned. No slot/row collection walk
+/// or SQL occurs. Returns true with `next`, stopping `replan_slot` before route rebuilding,
+/// planning and `start_next`; false lets that path continue. The `due` argument is the #1070 change.
 fn defer_replan_at(
     slot: &mut Slot,
     reasons: RebuildReasons,
@@ -689,10 +688,13 @@ impl Engine {
     /// As [`Self::schedule_replan`]; unless it is a retry (the view is in error then), readers
     /// see a stale view from `since` on until a rebuild started after it is swapped in.
     ///
-    /// Cost (guard R3): the reason bit itself is O(1) (a Copy enum and one u64 bit OR), with no
-    /// label allocation or query. `ReplanQueue::schedule` maintains the deadline index in O(log R)
-    /// once per scheduling event; a non-retry can clone one `since` Position for the affected slot.
-    /// No buffered replan collection is walked by the reason marking.
+    /// Cost (guard R3): once per scheduling call. The halt `any` and non-retry `find` each walk at
+    /// most S slots with early exit on the matching def_id; both are pre-existing on main, unchanged.
+    /// Retry failure-map and queue-entry work are expected O(1); each queue schedule does at most
+    /// one O(log R) deadline remove plus one O(log R) insert and one O(1) cached-min update. A
+    /// non-retry clones at most one Position (O(file-name bytes)); first_dirty is O(1). No SQL or
+    /// row walk occurs. Returns false on a halt and true after queueing so the adoption wrapper can
+    /// avoid a second slot scan.
     pub(super) fn schedule_replan_at(
         &mut self,
         def_id: u64,
@@ -700,7 +702,7 @@ impl Engine {
         retry: bool,
         since: &Position,
         reason: RebuildReason,
-    ) {
+    ) -> bool {
         // A halted view has no automatic re-plan, including one requested by DDL, an incident,
         // or reconciliation. An explicit operator rebuild and a changed definition clear the
         // halt before reaching this function. The check is one slot walk per re-plan request,
@@ -710,7 +712,7 @@ impl Engine {
             .iter()
             .any(|s| s.def_id == def_id && s.panic_halt)
         {
-            return;
+            return false;
         }
         let delay = if retry {
             let n = self.failures.entry(def_id).or_insert(0);
@@ -731,8 +733,15 @@ impl Engine {
             }
         }
         self.first_dirty.get_or_insert_with(Instant::now);
+        true
     }
 
+    /// Cost (guard R3): once per affected DDL/re-plan event. This wrapper adds no slot walk: it
+    /// calls `schedule_replan_at` once, whose two O(S) slot walks above are pre-existing on main,
+    /// unchanged, and stops on its false halt result. A true result does one expected-O(1)
+    /// adoption-map entry; coalescing walks only the incoming T tables with expected-O(1) set
+    /// inserts and amortized Vec pushes, plus O(C) clean drops, never accumulated tables. No SQL or
+    /// source-row walk occurs.
     pub(super) fn schedule_replan_at_with_adoption(
         &mut self,
         def_id: u64,
@@ -742,29 +751,22 @@ impl Engine {
         reason: RebuildReason,
         adoption: Adoption,
     ) {
-        if self
-            .slots
-            .iter()
-            .any(|s| s.def_id == def_id && s.panic_halt)
-        {
-            return;
+        if self.schedule_replan_at(def_id, freeze, retry, since, reason) {
+            self.replan.schedule_adoption(def_id, adoption);
         }
-        self.schedule_replan_at(def_id, freeze, retry, since, reason);
-        self.replan.schedule_adoption(def_id, adoption);
     }
 
     /// Requeues a request deferred by `defer_replan_at` after its build finishes. The old floor
     /// remains in the build buffer; as with `schedule_replan`, the new queue entry starts at the
     /// current boundary rather than resurrecting a floor that build already consumed.
     ///
-    /// Cost (guard R3): once per completed build that takes a pending request. The halt check scans
-    /// until a halted match or all S slots and returns before queue work on a match, dropping the
-    /// supplied fixed request and at most one Position file String without SQL. Otherwise iterating
-    /// the fixed-u64 reason bits is bounded by 64, with one expected-O(1) hash-map schedule and one
-    /// O(log R) deadline-index update per reason (R queued re-plan entries; O(log R) with that
-    /// fixed bound). The boundary Position clone is O(file-name bytes), followed by one O(S) slot
-    /// find and an O(1) first_dirty update. Queue nodes, adoption table lists and the Position
-    /// String allocate; there is no row walk or SQL.
+    /// Cost (guard R3): once per completed build taking a pending request, including an adoption
+    /// retry. The halt `any` and later slot `find` each walk at most S slots with early exit. The
+    /// fixed reason set has at most 64 bits; each reason does one expected-O(1) queue entry and at
+    /// most one O(log R) remove plus one O(log R) insert. Adoption scheduling is expected-O(1),
+    /// with only the incoming T-table merge walk described above. The boundary Position clone is
+    /// O(file-name bytes); first_dirty is O(1). Queue/table/Position allocations may occur; no
+    /// source-row walk or SQL is made here.
     pub(super) fn schedule_pending_replan(&mut self, def_id: u64, pending: PendingReplan) {
         // A halted view keeps no deferred request and its panic funnel has already removed the
         // due entry. Do not arm another automatic re-plan after the build reports back.
@@ -1064,8 +1066,10 @@ impl Engine {
     /// `panic_halted` (refresh.rs:164): O(1) slot index check.
     /// `test_panic` (refresh.rs:155; test_panic_take refresh.rs:127): O(1) unset; only when a test
     /// hook is configured, one marker scan of L bytes.
-    /// `defer_replan_at` (plan.rs:116-142): O(1) reason merge and at most two Position clones of
-    /// O(file-name bytes); a deferral returns before the calls below.
+    /// `defer_replan_at`: O(1) next/pending/reason bookkeeping plus at most two Position clones;
+    /// an adoption merge walks only incoming T DDL refs with expected-O(1) set inserts and
+    /// amortized Vec pushes (never accumulated tables), plus O(C) clean drops. A deferral returns
+    /// before the calls below.
     /// `rebuild_routes` (routes.rs:210-567): O(S*(P + Cc^2)) over the live and next versions. Per
     /// version: the walk of its plan, routes and needs (O(P)); `hop_chain_tables` (lookback.rs:1001)
     /// with `hop_uses` (lookback.rs:954, `AccessPlan::of`: O(P)) and a fixpoint over the cascades (at
@@ -1390,11 +1394,11 @@ pub(super) mod tests {
             reasons: RebuildReasons::one(RebuildReason::UpstreamReplaced),
             due: Instant::now(),
             since: Some(since.clone()),
-            adoption: Some(Adoption {
-                at: crate::engine::slots::tests::pos("binlog.000005", 500),
-                tables: vec![("db".to_string(), "extra".to_string())],
-                clean: Vec::new(),
-            }),
+            adoption: Some(Adoption::new(
+                crate::engine::slots::tests::pos("binlog.000005", 500),
+                vec![("db".to_string(), "extra".to_string())],
+                Vec::new(),
+            )),
         };
 
         assert!(!pending.has_explicit_reason());
@@ -1431,16 +1435,16 @@ pub(super) mod tests {
         let floor = crate::engine::slots::tests::pos("binlog.000005", 450);
         s.stale_since = Some(floor.clone());
         let table = |name: &str| ("db".to_string(), name.to_string());
-        let first = Adoption {
-            at: crate::engine::slots::tests::pos("binlog.000005", 500),
-            tables: vec![table("extra")],
-            clean: vec![table("extra")],
-        };
-        let second = Adoption {
-            at: crate::engine::slots::tests::pos("binlog.000005", 400),
-            tables: vec![table("entities")],
-            clean: Vec::new(),
-        };
+        let first = Adoption::new(
+            crate::engine::slots::tests::pos("binlog.000005", 500),
+            vec![table("extra")],
+            vec![table("extra")],
+        );
+        let second = Adoption::new(
+            crate::engine::slots::tests::pos("binlog.000005", 400),
+            vec![table("entities"), table("entities"), table("extra")],
+            Vec::new(),
+        );
 
         assert!(defer_replan_at(
             &mut s,
@@ -1463,6 +1467,8 @@ pub(super) mod tests {
         );
         assert!(adoption.tables.contains(&table("extra")));
         assert!(adoption.tables.contains(&table("entities")));
+        assert_eq!(adoption.tables.len(), 2);
+        assert_eq!(adoption.table_set.len(), 2);
         assert!(adoption.clean.is_empty());
         assert_eq!(pending.since, Some(floor));
     }

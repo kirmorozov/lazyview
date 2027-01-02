@@ -642,16 +642,43 @@ struct Catch {
 struct Adoption {
     at: Position,
     tables: Vec<TableRef>,
+    table_set: HashSet<TableRef>,
     clean: Vec<TableRef>,
 }
 
 impl Adoption {
+    /// Cost (guard R3): construction walks only the incoming T DDL table refs once, with
+    /// expected-O(1) HashSet inserts and amortized Vec pushes, and allocates the set/vector and
+    /// one TableRef clone per input entry. `clean` is moved, not walked.
+    fn new(at: Position, tables: Vec<TableRef>, clean: Vec<TableRef>) -> Self {
+        let mut table_set = HashSet::new();
+        let mut unique = Vec::with_capacity(tables.len());
+        for table in tables {
+            if table_set.insert(table.clone()) {
+                unique.push(table);
+            }
+        }
+        Self {
+            at,
+            tables: unique,
+            table_set,
+            clean,
+        }
+    }
+
+    /// Cost (guard R3): one Position comparison, then exactly one walk of the incoming
+    /// `other.tables` (T_other entries). Each entry does one expected-O(1) HashSet insert in the
+    /// accumulated unique set U and, only when new, one amortized-O(1) Vec push; `self.tables` and
+    /// `table_set` are never scanned. Cloning the incoming TableRef may allocate; `clean.clear`
+    /// drops the old C clean entries. Across coalesced events the work is the sum of incoming T,
+    /// independent of the accumulated vector length, with O(U) unique-table storage and no SQL or
+    /// source-row walk.
     fn merge(&mut self, other: Adoption) {
         if other.at < self.at {
             self.at = other.at;
         }
         for table in other.tables {
-            if !self.tables.contains(&table) {
+            if self.table_set.insert(table.clone()) {
                 self.tables.push(table);
             }
         }
@@ -1683,11 +1710,19 @@ impl ReplanQueue {
         );
     }
 
+    /// Cost (guard R3): one expected-O(1) hash-map entry by definition id. A vacant entry moves
+    /// the adoption; an occupied entry calls `Adoption::merge`, whose only collection walk is the
+    /// incoming table list described above. The old implementation cloned the accumulated
+    /// adoption on every merge; this path does not, and issues no SQL or row walk.
     fn schedule_adoption(&mut self, id: u64, adoption: Adoption) {
-        self.adoptions
-            .entry(id)
-            .and_modify(|old| old.merge(adoption.clone()))
-            .or_insert(adoption);
+        match self.adoptions.entry(id) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                entry.get_mut().merge(adoption);
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(adoption);
+            }
+        }
     }
 
     /// Removes one queued re-plan and its ordered-index key. Cost (guard R3): one expected-O(1)
