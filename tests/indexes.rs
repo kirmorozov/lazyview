@@ -4715,10 +4715,7 @@ fn idx_unique_violated_reports_and_survives() {
             for round in 0..2u32 {
                 // A restart: the record is read back, and the pass after it skips it.
                 eng.stop().await?;
-                eng = ctx.start_engine(
-                    &db,
-                    &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
-                )?;
+                eng = ctx.start_engine(&db, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")])?;
                 // The counter the two waits below measure the start's index pass against: the pass
                 // that judges the record the start read back is the pass that asks this target for
                 // its indexes, so its read is the witness that the line was written (or never was).
@@ -6139,10 +6136,7 @@ async fn case_only_declaration_mysql(ctx: &Arc<Ctx>, tag: &str, declaration: &st
     case_only_declaration_update(&mut sc, declaration).await?;
     // The marker is after the metadata UPDATE, so its definition text cannot be mistaken for DDL.
     let since = myf_binlog_pos(&mut sc).await?;
-    let mut eng = ctx.start_engine(
-        &db,
-        &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
-    )?;
+    let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")])?;
     settle(
         &mut eng,
         &mut sc,
@@ -14049,10 +14043,7 @@ fn idx_a_broken_declaration_says_once_then_again_at_every_start() {
             // line. `start_engine` returns while the engine is still connecting, and counting the
             // lines before that counts an empty file (measured: engine-1.log held 0 lines).
             eng.stop().await?;
-            let mut eng = ctx.start_engine(
-                &db,
-                &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")],
-            )?;
+            let mut eng = ctx.start_engine(&db, &[("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400")])?;
             let base = eng.snapshot().index_catalog_reads;
             let deadline = std::time::Instant::now() + t_ready();
             loop {
