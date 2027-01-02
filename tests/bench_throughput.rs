@@ -178,6 +178,7 @@ struct Row {
     budget_rows: usize,
     window_s: f64,
     write_s: f64,
+    catchup_s: f64,
     events_s: f64,
     seen_s: f64,
     applied_s: f64,
@@ -380,7 +381,9 @@ async fn run_shape(
         let t0 = Instant::now();
         let budget = write_burst(&db, cfg, &shape, rep * 64, seed, cfg.min_window).await?;
         let write_s = t0.elapsed();
+        let catchup_t0 = Instant::now();
         drain(&mut eng, &mut c, T_CATCHUP, rounds).await?;
+        let catchup_s = catchup_t0.elapsed().as_secs_f64();
         let after = eng.scrape().await?;
         let usage = eng.stop_sampler()?;
         let window_s = t0.elapsed().as_secs_f64().max(0.001);
@@ -401,6 +404,7 @@ async fn run_shape(
             budget_rows: budget,
             window_s,
             write_s: write_s.as_secs_f64(),
+            catchup_s,
             events_s: events as f64 / window_s,
             seen_s: seen as f64 / window_s,
             applied_s: applied as f64 / window_s,
@@ -628,7 +632,7 @@ impl std::fmt::Display for Row {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "shape={} flavor={} leg={} rep={} seed={} budget={} window_s={:.2} write_s={:.2} \
+            "shape={} flavor={} leg={} rep={} seed={} budget={} window_s={:.2} write_s={:.2} catchup_s={:.2} \
              events_s={:.0} seen_s={:.0} rows_s={:.0} flushes_s={:.1} rows_per_flush={:.1} \
              cpu_cores={:.2} rss_med_mib={:.0} rss_peak_mib={:.0} full_rebuilds={} bp={} \
              lag_over_budget={} cascade_rows={}",
@@ -640,6 +644,7 @@ impl std::fmt::Display for Row {
             self.budget_rows,
             self.window_s,
             self.write_s,
+            self.catchup_s,
             self.events_s,
             self.seen_s,
             self.applied_s,
@@ -672,10 +677,17 @@ fn print_table(rows: &[Row], leg: Leg) {
             ("cpu_cores", col(&of, |r| r.cpu_cores)),
             ("rss_med_mib", col(&of, |r| r.rss_med_mib)),
             ("rss_peak_mib", col(&of, |r| r.rss_peak_mib)),
+            ("catchup_s", col(&of, |r| r.catchup_s)),
         ];
         let body = cols
             .iter()
-            .map(|(n, v)| format!("{n}={} [{:.0}..{:.0}]", median(v), min(v), max(v)))
+            .map(|(n, v)| {
+                if *n == "catchup_s" {
+                    format!("{n}={:.2} [{:.2}..{:.2}]", median(v), min(v), max(v))
+                } else {
+                    format!("{n}={} [{:.0}..{:.0}]", median(v), min(v), max(v))
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ");
         let line = format!(
@@ -732,7 +744,7 @@ fn write_json(path: &str, ctx: &Ctx, cfg: &Config, leg: Leg, rows: &[Row]) -> Re
         "windows": rows.iter().map(|r| serde_json::json!({
             "shape": r.shape, "flavor": r.flavor, "leg": r.leg, "rep": r.rep, "seed": r.seed,
             "budget_rows": r.budget_rows, "window_s": r.window_s, "write_s": r.write_s,
-            "events_s": r.events_s, "seen_s": r.seen_s, "rows_s": r.applied_s,
+            "catchup_s": r.catchup_s, "events_s": r.events_s, "seen_s": r.seen_s, "rows_s": r.applied_s,
             "flushes_s": r.flushes_s, "rows_per_flush": r.rows_per_flush,
             "cpu_cores": r.cpu_cores, "rss_med_mib": r.rss_med_mib, "rss_peak_mib": r.rss_peak_mib,
             "full_rebuilds": r.full_rebuilds, "binlog_backpressure": r.backpressure,
