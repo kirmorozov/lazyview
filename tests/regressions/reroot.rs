@@ -41,7 +41,7 @@ const VIEWS: &[(&str, bool)] = &[
          JOIN dims d ON d.id = i.dim_id JOIN marks m ON m.entity_id = e.id",
         true,
     ),
-    // A constant filter on the dimension.
+    // Constant filters on the tables around the looked-up one.
     (
         "SELECT e.id, i.id AS item FROM entities e JOIN items i ON i.entity_id = e.id \
          JOIN dims d ON d.id = i.dim_id WHERE d.kind = 1",
@@ -244,6 +244,22 @@ async fn cost(ctx: &Ctx, tag: &str, marks: usize) -> Result<((u64, u64), (u64, u
             println!("  EXPLAIN {marks}: {:?}", r.unwrap());
         }
     }
+    // Experiment: other shapes of the same question (printed, not asserted).
+    let d = "(SELECT CAST(? AS SIGNED) AS `id` UNION ALL SELECT CAST(? AS SIGNED)) AS `d`";
+    let alts = [
+        ("siblings", format!("SELECT e.id FROM entities e WHERE EXISTS (SELECT 1 FROM items i WHERE i.entity_id = e.id AND EXISTS (SELECT 1 FROM {d} WHERE d.id = i.dim_id)) AND EXISTS (SELECT 1 FROM marks m WHERE m.entity_id = e.id)")),
+        ("siblings-first", format!("SELECT e.id FROM entities e WHERE EXISTS (SELECT 1 FROM marks m WHERE m.entity_id = e.id) AND EXISTS (SELECT 1 FROM items i WHERE i.entity_id = e.id AND EXISTS (SELECT 1 FROM {d} WHERE d.id = i.dim_id))")),
+        ("changed-first", format!("SELECT e.id FROM entities e WHERE EXISTS (SELECT 1 FROM {d}, items i WHERE d.id = i.dim_id AND i.entity_id = e.id) AND EXISTS (SELECT 1 FROM marks m WHERE m.entity_id = e.id)")),
+        ("in", format!("SELECT e.id FROM entities e WHERE e.id IN (SELECT i.entity_id FROM items i WHERE i.dim_id IN (SELECT d.id FROM {d})) AND EXISTS (SELECT 1 FROM marks m WHERE m.entity_id = e.id)")),
+    ];
+    let mut alt_costs = Vec::new();
+    for (name, sql) in &alts {
+        let (r0, t0) = counters(&mut c).await?;
+        let got = answer(&mut c, sql, &new.values).await?;
+        let (r1, t1) = counters(&mut c).await?;
+        alt_costs.push((*name, r1 - r0, t1 - t0, got.len()));
+    }
+    println!("ALT {marks}: {alt_costs:?}");
     let mut measure = async |sql: &str| -> Result<(u64, u64)> {
         let (r0, t0) = counters(&mut c).await?;
         let _ = answer(&mut c, sql, &new.values).await?;
