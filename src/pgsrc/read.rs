@@ -28,8 +28,8 @@
 //! **Prepared once per text.** A text the session has not seen is described (one `Parse`), its new
 //! column types named (one `format_type` read, only for a type this session has not named yet),
 //! and its wrapper prepared (one `Parse`); after that an execution is one round trip, as the
-//! MySQL-family driver's statement cache makes it there. The cache is bounded ([`CACHED`]
-//! statements, [`TYPES`] type names) and is the session's: a new session starts empty.
+//! MySQL-family driver's statement cache makes it there. Ordinary and page entries share the
+//! [`CACHED`] statement bound, [`TYPES`] bounds type names, and each session starts empty.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -216,6 +216,7 @@ pub(crate) struct Prepared {
 #[derive(Default)]
 pub(crate) struct Statements {
     by_text: HashMap<String, Arc<Prepared>>,
+    by_page: HashMap<String, (String, Arc<Prepared>)>,
     types: HashMap<(u32, i32), String>,
 }
 
@@ -223,7 +224,35 @@ impl Statements {
     /// `sql` prepared on `client` for reading: from the cache, or described, typed and wrapped now
     /// (see the module doc for the round trips).
     pub(crate) async fn prepared(&mut self, client: &Client, sql: &str) -> Result<Arc<Prepared>> {
-        if let Some(p) = self.by_text.get(sql) {
+        self.prepared_impl(client, sql, None).await
+    }
+
+    /// The inner page's decoders and parameter types, with a caller-rendered outer page as the
+    /// executable statement. The outer page carries the same parameters as the inner one.
+    pub(crate) async fn prepared_page(
+        &mut self,
+        client: &Client,
+        inner: &str,
+        outer: &str,
+    ) -> Result<Arc<Prepared>> {
+        self.prepared_impl(client, inner, Some(outer)).await
+    }
+
+    async fn prepared_impl(
+        &mut self,
+        client: &Client,
+        sql: &str,
+        outer: Option<&str>,
+    ) -> Result<Arc<Prepared>> {
+        let cached = match outer {
+            Some(outer) => self
+                .by_page
+                .get(outer)
+                .filter(|(inner, _)| inner == sql)
+                .map(|(_, p)| p),
+            None => self.by_text.get(sql),
+        };
+        if let Some(p) = cached {
             return Ok(p.clone());
         }
         let described = client
@@ -259,18 +288,35 @@ impl Statements {
                 )
             })
             .collect();
-        let labels: Vec<String> = (1..=cols.len()).map(|i| format!("c{i}")).collect();
         let params = described.params().to_vec();
-        let text = text_read(sql, &labels);
-        let read = client
-            .prepare_typed(&text, &params)
-            .await
-            .with_context(|| format!("preparing a source read: {text}"))?;
+        let read = match outer {
+            Some(outer) => client
+                .prepare_typed(outer, &params)
+                .await
+                .with_context(|| format!("preparing a source page: {outer}"))?,
+            None => {
+                let labels: Vec<String> = (1..=cols.len()).map(|i| format!("c{i}")).collect();
+                let text = text_read(sql, &labels);
+                client
+                    .prepare_typed(&text, &params)
+                    .await
+                    .with_context(|| format!("preparing a source read: {text}"))?
+            }
+        };
         let p = Arc::new(Prepared { read, params, cols });
-        if self.by_text.len() >= CACHED {
+        if self.by_text.len().saturating_add(self.by_page.len()) >= CACHED {
             self.by_text.clear();
+            self.by_page.clear();
         }
-        self.by_text.insert(sql.to_string(), p.clone());
+        match outer {
+            Some(outer) => {
+                self.by_page
+                    .insert(outer.to_string(), (sql.to_string(), p.clone()));
+            }
+            None => {
+                self.by_text.insert(sql.to_string(), p.clone());
+            }
+        }
         Ok(p)
     }
 
@@ -309,6 +355,40 @@ pub(crate) async fn query(
     let mut rows = Vec::new();
     query_each(client, cache, sql, params, |row| rows.push(row)).await?;
     Ok(rows)
+}
+
+/// Execute an already rendered outer page while keeping the inner statement's decoders and
+/// server-inferred parameter types. The inner SQL is used only for description and binding; the
+/// outer SQL is the statement sent to the server, so its explicit ordering is preserved.
+pub(crate) async fn query_page(
+    client: &Client,
+    cache: &mut Statements,
+    inner: &str,
+    outer: &str,
+    units: usize,
+    params: &[Value],
+) -> Result<Vec<Vec<Value>>> {
+    let p = cache.prepared_page(client, inner, outer).await?;
+    anyhow::ensure!(
+        p.cols.len() >= units,
+        "a source page has {} decoders for {units} unit columns",
+        p.cols.len()
+    );
+    let r = async {
+        let bound = bind(&p, params, inner)?;
+        let rows = client
+            .query(&p.read, &refs(&bound))
+            .await
+            .with_context(|| format!("a source page: {outer}"))?;
+        rows.iter()
+            .map(|row| decode_row(row, &p.cols[..units], "a source page"))
+            .collect::<Result<Vec<_>>>()
+    }
+    .await;
+    if r.is_err() {
+        cache.by_page.remove(outer);
+    }
+    r
 }
 
 /// [`query`] with each decoded row handed to `on_row` as it arrives instead of collected: the

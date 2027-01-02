@@ -15,7 +15,7 @@ use mysql_async::{BinaryProtocol, Conn, QueryResult, Row, Value};
 use crate::accumulate::{UnitChunk, UnitKind};
 use crate::analyze::{follow, qident, quote_ident as q, Mode, ParsedDef, QueryProof, ViewPlan};
 use crate::datum::{Datum, Key};
-use crate::dialect::text::Template;
+use crate::dialect::text::{Statement, Template};
 use crate::metrics::Metrics;
 use crate::target;
 use crate::target::Kind;
@@ -2841,7 +2841,7 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
 
 /// The source side of a units cursor: how each unit is read, and how it comes back from the server
 /// (see [`UnitRead`]).
-fn unit_cols(plan: &ViewPlan, layout: &Layout) -> (Vec<Expr>, Vec<UnitRead>) {
+pub(crate) fn unit_cols(plan: &ViewPlan, layout: &Layout) -> (Vec<Expr>, Vec<UnitRead>) {
     let units = plan.units.iter().zip(&layout.unit_pos);
     units
         .map(|(e, p)| match follow::column(plan, &layout.hidden, *p) {
@@ -2882,6 +2882,28 @@ fn target_unit_cols(layout: &Layout) -> (Vec<String>, Vec<UnitRead>) {
         cols.push(item);
     }
     (cols, read)
+}
+
+/// The target unit expressions as a tree for the owned page cursor. The string-returning
+/// [`target_unit_cols`] remains the byte-identity reference of the streaming cursor; this tree is
+/// the same epoch/JSON read in the plan's family.
+fn target_unit_exprs(plan: &ViewPlan, layout: &Layout) -> (Vec<Expr>, Vec<UnitRead>) {
+    let mut exprs = Vec::with_capacity(layout.unit_pos.len());
+    let mut read = Vec::with_capacity(layout.unit_pos.len());
+    for &p in &layout.unit_pos {
+        let col = Expr::Identifier(crate::dialect::qident(plan.family, &layout.cols[p].name));
+        if layout.epoch.contains(&p) {
+            read.push(UnitRead::Epoch);
+            exprs.push(follow::epoch(plan.family, &col));
+        } else if layout.cols[p].data_type == "json" {
+            read.push(UnitRead::Json);
+            exprs.push(follow::json_text(plan.family, &col));
+        } else {
+            read.push(UnitRead::Raw);
+            exprs.push(col);
+        }
+    }
+    (exprs, read)
 }
 
 /// The data type of each unit column, in the unit order: what [`unit_datums`] normalizes and
@@ -2950,6 +2972,243 @@ fn unit_datums(read: &[UnitRead], types: &[String], vals: Vec<Value>) -> Key {
             UnitRead::Raw => compared(t, v),
         })
         .collect()
+}
+
+/// The owned state of one keyset page walk. It owns the last page's raw values and the page size;
+/// it borrows neither a driver result nor a connection. A caller supplies a connection for each
+/// individual page, which is what lets B2 release a pool permit between pages.
+pub(crate) struct PageCursor<V> {
+    after: Option<Vec<V>>,
+    limit: usize,
+    done: bool,
+    seen: usize,
+}
+
+impl<V> PageCursor<V> {
+    pub(crate) fn new(n_units: usize, chunk: usize) -> Self {
+        Self {
+            after: None,
+            limit: chunk_limit(n_units, chunk),
+            done: false,
+            seen: 0,
+        }
+    }
+
+    pub(crate) fn after(&self) -> Option<&[V]> {
+        self.after.as_deref()
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub(crate) fn complete(&mut self, after: Vec<V>, count: usize) {
+        self.seen += count;
+        self.done = count < self.limit;
+        self.after = (count > 0).then_some(after);
+    }
+
+    pub(crate) fn seen(&self) -> usize {
+        self.seen
+    }
+
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.done
+    }
+}
+
+fn ensure_page_unit_types(plan: &ViewPlan, layout: &Layout) -> Result<()> {
+    if plan.family != crate::dialect::Family::Mysql {
+        return Ok(());
+    }
+    for &p in &layout.unit_pos {
+        let col = &layout.cols[p];
+        if col.data_type == "json" {
+            bail!(
+                "view `{}`: a MySQL JSON unit cannot be proven equivalent to the chunk filter's JSON-value matching; use the bounded fallback",
+                plan.name
+            );
+        }
+        if col.data_type == "timestamp" && !layout.epoch.contains(&p) {
+            bail!(
+                "view `{}`: a MySQL TIMESTAMP unit without its epoch read cannot be proven equivalent across a DST fold; use the bounded fallback",
+                plan.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A keyset-paged unit cursor for the MySQL family. The statement and decoders are owned; the
+/// connection is passed to [`Self::next_keys`] only for the duration of one page.
+pub struct UnitPages {
+    statement: Statement,
+    units: Vec<Expr>,
+    read: Vec<UnitRead>,
+    types: Vec<String>,
+    cursor: PageCursor<Value>,
+    source: bool,
+}
+
+impl UnitPages {
+    /// The source units of `plan`, in the same read expressions and order as [`source_units`].
+    pub fn source(plan: &ViewPlan, layout: &Layout, chunk: usize) -> Result<Self> {
+        if plan.family != crate::dialect::Family::Mysql {
+            bail!("a MySQL unit page requires a MySQL-family plan")
+        }
+        streamable(plan, layout)?;
+        ensure_page_unit_types(plan, layout)?;
+        let (units, read) = unit_cols(plan, layout);
+        Ok(Self {
+            statement: follow::units(plan, &units, false),
+            units,
+            read,
+            types: unit_types(layout),
+            cursor: PageCursor::new(plan.unit_exprs.len(), chunk),
+            source: true,
+        })
+    }
+
+    /// The units held by one MySQL-family materialized table, in the same order and read form as
+    /// [`target_units`]. No source plan text enters this statement.
+    pub fn target(
+        plan: &ViewPlan,
+        layout: &Layout,
+        schema: &str,
+        table: &str,
+        chunk: usize,
+    ) -> Result<Self> {
+        if plan.family != crate::dialect::Family::Mysql {
+            bail!("a MySQL unit page requires a MySQL-family plan")
+        }
+        streamable(plan, layout)?;
+        ensure_page_unit_types(plan, layout)?;
+        let (units, read) = target_unit_exprs(plan, layout);
+        Ok(Self {
+            statement: follow::target_units(plan.family, schema, table, &units, &units, false),
+            units,
+            read,
+            types: unit_types(layout),
+            cursor: PageCursor::new(layout.unit_pos.len(), chunk),
+            source: false,
+        })
+    }
+
+    /// How many unit keys have been handed out.
+    pub fn units(&self) -> usize {
+        self.cursor.seen()
+    }
+
+    /// Whether this walk has handed out its last page.
+    pub fn is_exhausted(&self) -> bool {
+        self.cursor.is_exhausted()
+    }
+
+    fn page_params(&self) -> Result<(String, Vec<Value>)> {
+        let max_resume_params = self
+            .units
+            .len()
+            .saturating_mul(self.units.len().saturating_add(1))
+            / 2;
+        if max_resume_params > MAX_PARAMS {
+            bail!(
+                "view has {} unit columns: its keyset resume predicate exceeds the {} parameter bound; use the bounded fallback",
+                self.units.len(),
+                MAX_PARAMS
+            );
+        }
+        let values = self.cursor.after();
+        if let Some(values) = values {
+            if values.len() != self.units.len() {
+                bail!(
+                    "a page cursor holds {} components for {} unit expressions",
+                    values.len(),
+                    self.units.len()
+                );
+            }
+        }
+        let after = values.map(|values| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (!matches!(value, Value::NULL)).then_some(i))
+                .collect::<Vec<_>>()
+        });
+        let mut order = Vec::new();
+        let sql = follow::page_sql(
+            &self.statement,
+            &self.units,
+            after.as_deref(),
+            self.cursor.limit(),
+            follow::NullOrder::First,
+            None,
+            |i| {
+                order.push(i);
+                Expr::value(SqlValue::Placeholder("?".into()))
+            },
+        )?;
+        let params = match values {
+            Some(values) => order
+                .into_iter()
+                .map(|i| Datum::from_value(values[i].clone()).to_value())
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok((sql, params))
+    }
+
+    /// Read one page on `conn`; no result set or connection is retained between calls.
+    pub async fn next_keys(
+        &mut self,
+        conn: &mut Conn,
+        metrics: &Metrics,
+    ) -> Result<Option<Vec<Key>>> {
+        if self.cursor.is_exhausted() {
+            return Ok(None);
+        }
+        let (sql, params) = self.page_params()?;
+        let rows: Vec<Row> = exec_source(conn, sql, params, false).await?;
+        if self.source {
+            Metrics::add(&metrics.source_queries, 1);
+        } else {
+            Metrics::add(&metrics.mv_queries, 1);
+        }
+        self.decode_page(rows)
+    }
+
+    /// The same page as [`UnitChunk`]s, with the integer fast path of [`keys_chunk`].
+    pub async fn next_chunk(
+        &mut self,
+        conn: &mut Conn,
+        metrics: &Metrics,
+    ) -> Result<Option<UnitChunk>> {
+        Ok(self.next_keys(conn, metrics).await?.map(|k| keys_chunk(&k)))
+    }
+
+    fn decode_page(&mut self, rows: Vec<Row>) -> Result<Option<Vec<Key>>> {
+        if rows.is_empty() {
+            self.cursor.complete(Vec::new(), 0);
+            return Ok(None);
+        }
+        let n = self.units.len();
+        let mut keys = Vec::with_capacity(rows.len());
+        let mut last = Vec::with_capacity(n);
+        for row in rows {
+            let values = row.unwrap();
+            if values.len() < n {
+                bail!(
+                    "a units page answered {} columns for {n} unit expressions",
+                    values.len()
+                );
+            }
+            let raw = values[..n].to_vec();
+            keys.push(unit_datums(&self.read, &self.types, raw.clone()));
+            last = raw;
+        }
+        let count = keys.len();
+        self.cursor.complete(last, count);
+        Ok(Some(keys))
+    }
 }
 
 /// The units of a plan's source, streamed: one server cursor over [`units_sql`], handed out as
@@ -7166,6 +7425,42 @@ mod tests {
             to_datums(&l, &[doc])[..1].to_vec(),
             "the cursor's key is the key of a chunk read"
         );
+    }
+
+    #[test]
+    fn owned_mysql_pages_name_the_unproven_unit_types() {
+        let json = plan_over(
+            "items",
+            vec![Column::simple("id", "int"), Column::simple("doc", "json")],
+            "CREATE VIEW v AS SELECT doc, COUNT(*) AS n FROM items GROUP BY doc",
+        );
+        let json_layout = layout(
+            vec![
+                col("doc", "json", "json", None),
+                col("n", "bigint", "bigint", None),
+            ],
+            2,
+            vec![0],
+            true,
+        );
+        assert!(UnitPages::source(&json, &json_layout, 2).is_err());
+        assert!(UnitPages::target(&json, &json_layout, "db", "items_target", 2).is_err());
+
+        let timestamp = ev_plan("CREATE VIEW v AS SELECT ts, COUNT(*) AS n FROM ev GROUP BY ts");
+        let mut timestamp_layout = layout(
+            vec![
+                col("ts", "timestamp", "timestamp(6)", None),
+                col("n", "bigint", "bigint", None),
+            ],
+            2,
+            vec![0],
+            true,
+        );
+        assert!(UnitPages::source(&timestamp, &timestamp_layout, 2).is_err());
+        assert!(UnitPages::target(&timestamp, &timestamp_layout, "db", "ev_target", 2).is_err());
+        timestamp_layout.epoch = vec![0];
+        assert!(UnitPages::source(&timestamp, &timestamp_layout, 2).is_ok());
+        assert!(UnitPages::target(&timestamp, &timestamp_layout, "db", "ev_target", 2).is_ok());
     }
 
     /// The plans the cursor cannot stream: no unit to list, or a row set that is not a set of
