@@ -562,8 +562,8 @@ impl Conn {
         }
     }
 
-    /// The lookup paths' read of a materialized table (M-02's fourth arm): `SELECT DISTINCT`
-    /// over the layout's unit columns, filtered by [`MvFilter`], as the values `crate::mv`
+    /// The lookup paths' read of a materialized table (M-02's fourth arm): the layout's unit
+    /// columns, filtered by [`MvFilter`], with `DISTINCT` only where the unit is not unique, as the values `crate::mv`
     /// compares. Each family renders its own SQL, so the MySQL quoting of a plan's own predicate
     /// never reaches a PostgreSQL target. The target hands at most `batch` units to `sink` at a
     /// time and returns the number of driver rows answered; `metrics` counts the statements it

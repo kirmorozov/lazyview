@@ -8,7 +8,7 @@
 #   usage: scripts/throughput-check.sh [options] LOG...
 #
 #     --summary FILE     append the markdown table to FILE (the runner's $GITHUB_STEP_SUMMARY)
-#     --shapes LIST      the shapes the run must report (default: the five of
+#     --shapes LIST      the shapes the run must report (default: the six of
 #                        tests/common/benchwork.rs `shapes()`; --self-test pins the list to that file)
 #     --leg source|pg    which leg this log is: the source leg or the PostgreSQL-target leg
 #     --flavor NAME      the flavor name the log's TABLE lines must carry (the LAZYVIEW_TEST_DSNS key)
@@ -54,9 +54,9 @@
 # Exit codes: 0 the report is trustworthy; 1 it is not (the `::error::` reasons above); 2 usage.
 set -uo pipefail
 
-# The five shapes of the plan's §1, as tests/common/benchwork.rs `shapes()` names them. --self-test
+# The six shapes of the plan's §1, as tests/common/benchwork.rs `shapes()` names them. --self-test
 # fails when the two lists disagree, so this one cannot drift from the suite silently.
-DEFAULT_SHAPES="simple join aggregate cascade setop"
+DEFAULT_SHAPES="simple join fanout aggregate cascade setop"
 SHAPES=$DEFAULT_SHAPES
 # The four names of tests/bench_throughput.rs this script reads, and they are NOT interchangeable: the
 # `bench start` header carries the label `run(Leg::Source, ...)` passes down to scenario()
@@ -550,10 +550,10 @@ self_test() {
       for sh in $SHAPES; do
         [ "$sh" = "$drop" ] && continue
         for rep in $(seq 1 "$rounds"); do
-          echo "MEASURED bench row shape=$sh flavor=$flavor leg=$winlbl rep=$rep seed=1 budget=6000 window_s=6.10 write_s=2.10 events_s=5000 seen_s=20000 rows_s=9000 flushes_s=5.0 rows_per_flush=900.0 cpu_cores=0.80 rss_med_mib=120 rss_peak_mib=133 full_rebuilds=0 bp=0 lag_over_budget=0 cascade_rows=0"
+          echo "MEASURED bench row shape=$sh flavor=$flavor leg=$winlbl rep=$rep seed=1 budget=6000 window_s=6.10 write_s=2.10 catchup_s=4.00 events_s=5000 seen_s=20000 rows_s=9000 flushes_s=5.0 rows_per_flush=900.0 cpu_cores=0.80 rss_med_mib=120 rss_peak_mib=133 full_rebuilds=0 bp=0 lag_over_budget=0 cascade_rows=0"
         done
-        echo "MEASURED TABLE $sh     flavor=$flavor leg=$lbl n=$rounds rebuilds=0 cascades=0 events_s=5000 [4900..5100] rows_s=9000 [8800..9200] seen_s=20000 [19000..21000] flushes_s=5.0 [4..6] rows_per_flush=900.0 [880..920] cpu_cores=0.80 [1..1] rss_med_mib=120 [110..130] rss_peak_mib=133 [130..140]"
-        echo "TABLE $sh     flavor=$flavor leg=$lbl n=$rounds rebuilds=0 cascades=0 events_s=5000 [4900..5100] rows_s=9000 [8800..9200] seen_s=20000 [19000..21000] flushes_s=5.0 [4..6] rows_per_flush=900.0 [880..920] cpu_cores=0.80 [1..1] rss_med_mib=120 [110..130] rss_peak_mib=133 [130..140]"
+        echo "MEASURED TABLE $sh     flavor=$flavor leg=$lbl n=$rounds rebuilds=0 cascades=0 events_s=5000 [4900..5100] rows_s=9000 [8800..9200] seen_s=20000 [19000..21000] flushes_s=5.0 [4..6] rows_per_flush=900.0 [880..920] cpu_cores=0.80 [1..1] rss_med_mib=120 [110..130] rss_peak_mib=133 [130..140] catchup_s=4.00 [4.00..4.00]"
+        echo "TABLE $sh     flavor=$flavor leg=$lbl n=$rounds rebuilds=0 cascades=0 events_s=5000 [4900..5100] rows_s=9000 [8800..9200] seen_s=20000 [19000..21000] flushes_s=5.0 [4..6] rows_per_flush=900.0 [880..920] cpu_cores=0.80 [1..1] rss_med_mib=120 [110..130] rss_peak_mib=133 [130..140] catchup_s=4.00 [4.00..4.00]"
       done
       echo "MEASURED bench json: $dir/bench.json ($(printf '%s\n' $SHAPES | wc -w) shapes x rounds)"
       [ -n "$tail" ] && printf '%s\n' "$tail"
@@ -573,7 +573,7 @@ self_test() {
         for rep in $(seq 1 "$rounds"); do
           [ "$first" = 1 ] || echo ","
           first=0
-          printf '    {"shape": "%s", "flavor": "%s", "leg": "source", "rep": %s, "events_s": 5000, "rows_s": 9000}\n' "$sh" "$flavor" "$rep"
+          printf '    {"shape": "%s", "flavor": "%s", "leg": "source", "rep": %s, "catchup_s": 4.0, "events_s": 5000, "rows_s": 9000}\n' "$sh" "$flavor" "$rep"
         done
       done
       echo "  ]"

@@ -3583,6 +3583,7 @@ jobs:
               target::postgres::live::write_statements_update_and_read_a_live_table \
               target::postgres::live::fence_terminates_the_fenced_backend \
               target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk \
+              target::postgres::live::unit_reads_match_main_and_skip_redundant_dedup \
               target::postgres::pool_red::fifty_writes_run_on_the_backends_the_pool_holds \
               target::postgres::pool_red::two_writes_never_stand_on_the_same_backend \
               target::postgres::pool_live::a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write \
@@ -3597,6 +3598,7 @@ jobs:
                      target::postgres::live::write_statements_update_and_read_a_live_table \
                      target::postgres::live::fence_terminates_the_fenced_backend \
                      target::postgres::live::write_tx_defers_a_23505_and_keeps_the_chunk \
+                     target::postgres::live::unit_reads_match_main_and_skip_redundant_dedup \
                      target::postgres::pool_red::fifty_writes_run_on_the_backends_the_pool_holds \
                      target::postgres::pool_red::two_writes_never_stand_on_the_same_backend \
                      target::postgres::pool_live::a_backend_the_server_closed_while_idle_costs_a_reconnect_not_a_write \
@@ -4044,7 +4046,7 @@ jobs:
       # table (nightly.yml) stays the advisory report it is; this is the run-side proof that the
       # leg runs.
       - name: throughput (postgres target)
-        # five shapes, each one engine: the warm-up window plus the measured windows, written and
+        # six shapes, each one engine: the warm-up window plus the measured windows, written and
         # drained against the PostgreSQL target and compared with the oracle at convergence; a
         # bound above the indexes and XA legs, under the job's own.
         timeout-minutes: 25

@@ -1690,7 +1690,7 @@ fn plan_col(row: &mysql_async::Row, name: &str) -> Option<String> {
 /// `ch(a, b, seq, val)` has `PRIMARY KEY (a, b, seq)` and a cascade FK `FK (a, b) -> p2 (a, b)`;
 /// the child-only view `SELECT a, b, seq, val FROM ch` is therefore nameable with
 /// `name_cols == [a, b]` (the FK is the leading row-key SET). This is the shape lv-super asked to
-/// exercise end to end: the bounded read of the materialized table `SELECT DISTINCT <units> WHERE
+/// exercise end to end: the bounded read of the materialized table `SELECT <units> WHERE
 /// (a, b) IN (…)` that `read_materialized` sends (src/target/mysql.rs; the same `MvFilter::Keys`
 /// read `lineage_lookup` uses), its 2-position key, and — the point — proof that the read
 /// is served by the row-key index on EVERY family, never a full scan. Two probes `EXPLAIN` the read
@@ -1793,13 +1793,12 @@ fn reg_cascade_window_named_branch_two_col() {
         // by the row-key index, never a full scan of the materialized table.
         //
         // It probes the READ THE ENGINE ISSUES, verbatim: `read_materialized` (src/target/mysql.rs)
-        // sends `SELECT DISTINCT {unit cols} FROM {schema}.{table} WHERE {keys}` for `MvFilter::Keys`
-        // (the same read `lineage_lookup` uses), so the probed statement carries that `DISTINCT`: the
-        // plan under test is the plan of the statement the engine runs, not of a similar one. It is
-        // fidelity, not a plan lever — measured on mysql84, this read plans alike with and without
-        // `DISTINCT` at a given size; what decides `range` vs a full-index `index` scan is the size
-        // of the materialized table and how fresh its optimizer statistics are, which is why the
-        // fixture fills it and the probes analyze first (both above).
+        // sends `SELECT {unit cols} FROM {schema}.{table} WHERE {keys}` for `MvFilter::Keys` when the
+        // layout proves the unit unique (the same read `lineage_lookup` uses). The layout here is the
+        // child's primary key, so the statement has no `DISTINCT`; main's form with `DISTINCT` is the
+        // oracle for the same units. What decides `range` vs a full-index `index` scan is the size of
+        // the materialized table and how fresh its optimizer statistics are, which is why the fixture
+        // fills it and the probes analyze first (both above).
         //
         // The plan is read out of the CLASSIC plan table on every flavor: `FORMAT=TRADITIONAL` on the
         // MySQL family, plain `EXPLAIN` on MariaDB. That keyword is not decoration — MySQL 9.7 made
@@ -1821,8 +1820,7 @@ fn reg_cascade_window_named_branch_two_col() {
             ("forward", "(a, b) IN ((1, 1), (2, 1), (3, 1))"),
             ("reverse", "(b, a) IN ((1, 1), (1, 2), (1, 3))"),
         ] {
-            let sql =
-                format!("EXPLAIN {format}SELECT DISTINCT a, b, seq FROM `{id}` WHERE {where_}");
+            let sql = format!("EXPLAIN {format}SELECT a, b, seq FROM `{id}` WHERE {where_}");
             let plan: Vec<mysql_async::Row> = sc.query(sql.as_str()).await?;
             let row = plan
                 .first()
@@ -1848,7 +1846,7 @@ fn reg_cascade_window_named_branch_two_col() {
         // `type` NULL here would be an answer the probes could not see, and that is the failure this
         // pin has already once been fooled by.
         let ctrl_sql =
-            format!("EXPLAIN {format}SELECT DISTINCT a, b, seq FROM `{id}` WHERE val IN (10, 13)");
+            format!("EXPLAIN {format}SELECT a, b, seq FROM `{id}` WHERE val IN (10, 13)");
         let ctrl: Vec<mysql_async::Row> = sc.query(ctrl_sql.as_str()).await?;
         let ctrl_row = ctrl
             .first()

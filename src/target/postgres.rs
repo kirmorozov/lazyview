@@ -512,8 +512,8 @@ fn keyset_after_text(
     (or_join(terms), params)
 }
 
-/// The statement of one chunk of [`TargetUnitsPg`]: the distinct units `schema`.`table` holds,
-/// `limit` of them, ordered by the unit columns and resumed strictly after `after`. The twin of
+/// The statement of one chunk of [`TargetUnitsPg`]: the units `schema`.`table` holds, `limit` of
+/// them, ordered by the unit columns and resumed strictly after `after`. The twin of
 /// [`crate::mv::target_units_sql`] for the family whose client buffers a whole result set.
 ///
 /// The units are grouped and ordered by the **raw** columns and projected as text: a raw grouping
@@ -539,12 +539,18 @@ fn units_chunk_sql(
         Some(a) if !a.is_empty() => keyset_after(&cols, a, &types),
         _ => ("TRUE".to_string(), Vec::new()),
     };
+    // A unit the layout proves unique needs no grouping. A unit with several rows keeps the
+    // raw GROUP BY, which also preserves the index ride and the cursor's ordering.
+    let group = if layout.unit_is_unique() {
+        String::new()
+    } else {
+        format!(" GROUP BY {}", cols.join(", "))
+    };
     let sql = format!(
-        "SELECT {} FROM {}.{} WHERE {filter} GROUP BY {} ORDER BY {} LIMIT {limit}",
+        "SELECT {} FROM {}.{} WHERE {filter}{group} ORDER BY {} LIMIT {limit}",
         proj.join(", "),
         quote_ident(schema),
         quote_ident(table),
-        cols.join(", "),
         order.join(", "),
     );
     (sql, texts.into_iter().map(Param).collect())
@@ -2557,8 +2563,8 @@ impl PgConn {
     }
 
     /// The lookup paths' read of the materialized table (the PostgreSQL arm of
-    /// [`crate::target::Conn::read_materialized`], T6): the DISTINCT unit columns of the rows a
-    /// chunk of keys, or a pinned cascade child's presence column, selects. Every column comes
+    /// [`crate::target::Conn::read_materialized`], T6): the unit columns of the rows a chunk of
+    /// keys, or a pinned cascade child's presence column, selects. Every column comes
     /// back as `col::text` and [`CellRead`] decodes it, as in [`PgConn::read_old`], so the read
     /// needs no `with-*` type feature and the values are the ones `crate::mv` compares.
     ///
@@ -2625,8 +2631,15 @@ impl PgConn {
             } else {
                 format!("({f}) AND {resume}")
             };
+            // A unit the layout proves unique makes DISTINCT redundant; a unit with several rows
+            // keeps it. The ORDER BY remains part of the keyset cursor.
+            let distinct = if layout.unit_is_unique() {
+                ""
+            } else {
+                "DISTINCT "
+            };
             let sql = format!(
-                "SELECT DISTINCT {projection} FROM {}.{} WHERE {where_clause} \
+                "SELECT {distinct}{projection} FROM {}.{} WHERE {where_clause} \
                  ORDER BY {order} LIMIT {per}",
                 quote_ident(schema),
                 quote_ident(table)
@@ -4157,6 +4170,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn units_chunk_sql_skips_grouping_for_a_unique_unit() {
+        for primary in [true, false] {
+            let mut l = layout(
+                vec![
+                    col("id", "bigint", "bigint"),
+                    col("note", "varchar", "varchar(20)"),
+                ],
+                2,
+                vec![0],
+                primary,
+            );
+            l.identity = vec![0];
+            let (sql, params) = units_chunk_sql(&l, "s", "items", None, 64);
+            assert_eq!(
+                sql,
+                "SELECT (\"id\")::text FROM \"s\".\"items\" WHERE TRUE \
+                 ORDER BY (\"id\") NULLS LAST LIMIT 64"
+            );
+            assert!(params.is_empty());
+        }
+    }
+
     /// The resume predicate, in the three shapes the walk takes: a full key (one OR term per
     /// column, the earlier columns equal), a key with a NULL in it (that column's `IS NULL` closes
     /// the prefix and opens no term of its own — nothing sorts after a NULL under `NULLS LAST`),
@@ -5306,6 +5342,48 @@ mod live {
         c.read_materialized(schema, table, layout, filter, batch, metrics, &mut sink)
             .await?;
         Ok(out)
+    }
+
+    async fn sql_unit_keys(db: &Db, sql: &str, layout: &Layout) -> Result<Vec<Key>> {
+        let cells: Vec<CellRead> = layout
+            .unit_pos
+            .iter()
+            .map(|&p| CellRead::of(&layout.cols[p], false))
+            .collect();
+        let mut out = Vec::new();
+        for row in db.rows(sql).await? {
+            out.push(
+                row.into_iter()
+                    .zip(&cells)
+                    .map(|(text, cell)| Datum::from_value(cell.value(text.as_deref())))
+                    .collect(),
+            );
+        }
+        Ok(out)
+    }
+
+    fn same_units(got: &UnitSet, want: &[Key]) -> bool {
+        got.len() == want.len() && want.iter().all(|key| got.contains(key.as_ref()))
+    }
+
+    fn plan_actual_rows(text: &str) -> (u64, u64) {
+        let mut first = None;
+        let mut max = 0;
+        let mut rest = text;
+        while let Some(i) = rest.find("actual time=") {
+            rest = &rest[i + "actual time=".len()..];
+            let Some(j) = rest.find(" rows=") else {
+                break;
+            };
+            rest = &rest[j + " rows=".len()..];
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                first.get_or_insert(n);
+                max = max.max(n);
+            }
+            rest = &rest[digits.len()..];
+        }
+        (first.unwrap_or(0), max)
     }
 
     struct CountedRead {
@@ -6573,6 +6651,319 @@ mod live {
                 un(&by_count, &[1, 2, 3]),
                 "{f}: a counting presence marks `> 0`"
             );
+        }
+    }
+
+    /// The target lookups and the whole-view cursor agree with main's deduplicating statements,
+    /// while a unit the layout proves unique needs no server-side deduplication.
+    #[tokio::test]
+    async fn unit_reads_match_main_and_skip_redundant_dedup() {
+        let Some(servers) =
+            servers("target::postgres::live::unit_reads_match_main_and_skip_redundant_dedup")
+        else {
+            return;
+        };
+        for server in &servers {
+            let db = Db::new(server, "tgt_units").await.unwrap();
+            let s = db.schema.clone();
+            db.exec(&[&format!("SET search_path TO {s}")])
+                .await
+                .unwrap();
+            let c = conn(server).await;
+            let m = Metrics::default();
+            let mut unique = layout_full();
+            unique.cols = vec![
+                mvc_nn("id", "integer", "int"),
+                mvc_nn("link", "integer", "int"),
+            ];
+            unique.n_visible = 2;
+            unique.hidden = vec![];
+            unique.unit_pos = vec![0];
+            unique.primary = true;
+            unique.identity = vec![0];
+            unique.lineage = vec![];
+            unique.partial = vec![];
+
+            let create = create_table_sql(&unique, &s, "wr", None);
+            db.exec(&[
+                create.as_str(),
+                "INSERT INTO wr VALUES (1, 10), (2, 20), (3, 30)",
+            ])
+            .await
+            .unwrap();
+            let names = vec!["id".to_string()];
+            let chunk = UnitChunk::Keys(vec![
+                k([Datum::Int(1)]),
+                k([Datum::Int(2)]),
+                k([Datum::Int(999)]),
+            ]);
+            let got = read_all(
+                &c,
+                &s,
+                "wr",
+                &unique,
+                MvFilter::Keys {
+                    chunk: &chunk,
+                    cols: &names,
+                },
+                2,
+                &m,
+            )
+            .await
+            .unwrap();
+            let want = sql_unit_keys(
+                &db,
+                &format!("SELECT DISTINCT (id)::text FROM {s}.wr WHERE id IN (1, 2, 999)"),
+                &unique,
+            )
+            .await
+            .unwrap();
+            assert!(
+                same_units(&got, &want),
+                "unique lookup: {got:?} vs {want:?}"
+            );
+
+            let mut loose = unique.clone();
+            loose.primary = false;
+            loose.identity.clear();
+            let create = create_table_sql(&loose, &s, "wn", None);
+            db.exec(&[
+                create.as_str(),
+                "INSERT INTO wn VALUES (1, 10), (1, 11), (2, 20), (2, 21), (3, 30)",
+            ])
+            .await
+            .unwrap();
+            let got = read_all(
+                &c,
+                &s,
+                "wn",
+                &loose,
+                MvFilter::Keys {
+                    chunk: &chunk,
+                    cols: &names,
+                },
+                2,
+                &m,
+            )
+            .await
+            .unwrap();
+            let want = sql_unit_keys(
+                &db,
+                &format!("SELECT DISTINCT (id)::text FROM {s}.wn WHERE id IN (1, 2, 999)"),
+                &loose,
+            )
+            .await
+            .unwrap();
+            assert!(
+                same_units(&got, &want),
+                "fan-out lookup: {got:?} vs {want:?}"
+            );
+
+            let mut composite = unique.clone();
+            composite.cols = vec![
+                mvc_nn("a", "integer", "int"),
+                mvc_nn("b", "integer", "int"),
+                mvc_nn("link", "integer", "int"),
+            ];
+            composite.n_visible = 3;
+            composite.unit_pos = vec![0, 1];
+            composite.identity = vec![0, 1];
+            let create = create_table_sql(&composite, &s, "wc", None);
+            db.exec(&[
+                create.as_str(),
+                "INSERT INTO wc VALUES (1, 1, 10), (1, 2, 10), (2, 1, 20), (2, 2, 20), (3, 1, 30)",
+            ])
+            .await
+            .unwrap();
+            let link_names = vec!["link".to_string()];
+            let link_chunk = UnitChunk::Keys(vec![k([Datum::Int(10)]), k([Datum::Int(999)])]);
+            let got = read_all(
+                &c,
+                &s,
+                "wc",
+                &composite,
+                MvFilter::Keys {
+                    chunk: &link_chunk,
+                    cols: &link_names,
+                },
+                2,
+                &m,
+            )
+            .await
+            .unwrap();
+            let want = sql_unit_keys(
+                &db,
+                &format!(
+                    "SELECT DISTINCT (a)::text, (b)::text FROM {s}.wc WHERE link IN (10, 999)"
+                ),
+                &composite,
+            )
+            .await
+            .unwrap();
+            assert!(
+                same_units(&got, &want),
+                "composite lookup: {got:?} vs {want:?}"
+            );
+
+            let mut nullable = unique.clone();
+            nullable.cols[1] = mvc("link", "integer", "int");
+            let create = create_table_sql(&nullable, &s, "wnull", None);
+            db.exec(&[
+                create.as_str(),
+                "INSERT INTO wnull VALUES (1, NULL), (2, NULL), (3, 10)",
+            ])
+            .await
+            .unwrap();
+            let null_chunk = UnitChunk::Keys(vec![k([Datum::Null])]);
+            let got = read_all(
+                &c,
+                &s,
+                "wnull",
+                &nullable,
+                MvFilter::Keys {
+                    chunk: &null_chunk,
+                    cols: &link_names,
+                },
+                2,
+                &m,
+            )
+            .await
+            .unwrap();
+            let want = sql_unit_keys(
+                &db,
+                &format!("SELECT DISTINCT (id)::text FROM {s}.wnull WHERE link IS NULL"),
+                &nullable,
+            )
+            .await
+            .unwrap();
+            assert!(same_units(&got, &want), "NULL lookup: {got:?} vs {want:?}");
+
+            db.exec(&["UPDATE wr SET id = 4 WHERE id = 1"])
+                .await
+                .unwrap();
+            let moved = UnitChunk::Keys(vec![
+                k([Datum::Int(1)]),
+                k([Datum::Int(2)]),
+                k([Datum::Int(4)]),
+                k([Datum::Int(999)]),
+            ]);
+            let got = read_all(
+                &c,
+                &s,
+                "wr",
+                &unique,
+                MvFilter::Keys {
+                    chunk: &moved,
+                    cols: &names,
+                },
+                2,
+                &m,
+            )
+            .await
+            .unwrap();
+            let want = sql_unit_keys(
+                &db,
+                &format!("SELECT DISTINCT (id)::text FROM {s}.wr WHERE id IN (1, 2, 4, 999)"),
+                &unique,
+            )
+            .await
+            .unwrap();
+            assert!(same_units(&got, &want), "moved lookup: {got:?} vs {want:?}");
+
+            let mut cursor = TargetUnitsPg::new(&c, &s, "wr", &unique, 2, &m);
+            let mut actual = UnitSet::default();
+            while let Some(keys) = cursor.next_keys().await.unwrap() {
+                for key in keys {
+                    actual.insert(key);
+                }
+            }
+            let want = sql_unit_keys(
+                &db,
+                &format!("SELECT (id)::text FROM {s}.wr GROUP BY id ORDER BY (id) NULLS LAST"),
+                &unique,
+            )
+            .await
+            .unwrap();
+            assert!(
+                same_units(&actual, &want),
+                "whole-view cursor: {actual:?} vs {want:?}"
+            );
+            drop(cursor);
+
+            let mut loose_cursor = TargetUnitsPg::new(&c, &s, "wn", &loose, 2, &m);
+            let mut loose_actual = UnitSet::default();
+            while let Some(keys) = loose_cursor.next_keys().await.unwrap() {
+                for key in keys {
+                    loose_actual.insert(key);
+                }
+            }
+            let loose_want = sql_unit_keys(
+                &db,
+                &format!("SELECT (id)::text FROM {s}.wn GROUP BY id ORDER BY (id) NULLS LAST"),
+                &loose,
+            )
+            .await
+            .unwrap();
+            assert!(
+                same_units(&loose_actual, &loose_want),
+                "non-unique whole-view cursor: {loose_actual:?} vs {loose_want:?}"
+            );
+            drop(loose_cursor);
+
+            let mut small = None;
+            for n in [3, 30] {
+                let table = format!("cost_{n}");
+                let create = create_table_sql(&unique, &s, &table, None);
+                let values = (1..=n)
+                    .map(|id| format!("({id}, {id})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let insert = format!("INSERT INTO {s}.{table} VALUES {values}");
+                db.exec(&[create.as_str(), insert.as_str()]).await.unwrap();
+                let rewritten = format!("SELECT id FROM {s}.{table} WHERE id = 1");
+                let main = format!("SELECT DISTINCT id FROM {s}.{table} WHERE id = 1");
+                let new_plan = db
+                    .rows(&format!("EXPLAIN (ANALYZE, FORMAT TEXT) {rewritten}"))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let old_plan = db
+                    .rows(&format!("EXPLAIN (ANALYZE, FORMAT TEXT) {main}"))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (new_sent, new_examined) = plan_actual_rows(&new_plan);
+                let (old_sent, old_examined) = plan_actual_rows(&old_plan);
+                println!(
+                    "PG-COST n={n} rewritten sent={new_sent} examined={new_examined} main sent={old_sent} examined={old_examined}\n{new_plan}\n{old_plan}"
+                );
+                assert_eq!(new_sent, 1, "{n}: {new_plan}");
+                assert_eq!(old_sent, new_sent, "{n}: {old_plan}");
+                assert!(new_examined > 0, "{n}: {new_plan}");
+                assert!(
+                    new_examined <= old_examined,
+                    "{n}: rewritten examined more: {new_examined} vs {old_examined}"
+                );
+                assert!(
+                    !new_plan.contains("Sort") && !new_plan.contains("Hash Aggregate"),
+                    "{n}: deduplication remained in the plan: {new_plan}"
+                );
+                if let Some((_, previous)) = small {
+                    assert_eq!(new_examined, previous, "{n}: rows examined grew");
+                } else {
+                    small = Some((new_sent, new_examined));
+                }
+            }
+            drop(c);
+            db.cleanup().await;
         }
     }
 
