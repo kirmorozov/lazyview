@@ -375,6 +375,10 @@ impl WholeReason {
 /// keep the guard. After #588's chunked whole-read task there is no target-family conjunct: a
 /// PostgreSQL target walks its units by keyset pagination
 /// ([`crate::target::postgres::TargetUnitsPg`]) like any other target.
+/// Cost (guard R3): once per route decision/refresh round and lag classification, with O(1) mode,
+/// unit-metadata and layout-length checks; `named_windows()` and `select()` do not walk a
+/// collection, allocate, or issue SQL. The named-window HAVING whole-read fallback is
+/// pre-existing on main, unchanged; inline HAVING uses the bounded unit sweep.
 pub(crate) fn whole_read_reason(plan: &ViewPlan, layout: &Layout) -> Option<WholeReason> {
     if plan.branches.is_some() || plan.branch.is_some() {
         return Some(WholeReason::NotIncremental);
@@ -386,7 +390,8 @@ pub(crate) fn whole_read_reason(plan: &ViewPlan, layout: &Layout) -> Option<Whol
         return Some(WholeReason::NoUnits);
     }
     if plan.named_windows()
-        && (!matches!(plan.mode, Mode::Grouped) || plan.select().having.is_some())
+        && (!matches!(plan.mode, Mode::Grouped)
+            || (plan.select().having.is_some() && !plan.select().named_window.is_empty()))
     {
         return Some(WholeReason::Window);
     }
@@ -450,6 +455,11 @@ pub(crate) fn pool_permits(read_max: usize, mut target_maxes: impl Iterator<Item
 /// held more rows than one chunk of that. `rows` is what the read really held — the rows of the
 /// unsupervised arm's read, and the biggest op of the run on the supervised one, which for a run that
 /// read the view whole IS the whole view (`Outcome::max_chunk_rows`).
+/// Cost (guard R3): once per non-swept whole-read completion, never per chunk or binlog event.
+/// Before `said` is set, `global_window()` and `rows > chunk` are O(1) scalar predicates; after
+/// it is set, the `said` early exit is O(1). No collection walk, collection allocation, or SQL;
+/// the warning formatter can allocate its log record only on the emitting call, at most once per
+/// view. The existing whole-read fallback for other shapes is pre-existing on main, unchanged.
 pub(crate) fn note_whole_read_size(plan: &ViewPlan, rows: usize, chunk: usize, said: &mut bool) {
     if *said || !(matches!(plan.mode, Mode::Global) && plan.global_window() && rows > chunk) {
         return;

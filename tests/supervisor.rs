@@ -5008,9 +5008,9 @@ async fn global_window_route(
 }
 
 /// The inline-OVER route with and without HAVING. With HAVING, both windows share `gid`, so the
-/// analyzer makes that the unit; main incorrectly sweeps it and its units statement keeps
-/// `HAVING l.pos` while projecting only `gid`, which never converges. Without HAVING, the windows
-/// have disjoint partitions, so the whole read is the intended route on every revision.
+/// analyzer makes that the unit; the derived units cursor keeps the HAVING read bounded. Without
+/// HAVING, the windows have disjoint partitions, so the whole read is the intended route on every
+/// revision (a pre-existing Global-plan route).
 async fn inline_window_route(ctx: &Arc<Ctx>, db_tag: &str, view: &str, having: bool) -> Result<()> {
     let db = ctx.new_db(db_tag).await?;
     let groups: i64 = 12;
@@ -5074,26 +5074,38 @@ async fn inline_window_route(ctx: &Arc<Ctx>, db_tag: &str, view: &str, having: b
         &mut eng,
         &db,
         &specs,
-        "after the inline-window whole read",
+        "after the inline-window refresh",
     )
     .await?;
     let s = eng.stats_of(&db, view)?;
-    ensure!(
-        s.whole_view_sweeps == 0
-            && s.sweep_chunks == 0
-            && s.sweep_max_chunk_rows == 0
-            && s.whole_view_reads >= 1
-            && s.whole_view_refreshes == 0,
-        "the inline-window shape must use the whole read with an exact oracle: {s:?}"
-    );
+    if having {
+        ensure!(
+            s.whole_view_sweeps >= 1
+                && s.sweep_chunks >= 1
+                && s.sweep_max_chunk_rows >= 1
+                && s.sweep_max_chunk_rows <= 4
+                && s.whole_view_reads == 1
+                && s.whole_view_refreshes == 0,
+            "the inline HAVING window must use bounded chunks with an exact oracle: {s:?}"
+        );
+    } else {
+        ensure!(
+            s.whole_view_sweeps == 0
+                && s.sweep_chunks == 0
+                && s.sweep_max_chunk_rows == 0
+                && s.whole_view_reads >= 1
+                && s.whole_view_refreshes == 0,
+            "the disjoint inline-window shape must use the pre-existing whole read with an exact oracle: {s:?}"
+        );
+    }
     eng.check_alive()?;
     eng.stop().await
 }
 
 #[test]
-fn sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle() {
+fn sup_inline_window_with_having_uses_bounded_chunks_and_preserves_the_oracle() {
     scenario(
-        "sup_inline_window_with_having_uses_the_whole_read_and_preserves_the_oracle",
+        "sup_inline_window_with_having_uses_bounded_chunks_and_preserves_the_oracle",
         |ctx| async move {
             inline_window_route(&ctx, "sup_inline_win_having", "s_inline_win_having", true).await
         },

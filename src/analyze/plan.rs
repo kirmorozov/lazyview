@@ -479,14 +479,22 @@ impl ViewPlan {
 
     /// Whether the view has a window function or a named `WINDOW` clause. The legacy name is kept
     /// for the existing read-site callers; inline `OVER` is included through [`Self::windowed`].
+    /// Cost (guard R3): every call is O(1): `select()` is one enum match, `named_window.is_empty()`
+    /// and the stored `windowed` flag are O(1). `whole_read_reason` calls it per route decision or
+    /// refresh round, and `streamable` at layout/cursor setup (including vanished chunk setup);
+    /// no collection walk, allocation, or SQL. Planning stores the flag once, not an AST rescan.
     pub fn named_windows(&self) -> bool {
         !matches!(self.mode, Mode::Full(_))
             && (self.windowed || !self.select().named_window.is_empty())
     }
 
-    /// Whether this is the global-window shape A2 routes to its bounded shadow refresh: an actual
-    /// window function, a `Mode::Global` plan, and not a top-N. A named `WINDOW` clause alone is
-    /// not a window function and therefore is not this shape.
+    /// Whether this is the global-window shape that needs the whole-read warning: an actual window
+    /// function, a `Mode::Global` plan, and not a top-N. A named `WINDOW` clause alone is not a
+    /// window function and therefore is not this shape. The bounded shadow refresh remains a
+    /// follow-up; inline HAVING with a shared partition instead uses the bounded unit sweep.
+    /// Cost (guard R3): called only by `note_whole_read_size`, once per non-swept whole-read size
+    /// check until `said` is set; the mode flag, `top_n()`'s mode/order-by checks and `windowed`
+    /// are O(1), with no collection walk, allocation, or SQL.
     pub fn global_window(&self) -> bool {
         self.windowed && matches!(self.mode, Mode::Global) && !self.top_n()
     }

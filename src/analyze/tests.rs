@@ -2707,6 +2707,11 @@ fn global_window_metadata_distinguishes_window_shapes() {
             true,
             true,
         ),
+        (
+            "CREATE VIEW v AS SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM items",
+            true,
+            true,
+        ),
         ("CREATE VIEW v AS SELECT COUNT(*) FROM orders", false, false),
         ("CREATE VIEW v AS SELECT id FROM orders ORDER BY id LIMIT 2", false, false),
         (
@@ -2720,7 +2725,8 @@ fn global_window_metadata_distinguishes_window_shapes() {
             false,
         ),
     ] {
-        let cat = catalog();
+        let mut cat = catalog();
+        cat.extend(crate::catalog::test_catalog::linked_catalog());
         let d = parse_definition(sql).unwrap();
         let block = plan_block(&d, "db", &cat).unwrap();
         let analyzed = crate::analyzer::plan(&d, "db", &cat).unwrap();

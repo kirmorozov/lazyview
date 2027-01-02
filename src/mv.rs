@@ -2817,11 +2817,10 @@ pub(crate) fn streamable(plan: &ViewPlan, layout: &Layout) -> Result<()> {
         }
         // The unit IS the partition the windows share, so a chunk filter selects whole partitions
         // and each chunk read computes the window over exactly the rows the whole view computes it
-        // over. A `HAVING` is the one thing that breaks that: it can drop rows INSIDE a partition
-        // (the incremental unit path has the same dependence today, the cursors must not add a
-        // worse one — and a units statement projects the unit expressions only, so a HAVING
-        // written against a window alias would name a column the server never heard of).
-        if plan.clauses().having_sql.is_some() {
+        // over. Inline HAVING uses `follow::window_units`: a derived full-view read streams only
+        // distinct unit keys. A named-window HAVING keeps the legacy whole-read fallback, which
+        // is pre-existing on main and unchanged here.
+        if plan.select().having.is_some() && !plan.select().named_window.is_empty() {
             bail!(
                 "view `{}`: its HAVING filters rows of a window partition",
                 plan.name
@@ -7401,21 +7400,20 @@ mod tests {
             "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev HAVING rn > 2",
         );
         assert!(inline_with.named_windows());
-        let refused_inline = streamable(&inline_with, &lay(&inline_with));
+        let accepted_inline = streamable(&inline_with, &lay(&inline_with));
         assert!(
-            refused_inline.is_err(),
-            "an inline OVER with HAVING must not be swept: {:?}",
-            refused_inline
-        );
-        assert!(
-            refused_inline.unwrap_err().to_string().contains("HAVING"),
-            "the inline window must be refused by the HAVING guard"
+            accepted_inline.is_ok(),
+            "an inline OVER with HAVING must use the derived bounded units cursor: {accepted_inline:?}"
         );
         assert_eq!(
             crate::engine::sweep::whole_read_reason(&inline_with, &lay(&inline_with)),
-            Some(crate::engine::sweep::WholeReason::Window),
-            "the engine's whole-read reason must see the inline HAVING window"
+            None,
+            "the inline HAVING window must stay on the bounded unit sweep"
         );
+        let mut finished = lay(&inline_with);
+        finished.finish(&inline_with).unwrap();
+        let (sql, _) = units_sql(&inline_with, &finished).unwrap();
+        assert!(sql.contains("HAVING") && sql.contains("_lv_u0"), "{sql}");
         let pg_without = ev_plan_pg(
             "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev",
         );
@@ -7428,20 +7426,15 @@ mod tests {
             "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn FROM ev HAVING rn > 2",
         );
         assert!(pg_with.named_windows());
-        let refused_pg = streamable(&pg_with, &lay(&pg_with));
+        let accepted_pg = streamable(&pg_with, &lay(&pg_with));
         assert!(
-            refused_pg.is_err(),
-            "a PostgreSQL inline OVER with HAVING must not be swept: {:?}",
-            refused_pg
-        );
-        assert!(
-            refused_pg.unwrap_err().to_string().contains("HAVING"),
-            "the PostgreSQL inline window must be refused by the HAVING guard"
+            accepted_pg.is_ok(),
+            "a PostgreSQL inline OVER with HAVING must use the derived bounded units cursor: {accepted_pg:?}"
         );
         assert_eq!(
             crate::engine::sweep::whole_read_reason(&pg_with, &lay(&pg_with)),
-            Some(crate::engine::sweep::WholeReason::Window),
-            "the PostgreSQL whole-read reason must see the inline HAVING window"
+            None,
+            "the PostgreSQL inline HAVING window must stay on the bounded unit sweep"
         );
         let disjoint = ev_plan(
             "CREATE VIEW v AS SELECT g, id, ROW_NUMBER() OVER (PARTITION BY g ORDER BY id) AS rn, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn_id FROM ev",
