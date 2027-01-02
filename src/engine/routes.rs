@@ -1,5 +1,5 @@
 //! routes: which table a change is a route on, what its guard omits, and the caches that follow them.
-use crate::accumulate::RebuildReason;
+use crate::accumulate::{RebuildReason, RebuildTable};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::catalog::TableRef;
@@ -268,7 +268,7 @@ impl Engine {
         // Short-image guards (review C-02) built with the routes: `units` of a table's
         // accumulator is pushed exactly where its `routes` entry is, keeping them aligned.
         let mut needs: HashMap<TableRef, NeedAcc> = HashMap::new();
-        let mut core_reads: HashMap<TableRef, Vec<(usize, bool)>> = HashMap::new();
+        let mut core_reads: HashMap<TableRef, Vec<(usize, bool, u16)>> = HashMap::new();
         let mut stolen_cache: Vec<usize> = Vec::new();
         for (si, s) in self.slots.iter().enumerate() {
             let versions = [
@@ -403,7 +403,10 @@ impl Engine {
                     // image refreshes its view as a whole; its reads still widen the need mask.
                     for (ai, a) in plan.aliases.iter().enumerate() {
                         let t = (a.table.schema.clone(), a.table.name.clone());
-                        core_reads.entry(t.clone()).or_default().push((si, next));
+                        core_reads
+                            .entry(t.clone())
+                            .or_default()
+                            .push((si, next, ai as u16));
                         let nd = needs.entry(t).or_default();
                         nd.read_alias(plan, ai);
                         nd.omits(&a.table.columns, self.image_layouts, self.refused_layout);
@@ -524,7 +527,12 @@ impl Engine {
             if let Some(l) = self.slots[si].live.as_mut().filter(|l| !l.frozen) {
                 if let Some(branches) = &l.plan.branches {
                     for (b, bp) in branches.plans.iter().enumerate() {
-                        l.dirty.branch_mut(b, bp.aliases.len()).all = true;
+                        l.dirty
+                            .branch_mut(b, bp.aliases.len())
+                            .mark_all_with_reason(
+                                RebuildReason::BlindCascadeRoute,
+                                RebuildTable::Unknown,
+                            );
                     }
                 } else {
                     l.dirty.mark_rebuild(RebuildReason::BlindCascadeRoute);

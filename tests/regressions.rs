@@ -28,6 +28,8 @@ mod short_image;
 mod state;
 #[path = "regressions/stmt_memory.rs"]
 mod stmt_memory;
+#[path = "regressions/whole_refresh.rs"]
+mod whole_refresh;
 
 use std::time::Duration;
 

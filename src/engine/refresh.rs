@@ -1,5 +1,7 @@
 //! refreshes: one view's rows read from the source and written into the live table, whole or in part.
-use crate::accumulate::{KeySet, RebuildReason, RebuildReasons, UnitChunk, UnitSet, ViewDirty};
+use crate::accumulate::{
+    KeySet, RebuildReason, RebuildReasons, RebuildTable, UnitChunk, UnitSet, ViewDirty,
+};
 use crate::analyze::{Mode, ViewPlan};
 use crate::binlog::Position;
 use crate::engine::connect::{connect_retry_delay, note_target_write_err};
@@ -1471,6 +1473,61 @@ impl Engine {
         }
     }
 
+    fn rebuild_table_name(plan: &ViewPlan, table: RebuildTable) -> String {
+        match table {
+            RebuildTable::Alias(i) => plan
+                .aliases
+                .get(i as usize)
+                .map(|a| format!("{}.{} (alias {})", a.table.schema, a.table.name, a.name))
+                .unwrap_or_else(|| "unknown table".to_string()),
+            RebuildTable::CascadeParent(i) => plan
+                .cascades
+                .get(i as usize)
+                .map(|c| {
+                    format!(
+                        "{}.{} (cascade parent {})",
+                        c.parent.schema, c.parent.name, i
+                    )
+                })
+                .unwrap_or_else(|| "unknown table".to_string()),
+            RebuildTable::CascadeChild(i) => plan
+                .cascades
+                .get(i as usize)
+                .map(|c| format!("{}.{} (cascade child {})", c.child.0, c.child.1, i))
+                .unwrap_or_else(|| "unknown table".to_string()),
+            RebuildTable::Unknown => "unknown table".to_string(),
+        }
+    }
+
+    fn whole_refresh_reason(plan: &ViewPlan, dirty: &ViewDirty, global: bool) -> String {
+        let base = if global {
+            "a global aggregate view recomputes its one row"
+        } else if matches!(plan.mode, Mode::Full(_)) {
+            "a full-mode view re-reads its source"
+        } else if dirty.tally.xa_unknown_commits > 0 {
+            "an XA COMMIT prepared before this run: the reader never saw its rows"
+        } else if dirty.tally.cascade_gaps > 0 {
+            "a cascade gap window: the children a parent change took are not in the cache"
+        } else {
+            "changes no trace could follow (a whole-view route or a short row image)"
+        };
+        if dirty.all {
+            if let Some((reason, table)) = dirty.all_cause {
+                let trigger = format!(
+                    "{} on {}",
+                    reason.as_str(),
+                    Self::rebuild_table_name(plan, table)
+                );
+                if base == "changes no trace could follow (a whole-view route or a short row image)"
+                {
+                    return format!("changes no trace could follow: {trigger}");
+                }
+                return format!("{base}; first trigger: {trigger}");
+            }
+        }
+        base.to_string()
+    }
+
     /// One INFO line per whole-view refresh (C2, #345 #319): the view, why the whole view is
     /// being re-read, the position the read is taken at, and whether an XA transaction is
     /// unresolved at that moment. A source `SELECT` cannot see the rows a prepared XA transaction
@@ -1490,17 +1547,7 @@ impl Engine {
         dirty: &ViewDirty,
         global: bool,
     ) {
-        let reason = if global {
-            "a global aggregate view recomputes its one row"
-        } else if matches!(plan.mode, Mode::Full(_)) {
-            "a full-mode view re-reads its source"
-        } else if dirty.tally.xa_unknown_commits > 0 {
-            "an XA COMMIT prepared before this run: the reader never saw its rows"
-        } else if dirty.tally.cascade_gaps > 0 {
-            "a cascade gap window: the children a parent change took are not in the cache"
-        } else {
-            "changes no trace could follow (a whole-view route or a short row image)"
-        };
+        let reason = Self::whole_refresh_reason(plan, dirty, global);
         // The oldest unresolved XA transaction of the run: its start is the position a lost row's
         // binlog position has to be compared against. `unpinned` ones are listed too — an XA that
         // stopped holding the saved position is exactly the one that can strand a row.
@@ -1518,12 +1565,12 @@ impl Engine {
         let read_at = self.boundary.to_position();
         match oldest {
             Some(c) => info!(
-                view = %plan.name, table, reason, read_at = %read_at,
+                view = %plan.name, table, reason = %reason, read_at = %read_at,
                 xa_open = true, xa_start = %c,
                 "whole-view refresh: reading the source again",
             ),
             None => info!(
-                view = %plan.name, table, reason, read_at = %read_at, xa_open = false,
+                view = %plan.name, table, reason = %reason, read_at = %read_at, xa_open = false,
                 "whole-view refresh: reading the source again",
             ),
         }
@@ -1569,6 +1616,7 @@ impl Engine {
         // A swept round can clear `all` before its unit writes. Remember the ask so an early
         // leadership hold puts it back with the rest of the batch.
         let was_all = dirty.all;
+        let was_all_cause = dirty.all_cause;
         // The feed (accumulate) decided a gap window's vanished children could not be named and
         // reported the whole-view fallback on the buffer. It is not consumed here: the two
         // consumers that fold the view's facts — [`Self::live_end`] (which also charges the
@@ -1654,14 +1702,14 @@ impl Engine {
                     Ok(a) => work.rows.applied(&a),
                     Err(e) => {
                         if hold_is_error && is_leader_hold(&e) {
-                            dirty.all |= was_all;
+                            dirty.restore_all(was_all, was_all_cause);
                             return Err(e);
                         }
                         failed.push((t.clone(), e));
                     }
                 }
             }
-            dirty.all = false;
+            dirty.clear_all();
             // The global aggregate's whole read: one answered whole-view ask (see
             // [`crate::stats::Flush::whole_reads`]).
             self.slots[i].stats.whole_read();
@@ -1760,7 +1808,7 @@ impl Engine {
                     // reason as on the running round, and the unit path below refreshes it in this
                     // round: the sweep's chunks read the source at *their* time, so what the buffer
                     // holds is later work, not work the sweep covered.
-                    dirty.all = false;
+                    dirty.clear_all();
                     swept = true;
                     // The sweep is this view's one whole-view refresh (R-02): counted here, once
                     // at its completion, never per chunk (the chunk tally is `sweep_chunks`).
@@ -1798,7 +1846,7 @@ impl Engine {
                         Ok(a) => work.rows.applied(&a),
                         Err(e) => {
                             if hold_is_error && is_leader_hold(&e) {
-                                dirty.all |= was_all;
+                                dirty.restore_all(was_all, was_all_cause);
                                 return Err(e);
                             }
                             failed.push((t.clone(), e));
@@ -1919,7 +1967,7 @@ impl Engine {
                     Ok(a) => work.rows.applied(&a),
                     Err(e) => {
                         if hold_is_error && is_leader_hold(&e) {
-                            dirty.all |= was_all;
+                            dirty.restore_all(was_all, was_all_cause);
                             return Err(e);
                         }
                         failed.push((t.clone(), e));
@@ -2514,7 +2562,7 @@ pub(super) fn finish_refresh(
     work.rows = out.rows;
     work.lock_conflicts += out.lock_conflicts;
     if p.global {
-        dirty.all = false;
+        dirty.clear_all();
         return Ok(Refreshed {
             units: UnitSet::default(),
             partial: Vec::new(),
@@ -2592,6 +2640,40 @@ fn take_looked_up(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_refresh_reason_names_the_first_trigger() {
+        let p = crate::engine::slots::tests::plan(
+            "CREATE VIEW v_refresh_log AS SELECT i.id, k.name FROM items i JOIN kinds k ON k.id = i.kind_id",
+        );
+        let ai = p.aliases.iter().position(|a| a.name == "k").unwrap();
+        let mut dirty = ViewDirty::for_plan(&p);
+        dirty.mark_all_with_reason(RebuildReason::ShortImage, RebuildTable::Alias(ai as u16));
+        dirty.mark_all_with_reason(
+            RebuildReason::BlindCascadeRoute,
+            RebuildTable::CascadeParent(0),
+        );
+        let reason = Engine::whole_refresh_reason(&p, &dirty, false);
+        assert!(reason.contains("short-row-image"), "{reason}");
+        assert!(reason.contains("kinds"), "{reason}");
+        assert!(reason.contains("alias k"), "{reason}");
+        assert!(!reason.contains("blind-cascade-route"), "{reason}");
+        let global = Engine::whole_refresh_reason(&p, &dirty, true);
+        assert!(
+            global.contains("first trigger: short-row-image"),
+            "{global}"
+        );
+        assert!(global.contains("kinds"), "{global}");
+        assert!(global.contains("alias k"), "{global}");
+
+        dirty.clear_all();
+        dirty.mark_all_with_reason(
+            RebuildReason::BlindCascadeRoute,
+            RebuildTable::CascadeParent(0),
+        );
+        let reason = Engine::whole_refresh_reason(&p, &dirty, false);
+        assert!(reason.contains("blind-cascade-route"), "{reason}");
+    }
 
     /// A halt removes the deferred request as well as the queue entry that could run it later.
     #[test]
