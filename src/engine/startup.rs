@@ -1014,6 +1014,7 @@ impl Engine {
             pg_ack_hold: Default::default(),
             pg_ack_recheck: None,
             pg_reopen: false,
+            pg_fence: None,
             pg_first_build: None,
             pg_delivered: false,
             replay_until: None,
@@ -2050,7 +2051,10 @@ impl Engine {
             .collect();
         for (name, t) in orphans {
             info!(view = %name, target = %t, "definition no longer exists; removing its table");
-            self.drop_owned(&name, &t).await;
+            let def_id = states
+                .get(&(name.clone(), t.clone()))
+                .map(|r| r.definition_id);
+            self.drop_owned(&name, &t, def_id).await;
         }
         // State rows without a table of definitions deleted or disabled while lazyview was
         // stopped (views in error, waiting or never built): nothing else removes them.
@@ -2099,11 +2103,21 @@ impl Engine {
                 let schema = self.schema.clone();
                 let dropped = self
                     .on_target(SOURCE_TARGET, async |c, _| {
-                        c.drop_table(&schema, &table, &Metrics::default()).await
+                        let marker = c
+                            .table_marker(&schema, &table)
+                            .await?
+                            .filter(|m| m.starts_with(crate::target::MARKER_PREFIX))
+                            .ok_or_else(|| crate::target::foreign_table_error(&schema, &table))?;
+                        c.drop_table(&schema, &table, &marker, &Metrics::default())
+                            .await
                     })
                     .await;
                 if let Err(e) = dropped {
-                    warn!("dropping {table}: {e:#}");
+                    if crate::target::is_foreign_table(&e) {
+                        error!("{e:#}");
+                    } else {
+                        warn!("dropping {table}: {e:#}");
+                    }
                 }
             }
         }
@@ -2309,6 +2323,7 @@ impl Engine {
             "a full-mode view is built at a start, never resumed"
         );
         let s = &self.slots[idx];
+        let def_id = s.def_id;
         let (name, targets, hash) = (plan.name.clone(), s.targets.clone(), s.hash.clone());
         // #471: the hashes this view's own statement may have been saved under (a one-statement
         // definition is saved whole, its `;` included; one with declarations, by the statement
@@ -2355,6 +2370,7 @@ impl Engine {
         for t in candidates {
             let ts = self.targets[&t].schema.clone();
             let kind = self.targets[&t].kind;
+            let marker = target::marker(&name, def_id);
             // #278 (E7 (c) PG): the physical names this view's declarations take on this target.
             let naming = self.decl_naming(&t, &name);
             // The names lazyview built here from a declaration (kind 2), computed before the
@@ -2378,19 +2394,28 @@ impl Engine {
                                 // k + k log 2U)) per UNIQUE declaration, summed over the view's
                                 // declarations (D, n, S, k, U as defined there). Runs: start/resume
                                 // of a view (`try_resume`), once per target.
-                                Ok(true) => Ok(target::decls::shape_matches(
-                                    conn,
-                                    &srv,
-                                    &ts,
-                                    &name,
-                                    &name,
-                                    &layout,
-                                    &slot_decls,
-                                    &naming,
-                                    &built,
-                                )
-                                .await
-                                .unwrap_or(false)),
+                                Ok(true) => {
+                                    let fits = target::decls::shape_matches(
+                                        conn,
+                                        &srv,
+                                        &ts,
+                                        &name,
+                                        &name,
+                                        &layout,
+                                        &slot_decls,
+                                        &naming,
+                                        &built,
+                                    )
+                                    .await
+                                    .unwrap_or(false);
+                                    if !fits {
+                                        return Ok(false);
+                                    }
+                                    crate::engine::build::own_table_for_build(
+                                        conn, kind, &ts, &name, &marker, &layout, true,
+                                    )
+                                    .await
+                                }
                                 Ok(false) => Ok(false),
                                 Err(e) if target::is_key_refused(&e) => Err(e),
                                 // Other catalog failures retain the old resume behaviour: this

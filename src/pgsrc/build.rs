@@ -39,17 +39,17 @@
 //!   event (the stream itself is [`super::stream`], and this
 //!   module adds nothing to what it does per message).
 //! - **Every cell is read with `try_get`** (lv-super's rule for the PostgreSQL source): the read
-//!   asks for `Option<&str>` of each column — the exact type the read's `::text` casts produce
-//!   and the exact nullability a cast keeps — and a mismatch is an `Err` naming the column, not
-//!   the panic `Row::get` takes down the run with.
+//!   asks for `Option<&str>` of each column — the exact type the read's text items produce and
+//!   the exact nullability they keep — and a mismatch is an `Err` naming the column, not the
+//!   panic `Row::get` takes down the run with.
 //!
-//! The value codec is the target's own: each text cell becomes the row value through
-//! [`crate::target::postgres::CellRead`] — no second decoder beside the one the PostgreSQL
-//! target's diff read already proves live. The session runs the four text-form GUCs that make
-//! those texts the forms `CellRead` is written for ([`READ_GUCS`], the first four of
+//! The value codec is the source's one ([`super::read`], E3b): every item is the column's output
+//! text, the text the stream prints for the same value, and each cell becomes the row value through
+//! [`crate::datum::Datum::from_pg_text`] — the stream's own decoder, so a built row and the same row
+//! read again by a refresh, or keyed from the stream, are the same values. The session runs the
+//! four text-form GUCs those texts are read under ([`READ_GUCS`], the first four of
 //! `crate::target::postgres::session_setup`, pinned equal by a test below so the two cannot
-//! drift), and a PostgreSQL layout carries no epoch columns (D1), so the read casts every
-//! projection item to `text` instead.
+//! drift), and a PostgreSQL layout carries no epoch columns (D1).
 //!
 //! The statement here is deliberately *not* [`super::transport`]'s `create_slot_sql`: that one
 //! is the streaming path's `SNAPSHOT 'nothing'` — a slot whose snapshot nobody would ever read
@@ -69,9 +69,9 @@ use futures_util::TryStreamExt;
 use mysql_async::Value;
 
 use crate::analyze::ViewPlan;
+use crate::catalog::Column;
 use crate::dialect::Family;
 use crate::mv::Layout;
-use crate::target::postgres::CellRead;
 
 use super::slot::parse_cursor;
 use super::transport::{check_slot_name, Options};
@@ -133,8 +133,8 @@ fn export_create_sql(slot: &str) -> String {
 
 /// The four text-form GUCs the session runs before its snapshot transaction: the first four of
 /// [`crate::target::postgres::session_setup`], which is the crate's one statement of what the
-/// forms [`CellRead`] decodes are (`TimeZone='UTC'`, `DateStyle='ISO'`, `bytea_output='hex'`,
-/// `extra_float_digits=1`). The fifth — the swap's `lock_timeout` — belongs to a target session
+/// forms the source's decoder (`crate::datum::Datum::from_pg_text`) reads are (`TimeZone='UTC'`,
+/// `DateStyle='ISO'`, `bytea_output='hex'`, `extra_float_digits=1`). The fifth — the swap's `lock_timeout` — belongs to a target session
 /// doing DDL and has no meaning for a read. The test below pins the four equal to the target's,
 /// so the read cannot quietly decode forms the session never asked for.
 pub(crate) const READ_GUCS: [&str; 4] = [
@@ -410,10 +410,11 @@ pub fn resume_from(exported: &ExportedSnapshot, saved: Option<u64>) -> Result<u6
 /// The statement a build read declares its cursor for (E3a): the plan's own whole-rows statement —
 /// printed in the plan's family when the layout was finished ([`Layout::source_sql`], B2's tree,
 /// every hidden column included) — as a derived table whose columns are renamed by position and each
-/// cast to `text` under this layout's own name:
+/// read as its output text under this layout's own name ([`super::read::text_read`]):
 ///
 /// ```text
-/// SELECT _lv_read.c1::text AS "<name 1>", … FROM (<rows statement>) AS _lv_read(c1, …)
+/// SELECT CASE WHEN _lv_read.c1 IS NULL THEN NULL ELSE pg_catalog.format('%s', _lv_read.c1) END
+///        AS "<name 1>", … FROM (<rows statement>) AS _lv_read(c1, …)
 /// ```
 ///
 /// Composition around a finished statement, never a rewrite of it: nothing inside the rows
@@ -438,27 +439,20 @@ pub fn build_read_sql(layout: &Layout, plan: &ViewPlan) -> Result<String> {
         "view `{}`: a UNION ALL read on a PostgreSQL source is not supported",
         plan.name
     );
-    Ok(text_read(&layout.source_sql(None), &layout.column_labels()))
+    Ok(super::read::text_read(
+        &layout.source_sql(None),
+        &layout.column_labels(),
+    ))
 }
 
-/// [`build_read_sql`]'s composition, pure: `rows` as the derived table `_lv_read`, its columns
-/// renamed `c1..cn` by position, each cast to `text` and named `labels[i]`.
-fn text_read(rows: &str, labels: &[String]) -> String {
-    let mut items = String::new();
-    let mut cols = String::new();
-    for (i, label) in labels.iter().enumerate() {
-        if i > 0 {
-            items.push_str(", ");
-            cols.push_str(", ");
-        }
-        let c = format!("c{}", i + 1);
-        items.push_str(&format!(
-            "_lv_read.{c}::text AS {}",
-            crate::target::postgres::quote_ident(label)
-        ));
-        cols.push_str(&c);
-    }
-    format!("SELECT {items} FROM ({rows}) AS _lv_read({cols})")
+/// The decoder of each layout column ([`super::read::decoder`] of the column's catalog pair): built
+/// once per read, never per row.
+fn layout_decoders(layout: &Layout) -> Vec<Column> {
+    layout
+        .cols
+        .iter()
+        .map(|c| super::read::decoder_of(&c.name, &c.data_type, &c.column_type, c.nullable))
+        .collect()
 }
 
 /// The cursor the build read declares into its snapshot transaction. One per read; the plan's
@@ -521,8 +515,9 @@ impl ChunkRows {
 }
 
 /// The build's read itself: the snapshot transaction, the rendered plan as its server-side
-/// cursor, and rows in chunks — each cell arriving as the `text` the read cast it to, read
-/// with `try_get` and turned into a row value by the target's own [`CellRead`].
+/// cursor, and rows in chunks — each cell arriving as its column's output text, read with
+/// `try_get` and turned into a row value by the stream's own decoder
+/// ([`super::read::decode_row`]).
 ///
 /// The read lives on the session it opened its transaction on, and the transaction is the
 /// snapshot: whoever starts a [`BuildRead`] on a client owns that client until [`BuildRead::finish`]
@@ -532,7 +527,9 @@ impl ChunkRows {
 /// snapshot still needs, and [`BuildRead::finish`] is how a build gives them back.
 pub struct BuildRead<'c> {
     client: &'c tokio_postgres::Client,
-    layout: &'c Layout,
+    /// The decoder of each layout column ([`layout_decoders`]), built once when the read starts
+    /// (O(columns)), so a cell costs its parse only.
+    cols: Vec<Column>,
     cursor: String,
     /// The one rendering of the plan's read, kept for the context of every failure after this
     /// point: a `FETCH` that fails is this statement failing, and the operator should see it.
@@ -540,9 +537,6 @@ pub struct BuildRead<'c> {
     /// Whether a `FETCH` has already answered no rows: past the end, a cursor answers empty
     /// forever, and the flag is only so `next_chunk` can say so without a round trip.
     exhausted: bool,
-    /// Each layout column's cell decoder, decided once at [`Self::start`] (O(columns)), so a cell
-    /// costs its parse only ([`CellRead`]).
-    cells: Vec<CellRead>,
     /// [`fetch_sql`] for the chunk size asked last, prepared on this session: every chunk of that
     /// size is one Bind/Execute of it, with no text rendered and no Parse/Describe round trip.
     fetch: Option<(ChunkRows, tokio_postgres::Statement)>,
@@ -597,28 +591,22 @@ impl<'c> BuildRead<'c> {
             .batch_execute(&declare_sql(&cursor, &read))
             .await
             .with_context(|| format!("declaring the build read's cursor: {read}"))?;
-        let cells = layout
-            .cols
-            .iter()
-            .map(|col| CellRead::of(col, col.nullable))
-            .collect();
         Ok(Self {
             client,
-            layout,
+            cols: layout_decoders(layout),
             cursor,
             read,
             exhausted: false,
-            cells,
             fetch: None,
             spare: Vec::new(),
         })
     }
 
     /// The next `rows` rows of the read, appended to `into` in layout order; answers how many it
-    /// appended. Every cell is the `text` the read cast (asked for as `Option<&str>`, the exact type
+    /// appended. Every cell is the output text the read asked for (as `Option<&str>`, the exact type
     /// and nullability — never `Row::get`), and every cell becomes its row value through the
-    /// target's own decoder ([`CellRead`], one per column of the read), which the
-    /// PostgreSQL target's diff read already proves against the same forms. The row's cells are
+    /// stream's own decoder ([`super::read::decode_into`], one decoder per column of the read),
+    /// which the target's diff read is pinned to agree with. The row's cells are
     /// taken **by position**, the rule the read was built on: the labels the read wrote are
     /// the layout's names for the operator's benefit, never the key anything is looked up by
     /// (two projection items may share a label).
@@ -655,7 +643,6 @@ impl<'c> BuildRead<'c> {
                 )
             })?;
         let mut stream = std::pin::pin!(stream);
-        let cols = &self.layout.cols;
         let mut got = 0;
         while let Some(row) = stream.try_next().await.with_context(|| {
             format!(
@@ -663,29 +650,14 @@ impl<'c> BuildRead<'c> {
                 self.read
             )
         })? {
-            anyhow::ensure!(
-                row.len() == cols.len(),
-                "the build read returned {} columns and the layout names {}: the read and the \
-                 layout are rendered from one plan, so they cannot disagree — one of them is \
-                 not the plan's: {}",
-                row.len(),
-                cols.len(),
-                self.read,
-            );
+            // (The read and the layout are rendered from one plan, so a column count that differs
+            // means one of them is not the plan's: `decode_into` refuses it, naming the read.)
             let mut values = self
                 .spare
                 .pop()
-                .unwrap_or_else(|| Vec::with_capacity(cols.len()));
-            for (i, (col, cell)) in cols.iter().zip(&self.cells).enumerate() {
-                let text: Option<&str> = row.try_get(i).with_context(|| {
-                    format!(
-                        "the build read's column {i} (`{}`, text from the read's `::text`, \
-                         NULL-able: {})",
-                        col.name, col.nullable,
-                    )
-                })?;
-                values.push(cell.value(text));
-            }
+                .unwrap_or_else(|| Vec::with_capacity(self.cols.len()));
+            super::read::decode_into(&row, &self.cols, "the build read", &mut values)
+                .with_context(|| format!("the build read: {}", self.read))?;
             into.push(values);
             got += 1;
         }
@@ -754,15 +726,25 @@ mod tests {
     /// under its label quoted the PostgreSQL way — a mixed-case label survives the fold.
     #[test]
     fn the_build_read_casts_the_plans_columns_by_position() {
+        let item = |c: &str, label: &str| {
+            format!(
+                "CASE WHEN _lv_read.{c} IS NULL THEN NULL ELSE pg_catalog.format('%s', \
+                 _lv_read.{c}) END AS \"{label}\""
+            )
+        };
         assert_eq!(
-            text_read(
+            super::super::read::text_read(
                 "SELECT \"Id\", count(*), count(*) FROM t GROUP BY \"Id\"",
                 &["Id".into(), "count".into(), "count_2".into()],
             ),
-            "SELECT _lv_read.c1::text AS \"Id\", _lv_read.c2::text AS \"count\", \
-             _lv_read.c3::text AS \"count_2\" \
-             FROM (SELECT \"Id\", count(*), count(*) FROM t GROUP BY \"Id\") \
-             AS _lv_read(c1, c2, c3)"
+            format!(
+                "SELECT {}, {}, {} \
+                 FROM (SELECT \"Id\", count(*), count(*) FROM t GROUP BY \"Id\") \
+                 AS _lv_read(c1, c2, c3)",
+                item("c1", "Id"),
+                item("c2", "count"),
+                item("c3", "count_2")
+            )
         );
     }
 
@@ -975,7 +957,7 @@ mod tests {
     }
 
     /// The drift guard: the four forms this read asks its session for are the target's own
-    /// first four — the forms [`CellRead`] decodes. A fifth `SET` on the target's list may
+    /// first four — the forms the decoders read. A fifth `SET` on the target's list may
     /// join (it is the target's), and these four may never move without this test failing.
     #[test]
     fn the_read_asks_the_session_for_the_targets_own_text_forms() {

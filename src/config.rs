@@ -1,6 +1,7 @@
 //! Service configuration from environment variables (see docs/configuration.md).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -120,6 +121,8 @@ fn environment_settings() -> Vec<EnvSetting> {
         setting!("LAZYVIEW_TEST_PANIC_VIEW", "string", "string=unset"),
         setting!("LAZYVIEW_TEST_FLOOR_STALL_MS", "number", "number=0"),
         setting!("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_CLOCK_OFFSET_MS", "number", "number=0"),
+        setting!("LAZYVIEW_TEST_INDEX_RECHECK_MS", "number", "number=0"),
         setting!("LAZYVIEW_TEST_FAIL_IDENTITY", "number", "number=0"),
         setting!("LAZYVIEW_TEST_FAIL_SNAPSHOT", "number", "number=0"),
         setting!("LAZYVIEW_TEST_FAIL_STATE_READ", "number", "number=0"),
@@ -824,6 +827,17 @@ pub struct Config {
     /// multiplier are unchanged, so a test can shorten that backstop without making production
     /// saves frequent; `0` or unset keeps the production floor.
     pub test_idle_save_floor_ms: Option<u64>,
+    /// Test hook `LAZYVIEW_TEST_CLOCK_OFFSET_MS=<signed-ms>`: an offset added to the source
+    /// clock only when the per-view freshness fold computes lag. Config clones share this
+    /// atomic, so an in-process integration harness can advance the clock without any I/O.
+    /// Unset keeps the production `SourceClock::now()` input unchanged; zero is a valid armed
+    /// value, because the harness can advance it after the engine starts.
+    pub test_clock_offset_ms: Option<Arc<AtomicI64>>,
+    /// The effective declared-index recheck period. It is exactly [`crate::engine::RECHECK`]
+    /// unless the hook-enabled `LAZYVIEW_TEST_INDEX_RECHECK_MS` setting replaces it; the
+    /// read-cache TTL is half of this value. Keeping the effective value here makes the grid,
+    /// both re-arm sites and the cache use one cadence rather than a second constant.
+    pub index_recheck: Duration,
     /// The engine's byte budgets — the read-ahead queue, the build hold, the XA hold, the lag
     /// hold, the dedup core and the cascade cache — derived once at startup from
     /// `LAZYVIEW_MEMORY_BUDGET_BYTES`, the container's cgroup limit, or the historical constants
@@ -998,6 +1012,22 @@ impl std::fmt::Debug for Config {
 }
 
 impl Config {
+    /// The freshness clock input with the optional test offset applied. The offset is kept in
+    /// milliseconds so the harness can advance it without sleeping; freshness itself is reported
+    /// in whole seconds, so sub-second remainders truncate toward zero. With no hook this is just
+    /// the caller's natural `now`, and no atomic is read.
+    pub(crate) fn test_clock_now(&self, now: u64) -> u64 {
+        let Some(offset) = self.test_clock_offset_ms.as_ref() else {
+            return now;
+        };
+        let delta = offset.load(std::sync::atomic::Ordering::Relaxed) / 1_000;
+        if delta >= 0 {
+            now.saturating_add(delta as u64)
+        } else {
+            now.saturating_sub(delta.unsigned_abs())
+        }
+    }
+
     pub fn from_env() -> Result<Config> {
         // Targets configured as LAZYVIEW_TARGET_<NAME>_{DSN,HOST} are discovered automatically.
         let discovered: Vec<String> = std::env::vars()
@@ -1365,6 +1395,36 @@ impl Config {
             mem.xa_hold_bytes = xa_hold_bytes;
         }
 
+        // The slow-leg test hooks are read once, through the same gate as every other
+        // LAZYVIEW_TEST_* setting. A zero clock offset still arms a shared handle: the test
+        // needs to advance it later. A zero recheck period would instead create a busy loop and
+        // is rejected, while an unset period keeps the production constant exactly.
+        let test_clock_offset_ms = match get("LAZYVIEW_TEST_CLOCK_OFFSET_MS") {
+            None => None,
+            Some(v) => {
+                let offset = v.trim().parse::<i64>().with_context(|| {
+                    "LAZYVIEW_TEST_CLOCK_OFFSET_MS must be a signed millisecond number"
+                })?;
+                Some(Arc::new(AtomicI64::new(offset)))
+            }
+        };
+        let index_recheck_ms = match get("LAZYVIEW_TEST_INDEX_RECHECK_MS") {
+            None => None,
+            Some(v) => {
+                let ms = v.trim().parse::<u64>().with_context(|| {
+                    "LAZYVIEW_TEST_INDEX_RECHECK_MS must be a positive millisecond number"
+                })?;
+                ensure!(
+                    ms > 0,
+                    "LAZYVIEW_TEST_INDEX_RECHECK_MS must be greater than 0"
+                );
+                Some(ms)
+            }
+        };
+        let index_recheck = Duration::from_millis(
+            index_recheck_ms.unwrap_or_else(|| crate::engine::RECHECK.as_millis() as u64),
+        );
+
         Ok(Config {
             dsn,
             source_family,
@@ -1418,6 +1478,8 @@ impl Config {
             test_floor_stall_ms: Some(num("LAZYVIEW_TEST_FLOOR_STALL_MS", 0)?).filter(|&v| v > 0),
             test_idle_save_floor_ms: Some(num("LAZYVIEW_TEST_IDLE_SAVE_FLOOR_MS", 0)?)
                 .filter(|&v| v > 0),
+            test_clock_offset_ms,
+            index_recheck,
             mem,
             lag_over_budget,
             lag_hold_max,
@@ -2179,6 +2241,56 @@ mod tests {
         assert!(cfg(&[("LAZYVIEW_DSN", "x"), ("LAZYVIEW_LOCK_HEARTBEAT_MS", "abc"),]).is_err());
     }
 
+    /// The two slow-leg inputs have explicit defaults and validation. In particular, zero arms
+    /// the clock handle (so a test can advance it later), while zero would make the index grid
+    /// spin and is therefore refused.
+    #[test]
+    fn slow_leg_clock_and_recheck_hooks() {
+        let plain = cfg(&[("LAZYVIEW_DSN", "x")]).unwrap();
+        assert!(plain.test_clock_offset_ms.is_none());
+        assert_eq!(plain.index_recheck, crate::engine::RECHECK);
+        assert_eq!(plain.test_clock_now(1_000), 1_000);
+
+        let c = cfg(&[
+            ("LAZYVIEW_DSN", "x"),
+            ("LAZYVIEW_TEST_CLOCK_OFFSET_MS", "0"),
+            ("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400"),
+        ])
+        .unwrap();
+        assert_eq!(c.index_recheck, Duration::from_millis(400));
+        let offset = c.test_clock_offset_ms.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            offset,
+            c.clone().test_clock_offset_ms.as_ref().unwrap()
+        ));
+        assert_eq!(c.test_clock_now(1_000), 1_000);
+        offset.store(301_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(c.test_clock_now(1_000), 1_301);
+        offset.store(-1_000, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(c.test_clock_now(1_000), 999);
+
+        for bad in ["x", "1.5"] {
+            assert!(
+                cfg(&[
+                    ("LAZYVIEW_DSN", "x"),
+                    ("LAZYVIEW_TEST_CLOCK_OFFSET_MS", bad),
+                ])
+                .is_err(),
+                "{bad}"
+            );
+        }
+        for bad in ["0", "x", "-1"] {
+            assert!(
+                cfg(&[
+                    ("LAZYVIEW_DSN", "x"),
+                    ("LAZYVIEW_TEST_INDEX_RECHECK_MS", bad),
+                ])
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     #[test]
     fn plan_budget() {
         let plain = cfg(&[("LAZYVIEW_DSN", "x")]).unwrap();
@@ -2450,6 +2562,8 @@ mod tests {
             ("LAZYVIEW_TEST_PLAN_DELAY", "/*slow:x*/:250"),
             ("LAZYVIEW_TEST_READ_CHECK_MISREAD", "/*read_check_misread*/"),
             ("LAZYVIEW_TEST_BUILD_HOLD_BYTES", "1700000"),
+            ("LAZYVIEW_TEST_CLOCK_OFFSET_MS", "301000"),
+            ("LAZYVIEW_TEST_INDEX_RECHECK_MS", "400"),
             ("LAZYVIEW_TEST_LOCK_WAIT_S", "2"),
             ("LAZYVIEW_TEST_QUERY_DSN", "mysql://lv@other:3306/app"),
         ]
@@ -2465,6 +2579,8 @@ mod tests {
             "LAZYVIEW_TEST_PLAN_DELAY",
             "LAZYVIEW_TEST_READ_CHECK_MISREAD",
             "LAZYVIEW_TEST_BUILD_HOLD_BYTES",
+            "LAZYVIEW_TEST_CLOCK_OFFSET_MS",
+            "LAZYVIEW_TEST_INDEX_RECHECK_MS",
             "LAZYVIEW_TEST_LOCK_WAIT_S",
             "LAZYVIEW_TEST_QUERY_DSN",
         ] {
@@ -2488,6 +2604,8 @@ mod tests {
             .unwrap();
         assert_eq!(c.test_plan_delay, None);
         assert_eq!(c.test_read_check_misread, None);
+        assert!(c.test_clock_offset_ms.is_none());
+        assert_eq!(c.index_recheck, crate::engine::RECHECK);
         for (env, get) in hold_budgets() {
             assert_eq!(
                 get(&c.mem),

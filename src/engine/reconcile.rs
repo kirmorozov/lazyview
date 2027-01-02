@@ -37,7 +37,7 @@
 use crate::accumulate::RebuildReason;
 use crate::analyze::{self, ViewPlan};
 use crate::engine::connect::{connect_retry_delay, server_code};
-use crate::engine::indexes::{covered_keys, decl_connect, RECHECK};
+use crate::engine::indexes::{covered_keys, decl_connect};
 use crate::engine::*;
 use crate::metrics::Metrics;
 use crate::supervisor;
@@ -239,7 +239,7 @@ pub(super) enum IdxResult {
 /// the turn sent may have left an INVALID orphan behind, may have COMPLETED, or may never have
 /// reached the server. Answering the retry from the period's cache would have it plan from a read
 /// taken BEFORE the attempt — the retry is armed at a two-second backoff, well inside
-/// [`Engine::IDX_READ_TTL`] — and then the orphan answers `42P07 relation "…" already exists` and
+/// [`Engine::idx_read_ttl`] — and then the orphan answers `42P07 relation "…" already exists` and
 /// is recorded as a permanent refusal, and so is an index the interrupted build in fact created:
 /// two verdicts on a declaration the pass never tested. A fresh read tells the two shapes apart
 /// and hands each to the rule that fits it — the INVALID orphan to the sweep
@@ -309,7 +309,7 @@ struct TurnIn {
     every: Duration,
     metrics: Arc<Metrics>,
     conn: Option<target::Conn>,
-    /// Index sets the engine still holds young answers for (`Engine::IDX_READ_TTL`).
+    /// Index sets the engine still holds young answers for (`Engine::idx_read_ttl`).
     cached: HashMap<String, Vec<Actual>>,
     /// The tables the turn reads, in ONE round trip.
     want: Vec<String>,
@@ -724,6 +724,12 @@ impl Engine {
             let conn = tg.ddl_conn.take();
             let (kind, opts, schema, srv) =
                 (tg.kind, tg.opts.clone(), tg.schema.clone(), tg.srv.clone());
+            // Cost (guard R3): once per target turn, off the binlog event path. With J jobs, V
+            // slots and A_j entries in a cached set, dispatch is O(JV + J^2 + Σ A_j + J log J):
+            // round-slot filtering walks slots, `want.contains` is linear, each cache hit clones
+            // its `Vec<Actual>`, and the table list is sorted. The key vector is O(J); the TTL
+            // check itself is O(1). This runs from a flush's `idx_service` and from `idx_tick` at
+            // most every 250 ms while turns or jobs are outstanding, never once per event.
             let mut cached: HashMap<String, Vec<Actual>> = HashMap::new();
             let mut want: Vec<String> = Vec::new();
             for j in &jobs {
@@ -731,7 +737,7 @@ impl Engine {
                     continue;
                 }
                 match self.idx_read.get(&(t.clone(), j.name.clone())) {
-                    Some((at, set)) if at.elapsed() < Self::IDX_READ_TTL => {
+                    Some((at, set)) if at.elapsed() < self.idx_read_ttl() => {
                         cached.insert(j.name.clone(), set.clone());
                     }
                     _ => want.push(j.name.clone()),
@@ -1085,7 +1091,7 @@ impl Engine {
             let due = if started_new {
                 Instant::now()
             } else {
-                self.idx_next_due(Instant::now() + RECHECK)
+                self.idx_next_due(Instant::now() + self.cfg.index_recheck)
             };
             let s = &mut self.slots[idx];
             rearm(s, due);
@@ -1123,7 +1129,7 @@ impl Engine {
         let due = if recorded {
             Instant::now()
         } else if waits.is_empty() {
-            let grid = self.idx_next_due(Instant::now() + RECHECK);
+            let grid = self.idx_next_due(Instant::now() + self.cfg.index_recheck);
             held_until.map_or(grid, |h| h.min(grid))
         } else {
             Instant::now() + MDL_PARK
@@ -1204,7 +1210,7 @@ mod tests {
     /// for — and nothing more. This is the bound that keeps a black-holed PostgreSQL target from
     /// losing a declared index forever (`chaos_tgt_pg_blackhole_mid_index_pass`, lv-super's ruling
     /// of 2026-12-14): the retry is armed two seconds after a no-answer, well inside
-    /// `Engine::IDX_READ_TTL`, so a table left in the cache would be planned from the read taken
+    /// `Engine::idx_read_ttl`, so a table left in the cache would be planned from the read taken
     /// BEFORE the statement whose outcome nobody knows, and its `CREATE INDEX CONCURRENTLY` would
     /// then be answered by the server with `42P07` (orphan or completed build, both unknown) and
     /// recorded as a permanent refusal. See [`unanswered_tables`] for why the answered tables keep
