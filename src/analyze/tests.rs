@@ -2181,8 +2181,8 @@ fn multi_alias_lookup_sql() {
     let (sql, order) = v.lookup_sql_multi(&[(r, "(R)".into()), (c, "(C)".into())]);
     assert_eq!(
         sql,
-        "SELECT `o`.`id` FROM `db`.`orders` AS `o` WHERE EXISTS (SELECT 1 FROM (C) AS `c` \
-         WHERE (c.id = o.customer_id) AND EXISTS (SELECT 1 FROM (R) AS `r` WHERE (r.id = c.region_id)))"
+        "SELECT `o`.`id` FROM `db`.`orders` AS `o` WHERE EXISTS (SELECT 1 FROM (C) AS `c`, (R) AS `r` \
+         WHERE (c.id = o.customer_id) AND (r.id = c.region_id))"
     );
     assert_eq!(order, vec![1, 1, 0, 0]);
     // One alias: the same statement as the single-table lookup.
