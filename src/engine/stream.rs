@@ -4128,23 +4128,39 @@ impl Engine {
                 ver_since.get_or_insert_with(|| since.clone());
             }
         }
-        for (slot, next, alias) in self.core_reads.get(key).cloned().unwrap_or_default() {
-            // The core's consumer reads the image by position and cannot skip a short one:
-            // the whole-view refresh for every version it runs.
-            let Some((plan, dirty, ver_since)) = self.version_of(RouteT {
-                slot,
-                next,
-                kind: RouteKind::Any,
-                hops: false,
-            }) else {
-                continue;
-            };
-            dirty.mark_all_plan_with_reason(
-                plan,
-                RebuildReason::ShortImage,
-                RebuildTable::Alias(alias),
-            );
-            ver_since.get_or_insert_with(|| since.clone());
+        let slots = &mut self.slots;
+        if let Some(core_reads) = self.core_reads.get(key) {
+            const MAX_SHORT_IMAGE_CORE_READS: usize = 4096;
+            if core_reads.len() > MAX_SHORT_IMAGE_CORE_READS {
+                bail!(
+                    "short image has {} core readers, over the bound {MAX_SHORT_IMAGE_CORE_READS}",
+                    core_reads.len()
+                );
+            }
+            for &(slot, next, alias) in core_reads {
+                // The core's consumer reads the image by position and cannot skip a short one:
+                // the whole-view refresh for every version it runs.
+                let Some(version_slot) = slots.get_mut(slot) else {
+                    continue;
+                };
+                let (plan, dirty, ver_since) = if next {
+                    let Some(version) = version_slot.next.as_mut() else {
+                        continue;
+                    };
+                    (&*version.plan, &mut version.dirty, &mut version.since)
+                } else {
+                    let Some(version) = version_slot.live.as_mut() else {
+                        continue;
+                    };
+                    (&*version.plan, &mut version.dirty, &mut version.since)
+                };
+                dirty.mark_all_plan_with_reason(
+                    plan,
+                    RebuildReason::ShortImage,
+                    RebuildTable::Alias(alias),
+                );
+                ver_since.get_or_insert_with(|| since.clone());
+            }
         }
         self.first_dirty.get_or_insert_with(Instant::now);
         Ok(())
